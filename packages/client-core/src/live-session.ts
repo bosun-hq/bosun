@@ -4,6 +4,7 @@ import {
   authenticateThreadMeta,
   buildCommand,
   DeviceList,
+  isDeviceId,
   Keyring,
   newThread,
   openCommand,
@@ -11,9 +12,13 @@ import {
   openGrant,
   openThreadFrame,
   openThreadRecord,
+  PAIR_TTL_MS,
   readProjectSummaries,
   readRuntimeSummaries,
   RUNTIME_IDS,
+  runPairSponsor,
+  WebSocketRendezvous,
+  type CommittedKey,
   type DeviceIdentity,
 } from "@bosun/identity";
 import {
@@ -23,6 +28,7 @@ import {
   EMPTY_META_CURSOR,
   equalMetaCursor,
   extendMetaCursor,
+  fromB64u,
   HlcClock,
   META_FUTURE_MS,
   mergeMeta,
@@ -56,6 +62,7 @@ import type {
   MachineId,
   ModelChoice,
   PendingAttachment,
+  PendingDeviceJoin,
   PlanDecisionFork,
   PlanReviewItem,
   QuestionAnswer,
@@ -75,7 +82,7 @@ import type {
   UsageSnapshot,
   WebPushRegistrationPayload,
 } from "./types.ts";
-import { buildWebPushRegisterMessage, validateRelayUrl } from "./web-account.ts";
+import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
 export interface WebLiveSessionOptions {
@@ -85,10 +92,12 @@ export interface WebLiveSessionOptions {
   localStore: WebLocalStore;
   allowInsecureLoopback?: boolean;
   openSocket?: (url: string) => WebSocket;
-  fetchImpl?: typeof fetch;
+  fetchImpl?: FetchLike;
   initialDeviceEntries?: readonly unknown[];
   /** Timeout waiting for real daemon `command_result` acknowledgment (ms). Defaults to 15000. */
   commandAckTimeoutMs?: number;
+  /** When true, restore fails if persisted device keys are absent instead of generating new ones. */
+  requireExistingKeys?: boolean;
 }
 
 const SETTING_DEVS_CACHE = "sync.devs.v0";
@@ -522,11 +531,21 @@ export class WebLiveSession implements BosunDataSource {
   private readonly keyStore: DeviceKeyStore;
   private readonly localStore: WebLocalStore;
   private readonly openSocket: (url: string) => WebSocket;
+  private readonly fetchImpl: FetchLike | undefined;
+  private readonly allowInsecureLoopback: boolean;
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
   private device: DeviceIdentity | null = null;
   private list: DeviceList;
   private readonly keyrings = new Map<string, Keyring>();
+  private readonly openedKeyMaterials = new Map<string, CommittedKey>();
+  private readonly onlineDevices = new Set<string>();
+  private hasPresenceRoster = false;
+  private readonly pendingDeviceJoinsMap = new Map<string, PendingDeviceJoin>();
+  private readonly pendingJoinResponders = new Map<string, (approve: boolean) => void>();
+  private readonly seenJoinAnnouncements = new Set<string>();
+  private readonly claimedSponsorInvitations = new Set<string>();
+  private readonly activeSponsorControllers = new Set<AbortController>();
   private readonly machinesMap = new Map<MachineId, Machine>();
   private readonly threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private readonly verifiedThreadHeaders = new Map<
@@ -559,6 +578,10 @@ export class WebLiveSession implements BosunDataSource {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private closed = false;
+  private readonly requireExistingKeys: boolean;
+  private authenticatedOnce = false;
+  private authRejectedError: ProtocolError | null = null;
+  private readonly authWaiters: { resolve: () => void; reject: (err: Error) => void }[] = [];
   private blobs: ThreadBlobTransfers;
   private readonly commandAckTimeoutMs: number;
   private readonly pendingCommands = new Map<
@@ -581,24 +604,91 @@ export class WebLiveSession implements BosunDataSource {
     this.keyStore = options.keyStore;
     this.localStore = options.localStore;
     this.openSocket = options.openSocket ?? ((url: string) => new WebSocket(url));
+    this.fetchImpl = options.fetchImpl;
+    this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
+    this.requireExistingKeys = options.requireExistingKeys ?? false;
     this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
     this.blobs = new ThreadBlobTransfers(
       this.socketUrl,
       message => this.sendWire(message),
       () => false,
-      options.fetchImpl,
+      options.fetchImpl as typeof fetch | undefined,
       options.allowInsecureLoopback ? { allowInsecureLoopback: true } : undefined,
     );
   }
 
   async start(): Promise<void> {
     this.closed = false;
-    this.device = await loadDeviceKeys(this.keyStore, false);
+    this.authRejectedError = null;
+    this.device = await loadDeviceKeys(this.keyStore, this.requireExistingKeys);
     this.deviceId = this.device.device;
     this.hlcClock = new HlcClock(this.device.device);
     await this.hydrateFromCache();
     this.connect();
+  }
+
+  /**
+   * Resolves once the relay accepts this device's signed challenge (`welcome`), or rejects
+   * if authentication is refused (`4401`/`4403`/`unauthorized`/`revoked`), closes before
+   * authenticating, or times out.
+   */
+  waitForAuth(timeoutMs = 10_000): Promise<void> {
+    if (this.authRejectedError) return Promise.reject(this.authRejectedError);
+    if (this.authenticatedOnce && this.state === "connected") return Promise.resolve();
+    if (this.closed) {
+      return Promise.reject(new ProtocolError("auth_failed", "会话已关闭，未能完成身份验证"));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.authWaiters.indexOf(entry);
+        if (idx >= 0) this.authWaiters.splice(idx, 1);
+        reject(new ProtocolError("auth_timeout", "中继身份验证超时，请检查连接后重试"));
+      }, timeoutMs);
+      const entry = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this.authWaiters.push(entry);
+    });
+  }
+
+  private settleAuthOk(): void {
+    this.authenticatedOnce = true;
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.resolve();
+    }
+  }
+
+  private failAuth(code: string, message: string): void {
+    if (this.authRejectedError) return;
+    const err = new ProtocolError(code, message);
+    this.authRejectedError = err;
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.blobs.disconnect();
+    if (this.socket) {
+      try {
+        this.socket.close(1000, "auth_rejected");
+      } catch {
+        // Ignore close errors.
+      }
+      this.socket = null;
+    }
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.reject(err);
+    }
+    this.setState("offline");
+    this.emit({ type: "auth_error", code, message });
   }
 
   close(): void {
@@ -622,6 +712,27 @@ export class WebLiveSession implements BosunDataSource {
       }
       this.socket = null;
     }
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.reject(new ProtocolError("disconnected", "会话已关闭"));
+    }
+    for (const ctrl of this.activeSponsorControllers) {
+      ctrl.abort();
+    }
+    this.activeSponsorControllers.clear();
+    for (const responder of this.pendingJoinResponders.values()) {
+      responder(false);
+    }
+    this.pendingJoinResponders.clear();
+    if (this.pendingDeviceJoinsMap.size > 0) {
+      this.pendingDeviceJoinsMap.clear();
+      this.emit({ type: "device_joins" });
+    }
+    this.onlineDevices.clear();
+    this.hasPresenceRoster = false;
+    for (const mat of this.openedKeyMaterials.values()) {
+      mat.secret.fill(0);
+    }
+    this.openedKeyMaterials.clear();
     this.setState("offline");
   }
 
@@ -756,6 +867,13 @@ export class WebLiveSession implements BosunDataSource {
       buckets: [],
       models: [],
       limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
+      capabilities: {
+        ranges: ["24h", "7d", "30d", "90d"],
+        machineFilter: true,
+        tokenSplitAvailable: false,
+        cacheWriteAvailable: false,
+        cacheSavingsAvailable: false,
+      },
     };
   }
 
@@ -768,14 +886,22 @@ export class WebLiveSession implements BosunDataSource {
         const hex = [...digest].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
         const securityCode = Array.from({ length: 8 }, (_, idx) => hex.slice(idx * 4, idx * 4 + 4));
         const machine = this.machinesMap.get(entry.device);
+        const isCurrent = entry.device === this.deviceId;
+        const online: boolean | undefined = isCurrent
+          ? this.state === "connected"
+          : machine
+            ? machine.online
+            : this.onlineDevices.has(entry.device)
+              ? true
+              : undefined;
         out.set(entry.device, {
           device: entry.device,
-          name: machine?.name ?? (entry.device === this.deviceId ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
+          name: machine?.name ?? (isCurrent ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
           role: entry.role,
-          platform: machine?.os ?? (entry.device === this.deviceId ? "Web PWA" : "Client"),
+          platform: machine?.os ?? (isCurrent ? "Web" : "Client"),
           addedAt: entry.at,
-          current: entry.device === this.deviceId,
-          ...(machine ? { online: machine.online } : {}),
+          current: isCurrent,
+          ...(online !== undefined ? { online } : {}),
           securityCode,
         });
       } else if (entry.op === "revoke") {
@@ -784,6 +910,19 @@ export class WebLiveSession implements BosunDataSource {
       }
     }
     return [...out.values()];
+  }
+
+  pendingDeviceJoins(): PendingDeviceJoin[] {
+    return [...this.pendingDeviceJoinsMap.values()];
+  }
+
+  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
+    const responder = this.pendingJoinResponders.get(id);
+    if (!responder) return;
+    this.pendingJoinResponders.delete(id);
+    this.pendingDeviceJoinsMap.delete(id);
+    this.emit({ type: "device_joins" });
+    responder(approve);
   }
 
   subscribe(listener: (event: DataEvent) => void): () => void {
@@ -807,6 +946,16 @@ export class WebLiveSession implements BosunDataSource {
     this.emit({ type: "connection", state: next });
   }
 
+  private rememberOpenedKey(material: CommittedKey): void {
+    const mapKey = `${material.scope}:${material.key}`;
+    const prev = this.openedKeyMaterials.get(mapKey);
+    if (prev) prev.secret.fill(0);
+    this.openedKeyMaterials.set(mapKey, {
+      ...material,
+      secret: new Uint8Array(material.secret),
+    });
+  }
+
   private async hydrateFromCache(): Promise<void> {
     // Re-verify cached DeviceList entries and sealed grant envelopes (never plaintext keys).
     const savedDevs = await this.localStore.getSetting(this.accountId, SETTING_DEVS_CACHE);
@@ -826,6 +975,7 @@ export class WebLiveSession implements BosunDataSource {
         if (!grant || typeof grant !== "object") continue;
         try {
           const material = openGrant(grant, { list: this.list, reader: this.device });
+          this.rememberOpenedKey(material);
           const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
           ring.add(material);
           this.keyrings.set(material.scope, ring);
@@ -960,8 +1110,10 @@ export class WebLiveSession implements BosunDataSource {
     ws.onmessage = event => {
       void this.handleMessage(String(event.data));
     };
-    ws.onclose = () => {
+    ws.onclose = event => {
       if (this.socket === ws) this.socket = null;
+      this.onlineDevices.clear();
+      this.hasPresenceRoster = false;
       this.blobs.disconnect();
       this.followedThreads.clear();
       this.activeMetaSubs.clear();
@@ -997,7 +1149,28 @@ export class WebLiveSession implements BosunDataSource {
         waiter.reject(new ProtocolError("disconnected", `连接中断，命令 ${id} 未收到确认`));
       }
       this.pendingCommands.clear();
+      const closeCode = typeof (event as { code?: unknown } | undefined)?.code === "number"
+        ? (event as { code: number }).code
+        : undefined;
+      const closeReason = typeof (event as { reason?: unknown } | undefined)?.reason === "string"
+        ? (event as { reason: string }).reason
+        : "";
+      if (closeCode === 4401 || closeCode === 4403) {
+        const code = closeCode === 4403 ? (closeReason === "disabled" ? "disabled" : "revoked") : "unauthorized";
+        const message = closeCode === 4403
+          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "此设备授权已被移除，请重新登录。")
+          : "会话授权已失效，请重新登录。";
+        this.failAuth(code, message);
+        return;
+      }
+      if (!this.authenticatedOnce && this.authWaiters.length > 0) {
+        const err = new ProtocolError("connect_failed", "未能通过中继身份验证，请检查网络或重新登录。");
+        for (const waiter of this.authWaiters.splice(0)) {
+          waiter.reject(err);
+        }
+      }
       if (this.closed) return;
+      this.emit({ type: "devices" });
       this.setState("reconnecting");
       const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
       this.reconnectAttempt++;
@@ -1036,6 +1209,27 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    if (type === "error") {
+      const code = typeof msg.code === "string" ? msg.code : "error";
+      const fatalAuthCodes = new Set([
+        "unauthorized",
+        "revoked",
+        "revoked_device",
+        "disabled",
+        "stale_recovery_generation",
+      ]);
+      if (fatalAuthCodes.has(code) || (!this.authenticatedOnce && (code === "wrong_account" || code === "invalid"))) {
+        const message =
+          code === "disabled"
+            ? "该账号已被停用，请重新登录。"
+            : code === "revoked" || code === "revoked_device"
+              ? "此设备授权已被移除，请重新登录。"
+              : "会话授权已失效，请重新登录。";
+        this.failAuth(code, message);
+      }
+      return;
+    }
+
     if (type === "welcome") {
       this.reconnectAttempt = 0;
       this.devsSynced = false;
@@ -1048,11 +1242,65 @@ export class WebLiveSession implements BosunDataSource {
       this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
         ? msg.webPushPublicKey
         : undefined;
+      this.onlineDevices.clear();
+      if (Array.isArray(msg.online)) {
+        this.hasPresenceRoster = true;
+        for (const id of msg.online) {
+          if (typeof id === "string") this.onlineDevices.add(id);
+        }
+        let machinesChanged = false;
+        for (const machine of this.machinesMap.values()) {
+          const nextOnline = this.onlineDevices.has(machine.id);
+          if (machine.online !== nextOnline) {
+            machine.online = nextOnline;
+            machinesChanged = true;
+          }
+        }
+        if (machinesChanged) this.emit({ type: "machines" });
+      }
+      if (this.deviceId) {
+        this.onlineDevices.add(this.deviceId);
+      }
       this.setState("connected");
+      this.emit({ type: "devices" });
+      this.settleAuthOk();
       const after = this.list.head?.seq ?? 0;
       this.lastDevsAfter = after;
       this.pendingEntries.length = 0;
       this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+      return;
+    }
+
+    if (type === "presence" && typeof msg.device === "string") {
+      this.hasPresenceRoster = true;
+      const online = msg.online === true;
+      if (online) this.onlineDevices.add(msg.device);
+      else this.onlineDevices.delete(msg.device);
+      const machine = this.machinesMap.get(msg.device);
+      if (machine && machine.online !== online) {
+        machine.online = online;
+        this.emit({ type: "machines" });
+      }
+      this.emit({ type: "devices" });
+      return;
+    }
+
+    if (type === "join_announce") {
+      if (
+        this.device &&
+        msg.role === "client" &&
+        typeof msg.rv === "string" &&
+        typeof msg.device === "string" &&
+        isDeviceId(msg.device) &&
+        typeof msg.expiresAt === "number" &&
+        Number.isSafeInteger(msg.expiresAt) &&
+        !this.seenJoinAnnouncements.has(msg.rv) &&
+        this.list.head &&
+        this.list.isActive(this.device.device)
+      ) {
+        this.seenJoinAnnouncements.add(msg.rv);
+        void this.handleJoinAnnouncement(msg.rv, msg.device, msg.expiresAt);
+      }
       return;
     }
 
@@ -1225,6 +1473,7 @@ export class WebLiveSession implements BosunDataSource {
     if (!this.device) return;
     try {
       const material = openGrant(msg, { list: this.list, reader: this.device });
+      this.rememberOpenedKey(material);
       const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
       ring.add(material);
       this.keyrings.set(material.scope, ring);
@@ -1289,7 +1538,7 @@ export class WebLiveSession implements BosunDataSource {
         id: opened.envelope.author,
         name: inv.name || "未命名机器",
         os: "macOS",
-        online: true,
+        online: this.hasPresenceRoster ? this.onlineDevices.has(opened.envelope.author) : true,
         lastSeen: formatRelativeTime(inv.at),
         lastSeenAt: inv.at,
         ...(permissionCap ? { permissionCap } : {}),
@@ -1304,6 +1553,178 @@ export class WebLiveSession implements BosunDataSource {
       this.emit({ type: "machines" });
     } catch {
       // Ignore unverified discovery records.
+    }
+  }
+
+  private async handleJoinAnnouncement(rvB64: string, joinerDeviceId: string, expiresAt: number): Promise<void> {
+    const sponsorDevice = this.device;
+    if (!sponsorDevice || this.closed || expiresAt <= Date.now()) return;
+    let rvBytes: Uint8Array;
+    try {
+      rvBytes = fromB64u(rvB64);
+      if (rvBytes.length !== 16) return;
+    } catch {
+      return;
+    }
+
+    const controller = new AbortController();
+    this.activeSponsorControllers.add(controller);
+    const remainingMs = Math.max(1_000, Math.min(PAIR_TTL_MS, expiresAt - Date.now()));
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remainingMs)]);
+    const rendezvous = new WebSocketRendezvous(this.socketUrl, this.openSocket);
+
+    const awaitUserDecision = (
+      prompt: Omit<PendingDeviceJoin, "id">,
+      abortSignal: AbortSignal,
+    ): Promise<boolean> => {
+      return new Promise<boolean>(resolve => {
+        if (abortSignal.aborted || this.closed) {
+          resolve(false);
+          return;
+        }
+        const finish = (ok: boolean) => {
+          abortSignal.removeEventListener("abort", onAbort);
+          this.pendingJoinResponders.delete(rvB64);
+          if (this.pendingDeviceJoinsMap.delete(rvB64)) {
+            this.emit({ type: "device_joins" });
+          }
+          resolve(ok);
+        };
+        const onAbort = () => finish(false);
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+        this.pendingJoinResponders.set(rvB64, finish);
+        this.pendingDeviceJoinsMap.set(rvB64, { id: rvB64, ...prompt });
+        this.emit({ type: "device_joins" });
+      });
+    };
+
+    const acctClient = new WebAccountClient({
+      relayUrl: this.socketUrl,
+      allowInsecureLoopback: this.allowInsecureLoopback,
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      openSocket: this.openSocket,
+    });
+    let provSocket: Awaited<ReturnType<WebAccountClient["openDeviceProvisioningSocket"]>> | null = null;
+    const freshKeyMaterials: CommittedKey[] = [];
+    const getProvSocket = async (abortSignal: AbortSignal) => {
+      if (!provSocket) {
+        provSocket = await acctClient.openDeviceProvisioningSocket(this.accountId, sponsorDevice, abortSignal);
+      }
+      return provSocket;
+    };
+    const closeProvSocket = () => {
+      provSocket?.close();
+      provSocket = null;
+    };
+
+    let link: Awaited<ReturnType<WebSocketRendezvous["join"]>> | null = null;
+    try {
+      const workingList = this.list.clone();
+
+      // Pre-refresh our list and grant key set BEFORE joining the rendezvous room so we never
+      // burn an invitation if key fetch fails and the joiner never waits during the handshake.
+      const sock = await getProvSocket(signal);
+      const { entries: latestEntries } = await sock.devices();
+      for (const entry of latestEntries) {
+        try {
+          workingList.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied entries.
+        }
+      }
+      const rawGrants = await sock.grants();
+      for (const rawGrant of rawGrants) {
+        try {
+          const mat = openGrant(rawGrant, { list: workingList, reader: sponsorDevice });
+          this.rememberOpenedKey(mat);
+          freshKeyMaterials.push(mat);
+        } catch {
+          // Ignore unrelated or unverified grants.
+        }
+      }
+
+      link = await rendezvous.join(rvB64, signal, { proto: 1 });
+
+      await runPairSponsor({
+        mode: {
+          kind: "sas",
+          relay: this.socketUrl,
+          rv: rvBytes,
+          account: this.accountId,
+          joiner: joinerDeviceId,
+          expiresAt,
+        },
+        link,
+        signal,
+        list: workingList,
+        device: sponsorDevice,
+        claimInvitation: id => {
+          if (this.claimedSponsorInvitations.has(id)) return false;
+          this.claimedSponsorInvitations.add(id);
+          return true;
+        },
+        keys: () => [...this.openedKeyMaterials.values()],
+        fetchList: async (_acc, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          const { entries } = await s.devices();
+          return entries;
+        },
+        append: async (entry, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          await s.append(entry);
+        },
+        grant: async (envelope, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          await s.grant(envelope);
+        },
+        confirmPreview: (preview, abortSig) =>
+          awaitUserDecision(
+            {
+              device: preview.device,
+              role: preview.role,
+              name: preview.name,
+              platform: preview.platform,
+              sas: preview.sas,
+              expiresAt,
+            },
+            abortSig,
+          ),
+        compareSas: (digits, abortSig) =>
+          awaitUserDecision(
+            {
+              device: joinerDeviceId,
+              role: "client",
+              name: "新设备",
+              platform: "Bosun",
+              sas: digits,
+              expiresAt,
+            },
+            abortSig,
+          ),
+        confirm: () => true,
+        persistList: () => {
+          for (const entry of workingList.entries) {
+            try {
+              this.list.appendFromRelay(entry);
+            } catch {
+              // Already present.
+            }
+          }
+          void this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+          this.emit({ type: "devices" });
+        },
+      });
+    } catch {
+      // Declined, expired, aborted, or peer disconnected: clean up quietly.
+    } finally {
+      for (const m of freshKeyMaterials) m.secret.fill(0);
+      closeProvSocket();
+      link?.close();
+      this.activeSponsorControllers.delete(controller);
+      this.pendingJoinResponders.delete(rvB64);
+      if (this.pendingDeviceJoinsMap.delete(rvB64)) {
+        this.emit({ type: "device_joins" });
+      }
     }
   }
 

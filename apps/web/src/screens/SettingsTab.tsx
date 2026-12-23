@@ -9,7 +9,6 @@ import {
   Server,
   Share,
   ShieldCheck,
-  Smartphone,
   UserCheck,
 } from "lucide-react";
 import {
@@ -254,10 +253,11 @@ export function SettingsTab({
   const [pushEnabled, setPushEnabled] = useState(false);
   const [pushStatus, setPushStatus] = useState<string | null>(null);
   const [relayDraft, setRelayDraft] = useState(relayUrl);
-  const [pairingSas, setPairingSas] = useState<string | null>(null);
 
   const machines = source.machines();
   const devices = source.devices();
+  const activeDevices = devices.filter(d => d.revokedAt === undefined);
+  const removedDevices = devices.filter(d => d.revokedAt !== undefined);
   const pushEnv = useMemo(() => pushEnvOverride ?? detectWebPushEnvironment(), [pushEnvOverride]);
 
   if (subpage.kind === "machine") {
@@ -288,7 +288,13 @@ export function SettingsTab({
               <div className="settings-group">
                 <div className="settings-row">
                   <span style={{ color: "var(--title)" }}>运行模式</span>
-                  <span className="badge badge--neutral">{source.connection() === "connected" ? "端到端中继" : "本机工作区"}</span>
+                  <span className="badge badge--neutral">
+                    {source.mode === "demo"
+                      ? "演示模式（本地模拟）"
+                      : source.connection() === "connected"
+                        ? "实时中继会话"
+                        : "本机工作区"}
+                  </span>
                 </div>
                 <div className="settings-row">
                   <span style={{ color: "var(--title)" }}>账号 ID</span>
@@ -319,51 +325,72 @@ export function SettingsTab({
 
             <section>
               <div className="section-label">
-                <span>已验证设备列表</span>
-                <span className="tabular">{devices.length}</span>
+                <span>已授权设备</span>
+                <span className="tabular">{activeDevices.length}</span>
               </div>
               <div className="settings-group">
-                {devices.map(dev => (
-                  <div key={dev.device} className="settings-row">
+                {activeDevices.map(dev => (
+                  <div key={dev.device} className="settings-row" data-testid={`settings-active-device:${dev.device}`}>
                     <div style={{ minWidth: 0 }}>
                       <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                         <span style={{ fontSize: 14.5, fontWeight: 500, color: "var(--title)" }}>{dev.name}</span>
                         {dev.current && <span className="badge badge--info">当前设备</span>}
                       </div>
                       <div className="mono" style={{ fontSize: 11.5, color: "var(--description)", marginTop: 2 }}>
-                        {dev.platform} · 安全码 {dev.securityCode.slice(0, 4).join(" ")}
+                        {dev.platform}
+                        {dev.securityCode.length > 0 ? ` · 安全码 ${dev.securityCode.slice(0, 4).join(" ")}` : ""}
                       </div>
                     </div>
-                    <StatusDot tone={dev.online ? "success" : "neutral"} />
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
+                      {dev.online === true ? (
+                        <>
+                          <StatusDot tone="success" />
+                          <span>在线</span>
+                        </>
+                      ) : dev.online === false ? (
+                        <>
+                          <StatusDot tone="neutral" />
+                          <span>离线</span>
+                        </>
+                      ) : (
+                        <span>已授权</span>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
             </section>
 
-            <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <button
-                type="button"
-                className="btn btn--secondary"
-                onClick={() => {
-                  const digits = String(Math.floor(100000 + Math.random() * 900000));
-                  setPairingSas(digits);
-                }}
-              >
-                <Smartphone size={16} strokeWidth={1.8} />
-                <span>生成新设备配对核验码（SAS）</span>
-              </button>
-
-              {pairingSas && (
-                <div
-                  className="surface-card"
-                  style={{ padding: 14, textAlign: "center" }}
-                >
-                  <div style={{ fontSize: 12, color: "var(--description)" }}>在另一台设备输入并核对 6 位 SAS</div>
-                  <div className="mono tabular" style={{ fontSize: 26, fontWeight: 600, letterSpacing: "0.18em", marginTop: 4 }}>
-                    {pairingSas}
-                  </div>
+            {removedDevices.length > 0 && (
+              <section>
+                <div className="section-label">
+                  <span>已移除设备</span>
+                  <span className="tabular">{removedDevices.length}</span>
                 </div>
-              )}
+                <div className="settings-group">
+                  {removedDevices.map(dev => (
+                    <div key={dev.device} className="settings-row" data-testid={`settings-removed-device:${dev.device}`}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--helper)" }}>{dev.name}</div>
+                        <div className="mono" style={{ fontSize: 11.5, color: "var(--helper)", marginTop: 2 }}>
+                          {dev.platform}
+                        </div>
+                      </div>
+                      <span style={{ fontSize: 12, color: "var(--helper)" }}>已移除</span>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <section style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div
+                className="surface-card"
+                data-testid="settings-pairing-guidance"
+                style={{ padding: 12, fontSize: 12.5, color: "var(--description)", lineHeight: 1.5 }}
+              >
+                要在其他设备上使用此账号，请在新设备登录同一邮箱并按提示完成授权。
+              </div>
 
               <button
                 type="button"
@@ -372,7 +399,7 @@ export function SettingsTab({
                 onClick={onSwitchToSignIn}
               >
                 <LogOut size={16} strokeWidth={1.8} />
-                <span>{source.mode === "demo" ? "切换到实时中继登录" : "退出登录"}</span>
+                <span>退出登录</span>
               </button>
             </section>
 
@@ -382,8 +409,8 @@ export function SettingsTab({
             >
               <ShieldCheck size={18} strokeWidth={1.8} style={{ color: "var(--success-fg)", flexShrink: 0, marginTop: 2 }} />
               <div style={{ fontSize: 12.5, color: "var(--description)", lineHeight: 1.55 }}>
-                <strong style={{ color: "var(--title)" }}>Web 端安全边界说明：</strong>
-                浏览器中继连接全程使用 WSS + Ed25519 / X25519 端到端加密，私钥由不可导出的 WebCrypto AES-GCM 密钥封装并存储在 IndexedDB。由于浏览器每次加载静态资源需信任部署站点来源，建议在受控自有域名部署或在敏感生产操作中结合原生桌面端核验。
+                <strong style={{ color: "var(--title)" }}>端到端加密说明：</strong>
+                对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。浏览器访问受当前部署站点安全边界保护。
               </div>
             </section>
           </div>
@@ -408,7 +435,7 @@ export function SettingsTab({
           auth: "demo_auth",
         });
         setPushEnabled(true);
-        setPushStatus("已完成 Web Push（push_register_web）订阅注册。");
+        setPushStatus("已开启审批通知提醒。");
         return;
       }
 
@@ -437,7 +464,7 @@ export function SettingsTab({
             auth: json.keys.auth,
           });
           setPushEnabled(true);
-          setPushStatus("已完成 VAPID Web Push 订阅注册（零明文泛型推送）。");
+          setPushStatus("已开启审批通知提醒（不含对话明文）。");
         }
       } catch (err) {
         setPushStatus(err instanceof Error ? err.message : "订阅 Web Push 失败。");

@@ -6,15 +6,20 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bosun_crypto::{b64u, ed25519_sign, from_b64u_fixed, genesis_hash, random_bytes, sha256};
+use bosun_crypto::{
+    account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash, random_bytes,
+    recovery_code_of, sha256,
+};
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
-    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, WorkStatus, WorkspaceMode,
-    build_meta, compare_read_position, create_device, device_from_secrets, empty_meta_cursor,
-    entry_hash, equal_meta_cursor, extend_meta_cursor, merge_meta, meta_envelope_digest,
-    open_frame, open_grant, open_meta, open_record, parse_frame_envelope, parse_meta_envelope,
-    parse_meta_stream_cursor, parse_record_envelope, verify_and_open_discovery,
+    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
+    WorkspaceMode, build_genesis_entry, build_grant, build_key_entry, build_meta,
+    committed_account_key, compare_read_position, create_device, device_from_secrets,
+    empty_meta_cursor, entry_hash, equal_meta_cursor, export_device, extend_meta_cursor,
+    import_device, join_request, merge_meta, meta_envelope_digest, open_frame, open_grant,
+    open_meta, open_record, parse_frame_envelope, parse_meta_envelope, parse_meta_stream_cursor,
+    parse_record_envelope, verify_and_open_discovery,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -25,12 +30,14 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::account_http::{AccountHttpClient, AccountHttpError};
+use crate::account_http::{AccountHttpClient, AccountHttpError, normalize_service_endpoints};
 use crate::artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
 };
 use crate::credentials::{
-    CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore,
+    CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
+    clear_recovery_sync, load_recovery_sync, load_self_devices, save_recovery_sync,
+    set_self_devices,
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
@@ -39,18 +46,20 @@ use crate::local_store::{
     ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
     StoredThread,
 };
+use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
 use crate::power;
 use crate::relay::{
     BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
     RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
-    open_signed_command,
+    open_signed_command, provision_staged_first_device_ws, recover_joined_device_ws,
+    verify_device_on_relay_ws,
 };
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, MachineView,
-    ModelOptionView, NoticeTone, PendingAttachment, PlanDecision, PlanDecisionForkView,
-    PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, RuntimeStatusView,
-    SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
-    ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView, PlanDecision,
+    PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView,
+    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageSnapshotView, visible_runtimes,
 };
 
@@ -222,11 +231,32 @@ pub enum ClientAction {
     ConnectLiveRelay {
         relay_url: String,
     },
+    SendEmailOtp {
+        service_url: String,
+        email: String,
+    },
     SignInEmailOtp {
         account_url: String,
         email: String,
         otp: String,
     },
+    RecoverAccountWithCode {
+        service_url: String,
+        account_id: String,
+        recovery_code: Zeroizing<String>,
+        email: Option<String>,
+    },
+    StartDevicePairing {
+        service_url: String,
+        account_id: String,
+        email: Option<String>,
+    },
+    CancelDevicePairing,
+    RespondDeviceJoin {
+        id: String,
+        approve: bool,
+    },
+    SignOut,
     StartLocalDaemon,
     SwitchToDemo,
     DismissToast {
@@ -425,6 +455,11 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("ConnectLiveRelay")
                 .field("relay_url", relay_url)
                 .finish(),
+            Self::SendEmailOtp { service_url, email } => f
+                .debug_struct("SendEmailOtp")
+                .field("service_url", service_url)
+                .field("email", email)
+                .finish(),
             Self::SignInEmailOtp {
                 account_url, email, ..
             } => f
@@ -433,6 +468,35 @@ impl std::fmt::Debug for ClientAction {
                 .field("email", email)
                 .field("otp", &"<redacted>")
                 .finish(),
+            Self::RecoverAccountWithCode {
+                service_url,
+                account_id,
+                email,
+                ..
+            } => f
+                .debug_struct("RecoverAccountWithCode")
+                .field("service_url", service_url)
+                .field("account_id", account_id)
+                .field("email", email)
+                .field("recovery_code", &"<redacted>")
+                .finish(),
+            Self::StartDevicePairing {
+                service_url,
+                account_id,
+                email,
+            } => f
+                .debug_struct("StartDevicePairing")
+                .field("service_url", service_url)
+                .field("account_id", account_id)
+                .field("email", email)
+                .finish(),
+            Self::CancelDevicePairing => f.write_str("CancelDevicePairing"),
+            Self::RespondDeviceJoin { id, approve } => f
+                .debug_struct("RespondDeviceJoin")
+                .field("id", id)
+                .field("approve", approve)
+                .finish(),
+            Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
             Self::DismissToast { toast_id } => f
@@ -453,7 +517,24 @@ pub enum ActionOutcome {
     ArtifactOpened(ArtifactSessionInfo),
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
-    SignedIn { account_id: String, email: String },
+    SignedIn {
+        account_id: String,
+        email: String,
+    },
+    EnrollmentRequired {
+        account_id: String,
+        email: String,
+        sponsor_online: bool,
+        sponsor_reachable: bool,
+        pair_v1: bool,
+        has_passphrase_vault: bool,
+    },
+    PairingStarted {
+        pairing_id: String,
+        sas: String,
+        expires_at_ms: u64,
+        auto_completing: bool,
+    },
 }
 
 /// Configuration for initializing a real live Bosun Desktop backend (`ClientEngine::new_live`).
@@ -473,8 +554,8 @@ impl Default for LiveEngineConfig {
         Self {
             data_dir: None,
             credentials: Arc::new(MemoryCredentialStore::new()),
-            relay_url: "wss://relay.bosun.dev/v0/ws".into(),
-            account_url: "https://account.bosun.dev".into(),
+            relay_url: "wss://relay.bosun.sh/ws".into(),
+            account_url: "https://relay.bosun.sh".into(),
             account_id: None,
             email: None,
             device_identity: None,
@@ -505,6 +586,21 @@ struct StoredAccountProfile {
     email: String,
     relay_url: String,
     account_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StagedFirstDeviceJournal {
+    v: u8,
+    relay_url: String,
+    login_identity: String,
+    account_id: String,
+    bound: bool,
+    genesis: Value,
+    device: StoredDevice,
+    commit_entry: Value,
+    local_grant: Value,
+    escrow_grant: Value,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -586,6 +682,19 @@ enum OutboundSyncAction {
     },
 }
 
+struct PendingAccountSession {
+    account_id: String,
+    email: String,
+    http_origin: String,
+    ws_url: String,
+    session_cookie: Zeroizing<String>,
+}
+
+struct ActivePairingJoin {
+    cancel_tx: Option<oneshot::Sender<()>>,
+    handle: JoinHandle<()>,
+}
+
 struct EngineData {
     mode: EngineMode,
     state: AppState,
@@ -662,6 +771,14 @@ struct EngineData {
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    /// Authenticated HTTP account session retained solely for completing pending device approval.
+    pending_account_session: Option<PendingAccountSession>,
+    /// Active outgoing secondary-device pairing task (Mac as Joiner).
+    active_pairing_join: Option<ActivePairingJoin>,
+    /// Active incoming device-approval decision responders (Mac as Sponsor).
+    pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
+    /// Deduplication set of rendezvous IDs already handled on this session.
+    seen_join_announcements: HashSet<String>,
     dev_token: Option<String>,
     relay_handle: Option<RelayHandle>,
     active_stream_tasks: HashMap<String, JoinHandle<()>>,
@@ -678,6 +795,7 @@ struct VerifiedThreadHeader {
 struct EngineInner {
     data: Mutex<EngineData>,
     store: Mutex<Option<LocalStore>>,
+    credentials: Arc<dyn CredentialStore>,
     artifact_host: ArtifactHost,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
@@ -741,11 +859,16 @@ impl ClientEngine {
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
+                pending_account_session: None,
+                active_pairing_join: None,
+                pending_join_responders: HashMap::new(),
+                seen_join_announcements: HashSet::new(),
                 dev_token: None,
                 relay_handle: None,
                 active_stream_tasks: HashMap::new(),
             }),
             store: Mutex::new(None),
+            credentials: Arc::new(MemoryCredentialStore::new()),
             artifact_host: ArtifactHost::new(),
             tx,
             watch_tx,
@@ -921,9 +1044,12 @@ impl ClientEngine {
                 .unwrap_or_else(|| config.account_url.clone())
         };
 
-        // 4. All account & device invariants passed — persist device keys (first init only) and
-        // account binding/profile without overwriting a different identity.
-        if config.data_dir.is_some() && stored_identity.is_none() {
+        // 4. All account & device invariants passed — persist device keys only when an enrolled
+        // account is actually bound (never pollute Keychain while signed out).
+        if config.data_dir.is_some()
+            && stored_identity.is_none()
+            && effective_account_id.is_some()
+        {
             config
                 .credentials
                 .set_bytes(&CredentialKey::DeviceSigning, &identity.sign_seed)?;
@@ -949,7 +1075,7 @@ impl ClientEngine {
                 device_id: identity.device.clone(),
                 email: effective_email
                     .clone()
-                    .unwrap_or_else(|| "local@bosun.dev".into()),
+                    .unwrap_or_else(|| "signed-in@bosun.sh".into()),
                 relay_url: effective_relay_url.clone(),
                 account_url: effective_account_url.clone(),
             };
@@ -978,7 +1104,7 @@ impl ClientEngine {
             (Some(account_id), None) => AuthState::SignedIn {
                 account_id,
                 device_id: identity.device.clone(),
-                email: "signed-in@bosun.dev".into(),
+                email: "signed-in@bosun.sh".into(),
             },
             _ if discovery.daemon_running => AuthState::LocalOnly,
             _ => AuthState::SignedOut,
@@ -1016,6 +1142,7 @@ impl ClientEngine {
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
+            pending_device_joins: vec![],
             toasts: vec![],
         };
 
@@ -1065,6 +1192,10 @@ impl ClientEngine {
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
+            pending_account_session: None,
+            active_pairing_join: None,
+            pending_join_responders: HashMap::new(),
+            seen_join_announcements: HashSet::new(),
             dev_token: config.dev_token,
             relay_handle: None,
             active_stream_tasks: HashMap::new(),
@@ -1087,6 +1218,7 @@ impl ClientEngine {
             inner: Arc::new(EngineInner {
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
+                credentials: config.credentials,
                 artifact_host: ArtifactHost::new(),
                 tx,
                 watch_tx,
@@ -1102,6 +1234,93 @@ impl ClientEngine {
             .unwrap_or_else(|e| e.into_inner())
             .state
             .clone()
+    }
+
+    /// Returns verified device roster items from the active account's verified `DeviceList`
+    /// (for truthful active/removed device display in Settings).
+    pub fn verified_devices(&self) -> Vec<Value> {
+        let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref list) = guard.device_list else {
+            return Vec::new();
+        };
+        let mut out: Vec<Value> = Vec::new();
+        let mut by_id: HashMap<String, usize> = HashMap::new();
+        for raw in list.entries() {
+            let Some(op) = raw.get("op").and_then(Value::as_str) else {
+                continue;
+            };
+            let at = raw.get("at").and_then(Value::as_u64).unwrap_or(0);
+            if op == "add" {
+                let Some(dev_id) = raw.get("device").and_then(Value::as_str) else {
+                    continue;
+                };
+                let role = raw.get("role").and_then(Value::as_str).unwrap_or("client");
+                let machine = guard.state.machines.iter().find(|m| m.id == dev_id);
+                let is_current = dev_id == guard.identity.device;
+                let security_code: Vec<String> = if let Some(info) = list.get(dev_id) {
+                    let mut combined = [0u8; 64];
+                    combined[..32].copy_from_slice(&info.sign);
+                    combined[32..].copy_from_slice(&info.box_pub);
+                    let digest = sha256(&combined);
+                    let hex: String = digest[..16]
+                        .iter()
+                        .map(|b| format!("{b:02X}"))
+                        .collect();
+                    (0..8)
+                        .map(|i| hex[i * 4..i * 4 + 4].to_owned())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let name = machine
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| {
+                        if is_current {
+                            "当前桌面设备".into()
+                        } else if role == "machine" {
+                            "运行机器".into()
+                        } else {
+                            "客户端设备".into()
+                        }
+                    });
+                let platform = machine
+                    .map(|m| m.platform.clone())
+                    .unwrap_or_else(|| {
+                        if is_current {
+                            "macOS".into()
+                        } else {
+                            "Client".into()
+                        }
+                    });
+                let online = machine
+                    .map(|m| m.online)
+                    .unwrap_or_else(|| {
+                        (is_current && matches!(guard.state.connection_state, ConnectionState::Connected))
+                            || guard.online_devices.contains(dev_id)
+                    });
+                let idx = out.len();
+                by_id.insert(dev_id.to_owned(), idx);
+                out.push(json!({
+                    "device": dev_id,
+                    "name": name,
+                    "role": role,
+                    "platform": platform,
+                    "addedAt": at,
+                    "current": is_current,
+                    "online": online,
+                    "securityCode": security_code,
+                }));
+            } else if op == "revoke" {
+                if let Some(dev_id) = raw.get("device").and_then(Value::as_str)
+                    && let Some(&idx) = by_id.get(dev_id)
+                    && let Some(obj) = out[idx].as_object_mut()
+                {
+                    obj.insert("revokedAt".into(), json!(at));
+                    obj.insert("online".into(), json!(false));
+                }
+            }
+        }
+        out
     }
 
     /// Returns a cloned map of all thread details (with synchronized summaries) for the
@@ -2826,73 +3045,15 @@ impl ClientEngine {
             }
 
             ClientAction::ConnectLiveRelay { relay_url } => {
-                let (account_id, identity, dev_token) = self.mutate(|d| {
-                    d.mode = EngineMode::Live;
-                    d.state.settings.relay_url = relay_url.clone();
-                    d.state.connection_state = ConnectionState::Connecting;
-                    if let Some(old) = d.relay_handle.take() {
-                        old.close();
-                    }
-                    let account_id = match &d.state.auth_state {
-                        AuthState::SignedIn { account_id, .. } => account_id.clone(),
-                        _ => "acc_local_0000000000000000000000".into(),
-                    };
-                    let account_changed = d
-                        .device_list
-                        .as_ref()
-                        .is_none_or(|l| l.account() != account_id);
-                    if account_changed {
-                        d.device_list = DeviceList::new(&account_id).ok();
-                        d.keyring = Some(Keyring::new(&account_id));
-                        d.local_device_revoked = false;
-                        d.devs_synced = false;
-                        d.last_devs_after = None;
-                        d.grant_cursor = 0;
-                        d.last_grants_after = None;
-                        d.last_discs_after = None;
-                        d.verified_grant_envelopes.clear();
-                        d.verified_disc_envelopes.clear();
-                        d.pending_dev_entries.clear();
-                        d.pending_grants.clear();
-                        d.pending_discoveries.clear();
-                        d.pending_records.clear();
-                        d.thread_record_heads.clear();
-                        d.thread_latest_incoming_pos.clear();
-                        d.thread_streams.clear();
-                        d.thread_meta_states.clear();
-                        d.thread_meta_cursors.clear();
-                        d.thread_meta_subs.clear();
-                        d.seen_meta_digests.clear();
-                        d.pending_outbound_meta.clear();
-                        d.latest_discovery_seq.clear();
-                    }
-                    d.subscribed_threads.clear();
-                    d.thread_meta_subs.clear();
-                    Ok((account_id, d.identity.clone(), d.dev_token.clone()))
-                })?;
-
-                let cfg = RelayClientConfig {
-                    relay_url,
-                    account_id,
-                    identity,
-                    mode: RelayAuthMode::Device,
-                    dev_token,
-                    backoff: BackoffSchedule::default(),
-                    handshake_timeout: Duration::from_secs(10),
-                };
-                let (handle, mut events) = RelayClient::spawn(cfg)?;
-                {
-                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.relay_handle = Some(handle);
-                }
-
-                let engine = self.clone();
-                tokio::spawn(async move {
-                    while let Some(ev) = events.recv().await {
-                        engine.handle_relay_event(ev);
-                    }
-                });
+                self.connect_live_relay_internal(relay_url)?;
                 Ok(ActionOutcome::RelayConnecting)
+            }
+
+            ClientAction::SendEmailOtp { service_url, email } => {
+                let (http_origin, _) = normalize_service_endpoints(&service_url)?;
+                let client = AccountHttpClient::new(&http_origin)?;
+                client.send_email_otp(email.trim()).await?;
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::SignInEmailOtp {
@@ -2900,33 +3061,645 @@ impl ClientEngine {
                 email,
                 otp,
             } => {
-                let client = AccountHttpClient::new(&account_url)?;
-                let session = client.verify_email_otp(&email, &otp).await?;
+                let (http_origin, ws_url) = normalize_service_endpoints(&account_url)?;
+                let client = AccountHttpClient::new(&http_origin)?;
+                let session = client.verify_email_otp(email.trim(), otp.trim()).await?;
                 let profile = client.get_account(&session.session_cookie).await?;
-                let account_id = profile
-                    .map(|p| p.account_id)
-                    .unwrap_or_else(|| format!("acc_{}", Uuid::new_v4().simple()));
+                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                let login_identity = session.email.trim().to_ascii_lowercase();
 
-                self.mutate(|d| {
-                    d.state.settings.account_url = account_url.clone();
-                    d.state.auth_state = AuthState::SignedIn {
-                        account_id: account_id.clone(),
-                        device_id: d.identity.device.clone(),
-                        email: session.email.clone(),
+                // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
+                let mut staged_journal: Option<StagedFirstDeviceJournal> =
+                    match self
+                        .inner
+                        .credentials
+                        .get_bytes(&CredentialKey::FirstDeviceEnrollment)?
+                    {
+                        Some(raw_bytes) => {
+                            let parsed = serde_json::from_slice::<StagedFirstDeviceJournal>(&raw_bytes)
+                                .ok()
+                                .filter(|j| {
+                                    j.v == 1
+                                        && j.relay_url == ws_url
+                                        && j.login_identity == login_identity
+                                });
+                            parsed
+                        }
+                        None => None,
                     };
-                    d.state.onboarding_completed = true;
-                    push_toast(
-                        &mut d.state,
-                        NoticeTone::Success,
-                        format!("Signed in as {}", session.email),
-                        None,
-                    );
-                    Ok(())
-                })?;
+
+                // If another device won the race with a different accountId, discard our unbound stale stage.
+                if let (Some(existing), Some(stage)) = (&profile, &staged_journal)
+                    && existing.account_id != stage.account_id
+                {
+                    let _ = self
+                        .inner
+                        .credentials
+                        .delete(&CredentialKey::FirstDeviceEnrollment);
+                    staged_journal = None;
+                }
+
+                let resume_matching_stage = staged_journal.as_ref().is_some_and(|stage| {
+                    profile.is_none()
+                        || profile
+                            .as_ref()
+                            .is_some_and(|existing| existing.account_id == stage.account_id)
+                });
+
+                let mut used_first_device_stage = false;
+                let (account_id, device, verified_entries) = if resume_matching_stage || profile.is_none() {
+                    used_first_device_stage = true;
+                    let mut stage = if let Some(existing_stage) = staged_journal {
+                        // Ensure durable recovery-sync code still exists before resuming.
+                        let has_recovery = load_recovery_sync(
+                            self.inner.credentials.as_ref(),
+                            &existing_stage.account_id,
+                        )?
+                        .is_some();
+                        if !has_recovery {
+                            let _ = client.sign_out(&session.session_cookie).await;
+                            return Err(EngineError::Credential(CredentialError::Unreadable));
+                        }
+                        existing_stage
+                    } else {
+                        // Brand-new fresh account: build & persist BOTH recovery-sync and resumable
+                        // first-device stage in protected credentials BEFORE any remote mutation.
+                        let mut entropy = random_bytes::<16>();
+                        let recovery_code = Zeroizing::new(
+                            recovery_code_of(&entropy, None)
+                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                        );
+                        let keys = account_from_entropy(&entropy, None)
+                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        entropy.fill(0);
+
+                        let device = create_device(DeviceRole::Client);
+                        let req = join_request(&device, &keys.account);
+                        let genesis = build_genesis_entry(&keys, &req, now_ms)
+                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        let mut secret = random_bytes::<32>();
+                        let committed = committed_account_key(&keys.account, "k1", secret)
+                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        secret.fill(0);
+                        let mut staged_list =
+                            DeviceList::verify(&keys.account, std::slice::from_ref(&genesis), None)
+                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        let commit_entry = build_key_entry(
+                            &staged_list,
+                            &device.device,
+                            &device.sign_seed,
+                            "k1",
+                            &committed.commit,
+                            now_ms,
+                        )
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        staged_list
+                            .append(&commit_entry)
+                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        let local_grant = build_grant(
+                            &committed,
+                            &device.device,
+                            &device.box_public,
+                            &device,
+                            &staged_list,
+                        )
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                        let rbox = staged_list.account_rbox().ok_or_else(|| {
+                            EngineError::InvalidInput("Missing account rbox in genesis".into())
+                        })?;
+                        let escrow_grant = build_grant(
+                            &committed,
+                            &keys.account,
+                            &rbox,
+                            &device,
+                            &staged_list,
+                        )
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+                        let next_stage = StagedFirstDeviceJournal {
+                            v: 1,
+                            relay_url: ws_url.clone(),
+                            login_identity: login_identity.clone(),
+                            account_id: keys.account.clone(),
+                            bound: false,
+                            genesis,
+                            device: export_device(&device),
+                            commit_entry,
+                            local_grant,
+                            escrow_grant,
+                        };
+                        let stage_bytes = Zeroizing::new(
+                            serde_json::to_vec(&next_stage)
+                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                        );
+
+                        // Fail closed BEFORE POST /v0/accounts if protected credential storage fails!
+                        if let Err(err) = save_recovery_sync(
+                            self.inner.credentials.as_ref(),
+                            &keys.account,
+                            recovery_code.as_str(),
+                        ) {
+                            let _ = client.sign_out(&session.session_cookie).await;
+                            return Err(EngineError::Credential(err));
+                        }
+                        if let Err(err) = self
+                            .inner
+                            .credentials
+                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &stage_bytes)
+                        {
+                            clear_recovery_sync(self.inner.credentials.as_ref(), &keys.account);
+                            let _ = client.sign_out(&session.session_cookie).await;
+                            return Err(EngineError::Credential(err));
+                        }
+                        next_stage
+                    };
+
+                    let device = import_device(&stage.device)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+                    if !stage.bound && profile.is_none() {
+                        let bound_account_id = client
+                            .bind_first_device(&session.session_cookie, &stage.genesis)
+                            .await?;
+                        if bound_account_id != stage.account_id {
+                            return Err(EngineError::InvalidInput(
+                                "Account service returned unexpected account ID".into(),
+                            ));
+                        }
+                        stage.bound = true;
+                        let updated_bytes = Zeroizing::new(
+                            serde_json::to_vec(&stage)
+                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                        );
+                        let _ = self
+                            .inner
+                            .credentials
+                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
+                    } else if !stage.bound && profile.is_some() {
+                        stage.bound = true;
+                        let updated_bytes = Zeroizing::new(
+                            serde_json::to_vec(&stage)
+                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                        );
+                        let _ = self
+                            .inner
+                            .credentials
+                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
+                    }
+
+                    let entries = provision_staged_first_device_ws(
+                        &ws_url,
+                        &stage.account_id,
+                        &device,
+                        &stage.genesis,
+                        &stage.commit_entry,
+                        &stage.local_grant,
+                        &stage.escrow_grant,
+                        now_ms,
+                    )
+                    .await?;
+                    (stage.account_id, device, entries)
+                } else {
+                    let existing = profile.expect("profile is Some in else branch");
+                    // 1. Reuse already-enrolled active device keys on this Mac if valid for this account.
+                    let existing_stored_device = {
+                        let s = self
+                            .inner
+                            .credentials
+                            .get_bytes(&CredentialKey::DeviceSigning)
+                            .ok()
+                            .flatten();
+                        let b = self
+                            .inner
+                            .credentials
+                            .get_bytes(&CredentialKey::DeviceEncryption)
+                            .ok()
+                            .flatten();
+                        match (s, b) {
+                            (Some(sign), Some(box_k)) => {
+                                let sign_arr: Option<[u8; 32]> = sign.as_slice().try_into().ok();
+                                let box_arr: Option<[u8; 32]> = box_k.as_slice().try_into().ok();
+                                match (sign_arr, box_arr) {
+                                    (Some(sa), Some(ba)) => {
+                                        Some(device_from_secrets(DeviceRole::Client, sa, ba))
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+
+                    let mut joined: Option<(DeviceIdentity, Vec<Value>)> = None;
+                    if let Some(dev) = existing_stored_device
+                        && verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev)
+                            .await
+                            .is_ok()
+                    {
+                        joined = Some((dev, Vec::new()));
+                    }
+
+                    // 2. Seamless re-login via OS Keychain / iCloud recovery-sync slot (zero recovery UI!).
+                    if joined.is_none()
+                        && let Ok(Some(synced_code)) =
+                            load_recovery_sync(self.inner.credentials.as_ref(), &existing.account_id)
+                    {
+                        let fresh_device = create_device(DeviceRole::Client);
+                        let prior_self = load_self_devices(
+                            self.inner.credentials.as_ref(),
+                            &ws_url,
+                            &existing.account_id,
+                        );
+                        add_self_device(
+                            self.inner.credentials.as_ref(),
+                            &ws_url,
+                            &existing.account_id,
+                            &fresh_device.device,
+                        );
+                        match recover_joined_device_ws(
+                            &ws_url,
+                            &existing.account_id,
+                            synced_code.as_str(),
+                            &fresh_device,
+                            &prior_self,
+                            now_ms,
+                        )
+                        .await
+                        {
+                            Ok(entries) => {
+                                joined = Some((fresh_device, entries));
+                            }
+                            Err(RelayError::Crypto(msg))
+                                if msg.contains("invalid_recovery")
+                                    || msg.contains("wrong_account") =>
+                            {
+                                clear_recovery_sync(
+                                    self.inner.credentials.as_ref(),
+                                    &existing.account_id,
+                                );
+                            }
+                            Err(err) => {
+                                let _ = client.sign_out(&session.session_cookie).await;
+                                return Err(EngineError::Relay(err));
+                            }
+                        }
+                    }
+
+                    let Some((dev, entries)) = joined else {
+                        // Cross-device or legacy recovery-only account without local keys or recovery sync:
+                        // preserve account & data — never silently reset! Retain the authenticated HTTP
+                        // session cookie so the user can request approval from an already-signed-in device.
+                        let old_session = {
+                            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.pending_account_session.replace(PendingAccountSession {
+                                account_id: existing.account_id.clone(),
+                                email: session.email.clone(),
+                                http_origin: http_origin.clone(),
+                                ws_url: ws_url.clone(),
+                                session_cookie: Zeroizing::new(session.session_cookie),
+                            })
+                        };
+                        if let Some(old) = old_session
+                            && let Ok(old_client) = AccountHttpClient::new(&old.http_origin)
+                        {
+                            let _ = old_client.sign_out(&old.session_cookie).await;
+                        }
+                        return Ok(ActionOutcome::EnrollmentRequired {
+                            account_id: existing.account_id,
+                            email: session.email,
+                            sponsor_online: existing.sponsor_online,
+                            sponsor_reachable: existing.sponsor_reachable,
+                            pair_v1: existing.pair_v1,
+                            has_passphrase_vault: existing.has_passphrase_vault,
+                        });
+                    };
+                    (existing.account_id, dev, entries)
+                };
+
+                let active_device_id = device.device.clone();
+                let _ = client.sign_out(&session.session_cookie).await;
+                {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pending_account_session = None;
+                    if let Some(mut old_join) = guard.active_pairing_join.take() {
+                        if let Some(cancel) = old_join.cancel_tx.take() {
+                            let _ = cancel.send(());
+                        }
+                        old_join.handle.abort();
+                    }
+                }
+                self.finalize_live_sign_in(
+                    &account_id,
+                    &session.email,
+                    &http_origin,
+                    &ws_url,
+                    device,
+                    &verified_entries,
+                )?;
+                // Record THIS installation's active client device ID (pruning any retired prior IDs).
+                let verified_list = DeviceList::verify(&account_id, &verified_entries, None).ok();
+                let mut next_self: Vec<String> = load_self_devices(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &account_id,
+                )
+                .into_iter()
+                .filter(|id| {
+                    id != &active_device_id
+                        && verified_list.as_ref().is_some_and(|l| l.is_active(id))
+                })
+                .collect();
+                next_self.push(active_device_id);
+                set_self_devices(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &account_id,
+                    &next_self,
+                );
+                if used_first_device_stage {
+                    // Only clear staged journal AFTER verified key publication, device key persistence,
+                    // and SQLCipher binding all succeeded.
+                    self.inner
+                        .credentials
+                        .delete(&CredentialKey::FirstDeviceEnrollment)?;
+                }
                 Ok(ActionOutcome::SignedIn {
                     account_id,
                     email: session.email,
                 })
+            }
+
+            ClientAction::RecoverAccountWithCode {
+                service_url,
+                account_id,
+                recovery_code,
+                email,
+            } => {
+                let (http_origin, ws_url) = normalize_service_endpoints(&service_url)?;
+                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                let fresh_device = create_device(DeviceRole::Client);
+                let trimmed_account = account_id.trim();
+                let prior_self = load_self_devices(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    trimmed_account,
+                );
+                add_self_device(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    trimmed_account,
+                    &fresh_device.device,
+                );
+                let entries = recover_joined_device_ws(
+                    &ws_url,
+                    trimmed_account,
+                    recovery_code.as_str().trim(),
+                    &fresh_device,
+                    &prior_self,
+                    now_ms,
+                )
+                .await?;
+                save_recovery_sync(
+                    self.inner.credentials.as_ref(),
+                    trimmed_account,
+                    recovery_code.as_str().trim(),
+                )?;
+                let active_device_id = fresh_device.device.clone();
+                let resolved_email = email
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "signed-in@bosun.sh".into());
+                let old_session = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mut old_join) = guard.active_pairing_join.take() {
+                        if let Some(cancel) = old_join.cancel_tx.take() {
+                            let _ = cancel.send(());
+                        }
+                        old_join.handle.abort();
+                    }
+                    guard.pending_account_session.take()
+                };
+                if let Some(old) = old_session
+                    && let Ok(old_client) = AccountHttpClient::new(&old.http_origin)
+                {
+                    let _ = old_client.sign_out(&old.session_cookie).await;
+                }
+                self.finalize_live_sign_in(
+                    trimmed_account,
+                    &resolved_email,
+                    &http_origin,
+                    &ws_url,
+                    fresh_device,
+                    &entries,
+                )?;
+                set_self_devices(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    trimmed_account,
+                    &[active_device_id],
+                );
+                Ok(ActionOutcome::SignedIn {
+                    account_id: trimmed_account.to_owned(),
+                    email: resolved_email,
+                })
+            }
+
+            ClientAction::StartDevicePairing {
+                service_url,
+                account_id,
+                email,
+            } => {
+                let (req_http_origin, req_ws_url) = normalize_service_endpoints(&service_url)?;
+                let trimmed_account = account_id.trim().to_owned();
+                let (http_origin, ws_url, session_cookie, resolved_email) = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(mut old_join) = guard.active_pairing_join.take() {
+                        if let Some(cancel) = old_join.cancel_tx.take() {
+                            let _ = cancel.send(());
+                        }
+                        old_join.handle.abort();
+                    }
+                    let Some(pending) = guard.pending_account_session.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "登录验证会话已失效，请重新验证邮箱验证码后再请求批准".into(),
+                        ));
+                    };
+                    if pending.account_id != trimmed_account
+                        || pending.http_origin != req_http_origin
+                        || pending.ws_url != req_ws_url
+                    {
+                        return Err(EngineError::InvalidInput(
+                            "账号或服务器地址已变更，请重新验证邮箱验证码".into(),
+                        ));
+                    }
+                    let mail = email
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| pending.email.clone());
+                    (
+                        pending.http_origin.clone(),
+                        pending.ws_url.clone(),
+                        pending.session_cookie.clone(),
+                        mail,
+                    )
+                };
+
+                let fresh_device = create_device(DeviceRole::Client);
+                let device_name = std::env::var("HOSTNAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| "Bosun Mac".to_owned());
+                let platform = if cfg!(target_os = "macos") {
+                    "macos"
+                } else {
+                    std::env::consts::OS
+                }
+                .to_owned();
+
+                let (sas_tx, sas_rx) = oneshot::channel();
+                let (cancel_tx, cancel_rx) = oneshot::channel();
+                let engine = self.clone();
+                let bg_http_origin = http_origin.clone();
+                let bg_ws_url = ws_url.clone();
+                let bg_account = trimmed_account.clone();
+                let bg_email = resolved_email.clone();
+                let bg_cookie = session_cookie.clone();
+                let bg_device = fresh_device.clone();
+
+                let handle = tokio::spawn(async move {
+                    let res = run_pair_joiner_ws(
+                        &bg_http_origin,
+                        &bg_ws_url,
+                        bg_cookie.as_str(),
+                        &bg_account,
+                        &bg_device,
+                        &device_name,
+                        &platform,
+                        sas_tx,
+                        cancel_rx,
+                    )
+                    .await;
+                    match res {
+                        Ok(verified_entries) => {
+                            let active_dev_id = bg_device.device.clone();
+                            let pending_cookie = {
+                                let mut guard =
+                                    engine.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.active_pairing_join = None;
+                                guard.pending_account_session.take()
+                            };
+                            if let Some(old) = pending_cookie
+                                && let Ok(c) = AccountHttpClient::new(&old.http_origin)
+                            {
+                                let _ = c.sign_out(&old.session_cookie).await;
+                            }
+                            if let Err(err) = engine.finalize_live_sign_in(
+                                &bg_account,
+                                &bg_email,
+                                &bg_http_origin,
+                                &bg_ws_url,
+                                bg_device,
+                                &verified_entries,
+                            ) {
+                                let _ = engine.mutate(|d| {
+                                    push_toast(
+                                        &mut d.state,
+                                        NoticeTone::Error,
+                                        "新设备初始化失败".into(),
+                                        Some(err.to_string()),
+                                    );
+                                    Ok(())
+                                });
+                                return;
+                            }
+                            add_self_device(
+                                engine.inner.credentials.as_ref(),
+                                &bg_ws_url,
+                                &bg_account,
+                                &active_dev_id,
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            let _ = engine.mutate(|d| {
+                                d.active_pairing_join = None;
+                                if !msg.contains("cancelled") {
+                                    let title = if msg.contains("declined") {
+                                        "已登录设备拒绝了此次登录请求"
+                                    } else if msg.contains("expired") {
+                                        "设备批准请求已过期，请重新发起"
+                                    } else {
+                                        "设备批准未完成"
+                                    };
+                                    push_toast(
+                                        &mut d.state,
+                                        NoticeTone::Error,
+                                        title.into(),
+                                        Some(msg.clone()),
+                                    );
+                                }
+                                Ok(())
+                            });
+                        }
+                    }
+                });
+
+                {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.active_pairing_join = Some(ActivePairingJoin {
+                        cancel_tx: Some(cancel_tx),
+                        handle,
+                    });
+                }
+
+                match sas_rx.await {
+                    Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
+                        pairing_id: prompt.pairing_id,
+                        sas: prompt.sas,
+                        expires_at_ms: prompt.expires_at_ms,
+                        auto_completing: prompt.auto_completing,
+                    }),
+                    Ok(Err(msg)) => {
+                        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active_pairing_join = None;
+                        Err(EngineError::InvalidInput(msg))
+                    }
+                    Err(_) => {
+                        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.active_pairing_join = None;
+                        Err(EngineError::InvalidInput(
+                            "未收到已登录设备响应，请确认另一台设备保持在线后重试".into(),
+                        ))
+                    }
+                }
+            }
+
+            ClientAction::CancelDevicePairing => {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(mut active) = guard.active_pairing_join.take() {
+                    if let Some(cancel) = active.cancel_tx.take() {
+                        let _ = cancel.send(());
+                    }
+                    active.handle.abort();
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::RespondDeviceJoin { id, approve } => {
+                let responder = self.mutate(|d| {
+                    d.state.pending_device_joins.retain(|j| j.id != id);
+                    Ok(d.pending_join_responders.remove(&id))
+                })?;
+                match responder {
+                    Some(tx) => {
+                        let _ = tx.send(approve);
+                        Ok(ActionOutcome::Ok)
+                    }
+                    None => Err(EngineError::RequestNotFound(id)),
+                }
+            }
+
+            ClientAction::SignOut => {
+                self.sign_out_live()?;
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::StartLocalDaemon => {
@@ -2961,6 +3734,321 @@ impl ClientEngine {
     }
 
     // ---- Ergonomic typed async helper methods for GPUI callers ----
+
+    fn connect_live_relay_internal(&self, relay_url: String) -> Result<(), EngineError> {
+        let (account_id, identity, dev_token) = self.mutate(|d| {
+            d.mode = EngineMode::Live;
+            d.state.settings.relay_url = relay_url.clone();
+            d.state.connection_state = ConnectionState::Connecting;
+            if let Some(old) = d.relay_handle.take() {
+                old.close();
+            }
+            let account_id = match &d.state.auth_state {
+                AuthState::SignedIn { account_id, .. } => account_id.clone(),
+                _ => "acc_local_0000000000000000000000".into(),
+            };
+            let account_changed = d
+                .device_list
+                .as_ref()
+                .is_none_or(|l| l.account() != account_id);
+            if account_changed {
+                d.device_list = DeviceList::new(&account_id).ok();
+                d.keyring = Some(Keyring::new(&account_id));
+                d.local_device_revoked = false;
+                d.devs_synced = false;
+                d.last_devs_after = None;
+                d.grant_cursor = 0;
+                d.last_grants_after = None;
+                d.last_discs_after = None;
+                d.verified_grant_envelopes.clear();
+                d.verified_disc_envelopes.clear();
+                d.pending_dev_entries.clear();
+                d.pending_grants.clear();
+                d.pending_discoveries.clear();
+                d.pending_records.clear();
+                d.thread_record_heads.clear();
+                d.thread_latest_incoming_pos.clear();
+                d.thread_streams.clear();
+                d.thread_meta_states.clear();
+                d.thread_meta_cursors.clear();
+                d.thread_meta_subs.clear();
+                d.seen_meta_digests.clear();
+                d.pending_outbound_meta.clear();
+                d.latest_discovery_seq.clear();
+            }
+            d.subscribed_threads.clear();
+            d.thread_meta_subs.clear();
+            Ok((account_id, d.identity.clone(), d.dev_token.clone()))
+        })?;
+
+        let cfg = RelayClientConfig {
+            relay_url,
+            account_id,
+            identity,
+            mode: RelayAuthMode::Device,
+            dev_token,
+            backoff: BackoffSchedule::default(),
+            handshake_timeout: Duration::from_secs(10),
+        };
+        let (handle, mut events) = RelayClient::spawn(cfg)?;
+        {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.relay_handle = Some(handle);
+        }
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                engine.handle_relay_event(ev);
+            }
+        });
+        Ok(())
+    }
+
+    fn finalize_live_sign_in(
+        &self,
+        account_id: &str,
+        email: &str,
+        account_url: &str,
+        relay_url: &str,
+        device: DeviceIdentity,
+        verified_entries: &[Value],
+    ) -> Result<(), EngineError> {
+        // Bind SQLCipher store BEFORE writing active device keys so an AccountMismatch never
+        // overwrites Keychain credentials for another account.
+        {
+            let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(store) = store_guard.as_mut() {
+                if !store.bind_account(account_id)? {
+                    let existing = store
+                        .get_setting(None, "projection-account-v0")?
+                        .and_then(|v| v.as_str().map(str::to_owned))
+                        .unwrap_or_else(|| "unknown".into());
+                    return Err(EngineError::AccountMismatch {
+                        existing,
+                        requested: account_id.to_owned(),
+                    });
+                }
+            }
+        }
+
+        self.inner
+            .credentials
+            .set_bytes(&CredentialKey::DeviceSigning, &device.sign_seed)?;
+        self.inner
+            .credentials
+            .set_bytes(&CredentialKey::DeviceEncryption, &device.box_secret)?;
+
+        {
+            let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(store) = store_guard.as_mut() {
+                let next_profile = StoredAccountProfile {
+                    account_id: account_id.to_owned(),
+                    device_id: device.device.clone(),
+                    email: email.to_owned(),
+                    relay_url: relay_url.to_owned(),
+                    account_url: account_url.to_owned(),
+                };
+                store.set_setting(
+                    None,
+                    SETTING_ACCOUNT_PROFILE,
+                    serde_json::to_value(&next_profile).unwrap_or(Value::Null),
+                )?;
+                if !verified_entries.is_empty() {
+                    let _ = store.set_setting(
+                        Some(account_id),
+                        SETTING_SYNC_DEVS,
+                        Value::Array(verified_entries.to_vec()),
+                    );
+                }
+            }
+        }
+
+        let verified_list = if !verified_entries.is_empty() {
+            DeviceList::verify(account_id, verified_entries, None).ok()
+        } else {
+            DeviceList::new(account_id).ok()
+        };
+
+        self.mutate(|d| {
+            for (_, h) in d.active_stream_tasks.drain() {
+                h.abort();
+            }
+            if let Some(old) = d.relay_handle.take() {
+                old.close();
+            }
+            d.mode = EngineMode::Live;
+            d.identity = device.clone();
+            d.hlc_clock = HlcClock::new(device.device.clone());
+            d.device_list = verified_list;
+            d.keyring = Some(Keyring::new(account_id));
+            d.local_device_revoked = false;
+            d.devs_synced = false;
+            d.last_devs_after = None;
+            d.grant_cursor = 0;
+            d.last_grants_after = None;
+            d.last_discs_after = None;
+            d.verified_grant_envelopes.clear();
+            d.verified_disc_envelopes.clear();
+            d.pending_dev_entries.clear();
+            d.pending_grants.clear();
+            d.pending_discoveries.clear();
+            d.pending_records.clear();
+            d.subscribed_threads.clear();
+            d.thread_meta_subs.clear();
+            d.state.settings.account_url = account_url.to_owned();
+            d.state.settings.relay_url = relay_url.to_owned();
+            d.state.auth_state = AuthState::SignedIn {
+                account_id: account_id.to_owned(),
+                device_id: device.device.clone(),
+                email: email.to_owned(),
+            };
+            d.state.onboarding_completed = true;
+            push_toast(
+                &mut d.state,
+                NoticeTone::Success,
+                format!("已登录 {email}"),
+                None,
+            );
+            Ok(())
+        })?;
+
+        self.connect_live_relay_internal(relay_url.to_owned())?;
+        Ok(())
+    }
+
+    fn sign_out_live(&self) -> Result<(), EngineError> {
+        let (previous_account, previous_device, previous_relay) = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            match &guard.state.auth_state {
+                AuthState::SignedIn {
+                    account_id,
+                    device_id,
+                    ..
+                } => (
+                    Some(account_id.clone()),
+                    Some(device_id.clone()),
+                    guard.state.settings.relay_url.clone(),
+                ),
+                _ => (None, None, guard.state.settings.relay_url.clone()),
+            }
+        };
+
+        // Record departing self-enrollment device ID locally (never iCloud-synced) BEFORE wiping
+        // active device keys, so re-login on this Mac cleanly revokes the stale self-device.
+        if let (Some(acc), Some(dev)) = (previous_account.as_deref(), previous_device.as_deref()) {
+            add_self_device(self.inner.credentials.as_ref(), &previous_relay, acc, dev);
+        }
+
+        // 1. Immediately tear down live network connections and in-memory session state FIRST so
+        // logout can never silently retain an active socket or workspace even if persistence fails.
+        self.mutate(|d| {
+            for (_, h) in d.active_stream_tasks.drain() {
+                h.abort();
+            }
+            if let Some(old) = d.relay_handle.take() {
+                old.close();
+            }
+            d.mode = EngineMode::Live;
+            d.identity = create_device(DeviceRole::Client);
+            d.hlc_clock = HlcClock::new(d.identity.device.clone());
+            d.device_list = None;
+            d.keyring = None;
+            d.local_device_revoked = false;
+            d.devs_synced = false;
+            d.last_devs_after = None;
+            d.grant_cursor = 0;
+            d.last_grants_after = None;
+            d.last_discs_after = None;
+            d.verified_grant_envelopes.clear();
+            d.verified_disc_envelopes.clear();
+            d.pending_dev_entries.clear();
+            d.pending_grants.clear();
+            d.pending_discoveries.clear();
+            d.pending_records.clear();
+            d.subscribed_threads.clear();
+            d.thread_record_heads.clear();
+            d.thread_latest_incoming_pos.clear();
+            d.thread_streams.clear();
+            d.thread_meta_states.clear();
+            d.thread_meta_cursors.clear();
+            d.thread_meta_subs.clear();
+            d.seen_meta_digests.clear();
+            d.pending_outbound_meta.clear();
+            d.online_devices.clear();
+            d.latest_discovery_seq.clear();
+            d.machine_permission_caps.clear();
+            d.machine_runtime_caps.clear();
+            d.machine_sign_pks.clear();
+            d.machine_box_pks.clear();
+            d.verified_thread_headers.clear();
+            d.pending_cmd_acks.clear();
+            d.pending_account_session = None;
+            if let Some(mut active) = d.active_pairing_join.take() {
+                if let Some(cancel) = active.cancel_tx.take() {
+                    let _ = cancel.send(());
+                }
+                active.handle.abort();
+            }
+            for (_, tx) in d.pending_join_responders.drain() {
+                let _ = tx.send(false);
+            }
+            d.seen_join_announcements.clear();
+            d.thread_details.clear();
+            d.artifact_blobs.clear();
+            d.state.auth_state = AuthState::SignedOut;
+            d.state.connection_state = ConnectionState::Disconnected;
+            d.state.onboarding_completed = false;
+            d.state.machines.clear();
+            d.state.projects.clear();
+            d.state.threads.clear();
+            d.state.attention.clear();
+            d.state.selected_thread_id = None;
+            d.state.active_thread = None;
+            d.state.subtasks.clear();
+            d.state.pending_device_joins.clear();
+            Ok(())
+        })?;
+
+        // 2. Delete active device keys & staged enrollment while preserving the separate
+        // `RecoverySync` slot for direct re-login. Propagate errors so logout never silently
+        // leaves active credentials on disk/Keychain.
+        self.inner.credentials.delete(&CredentialKey::DeviceSigning)?;
+        self.inner
+            .credentials
+            .delete(&CredentialKey::DeviceEncryption)?;
+        self.inner
+            .credentials
+            .delete(&CredentialKey::FirstDeviceEnrollment)?;
+
+        // Verify device signing/encryption keys are actually gone.
+        if self
+            .inner
+            .credentials
+            .get_bytes(&CredentialKey::DeviceSigning)?
+            .is_some()
+            || self
+                .inner
+                .credentials
+                .get_bytes(&CredentialKey::DeviceEncryption)?
+                .is_some()
+        {
+            return Err(EngineError::Credential(CredentialError::Unreadable));
+        }
+
+        // 3. Purge SQLCipher account profile & cached projections cleanly; fail loudly on DB error.
+        {
+            let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(store) = store_guard.as_mut() {
+                if let Some(ref acc) = previous_account {
+                    store.purge_account(acc, true, None)?;
+                } else {
+                    store.set_setting(None, SETTING_ACCOUNT_PROFILE, Value::Null)?;
+                }
+            }
+        }
+        Ok(())
+    }
 
     pub async fn select_thread(&self, thread_id: Option<String>) -> Result<(), EngineError> {
         self.dispatch(ClientAction::SelectThread { thread_id }).await?;
@@ -3830,6 +4918,91 @@ impl ClientEngine {
                             if sub.machine_id == device {
                                 sub.machine_online = online;
                             }
+                        }
+                    }
+                    RelayWireMessage::JoinAnnounce {
+                        rv,
+                        device,
+                        role,
+                        expires_at,
+                    } => {
+                        if role == "client"
+                            && d.mode == EngineMode::Live
+                            && !d.local_device_revoked
+                            && !d.seen_join_announcements.contains(&rv)
+                            && let Some(list) = d.device_list.as_ref()
+                            && list.head().is_some()
+                            && list.require_active(&d.identity.device, Some(DeviceRole::Client)).is_ok()
+                        {
+                            d.seen_join_announcements.insert(rv.clone());
+                            let ws_url = d.state.settings.relay_url.clone();
+                            let account_id = list.account().to_owned();
+                            let sponsor_device = d.identity.clone();
+                            let trusted_list = list.clone();
+                            let engine = self.clone();
+                            tokio::spawn(async move {
+                                let engine_prompt = engine.clone();
+                                let res = run_pair_sponsor_ws(
+                                    &ws_url,
+                                    &account_id,
+                                    &sponsor_device,
+                                    trusted_list,
+                                    &rv,
+                                    &device,
+                                    &role,
+                                    expires_at,
+                                    move |prompt| {
+                                        let (tx, rx) = oneshot::channel();
+                                        let _ = engine_prompt.mutate(|d| {
+                                            d.pending_join_responders.insert(prompt.id.clone(), tx);
+                                            d.state.pending_device_joins.retain(|j| j.id != prompt.id);
+                                            d.state.pending_device_joins.push(PendingDeviceJoinView {
+                                                id: prompt.id,
+                                                device: prompt.device,
+                                                role: prompt.role,
+                                                name: prompt.name,
+                                                platform: prompt.platform,
+                                                sas: prompt.sas,
+                                                expires_at_ms: prompt.expires_at_ms,
+                                            });
+                                            Ok(())
+                                        });
+                                        rx
+                                    },
+                                )
+                                .await;
+                                let _ = engine.mutate(|d| {
+                                    d.pending_join_responders.remove(&rv);
+                                    d.state.pending_device_joins.retain(|j| j.id != rv);
+                                    match res {
+                                        Ok(updated_entries) => {
+                                            apply_verified_dev_entries(
+                                                d,
+                                                updated_entries,
+                                                &engine.inner.store,
+                                            );
+                                            push_toast(
+                                                &mut d.state,
+                                                NoticeTone::Success,
+                                                "已批准新设备登录".into(),
+                                                None,
+                                            );
+                                        }
+                                        Err(err) => {
+                                            let msg = err.to_string();
+                                            if !msg.contains("declined") && !msg.contains("cancelled") {
+                                                push_toast(
+                                                    &mut d.state,
+                                                    NoticeTone::Warning,
+                                                    "新设备登录审批未完成".into(),
+                                                    Some(msg),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    Ok(())
+                                });
+                            });
                         }
                     }
                     RelayWireMessage::CmdAck { id, accepted, .. } => {

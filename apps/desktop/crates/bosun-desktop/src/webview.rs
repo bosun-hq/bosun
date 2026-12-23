@@ -7,11 +7,23 @@
 
 use gpui::Window;
 
+/// Standard native Edit menu actions forwarded through AppKit's responder chain to `WKWebView`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use std::ffi::{CStr, c_char, c_int, c_void};
     use std::sync::OnceLock;
 
+    use super::EditAction;
     use gpui::Window;
     use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
     use objc2::{msg_send, sel};
@@ -39,6 +51,126 @@ mod imp {
     const RTLD_GLOBAL: c_int = 0x8;
     const NS_VIEW_WIDTH_SIZABLE: usize = 1 << 1;
     const NS_VIEW_HEIGHT_SIZABLE: usize = 1 << 4;
+    const NS_EVENT_MODIFIER_FLAG_SHIFT: usize = 1 << 17;
+    const NS_EVENT_MODIFIER_FLAG_CONTROL: usize = 1 << 18;
+    const NS_EVENT_MODIFIER_FLAG_OPTION: usize = 1 << 19;
+    const NS_EVENT_MODIFIER_FLAG_COMMAND: usize = 1 << 20;
+    const NS_EVENT_MODIFIER_DEVICE_INDEPENDENT_MASK: usize = 0xffff_0000;
+
+    fn selector_for_edit(action: EditAction) -> Sel {
+        match action {
+            EditAction::Undo => sel!(undo:),
+            EditAction::Redo => sel!(redo:),
+            EditAction::Cut => sel!(cut:),
+            EditAction::Copy => sel!(copy:),
+            EditAction::Paste => sel!(paste:),
+            EditAction::SelectAll => sel!(selectAll:),
+        }
+    }
+
+    pub fn dispatch_edit_action(action: EditAction) -> bool {
+        unsafe {
+            let Some(app_cls) = AnyClass::get(c"NSApplication") else {
+                return false;
+            };
+            let shared_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+            if shared_app.is_null() {
+                return false;
+            }
+            let nil: *mut AnyObject = std::ptr::null_mut();
+            let handled: Bool = msg_send![
+                shared_app,
+                sendAction: selector_for_edit(action),
+                to: nil,
+                from: nil
+            ];
+            handled.as_bool()
+        }
+    }
+
+    fn bosun_webview_class() -> &'static AnyClass {
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let superclass = AnyClass::get(c"WKWebView").expect("WKWebView class available");
+            let mut builder = ClassBuilder::new(c"BosunWKWebView", superclass)
+                .expect("BosunWKWebView class name unique");
+            unsafe {
+                builder.add_method(
+                    sel!(performKeyEquivalent:),
+                    on_perform_key_equivalent
+                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject) -> Bool,
+                );
+            }
+            builder.register()
+        })
+    }
+
+    extern "C" fn on_perform_key_equivalent(
+        this: *mut AnyObject,
+        _cmd: Sel,
+        event: *mut AnyObject,
+    ) -> Bool {
+        unsafe {
+            if !event.is_null() {
+                let flags: usize = msg_send![event, modifierFlags];
+                let masked = flags & NS_EVENT_MODIFIER_DEVICE_INDEPENDENT_MASK;
+                let has_cmd = (masked & NS_EVENT_MODIFIER_FLAG_COMMAND) != 0;
+                let has_shift = (masked & NS_EVENT_MODIFIER_FLAG_SHIFT) != 0;
+                let has_ctrl_or_opt =
+                    (masked & (NS_EVENT_MODIFIER_FLAG_CONTROL | NS_EVENT_MODIFIER_FLAG_OPTION))
+                        != 0;
+                if has_cmd && !has_ctrl_or_opt {
+                    let chars: *mut AnyObject = msg_send![event, charactersIgnoringModifiers];
+                    if !chars.is_null() {
+                        let utf8: *const c_char = msg_send![chars, UTF8String];
+                        if !utf8.is_null() {
+                            let key = CStr::from_ptr(utf8).to_string_lossy();
+                            if !has_shift && key.eq_ignore_ascii_case("q") {
+                                if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+                                    let shared_app: *mut AnyObject =
+                                        msg_send![app_cls, sharedApplication];
+                                    if !shared_app.is_null() {
+                                        let nil: *mut AnyObject = std::ptr::null_mut();
+                                        let _: () = msg_send![shared_app, terminate: nil];
+                                        return Bool::YES;
+                                    }
+                                }
+                            }
+                            let edit_action = match (has_shift, key.to_ascii_lowercase().as_str()) {
+                                (false, "a") => Some(EditAction::SelectAll),
+                                (false, "c") => Some(EditAction::Copy),
+                                (false, "v") => Some(EditAction::Paste),
+                                (false, "x") => Some(EditAction::Cut),
+                                (false, "z") => Some(EditAction::Undo),
+                                (true, "z") => Some(EditAction::Redo),
+                                _ => None,
+                            };
+                            if let Some(action) = edit_action {
+                                if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+                                    let shared_app: *mut AnyObject =
+                                        msg_send![app_cls, sharedApplication];
+                                    if !shared_app.is_null() {
+                                        let nil: *mut AnyObject = std::ptr::null_mut();
+                                        let handled: Bool = msg_send![
+                                            shared_app,
+                                            sendAction: selector_for_edit(action),
+                                            to: nil,
+                                            from: this
+                                        ];
+                                        if handled.as_bool() {
+                                            return Bool::YES;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let superclass = AnyClass::get(c"WKWebView").expect("WKWebView class available");
+            msg_send![super(this, superclass), performKeyEquivalent: event]
+        }
+    }
 
     /// Ensures `WebKit.framework` is linked and loaded at runtime.
     pub fn ensure_webkit_loaded() -> bool {
@@ -92,6 +224,11 @@ mod imp {
                             *mut AnyObject,
                             *mut AnyObject,
                         ),
+                );
+                builder.add_method(
+                    sel!(webViewWebContentProcessDidTerminate:),
+                    on_web_content_terminated
+                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject),
                 );
             }
             builder.register()
@@ -150,8 +287,31 @@ mod imp {
                     let nil: *mut AnyObject = std::ptr::null_mut();
                     let _: () = msg_send![ns_window, performZoom: nil];
                 }
+                "quit" => {
+                    if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+                        let shared_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                        if !shared_app.is_null() {
+                            let nil: *mut AnyObject = std::ptr::null_mut();
+                            let _: () = msg_send![shared_app, terminate: nil];
+                        }
+                    }
+                }
                 _ => {}
             }
+        }
+    }
+
+    extern "C" fn on_web_content_terminated(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        webview: *mut AnyObject,
+    ) {
+        if webview.is_null() {
+            return;
+        }
+        unsafe {
+            eprintln!("Bosun Desktop WKWebView content process terminated; reloading cleanly");
+            let _: *mut AnyObject = msg_send![webview, reload];
         }
     }
 
@@ -200,8 +360,7 @@ mod imp {
 
             let wk_cfg_cls = AnyClass::get(c"WKWebViewConfiguration")
                 .ok_or_else(|| "WKWebViewConfiguration class unavailable".to_owned())?;
-            let wk_view_cls = AnyClass::get(c"WKWebView")
-                .ok_or_else(|| "WKWebView class unavailable".to_owned())?;
+            let wk_view_cls = bosun_webview_class();
 
             let ns_url_str = NSString::from_str(url);
             let ns_url = NSURL::URLWithString(&ns_url_str)
@@ -217,6 +376,14 @@ mod imp {
                 let cfg: *mut AnyObject = msg_send![cfg_alloc, init];
                 if cfg.is_null() {
                     return Err("failed to allocate WKWebViewConfiguration".to_owned());
+                }
+
+                // Explicitly attach persistent default website data store (non-ephemeral).
+                if let Some(data_store_cls) = AnyClass::get(c"WKWebsiteDataStore") {
+                    let default_store: *mut AnyObject = msg_send![data_store_cls, defaultDataStore];
+                    if !default_store.is_null() {
+                        let _: () = msg_send![cfg, setWebsiteDataStore: default_store];
+                    }
                 }
 
                 let delegate_cls = bridge_delegate_class();
@@ -345,9 +512,14 @@ mod imp {
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    use super::EditAction;
     use gpui::Window;
 
     pub fn ensure_webkit_loaded() -> bool {
+        false
+    }
+
+    pub fn dispatch_edit_action(_action: EditAction) -> bool {
         false
     }
 
@@ -364,7 +536,7 @@ mod imp {
     }
 }
 
-pub use imp::{DesktopWebView, ensure_webkit_loaded};
+pub use imp::{DesktopWebView, dispatch_edit_action, ensure_webkit_loaded};
 
 pub fn attach_desktop_webview(
     window: &mut Window,

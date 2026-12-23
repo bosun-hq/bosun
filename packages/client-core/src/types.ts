@@ -29,7 +29,7 @@ export type ConnectionState =
 
 export type WorkspaceMode = "worktree" | "main" | "scratch";
 
-export type UsageRange = "24h" | "7d" | "30d";
+export type UsageRange = "24h" | "7d" | "30d" | "90d";
 export type UsageChartStyle = "swimlanes" | "stacked" | "cumulative_matrix";
 export type UsageMetric = "cost" | "tokens";
 export type UsageViewTab = UsageMetric | "limits";
@@ -317,7 +317,7 @@ export interface PlanReviewItem {
   runtime: RuntimeLabel;
   title: string;
   steps: string[];
-  /** Optional decision forks shown only when genuine human input is needed (Magi-style). */
+  /** Optional decision forks shown only when explicit user choice is needed before execution. */
   decisions?: PlanDecisionFork[];
   /** Per-step runtime status once confirmed for continuous execution. */
   stepStates?: ("pending" | "running" | "done")[];
@@ -516,6 +516,15 @@ export interface QuotaLimitItem {
   balanceUsd?: number;
 }
 
+export interface UsageCapabilities {
+  ranges: readonly UsageRange[];
+  machineFilter: boolean;
+  tokenSplitAvailable: boolean;
+  cacheWriteAvailable: boolean;
+  cacheSavingsAvailable: boolean;
+  notes?: string[];
+}
+
 export interface UsageSnapshot {
   range: UsageRange;
   sessions: number;
@@ -526,6 +535,7 @@ export interface UsageSnapshot {
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];
+  capabilities?: UsageCapabilities;
 }
 
 export interface DeviceRosterItem {
@@ -538,6 +548,16 @@ export interface DeviceRosterItem {
   current: boolean;
   online?: boolean;
   securityCode: string[];
+}
+
+export interface PendingDeviceJoin {
+  id: string;
+  device: string;
+  role: "client" | "machine";
+  name: string;
+  platform: string;
+  sas: string;
+  expiresAt: number;
 }
 
 export interface CreateThreadInput {
@@ -555,12 +575,14 @@ export interface CreateThreadInput {
 
 export type DataEvent =
   | { type: "connection"; state: ConnectionState }
+  | { type: "auth_error"; code: string; message: string }
   | { type: "machines" }
   | { type: "threads" }
   | { type: "thread"; threadId: ThreadId }
   | { type: "subtasks" }
   | { type: "usage" }
-  | { type: "devices" };
+  | { type: "devices" }
+  | { type: "device_joins" };
 
 export interface BosunDataSource {
   readonly mode: "demo" | "live";
@@ -575,6 +597,8 @@ export interface BosunDataSource {
   subtasks(): SubtaskItem[];
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
   devices(): DeviceRosterItem[];
+  pendingDeviceJoins?(): PendingDeviceJoin[];
+  respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
   sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;

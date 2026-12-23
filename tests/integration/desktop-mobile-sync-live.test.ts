@@ -29,8 +29,12 @@ import {
   DesktopBridgeDataSource,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
+  MemoryRecoverySyncStore,
+  prepareAccountLocalStore,
   saveDeviceKeys,
+  WebAccountClient,
   WebLiveSession,
+  type FetchLike,
 } from "../../packages/client-core/src/index.ts";
 import { sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture.ts";
 import { startRelay } from "../../apps/account/src/server.ts";
@@ -1281,4 +1285,312 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
       bridgeServer.stop(true);
     }
   });
+
+  test("bilateral cross-client device approval across REAL Mac (bosun-desktop) and fresh Web in BOTH directions (Mac -> Web AND Web -> Mac)", async () => {
+    if (!existsSync(join(WEB_DIST_DIR, "index.html"))) {
+      const webBuild = Bun.spawnSync(["bun", "run", "--cwd", "apps/web", "build"], {
+        cwd: REPO_ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (webBuild.exitCode !== 0) {
+        throw new Error(`bun run --cwd apps/web build failed:\n${webBuild.stderr.toString()}`);
+      }
+    }
+    if (!existsSync(PROBE_BIN)) {
+      const cargoArgs = [
+        "build",
+        "--locked",
+        "--no-default-features",
+        "--manifest-path",
+        "apps/desktop/Cargo.toml",
+        "-p",
+        "bosun-desktop",
+        "--example",
+        "desktop_sync_probe",
+      ];
+      let build = Bun.spawnSync(["cargo", "--offline", ...cargoArgs], {
+        cwd: REPO_ROOT,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (build.exitCode !== 0 && process.env.CARGO_NET_OFFLINE !== "true") {
+        build = Bun.spawnSync(["cargo", ...cargoArgs], {
+          cwd: REPO_ROOT,
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+      }
+      if (build.exitCode !== 0) {
+        throw new Error(`cargo build desktop_sync_probe failed:\n${build.stderr.toString()}`);
+      }
+    }
+
+    const allocatePort = (): number => {
+      const p = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+      const port = p.port!;
+      void p.stop(true);
+      return port;
+    };
+
+    const createJarFetch = (origin: string): FetchLike => {
+      const cookies = new Map<string, string>();
+      return async (input, init = {}) => {
+        const headers = new Headers(init.headers);
+        headers.set("Origin", origin);
+        if (cookies.size > 0) {
+          headers.set("Cookie", [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; "));
+        }
+        const resp = await fetch(input, { ...init, headers });
+        for (const sc of resp.headers.getSetCookie()) {
+          const [first, ...attrs] = sc.split(";").map(s => s.trim());
+          if (!first) continue;
+          const idx = first.indexOf("=");
+          if (idx <= 0) continue;
+          const name = first.slice(0, idx).trim();
+          const val = first.slice(idx + 1).trim();
+          if (val === "" || attrs.some(a => a.toLowerCase() === "max-age=0")) cookies.delete(name);
+          else cookies.set(name, val);
+        }
+        return resp;
+      };
+    };
+
+    const bridgeFetchFor = (origin: string): FetchLike => (input, init = {}) => {
+      const headers = new Headers(init.headers);
+      headers.set("Origin", origin);
+      return fetch(input, { ...init, headers });
+    };
+
+    const port = allocatePort();
+    const httpOrigin = `http://127.0.0.1:${port}`;
+    const auth = testAccountAuth("open");
+    auth.options.origin = httpOrigin;
+    const relay = startRelay({
+      hostname: "127.0.0.1",
+      port,
+      dbPath: ":memory:",
+      accountAuth: auth.options,
+    });
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), "bosun-pair-bilateral-"));
+    try {
+      await relay.ready;
+      const wsUrl = `ws://127.0.0.1:${relay.port}/ws`;
+
+      // =========================================================================
+      // DIRECTION 1: Packaged Mac (Rust ClientEngine Sponsor) -> Fresh Web Joiner
+      // =========================================================================
+      const mac1Dir = join(tmpRoot, "mac1");
+      const mac1CredKey = join(tmpRoot, "mac1.cred.key");
+      writeFileSync(mac1CredKey, new Uint8Array(32).fill(0x55));
+      chmodSync(mac1CredKey, 0o600);
+      const mac1Probe = await spawnDesktopProbe([
+        "--relay",
+        wsUrl,
+        "--data-dir",
+        mac1Dir,
+        "--credential-key-file",
+        mac1CredKey,
+        "--web-dist",
+        WEB_DIST_DIR,
+      ]);
+      const mac1Bridge = new DesktopBridgeDataSource(
+        { baseUrl: mac1Probe.ready.webHostUrl, token: mac1Probe.token, client: "bosun-desktop" },
+        (await mac1Probe.getState()) as any,
+        { fetchImpl: bridgeFetchFor(mac1Probe.ready.webHostUrl) },
+      );
+      mac1Bridge.startEvents();
+
+      try {
+        expect(mac1Bridge.authStateKind()).toBe("signed_out");
+        const email1 = "mac-to-web@example.test";
+        await mac1Bridge.sendDesktopEmailOtp(httpOrigin, email1);
+        const otpMac1 = auth.sent.get(email1);
+        expect(typeof otpMac1).toBe("string");
+        const macSignIn = await mac1Bridge.signInDesktopEmailOtp(httpOrigin, email1, otpMac1!);
+        expect(macSignIn.kind).toBe("signedIn");
+        if (macSignIn.kind !== "signedIn") throw new Error("expected mac signedIn");
+        const account1 = macSignIn.accountId;
+
+        await waitFor(() => (mac1Bridge.connection() === "connected" ? true : null), 10_000);
+        await waitFor(() => (mac1Bridge.devices().some(d => d.current && d.online === true) ? true : null), 10_000);
+        const mac1DeviceId = mac1Bridge.deviceId!;
+
+        // Fresh Web browser verifies Email OTP on the same account -> sees online Mac sponsor!
+        const webClient1 = new WebAccountClient({
+          relayUrl: wsUrl,
+          allowInsecureLoopback: true,
+          fetchImpl: createJarFetch(httpOrigin),
+        });
+        await webClient1.sendEmailOtp(email1);
+        const webLookup1 = await webClient1.verifyEmailOtp(email1, auth.sent.get(email1)!);
+        expect(webLookup1.accountId).toBe(account1);
+        expect(webLookup1.sponsorOnline).toBe(true);
+
+        // Decline first attempt on Mac -> Web rejects cleanly without enrolling.
+        const webDeclineHandle = await webClient1.startSecondaryPairing({
+          accountId: account1,
+          deviceName: "Safari MacBook",
+          platform: "web",
+        });
+        expect(webDeclineHandle.autoCompleting).toBe(true);
+        const macPromptDecline = await waitFor(() => mac1Bridge.pendingDeviceJoins()[0], 10_000);
+        expect(macPromptDecline.device).toBe(webDeclineHandle.device.device);
+        expect(macPromptDecline.sas).toBe(webDeclineHandle.sas);
+        await mac1Bridge.respondDeviceJoin(macPromptDecline.id, false);
+        await expect(webDeclineHandle.waitForCompletion()).rejects.toThrow();
+        await waitFor(() => (mac1Bridge.pendingDeviceJoins().length === 0 ? true : null), 5_000);
+
+        // Approve second attempt on Mac -> Web completes automatically & verifies active account key grant!
+        const webApproveHandle = await webClient1.startSecondaryPairing({
+          accountId: account1,
+          deviceName: "Safari MacBook",
+          platform: "web",
+        });
+        expect(webApproveHandle.autoCompleting).toBe(true);
+        const macPromptApprove = await waitFor(() => mac1Bridge.pendingDeviceJoins()[0], 10_000);
+        expect(macPromptApprove.device).toBe(webApproveHandle.device.device);
+        expect(macPromptApprove.name).toBe("Safari MacBook");
+        expect(macPromptApprove.sas).toBe(webApproveHandle.sas);
+        await mac1Bridge.respondDeviceJoin(macPromptApprove.id, true);
+
+        const webPairResult = await webApproveHandle.waitForCompletion();
+        expect(webPairResult.account).toBe(account1);
+        expect(webPairResult.list.isActive(webApproveHandle.device.device)).toBe(true);
+
+        // Newly approved Web opens live session and verifies BOTH devices are active & online!
+        const webKeys1 = new MemoryDeviceKeyStore();
+        const webStore1 = new MemoryLocalStore();
+        await saveDeviceKeys(webKeys1, webApproveHandle.device);
+        await prepareAccountLocalStore(webStore1, account1);
+        const webLive1 = new WebLiveSession({
+          relayUrl: wsUrl,
+          accountId: account1,
+          keyStore: webKeys1,
+          localStore: webStore1,
+          allowInsecureLoopback: true,
+          requireExistingKeys: true,
+          initialDeviceEntries: webPairResult.list.entries,
+        });
+        try {
+          await webLive1.start();
+          await webLive1.waitForAuth(10_000);
+          expect(webLive1.devices().find(d => d.current)?.online).toBe(true);
+          expect(webLive1.devices().filter(d => d.revokedAt === undefined).map(d => d.device).sort()).toEqual(
+            [mac1DeviceId, webApproveHandle.device.device].sort(),
+          );
+        } finally {
+          webLive1.close();
+        }
+      } finally {
+        mac1Bridge.close();
+        await mac1Probe.quit();
+      }
+
+      // =========================================================================
+      // DIRECTION 2: Web (WebLiveSession Sponsor) -> Fresh Packaged Mac Joiner
+      // =========================================================================
+      const email2 = "web-to-mac@example.test";
+      const webKeys2 = new MemoryDeviceKeyStore();
+      const webRecoverySync2 = new MemoryRecoverySyncStore();
+      const webStore2 = new MemoryLocalStore();
+      const webClient2 = new WebAccountClient({
+        relayUrl: wsUrl,
+        allowInsecureLoopback: true,
+        fetchImpl: createJarFetch(httpOrigin),
+      });
+      await webClient2.sendEmailOtp(email2);
+      const webLookup2 = await webClient2.verifyEmailOtp(email2, auth.sent.get(email2)!);
+      expect(webLookup2.accountId).toBeNull();
+      const enrolledWeb2 = await webClient2.completeFirstDeviceDirectly({
+        recoverySync: webRecoverySync2,
+        loginIdentity: email2,
+        expectedAccountId: null,
+        onDeviceReady: async dev => {
+          await webKeys2.clear();
+          await saveDeviceKeys(webKeys2, dev);
+        },
+      });
+      const account2 = enrolledWeb2.accountId;
+      await prepareAccountLocalStore(webStore2, account2);
+      const webSponsor2 = new WebLiveSession({
+        relayUrl: wsUrl,
+        accountId: account2,
+        keyStore: webKeys2,
+        localStore: webStore2,
+        allowInsecureLoopback: true,
+        requireExistingKeys: true,
+        initialDeviceEntries: enrolledWeb2.list.entries,
+      });
+
+      const mac2Dir = join(tmpRoot, "mac2");
+      const mac2CredKey = join(tmpRoot, "mac2.cred.key");
+      writeFileSync(mac2CredKey, new Uint8Array(32).fill(0x66));
+      chmodSync(mac2CredKey, 0o600);
+      const mac2Probe = await spawnDesktopProbe([
+        "--relay",
+        wsUrl,
+        "--data-dir",
+        mac2Dir,
+        "--credential-key-file",
+        mac2CredKey,
+        "--web-dist",
+        WEB_DIST_DIR,
+      ]);
+      const mac2Bridge = new DesktopBridgeDataSource(
+        { baseUrl: mac2Probe.ready.webHostUrl, token: mac2Probe.token, client: "bosun-desktop" },
+        (await mac2Probe.getState()) as any,
+        { fetchImpl: bridgeFetchFor(mac2Probe.ready.webHostUrl) },
+      );
+      mac2Bridge.startEvents();
+
+      try {
+        await webSponsor2.start();
+        await webSponsor2.waitForAuth(10_000);
+        expect(webSponsor2.devices().find(d => d.current)?.online).toBe(true);
+
+        // Fresh Mac signs in with Email OTP for the existing Web-created account -> EnrollmentRequired!
+        await mac2Bridge.sendDesktopEmailOtp(httpOrigin, email2);
+        const otpMac2 = auth.sent.get(email2);
+        expect(typeof otpMac2).toBe("string");
+        const macOutcome2 = await mac2Bridge.signInDesktopEmailOtp(httpOrigin, email2, otpMac2!);
+        expect(macOutcome2.kind).toBe("enrollmentRequired");
+        if (macOutcome2.kind !== "enrollmentRequired") throw new Error("expected enrollmentRequired on fresh Mac");
+        expect(macOutcome2.accountId).toBe(account2);
+        expect(macOutcome2.sponsorOnline).toBe(true);
+
+        // Fresh Mac requests approval from online Web sponsor -> exact matching 6-digit SAS!
+        const macPairing = await mac2Bridge.startDesktopPairing(httpOrigin, account2, email2);
+        expect(macPairing.autoCompleting).toBe(true);
+        expect(macPairing.sas).toMatch(/^\d{6}$/);
+
+        const webPrompt = await waitFor(() => webSponsor2.pendingDeviceJoins()[0], 10_000);
+        expect(webPrompt.sas).toBe(macPairing.sas);
+
+        // Online Web sponsor approves Mac -> Mac finishes automatically, binds account & connects live!
+        await webSponsor2.respondDeviceJoin(webPrompt.id, true);
+        await waitFor(
+          () => (mac2Bridge.authStateKind() === "signed_in" && mac2Bridge.connection() === "connected" ? true : null),
+          15_000,
+        );
+        expect(mac2Bridge.accountId).toBe(account2);
+        await waitFor(() => {
+          const active = mac2Bridge.devices().filter(d => d.revokedAt === undefined);
+          return active.length === 2 ? active : null;
+        }, 10_000);
+        expect(mac2Bridge.devices().find(d => d.current)?.online).toBe(true);
+        expect(mac2Bridge.devices().map(d => d.device).sort()).toEqual(
+          [enrolledWeb2.device.device, mac2Bridge.deviceId!].sort(),
+        );
+      } finally {
+        mac2Bridge.close();
+        await mac2Probe.quit();
+        webSponsor2.close();
+      }
+    } finally {
+      await relay.stop();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

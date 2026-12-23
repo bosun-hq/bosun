@@ -676,6 +676,18 @@ pub struct SearchHit {
     pub ts_ms: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingDeviceJoinView {
+    pub id: String,
+    pub device: String,
+    pub role: String,
+    pub name: String,
+    pub platform: String,
+    pub sas: String,
+    pub expires_at_ms: u64,
+}
+
 /// Top-level immutable snapshot of the Bosun Desktop client state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -695,6 +707,8 @@ pub struct AppState {
     pub usage: UsageSnapshotView,
     pub settings: SettingsView,
     pub toasts: Vec<ToastMessage>,
+    #[serde(default)]
+    pub pending_device_joins: Vec<PendingDeviceJoinView>,
 }
 
 impl AppState {

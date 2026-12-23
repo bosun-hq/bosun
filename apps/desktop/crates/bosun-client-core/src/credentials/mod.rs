@@ -31,8 +31,15 @@ pub enum CredentialKey {
     RemovalJournal(String),
     RecoveryRotationJournal(String),
     PendingEnrollment(String),
-    /// Cross-device synced account recovery code (Apple iCloud Keychain only).
+    /// Cross-device synced account recovery code (Apple iCloud Keychain when entitled).
     RecoverySync(String),
+    /// Non-synchronizable local OS Keychain fallback for seamless same-device re-login when
+    /// iCloud Data Protection Keychain is unavailable (e.g. ad-hoc/local RC builds).
+    LocalRecoverySync(String),
+    /// Non-synchronizable local tracker of THIS machine's own prior client device IDs for an
+    /// `(relay, account)` pair, used to cleanly revoke stale self-enrollments on re-login without
+    /// ever touching other devices.
+    SelfDevices(String),
     /// Signed-out local-mode client keys, isolated from cloud enrollment credentials.
     LocalModeDevice(String),
     WebsitePublish(String),
@@ -60,6 +67,16 @@ impl CredentialKey {
                 "dev.bosun.recovery-sync",
                 "dev.bosun.dev.recovery-sync",
                 "dev.bosun.staging.recovery-sync",
+            ),
+            Self::LocalRecoverySync(_) => (
+                "dev.bosun.recovery-local",
+                "dev.bosun.dev.recovery-local",
+                "dev.bosun.staging.recovery-local",
+            ),
+            Self::SelfDevices(_) => (
+                "dev.bosun.self-devices",
+                "dev.bosun.dev.self-devices",
+                "dev.bosun.staging.self-devices",
             ),
             Self::LocalModeDevice(_) => (
                 "dev.bosun.local-device-keys",
@@ -102,6 +119,8 @@ impl CredentialKey {
             | Self::RecoveryRotationJournal(k)
             | Self::PendingEnrollment(k)
             | Self::RecoverySync(k)
+            | Self::LocalRecoverySync(k)
+            | Self::SelfDevices(k)
             | Self::LocalModeDevice(k)
             | Self::WebsitePublish(k) => k.as_str(),
             Self::Notification => "notification-key",
@@ -263,6 +282,129 @@ impl CredentialStore for OsCredentialStore {
             let _ = key;
             Err(CredentialError::UnsupportedPlatform)
         }
+    }
+}
+
+/// Saves a client-side recovery code in the dedicated recovery-sync credential slot,
+/// preferring iCloud-synced `RecoverySync` and falling back to local Keychain `LocalRecoverySync`
+/// when Data Protection Keychain is unavailable (never logs the code).
+pub fn save_recovery_sync(
+    creds: &dyn CredentialStore,
+    account_id: &str,
+    recovery_code: &str,
+) -> Result<(), CredentialError> {
+    let slot = format!("recovery-sync-v1:{account_id}");
+    match creds.set_bytes(&CredentialKey::RecoverySync(slot.clone()), recovery_code.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(CredentialError::Unavailable | CredentialError::UnsupportedPlatform) => {
+            creds.set_bytes(&CredentialKey::LocalRecoverySync(slot), recovery_code.as_bytes())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Reads a previously saved client-side recovery code for seamless re-login on the same account.
+pub fn load_recovery_sync(
+    creds: &dyn CredentialStore,
+    account_id: &str,
+) -> Result<Option<Zeroizing<String>>, CredentialError> {
+    let slot = format!("recovery-sync-v1:{account_id}");
+    let synced = match creds.get_bytes(&CredentialKey::RecoverySync(slot.clone())) {
+        Ok(Some(bytes)) => Some(bytes),
+        Ok(None) | Err(CredentialError::Unavailable | CredentialError::UnsupportedPlatform) => None,
+        Err(err) => return Err(err),
+    };
+    let bytes = match synced {
+        Some(b) => Some(b),
+        None => creds.get_bytes(&CredentialKey::LocalRecoverySync(slot))?,
+    };
+    match bytes {
+        Some(raw) => {
+            let text = String::from_utf8(raw.to_vec()).map_err(|_| CredentialError::Unreadable)?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(Zeroizing::new(trimmed.to_owned())))
+            }
+        }
+        None => Ok(None),
+    }
+}
+
+/// Clears any stale client-side recovery-sync code for `account_id`.
+pub fn clear_recovery_sync(creds: &dyn CredentialStore, account_id: &str) {
+    let slot = format!("recovery-sync-v1:{account_id}");
+    let _ = creds.delete(&CredentialKey::RecoverySync(slot.clone()));
+    let _ = creds.delete(&CredentialKey::LocalRecoverySync(slot));
+}
+
+fn self_devices_slot(relay_url: &str, account_id: &str) -> String {
+    let mut input = Vec::new();
+    input.extend_from_slice(b"bosun/self-devices/v1\0");
+    input.extend_from_slice(relay_url.trim().as_bytes());
+    input.push(0);
+    input.extend_from_slice(account_id.trim().as_bytes());
+    format!("self-devices-v1:{}", bosun_crypto::b64u(&bosun_crypto::sha256(&input)))
+}
+
+/// Loads device IDs previously enrolled by THIS local installation for `(relay_url, account_id)`.
+pub fn load_self_devices(
+    creds: &dyn CredentialStore,
+    relay_url: &str,
+    account_id: &str,
+) -> Vec<String> {
+    let slot = self_devices_slot(relay_url, account_id);
+    let Ok(Some(bytes)) = creds.get_bytes(&CredentialKey::SelfDevices(slot)) else {
+        return Vec::new();
+    };
+    let Ok(ids) = serde_json::from_slice::<Vec<String>>(&bytes) else {
+        return Vec::new();
+    };
+    let mut unique = Vec::new();
+    for id in ids {
+        if bosun_crypto::is_device_id(&id) && !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    unique
+}
+
+/// Replaces the tracked local self-device IDs for `(relay_url, account_id)`.
+pub fn set_self_devices(
+    creds: &dyn CredentialStore,
+    relay_url: &str,
+    account_id: &str,
+    device_ids: &[String],
+) {
+    let slot = self_devices_slot(relay_url, account_id);
+    let mut unique = Vec::new();
+    for id in device_ids {
+        if bosun_crypto::is_device_id(id) && !unique.contains(id) {
+            unique.push(id.clone());
+        }
+    }
+    if unique.is_empty() {
+        let _ = creds.delete(&CredentialKey::SelfDevices(slot));
+    } else if let Ok(bytes) = serde_json::to_vec(&unique) {
+        let _ = creds.set_bytes(&CredentialKey::SelfDevices(slot), &bytes);
+    }
+}
+
+/// Appends `device_id` to THIS local installation's tracked self-device IDs for `(relay_url, account_id)`.
+pub fn add_self_device(
+    creds: &dyn CredentialStore,
+    relay_url: &str,
+    account_id: &str,
+    device_id: &str,
+) {
+    if !bosun_crypto::is_device_id(device_id) || !bosun_crypto::is_account_id(account_id) {
+        return;
+    }
+    let mut ids = load_self_devices(creds, relay_url, account_id);
+    if !ids.iter().any(|id| id == device_id) {
+        ids.push(device_id.to_owned());
+        set_self_devices(creds, relay_url, account_id, &ids);
     }
 }
 

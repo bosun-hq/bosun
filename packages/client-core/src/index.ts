@@ -7,6 +7,7 @@ export * from "./models/paste.ts";
 export * from "./web-device-keys.ts";
 export * from "./indexeddb-local-store.ts";
 export * from "./web-account.ts";
+export * from "./web-session-auth.ts";
 export * from "./live-session.ts";
 export * from "./demo.ts";
 export * from "./desktop-bridge.ts";

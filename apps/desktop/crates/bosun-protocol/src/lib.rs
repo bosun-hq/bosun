@@ -24,12 +24,12 @@ pub use identity::{
     commit_thread_key, committed_account_key, create_device, create_local_identity_bundle,
     device_from_secrets, empty_meta_cursor, entry_hash, equal_meta_cursor, export_device,
     extend_meta_cursor, import_device, join_request, local_project_add_challenge,
-    local_project_add_proof, meta_envelope_digest, open_grant, open_local_project_add_proof,
-    parse_account_setting_envelope, parse_checkpoint, parse_device_entry, parse_grant,
-    parse_meta_stream_cursor, parse_thread_deleted, require_account_settings_write_key,
-    sign_thread_deleted, valid_recovery_box_key, verify_account_setting_envelope, verify_grant,
-    verify_join_request, verify_key_authority, verify_local_project_add_challenge,
-    verify_thread_deleted_envelope,
+    local_project_add_proof, meta_envelope_digest, open_escrow_grant, open_grant,
+    open_local_project_add_proof, parse_account_setting_envelope, parse_checkpoint,
+    parse_device_entry, parse_grant, parse_meta_stream_cursor, parse_thread_deleted,
+    require_account_settings_write_key, sign_thread_deleted, valid_recovery_box_key,
+    verify_account_setting_envelope, verify_grant, verify_join_request, verify_key_authority,
+    verify_local_project_add_challenge, verify_recovery_keys, verify_thread_deleted_envelope,
 };
 pub use types::{
     AgyBuildState, ArtifactKind, Checkpoint, CommandEnvelope, CommandHeader, DiscoveryEnvelope,

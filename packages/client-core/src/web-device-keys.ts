@@ -12,6 +12,22 @@ export interface DeviceKeyStore {
   clear?(): Promise<void>;
 }
 
+/**
+ * Separate encrypted store for client-side automatic re-login recovery sync slots
+ * (`recovery-sync-v1:<accountId>`). Strictly isolated from `DeviceKeyStore` so explicit
+ * sign-out clears active device signing keys without erasing seamless re-login capability.
+ */
+export interface RecoverySyncKeyStore {
+  get(slot: string): Promise<string | null>;
+  set(slot: string, value: string): Promise<void>;
+  delete(slot: string): Promise<void>;
+  clear?(): Promise<void>;
+}
+
+export function recoverySyncSlotFor(accountId: string): string {
+  return `recovery-sync-v1:${accountId}`;
+}
+
 interface WrappedSlotRecord {
   v: 1;
   iv: Uint8Array;
@@ -19,12 +35,13 @@ interface WrappedSlotRecord {
 }
 
 const DB_NAME = "bosun-web-keys-v1";
+const RECOVERY_SYNC_DB_NAME = "bosun-web-recovery-sync-v1";
 const DB_VERSION = 1;
 const STORE_WRAP = "wrapping";
 const STORE_SLOTS = "slots";
 const WRAP_KEY_ID = "aes-gcm-wrap-v1";
 
-function slotAad(slot: KeySlot): Uint8Array<ArrayBuffer> {
+function slotAad(slot: string): Uint8Array<ArrayBuffer> {
   const bytes = new TextEncoder().encode(`bosun.web.keywrap.v1:${slot}`);
   const out = new Uint8Array(new ArrayBuffer(bytes.byteLength));
   out.set(bytes);
@@ -107,7 +124,7 @@ async function generateWrappingKey(): Promise<CryptoKey> {
   );
 }
 
-async function wrapSecret(key: CryptoKey, slot: KeySlot, plaintext: string): Promise<WrappedSlotRecord> {
+async function wrapSecret(key: CryptoKey, slot: string, plaintext: string): Promise<WrappedSlotRecord> {
   const iv = new Uint8Array(new ArrayBuffer(12));
   crypto.getRandomValues(iv);
   const data = toArrayBufferView(new TextEncoder().encode(plaintext));
@@ -120,7 +137,7 @@ async function wrapSecret(key: CryptoKey, slot: KeySlot, plaintext: string): Pro
   return { v: 1, iv, ct: new Uint8Array(encrypted) };
 }
 
-async function unwrapSecret(key: CryptoKey, slot: KeySlot, record: WrappedSlotRecord): Promise<string> {
+async function unwrapSecret(key: CryptoKey, slot: string, record: WrappedSlotRecord): Promise<string> {
   const decrypted = await crypto.subtle.decrypt(
     { name: "AES-GCM", iv: toArrayBufferView(record.iv), additionalData: slotAad(slot) },
     key,
@@ -244,6 +261,127 @@ export class WebDeviceKeys implements DeviceKeyStore {
   }
 
   async delete(slot: KeySlot): Promise<void> {
+    if (this.fallback) return this.fallback.delete(slot);
+    const db = await this.db();
+    await idbDelete(db, STORE_SLOTS, slot);
+  }
+
+  async clear(): Promise<void> {
+    if (this.fallback) return this.fallback.clear();
+    const db = await this.db();
+    await Promise.all([idbClear(db, STORE_SLOTS), idbClear(db, STORE_WRAP)]);
+  }
+}
+
+/**
+ * In-memory `RecoverySyncKeyStore` using non-extractable WebCrypto AES-GCM wrapping when available.
+ * Used for isolated tests and environments without IndexedDB.
+ */
+export class MemoryRecoverySyncStore implements RecoverySyncKeyStore {
+  private wrappingKey: CryptoKey | null = null;
+  private readonly wrappedSlots = new Map<string, WrappedSlotRecord>();
+  private readonly fallbackSlots = new Map<string, string>();
+
+  private async ensureWrappingKey(): Promise<CryptoKey | null> {
+    if (typeof crypto === "undefined" || !crypto.subtle) return null;
+    if (!this.wrappingKey) {
+      this.wrappingKey = await generateWrappingKey();
+    }
+    return this.wrappingKey;
+  }
+
+  inspectRawRecord(slot: string): WrappedSlotRecord | undefined {
+    return this.wrappedSlots.get(slot);
+  }
+
+  async get(slot: string): Promise<string | null> {
+    const key = await this.ensureWrappingKey();
+    if (key) {
+      const record = this.wrappedSlots.get(slot);
+      if (!record) return null;
+      return unwrapSecret(key, slot, record);
+    }
+    return this.fallbackSlots.get(slot) ?? null;
+  }
+
+  async set(slot: string, value: string): Promise<void> {
+    const key = await this.ensureWrappingKey();
+    if (key) {
+      const record = await wrapSecret(key, slot, value);
+      this.wrappedSlots.set(slot, record);
+      return;
+    }
+    this.fallbackSlots.set(slot, value);
+  }
+
+  async delete(slot: string): Promise<void> {
+    this.wrappedSlots.delete(slot);
+    this.fallbackSlots.delete(slot);
+  }
+
+  async clear(): Promise<void> {
+    this.wrappedSlots.clear();
+    this.fallbackSlots.clear();
+    this.wrappingKey = null;
+  }
+}
+
+/**
+ * Browser-native `RecoverySyncKeyStore` backed by a separate IndexedDB database
+ * (`bosun-web-recovery-sync-v1`) + its own non-extractable WebCrypto AES-GCM wrapping key.
+ * Strictly isolated from active device signing keys (`bosun-web-keys-v1`) and never written to
+ * `localStorage`, enabling seamless direct re-login after explicit sign-out on the same browser.
+ */
+export class WebRecoverySyncStore implements RecoverySyncKeyStore {
+  private readonly dbName: string;
+  private dbPromise: Promise<IDBDatabase> | null = null;
+  private readonly fallback: MemoryRecoverySyncStore | null;
+
+  constructor(dbName = RECOVERY_SYNC_DB_NAME) {
+    this.dbName = dbName;
+    const hasIdb = typeof indexedDB !== "undefined" && typeof crypto !== "undefined" && Boolean(crypto.subtle);
+    this.fallback = hasIdb ? null : new MemoryRecoverySyncStore();
+  }
+
+  private async db(): Promise<IDBDatabase> {
+    if (!this.dbPromise) {
+      this.dbPromise = openKeysDb(this.dbName);
+    }
+    return this.dbPromise;
+  }
+
+  private async wrappingKey(createIfMissing: boolean): Promise<CryptoKey | null> {
+    const db = await this.db();
+    const existing = await idbGet<CryptoKey>(db, STORE_WRAP, WRAP_KEY_ID);
+    if (existing) return existing;
+    if (!createIfMissing) return null;
+    const created = await generateWrappingKey();
+    await idbPut(db, STORE_WRAP, WRAP_KEY_ID, created);
+    return created;
+  }
+
+  async get(slot: string): Promise<string | null> {
+    if (this.fallback) return this.fallback.get(slot);
+    const db = await this.db();
+    const record = await idbGet<WrappedSlotRecord>(db, STORE_SLOTS, slot);
+    if (!record || record.v !== 1 || !(record.iv instanceof Uint8Array) || !(record.ct instanceof Uint8Array)) {
+      return null;
+    }
+    const key = await this.wrappingKey(false);
+    if (!key) return null;
+    return unwrapSecret(key, slot, record);
+  }
+
+  async set(slot: string, value: string): Promise<void> {
+    if (this.fallback) return this.fallback.set(slot, value);
+    const key = await this.wrappingKey(true);
+    if (!key) throw new Error("Unable to initialize WebCrypto wrapping key");
+    const wrapped = await wrapSecret(key, slot, value);
+    const db = await this.db();
+    await idbPut(db, STORE_SLOTS, slot, wrapped);
+  }
+
+  async delete(slot: string): Promise<void> {
     if (this.fallback) return this.fallback.delete(slot);
     const db = await this.db();
     await idbDelete(db, STORE_SLOTS, slot);

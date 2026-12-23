@@ -10,6 +10,7 @@ pub mod editor;
 pub mod engine;
 pub mod formatting;
 pub mod local_store;
+pub mod pairing;
 pub mod power;
 pub mod private_ws;
 pub mod relay;
@@ -18,7 +19,7 @@ pub mod state;
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    LoginMethodsResponse, PasskeyInfo,
+    LoginMethodsResponse, PasskeyInfo, normalize_service_endpoints,
 };
 pub use artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
@@ -26,7 +27,9 @@ pub use artifact_host::{
 };
 pub use credentials::{
     CredentialError, CredentialKey, CredentialStore, EncryptedFileCredentialStore,
-    MemoryCredentialStore, OsCredentialStore, default_data_directory,
+    MemoryCredentialStore, OsCredentialStore, add_self_device, clear_recovery_sync,
+    default_data_directory, load_recovery_sync, load_self_devices, save_recovery_sync,
+    set_self_devices,
 };
 pub use editor::{
     EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalOpenRequest,
@@ -51,17 +54,17 @@ pub use private_ws::{
 pub use relay::{
     BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
     RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
-    open_signed_command, parse_relay_message,
+    open_signed_command, parse_relay_message, provision_first_device_ws,
+    provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
 pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
-    ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PlanDecision,
-    PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView,
-    QuotaBarView,
-    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
-    UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
-    visible_runtimes,
+    ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
+    PendingDeviceJoinView, PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView,
+    QuestionOption, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
+    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
+    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind, visible_runtimes,
 };
 
 // Re-export protocol & crypto crates so `bosun-desktop` can use common enums directly.

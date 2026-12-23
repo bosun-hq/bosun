@@ -22,6 +22,9 @@ export interface PackageOptions {
   codesign: string | boolean;
   embedBosund: boolean;
   version: string;
+  buildNumber: string;
+  releaseChannel: string;
+  releaseLabel: string;
   bundleId: string;
   appName: string;
 }
@@ -32,7 +35,10 @@ export function parseArgs(argv: string[], repoRoot: string): PackageOptions {
   let dryRun = false;
   let codesign: string | boolean = false;
   let embedBosund = false;
-  let version = "0.1.0";
+  let version = "0.1.4";
+  let buildNumber = "60";
+  let releaseChannel = "rc";
+  let releaseLabel = "0.1.4-rc.7";
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -68,9 +74,21 @@ export function parseArgs(argv: string[], repoRoot: string): PackageOptions {
       const val = argv[++i];
       if (!val) throw new Error("--version requires a version string.");
       version = val;
+    } else if (arg === "--build") {
+      const val = argv[++i];
+      if (!val) throw new Error("--build requires a numeric build string.");
+      buildNumber = val;
+    } else if (arg === "--channel") {
+      const val = argv[++i];
+      if (!val) throw new Error("--channel requires a release channel string.");
+      releaseChannel = val;
+    } else if (arg === "--release-label") {
+      const val = argv[++i];
+      if (!val) throw new Error("--release-label requires a release label string.");
+      releaseLabel = val;
     } else if (arg === "--help" || arg === "-h") {
       console.log(
-        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--dry-run] [--codesign [identity]] [--embed-bosund]",
+        "Usage: bun scripts/package-desktop-gpui.ts [--target macos|linux] [--out dist] [--version 0.1.4] [--build 60] [--channel rc] [--release-label 0.1.4-rc.7] [--dry-run] [--codesign [identity]] [--embed-bosund]",
       );
       process.exit(0);
     }
@@ -84,6 +102,9 @@ export function parseArgs(argv: string[], repoRoot: string): PackageOptions {
     codesign,
     embedBosund,
     version,
+    buildNumber,
+    releaseChannel,
+    releaseLabel,
     bundleId: "dev.bosun.client",
     appName: "Bosun",
   };
@@ -114,13 +135,19 @@ export function buildInfoPlist(opts: PackageOptions, hasIcon: boolean): string {
   <key>CFBundleShortVersionString</key>
   <string>${opts.version}</string>
   <key>CFBundleVersion</key>
-  <string>${opts.version}</string>
+  <string>${opts.buildNumber}</string>
+  <key>BosunReleaseChannel</key>
+  <string>${opts.releaseChannel}</string>
+  <key>BosunReleaseLabel</key>
+  <string>${opts.releaseLabel}</string>
   <key>LSMinimumSystemVersion</key>
   <string>13.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
   <key>NSSupportsAutomaticGraphicsSwitching</key>
   <true/>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Connect directly to your paired Bosun machines on your local network.</string>
   <key>NSAppTransportSecurity</key>
   <dict>
     <key>NSAllowsLocalNetworking</key>

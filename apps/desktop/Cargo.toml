@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.4"
 edition = "2024"
 license = "AGPL-3.0-only"
 rust-version = "1.97"
@@ -28,6 +28,7 @@ blake2 = "0.10"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 crypto_box = { version = "0.9", features = ["seal", "salsa20"] }
+curve25519-dalek = "4"
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = { version = "0.3", features = ["sink"] }
 hex = "0.4"

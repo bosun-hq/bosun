@@ -52,6 +52,74 @@ pub struct AccountProfile {
     pub account_id: String,
     pub user_id: Option<String>,
     pub email: Option<String>,
+    #[serde(default)]
+    pub sponsor_online: bool,
+    #[serde(default)]
+    pub sponsor_reachable: bool,
+    #[serde(default)]
+    pub pair_v1: bool,
+    #[serde(default)]
+    pub has_passphrase_vault: bool,
+}
+
+/// Normalizes a user-specified Bosun service URL (`https://...`, `wss://...`, loopback `http://`/`ws://`,
+/// or bare host) into a canonical `(http_origin, ws_url)` pair.
+pub fn normalize_service_endpoints(raw: &str) -> Result<(String, String), AccountHttpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AccountHttpError::InvalidUrl(
+            "Service URL cannot be empty".into(),
+        ));
+    }
+    let with_scheme = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("wss://")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed =
+        Url::parse(&with_scheme).map_err(|e| AccountHttpError::InvalidUrl(e.to_string()))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AccountHttpError::InvalidUrl(
+            "Service URL must not include credentials, query parameters, or fragments".into(),
+        ));
+    }
+    let is_loopback = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+    ) || matches!(parsed.host_str(), Some("localhost" | "::1" | "[::1]"));
+    let (http_scheme, ws_scheme) = match parsed.scheme() {
+        "https" | "wss" => ("https", "wss"),
+        "http" | "ws" if is_loopback => ("http", "ws"),
+        "http" | "ws" => {
+            return Err(AccountHttpError::InvalidUrl(
+                "Plaintext http:// or ws:// is only permitted for loopback hosts".into(),
+            ));
+        }
+        other => {
+            return Err(AccountHttpError::InvalidUrl(format!(
+                "Unsupported service URL scheme: {other}"
+            )));
+        }
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AccountHttpError::InvalidUrl("Service URL is missing a host".into()))?;
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let http_origin = format!("{http_scheme}://{host}{port_suffix}");
+    let ws_path = match parsed.path() {
+        "" | "/" => "/ws",
+        other => other,
+    };
+    let ws_url = format!("{ws_scheme}://{host}{port_suffix}{ws_path}");
+    Ok((http_origin, ws_url))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,6 +265,25 @@ impl AccountHttpClient {
         let Some(account_id) = body.get("accountId").and_then(Value::as_str) else {
             return Ok(None);
         };
+        let sponsor_online = body
+            .get("sponsorOnline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sponsor_reachable = body
+            .get("sponsorReachable")
+            .and_then(Value::as_bool)
+            .unwrap_or(sponsor_online);
+        let pair_v1 = body
+            .get("pairV1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_passphrase_vault = body
+            .get("vaults")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.get("slot").and_then(Value::as_str) == Some("passphrase"))
+            });
         Ok(Some(AccountProfile {
             account_id: account_id.to_owned(),
             user_id: body
@@ -204,6 +291,10 @@ impl AccountHttpClient {
                 .and_then(Value::as_str)
                 .map(str::to_owned),
             email: body.get("email").and_then(Value::as_str).map(str::to_owned),
+            sponsor_online,
+            sponsor_reachable,
+            pair_v1,
+            has_passphrase_vault,
         }))
     }
 
@@ -228,6 +319,26 @@ impl AccountHttpClient {
             .and_then(Value::as_str)
             .map(str::to_owned)
             .ok_or_else(|| AccountHttpError::InvalidJson("Missing accountId".into()))
+    }
+
+    /// `POST /v0/join-announcements` (relay returns 204 No Content on success).
+    pub async fn announce_join(
+        &self,
+        session_cookie: &str,
+        announcement: &Value,
+    ) -> Result<(), AccountHttpError> {
+        let url = self.endpoint("/v0/join-announcements")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, session_cookie)
+            .json(announcement)
+            .send()
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
     }
 
     /// `GET /v0/account/login-methods`

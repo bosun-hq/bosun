@@ -117,6 +117,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
   const webOrigins = normalizeWebOrigins(options.webOrigins, { allowLoopbackHttp: isRelayLoopback(url.hostname) });
   const allowedOrigins = new Set<string>([options.origin, ...webOrigins]);
+  // Narrowly opt into SameSite=None; Secure only when an explicit distinct HTTPS web origin is allowlisted.
+  const crossOriginHttps = url.protocol === "https:" && webOrigins.some(origin => origin !== options.origin);
   const isAllowedOrigin = (reqOrigin: string | null): reqOrigin is string =>
     reqOrigin !== null && allowedOrigins.has(reqOrigin);
   const isAdmin = (userId: string) => pg ? pg.isAdmin(userId)
@@ -251,7 +253,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     session: { freshAge: LOGIN_FRESH_SECONDS },
     // Only the guarded account route can mutate these sign-in methods.
     disabledPaths: ["/unlink-account", "/passkey/delete-passkey", "/email-otp/request-email-change", "/email-otp/change-email"],
-    advanced: { ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] } },
+    advanced: {
+      ipAddress: { ipAddressHeaders: [CLIENT_IP_HEADER] },
+      ...(crossOriginHttps && {
+        defaultCookieAttributes: { sameSite: "none", secure: true, httpOnly: true },
+      }),
+    },
     // Verified same-email OAuth providers auto-merge seamlessly, except providers explicitly unlinked by the user.
     account: {
       encryptOAuthTokens: true,
@@ -1050,7 +1057,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
     const headers = new Headers(noStore);
     const secureAttr = url.protocol === "https:" ? "; Secure" : "";
-    headers.append("Set-Cookie", `${entry.cookie}; Path=/; HttpOnly; SameSite=Lax${secureAttr}`);
+    const sameSite = crossOriginHttps ? "None" : "Lax";
+    headers.append("Set-Cookie", `${entry.cookie}; Path=/; HttpOnly; SameSite=${sameSite}${secureAttr}`);
     return Response.json({ status: "ok", user: { id: entry.userId, email: entry.email } }, { status: 200, headers });
   }
 

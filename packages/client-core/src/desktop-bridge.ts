@@ -1,4 +1,5 @@
 import { formatClock } from "./models/format.ts";
+import type { FetchLike } from "./web-account.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   ApprovalDecision,
@@ -15,6 +16,7 @@ import type {
   MachineId,
   ModelChoice,
   PendingAttachment,
+  PendingDeviceJoin,
   PermissionMode,
   PlanReviewItem,
   QuestionAnswer,
@@ -61,13 +63,63 @@ declare global {
 export function getDesktopBridgeConfig(): DesktopBridgeConfig | null {
   if (typeof window === "undefined") return null;
   const raw = window.__BOSUN_DESKTOP_BRIDGE__;
-  if (!raw || typeof raw.baseUrl !== "string" || typeof raw.token !== "string" || !raw.token) {
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    raw.client !== "bosun-desktop" ||
+    typeof raw.baseUrl !== "string" ||
+    typeof raw.token !== "string" ||
+    !raw.token.trim()
+  ) {
     return null;
   }
   if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(raw.baseUrl)) {
     return null;
   }
   return raw;
+}
+
+/**
+ * Verifies a candidate desktop bridge against the local `bosun-desktop` loopback host
+ * (`/api/desktop/state` with `X-Bosun-Desktop-Token`) before admitting native local mode.
+ */
+export async function validateDesktopBridgeConfig(
+  config: DesktopBridgeConfig,
+  options?: { fetchImpl?: FetchLike; signal?: AbortSignal },
+): Promise<BridgeSnapshotPayload> {
+  if (
+    config.client !== "bosun-desktop" ||
+    typeof config.token !== "string" ||
+    !config.token.trim() ||
+    !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.baseUrl)
+  ) {
+    throw new Error("Invalid desktop bridge configuration");
+  }
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const resp = await fetchImpl(`${config.baseUrl}/api/desktop/state`, {
+    method: "GET",
+    headers: { "X-Bosun-Desktop-Token": config.token },
+    cache: "no-store",
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+  if (!resp.ok) {
+    throw new Error(`Desktop bridge rejected (${resp.status})`);
+  }
+  const payload = (await resp.json()) as BridgeSnapshotPayload & {
+    buildInfo?: { client?: string };
+  };
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    !payload.state ||
+    typeof payload.state !== "object" ||
+    !Array.isArray(payload.state.machines) ||
+    !Array.isArray(payload.state.threads) ||
+    (payload.buildInfo !== undefined && payload.buildInfo?.client !== "bosun-desktop")
+  ) {
+    throw new Error("Malformed desktop bridge state");
+  }
+  return payload;
 }
 
 // ---- Wire shapes emitted by `apps/desktop/crates/bosun-desktop/src/web_host.rs` ----
@@ -231,13 +283,52 @@ interface RustAppState {
   };
   settings?: {
     relayUrl?: string;
+    accountUrl?: string;
   };
+  pendingDeviceJoins?: {
+    id: string;
+    device: string;
+    role: string;
+    name: string;
+    platform: string;
+    sas: string;
+    expiresAtMs: number;
+  }[];
+  toasts?: {
+    id: string;
+    tone: string;
+    title: string;
+    detail?: string | null;
+  }[];
 }
 
-interface BridgeSnapshotPayload {
+export interface DesktopPairingStarted {
+  pairingId: string;
+  sas: string;
+  expiresAt: number;
+  autoCompleting: boolean;
+}
+
+export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
+
+export type DesktopSignInOutcome =
+  | { kind: "signedIn"; accountId: string; email: string }
+  | {
+      kind: "enrollmentRequired";
+      accountId: string;
+      email: string;
+      sponsorOnline: boolean;
+      sponsorReachable: boolean;
+      pairV1: boolean;
+      hasPassphraseVault: boolean;
+    };
+
+export interface BridgeSnapshotPayload {
   state: RustAppState;
+  devices?: DeviceRosterItem[];
   threadDetails: Record<string, RustThreadDetail>;
   artifactPreviews?: Record<string, string>;
+  buildInfo?: { client?: string; webDistDir?: string };
 }
 
 function normalizePermissionMode(raw: string | undefined): PermissionMode {
@@ -325,21 +416,53 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   readonly clientKind = "bosun-desktop" as const;
   accountId?: string | undefined;
   relayUrl?: string | undefined;
+  accountUrl?: string | undefined;
   deviceId?: string | undefined;
+  email?: string | undefined;
 
   private readonly config: DesktopBridgeConfig;
+  private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  private _authStateKind: DesktopAuthStateKind = "signed_out";
   private abortController: AbortController | null = null;
+  private eventsStarted = false;
   private closed = false;
 
-  constructor(config: DesktopBridgeConfig, initialSnapshot?: BridgeSnapshotPayload) {
+  constructor(
+    config: DesktopBridgeConfig,
+    initialSnapshot?: BridgeSnapshotPayload,
+    options?: { fetchImpl?: FetchLike },
+  ) {
     this.config = config;
+    this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
       void this.bootstrap();
     }
+  }
+
+  authStateKind(): DesktopAuthStateKind {
+    return this._authStateKind;
+  }
+
+  isDemo(): boolean {
+    const raw = this.snapshot?.state.connectionState;
+    if (typeof raw === "string") return raw.toLowerCase() === "demo";
+    if (raw && typeof raw === "object") {
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.kind === "string" && obj.kind.toLowerCase() === "demo") return true;
+      if ("demo" in obj || "Demo" in obj) return true;
+    }
+    return false;
+  }
+
+  /** Starts the SSE state stream when constructed with a pre-validated snapshot. */
+  startEvents(): void {
+    if (this.closed || this.eventsStarted) return;
+    this.eventsStarted = true;
+    void this.connectEvents();
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
@@ -351,7 +474,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   private async bootstrap(): Promise<void> {
     try {
-      const resp = await fetch(`${this.config.baseUrl}/api/desktop/state`, {
+      const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/state`, {
         headers: this.headers(),
       });
       if (resp.ok) {
@@ -362,7 +485,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       // SSE retry loop below will recover cleanly.
     }
     if (!this.closed) {
-      void this.connectEvents();
+      this.startEvents();
     }
   }
 
@@ -371,7 +494,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const ctrl = new AbortController();
       this.abortController = ctrl;
       try {
-        const resp = await fetch(`${this.config.baseUrl}/api/desktop/events`, {
+        const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/events`, {
           headers: this.headers({ Accept: "text/event-stream" }),
           signal: ctrl.signal,
         });
@@ -414,18 +537,29 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private applySnapshot(payload: BridgeSnapshotPayload): void {
     this.snapshot = payload;
     this.relayUrl = payload.state.settings?.relayUrl;
-    const auth = payload.state.authState as Record<string, unknown> | null | undefined;
-    const authKind = auth && typeof auth === "object" && typeof auth.kind === "string"
-      ? auth.kind.toLowerCase()
-      : undefined;
-    if (!auth || typeof auth !== "object" || authKind === "signed_out" || authKind === "local_only") {
+    this.accountUrl = payload.state.settings?.accountUrl;
+    const auth: unknown = payload.state.authState;
+    const authObj = auth && typeof auth === "object" ? (auth as Record<string, unknown>) : null;
+    const authKind = authObj && typeof authObj.kind === "string"
+      ? authObj.kind.toLowerCase()
+      : typeof auth === "string"
+        ? auth.toLowerCase()
+        : undefined;
+    if (!auth || authKind === "signed_out" || authKind === "signedout") {
+      this._authStateKind = "signed_out";
       this.accountId = undefined;
       this.deviceId = undefined;
-    } else {
+      this.email = undefined;
+    } else if (authKind === "local_only" || authKind === "localonly") {
+      this._authStateKind = "local_only";
+      this.accountId = undefined;
+      this.deviceId = undefined;
+      this.email = undefined;
+    } else if (authObj) {
       const signedInObj =
-        (auth.signed_in && typeof auth.signed_in === "object" ? (auth.signed_in as Record<string, unknown>) : undefined)
-        ?? (auth.SignedIn && typeof auth.SignedIn === "object" ? (auth.SignedIn as Record<string, unknown>) : undefined)
-        ?? auth;
+        (authObj.signed_in && typeof authObj.signed_in === "object" ? (authObj.signed_in as Record<string, unknown>) : undefined)
+        ?? (authObj.SignedIn && typeof authObj.SignedIn === "object" ? (authObj.SignedIn as Record<string, unknown>) : undefined)
+        ?? authObj;
       const acct = typeof signedInObj.account_id === "string"
         ? signedInObj.account_id
         : typeof signedInObj.accountId === "string"
@@ -436,14 +570,26 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         : typeof signedInObj.deviceId === "string"
           ? signedInObj.deviceId
           : undefined;
+      const email = typeof signedInObj.email === "string" && signedInObj.email.trim()
+        ? signedInObj.email.trim()
+        : undefined;
       this.accountId = acct && acct.length > 0 ? acct : undefined;
       this.deviceId = dev && dev.length > 0 ? dev : undefined;
+      this.email = email;
+      this._authStateKind = this.accountId ? "signed_in" : "signed_out";
+    } else {
+      this._authStateKind = "signed_out";
+      this.accountId = undefined;
+      this.deviceId = undefined;
+      this.email = undefined;
     }
     this.emit({ type: "connection", state: this.connection() });
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
     this.emit({ type: "subtasks" });
     this.emit({ type: "usage" });
+    this.emit({ type: "devices" });
+    this.emit({ type: "device_joins" });
     for (const id of Object.keys(payload.threadDetails ?? {})) {
       this.emit({ type: "thread", threadId: id });
     }
@@ -460,7 +606,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private async dispatchAction(action: Record<string, unknown>): Promise<Record<string, unknown>> {
-    const resp = await fetch(`${this.config.baseUrl}/api/desktop/action`, {
+    const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
       method: "POST",
       headers: this.headers({ "Content-Type": "application/json" }),
       body: JSON.stringify(action),
@@ -1057,6 +1203,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
     const u = this.snapshot?.state.usage;
+    const allDaily = u?.daily ?? [];
+    const supportedRanges: UsageRange[] =
+      allDaily.length > 30 ? ["24h", "7d", "30d", "90d"] : ["24h", "7d", "30d"];
+
     if (!u) {
       return {
         range: filter.range,
@@ -1068,80 +1218,249 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         buckets: [],
         models: [],
         limits: [],
+        capabilities: {
+          ranges: supportedRanges,
+          machineFilter: false,
+          tokenSplitAvailable: false,
+          cacheWriteAvailable: false,
+          cacheSavingsAvailable: false,
+        },
       };
     }
 
-    const buckets: UsageBucket[] = (u.daily ?? []).map((d, i) => ({
-      key: `${filter.range}:${i}`,
-      label: d.date,
-      byRuntimeCost: {
-        "Claude Code": d.claudeCostUsd,
-        Codex: d.codexCostUsd,
-        Antigravity: d.agyCostUsd,
-      },
-      byRuntimeTokens: {
-        "Claude Code": d.claudeTokens,
-        Codex: d.codexTokens,
-        Antigravity: d.agyTokens,
-      },
-    }));
+    // Rust AppState.usage does not partition daily/byRuntime/quotas by machineId.
+    // Never return unchanged aggregate totals pretending to be machine-filtered.
+    if (filter.machineId !== null) {
+      return {
+        range: filter.range,
+        sessions: 0,
+        activeRuntimes: [],
+        totalCostUsd: 0,
+        totalTokens: 0,
+        tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
+        buckets: [],
+        models: [],
+        limits: [],
+        capabilities: {
+          ranges: supportedRanges,
+          machineFilter: false,
+          tokenSplitAvailable: false,
+          cacheWriteAvailable: false,
+          cacheSavingsAvailable: false,
+          notes: ["当前桌面桥接尚未按单台机器拆分历史用量与额度，请切换回「所有机器」查看合计。"],
+        },
+      };
+    }
 
-    const models: UsageModelRow[] = (u.byRuntime ?? []).map(r => ({
-      model: r.label,
-      runtime: runtimeMeta(normalizeRuntimeId(r.runtime)).label,
-      costUsd: r.costUsd,
-      tokens: r.totalTokens,
-      shareCost: u.totalCostUsd > 0 ? r.costUsd / u.totalCostUsd : 0,
-      shareTokens: u.totalTokens > 0 ? r.totalTokens / u.totalTokens : 0,
+    const runtimeEntries = (u.byRuntime ?? []).map(row => ({
+      ...row,
+      runtimeLabel: runtimeMeta(normalizeRuntimeId(row.runtime)).label,
     }));
+    const filteredRuntimeEntries = runtimeEntries.filter(
+      row => !filter.runtime || row.runtimeLabel === filter.runtime,
+    );
 
-    const limits: QuotaLimitItem[] = (u.quotas ?? []).map(q => ({
-      id: q.id,
-      machineId: "",
-      machineName: "桌面端",
-      runtimeId: normalizeRuntimeId(q.runtime),
-      runtime: runtimeMeta(normalizeRuntimeId(q.runtime)).label,
-      windowLabel: q.label,
-      kind: "percent",
-      remainingPct: Math.round(q.remainingFraction * 100),
-      limited: q.remainingFraction <= 0,
-    }));
+    const availableRuntimeOrder: RuntimeLabel[] = [];
+    for (const rt of ["Claude Code", "Codex", "Antigravity"] as RuntimeLabel[]) {
+      const hasInSummary = runtimeEntries.some(r => r.runtimeLabel === rt);
+      const hasInDaily = allDaily.some(d =>
+        rt === "Claude Code"
+          ? d.claudeCostUsd > 0 || d.claudeTokens > 0
+          : rt === "Codex"
+            ? d.codexCostUsd > 0 || d.codexTokens > 0
+            : d.agyCostUsd > 0 || d.agyTokens > 0,
+      );
+      if ((hasInSummary || hasInDaily) && (!filter.runtime || filter.runtime === rt)) {
+        availableRuntimeOrder.push(rt);
+      }
+    }
 
-    const cacheRead = Math.round(u.totalTokens * 0.65);
-    const cacheWrite = Math.round(u.totalTokens * 0.09);
-    const output = Math.round(u.totalTokens * 0.14);
-    const uncachedInput = Math.max(0, u.totalTokens - cacheRead - cacheWrite - output);
+    const sliceCount =
+      filter.range === "24h" ? 1 : filter.range === "7d" ? 7 : filter.range === "30d" ? 30 : 90;
+    const dailySlice = allDaily.slice(-sliceCount);
+    const isFullWindow = dailySlice.length === allDaily.length && allDaily.length > 0;
+
+    const bucketTotalsByRuntime = new Map<RuntimeLabel, { cost: number; tokens: number }>();
+    const buckets: UsageBucket[] = dailySlice.map((d, i) => {
+      const byRuntimeCost: Partial<Record<RuntimeLabel, number>> = {};
+      const byRuntimeTokens: Partial<Record<RuntimeLabel, number>> = {};
+      const add = (rt: RuntimeLabel, cost: number, tokens: number) => {
+        if (filter.runtime && filter.runtime !== rt) return;
+        byRuntimeCost[rt] = cost;
+        byRuntimeTokens[rt] = tokens;
+        const cur = bucketTotalsByRuntime.get(rt) ?? { cost: 0, tokens: 0 };
+        cur.cost += cost;
+        cur.tokens += tokens;
+        bucketTotalsByRuntime.set(rt, cur);
+      };
+      add("Claude Code", d.claudeCostUsd, d.claudeTokens);
+      add("Codex", d.codexCostUsd, d.codexTokens);
+      add("Antigravity", d.agyCostUsd, d.agyTokens);
+      return {
+        key: `${filter.range}:${d.date}:${i}`,
+        label: d.date,
+        byRuntimeCost,
+        byRuntimeTokens,
+      };
+    });
+
+    const notes: string[] = [];
+    if (filter.range === "24h" && dailySlice.length > 0) {
+      notes.push("当前桥接按天聚合历史用量，24 小时视图展示最近 1 天的日统计。");
+    }
+
+    let totalCostUsd = 0;
+    let totalTokens = 0;
+    let sessions = 0;
+    let models: UsageModelRow[] = [];
+    let cacheRead = 0;
+    let output = 0;
+    let uncachedInput = 0;
+    let tokenSplitAvailable = false;
+
+    if (isFullWindow && filteredRuntimeEntries.length > 0) {
+      totalCostUsd = Number(
+        filteredRuntimeEntries.reduce((sum, r) => sum + r.costUsd, 0).toFixed(2),
+      );
+      totalTokens = filteredRuntimeEntries.reduce((sum, r) => sum + r.totalTokens, 0);
+      sessions = filter.runtime
+        ? filteredRuntimeEntries.reduce((sum, r) => sum + r.sessionCount, 0)
+        : u.activeSessions;
+      cacheRead = filteredRuntimeEntries.reduce((sum, r) => sum + r.cachedTokens, 0);
+      output = filteredRuntimeEntries.reduce((sum, r) => sum + r.outputTokens, 0);
+      uncachedInput = filteredRuntimeEntries.reduce((sum, r) => sum + r.inputTokens, 0);
+      tokenSplitAvailable = cacheRead + output + uncachedInput > 0;
+      models = filteredRuntimeEntries
+        .map(r => ({
+          model: r.label,
+          runtime: r.runtimeLabel,
+          costUsd: Number(r.costUsd.toFixed(2)),
+          tokens: r.totalTokens,
+          shareCost: totalCostUsd > 0 ? r.costUsd / totalCostUsd : 0,
+          shareTokens: totalTokens > 0 ? r.totalTokens / totalTokens : 0,
+        }))
+        .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
+    } else {
+      for (const rt of availableRuntimeOrder) {
+        const entry = bucketTotalsByRuntime.get(rt);
+        if (!entry) continue;
+        totalCostUsd += entry.cost;
+        totalTokens += entry.tokens;
+      }
+      totalCostUsd = Number(totalCostUsd.toFixed(2));
+      // Daily buckets do not include per-day session count or input/output/cache split.
+      sessions = 0;
+      tokenSplitAvailable = false;
+      models = availableRuntimeOrder
+        .map(rt => {
+          const entry = bucketTotalsByRuntime.get(rt) ?? { cost: 0, tokens: 0 };
+          return {
+            model: rt,
+            runtime: rt,
+            costUsd: Number(entry.cost.toFixed(2)),
+            tokens: entry.tokens,
+            shareCost: totalCostUsd > 0 ? entry.cost / totalCostUsd : 0,
+            shareTokens: totalTokens > 0 ? entry.tokens / totalTokens : 0,
+          };
+        })
+        .filter(row => row.costUsd > 0 || row.tokens > 0)
+        .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
+    }
+
+    const limits: QuotaLimitItem[] = (u.quotas ?? [])
+      .map(q => {
+        const rtId = normalizeRuntimeId(q.runtime);
+        const rtLabel = runtimeMeta(rtId).label;
+        return {
+          id: q.id,
+          machineId: "",
+          machineName: "全部机器",
+          runtimeId: rtId,
+          runtime: rtLabel,
+          windowLabel: q.label,
+          kind: "percent" as const,
+          remainingPct: Math.round(q.remainingFraction * 100),
+          limited: q.remainingFraction <= 0,
+        };
+      })
+      .filter(q => !filter.runtime || q.runtime === filter.runtime)
+      .sort((a, b) => {
+        const aWarn = a.limited || (a.remainingPct ?? 100) <= 15 ? 0 : 1;
+        const bWarn = b.limited || (b.remainingPct ?? 100) <= 15 ? 0 : 1;
+        if (aWarn !== bWarn) return aWarn - bWarn;
+        return (a.remainingPct ?? 100) - (b.remainingPct ?? 100);
+      });
 
     return {
       range: filter.range,
-      sessions: u.activeSessions,
-      activeRuntimes: ["Claude Code", "Codex", "Antigravity"],
-      totalCostUsd: u.totalCostUsd,
-      totalTokens: u.totalTokens,
+      sessions,
+      activeRuntimes: availableRuntimeOrder,
+      totalCostUsd,
+      totalTokens,
       tokenSplit: {
         cacheRead,
-        cacheWrite,
+        cacheWrite: 0,
         output,
         uncachedInput,
-        cacheSavingsUsd: Number((u.totalCostUsd * 0.38).toFixed(2)),
+        cacheSavingsUsd: 0,
       },
       buckets,
       models,
       limits,
+      capabilities: {
+        ranges: supportedRanges,
+        machineFilter: false,
+        tokenSplitAvailable,
+        cacheWriteAvailable: false,
+        cacheSavingsAvailable: false,
+        ...(notes.length > 0 ? { notes } : {}),
+      },
     };
   }
 
   devices(): DeviceRosterItem[] {
-    return this.machines().map((m, idx) => ({
-      device: m.id,
-      name: m.name,
-      role: "machine" as const,
-      platform: `${m.os} · bosund`,
-      addedAt: m.lastSeenAt ?? Date.now(),
-      current: idx === 0,
-      online: m.online,
-      securityCode: ["BOSN", "DESK", "E2EE", "LOCAL"],
+    if (Array.isArray(this.snapshot?.devices) && (this.snapshot.devices.length > 0 || !this.isDemo())) {
+      return this.snapshot.devices.map(d => ({ ...d }));
+    }
+    if (this.isDemo()) {
+      return this.machines().map((m, idx) => ({
+        device: m.id,
+        name: m.name,
+        role: "machine" as const,
+        platform: m.os,
+        addedAt: m.lastSeenAt ?? Date.now(),
+        current: idx === 0,
+        online: m.online,
+        securityCode: [],
+      }));
+    }
+    return [];
+  }
+
+  pendingDeviceJoins(): PendingDeviceJoin[] {
+    const raw = this.snapshot?.state.pendingDeviceJoins;
+    if (!Array.isArray(raw)) return [];
+    return raw.map(item => ({
+      id: item.id,
+      device: item.device,
+      role: item.role === "machine" ? "machine" : "client",
+      name: item.name,
+      platform: item.platform,
+      sas: item.sas,
+      expiresAt: item.expiresAtMs,
     }));
+  }
+
+  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
+    await this.dispatchAction({
+      kind: "respondDeviceJoin",
+      id,
+      approve,
+    });
+  }
+
+  toasts(): { id: string; tone: string; title: string; detail?: string | null }[] {
+    return Array.isArray(this.snapshot?.state.toasts) ? this.snapshot.state.toasts : [];
   }
 
   subscribe(listener: (event: DataEvent) => void): () => void {
@@ -1344,6 +1663,92 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setWorkspaceCleanup(): Promise<void> {
     // Managed by daemon policy.
+  }
+
+  async sendDesktopEmailOtp(serviceUrl: string, email: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "sendEmailOtp",
+      serviceUrl,
+      email: email.trim(),
+    });
+  }
+
+  async signInDesktopEmailOtp(serviceUrl: string, email: string, otp: string): Promise<DesktopSignInOutcome> {
+    const outcome = await this.dispatchAction({
+      kind: "signInEmailOtp",
+      serviceUrl,
+      email: email.trim(),
+      otp: otp.trim(),
+    });
+    if (outcome.kind === "enrollmentRequired") {
+      return {
+        kind: "enrollmentRequired",
+        accountId: String(outcome.accountId ?? ""),
+        email: String(outcome.email ?? email.trim()),
+        sponsorOnline: outcome.sponsorOnline === true,
+        sponsorReachable: outcome.sponsorReachable === true,
+        pairV1: outcome.pairV1 === true,
+        hasPassphraseVault: outcome.hasPassphraseVault === true,
+      };
+    }
+    return {
+      kind: "signedIn",
+      accountId: String(outcome.accountId ?? this.accountId ?? ""),
+      email: String(outcome.email ?? this.email ?? email.trim()),
+    };
+  }
+
+  async recoverDesktopAccountWithCode(
+    serviceUrl: string,
+    accountId: string,
+    recoveryCode: string,
+    email?: string,
+  ): Promise<{ accountId: string; email: string }> {
+    const outcome = await this.dispatchAction({
+      kind: "recoverAccountWithCode",
+      serviceUrl,
+      accountId,
+      recoveryCode: recoveryCode.trim(),
+      ...(email?.trim() ? { email: email.trim() } : {}),
+    });
+    return {
+      accountId: String(outcome.accountId ?? this.accountId ?? accountId),
+      email: String(outcome.email ?? this.email ?? email ?? ""),
+    };
+  }
+
+  async startDesktopPairing(
+    serviceUrl: string,
+    accountId: string,
+    email?: string,
+  ): Promise<DesktopPairingStarted> {
+    const outcome = await this.dispatchAction({
+      kind: "startDevicePairing",
+      serviceUrl,
+      accountId,
+      ...(email?.trim() ? { email: email.trim() } : {}),
+    });
+    return {
+      pairingId: String(outcome.pairingId ?? ""),
+      sas: String(outcome.sas ?? ""),
+      expiresAt: typeof outcome.expiresAt === "number" ? outcome.expiresAt : Date.now() + 5 * 60_000,
+      autoCompleting: outcome.autoCompleting === true,
+    };
+  }
+
+  async cancelDesktopPairing(): Promise<void> {
+    await this.dispatchAction({ kind: "cancelDevicePairing" });
+  }
+
+  async connectDesktopRelay(relayUrl: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "connectLiveRelay",
+      relayUrl,
+    });
+  }
+
+  async signOutDesktop(): Promise<void> {
+    await this.dispatchAction({ kind: "signOut" });
   }
 
   async refreshUsage(): Promise<void> {

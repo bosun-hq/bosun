@@ -797,8 +797,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         subtasks,
         usage,
         settings: SettingsView {
-            relay_url: "wss://relay.bosun.dev/v0/ws".into(),
-            account_url: "https://account.bosun.dev".into(),
+            relay_url: "wss://relay.bosun.sh/ws".into(),
+            account_url: "https://relay.bosun.sh".into(),
             keep_awake_when_running: true,
             preferred_editor: Some(EditorId::Cursor),
             installed_editors: vec![EditorId::Cursor, EditorId::VsCode, EditorId::Zed],
@@ -807,6 +807,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             default_permission_mode: PermissionMode::AutoEdit,
         },
         toasts: vec![],
+        pending_device_joins: vec![],
     };
 
     recompute_attention(&mut state, &thread_details);

@@ -6,11 +6,13 @@
 
 use bosun_client_core::ClientAction;
 use bosun_desktop::{
-    BosunApp, DesktopWebHost, LaunchConfig, RuntimeBridge, bind_global_keys, init_desktop_engine,
-    resolve_web_dist_dir,
+    BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
+    RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, init_desktop_engine,
+    resolve_web_dist_dir, webview,
 };
 use gpui::{
-    App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions, point, px, size,
+    App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
+    WindowOptions, point, px, size,
 };
 use gpui_component::Root;
 use gpui_kit_assets::AllAssets;
@@ -83,6 +85,47 @@ fn main() {
     application().with_assets(AllAssets).run(move |cx: &mut App| {
         gpui_component::init(cx);
         bind_global_keys(cx);
+        cx.on_action(|_: &QuitAppAction, cx| {
+            cx.quit();
+        });
+        cx.on_action(|_: &UndoAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Undo);
+        });
+        cx.on_action(|_: &RedoAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Redo);
+        });
+        cx.on_action(|_: &CutAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Cut);
+        });
+        cx.on_action(|_: &CopyAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Copy);
+        });
+        cx.on_action(|_: &PasteAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Paste);
+        });
+        cx.on_action(|_: &SelectAllAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::SelectAll);
+        });
+        cx.set_menus(vec![
+            Menu {
+                name: "Bosun".into(),
+                items: vec![MenuItem::action("Quit Bosun", QuitAppAction)],
+                disabled: false,
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::os_action("Undo", UndoAction, OsAction::Undo),
+                    MenuItem::os_action("Redo", RedoAction, OsAction::Redo),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Cut", CutAction, OsAction::Cut),
+                    MenuItem::os_action("Copy", CopyAction, OsAction::Copy),
+                    MenuItem::os_action("Paste", PasteAction, OsAction::Paste),
+                    MenuItem::os_action("Select All", SelectAllAction, OsAction::SelectAll),
+                ],
+                disabled: false,
+            },
+        ]);
 
         let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
         let options = WindowOptions {

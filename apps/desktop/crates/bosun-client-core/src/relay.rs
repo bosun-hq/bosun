@@ -7,12 +7,18 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use bosun_crypto::{b64u, from_b64u_fixed};
-use bosun_protocol::{
-    CommandEnvelope, DeviceIdentity, ListCheckpoint, MetaEnvelope, MetaStreamCursor,
-    RelayAuthChallenge, RelayAuthMode, build_command, open_command, parse_meta_stream_cursor,
-    relay_auth_response,
+use bosun_crypto::{
+    AccountKeys, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, parse_recovery_code,
+    random_bytes,
 };
+use bosun_protocol::{
+    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, ListCheckpoint,
+    MetaEnvelope, MetaStreamCursor, RelayAuthChallenge, RelayAuthMode, build_add_entry,
+    build_command, build_grant, build_key_active_entry, build_key_entry, build_revoke_entry,
+    committed_account_key, entry_hash, join_request, open_command, open_escrow_grant, open_grant,
+    parse_meta_stream_cursor, relay_auth_digest, relay_auth_response, verify_recovery_keys,
+};
+use zeroize::Zeroize;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -276,6 +282,12 @@ pub enum RelayWireMessage {
     Presence {
         device: String,
         online: bool,
+    },
+    JoinAnnounce {
+        rv: String,
+        device: String,
+        role: String,
+        expires_at: u64,
     },
     Command {
         envelope: Value,
@@ -621,6 +633,30 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 .to_owned();
             let online = val.get("online").and_then(Value::as_bool).unwrap_or(false);
             Ok(RelayWireMessage::Presence { device, online })
+        }
+        "join_announce" => {
+            let rv = val
+                .get("rv")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let device = val
+                .get("device")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let role = val
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let expires_at = val.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+            Ok(RelayWireMessage::JoinAnnounce {
+                rv,
+                device,
+                role,
+                expires_at,
+            })
         }
         "cmd" => {
             let envelope = val.get("env").cloned().unwrap_or(val);
@@ -1162,4 +1198,850 @@ where
 /// Utility helper for generating a fresh 32-byte base64url challenge nonce.
 pub fn random_challenge_nonce() -> String {
     b64u(&bosun_crypto::random_bytes::<32>())
+}
+
+fn validate_ws_url(raw: &str) -> Result<Url, RelayError> {
+    let url = Url::parse(raw).map_err(|e| RelayError::InvalidUrl(e.to_string()))?;
+    match url.scheme() {
+        "wss" => Ok(url),
+        "ws" => {
+            let is_loopback = matches!(
+                url.host(),
+                Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+            ) || matches!(url.host_str(), Some("localhost" | "::1" | "[::1]"));
+            if is_loopback {
+                Ok(url)
+            } else {
+                Err(RelayError::InvalidUrl(
+                    "Plaintext ws:// is only permitted for loopback relays".into(),
+                ))
+            }
+        }
+        other => Err(RelayError::InvalidUrl(format!(
+            "Unsupported relay scheme: {other}"
+        ))),
+    }
+}
+
+pub(crate) async fn connect_raw_auth_ws(
+    ws_url: &str,
+    account_id: &str,
+    member_id: &str,
+    sign_seed: &[u8; 32],
+    mode: RelayAuthMode,
+    timeout: Duration,
+) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, RelayError> {
+    let url = validate_ws_url(ws_url)?;
+    let (mut ws, _) = tokio::time::timeout(timeout, connect_async(url.as_str()))
+        .await
+        .map_err(|_| RelayError::Transport("Connection timed out".into()))?
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+
+    let hello = json!({
+        "v": 0,
+        "t": "hello",
+        "account": account_id,
+        "device": member_id,
+        "mode": mode.as_str(),
+    });
+    ws.send(Message::Text(hello.to_string().into()))
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+
+    match read_next_wire_msg(&mut ws, timeout).await? {
+        RelayWireMessage::Welcome { device, .. } if device == member_id => Ok(ws),
+        RelayWireMessage::Challenge(challenge) => {
+            let _ = from_b64u_fixed::<32>(&challenge.nonce)
+                .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
+            let digest = relay_auth_digest(account_id, member_id, &challenge, mode)
+                .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
+            let sig = ed25519_sign(sign_seed, &digest);
+            let auth = json!({ "v": 0, "t": "auth", "sig": b64u(&sig) });
+            ws.send(Message::Text(auth.to_string().into()))
+                .await
+                .map_err(|e| RelayError::Transport(e.to_string()))?;
+            match read_next_wire_msg(&mut ws, timeout).await? {
+                RelayWireMessage::Welcome { device, .. } if device == member_id => Ok(ws),
+                RelayWireMessage::Error { code, message } => {
+                    Err(RelayError::AuthFailed(format!("{code}: {message}")))
+                }
+                other => Err(RelayError::AuthFailed(format!(
+                    "Expected welcome after auth, got {other:?}"
+                ))),
+            }
+        }
+        RelayWireMessage::Error { code, message } => {
+            Err(RelayError::AuthFailed(format!("{code}: {message}")))
+        }
+        other => Err(RelayError::Protocol(format!(
+            "Unexpected handshake response: {other:?}"
+        ))),
+    }
+}
+
+async fn read_raw_json_msg<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    timeout: Duration,
+) -> Result<Value, RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let frame = tokio::time::timeout(timeout, ws.next())
+        .await
+        .map_err(|_| RelayError::Transport("Timed out waiting for relay reply".into()))?;
+    match frame {
+        Some(Ok(Message::Text(text))) => {
+            let val: Value = serde_json::from_str(text.as_str())
+                .map_err(|e| RelayError::Protocol(e.to_string()))?;
+            if let Some(t) = val.get("t").and_then(Value::as_str)
+                && (t == "error" || t == "rejected")
+            {
+                let code = val
+                    .get("code")
+                    .and_then(Value::as_str)
+                    .unwrap_or("rejected");
+                return Err(RelayError::Protocol(code.to_owned()));
+            }
+            Ok(val)
+        }
+        Some(Ok(Message::Close(cf))) => Err(RelayError::Transport(format!(
+            "Relay closed socket: {cf:?}"
+        ))),
+        Some(Err(e)) => Err(RelayError::Transport(e.to_string())),
+        None => Err(RelayError::Transport(
+            "Relay closed connection unexpectedly".into(),
+        )),
+        Some(Ok(_)) => Err(RelayError::Protocol("Unexpected non-text frame".into())),
+    }
+}
+
+pub(crate) async fn fetch_all_devs_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    account_id: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>, RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut after = 0u64;
+    let mut entries = Vec::new();
+    for _ in 0..1000 {
+        let req = json!({ "v": 0, "t": "devs", "account": account_id, "after": after });
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+        loop {
+            let msg = read_raw_json_msg(ws, timeout).await?;
+            match msg.get("t").and_then(Value::as_str) {
+                Some("dev") => entries.push(msg),
+                Some("devs_end") => {
+                    let more = msg.get("more").and_then(Value::as_bool).unwrap_or(false);
+                    let next = msg.get("next").and_then(Value::as_u64).unwrap_or(after);
+                    if !more {
+                        return Ok(entries);
+                    }
+                    after = next;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(RelayError::Protocol("Device list pagination exceeded limit".into()))
+}
+
+pub(crate) async fn fetch_all_grants_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    account_id: &str,
+    to_id: &str,
+    timeout: Duration,
+) -> Result<Vec<Value>, RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let mut after = 0u64;
+    let mut grants = Vec::new();
+    for _ in 0..1000 {
+        let req = json!({ "v": 0, "t": "grants", "to": to_id, "after": after });
+        ws.send(Message::Text(req.to_string().into()))
+            .await
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+        loop {
+            let msg = read_raw_json_msg(ws, timeout).await?;
+            match msg.get("t").and_then(Value::as_str) {
+                Some("grant") => {
+                    if msg.get("account").and_then(Value::as_str) == Some(account_id)
+                        && msg.get("to").and_then(Value::as_str) == Some(to_id)
+                    {
+                        grants.push(msg);
+                    }
+                }
+                Some("grants_end") => {
+                    let more = msg.get("more").and_then(Value::as_bool).unwrap_or(false);
+                    let next = msg.get("next").and_then(Value::as_u64).unwrap_or(after);
+                    if !more {
+                        return Ok(grants);
+                    }
+                    after = next;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Err(RelayError::Protocol("Grant pagination exceeded limit".into()))
+}
+
+pub(crate) async fn append_dev_entry_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    account_id: &str,
+    entry: &Value,
+    timeout: Duration,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let expected_seq = entry.get("seq").and_then(Value::as_u64);
+    ws.send(Message::Text(entry.to_string().into()))
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    loop {
+        let msg = read_raw_json_msg(ws, timeout).await?;
+        if msg.get("t").and_then(Value::as_str) == Some("dev_appended")
+            && msg.get("account").and_then(Value::as_str) == Some(account_id)
+            && msg.get("seq").and_then(Value::as_u64) == expected_seq
+        {
+            return Ok(());
+        }
+    }
+}
+
+pub(crate) async fn send_grant_ws<S>(
+    ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    grant: &Value,
+    timeout: Duration,
+) -> Result<(), RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let scope = grant.get("scope").and_then(Value::as_str).unwrap_or_default();
+    let key = grant.get("key").and_then(Value::as_str).unwrap_or_default();
+    let to = grant.get("to").and_then(Value::as_str).unwrap_or_default();
+    ws.send(Message::Text(grant.to_string().into()))
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    loop {
+        let msg = read_raw_json_msg(ws, timeout).await?;
+        if msg.get("t").and_then(Value::as_str) == Some("granted")
+            && msg.get("scope").and_then(Value::as_str) == Some(scope)
+            && msg.get("key").and_then(Value::as_str) == Some(key)
+            && msg.get("to").and_then(Value::as_str) == Some(to)
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Verifies an already-enrolled device identity can complete challenge-response authentication
+/// against the target relay (`mode: "device"`).
+pub async fn verify_device_on_relay_ws(
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+) -> Result<(), RelayError> {
+    let mut ws = connect_raw_auth_ws(
+        ws_url,
+        account_id,
+        &device.device,
+        &device.sign_seed,
+        RelayAuthMode::Device,
+        Duration::from_secs(15),
+    )
+    .await?;
+    let _ = ws.close(None).await;
+    Ok(())
+}
+
+/// Completes (or resumes) first-device account key provisioning (`k1` commitment, recipient +
+/// recovery escrow grants, `key_active`, and recipient grant readback verification) over an
+/// authenticated device WebSocket using pre-staged signed entries.
+#[allow(clippy::too_many_arguments)]
+pub async fn provision_staged_first_device_ws(
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+    genesis: &Value,
+    commit_entry: &Value,
+    local_grant: &Value,
+    escrow_grant: &Value,
+    now_ms: u64,
+) -> Result<Vec<Value>, RelayError> {
+    let timeout = Duration::from_secs(15);
+    let genesis_hash = entry_hash(genesis).map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let genesis_ckpt = ListCheckpoint {
+        account: account_id.to_owned(),
+        seq: 1,
+        hash: b64u(&genesis_hash),
+    };
+    let expected_commit = commit_entry
+        .get("commit")
+        .and_then(Value::as_str)
+        .ok_or_else(|| RelayError::Crypto("Staged k1 entry missing commit".into()))?;
+    let staged_list =
+        DeviceList::verify(account_id, &[genesis.clone(), commit_entry.clone()], None)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    // Verify staged local grant decrypts cleanly before touching remote relay state.
+    let _ = open_grant(local_grant, &staged_list, device)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    let mut ws = connect_raw_auth_ws(
+        ws_url,
+        account_id,
+        &device.device,
+        &device.sign_seed,
+        RelayAuthMode::Device,
+        timeout,
+    )
+    .await?;
+
+    let result = async {
+        let entries = fetch_all_devs_ws(&mut ws, account_id, timeout).await?;
+        let mut list = DeviceList::verify(account_id, &entries, Some(&genesis_ckpt))
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        list.require_active(&device.device, Some(DeviceRole::Client))
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+        let existing_k1_commit = list.account_key_commit("k1").map(str::to_owned);
+        if let Some(ref existing) = existing_k1_commit {
+            if existing != expected_commit {
+                return Err(RelayError::Crypto(
+                    "Conflicting k1 commitment on remote device list".into(),
+                ));
+            }
+        } else {
+            let entry_to_append = if list.entries().len() == 1 {
+                commit_entry.clone()
+            } else {
+                build_key_entry(
+                    &list,
+                    &device.device,
+                    &device.sign_seed,
+                    "k1",
+                    expected_commit,
+                    now_ms,
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?
+            };
+            append_dev_entry_ws(&mut ws, account_id, &entry_to_append, timeout).await?;
+            list.append(&entry_to_append)
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        }
+
+        if list.active_account_key().is_none() {
+            send_grant_ws(&mut ws, local_grant, timeout).await?;
+            send_grant_ws(&mut ws, escrow_grant, timeout).await?;
+
+            let peers: Vec<(String, [u8; 32])> = list
+                .active_devices(None)
+                .into_iter()
+                .filter(|d| d.device != device.device)
+                .map(|d| (d.device.clone(), d.box_pub))
+                .collect();
+            if !peers.is_empty() {
+                let opened = open_grant(local_grant, &staged_list, device)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let committed = CommittedKey {
+                    account: opened.account.clone(),
+                    scope: opened.scope.clone(),
+                    key: opened.key.clone(),
+                    secret: opened.secret,
+                    from_epoch: opened.from_epoch,
+                    commit: opened.commit.clone(),
+                    authority: opened.authority.clone(),
+                };
+                for (peer_id, peer_box) in peers {
+                    let g = build_grant(&committed, &peer_id, &peer_box, device, &list)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    send_grant_ws(&mut ws, &g, timeout).await?;
+                }
+            }
+
+            let active_entry = build_key_active_entry(
+                &list,
+                &device.device,
+                &device.sign_seed,
+                "k1",
+                now_ms,
+            )
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            append_dev_entry_ws(&mut ws, account_id, &active_entry, timeout).await?;
+            list.append(&active_entry)
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        }
+
+        if list.active_account_key() != Some("k1") || list.account_key_publication_suspended() {
+            return Err(RelayError::Protocol("Account key k1 did not activate".into()));
+        }
+
+        // Verify recipient grant is durably readable back from the relay before clearing stage.
+        let verify_grants =
+            fetch_all_grants_ws(&mut ws, account_id, &device.device, timeout).await?;
+        let mut verified_k1 = false;
+        for raw_g in &verify_grants {
+            if let Ok(opened) = open_grant(raw_g, &list, device)
+                && opened.scope == account_id
+                && opened.key == "k1"
+            {
+                verified_k1 = true;
+                break;
+            }
+        }
+        if !verified_k1 {
+            return Err(RelayError::Crypto(
+                "missing_key: first device could not read back published k1 grant".into(),
+            ));
+        }
+
+        Ok(list.entries().to_vec())
+    }
+    .await;
+
+    let _ = ws.close(None).await;
+    result
+}
+
+/// Completes first-device account key provisioning (`k1` commitment, recipient + recovery escrow
+/// grants, and `key_active`) over an authenticated device WebSocket after `POST /v0/accounts`.
+pub async fn provision_first_device_ws(
+    ws_url: &str,
+    account_id: &str,
+    device: &DeviceIdentity,
+    genesis: &Value,
+    now_ms: u64,
+) -> Result<Vec<Value>, RelayError> {
+    let mut secret = random_bytes::<32>();
+    let committed = committed_account_key(account_id, "k1", secret)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    secret.zeroize();
+    let mut staged_list = DeviceList::verify(account_id, std::slice::from_ref(genesis), None)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let commit_entry = build_key_entry(
+        &staged_list,
+        &device.device,
+        &device.sign_seed,
+        "k1",
+        &committed.commit,
+        now_ms,
+    )
+    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    staged_list
+        .append(&commit_entry)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let local_grant = build_grant(
+        &committed,
+        &device.device,
+        &device.box_public,
+        device,
+        &staged_list,
+    )
+    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let rbox = staged_list
+        .account_rbox()
+        .ok_or_else(|| RelayError::Crypto("Missing account rbox in genesis".into()))?;
+    let escrow_grant = build_grant(&committed, account_id, &rbox, device, &staged_list)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    provision_staged_first_device_ws(
+        ws_url,
+        account_id,
+        device,
+        genesis,
+        &commit_entry,
+        &local_grant,
+        &escrow_grant,
+        now_ms,
+    )
+    .await
+}
+
+fn next_account_key_id(current: Option<&str>) -> String {
+    let current_num = current
+        .and_then(|s| s.strip_prefix('k'))
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(0);
+    format!("k{}", current_num + 1)
+}
+
+async fn retire_stale_self_devices_and_rotate<S>(
+    dev_ws: &mut tokio_tungstenite::WebSocketStream<S>,
+    account_id: &str,
+    device: &DeviceIdentity,
+    mut current: DeviceList,
+    retire_self_devices: &[String],
+    now_ms: u64,
+    timeout: Duration,
+) -> Result<DeviceList, RelayError>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    for attempt in 0..6 {
+        let step_result: Result<DeviceList, RelayError> = async {
+            if attempt > 0 {
+                let ckpt = current
+                    .checkpoint()
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let entries = fetch_all_devs_ws(dev_ws, account_id, timeout).await?;
+                current = DeviceList::verify(account_id, &entries, Some(&ckpt))
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            }
+            current
+                .require_active(&device.device, Some(DeviceRole::Client))
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+            // 1. Revoke each tracked stale self-enrollment client while guaranteeing another active client remains.
+            for stale_id in retire_self_devices {
+                if stale_id == &device.device {
+                    continue;
+                }
+                let Some(info) = current.get(stale_id) else {
+                    continue;
+                };
+                if info.role != DeviceRole::Client || info.revoked_seq.is_some() {
+                    continue;
+                }
+                let has_other_active_client = current
+                    .active_devices(Some(DeviceRole::Client))
+                    .iter()
+                    .any(|member| member.device != *stale_id);
+                if !has_other_active_client {
+                    continue;
+                }
+                let rev = build_revoke_entry(
+                    &current,
+                    &device.device,
+                    &device.sign_seed,
+                    stale_id,
+                    now_ms,
+                    Vec::new(),
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                append_dev_entry_ws(dev_ws, account_id, &rev, timeout).await?;
+                current
+                    .append(&rev)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            }
+
+            // 2. Rotate account key whenever a revocation suspended publication.
+            if current.account_key_publication_suspended() {
+                let next_key = next_account_key_id(current.current_account_key());
+                let mut secret = random_bytes::<32>();
+                let committed = committed_account_key(account_id, &next_key, secret)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                secret.zeroize();
+
+                let key_entry = build_key_entry(
+                    &current,
+                    &device.device,
+                    &device.sign_seed,
+                    &next_key,
+                    &committed.commit,
+                    now_ms,
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                append_dev_entry_ws(dev_ws, account_id, &key_entry, timeout).await?;
+                current
+                    .append(&key_entry)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+                let rbox = current
+                    .account_rbox()
+                    .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
+                let escrow_g = build_grant(&committed, account_id, &rbox, device, &current)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                send_grant_ws(dev_ws, &escrow_g, timeout).await?;
+
+                for peer in current.active_devices(None) {
+                    let g = build_grant(&committed, &peer.device, &peer.box_pub, device, &current)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    send_grant_ws(dev_ws, &g, timeout).await?;
+                }
+
+                let active_entry = build_key_active_entry(
+                    &current,
+                    &device.device,
+                    &device.sign_seed,
+                    &next_key,
+                    now_ms,
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                append_dev_entry_ws(dev_ws, account_id, &active_entry, timeout).await?;
+                current
+                    .append(&active_entry)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+                if current.account_key_publication_suspended()
+                    || current.active_account_key() != Some(next_key.as_str())
+                {
+                    return Err(RelayError::Crypto(
+                        "enrollment_failed: rotated account key did not activate".into(),
+                    ));
+                }
+
+                let verify_grants =
+                    fetch_all_grants_ws(dev_ws, account_id, &device.device, timeout).await?;
+                let mut verified_new = false;
+                for raw_g in &verify_grants {
+                    if let Ok(opened) = open_grant(raw_g, &current, device)
+                        && opened.scope == current.account()
+                        && opened.key == next_key
+                    {
+                        verified_new = true;
+                        break;
+                    }
+                }
+                if !verified_new {
+                    return Err(RelayError::Crypto(
+                        "missing_key: could not read back rotated account key grant".into(),
+                    ));
+                }
+            }
+
+            Ok(current.clone())
+        }
+        .await;
+
+        match step_result {
+            Ok(updated) => return Ok(updated),
+            Err(RelayError::Protocol(code))
+                if matches!(
+                    code.as_str(),
+                    "seq_conflict" | "prev_mismatch" | "superseded" | "list_behind"
+                ) && attempt < 5 =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(current)
+}
+
+/// Joins a new client device to an existing account using a verified recovery code
+/// (automatic OS Keychain recovery sync or manual legacy recovery). Mirrors `recoverJoinedDevice`.
+///
+/// After the replacement device is verified active with readable grants, cleanly revokes any
+/// tracked `retire_self_devices` belonging strictly to this local installation and completes
+/// standard account key rotation so no ghost active client devices accumulate.
+pub async fn recover_joined_device_ws(
+    ws_url: &str,
+    account_id: &str,
+    recovery_code: &str,
+    device: &DeviceIdentity,
+    retire_self_devices: &[String],
+    now_ms: u64,
+) -> Result<Vec<Value>, RelayError> {
+    let timeout = Duration::from_secs(15);
+    let (mut entropy, pinned_account) = parse_recovery_code(recovery_code)
+        .map_err(|e| RelayError::Crypto(format!("invalid_recovery: {e}")))?;
+    let keys: AccountKeys = account_from_entropy(&entropy, pinned_account.as_deref())
+        .map_err(|e| RelayError::Crypto(format!("invalid_recovery: {e}")))?;
+    entropy.zeroize();
+    if keys.account != account_id {
+        return Err(RelayError::Crypto(
+            "wrong_account: recovery code belongs to another account".into(),
+        ));
+    }
+
+    let mut trusted: Option<ListCheckpoint> = None;
+    for _attempt in 0..4 {
+        let mut rec_ws = connect_raw_auth_ws(
+            ws_url,
+            account_id,
+            &keys.account,
+            &keys.root_seed,
+            RelayAuthMode::Recovery,
+            timeout,
+        )
+        .await?;
+
+        let rec_step: Result<Option<(DeviceList, Vec<CommittedKey>)>, RelayError> = async {
+            let entries = fetch_all_devs_ws(&mut rec_ws, account_id, timeout).await?;
+            let mut list = DeviceList::verify(account_id, &entries, trusted.as_ref())
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            verify_recovery_keys(&list, &keys)
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+            let raw_grants = fetch_all_grants_ws(&mut rec_ws, account_id, &keys.account, timeout).await?;
+            let mut escrow_map: std::collections::BTreeMap<String, CommittedKey> =
+                std::collections::BTreeMap::new();
+            for raw_g in &raw_grants {
+                if let Ok(opened) = open_escrow_grant(raw_g, &list, &keys) {
+                    let map_key = format!("{}:{}", opened.scope, opened.key);
+                    escrow_map.entry(map_key).or_insert(CommittedKey {
+                        account: opened.account.clone(),
+                        scope: opened.scope.clone(),
+                        key: opened.key.clone(),
+                        secret: opened.secret,
+                        from_epoch: opened.from_epoch,
+                        commit: opened.commit.clone(),
+                        authority: opened.authority.clone(),
+                    });
+                }
+            }
+            let escrow: Vec<CommittedKey> = escrow_map.into_values().collect();
+            let needs_initial_key = list.active_account_key().is_none();
+            if !needs_initial_key
+                && let Some(active) = list.active_account_key()
+                && !escrow
+                    .iter()
+                    .any(|m| m.scope == list.account() && m.key == active)
+            {
+                return Err(RelayError::Crypto(
+                    "missing_key: active account key not found in recovery escrow".into(),
+                ));
+            }
+
+            if list.get(&device.device).is_none() {
+                let req = join_request(device, account_id);
+                let add = build_add_entry(&list, &keys.account, &keys.root_seed, &req, now_ms)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                match append_dev_entry_ws(&mut rec_ws, account_id, &add, timeout).await {
+                    Ok(()) => {
+                        list.append(&add)
+                            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    }
+                    Err(RelayError::Protocol(code)) if code == "seq_conflict" => {
+                        trusted = list.checkpoint().ok();
+                        return Ok(None);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+            list.require_active(&device.device, Some(DeviceRole::Client))
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            Ok(Some((list, escrow)))
+        }
+        .await;
+        let _ = rec_ws.close(None).await;
+
+        let Some((list, escrow)) = rec_step? else {
+            continue;
+        };
+
+        let ckpt = list
+            .checkpoint()
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        let mut dev_ws = connect_raw_auth_ws(
+            ws_url,
+            account_id,
+            &device.device,
+            &device.sign_seed,
+            RelayAuthMode::Device,
+            timeout,
+        )
+        .await?;
+
+        let enrolled = async {
+            let entries = fetch_all_devs_ws(&mut dev_ws, account_id, timeout).await?;
+            let mut current = DeviceList::verify(account_id, &entries, Some(&ckpt))
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            current
+                .require_active(&device.device, Some(DeviceRole::Client))
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+            if current.active_account_key().is_none() {
+                let mut secret = random_bytes::<32>();
+                let committed = committed_account_key(account_id, "k1", secret)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                secret.zeroize();
+                let key_entry = build_key_entry(
+                    &current,
+                    &device.device,
+                    &device.sign_seed,
+                    "k1",
+                    &committed.commit,
+                    now_ms,
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                append_dev_entry_ws(&mut dev_ws, account_id, &key_entry, timeout).await?;
+                current
+                    .append(&key_entry)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let rbox = current
+                    .account_rbox()
+                    .ok_or_else(|| RelayError::Crypto("Missing account rbox".into()))?;
+                let escrow_g = build_grant(&committed, account_id, &rbox, device, &current)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                send_grant_ws(&mut dev_ws, &escrow_g, timeout).await?;
+                for peer in current.active_devices(None) {
+                    let g = build_grant(&committed, &peer.device, &peer.box_pub, device, &current)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    send_grant_ws(&mut dev_ws, &g, timeout).await?;
+                }
+                let active_entry = build_key_active_entry(
+                    &current,
+                    &device.device,
+                    &device.sign_seed,
+                    "k1",
+                    now_ms,
+                )
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                append_dev_entry_ws(&mut dev_ws, account_id, &active_entry, timeout).await?;
+                current
+                    .append(&active_entry)
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            } else {
+                for mat in &escrow {
+                    let g = build_grant(mat, &device.device, &device.box_public, device, &current)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    send_grant_ws(&mut dev_ws, &g, timeout).await?;
+                }
+            }
+
+            // Confirm recipient grants are durably readable by the new device.
+            let verify_grants =
+                fetch_all_grants_ws(&mut dev_ws, account_id, &device.device, timeout).await?;
+            let active_key_id = current
+                .active_account_key()
+                .ok_or_else(|| RelayError::Crypto("missing_key: no active account key".into()))?;
+            let mut verified_active = false;
+            for raw_g in &verify_grants {
+                if let Ok(opened) = open_grant(raw_g, &current, device)
+                    && opened.scope == current.account()
+                    && opened.key == active_key_id
+                {
+                    verified_active = true;
+                    break;
+                }
+            }
+            if !verified_active {
+                return Err(RelayError::Crypto(
+                    "missing_key: joined device could not read back its active account key grant"
+                        .into(),
+                ));
+            }
+            let final_list = if !retire_self_devices.is_empty()
+                || current.account_key_publication_suspended()
+            {
+                retire_stale_self_devices_and_rotate(
+                    &mut dev_ws,
+                    account_id,
+                    device,
+                    current,
+                    retire_self_devices,
+                    now_ms,
+                    timeout,
+                )
+                .await?
+            } else {
+                current
+            };
+            Ok(final_list.entries().to_vec())
+        }
+        .await;
+        let _ = dev_ws.close(None).await;
+        return enrolled;
+    }
+    Err(RelayError::Protocol(
+        "Failed to join device after repeated sequence conflicts".into(),
+    ))
 }

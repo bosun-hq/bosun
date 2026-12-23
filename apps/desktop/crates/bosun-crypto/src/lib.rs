@@ -11,6 +11,7 @@
 pub mod blob;
 pub mod canonical;
 pub mod encoding;
+pub mod pairing;
 pub mod primitives;
 
 pub use blob::{
@@ -26,6 +27,10 @@ pub use encoding::{
     is_device_id, is_key_id, is_project_id, is_slot_id, is_thread_id, is_wire_id, key_commit,
     key_id_of, key_number, parse_recovery_code, recovery_code_of, result_command_id, thread_id_of,
     user_message_item_id,
+};
+pub use pairing::{
+    CPaceExchange, CPaceRole, PairChannel, PairChannelRole, cpace_generator, pair_sas,
+    pair_share_commitment, pairing_session_id, start_cpace, start_cpace_with_scalar,
 };
 pub use primitives::{
     chacha20poly1305_open, chacha20poly1305_seal, clear_crypto_caches, ed25519_public_key,

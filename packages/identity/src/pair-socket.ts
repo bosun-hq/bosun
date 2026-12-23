@@ -8,13 +8,13 @@ export class PairSocket {
   private readonly receiveQueue = new PairMailbox<PairRelayMessage>(512);
   private readonly ws: WebSocket;
 
-  constructor(url: string, start: readonly object[]) {
+  constructor(url: string, start: readonly object[], openSocket?: (url: string) => WebSocket) {
     const endpoint = new URL(url);
     if (endpoint.protocol !== "wss:" && !(endpoint.protocol === "ws:" && isRelayLoopback(endpoint.hostname))) {
       throw new ProtocolError("invalid", "Pairing relay requires TLS");
     }
     if (endpoint.pathname === "/") endpoint.pathname = "/ws";
-    this.ws = new WebSocket(endpoint.toString());
+    this.ws = openSocket ? openSocket(endpoint.toString()) : new WebSocket(endpoint.toString());
     this.ws.onopen = () => { for (const message of start) this.send(message); };
     this.ws.onmessage = ({ data }) => {
       try {
@@ -59,7 +59,10 @@ export class PairSocket {
 }
 
 export class WebSocketRendezvous implements Rendezvous {
-  constructor(private readonly relay: string) {}
+  constructor(
+    private readonly relay: string,
+    private readonly openSocket?: (url: string) => WebSocket,
+  ) {}
 
   open(rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
     return this.connect("pair_open", rv, signal, options);
@@ -71,7 +74,11 @@ export class WebSocketRendezvous implements Rendezvous {
   private async connect(t: "pair_open" | "pair_join", rv: string, signal: AbortSignal, options?: RendezvousOptions): Promise<RendezvousLink> {
     const requestedProto = options?.proto === 1 ? 1 : 0;
     const frame = requestedProto === 1 ? { v: 0, t, rv, proto: 1 } : { v: 0, t, rv };
-    const socket = new PairSocket(pairRelayUrl(this.relay), [{ v: 0, t: "hello", mode: "pair" }, frame]);
+    const socket = new PairSocket(
+      pairRelayUrl(this.relay),
+      [{ v: 0, t: "hello", mode: "pair" }, frame],
+      this.openSocket,
+    );
     const expected = async (type: string, deadline: AbortSignal): Promise<PairRelayMessage> => {
       for (;;) {
         const msg = await socket.receive(deadline);

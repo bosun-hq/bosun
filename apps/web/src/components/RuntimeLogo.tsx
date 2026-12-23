@@ -136,10 +136,10 @@ export function RuntimeTile({
           aria-label={status === "waiting" ? "等你处理" : status === "running" ? "运行中" : "新结果"}
           style={{
             position: "absolute",
-            width: 10,
-            height: 10,
-            right: -4,
-            top: -4,
+            width: 11,
+            height: 11,
+            right: -5,
+            top: -5,
             borderRadius: "50%",
             background: TILE_STATUS_COLOR[status],
             border: "2px solid var(--bg)",

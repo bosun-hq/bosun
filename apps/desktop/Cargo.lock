@@ -694,7 +694,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-client-core"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "bosun-crypto",
@@ -732,12 +732,13 @@ dependencies = [
 
 [[package]]
 name = "bosun-crypto"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "base64 0.22.1",
  "blake2",
  "chacha20poly1305",
  "crypto_box",
+ "curve25519-dalek",
  "ed25519-dalek",
  "hex",
  "hkdf 0.12.4",
@@ -754,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-desktop"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "async-channel",
  "bosun-client-core",
@@ -780,7 +781,7 @@ dependencies = [
 
 [[package]]
 name = "bosun-protocol"
-version = "0.1.0"
+version = "0.1.4"
 dependencies = [
  "bosun-crypto",
  "hex",

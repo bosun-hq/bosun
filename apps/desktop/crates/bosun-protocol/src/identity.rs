@@ -1987,28 +1987,87 @@ pub fn open_grant(
     list: &DeviceList,
     reader: &DeviceIdentity,
 ) -> Result<OpenedGrant, IdentityError> {
+    open_grant_with_key(raw, list, &reader.device, &reader.box_secret)
+}
+
+/// Verifies that an account's `DeviceList` matches the derived `AccountKeys` (`root` and `rbox`).
+pub fn verify_recovery_keys(list: &DeviceList, account: &AccountKeys) -> Result<(), IdentityError> {
+    if list.account() != account.account {
+        return Err(IdentityError::new(
+            "wrong_account",
+            "recovery keys belong to a different account",
+        ));
+    }
+    if list.account_root() != Some(account.root_public)
+        || list.account_rbox() != Some(account.rbox_public)
+    {
+        return Err(IdentityError::new(
+            "invalid_recovery",
+            "recovery keys do not match the verified device list",
+        ));
+    }
+    Ok(())
+}
+
+/// Opens a recovery-escrow grant addressed to `account.account` using `account.rbox_secret`.
+pub fn open_escrow_grant(
+    raw: &Value,
+    list: &DeviceList,
+    account: &AccountKeys,
+) -> Result<OpenedGrant, IdentityError> {
+    open_grant_with_key(raw, list, &account.account, &account.rbox_secret)
+}
+
+fn open_grant_with_key(
+    raw: &Value,
+    list: &DeviceList,
+    expected_recipient: &str,
+    recipient_box_secret: &[u8; 32],
+) -> Result<OpenedGrant, IdentityError> {
     let g = verify_grant(list, raw, false)?;
-    if g.to != reader.device {
+    if g.to != expected_recipient {
         return Err(IdentityError::new(
             "wrong_recipient",
             format!("grant is addressed to {}", g.to),
         ));
     }
     let ct_bytes = from_b64u(&g.ct)?;
-    let plain = open_sealed_box(&reader.box_secret, &ct_bytes)?;
+    let plain = open_sealed_box(recipient_box_secret, &ct_bytes)?;
     let body_val: Value = serde_json::from_slice(&plain)
         .map_err(|_| IdentityError::invalid("grant body is not JSON"))?;
-    let body = exact_fields(
-        &body_val,
-        &["account", "scope", "key", "secret", "ckpt"],
-        "grant body",
-    )?;
+    let body = if g.recovery_generation.is_some() {
+        exact_fields(
+            &body_val,
+            &[
+                "account",
+                "scope",
+                "key",
+                "secret",
+                "ckpt",
+                "recoveryGeneration",
+            ],
+            "grant body",
+        )?
+    } else {
+        exact_fields(
+            &body_val,
+            &["account", "scope", "key", "secret", "ckpt"],
+            "grant body",
+        )?
+    };
     if body.get("account").and_then(Value::as_str) != Some(g.account.as_str())
         || body.get("scope").and_then(Value::as_str) != Some(g.scope.as_str())
         || body.get("key").and_then(Value::as_str) != Some(g.key.as_str())
     {
         return Err(IdentityError::invalid(
             "grant body does not match its header",
+        ));
+    }
+    if let Some(expected_gen) = g.recovery_generation
+        && body.get("recoveryGeneration").and_then(Value::as_u64) != Some(expected_gen)
+    {
+        return Err(IdentityError::invalid(
+            "grant body recoveryGeneration does not match its header",
         ));
     }
     let secret_str = body

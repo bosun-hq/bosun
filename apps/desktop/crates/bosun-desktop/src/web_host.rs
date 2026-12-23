@@ -418,8 +418,10 @@ fn build_bridge_snapshot(ctx: &HostContext) -> Value {
             }
         }
     }
+    let devices = ctx.engine.verified_devices();
     json!({
         "state": state,
+        "devices": devices,
         "threadDetails": thread_details,
         "artifactPreviews": artifact_previews,
         "buildInfo": {
@@ -628,6 +630,43 @@ enum DesktopBridgeAction {
         #[serde(rename = "openBrowser", default = "default_true")]
         open_browser: bool,
     },
+    SendEmailOtp {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+        email: String,
+    },
+    SignInEmailOtp {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+        email: String,
+        otp: String,
+    },
+    RecoverAccountWithCode {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+        #[serde(rename = "accountId")]
+        account_id: String,
+        #[serde(rename = "recoveryCode")]
+        recovery_code: String,
+        email: Option<String>,
+    },
+    StartDevicePairing {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+        #[serde(rename = "accountId")]
+        account_id: String,
+        email: Option<String>,
+    },
+    CancelDevicePairing,
+    RespondDeviceJoin {
+        id: String,
+        approve: bool,
+    },
+    ConnectLiveRelay {
+        #[serde(rename = "relayUrl")]
+        relay_url: String,
+    },
+    SignOut,
 }
 
 #[derive(Debug, Deserialize)]
@@ -917,6 +956,46 @@ async fn handle_bridge_action(
             artifact_id,
             open_browser,
         },
+        DesktopBridgeAction::SendEmailOtp { service_url, email } => {
+            ClientAction::SendEmailOtp { service_url, email }
+        }
+        DesktopBridgeAction::SignInEmailOtp {
+            service_url,
+            email,
+            otp,
+        } => ClientAction::SignInEmailOtp {
+            account_url: service_url,
+            email,
+            otp,
+        },
+        DesktopBridgeAction::RecoverAccountWithCode {
+            service_url,
+            account_id,
+            recovery_code,
+            email,
+        } => ClientAction::RecoverAccountWithCode {
+            service_url,
+            account_id,
+            recovery_code: Zeroizing::new(recovery_code),
+            email,
+        },
+        DesktopBridgeAction::StartDevicePairing {
+            service_url,
+            account_id,
+            email,
+        } => ClientAction::StartDevicePairing {
+            service_url,
+            account_id,
+            email,
+        },
+        DesktopBridgeAction::CancelDevicePairing => ClientAction::CancelDevicePairing,
+        DesktopBridgeAction::RespondDeviceJoin { id, approve } => {
+            ClientAction::RespondDeviceJoin { id, approve }
+        }
+        DesktopBridgeAction::ConnectLiveRelay { relay_url } => {
+            ClientAction::ConnectLiveRelay { relay_url }
+        }
+        DesktopBridgeAction::SignOut => ClientAction::SignOut,
     };
 
     match ctx.engine.dispatch(client_action).await {
@@ -951,6 +1030,34 @@ async fn handle_bridge_action(
                 ActionOutcome::SignedIn { account_id, email } => {
                     json!({ "kind": "signedIn", "accountId": account_id, "email": email })
                 }
+                ActionOutcome::EnrollmentRequired {
+                    account_id,
+                    email,
+                    sponsor_online,
+                    sponsor_reachable,
+                    pair_v1,
+                    has_passphrase_vault,
+                } => json!({
+                    "kind": "enrollmentRequired",
+                    "accountId": account_id,
+                    "email": email,
+                    "sponsorOnline": sponsor_online,
+                    "sponsorReachable": sponsor_reachable,
+                    "pairV1": pair_v1,
+                    "hasPassphraseVault": has_passphrase_vault,
+                }),
+                ActionOutcome::PairingStarted {
+                    pairing_id,
+                    sas,
+                    expires_at_ms,
+                    auto_completing,
+                } => json!({
+                    "kind": "pairingStarted",
+                    "pairingId": pairing_id,
+                    "sas": sas,
+                    "expiresAt": expires_at_ms,
+                    "autoCompleting": auto_completing,
+                }),
                 ActionOutcome::RelayConnecting => json!({ "kind": "relayConnecting" }),
             };
             let payload = ActionResponsePayload {

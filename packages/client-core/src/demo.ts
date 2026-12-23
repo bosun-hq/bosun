@@ -39,7 +39,7 @@ const DAY = 24 * HOUR;
 
 function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineId | null, runtimeFilter: RuntimeLabel | null): UsageBucket[] {
   const machineScale = machineFilter === "dev_macbook_pro" ? 0.64 : machineFilter === "dev_gpu_box_01" ? 0.36 : 1;
-  const count = range === "24h" ? 24 : range === "7d" ? 7 : 30;
+  const count = range === "24h" ? 24 : range === "7d" ? 7 : range === "90d" ? 90 : 30;
   const buckets: UsageBucket[] = [];
 
   for (let i = 0; i < count; i++) {
@@ -1200,7 +1200,7 @@ export function deriveWebPushCekAndNonce(
         return (a.remainingPct ?? 100) - (b.remainingPct ?? 100);
       });
 
-    const sessions = filter.range === "24h" ? 18 : filter.range === "7d" ? 84 : 241;
+    const sessions = filter.range === "24h" ? 18 : filter.range === "7d" ? 84 : filter.range === "90d" ? 688 : 241;
     const cacheRead = Math.round(totalTokens * 0.69);
     const cacheWrite = Math.round(totalTokens * 0.08);
     const output = Math.round(totalTokens * 0.14);
@@ -1222,6 +1222,13 @@ export function deriveWebPushCekAndNonce(
       buckets,
       models,
       limits: filteredLimits,
+      capabilities: {
+        ranges: ["24h", "7d", "30d", "90d"],
+        machineFilter: true,
+        tokenSplitAvailable: true,
+        cacheWriteAvailable: true,
+        cacheSavingsAvailable: true,
+      },
     };
   }
 

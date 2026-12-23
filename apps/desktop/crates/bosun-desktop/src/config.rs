@@ -7,7 +7,7 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     AppState, AuthState, ClientEngine, CredentialStore, EncryptedFileCredentialStore, EngineError,
     LiveEngineConfig, MachineView, OsCredentialStore, RuntimeStatusView, ThemeMode,
-    default_data_directory, visible_runtimes,
+    default_data_directory, normalize_service_endpoints, visible_runtimes,
 };
 
 /// Top-level route displayed in the Bosun Desktop window.
@@ -458,23 +458,13 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
         return Ok((ClientEngine::new_demo(), false));
     }
 
-    let resolved_data_dir = config
+    let data_dir = config
         .data_dir
         .clone()
-        .or_else(|| default_data_directory().ok());
-    let has_existing_store = resolved_data_dir
-        .as_deref()
-        .is_some_and(ClientEngine::has_persisted_store);
-    let wants_live =
-        config.live || config.relay_url.is_some() || config.account_id.is_some() || has_existing_store;
-
-    if !wants_live {
-        return Ok((ClientEngine::new_demo(), false));
-    }
-
-    let data_dir = resolved_data_dir.ok_or_else(|| {
-        EngineError::InvalidInput("Could not resolve persistent desktop data directory".into())
-    })?;
+        .or_else(|| default_data_directory().ok())
+        .ok_or_else(|| {
+            EngineError::InvalidInput("Could not resolve persistent desktop data directory".into())
+        })?;
     let credentials: Arc<dyn CredentialStore> = match &config.credential_key_file {
         Some(key_file) => Arc::new(EncryptedFileCredentialStore::open_with_key_file(
             &data_dir, key_file,
@@ -483,14 +473,18 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
     };
 
     let default_live = LiveEngineConfig::default();
+    let (relay_url, account_url) = match config.relay_url.as_deref() {
+        Some(raw) => {
+            let (http_origin, ws_url) = normalize_service_endpoints(raw)?;
+            (ws_url, http_origin)
+        }
+        None => (default_live.relay_url, default_live.account_url),
+    };
     let live_cfg = LiveEngineConfig {
         data_dir: Some(data_dir),
         credentials,
-        relay_url: config
-            .relay_url
-            .clone()
-            .unwrap_or(default_live.relay_url),
-        account_url: default_live.account_url,
+        relay_url,
+        account_url,
         account_id: config.account_id.clone(),
         email: config.email.clone(),
         device_identity: None,
@@ -638,4 +632,80 @@ pub fn has_low_quota_warning(state: &AppState) -> bool {
         .quotas
         .iter()
         .any(|q| q.low_remaining_warning || q.remaining_fraction <= 0.15)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bosun_client_core::ConnectionState;
+
+    struct TempDirGuard(PathBuf);
+    impl TempDirGuard {
+        fn new(prefix: &str) -> Self {
+            let unique = format!(
+                "{prefix}_{}_{}",
+                std::process::id(),
+                bosun_client_core::bosun_crypto::b64u(&bosun_client_core::bosun_crypto::random_bytes::<6>())
+            );
+            let dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&dir).expect("create temp test dir");
+            Self(dir)
+        }
+    }
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn fresh_launch_without_demo_never_falls_back_to_demo_or_dev_host() {
+        let dir = TempDirGuard::new("bosun_cfg_fresh");
+        let key_file = dir.0.join("cred.key");
+        std::fs::write(&key_file, [7u8; 32]).expect("write 32-byte key");
+
+        let cfg = LaunchConfig {
+            data_dir: Some(dir.0.clone()),
+            credential_key_file: Some(key_file),
+            ..LaunchConfig::default()
+        };
+        let (engine, should_auto_connect) = init_desktop_engine(&cfg).expect("init fresh live engine");
+        let st = engine.state();
+
+        assert!(!matches!(st.connection_state, ConnectionState::Demo));
+        assert!(st.threads.is_empty(), "fresh launch must not load fixture threads");
+        assert!(st.machines.is_empty(), "fresh launch must not load fixture machines");
+        assert!(!should_auto_connect, "unsigned fresh launch must not auto-connect");
+        assert_eq!(st.settings.relay_url, "wss://relay.bosun.sh/ws");
+        assert_eq!(st.settings.account_url, "https://relay.bosun.sh");
+        assert!(
+            !st.settings.relay_url.contains("bosun.dev"),
+            "fresh launch must not depend on expired dev host"
+        );
+    }
+
+    #[test]
+    fn explicit_demo_flag_opens_demo_world_and_custom_relay_normalizes() {
+        let demo_cfg = LaunchConfig {
+            demo: true,
+            ..LaunchConfig::default()
+        };
+        let (demo_engine, auto) = init_desktop_engine(&demo_cfg).expect("init demo engine");
+        assert!(matches!(demo_engine.state().connection_state, ConnectionState::Demo));
+        assert!(!demo_engine.state().threads.is_empty());
+        assert!(!auto);
+
+        let dir = TempDirGuard::new("bosun_cfg_custom");
+        let key_file = dir.0.join("cred.key");
+        std::fs::write(&key_file, [9u8; 32]).expect("write 32-byte key");
+        let custom_cfg = LaunchConfig {
+            data_dir: Some(dir.0.clone()),
+            credential_key_file: Some(key_file),
+            relay_url: Some("http://127.0.0.1:4321".into()),
+            ..LaunchConfig::default()
+        };
+        let (engine, _) = init_desktop_engine(&custom_cfg).expect("init custom relay engine");
+        assert_eq!(engine.state().settings.account_url, "http://127.0.0.1:4321");
+        assert_eq!(engine.state().settings.relay_url, "ws://127.0.0.1:4321/ws");
+    }
 }

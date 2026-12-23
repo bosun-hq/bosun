@@ -16,7 +16,10 @@ pub mod web_host;
 pub mod webview;
 
 #[cfg(feature = "gui")]
-pub use app::{BosunApp, bind_global_keys};
+pub use app::{
+    BosunApp, CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction,
+    UndoAction, bind_global_keys,
+};
 pub use config::{
     AppView, LaunchConfig, SettingsPage, ShortcutIntent, ShortcutOutcome, UiShellMode,
     init_desktop_engine,

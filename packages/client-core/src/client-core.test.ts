@@ -375,11 +375,14 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect(demo.thread("thr_web_push")?.summary.location.permissionMode).toBe("auto_edit");
     expect(demo.thread("thr_kv_cache")?.summary.location.permissionMode).toBe("auto_edit");
 
-    // Low-remaining runtime (<= 15%) is sorted first in limits
+    // Low-remaining runtime (<= 15%) is sorted first in limits, and 90d range is supported
     const usage = demo.usage({ range: "30d", machineId: null, runtime: null });
     expect(usage.totalCostUsd).toBe(946.42);
     expect(usage.limits[0]?.runtime).toBe("Codex");
     expect(usage.limits[0]?.remainingPct).toBe(12);
+    const usage90d = demo.usage({ range: "90d", machineId: null, runtime: null });
+    expect(usage90d.buckets).toHaveLength(90);
+    expect(usage90d.capabilities?.ranges).toContain("90d");
 
     // Individual signatures for each approval
     const receipt1 = await demo.approve("thr_web_push", "itm_ap_file", "approve_once");
@@ -962,5 +965,133 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     } finally {
       srv.stop(true);
     }
+  });
+
+  test("DesktopBridgeDataSource.usage() filters range/runtime honestly and never fabricates splits or machine-filtered totals", () => {
+    const daily = Array.from({ length: 10 }, (_, idx) => ({
+      date: `2026-12-${String(10 + idx).padStart(2, "0")}`,
+      claudeTokens: 100_000,
+      codexTokens: 50_000,
+      agyTokens: 20_000,
+      claudeCostUsd: 10,
+      codexCostUsd: 5,
+      agyCostUsd: 2,
+    }));
+
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:45679", token: "tok_usage", client: "bosun-desktop", artifactExternalBrowser: true },
+      {
+        state: {
+          connectionState: "connected",
+          authState: { signedIn: true, accountId: "acc_u", deviceId: "dev_u" },
+          machines: [],
+          projects: [],
+          threads: [],
+          attention: [],
+          subtasks: [],
+          usage: {
+            totalTokens: 1_700_000,
+            totalCostUsd: 170,
+            activeSessions: 12,
+            daily,
+            byRuntime: [
+              {
+                runtime: "claude",
+                label: "Claude Code",
+                inputTokens: 180_000,
+                outputTokens: 120_000,
+                cachedTokens: 700_000,
+                totalTokens: 1_000_000,
+                costUsd: 100,
+                sessionCount: 7,
+              },
+              {
+                runtime: "codex",
+                label: "Codex",
+                inputTokens: 110_000,
+                outputTokens: 90_000,
+                cachedTokens: 300_000,
+                totalTokens: 500_000,
+                costUsd: 50,
+                sessionCount: 4,
+              },
+              {
+                runtime: "agy",
+                label: "Antigravity",
+                inputTokens: 40_000,
+                outputTokens: 30_000,
+                cachedTokens: 130_000,
+                totalTokens: 200_000,
+                costUsd: 20,
+                sessionCount: 1,
+              },
+            ],
+            quotas: [
+              { id: "q_claude", runtime: "claude", label: "5 小时窗口", remainingFraction: 0.72, lowRemainingWarning: false },
+              { id: "q_codex", runtime: "codex", label: "5 小时窗口", remainingFraction: 0.11, lowRemainingWarning: true },
+            ],
+          },
+        },
+        threadDetails: {},
+      },
+    );
+
+    // Full 30d window uses REAL byRuntime token splits (zero hardcoded 0.65/0.09/0.14/0.38 fabrication!)
+    const full = bridge.usage({ range: "30d", machineId: null, runtime: null });
+    expect(full.totalCostUsd).toBe(170);
+    expect(full.totalTokens).toBe(1_700_000);
+    expect(full.buckets).toHaveLength(10);
+    expect(full.tokenSplit).toEqual({
+      cacheRead: 1_130_000,
+      cacheWrite: 0,
+      output: 240_000,
+      uncachedInput: 330_000,
+      cacheSavingsUsd: 0,
+    });
+    expect(full.capabilities).toMatchObject({
+      ranges: ["24h", "7d", "30d"],
+      machineFilter: false,
+      tokenSplitAvailable: true,
+      cacheWriteAvailable: false,
+      cacheSavingsAvailable: false,
+    });
+    expect(full.limits[0]?.runtime).toBe("Codex");
+
+    // Runtime filter narrows totals, buckets, models, sessions, splits, and limits to Claude only
+    const claudeOnly = bridge.usage({ range: "30d", machineId: null, runtime: "Claude Code" });
+    expect(claudeOnly.totalCostUsd).toBe(100);
+    expect(claudeOnly.totalTokens).toBe(1_000_000);
+    expect(claudeOnly.sessions).toBe(7);
+    expect(claudeOnly.activeRuntimes).toEqual(["Claude Code"]);
+    expect(claudeOnly.models).toHaveLength(1);
+    expect(claudeOnly.models[0]?.shareCost).toBeCloseTo(1);
+    expect(claudeOnly.tokenSplit.cacheRead).toBe(700_000);
+    expect(claudeOnly.tokenSplit.output).toBe(120_000);
+    expect(claudeOnly.tokenSplit.uncachedInput).toBe(180_000);
+    expect(claudeOnly.limits.map(l => l.runtime)).toEqual(["Claude Code"]);
+
+    // Shorter 7d range slices daily buckets and recomputes totals instead of reusing 10d summary,
+    // and marks tokenSplitAvailable=false since daily rows lack input/output/cache breakdown
+    const last7d = bridge.usage({ range: "7d", machineId: null, runtime: null });
+    expect(last7d.buckets).toHaveLength(7);
+    expect(last7d.totalCostUsd).toBe(119);
+    expect(last7d.totalTokens).toBe(1_190_000);
+    expect(last7d.capabilities?.tokenSplitAvailable).toBe(false);
+
+    // 24h range slices latest 1 day and adds honest daily-granularity note
+    const last24h = bridge.usage({ range: "24h", machineId: null, runtime: "Codex" });
+    expect(last24h.buckets).toHaveLength(1);
+    expect(last24h.totalCostUsd).toBe(5);
+    expect(last24h.totalTokens).toBe(50_000);
+    expect(last24h.capabilities?.notes?.[0]).toContain("24 小时");
+
+    // Machine filter is unsupported by bridge snapshot -> never presents unchanged totals as machine-filtered!
+    const byMachine = bridge.usage({ range: "30d", machineId: "dev_mac_1", runtime: null });
+    expect(byMachine.totalCostUsd).toBe(0);
+    expect(byMachine.buckets).toHaveLength(0);
+    expect(byMachine.capabilities?.machineFilter).toBe(false);
+    expect(byMachine.capabilities?.notes?.[0]).toContain("所有机器");
+
+    bridge.close();
   });
 });

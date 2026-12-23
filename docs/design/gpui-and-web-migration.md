@@ -2,7 +2,7 @@
 
 > **Status:** Active implementation
 > **Architecture:** Zero-knowledge relay preserved; machines run `bosund` locally. NSH client replaced by:
-> 1. **Shared Web UI (`apps/web`)**: One responsive React 19 + Vite + TypeScript UI reused on **both** Mobile Web PWA and Desktop (`bosun-desktop`) — covering Composer, simplified `Auto` permission selector, Magi-style inline-editable Plan card, parent-grouped Cross-Machine Task Orchestration, and Timeline.
+> 1. **Shared Web UI (`apps/web`)**: One responsive React 19 + Vite + TypeScript UI reused on **both** Mobile Web PWA and Desktop (`bosun-desktop`) — covering Composer, simplified `Auto` permission selector, inline-editable Plan review card with decision forks, parent-grouped Cross-Machine Task Orchestration, and Timeline.
 > 2. **Desktop (`apps/desktop`)**: Native Rust desktop host (`bosun-desktop`) for macOS & Linux. On macOS it renders the single `apps/web/dist` UI inside a full-window native `WKWebView` backed by a **local-only, token-authenticated loopback host (`127.0.0.1:0`)** with window-chrome bridge controls and no secondary desktop UI or GPUI fallback toggle. Artifact previews launch the separate loopback `artifact-host` and open in the **OS system browser**.
 > 3. **Mobile / Web (`apps/web`)**: Directly deployed responsive PWA reusing Bosun's E2EE TypeScript core (`packages/client-core`, `@bosun/crypto`, `@bosun/identity`, `@bosun/protocol`), with IndexedDB encrypted key wrapping & projection store, plus RFC 8291/8292 Web Push (VAPID) notifications.
 

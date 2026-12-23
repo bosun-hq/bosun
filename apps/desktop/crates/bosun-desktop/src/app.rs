@@ -39,6 +39,12 @@ actions!(
         NextAttentionAction,
         DismissLayerAction,
         QuitAppAction,
+        UndoAction,
+        RedoAction,
+        CutAction,
+        CopyAction,
+        PasteAction,
+        SelectAllAction,
     ]
 );
 
@@ -262,7 +268,7 @@ impl BosunApp {
             .clone()
             .unwrap_or_else(|| state.settings.relay_url.clone());
         let relay_url_input = cx.new(|cx| {
-            let mut input = InputState::new(window, cx).placeholder("wss://relay.bosun.dev/v0/ws");
+            let mut input = InputState::new(window, cx).placeholder("wss://relay.bosun.sh/ws");
             input.set_value(relay_url_initial, window, cx);
             input
         });
