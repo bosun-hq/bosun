@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import type { ApnsNotification, ApnsTransport } from "./apns.ts";
 import type { FcmMessage } from "./fcm.ts";
 import { createPushGateway, MAX_REQUEST_BYTES } from "./gateway.ts";
+import type { WebPushMessage } from "./webpush.ts";
 
 const credential = Buffer.alloc(32, 1).toString("base64url");
 const secondRelay = Buffer.alloc(32, 2).toString("base64url");
@@ -279,6 +280,74 @@ describe("push gateway", () => {
       const response = await handle(post(JSON.stringify(wake)));
       expect(response.status).toBe(status);
       expect(await response.json()).toEqual({ error });
+    }
+  });
+
+  test("validates Web Push requests, emits fixed generic JSON payloads, and maps status codes", async () => {
+    const webEndpoint = "https://web.push.apple.com/QBS-example-1";
+    const p256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+    const auth = "BTBZMqHH6r4Tts7J_aSIgg";
+    const sentWeb: WebPushMessage[] = [];
+    const handle = createPushGateway({
+      relays,
+      monotonicNow: () => 1,
+      sendWeb: async msg => {
+        sentWeb.push(msg);
+        if (msg.endpoint.endsWith("/gone")) return "invalid_token";
+        if (msg.endpoint.endsWith("/slow")) return { retryAfterSeconds: 30 };
+        if (msg.endpoint.endsWith("/down")) return "unavailable";
+        return "accepted";
+      },
+    });
+
+    const approvalReq = { provider: "web", endpoint: webEndpoint, p256dh, auth, kind: "approval" };
+    expect((await handle(post(JSON.stringify(approvalReq)))).status).toBe(204);
+    expect(sentWeb[0]).toEqual({
+      endpoint: webEndpoint,
+      p256dh,
+      auth,
+      kind: "approval",
+      payload: JSON.stringify({ v: 0, kind: "approval", title: "Bosun", body: "A task needs your approval" }),
+    });
+
+    const wakeReq = { provider: "web", endpoint: webEndpoint, p256dh, auth, kind: "wake" };
+    expect((await handle(post(JSON.stringify(wakeReq)))).status).toBe(204);
+    expect(JSON.parse(sentWeb[1]!.payload)).toEqual({
+      v: 0, kind: "wake", title: "Bosun", body: "New activity in Bosun",
+    });
+
+    const recoveryReq = { provider: "web", endpoint: webEndpoint, p256dh, auth, kind: "account_recovery" };
+    expect((await handle(post(JSON.stringify(recoveryReq)))).status).toBe(204);
+    expect(JSON.parse(sentWeb[2]!.payload)).toEqual({
+      v: 0, kind: "account_recovery", title: "Bosun", body: "A device was added to your account using a recovery key",
+    });
+
+    // Status code mapping
+    const gone = await handle(post(JSON.stringify({ ...wakeReq, endpoint: `${webEndpoint}/gone` })));
+    expect(gone.status).toBe(410);
+    expect(await gone.json()).toEqual({ error: "invalid_token" });
+
+    const slow = await handle(post(JSON.stringify({ ...wakeReq, endpoint: `${webEndpoint}/slow` })));
+    expect(slow.status).toBe(429);
+    expect(slow.headers.get("Retry-After")).toBe("30");
+    expect(await slow.json()).toEqual({ error: "rate_limited" });
+
+    const down = await handle(post(JSON.stringify({ ...wakeReq, endpoint: `${webEndpoint}/down` })));
+    expect(down.status).toBe(503);
+    expect(await down.json()).toEqual({ error: "delivery_unavailable" });
+
+    // Rejects invalid shapes, extra fields, activity kind, non-HTTPS/private endpoints, and bad keys
+    for (const invalid of [
+      { ...wakeReq, title: "leak" },
+      { ...wakeReq, token },
+      { ...wakeReq, kind: "activity" },
+      { ...wakeReq, endpoint: "http://web.push.apple.com/insecure" },
+      { ...wakeReq, endpoint: "https://127.0.0.1/loopback" },
+      { ...wakeReq, endpoint: "https://169.254.169.254/latest/meta-data" },
+      { ...wakeReq, p256dh: "invalid" },
+      { ...wakeReq, auth: "short" },
+    ]) {
+      expect((await handle(post(JSON.stringify(invalid)))).status).toBe(400);
     }
   });
 });

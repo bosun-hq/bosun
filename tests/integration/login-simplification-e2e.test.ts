@@ -101,8 +101,14 @@ function makeClient(
 describe("Scheme D login simplification end-to-end", () => {
   test("L1 seamless signup + 0-click auto-recovery + L2 push-wake pairV1 single-screen approval + L3 passphrase vault", async () => {
     const auth = testAccountAuth("open");
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+    const port = probe.port!;
+    void probe.stop(true);
+    auth.options.origin = `http://127.0.0.1:${port}`;
     const deliveries: PushDelivery[] = [];
     const relay = startRelay({
+      hostname: "127.0.0.1",
+      port,
       dbPath: ":memory:",
       accountAuth: auth.options,
       pushGateway: async (delivery) => {
@@ -110,7 +116,6 @@ describe("Scheme D login simplification end-to-end", () => {
         return "accepted";
       },
     });
-    auth.options.origin = `http://127.0.0.1:${relay.port}`;
     try {
       await relay.ready;
       const wsUrl = `ws://127.0.0.1:${relay.port}/ws`;
@@ -168,7 +173,7 @@ describe("Scheme D login simplification end-to-end", () => {
 
       // Linux initiates pairV1 single-step approval while iPhone is asleep.
       const linuxApprovalPromise = thirdSignIn.requestApproval(AbortSignal.timeout(10_000), { singleStep: true });
-      await until(() => deliveries.some(d => d.kind === "device_join" && d.token === "bb".repeat(32)));
+      await until(() => deliveries.some(d => d.kind === "device_join" && "token" in d && d.token === "bb".repeat(32)));
 
       // iPhone wakes up and resumes -> receives replayed join_announce automatically -> single-screen 3-choice approval!
       const wokeIphone = await iphone.adapter.resume(AbortSignal.timeout(10_000));
@@ -484,8 +489,11 @@ describe("Scheme D login simplification end-to-end", () => {
 
   test("recoveryBackup port, delayed banner gating, completeDirectly recoveryConfirmedAt, and stale L1 cleanup", async () => {
     const auth = testAccountAuth("open");
-    const relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options });
-    auth.options.origin = `http://127.0.0.1:${relay.port}`;
+    const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
+    const port = probe.port!;
+    void probe.stop(true);
+    auth.options.origin = `http://127.0.0.1:${port}`;
+    const relay = startRelay({ hostname: "127.0.0.1", port, dbPath: ":memory:", accountAuth: auth.options });
     try {
       await relay.ready;
       const wsUrl = `ws://127.0.0.1:${relay.port}/ws`;

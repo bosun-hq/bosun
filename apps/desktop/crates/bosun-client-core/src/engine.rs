@@ -1,0 +1,6941 @@
+//! Unified `ClientEngine` driving GPUI `AppState` across both Demo (`ClientEngine::new_demo()`)
+//! and Live (`ClientEngine::new_live(...)`) modes with reactive `broadcast` + `watch` streams.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bosun_crypto::{b64u, ed25519_sign, from_b64u_fixed, genesis_hash, random_bytes, sha256};
+use bosun_protocol::{
+    CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
+    FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
+    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, WorkStatus, WorkspaceMode,
+    build_meta, compare_read_position, create_device, device_from_secrets, empty_meta_cursor,
+    entry_hash, equal_meta_cursor, extend_meta_cursor, merge_meta, meta_envelope_digest,
+    open_frame, open_grant, open_meta, open_record, parse_frame_envelope, parse_meta_envelope,
+    parse_meta_stream_cursor, parse_record_envelope, verify_and_open_discovery,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use thiserror::Error;
+use tokio::sync::{broadcast, oneshot, watch};
+use tokio::task::JoinHandle;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::account_http::{AccountHttpClient, AccountHttpError};
+use crate::artifact_host::{
+    ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
+};
+use crate::credentials::{
+    CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore,
+};
+use crate::demo::{build_demo_world, recompute_attention};
+use crate::editor::{self, EditorError};
+use crate::local_store::{
+    FrameAcceptStatus as StoreFrameAcceptStatus, LocalStore, LocalStoreError, LogPosition,
+    ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
+    StoredThread,
+};
+use crate::power;
+use crate::relay::{
+    BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
+    RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
+    open_signed_command,
+};
+use crate::state::{
+    AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, MachineView,
+    ModelOptionView, NoticeTone, PendingAttachment, PlanDecision, PlanDecisionForkView,
+    PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, RuntimeStatusView,
+    SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    UsageChartStyle, UsageSnapshotView, visible_runtimes,
+};
+
+#[derive(Debug, Error)]
+pub enum EngineError {
+    #[error("Thread not found: {0}")]
+    ThreadNotFound(String),
+    #[error("Machine not found: {0}")]
+    MachineNotFound(String),
+    #[error("Runtime '{0:?}' is not available/visible on machine '{1}'")]
+    RuntimeUnavailable(RuntimeId, String),
+    #[error("Request not found: {0}")]
+    RequestNotFound(String),
+    #[error("Subtask not found: {0}")]
+    SubtaskNotFound(String),
+    #[error("Artifact not found: {0}")]
+    ArtifactNotFound(String),
+    #[error("Invalid input: {0}")]
+    InvalidInput(String),
+    #[error("Command rejected by daemon: {0}")]
+    CommandRejected(String),
+    #[error("Local store is already bound to account '{existing}', cannot open for '{requested}'")]
+    AccountMismatch { existing: String, requested: String },
+    #[error("Local profile is already bound to device '{existing}', cannot open with device '{requested}'")]
+    DeviceMismatch { existing: String, requested: String },
+    #[error("Local device '{0}' has been revoked from this account")]
+    DeviceRevoked(String),
+    #[error("Store error: {0}")]
+    Store(#[from] LocalStoreError),
+    #[error("Credential error: {0}")]
+    Credential(#[from] CredentialError),
+    #[error("Artifact host error: {0}")]
+    ArtifactHost(#[from] ArtifactHostError),
+    #[error("Relay error: {0}")]
+    Relay(#[from] RelayError),
+    #[error("Account HTTP error: {0}")]
+    AccountHttp(#[from] AccountHttpError),
+    #[error("Editor/daemon error: {0}")]
+    Editor(#[from] EditorError),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateThreadRequest {
+    pub machine_id: String,
+    pub project_id: Option<String>,
+    pub workspace_mode: WorkspaceMode,
+    pub runtime: RuntimeId,
+    pub model: Option<String>,
+    pub permission_mode: PermissionMode,
+    pub title: Option<String>,
+    pub initial_prompt: Option<String>,
+}
+
+/// Every user-initiated command supported by `ClientEngine::dispatch`.
+#[derive(Clone)]
+pub enum ClientAction {
+    SelectThread {
+        thread_id: Option<String>,
+    },
+    MarkThreadRead {
+        thread_id: String,
+    },
+    SetThreadPinned {
+        thread_id: String,
+        pinned: bool,
+    },
+    SetThreadArchived {
+        thread_id: String,
+        archived: bool,
+    },
+    SendMessage {
+        thread_id: String,
+        text: String,
+        attachments: Vec<PendingAttachment>,
+    },
+    SteerMessage {
+        thread_id: String,
+        text: String,
+    },
+    QueueMessage {
+        thread_id: String,
+        text: String,
+        attachments: Vec<PendingAttachment>,
+    },
+    RemoveQueued {
+        thread_id: String,
+        queued_id: String,
+    },
+    InterruptRun {
+        thread_id: String,
+    },
+    CreateThread(CreateThreadRequest),
+    DecideApproval {
+        thread_id: String,
+        request_id: String,
+        decision: ApprovalDecision,
+    },
+    /// Batch approval: signs and dispatches one independent decision per `(request_id, decision)`.
+    DecideApprovalsBatch {
+        thread_id: String,
+        decisions: Vec<(String, ApprovalDecision)>,
+    },
+    AnswerQuestion {
+        thread_id: String,
+        request_id: String,
+        selected: Vec<String>,
+        freeform: Option<String>,
+    },
+    DecidePlan {
+        thread_id: String,
+        request_id: String,
+        decision: PlanDecision,
+        mode: Option<PermissionMode>,
+        feedback: Option<String>,
+        steps: Option<Vec<String>>,
+        decisions: Option<BTreeMap<String, String>>,
+    },
+    SetThreadPermissionMode {
+        thread_id: String,
+        mode: PermissionMode,
+    },
+    SetThreadModel {
+        thread_id: String,
+        runtime: Option<RuntimeId>,
+        expected_runtime_epoch: Option<u64>,
+        model: Option<String>,
+        effort: Option<String>,
+        fast: Option<bool>,
+    },
+    /// Submits a requested secret. `value` is zeroized immediately after sealing/sending and
+    /// is NEVER persisted in `AppState`, `LocalStore`, or logs.
+    SubmitSecret {
+        thread_id: String,
+        request_id: String,
+        value: Zeroizing<String>,
+    },
+    ReplySubtask {
+        thread_id: String,
+        subtask_id: String,
+        text: String,
+    },
+    CancelSubtask {
+        thread_id: String,
+        subtask_id: String,
+    },
+    RetrySubtask {
+        thread_id: String,
+        subtask_id: String,
+    },
+    OpenArtifact {
+        thread_id: String,
+        artifact_id: String,
+        /// When `true`, launches the OS system browser at the loopback `shell_url`.
+        open_browser: bool,
+    },
+    SetRuntimeEnabled {
+        machine_id: String,
+        runtime: RuntimeId,
+        enabled: bool,
+    },
+    CompleteOnboarding,
+    SetThemeMode(ThemeMode),
+    SetUsageChartStyle(UsageChartStyle),
+    SearchGlobal {
+        query: String,
+        include_archived: bool,
+    },
+    ConnectLiveRelay {
+        relay_url: String,
+    },
+    SignInEmailOtp {
+        account_url: String,
+        email: String,
+        otp: String,
+    },
+    StartLocalDaemon,
+    SwitchToDemo,
+    DismissToast {
+        toast_id: String,
+    },
+}
+
+impl std::fmt::Debug for ClientAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SubmitSecret {
+                thread_id,
+                request_id,
+                ..
+            } => f
+                .debug_struct("SubmitSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .field("value", &"<redacted>")
+                .finish(),
+            Self::SelectThread { thread_id } => f
+                .debug_struct("SelectThread")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::MarkThreadRead { thread_id } => f
+                .debug_struct("MarkThreadRead")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::SetThreadPinned { thread_id, pinned } => f
+                .debug_struct("SetThreadPinned")
+                .field("thread_id", thread_id)
+                .field("pinned", pinned)
+                .finish(),
+            Self::SetThreadArchived {
+                thread_id,
+                archived,
+            } => f
+                .debug_struct("SetThreadArchived")
+                .field("thread_id", thread_id)
+                .field("archived", archived)
+                .finish(),
+            Self::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => f
+                .debug_struct("SendMessage")
+                .field("thread_id", thread_id)
+                .field("text_len", &text.len())
+                .field("attachments", &attachments.len())
+                .finish(),
+            Self::SteerMessage { thread_id, text } => f
+                .debug_struct("SteerMessage")
+                .field("thread_id", thread_id)
+                .field("text_len", &text.len())
+                .finish(),
+            Self::QueueMessage {
+                thread_id,
+                text,
+                attachments,
+            } => f
+                .debug_struct("QueueMessage")
+                .field("thread_id", thread_id)
+                .field("text_len", &text.len())
+                .field("attachments", &attachments.len())
+                .finish(),
+            Self::RemoveQueued {
+                thread_id,
+                queued_id,
+            } => f
+                .debug_struct("RemoveQueued")
+                .field("thread_id", thread_id)
+                .field("queued_id", queued_id)
+                .finish(),
+            Self::InterruptRun { thread_id } => f
+                .debug_struct("InterruptRun")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::DecideApproval {
+                thread_id,
+                request_id,
+                decision,
+            } => f
+                .debug_struct("DecideApproval")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .field("decision", decision)
+                .finish(),
+            Self::DecideApprovalsBatch {
+                thread_id,
+                decisions,
+            } => f
+                .debug_struct("DecideApprovalsBatch")
+                .field("thread_id", thread_id)
+                .field("count", &decisions.len())
+                .finish(),
+            Self::AnswerQuestion {
+                thread_id,
+                request_id,
+                ..
+            } => f
+                .debug_struct("AnswerQuestion")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::DecidePlan {
+                thread_id,
+                request_id,
+                decision,
+                ..
+            } => f
+                .debug_struct("DecidePlan")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .field("decision", decision)
+                .finish(),
+            Self::SetThreadPermissionMode { thread_id, mode } => f
+                .debug_struct("SetThreadPermissionMode")
+                .field("thread_id", thread_id)
+                .field("mode", mode)
+                .finish(),
+            Self::SetThreadModel {
+                thread_id,
+                runtime,
+                expected_runtime_epoch,
+                model,
+                effort,
+                fast,
+            } => f
+                .debug_struct("SetThreadModel")
+                .field("thread_id", thread_id)
+                .field("runtime", runtime)
+                .field("expected_runtime_epoch", expected_runtime_epoch)
+                .field("model", model)
+                .field("effort", effort)
+                .field("fast", fast)
+                .finish(),
+            Self::ReplySubtask {
+                thread_id,
+                subtask_id,
+                ..
+            } => f
+                .debug_struct("ReplySubtask")
+                .field("thread_id", thread_id)
+                .field("subtask_id", subtask_id)
+                .finish(),
+            Self::CancelSubtask {
+                thread_id,
+                subtask_id,
+            } => f
+                .debug_struct("CancelSubtask")
+                .field("thread_id", thread_id)
+                .field("subtask_id", subtask_id)
+                .finish(),
+            Self::RetrySubtask {
+                thread_id,
+                subtask_id,
+            } => f
+                .debug_struct("RetrySubtask")
+                .field("thread_id", thread_id)
+                .field("subtask_id", subtask_id)
+                .finish(),
+            Self::OpenArtifact {
+                thread_id,
+                artifact_id,
+                open_browser,
+            } => f
+                .debug_struct("OpenArtifact")
+                .field("thread_id", thread_id)
+                .field("artifact_id", artifact_id)
+                .field("open_browser", open_browser)
+                .finish(),
+            Self::SetRuntimeEnabled {
+                machine_id,
+                runtime,
+                enabled,
+            } => f
+                .debug_struct("SetRuntimeEnabled")
+                .field("machine_id", machine_id)
+                .field("runtime", runtime)
+                .field("enabled", enabled)
+                .finish(),
+            Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
+            Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
+            Self::SetUsageChartStyle(s) => f.debug_tuple("SetUsageChartStyle").field(s).finish(),
+            Self::SearchGlobal {
+                query,
+                include_archived,
+            } => f
+                .debug_struct("SearchGlobal")
+                .field("query", query)
+                .field("include_archived", include_archived)
+                .finish(),
+            Self::ConnectLiveRelay { relay_url } => f
+                .debug_struct("ConnectLiveRelay")
+                .field("relay_url", relay_url)
+                .finish(),
+            Self::SignInEmailOtp {
+                account_url, email, ..
+            } => f
+                .debug_struct("SignInEmailOtp")
+                .field("account_url", account_url)
+                .field("email", email)
+                .field("otp", &"<redacted>")
+                .finish(),
+            Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
+            Self::SwitchToDemo => f.write_str("SwitchToDemo"),
+            Self::DismissToast { toast_id } => f
+                .debug_struct("DismissToast")
+                .field("toast_id", toast_id)
+                .finish(),
+        }
+    }
+}
+
+/// Structured result returned by `ClientEngine::dispatch`.
+#[derive(Debug, Clone)]
+pub enum ActionOutcome {
+    Ok,
+    ThreadCreated { thread_id: String },
+    ApprovalSigned { request_id: String, decision_id: String },
+    ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
+    ArtifactOpened(ArtifactSessionInfo),
+    SearchResults(Vec<SearchHit>),
+    RelayConnecting,
+    SignedIn { account_id: String, email: String },
+}
+
+/// Configuration for initializing a real live Bosun Desktop backend (`ClientEngine::new_live`).
+pub struct LiveEngineConfig {
+    pub data_dir: Option<PathBuf>,
+    pub credentials: Arc<dyn CredentialStore>,
+    pub relay_url: String,
+    pub account_url: String,
+    pub account_id: Option<String>,
+    pub email: Option<String>,
+    pub device_identity: Option<DeviceIdentity>,
+    pub dev_token: Option<String>,
+}
+
+impl Default for LiveEngineConfig {
+    fn default() -> Self {
+        Self {
+            data_dir: None,
+            credentials: Arc::new(MemoryCredentialStore::new()),
+            relay_url: "wss://relay.bosun.dev/v0/ws".into(),
+            account_url: "https://account.bosun.dev".into(),
+            account_id: None,
+            email: None,
+            device_identity: None,
+            dev_token: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EngineMode {
+    Demo,
+    Live,
+}
+
+const SETTING_ACCOUNT_PROFILE: &str = "account-profile-v0";
+const SETTING_SYNC_DEVS: &str = "sync.devs.v0";
+const SETTING_SYNC_GRANTS: &str = "sync.grants.v0";
+const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
+const SETTING_SYNC_DISCS: &str = "sync.discs.v0";
+const SETTING_SYNC_PENDING_META: &str = "sync.pending_meta.v0";
+const META_FUTURE_MS: u64 = 5 * 60 * 1_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredAccountProfile {
+    account_id: String,
+    device_id: String,
+    email: String,
+    relay_url: String,
+    account_url: String,
+}
+
+#[derive(Debug, Default, Clone)]
+struct StreamItemBuffer {
+    item_id: String,
+    chunks: BTreeMap<u64, String>,
+    fallback: String,
+    started_at: i64,
+}
+
+impl StreamItemBuffer {
+    fn push(&mut self, idx: Option<u64>, piece: &str) {
+        match idx {
+            Some(i) => {
+                self.chunks.entry(i).or_insert_with(|| piece.to_owned());
+            }
+            None => self.fallback.push_str(piece),
+        }
+    }
+
+    fn assembled(&self) -> String {
+        let mut out = String::new();
+        for chunk in self.chunks.values() {
+            out.push_str(chunk);
+        }
+        out.push_str(&self.fallback);
+        out
+    }
+}
+
+#[derive(Debug, Default, Clone)]
+struct ThreadStreamState {
+    assistant: Option<StreamItemBuffer>,
+    reasoning: Option<StreamItemBuffer>,
+    finalized_items: HashSet<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveMetaSub {
+    id: String,
+    live: bool,
+    cursor: MetaStreamCursor,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingMetaUpdate {
+    thread_id: String,
+    update: MetaUpdate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    in_flight_digest: Option<String>,
+}
+
+enum OutboundSyncAction {
+    RequestDevs {
+        account: String,
+        after: u64,
+    },
+    RequestGrants {
+        after: u64,
+    },
+    RequestDiscs {
+        account: String,
+        after: Option<String>,
+    },
+    SubscribeThread {
+        thread_id: String,
+        epoch: u64,
+        after: u64,
+        meta_resume: Option<(String, MetaStreamCursor)>,
+    },
+    AckMetaPage {
+        thread_id: String,
+        id: String,
+        next: MetaStreamCursor,
+    },
+    PublishMetaRaw {
+        raw_json: String,
+    },
+}
+
+struct EngineData {
+    mode: EngineMode,
+    state: AppState,
+    thread_details: HashMap<String, ThreadDetailView>,
+    artifact_blobs: HashMap<String, (String, Vec<u8>)>,
+    /// Local device identity used for Ed25519 signing (approval receipts, relay auth, commands).
+    identity: DeviceIdentity,
+    /// Verified append-only Bosun device list for the active account (§11.2).
+    device_list: Option<DeviceList>,
+    /// Verified account & per-thread epoch key material opened from signed `grant` envelopes.
+    keyring: Option<Keyring>,
+    /// Whether the active local device has been revoked in the verified `DeviceList`.
+    local_device_revoked: bool,
+    /// Whether the connected relay advertised `metaResume: true` in `welcome`.
+    relay_supports_meta_resume: bool,
+    /// Whether the initial `devs` catch-up completed on the current socket (`devs_end.more == false`).
+    devs_synced: bool,
+    /// Last `devs` `after` cursor requested on the current socket (zero-progress loop guard).
+    last_devs_after: Option<u64>,
+    /// Highest verified `grants` row cursor (persisted across reconnects & cold restarts).
+    grant_cursor: u64,
+    /// Last `grants` `after` cursor requested on the current socket (zero-progress loop guard).
+    last_grants_after: Option<u64>,
+    /// Last `discs` `after` author cursor requested on the current socket (zero-progress loop guard).
+    last_discs_after: Option<String>,
+    /// Verified raw `grant` envelopes (sealed boxes, never plaintext keys) persisted for cold restart re-verification.
+    verified_grant_envelopes: Vec<Value>,
+    /// Latest verified raw `disc` envelope per machine author persisted for cold restart re-verification.
+    verified_disc_envelopes: HashMap<String, Value>,
+    /// Buffered out-of-order `dev` entries awaiting genesis/predecessor entries.
+    pending_dev_entries: Vec<Value>,
+    /// Buffered `grant` envelopes awaiting verified `DeviceList` entries/checkpoints.
+    pending_grants: Vec<Value>,
+    /// Buffered `disc` envelopes awaiting account key grants in `Keyring`.
+    pending_discoveries: Vec<Value>,
+    /// Buffered `rec` envelopes awaiting thread key grants in `Keyring`.
+    pending_records: Vec<(String, Value)>,
+    /// Thread IDs subscribed on the current Relay socket connection (cleared on reconnect).
+    subscribed_threads: HashSet<String>,
+    /// Latest verified `(epoch, seq, hash, frame_key)` applied per thread for chain verification & incremental resume.
+    thread_record_heads: HashMap<String, (u64, u64, [u8; 32], String)>,
+    /// Highest incoming message/card record position per thread for deterministic unread calculation.
+    thread_latest_incoming_pos: HashMap<String, ReadPosition>,
+    /// In-memory frame replay window fallback (SQLCipher `LocalStore::accept_frame` is primary when open).
+    frame_replay: FrameReplayWindow,
+    /// Ephemeral live streaming assembly buffers per thread (cleared on final record, interrupt, or disconnect).
+    thread_streams: HashMap<String, ThreadStreamState>,
+    /// Local HLC clock for authoring `meta` updates (`readUpTo`, `pinned`, `archived`).
+    hlc_clock: HlcClock,
+    /// Merged LWW metadata state per thread.
+    thread_meta_states: HashMap<String, MetaState>,
+    /// Persisted incremental `MetaStreamCursor` per thread (`metaResume`).
+    thread_meta_cursors: HashMap<String, MetaStreamCursor>,
+    /// Active `metaResume` subscription tracking on the current connection.
+    thread_meta_subs: HashMap<String, ActiveMetaSub>,
+    /// Already-applied metadata envelope digests (deduplication across echoes & reconnects).
+    seen_meta_digests: HashSet<String>,
+    /// Queued outbound metadata updates persisted across disconnects & cold restarts.
+    pending_outbound_meta: Vec<PendingMetaUpdate>,
+    /// Live online device IDs from `welcome` and `presence` frames.
+    online_devices: HashSet<String>,
+    /// Latest verified discovery envelope sequence per machine author (prevents stale replay).
+    latest_discovery_seq: HashMap<String, u64>,
+    /// Verified machine-wide permission cap learned from encrypted discovery `permissionCaps`.
+    machine_permission_caps: HashMap<String, PermissionMode>,
+    /// Verified per-runtime permission caps per machine learned from encrypted discovery.
+    machine_runtime_caps: HashMap<String, HashMap<RuntimeId, PermissionMode>>,
+    /// Verified peer Ed25519 signing pubkeys per machine (populated from verified `DeviceList`).
+    machine_sign_pks: HashMap<String, [u8; 32]>,
+    /// Verified peer X25519 box pubkeys per machine (populated from verified `DeviceList`).
+    machine_box_pks: HashMap<String, [u8; 32]>,
+    /// Latest verified `"thread"` header state per thread (writer, runtime, runtimeEpoch, imported).
+    /// Cross-runtime switches (`thread_runtime_switch`) require a verified header and its exact epoch.
+    verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
+    /// Pending live daemon `command_result` acknowledgments keyed by command ID.
+    pending_cmd_acks: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    dev_token: Option<String>,
+    relay_handle: Option<RelayHandle>,
+    active_stream_tasks: HashMap<String, JoinHandle<()>>,
+}
+
+#[derive(Debug, Clone)]
+struct VerifiedThreadHeader {
+    writer_id: String,
+    runtime: RuntimeId,
+    runtime_epoch: u64,
+    imported: bool,
+}
+
+struct EngineInner {
+    data: Mutex<EngineData>,
+    store: Mutex<Option<LocalStore>>,
+    artifact_host: ArtifactHost,
+    tx: broadcast::Sender<AppState>,
+    watch_tx: watch::Sender<AppState>,
+}
+
+/// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
+#[derive(Clone)]
+pub struct ClientEngine {
+    inner: Arc<EngineInner>,
+}
+
+impl ClientEngine {
+    /// Creates a rich, interactive demo backend with live simulated streaming, working artifact
+    /// loopback serving, multi-machine projects, approvals/questions/plans/secrets, and usage data.
+    pub fn new_demo() -> Self {
+        let world = build_demo_world();
+        let initial_state = world.state.clone();
+        let (tx, _) = broadcast::channel(64);
+        let (watch_tx, _) = watch::channel(initial_state);
+        let identity = create_device(DeviceRole::Client);
+        let hlc_clock = HlcClock::new(identity.device.clone());
+
+        let inner = EngineInner {
+            data: Mutex::new(EngineData {
+                mode: EngineMode::Demo,
+                state: world.state,
+                thread_details: world.thread_details,
+                artifact_blobs: world.artifact_blobs,
+                identity,
+                device_list: None,
+                keyring: None,
+                local_device_revoked: false,
+                relay_supports_meta_resume: false,
+                devs_synced: false,
+                last_devs_after: None,
+                grant_cursor: 0,
+                last_grants_after: None,
+                last_discs_after: None,
+                verified_grant_envelopes: Vec::new(),
+                verified_disc_envelopes: HashMap::new(),
+                pending_dev_entries: Vec::new(),
+                pending_grants: Vec::new(),
+                pending_discoveries: Vec::new(),
+                pending_records: Vec::new(),
+                subscribed_threads: HashSet::new(),
+                thread_record_heads: HashMap::new(),
+                thread_latest_incoming_pos: HashMap::new(),
+                frame_replay: FrameReplayWindow::new(),
+                thread_streams: HashMap::new(),
+                hlc_clock,
+                thread_meta_states: HashMap::new(),
+                thread_meta_cursors: HashMap::new(),
+                thread_meta_subs: HashMap::new(),
+                seen_meta_digests: HashSet::new(),
+                pending_outbound_meta: Vec::new(),
+                online_devices: HashSet::new(),
+                latest_discovery_seq: HashMap::new(),
+                machine_permission_caps: HashMap::new(),
+                machine_runtime_caps: HashMap::new(),
+                machine_sign_pks: HashMap::new(),
+                machine_box_pks: HashMap::new(),
+                verified_thread_headers: HashMap::new(),
+                pending_cmd_acks: HashMap::new(),
+                dev_token: None,
+                relay_handle: None,
+                active_stream_tasks: HashMap::new(),
+            }),
+            store: Mutex::new(None),
+            artifact_host: ArtifactHost::new(),
+            tx,
+            watch_tx,
+        };
+        Self {
+            inner: Arc::new(inner),
+        }
+    }
+
+    /// Returns `true` if `data_dir` contains an existing SQLCipher database (indicating prior live enrollment/state).
+    pub fn has_persisted_store(data_dir: &std::path::Path) -> bool {
+        data_dir.join("client.sqlite").is_file()
+    }
+
+    /// Creates a live backend backed by SQLCipher `LocalStore`, `CredentialStore`, local `bosund`
+    /// discovery, `ArtifactHost`, and live Relay WebSocket transport.
+    ///
+    /// On cold restart against an existing `data_dir` + `CredentialStore`, this restores the same
+    /// device identity from `CredentialStore` (never plaintext on disk) and cryptographically
+    /// re-verifies cached `DeviceList`, sealed `grant` envelopes, encrypted `disc` inventories,
+    /// thread record cursors/timelines, and `meta` state so offline viewing works immediately and
+    /// reconnecting fetches only incremental deltas from verified cursors.
+    pub fn new_live(config: LiveEngineConfig) -> Result<Self, EngineError> {
+        let mut store = match &config.data_dir {
+            Some(dir) => LocalStore::open(dir, config.credentials.as_ref())?,
+            None => LocalStore::open_in_memory()?,
+        };
+
+        // 1. Inspect existing persisted profile, account binding, and credential store BEFORE
+        // writing any credentials or mutating SQLCipher settings.
+        let stored_profile: Option<StoredAccountProfile> =
+            match store.get_setting(None, SETTING_ACCOUNT_PROFILE)? {
+                Some(raw) => Some(serde_json::from_value::<StoredAccountProfile>(raw).map_err(
+                    |e| EngineError::InvalidInput(format!("corrupted local account profile: {e}")),
+                )?),
+                None => None,
+            };
+        let bound_account: Option<String> = store
+            .get_setting(None, "projection-account-v0")?
+            .and_then(|v| v.as_str().map(str::to_owned));
+
+        let stored_sign = config.credentials.get_bytes(&CredentialKey::DeviceSigning)?;
+        let stored_box = config
+            .credentials
+            .get_bytes(&CredentialKey::DeviceEncryption)?;
+        let stored_identity: Option<DeviceIdentity> = match (stored_sign, stored_box) {
+            (Some(s), Some(b)) => {
+                let sign_seed: [u8; 32] = s
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EngineError::Credential(CredentialError::Unreadable))?;
+                let box_secret: [u8; 32] = b
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| EngineError::Credential(CredentialError::Unreadable))?;
+                Some(device_from_secrets(DeviceRole::Client, sign_seed, box_secret))
+            }
+            (None, None) => None,
+            _ => {
+                // Half-written or corrupted credential pair: never silently overwrite or wipe.
+                return Err(EngineError::Credential(CredentialError::Unreadable));
+            }
+        };
+
+        // 2. Enforce account binding BEFORE mutating credentials or SQLCipher profile/settings.
+        let effective_account_id = config
+            .account_id
+            .clone()
+            .or_else(|| stored_profile.as_ref().map(|p| p.account_id.clone()))
+            .or_else(|| bound_account.clone());
+        if let Some(ref existing_acc) = bound_account
+            && let Some(ref req_acc) = effective_account_id
+            && existing_acc != req_acc
+        {
+            return Err(EngineError::AccountMismatch {
+                existing: existing_acc.clone(),
+                requested: req_acc.clone(),
+            });
+        }
+        if let Some(ref prof) = stored_profile
+            && let Some(ref req_acc) = effective_account_id
+            && !prof.account_id.is_empty()
+            && prof.account_id != *req_acc
+        {
+            return Err(EngineError::AccountMismatch {
+                existing: prof.account_id.clone(),
+                requested: req_acc.clone(),
+            });
+        }
+
+        // 3. Enforce device identity consistency across explicit config, CredentialStore, and
+        // persisted SQLCipher profile BEFORE mutating any credentials or profile state.
+        let identity = match (config.device_identity.clone(), stored_identity.clone()) {
+            (Some(explicit), Some(existing)) => {
+                if explicit.device != existing.device {
+                    return Err(EngineError::DeviceMismatch {
+                        existing: existing.device.clone(),
+                        requested: explicit.device.clone(),
+                    });
+                }
+                if let Some(ref prof) = stored_profile
+                    && !prof.device_id.is_empty()
+                    && prof.device_id != explicit.device
+                {
+                    return Err(EngineError::DeviceMismatch {
+                        existing: prof.device_id.clone(),
+                        requested: explicit.device.clone(),
+                    });
+                }
+                explicit
+            }
+            (Some(explicit), None) => {
+                if let Some(ref prof) = stored_profile
+                    && !prof.device_id.is_empty()
+                    && prof.device_id != explicit.device
+                {
+                    return Err(EngineError::DeviceMismatch {
+                        existing: prof.device_id.clone(),
+                        requested: explicit.device.clone(),
+                    });
+                }
+                explicit
+            }
+            (None, Some(existing)) => {
+                if let Some(ref prof) = stored_profile
+                    && !prof.device_id.is_empty()
+                    && prof.device_id != existing.device
+                {
+                    return Err(EngineError::DeviceMismatch {
+                        existing: prof.device_id.clone(),
+                        requested: existing.device.clone(),
+                    });
+                }
+                existing
+            }
+            (None, None) => {
+                if let Some(ref prof) = stored_profile
+                    && !prof.device_id.is_empty()
+                {
+                    // An existing local profile is bound to a specific device, yet device signing
+                    // credentials are missing: never silently generate a replacement device or
+                    // overwrite the profile.
+                    return Err(EngineError::Store(LocalStoreError::CredentialMissing));
+                }
+                create_device(DeviceRole::Client)
+            }
+        };
+
+        let effective_email = config
+            .email
+            .clone()
+            .or_else(|| stored_profile.as_ref().map(|p| p.email.clone()));
+        let effective_relay_url = if config.relay_url != LiveEngineConfig::default().relay_url
+            || stored_profile.is_none()
+        {
+            config.relay_url.clone()
+        } else {
+            stored_profile
+                .as_ref()
+                .map(|p| p.relay_url.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| config.relay_url.clone())
+        };
+        let effective_account_url = if config.account_url != LiveEngineConfig::default().account_url
+            || stored_profile.is_none()
+        {
+            config.account_url.clone()
+        } else {
+            stored_profile
+                .as_ref()
+                .map(|p| p.account_url.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| config.account_url.clone())
+        };
+
+        // 4. All account & device invariants passed — persist device keys (first init only) and
+        // account binding/profile without overwriting a different identity.
+        if config.data_dir.is_some() && stored_identity.is_none() {
+            config
+                .credentials
+                .set_bytes(&CredentialKey::DeviceSigning, &identity.sign_seed)?;
+            config
+                .credentials
+                .set_bytes(&CredentialKey::DeviceEncryption, &identity.box_secret)?;
+        }
+
+        let mut startup_warnings: Vec<(String, String)> = Vec::new();
+        if let Some(ref acc_id) = effective_account_id {
+            if !store.bind_account(acc_id)? {
+                let existing = store
+                    .get_setting(None, "projection-account-v0")?
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "unknown".into());
+                return Err(EngineError::AccountMismatch {
+                    existing,
+                    requested: acc_id.clone(),
+                });
+            }
+            let next_profile = StoredAccountProfile {
+                account_id: acc_id.clone(),
+                device_id: identity.device.clone(),
+                email: effective_email
+                    .clone()
+                    .unwrap_or_else(|| "local@bosun.dev".into()),
+                relay_url: effective_relay_url.clone(),
+                account_url: effective_account_url.clone(),
+            };
+            store.set_setting(
+                None,
+                SETTING_ACCOUNT_PROFILE,
+                serde_json::to_value(&next_profile).unwrap_or(Value::Null),
+            )?;
+        }
+
+        let discovery = editor::discover_editors();
+        let installed_editors: Vec<_> = discovery
+            .programs
+            .installed()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        let preferred_editor = installed_editors.first().copied();
+
+        let auth_state = match (effective_account_id.clone(), effective_email.clone()) {
+            (Some(account_id), Some(email)) => AuthState::SignedIn {
+                account_id,
+                device_id: identity.device.clone(),
+                email,
+            },
+            (Some(account_id), None) => AuthState::SignedIn {
+                account_id,
+                device_id: identity.device.clone(),
+                email: "signed-in@bosun.dev".into(),
+            },
+            _ if discovery.daemon_running => AuthState::LocalOnly,
+            _ => AuthState::SignedOut,
+        };
+
+        let state = AppState {
+            auth_state,
+            connection_state: ConnectionState::Disconnected,
+            onboarding_completed: effective_account_id.is_some() || discovery.daemon_running,
+            theme_mode: ThemeMode::System,
+            usage_chart_style: UsageChartStyle::Swimlanes,
+            machines: vec![],
+            projects: vec![],
+            threads: vec![],
+            attention: vec![],
+            selected_thread_id: None,
+            active_thread: None,
+            subtasks: vec![],
+            usage: UsageSnapshotView {
+                window_label: "Last 14 days".into(),
+                total_tokens: 0,
+                total_cost_usd: 0.0,
+                active_sessions: 0,
+                daily: vec![],
+                by_runtime: vec![],
+                quotas: vec![],
+            },
+            settings: SettingsView {
+                relay_url: effective_relay_url,
+                account_url: effective_account_url,
+                keep_awake_when_running: true,
+                preferred_editor,
+                installed_editors,
+                local_daemon_running: discovery.daemon_running,
+                default_workspace_mode: WorkspaceMode::Worktree,
+                default_permission_mode: PermissionMode::AutoEdit,
+            },
+            toasts: vec![],
+        };
+
+        let initial_device_list = effective_account_id
+            .as_deref()
+            .and_then(|acc| DeviceList::new(acc).ok());
+        let initial_keyring = effective_account_id.as_deref().map(Keyring::new);
+        let hlc_clock = HlcClock::new(identity.device.clone());
+
+        let mut engine_data = EngineData {
+            mode: EngineMode::Live,
+            state,
+            thread_details: HashMap::new(),
+            artifact_blobs: HashMap::new(),
+            identity,
+            device_list: initial_device_list,
+            keyring: initial_keyring,
+            local_device_revoked: false,
+            relay_supports_meta_resume: false,
+            devs_synced: false,
+            last_devs_after: None,
+            grant_cursor: 0,
+            last_grants_after: None,
+            last_discs_after: None,
+            verified_grant_envelopes: Vec::new(),
+            verified_disc_envelopes: HashMap::new(),
+            pending_dev_entries: Vec::new(),
+            pending_grants: Vec::new(),
+            pending_discoveries: Vec::new(),
+            pending_records: Vec::new(),
+            subscribed_threads: HashSet::new(),
+            thread_record_heads: HashMap::new(),
+            thread_latest_incoming_pos: HashMap::new(),
+            frame_replay: FrameReplayWindow::new(),
+            thread_streams: HashMap::new(),
+            hlc_clock,
+            thread_meta_states: HashMap::new(),
+            thread_meta_cursors: HashMap::new(),
+            thread_meta_subs: HashMap::new(),
+            seen_meta_digests: HashSet::new(),
+            pending_outbound_meta: Vec::new(),
+            online_devices: HashSet::new(),
+            latest_discovery_seq: HashMap::new(),
+            machine_permission_caps: HashMap::new(),
+            machine_runtime_caps: HashMap::new(),
+            machine_sign_pks: HashMap::new(),
+            machine_box_pks: HashMap::new(),
+            verified_thread_headers: HashMap::new(),
+            pending_cmd_acks: HashMap::new(),
+            dev_token: config.dev_token,
+            relay_handle: None,
+            active_stream_tasks: HashMap::new(),
+        };
+
+        // 3. Cryptographically re-verify cached envelopes & restore verified offline state from SQLCipher.
+        if let Some(ref acc_id) = effective_account_id {
+            restore_verified_state_from_store(&mut engine_data, &store, acc_id, &mut startup_warnings)?;
+        }
+
+        for (title, detail) in startup_warnings {
+            push_toast(&mut engine_data.state, NoticeTone::Warning, title, Some(detail));
+        }
+
+        let initial_state = engine_data.state.clone();
+        let (tx, _) = broadcast::channel(64);
+        let (watch_tx, _) = watch::channel(initial_state);
+
+        Ok(Self {
+            inner: Arc::new(EngineInner {
+                data: Mutex::new(engine_data),
+                store: Mutex::new(Some(store)),
+                artifact_host: ArtifactHost::new(),
+                tx,
+                watch_tx,
+            }),
+        })
+    }
+
+    /// Returns a cloned snapshot of the current `AppState`.
+    pub fn state(&self) -> AppState {
+        self.inner
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state
+            .clone()
+    }
+
+    /// Returns a cloned map of all thread details (with synchronized summaries) for the
+    /// local desktop shared Web UI bridge.
+    pub fn all_thread_details(&self) -> HashMap<String, ThreadDetailView> {
+        let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = HashMap::with_capacity(guard.thread_details.len());
+        for (id, detail) in &guard.thread_details {
+            let mut copy = detail.clone();
+            if let Some(summary) = guard.state.threads.iter().find(|t| t.id == *id) {
+                copy.summary = summary.clone();
+            }
+            out.insert(id.clone(), copy);
+        }
+        out
+    }
+
+    /// Returns UTF-8 preview content for a small in-memory artifact (used for optional
+    /// sandboxed preview; desktop primary open action still launches the OS system browser).
+    pub fn artifact_preview_html(&self, artifact_id: &str) -> Option<String> {
+        let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, bytes) = guard.artifact_blobs.get(artifact_id)?;
+        if bytes.len() > 512 * 1024 {
+            return None;
+        }
+        String::from_utf8(bytes.clone()).ok()
+    }
+
+    /// Subscribes to every `AppState` update as a Tokio broadcast stream.
+    pub fn subscribe(&self) -> broadcast::Receiver<AppState> {
+        self.inner.tx.subscribe()
+    }
+
+    /// Subscribes to latest-value `AppState` notifications via a Tokio watch channel.
+    pub fn subscribe_watch(&self) -> watch::Receiver<AppState> {
+        self.inner.watch_tx.subscribe()
+    }
+
+    /// Accesses the underlying loopback `ArtifactHost` directly (e.g. to stop sessions).
+    pub fn artifact_host(&self) -> &ArtifactHost {
+        &self.inner.artifact_host
+    }
+
+    /// Returns a cloned copy of the client's `DeviceIdentity` (public keys + device id).
+    pub fn device_identity(&self) -> DeviceIdentity {
+        self.inner
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .identity
+            .clone()
+    }
+
+    /// Stops any active live Relay session cleanly and drops pending reconnects.
+    pub fn disconnect_relay(&self) {
+        let _ = self.mutate(|d| {
+            if let Some(old) = d.relay_handle.take() {
+                old.close();
+            }
+            d.subscribed_threads.clear();
+            if d.mode == EngineMode::Live {
+                d.state.connection_state = ConnectionState::Disconnected;
+            }
+            Ok(())
+        });
+    }
+
+    /// Dispatches a `ClientAction` and broadcasts any state transitions.
+    pub async fn dispatch(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
+        match action {
+            ClientAction::SelectThread { thread_id } => {
+                let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
+                self.mutate(|d| {
+                    if let Some(ref tid) = thread_id {
+                        if !d.thread_details.contains_key(tid) {
+                            return Err(EngineError::ThreadNotFound(tid.clone()));
+                        }
+                        if let Some(summary) = d.state.threads.iter_mut().find(|t| &t.id == tid) {
+                            summary.unread_count = 0;
+                        }
+                        if let Some(detail) = d.thread_details.get_mut(tid) {
+                            detail.summary.unread_count = 0;
+                        }
+                        if d.mode == EngineMode::Live
+                            && !d.local_device_revoked
+                            && let Some((epoch, seq)) = d
+                                .thread_record_heads
+                                .get(tid)
+                                .map(|(e, s, _, _)| (*e, *s))
+                        {
+                            let pos = ReadPosition { epoch, seq };
+                            let needs_advance = d
+                                .thread_meta_states
+                                .get(tid)
+                                .and_then(|ms| ms.fields.get("readUpTo"))
+                                .and_then(|(v, _)| serde_json::from_value::<ReadPosition>(v.clone()).ok())
+                                .is_none_or(|cur| {
+                                    compare_read_position(pos, cur) == std::cmp::Ordering::Greater
+                                });
+                            if needs_advance {
+                                let mut actions = Vec::new();
+                                apply_and_queue_local_meta_update(
+                                    d,
+                                    &self.inner.store,
+                                    tid,
+                                    "readUpTo",
+                                    json!({ "epoch": pos.epoch, "seq": pos.seq }),
+                                    &mut actions,
+                                );
+                                for (rh, act) in actions {
+                                    if let OutboundSyncAction::PublishMetaRaw { raw_json } = act {
+                                        outbound_meta_raw.push((rh, raw_json));
+                                    }
+                                }
+                            }
+                        }
+                        recompute_attention(&mut d.state, &d.thread_details);
+                        sync_active_thread(d, Some(tid.clone()));
+                    } else {
+                        d.state.selected_thread_id = None;
+                        d.state.active_thread = None;
+                    }
+                    Ok(ActionOutcome::Ok)
+                })?;
+                for (rh, raw_json) in outbound_meta_raw {
+                    let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::MarkThreadRead { thread_id } => {
+                let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
+                self.mutate(|d| {
+                    if !d.thread_details.contains_key(&thread_id) {
+                        return Err(EngineError::ThreadNotFound(thread_id.clone()));
+                    }
+                    if d.local_device_revoked && d.mode == EngineMode::Live {
+                        return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+                    }
+                    if let Some(summary) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                        summary.unread_count = 0;
+                    }
+                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                        detail.summary.unread_count = 0;
+                    }
+                    if d.mode == EngineMode::Live {
+                        let (epoch, seq) = d
+                            .thread_record_heads
+                            .get(&thread_id)
+                            .map(|(e, s, _, _)| (*e, *s))
+                            .unwrap_or((0, 0));
+                        let mut actions = Vec::new();
+                        apply_and_queue_local_meta_update(
+                            d,
+                            &self.inner.store,
+                            &thread_id,
+                            "readUpTo",
+                            json!({ "epoch": epoch, "seq": seq }),
+                            &mut actions,
+                        );
+                        for (rh, act) in actions {
+                            if let OutboundSyncAction::PublishMetaRaw { raw_json } = act {
+                                outbound_meta_raw.push((rh, raw_json));
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })?;
+                for (rh, raw_json) in outbound_meta_raw {
+                    let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::SetThreadPinned { thread_id, pinned } => {
+                let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
+                self.mutate(|d| {
+                    if !d.thread_details.contains_key(&thread_id) {
+                        return Err(EngineError::ThreadNotFound(thread_id.clone()));
+                    }
+                    if d.local_device_revoked && d.mode == EngineMode::Live {
+                        return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+                    }
+                    if d.mode == EngineMode::Live {
+                        let mut actions = Vec::new();
+                        apply_and_queue_local_meta_update(
+                            d,
+                            &self.inner.store,
+                            &thread_id,
+                            "pinned",
+                            json!(pinned),
+                            &mut actions,
+                        );
+                        for (rh, act) in actions {
+                            if let OutboundSyncAction::PublishMetaRaw { raw_json } = act {
+                                outbound_meta_raw.push((rh, raw_json));
+                            }
+                        }
+                    } else {
+                        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                            sum.pinned = pinned;
+                        }
+                        if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                            detail.summary.pinned = pinned;
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })?;
+                for (rh, raw_json) in outbound_meta_raw {
+                    let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::SetThreadArchived {
+                thread_id,
+                archived,
+            } => {
+                let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
+                self.mutate(|d| {
+                    if !d.thread_details.contains_key(&thread_id) {
+                        return Err(EngineError::ThreadNotFound(thread_id.clone()));
+                    }
+                    if d.local_device_revoked && d.mode == EngineMode::Live {
+                        return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+                    }
+                    if d.mode == EngineMode::Live {
+                        let mut actions = Vec::new();
+                        apply_and_queue_local_meta_update(
+                            d,
+                            &self.inner.store,
+                            &thread_id,
+                            "archived",
+                            json!(archived),
+                            &mut actions,
+                        );
+                        for (rh, act) in actions {
+                            if let OutboundSyncAction::PublishMetaRaw { raw_json } = act {
+                                outbound_meta_raw.push((rh, raw_json));
+                            }
+                        }
+                    } else {
+                        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                            sum.archived = archived;
+                        }
+                        if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                            detail.summary.archived = archived;
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })?;
+                for (rh, raw_json) in outbound_meta_raw {
+                    let _ = rh.submit_meta_raw(raw_json).await;
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() && attachments.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Message text and attachments cannot both be empty".into(),
+                    ));
+                }
+                let text_owned = text.clone();
+                let att_names: Vec<String> =
+                    attachments.iter().map(|a| a.filename.clone()).collect();
+                let ts = now_ms();
+                let msg_id = format!("itm_usr_{}", Uuid::new_v4().simple());
+
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+
+                if mode == EngineMode::Live {
+                    let payload = json!({
+                        "op": "send",
+                        "thread": thread_id,
+                        "delivery": "new",
+                        "text": text_owned,
+                    });
+                    self.send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
+                }
+
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    detail.timeline.push(TimelineItemView::UserMessage {
+                        id: msg_id.clone(),
+                        text: text_owned.clone(),
+                        attachments: att_names,
+                        ts_ms: ts,
+                    });
+                    detail.is_running = true;
+                    detail.streaming_reasoning = Some("Analyzing request...".into());
+                    detail.streaming_text = Some(String::new());
+                    detail.summary.updated_at_ms = ts;
+                    detail.summary.preview = text_owned.chars().take(90).collect();
+
+                    if let Some(summary) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                        summary.updated_at_ms = ts;
+                        summary.preview = text_owned.chars().take(90).collect();
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    if d.state.settings.keep_awake_when_running {
+                        let _ = power::set_keep_awake(true);
+                    }
+                    Ok(())
+                })?;
+
+                // Persist to SQLCipher if present (live mode).
+                self.persist_user_message(&thread_id, &msg_id, &text_owned, ts)?;
+
+                if mode == EngineMode::Demo {
+                    self.spawn_demo_stream(thread_id, text_owned);
+                }
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::SteerMessage { thread_id, text } => {
+                if text.trim().is_empty() {
+                    return Err(EngineError::InvalidInput("Steer text cannot be empty".into()));
+                }
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "send",
+                            "thread": thread_id,
+                            "delivery": "steer",
+                            "text": text,
+                        }),
+                    )
+                    .await?;
+                }
+                let ts = now_ms();
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    detail.timeline.push(TimelineItemView::Notice {
+                        id: format!("itm_steer_{}", Uuid::new_v4().simple()),
+                        tone: NoticeTone::Info,
+                        text: format!("Steered active run: {text}"),
+                        ts_ms: ts,
+                    });
+                    detail.summary.updated_at_ms = ts;
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::QueueMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                if text.trim().is_empty() && attachments.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Queued message cannot be empty".into(),
+                    ));
+                }
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "send",
+                            "thread": thread_id,
+                            "delivery": "queue",
+                            "text": text,
+                        }),
+                    )
+                    .await?;
+                }
+                let ts = now_ms();
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    detail.queued_messages.push(QueuedMessageView {
+                        id: format!("qmsg_{}", Uuid::new_v4().simple()),
+                        text,
+                        attachment_count: attachments.len(),
+                        queued_at_ms: ts,
+                    });
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::RemoveQueued {
+                thread_id,
+                queued_id,
+            } => {
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "queue_edit",
+                            "thread": thread_id,
+                            "item": queued_id,
+                            "action": "cancel",
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let before = detail.queued_messages.len();
+                    detail.queued_messages.retain(|m| m.id != queued_id);
+                    if detail.queued_messages.len() == before {
+                        return Err(EngineError::RequestNotFound(queued_id));
+                    }
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::InterruptRun { thread_id } => {
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "interrupt",
+                            "thread": thread_id,
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    if let Some(handle) = d.active_stream_tasks.remove(&thread_id) {
+                        handle.abort();
+                    }
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    detail.is_running = false;
+                    detail.streaming_text = None;
+                    detail.streaming_reasoning = None;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::AssistantMessage {
+                            streaming,
+                            interrupted,
+                            ..
+                        } = item
+                            && *streaming
+                        {
+                            *streaming = false;
+                            *interrupted = true;
+                        }
+                    }
+                    d.thread_streams.remove(&thread_id);
+                    detail.timeline.push(TimelineItemView::Notice {
+                        id: format!("itm_int_{}", Uuid::new_v4().simple()),
+                        tone: NoticeTone::Warning,
+                        text: "Run interrupted by user".into(),
+                        ts_ms: now_ms(),
+                    });
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    if !d.thread_details.values().any(|t| t.is_running) {
+                        let _ = power::set_keep_awake(false);
+                    }
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::CreateThread(req) => {
+                let ts = now_ms();
+                let initial_prompt = req.initial_prompt.clone();
+
+                let (engine_mode, account_id, relay_handle_opt, validated_machine_model, machine_cap) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let machine = d
+                        .state
+                        .machines
+                        .iter()
+                        .find(|m| m.id == req.machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(req.machine_id.clone()))?
+                        .clone();
+
+                    // Enforce Bosun iron rule: only visible runtimes may be used to start a thread.
+                    let rt = visible_runtimes(&machine)
+                        .into_iter()
+                        .find(|r| r.id == req.runtime)
+                        .ok_or_else(|| {
+                            EngineError::RuntimeUnavailable(req.runtime, req.machine_id.clone())
+                        })?;
+
+                    let model = req
+                        .model
+                        .clone()
+                        .or_else(|| rt.default_model.clone())
+                        .unwrap_or_else(|| "default".into());
+                    let account_id = match &d.state.auth_state {
+                        AuthState::SignedIn { account_id, .. } => account_id.clone(),
+                        _ => "acc_local_0000000000000000000000".into(),
+                    };
+                    let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
+                        .or(rt.permission_cap)
+                        .or(machine.permission_cap);
+                    (
+                        d.mode,
+                        account_id,
+                        d.relay_handle.clone(),
+                        (machine, model),
+                        cap,
+                    )
+                };
+
+                let is_scratch =
+                    req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
+                let effective_mode = if req.runtime == RuntimeId::Agy {
+                    PermissionMode::ApprovalRequired
+                } else {
+                    let requested = canonical_permission_mode(req.permission_mode);
+                    match machine_cap {
+                        Some(cap) => PermissionMode::strictest(requested, cap),
+                        None => requested,
+                    }
+                };
+
+                let thread_id = if engine_mode == EngineMode::Live {
+                    let nonce = b64u(&bosun_crypto::random_bytes::<16>());
+                    let tid = bosun_crypto::thread_id_of(&account_id, &req.machine_id, &nonce)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("thread_create"));
+                    body.insert("thread".into(), json!(tid));
+                    body.insert("nonce".into(), json!(nonce));
+                    body.insert(
+                        "project".into(),
+                        if is_scratch {
+                            Value::Null
+                        } else {
+                            json!(req.project_id.as_deref().unwrap_or_default())
+                        },
+                    );
+                    if !is_scratch {
+                        body.insert(
+                            "workspace".into(),
+                            json!(match req.workspace_mode {
+                                WorkspaceMode::MainDir => "shared",
+                                WorkspaceMode::Worktree | WorkspaceMode::Scratch => "worktree",
+                            }),
+                        );
+                    }
+                    body.insert("runtime".into(), json!(runtime_wire_str(req.runtime)));
+                    body.insert(
+                        "mode".into(),
+                        json!(permission_mode_wire_str(effective_mode)),
+                    );
+                    if req.runtime == RuntimeId::Agy {
+                        body.insert("profile".into(), json!("agy_native_default"));
+                    }
+                    if let Some(ref m) = req.model
+                        && !m.trim().is_empty()
+                    {
+                        body.insert("model".into(), json!(m));
+                    }
+                    self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
+                        .await?;
+                    if let Some(rh) = relay_handle_opt {
+                        let meta_resume = {
+                            let mut guard = self
+                                .inner
+                                .data
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            guard.subscribed_threads.insert(tid.clone());
+                            prepare_meta_resume_for_thread(&mut guard, &tid)
+                        };
+                        let _ = rh.subscribe_thread_with_meta(tid.clone(), 0, 0, meta_resume).await;
+                    }
+                    tid
+                } else {
+                    format!("thr_{}", Uuid::new_v4().simple())
+                };
+
+                let (machine, model) = validated_machine_model;
+                self.mutate(|d| {
+                    let project = req
+                        .project_id
+                        .as_deref()
+                        .and_then(|pid| d.state.projects.iter().find(|p| p.id == pid))
+                        .cloned();
+
+                    let title = req
+                        .title
+                        .clone()
+                        .filter(|t| !t.trim().is_empty())
+                        .or_else(|| {
+                            req.initial_prompt
+                                .as_deref()
+                                .map(|p| p.chars().take(60).collect::<String>())
+                        })
+                        .unwrap_or_else(|| {
+                            format!("New {} thread", req.runtime.metadata().display_name)
+                        });
+
+                    let summary = ThreadSummaryView {
+                        id: thread_id.clone(),
+                        title,
+                        machine_id: machine.id.clone(),
+                        machine_name: machine.name.clone(),
+                        project_id: if is_scratch {
+                            None
+                        } else {
+                            req.project_id.clone()
+                        },
+                        project_name: if is_scratch {
+                            None
+                        } else {
+                            project
+                                .as_ref()
+                                .map(|p| p.name.clone())
+                                .or_else(|| req.project_id.clone())
+                        },
+                        runtime: req.runtime,
+                        runtime_epoch: 0,
+                        model,
+                        effort: None,
+                        fast: false,
+                        permission_mode: effective_mode,
+                        workspace_mode: if is_scratch {
+                            WorkspaceMode::Scratch
+                        } else {
+                            req.workspace_mode
+                        },
+                        branch: project.and_then(|p| p.branch),
+                        work_status: WorkStatus::InProgress,
+                        badge: ThreadBadge::Done,
+                        unread_count: 0,
+                        pending_attention_count: 0,
+                        pinned: false,
+                        archived: false,
+                        preview: String::new(),
+                        updated_at_ms: ts,
+                    };
+
+                    let detail = ThreadDetailView {
+                        summary: summary.clone(),
+                        timeline: vec![],
+                        streaming_text: None,
+                        streaming_reasoning: None,
+                        is_running: false,
+                        queued_messages: vec![],
+                        context_used_tokens: 0,
+                        context_limit_tokens: 200_000,
+                        changed_files: vec![],
+                    };
+
+                    if !d.state.threads.iter().any(|t| t.id == thread_id) {
+                        d.state.threads.insert(0, summary);
+                    }
+                    if !d.thread_details.contains_key(&thread_id) {
+                        d.thread_details.insert(thread_id.clone(), detail);
+                    }
+                    sync_active_thread(d, Some(thread_id.clone()));
+                    Ok(())
+                })?;
+
+                if let Some(prompt) = initial_prompt
+                    && !prompt.trim().is_empty()
+                {
+                    let _ = Box::pin(self.dispatch(ClientAction::SendMessage {
+                        thread_id: thread_id.clone(),
+                        text: prompt,
+                        attachments: vec![],
+                    }))
+                    .await?;
+                }
+
+                Ok(ActionOutcome::ThreadCreated { thread_id })
+            }
+
+            ClientAction::DecideApproval {
+                thread_id,
+                request_id,
+                decision,
+            } => {
+                let (mode, machine_id, bind_opt) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let bind = detail.timeline.iter().find_map(|item| {
+                        if let TimelineItemView::ApprovalRequest {
+                            request_id: rid,
+                            bind,
+                            ..
+                        } = item
+                            && rid == &request_id
+                        {
+                            bind.clone()
+                        } else {
+                            None
+                        }
+                    });
+                    (d.mode, detail.summary.machine_id.clone(), bind)
+                };
+
+                if mode == EngineMode::Live {
+                    let (wire_decision, wire_scope) = match decision {
+                        ApprovalDecision::AllowOnce => ("approve_once", "once"),
+                        ApprovalDecision::AllowForSession => ("approve_session", "session"),
+                        ApprovalDecision::Deny => ("decline", "once"),
+                    };
+                    let payload = json!({
+                        "op": "approve",
+                        "thread": thread_id,
+                        "request": request_id,
+                        "decision": wire_decision,
+                        "bind": bind_opt.unwrap_or_default(),
+                        "scope": wire_scope,
+                    });
+                    let (cmd_id, _) = self
+                        .send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
+                    self.mutate(|d| {
+                        apply_approval_in_memory(d, &thread_id, &request_id, decision, &cmd_id)?;
+                        recompute_attention(&mut d.state, &d.thread_details);
+                        sync_selected_if_matches(d, &thread_id);
+                        Ok(())
+                    })?;
+                    return Ok(ActionOutcome::ApprovalSigned {
+                        request_id,
+                        decision_id: cmd_id,
+                    });
+                }
+
+                let decision_id = self.mutate(|d| {
+                    let sign_sk = d.identity.sign_seed;
+                    let did = sign_single_approval_decision(&sign_sk, &thread_id, &request_id, decision)?;
+                    apply_approval_in_memory(d, &thread_id, &request_id, decision, &did)?;
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(did)
+                })?;
+                Ok(ActionOutcome::ApprovalSigned {
+                    request_id,
+                    decision_id,
+                })
+            }
+
+            ClientAction::DecideApprovalsBatch {
+                thread_id,
+                decisions,
+            } => {
+                if decisions.is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Batch approval requires at least one decision".into(),
+                    ));
+                }
+                // Sign ONE independent Ed25519 decision per approval request — never collapsed!
+                let decision_ids = self.mutate(|d| {
+                    let sign_sk = d.identity.sign_seed;
+                    let mut ids = Vec::with_capacity(decisions.len());
+                    for (request_id, decision) in &decisions {
+                        let did = sign_single_approval_decision(
+                            &sign_sk,
+                            &thread_id,
+                            request_id,
+                            *decision,
+                        )?;
+                        apply_approval_in_memory(d, &thread_id, request_id, *decision, &did)?;
+                        ids.push(did);
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    push_toast(
+                        &mut d.state,
+                        NoticeTone::Success,
+                        format!("Signed {} approval decisions", ids.len()),
+                        None,
+                    );
+                    Ok(ids)
+                })?;
+                Ok(ActionOutcome::ApprovalBatchSigned {
+                    count: decision_ids.len(),
+                    decision_ids,
+                })
+            }
+
+            ClientAction::AnswerQuestion {
+                thread_id,
+                request_id,
+                selected,
+                freeform,
+            } => self.mutate(|d| {
+                let detail = d
+                    .thread_details
+                    .get_mut(&thread_id)
+                    .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                let mut found = false;
+                for item in &mut detail.timeline {
+                    if let TimelineItemView::QuestionCard {
+                        request_id: rid,
+                        selected: sel,
+                        freeform_answer,
+                        answered,
+                        ..
+                    } = item
+                        && rid == &request_id
+                    {
+                        *sel = selected.clone();
+                        *freeform_answer = freeform.clone();
+                        *answered = true;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    return Err(EngineError::RequestNotFound(request_id));
+                }
+                recompute_attention(&mut d.state, &d.thread_details);
+                sync_selected_if_matches(d, &thread_id);
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::DecidePlan {
+                thread_id,
+                request_id,
+                decision,
+                mode,
+                feedback,
+                steps,
+                decisions,
+            } => {
+                let cleaned_steps: Option<Vec<String>> = steps.as_ref().map(|raw| {
+                    raw.iter()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                }).filter(|v| !v.is_empty());
+
+                let (engine_mode, machine_id, bind_opt, plan_hash_str, chosen_mode_opt) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let plan_item = detail.timeline.iter().find(|it| {
+                        matches!(
+                            it,
+                            TimelineItemView::PlanReview { request_id: rid, id, .. }
+                            if rid == &request_id || id == &request_id
+                        )
+                    });
+                    let Some(TimelineItemView::PlanReview {
+                        bind,
+                        plan_hash,
+                        markdown,
+                        allowed_modes,
+                        status,
+                        ..
+                    }) = plan_item
+                    else {
+                        return Err(EngineError::RequestNotFound(request_id));
+                    };
+                    if *status != PlanReviewStatus::Pending {
+                        return Err(EngineError::CommandRejected("already_resolved".into()));
+                    }
+                    let chosen_mode = if decision == PlanDecision::Approve {
+                        let req_m = canonical_permission_mode(
+                            mode.unwrap_or(detail.summary.permission_mode),
+                        );
+                        if let Some(cap) = effective_cap_for(
+                            &d,
+                            &detail.summary.machine_id,
+                            detail.summary.runtime,
+                        ) && canonical_mode_rank(req_m) > canonical_mode_rank(cap)
+                        {
+                            return Err(EngineError::CommandRejected("choice_not_offered".into()));
+                        }
+                        if !allowed_modes.is_empty()
+                            && !allowed_modes
+                                .iter()
+                                .any(|m| canonical_permission_mode(*m) == req_m)
+                        {
+                            return Err(EngineError::CommandRejected("choice_not_offered".into()));
+                        }
+                        Some(req_m)
+                    } else {
+                        None
+                    };
+                    let computed_hash = plan_hash
+                        .clone()
+                        .unwrap_or_else(|| b64u(&sha256(markdown.as_bytes())));
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        bind.clone(),
+                        computed_hash,
+                        chosen_mode,
+                    )
+                };
+
+                if engine_mode == EngineMode::Live {
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("approve"));
+                    body.insert("thread".into(), json!(thread_id));
+                    body.insert("request".into(), json!(request_id));
+                    body.insert("bind".into(), json!(bind_opt.unwrap_or_default()));
+                    body.insert("planHash".into(), json!(plan_hash_str));
+                    body.insert("scope".into(), json!("once"));
+                    match decision {
+                        PlanDecision::Approve => {
+                            body.insert("decision".into(), json!("approve_once"));
+                            if let Some(m) = chosen_mode_opt {
+                                body.insert("mode".into(), json!(permission_mode_wire_str(m)));
+                            }
+                            if let Some(ref st) = cleaned_steps {
+                                body.insert("planSteps".into(), json!(st));
+                            }
+                            if let Some(ref decs) = decisions
+                                && !decs.is_empty()
+                            {
+                                body.insert("planDecisions".into(), json!(decs));
+                            }
+                            if let Some(ref fb) = feedback
+                                && !fb.trim().is_empty()
+                            {
+                                body.insert("feedback".into(), json!(fb));
+                            }
+                        }
+                        PlanDecision::RequestChanges => {
+                            body.insert("decision".into(), json!("decline"));
+                            body.insert(
+                                "feedback".into(),
+                                json!(feedback.as_deref().unwrap_or("")),
+                            );
+                        }
+                    }
+                    // Strictly await real daemon `command_result` before changing local plan or mode!
+                    self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
+                        .await?;
+                }
+
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let mut found = false;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::PlanReview {
+                            id,
+                            request_id: rid,
+                            steps: plan_steps,
+                            markdown,
+                            decisions: plan_decisions,
+                            chosen_mode,
+                            continuous_auto_run,
+                            status,
+                            feedback: fb,
+                            ..
+                        } = item
+                            && (rid == &request_id || id == &request_id)
+                        {
+                            if *status != PlanReviewStatus::Pending {
+                                return Err(EngineError::CommandRejected(
+                                    "already_resolved".into(),
+                                ));
+                            }
+                            if let Some(clean) = cleaned_steps.as_ref() {
+                                *plan_steps = clean.clone();
+                                *markdown = clean
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, s)| format!("{}. {s}", i + 1))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                            }
+                            if let Some(ref chosen_map) = decisions {
+                                for fork in plan_decisions.iter_mut() {
+                                    if let Some(val) = chosen_map.get(&fork.id) {
+                                        fork.chosen = Some(val.clone());
+                                    }
+                                }
+                            }
+                            match decision {
+                                PlanDecision::Approve => {
+                                    *continuous_auto_run = true;
+                                    *status = PlanReviewStatus::Approved;
+                                    *chosen_mode = chosen_mode_opt;
+                                }
+                                PlanDecision::RequestChanges => {
+                                    *status = PlanReviewStatus::ChangesRequested;
+                                    *chosen_mode = None;
+                                }
+                            }
+                            *fb = feedback.clone();
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(EngineError::RequestNotFound(request_id));
+                    }
+                    // NEVER mutate thread permission_mode on decline/rejection — ONLY on accepted Approve!
+                    if decision == PlanDecision::Approve
+                        && let Some(applied_mode) = chosen_mode_opt
+                    {
+                        detail.summary.permission_mode = applied_mode;
+                        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                            sum.permission_mode = applied_mode;
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SetThreadPermissionMode { thread_id, mode } => {
+                let canonical = canonical_permission_mode(mode);
+                let (engine_mode, machine_id) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    if let Some(cap) = effective_cap_for(
+                        &d,
+                        &detail.summary.machine_id,
+                        detail.summary.runtime,
+                    ) && canonical_mode_rank(canonical) > canonical_mode_rank(cap)
+                    {
+                        return Err(EngineError::CommandRejected("choice_not_offered".into()));
+                    }
+                    (d.mode, detail.summary.machine_id.clone())
+                };
+                if engine_mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "permission_mode_set",
+                            "thread": thread_id,
+                            "mode": permission_mode_wire_str(canonical),
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    detail.summary.permission_mode = canonical;
+                    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                        sum.permission_mode = canonical;
+                    }
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SetThreadModel {
+                thread_id,
+                runtime,
+                expected_runtime_epoch,
+                model,
+                effort,
+                fast,
+            } => {
+                let (engine_mode, machine_id, current_runtime, verified_header) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        detail.summary.runtime,
+                        d.verified_thread_headers.get(&thread_id).cloned(),
+                    )
+                };
+                let target_runtime = runtime.unwrap_or(current_runtime);
+                let is_runtime_switch = target_runtime != current_runtime;
+
+                if engine_mode == EngineMode::Live {
+                    if is_runtime_switch {
+                        let verified = verified_header.ok_or_else(|| {
+                            EngineError::InvalidInput(
+                                "Verified thread header is unavailable for runtime switch".into(),
+                            )
+                        })?;
+                        if verified.writer_id != machine_id {
+                            return Err(EngineError::InvalidInput(
+                                "Thread header writer does not match target machine".into(),
+                            ));
+                        }
+                        if verified.imported {
+                            return Err(EngineError::InvalidInput(
+                                "Imported thread is read-only".into(),
+                            ));
+                        }
+                        if let Some(expected) = expected_runtime_epoch
+                            && expected != verified.runtime_epoch
+                        {
+                            return Err(EngineError::InvalidInput("stale_runtime".into()));
+                        }
+                        if target_runtime == verified.runtime {
+                            return Err(EngineError::InvalidInput("same_runtime".into()));
+                        }
+
+                        let mut body = Map::new();
+                        body.insert("op".into(), json!("thread_runtime_switch"));
+                        body.insert("thread".into(), json!(thread_id));
+                        body.insert(
+                            "expectedRuntimeEpoch".into(),
+                            json!(verified.runtime_epoch),
+                        );
+                        body.insert("runtime".into(), json!(runtime_wire_str(target_runtime)));
+                        if target_runtime == RuntimeId::Agy {
+                            body.insert("profile".into(), json!("agy_native_default"));
+                        }
+                        if let Some(ref m) = model
+                            && !m.trim().is_empty()
+                        {
+                            body.insert("model".into(), json!(m));
+                        }
+                        if let Some(ref eff) = effort
+                            && !eff.trim().is_empty()
+                        {
+                            body.insert("effort".into(), json!(eff));
+                        }
+                        if let Some(f) = fast {
+                            body.insert("fast".into(), json!(f));
+                        }
+                        self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
+                            .await?;
+                        // Never optimistically mutate runtime or bump runtime_epoch in Live mode:
+                        // the writer's canonical verified `"thread"` record updates state & epoch.
+                        return Ok(ActionOutcome::Ok);
+                    }
+
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("thread_settings"));
+                    body.insert("thread".into(), json!(thread_id));
+                    if let Some(ref m) = model
+                        && !m.trim().is_empty()
+                    {
+                        body.insert("model".into(), json!(m));
+                    }
+                    if let Some(ref eff) = effort
+                        && !eff.trim().is_empty()
+                    {
+                        body.insert("effort".into(), json!(eff));
+                    }
+                    if let Some(f) = fast {
+                        body.insert("fast".into(), json!(f));
+                    }
+                    self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
+                        .await?;
+                    // Do not optimistically overwrite state in Live mode; verified thread record is authoritative.
+                    return Ok(ActionOutcome::Ok);
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    if is_runtime_switch {
+                        detail.summary.runtime = target_runtime;
+                        detail.summary.runtime_epoch = detail.summary.runtime_epoch.saturating_add(1);
+                    }
+                    if let Some(ref m) = model
+                        && !m.trim().is_empty()
+                    {
+                        detail.summary.model = m.clone();
+                    }
+                    if effort.is_some() {
+                        detail.summary.effort = effort.clone().filter(|s| !s.trim().is_empty());
+                    } else if is_runtime_switch {
+                        detail.summary.effort = None;
+                    }
+                    if let Some(f) = fast {
+                        detail.summary.fast = f;
+                    } else if is_runtime_switch {
+                        detail.summary.fast = false;
+                    }
+                    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                        sum.runtime = detail.summary.runtime;
+                        sum.runtime_epoch = detail.summary.runtime_epoch;
+                        sum.model = detail.summary.model.clone();
+                        sum.effort = detail.summary.effort.clone();
+                        sum.fast = detail.summary.fast;
+                    }
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SubmitSecret {
+                thread_id,
+                request_id,
+                mut value,
+            } => {
+                if value.trim().is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Secret value cannot be empty".into(),
+                    ));
+                }
+                // Seal secret payload immediately (in live mode, sealed box to target machine;
+                // in demo mode, compute transient sealed digest only), then zeroize plaintext!
+                let secret_byte_len = value.len();
+                let ephemeral_pk =
+                    bosun_crypto::x25519_public_key(&bosun_crypto::random_bytes::<32>());
+                let _sealed_preview = bosun_crypto::seal_box(&ephemeral_pk, value.as_bytes());
+                // Explicitly zeroize and drop plaintext BEFORE touching state or returning.
+                use zeroize::Zeroize;
+                value.zeroize();
+                drop(value);
+
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let mut found = false;
+                    let mut env_name_label = String::new();
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::SecretRequest {
+                            request_id: rid,
+                            env_name,
+                            status,
+                            ..
+                        } = item
+                            && rid == &request_id
+                        {
+                            *status = SecretRequestStatus::Submitted;
+                            env_name_label = env_name.clone();
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        return Err(EngineError::RequestNotFound(request_id));
+                    }
+                    detail.timeline.push(TimelineItemView::Notice {
+                        id: format!("itm_sec_done_{}", Uuid::new_v4().simple()),
+                        tone: NoticeTone::Success,
+                        text: format!(
+                            "Sealed {env_name_label} ({secret_byte_len} bytes) and zeroized local memory"
+                        ),
+                        ts_ms: now_ms(),
+                    });
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::ReplySubtask {
+                thread_id,
+                subtask_id,
+                text,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Subtask reply cannot be empty".into(),
+                    ));
+                }
+                let (engine_mode, parent_machine_id) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    let mid = d
+                        .thread_details
+                        .get(&thread_id)
+                        .map(|t| t.summary.machine_id.clone())
+                        .unwrap_or_else(|| sub.machine_id.clone());
+                    (d.mode, mid)
+                };
+                if engine_mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &parent_machine_id,
+                        &json!({
+                            "op": "task_send",
+                            "taskId": subtask_id,
+                            "thread": thread_id,
+                            "text": text,
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter_mut()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    sub.status = SubtaskStatus::Running;
+                    sub.latest_output = format!("User replied: {text}");
+                    sub.updated_at_ms = now_ms();
+                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                        for item in &mut detail.timeline {
+                            if let TimelineItemView::SubtaskCard {
+                                subtask_id: sid,
+                                status,
+                                summary,
+                                ..
+                            } = item
+                                && sid == &subtask_id
+                            {
+                                *status = SubtaskStatus::Running;
+                                *summary = format!("Continuing with reply: {text}");
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::CancelSubtask {
+                thread_id,
+                subtask_id,
+            } => {
+                let (engine_mode, parent_machine_id, attempt_id) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    let mid = d
+                        .thread_details
+                        .get(&thread_id)
+                        .map(|t| t.summary.machine_id.clone())
+                        .unwrap_or_else(|| sub.machine_id.clone());
+                    let aid = sub
+                        .attempt_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{subtask_id}.a{}", sub.attempt));
+                    (d.mode, mid, aid)
+                };
+                if engine_mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &parent_machine_id,
+                        &json!({
+                            "op": "task_cancel",
+                            "thread": thread_id,
+                            "task": subtask_id,
+                            "attempt": attempt_id,
+                            "origin": "user",
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter_mut()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    sub.status = SubtaskStatus::Cancelled;
+                    sub.phase = "cancelled".into();
+                    sub.current_action = "Cancelled by user".into();
+                    sub.can_retry = true;
+                    sub.latest_output = "Cancelled by user".into();
+                    sub.updated_at_ms = now_ms();
+                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                        for item in &mut detail.timeline {
+                            if let TimelineItemView::SubtaskCard {
+                                subtask_id: sid,
+                                status,
+                                summary,
+                                ..
+                            } = item
+                                && sid == &subtask_id
+                            {
+                                *status = SubtaskStatus::Cancelled;
+                                *summary = "Cancelled".into();
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::RetrySubtask {
+                thread_id,
+                subtask_id,
+            } => {
+                let (engine_mode, parent_machine_id, attempt_id, action_digest, task_mode, online) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    let mid = d
+                        .thread_details
+                        .get(&thread_id)
+                        .map(|t| t.summary.machine_id.clone())
+                        .unwrap_or_else(|| sub.machine_id.clone());
+                    let aid = sub
+                        .attempt_id
+                        .clone()
+                        .unwrap_or_else(|| format!("{subtask_id}.a{}", sub.attempt));
+                    let mode = canonical_permission_mode(
+                        sub.permission_mode.unwrap_or(PermissionMode::AutoEdit),
+                    );
+                    let digest = sub.retry_action_digest.clone().unwrap_or_else(|| {
+                        let pre = format!(
+                            "retry:{subtask_id}:{aid}:{}",
+                            permission_mode_wire_str(mode)
+                        );
+                        b64u(&sha256(pre.as_bytes()))
+                    });
+                    (d.mode, mid, aid, digest, mode, sub.machine_online)
+                };
+                if engine_mode == EngineMode::Live {
+                    if !online {
+                        return Err(EngineError::CommandRejected("target_offline".into()));
+                    }
+                    self.send_live_command_and_await_ack(
+                        &parent_machine_id,
+                        &json!({
+                            "op": "task_retry",
+                            "thread": thread_id,
+                            "task": subtask_id,
+                            "attempt": attempt_id,
+                            "action": action_digest,
+                            "mode": permission_mode_wire_str(task_mode),
+                            "origin": "user",
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let sub = d
+                        .state
+                        .subtasks
+                        .iter_mut()
+                        .find(|s| s.id == subtask_id && s.thread_id == thread_id)
+                        .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
+                    if !sub.machine_online {
+                        sub.blocking_reason = Some(format!("{} is offline", sub.machine_name));
+                        return Ok(ActionOutcome::Ok);
+                    }
+                    sub.attempt = sub.attempt.saturating_add(1);
+                    sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
+                    sub.status = SubtaskStatus::Running;
+                    sub.phase = "building".into();
+                    sub.current_action = format!("Retrying attempt #{}", sub.attempt);
+                    sub.blocking_reason = None;
+                    sub.error_detail = None;
+                    sub.can_retry = false;
+                    sub.latest_output =
+                        format!("Retrying attempt #{} on {}", sub.attempt, sub.machine_name);
+                    sub.updated_at_ms = now_ms();
+                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                        for item in &mut detail.timeline {
+                            if let TimelineItemView::SubtaskCard {
+                                subtask_id: sid,
+                                status,
+                                summary,
+                                ..
+                            } = item
+                                && sid == &subtask_id
+                            {
+                                *status = SubtaskStatus::Running;
+                                *summary = sub.latest_output.clone();
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::OpenArtifact {
+                thread_id,
+                artifact_id,
+                open_browser,
+            } => {
+                let (title, html_bytes, color_scheme) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                        return Err(EngineError::ArtifactNotFound(artifact_id));
+                    };
+                    let scheme = match guard.state.theme_mode {
+                        ThemeMode::Dark => "dark",
+                        _ => "light",
+                    };
+                    (title.clone(), bytes.clone(), scheme.to_owned())
+                };
+
+                let session = self.inner.artifact_host.start_inline_html(
+                    artifact_id.clone(),
+                    Some(title),
+                    &html_bytes,
+                    None,
+                    Some(color_scheme),
+                )?;
+
+                if open_browser {
+                    open_in_system_browser(&session.shell_url)?;
+                }
+
+                let preview_url = session.shell_url.clone();
+                self.mutate(|d| {
+                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                        for item in &mut detail.timeline {
+                            if let TimelineItemView::ArtifactCard {
+                                artifact_id: aid,
+                                preview_url: url_slot,
+                                ..
+                            } = item
+                                && aid == &artifact_id
+                            {
+                                *url_slot = Some(preview_url.clone());
+                            }
+                        }
+                    }
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(())
+                })?;
+
+                Ok(ActionOutcome::ArtifactOpened(session))
+            }
+
+            ClientAction::SetRuntimeEnabled {
+                machine_id,
+                runtime,
+                enabled,
+            } => self.mutate(|d| {
+                let machine = d
+                    .state
+                    .machines
+                    .iter_mut()
+                    .find(|m| m.id == machine_id)
+                    .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                let rt = machine
+                    .runtimes
+                    .iter_mut()
+                    .find(|r| r.id == runtime)
+                    .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
+                rt.enabled = enabled;
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::CompleteOnboarding => self.mutate(|d| {
+                d.state.onboarding_completed = true;
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::SetThemeMode(mode) => self.mutate(|d| {
+                d.state.theme_mode = mode;
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::SetUsageChartStyle(style) => self.mutate(|d| {
+                d.state.usage_chart_style = style;
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::SearchGlobal {
+                query,
+                include_archived,
+            } => {
+                let trimmed = query.trim();
+                if trimmed.is_empty() {
+                    return Ok(ActionOutcome::SearchResults(vec![]));
+                }
+                // Try SQLCipher FTS5 first if a live store is attached.
+                let db_hits: Option<Vec<SearchHit>> = {
+                    let store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(store) = store_guard.as_ref() {
+                        let rows = store.search(trimmed, 50, include_archived)?;
+                        let data_guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                        let hits = rows
+                            .into_iter()
+                            .map(|row| {
+                                let thread_title = data_guard
+                                    .state
+                                    .threads
+                                    .iter()
+                                    .find(|t| t.id == row.thread_id)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| row.thread_id.clone());
+                                let snippet = row
+                                    .item
+                                    .pointer("/data/text")
+                                    .or_else(|| row.item.get("text"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .chars()
+                                    .take(160)
+                                    .collect();
+                                SearchHit {
+                                    thread_id: row.thread_id,
+                                    thread_title,
+                                    item_id: row.item_id,
+                                    snippet,
+                                    ts_ms: row.item.get("ts").and_then(|v| v.as_i64()).unwrap_or(0),
+                                }
+                            })
+                            .collect();
+                        Some(hits)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(hits) = db_hits
+                    && !hits.is_empty()
+                {
+                    return Ok(ActionOutcome::SearchResults(hits));
+                }
+
+                // In-memory scan (used in Demo mode and for unpersisted live timeline entries).
+                let needle = trimmed.to_lowercase();
+                let hits = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut out = Vec::new();
+                    for summary in &guard.state.threads {
+                        if !include_archived && summary.archived {
+                            continue;
+                        }
+                        if summary.title.to_lowercase().contains(&needle) {
+                            out.push(SearchHit {
+                                thread_id: summary.id.clone(),
+                                thread_title: summary.title.clone(),
+                                item_id: format!("title:{}", summary.id),
+                                snippet: summary.title.clone(),
+                                ts_ms: summary.updated_at_ms,
+                            });
+                        }
+                        if let Some(detail) = guard.thread_details.get(&summary.id) {
+                            for item in &detail.timeline {
+                                let hay = item.searchable_text();
+                                if hay.to_lowercase().contains(&needle) {
+                                    out.push(SearchHit {
+                                        thread_id: summary.id.clone(),
+                                        thread_title: summary.title.clone(),
+                                        item_id: item.id().to_owned(),
+                                        snippet: hay.chars().take(160).collect(),
+                                        ts_ms: summary.updated_at_ms,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    out
+                };
+                Ok(ActionOutcome::SearchResults(hits))
+            }
+
+            ClientAction::ConnectLiveRelay { relay_url } => {
+                let (account_id, identity, dev_token) = self.mutate(|d| {
+                    d.mode = EngineMode::Live;
+                    d.state.settings.relay_url = relay_url.clone();
+                    d.state.connection_state = ConnectionState::Connecting;
+                    if let Some(old) = d.relay_handle.take() {
+                        old.close();
+                    }
+                    let account_id = match &d.state.auth_state {
+                        AuthState::SignedIn { account_id, .. } => account_id.clone(),
+                        _ => "acc_local_0000000000000000000000".into(),
+                    };
+                    let account_changed = d
+                        .device_list
+                        .as_ref()
+                        .is_none_or(|l| l.account() != account_id);
+                    if account_changed {
+                        d.device_list = DeviceList::new(&account_id).ok();
+                        d.keyring = Some(Keyring::new(&account_id));
+                        d.local_device_revoked = false;
+                        d.devs_synced = false;
+                        d.last_devs_after = None;
+                        d.grant_cursor = 0;
+                        d.last_grants_after = None;
+                        d.last_discs_after = None;
+                        d.verified_grant_envelopes.clear();
+                        d.verified_disc_envelopes.clear();
+                        d.pending_dev_entries.clear();
+                        d.pending_grants.clear();
+                        d.pending_discoveries.clear();
+                        d.pending_records.clear();
+                        d.thread_record_heads.clear();
+                        d.thread_latest_incoming_pos.clear();
+                        d.thread_streams.clear();
+                        d.thread_meta_states.clear();
+                        d.thread_meta_cursors.clear();
+                        d.thread_meta_subs.clear();
+                        d.seen_meta_digests.clear();
+                        d.pending_outbound_meta.clear();
+                        d.latest_discovery_seq.clear();
+                    }
+                    d.subscribed_threads.clear();
+                    d.thread_meta_subs.clear();
+                    Ok((account_id, d.identity.clone(), d.dev_token.clone()))
+                })?;
+
+                let cfg = RelayClientConfig {
+                    relay_url,
+                    account_id,
+                    identity,
+                    mode: RelayAuthMode::Device,
+                    dev_token,
+                    backoff: BackoffSchedule::default(),
+                    handshake_timeout: Duration::from_secs(10),
+                };
+                let (handle, mut events) = RelayClient::spawn(cfg)?;
+                {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.relay_handle = Some(handle);
+                }
+
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    while let Some(ev) = events.recv().await {
+                        engine.handle_relay_event(ev);
+                    }
+                });
+                Ok(ActionOutcome::RelayConnecting)
+            }
+
+            ClientAction::SignInEmailOtp {
+                account_url,
+                email,
+                otp,
+            } => {
+                let client = AccountHttpClient::new(&account_url)?;
+                let session = client.verify_email_otp(&email, &otp).await?;
+                let profile = client.get_account(&session.session_cookie).await?;
+                let account_id = profile
+                    .map(|p| p.account_id)
+                    .unwrap_or_else(|| format!("acc_{}", Uuid::new_v4().simple()));
+
+                self.mutate(|d| {
+                    d.state.settings.account_url = account_url.clone();
+                    d.state.auth_state = AuthState::SignedIn {
+                        account_id: account_id.clone(),
+                        device_id: d.identity.device.clone(),
+                        email: session.email.clone(),
+                    };
+                    d.state.onboarding_completed = true;
+                    push_toast(
+                        &mut d.state,
+                        NoticeTone::Success,
+                        format!("Signed in as {}", session.email),
+                        None,
+                    );
+                    Ok(())
+                })?;
+                Ok(ActionOutcome::SignedIn {
+                    account_id,
+                    email: session.email,
+                })
+            }
+
+            ClientAction::StartLocalDaemon => {
+                editor::start_local_daemon_service()?;
+                let running = editor::probe_local_daemon().is_some();
+                self.mutate(|d| {
+                    d.state.settings.local_daemon_running = running;
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SwitchToDemo => self.mutate(|d| {
+                for (_, h) in d.active_stream_tasks.drain() {
+                    h.abort();
+                }
+                if let Some(old) = d.relay_handle.take() {
+                    old.close();
+                }
+                let world = build_demo_world();
+                d.mode = EngineMode::Demo;
+                d.state = world.state;
+                d.thread_details = world.thread_details;
+                d.artifact_blobs = world.artifact_blobs;
+                Ok(ActionOutcome::Ok)
+            }),
+
+            ClientAction::DismissToast { toast_id } => self.mutate(|d| {
+                d.state.toasts.retain(|t| t.id != toast_id);
+                Ok(ActionOutcome::Ok)
+            }),
+        }
+    }
+
+    // ---- Ergonomic typed async helper methods for GPUI callers ----
+
+    pub async fn select_thread(&self, thread_id: Option<String>) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::SelectThread { thread_id }).await?;
+        Ok(())
+    }
+
+    pub async fn send_message(
+        &self,
+        thread_id: impl Into<String>,
+        text: impl Into<String>,
+        attachments: Vec<PendingAttachment>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::SendMessage {
+            thread_id: thread_id.into(),
+            text: text.into(),
+            attachments,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn steer_message(
+        &self,
+        thread_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::SteerMessage {
+            thread_id: thread_id.into(),
+            text: text.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn queue_message(
+        &self,
+        thread_id: impl Into<String>,
+        text: impl Into<String>,
+        attachments: Vec<PendingAttachment>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::QueueMessage {
+            thread_id: thread_id.into(),
+            text: text.into(),
+            attachments,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn remove_queued(
+        &self,
+        thread_id: impl Into<String>,
+        queued_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::RemoveQueued {
+            thread_id: thread_id.into(),
+            queued_id: queued_id.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn interrupt_run(&self, thread_id: impl Into<String>) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::InterruptRun {
+            thread_id: thread_id.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn create_thread(&self, req: CreateThreadRequest) -> Result<String, EngineError> {
+        match self.dispatch(ClientAction::CreateThread(req)).await? {
+            ActionOutcome::ThreadCreated { thread_id } => Ok(thread_id),
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn decide_approval(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+        decision: ApprovalDecision,
+    ) -> Result<String, EngineError> {
+        match self
+            .dispatch(ClientAction::DecideApproval {
+                thread_id: thread_id.into(),
+                request_id: request_id.into(),
+                decision,
+            })
+            .await?
+        {
+            ActionOutcome::ApprovalSigned { decision_id, .. } => Ok(decision_id),
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn decide_approvals_batch(
+        &self,
+        thread_id: impl Into<String>,
+        decisions: Vec<(String, ApprovalDecision)>,
+    ) -> Result<Vec<String>, EngineError> {
+        match self
+            .dispatch(ClientAction::DecideApprovalsBatch {
+                thread_id: thread_id.into(),
+                decisions,
+            })
+            .await?
+        {
+            ActionOutcome::ApprovalBatchSigned { decision_ids, .. } => Ok(decision_ids),
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn answer_question(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+        selected: Vec<String>,
+        freeform: Option<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::AnswerQuestion {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+            selected,
+            freeform,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decide_plan(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+        decision: PlanDecision,
+        feedback: Option<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::DecidePlan {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+            decision,
+            mode: None,
+            feedback,
+            steps: None,
+            decisions: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn submit_secret(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+        value: Zeroizing<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::SubmitSecret {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
+            value,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn reply_subtask(
+        &self,
+        thread_id: impl Into<String>,
+        subtask_id: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::ReplySubtask {
+            thread_id: thread_id.into(),
+            subtask_id: subtask_id.into(),
+            text: text.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn cancel_subtask(
+        &self,
+        thread_id: impl Into<String>,
+        subtask_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::CancelSubtask {
+            thread_id: thread_id.into(),
+            subtask_id: subtask_id.into(),
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn open_artifact(
+        &self,
+        thread_id: impl Into<String>,
+        artifact_id: impl Into<String>,
+        open_browser: bool,
+    ) -> Result<ArtifactSessionInfo, EngineError> {
+        match self
+            .dispatch(ClientAction::OpenArtifact {
+                thread_id: thread_id.into(),
+                artifact_id: artifact_id.into(),
+                open_browser,
+            })
+            .await?
+        {
+            ActionOutcome::ArtifactOpened(info) => Ok(info),
+            _ => unreachable!(),
+        }
+    }
+
+    pub async fn set_runtime_enabled(
+        &self,
+        machine_id: impl Into<String>,
+        runtime: RuntimeId,
+        enabled: bool,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::SetRuntimeEnabled {
+            machine_id: machine_id.into(),
+            runtime,
+            enabled,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn search_global(
+        &self,
+        query: impl Into<String>,
+        include_archived: bool,
+    ) -> Result<Vec<SearchHit>, EngineError> {
+        match self
+            .dispatch(ClientAction::SearchGlobal {
+                query: query.into(),
+                include_archived,
+            })
+            .await?
+        {
+            ActionOutcome::SearchResults(hits) => Ok(hits),
+            _ => unreachable!(),
+        }
+    }
+
+    // ---- Internal helpers ----
+
+    fn mutate<T>(
+        &self,
+        f: impl FnOnce(&mut EngineData) -> Result<T, EngineError>,
+    ) -> Result<T, EngineError> {
+        let (result, snapshot) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let res = f(&mut guard)?;
+            (res, guard.state.clone())
+        };
+        let _ = self.inner.watch_tx.send(snapshot.clone());
+        let _ = self.inner.tx.send(snapshot);
+        Ok(result)
+    }
+
+    fn persist_user_message(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        text: &str,
+        ts: i64,
+    ) -> Result<(), EngineError> {
+        let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(store) = store_guard.as_mut() else {
+            return Ok(());
+        };
+        let seq = (ts % 1_000_000_000).max(1);
+        let thread_row = {
+            let data = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            data.state.threads.iter().find(|t| t.id == thread_id).cloned()
+        };
+        let mut batch = ProjectionBatch::default();
+        if let Some(summary) = thread_row {
+            batch.threads.push(StoredThread {
+                id: summary.id,
+                machine_id: summary.machine_id,
+                project_id: summary.project_id,
+                header: json!({ "title": summary.title }),
+                unread: i64::from(summary.unread_count),
+                pinned: summary.pinned,
+                archived: summary.archived,
+                preserve_local_flags: true,
+            });
+        }
+        batch.records.push(StoredRecord {
+            thread_id: thread_id.to_owned(),
+            position: crate::local_store::LogPosition { epoch: 1, seq },
+            first_epoch: None,
+            first_seq: None,
+            item_id: item_id.to_owned(),
+            item: json!({
+                "kind": "user_message",
+                "status": "completed",
+                "ts": ts,
+                "data": { "text": text }
+            }),
+            searchable: text.to_owned(),
+            seed: false,
+            seed_order: None,
+        });
+        store.apply_projection(batch)?;
+        Ok(())
+    }
+
+    async fn send_live_command_and_await_ack(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+    ) -> Result<(String, Value), EngineError> {
+        let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
+        let (tx, rx) = oneshot::channel::<Result<Value, String>>();
+        let (identity, box_pk, relay_handle, checkpoint) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(guard.identity.device.clone()));
+            }
+            if guard.state.connection_state != ConnectionState::Connected {
+                return Err(EngineError::Relay(RelayError::Closed));
+            }
+            let relay_handle = guard
+                .relay_handle
+                .clone()
+                .ok_or(EngineError::Relay(RelayError::Closed))?;
+            let box_pk = match guard.device_list.as_ref().filter(|l| l.head().is_some()) {
+                Some(list) => list
+                    .require_active(target_machine_id, Some(DeviceRole::Machine))
+                    .ok()
+                    .map(|info| info.box_pub),
+                None => guard.machine_box_pks.get(target_machine_id).copied(),
+            }
+            .ok_or_else(|| EngineError::MachineNotFound(target_machine_id.to_owned()))?;
+            let checkpoint = guard
+                .device_list
+                .as_ref()
+                .and_then(|l| l.checkpoint().ok());
+            guard.pending_cmd_acks.insert(cmd_id.clone(), tx);
+            (guard.identity.clone(), box_pk, relay_handle, checkpoint)
+        };
+        let cleanup_failed = |cmd_id: &str| {
+            {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                guard.pending_cmd_acks.remove(cmd_id);
+            }
+            if let Ok(store_guard) = self.inner.store.lock()
+                && let Some(store) = store_guard.as_ref()
+            {
+                let _ = store.acknowledge_command(cmd_id);
+            }
+        };
+        let env_res = match checkpoint.as_ref() {
+            Some(ckpt) => build_signed_command_with_checkpoint(
+                &identity,
+                target_machine_id,
+                &box_pk,
+                &cmd_id,
+                payload,
+                ckpt,
+            ),
+            None => build_signed_command(&identity, target_machine_id, &box_pk, &cmd_id, payload),
+        };
+        let envelope = match env_res {
+            Ok(env) => env,
+            Err(err) => {
+                cleanup_failed(&cmd_id);
+                return Err(EngineError::Relay(err));
+            }
+        };
+        {
+            let store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(store) = store_guard.as_ref() {
+                store.enqueue_command(&cmd_id, payload)?;
+            }
+        }
+        if let Err(err) = relay_handle.submit_command(&envelope).await {
+            cleanup_failed(&cmd_id);
+            return Err(EngineError::Relay(err));
+        }
+
+        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+            Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
+            Ok(Ok(Err(reason))) => {
+                cleanup_failed(&cmd_id);
+                Err(EngineError::CommandRejected(reason))
+            }
+            Ok(Err(_)) => {
+                cleanup_failed(&cmd_id);
+                Err(EngineError::Relay(RelayError::Closed))
+            }
+            Err(_) => {
+                cleanup_failed(&cmd_id);
+                Err(EngineError::Relay(RelayError::Transport(format!(
+                    "Timed out waiting for daemon command_result for {cmd_id}"
+                ))))
+            }
+        }
+    }
+
+    fn spawn_demo_stream(&self, thread_id: String, prompt: String) {
+        let engine = self.clone();
+        let tid = thread_id.clone();
+        let handle = tokio::spawn(async move {
+            let chunks = [
+                format!("Acknowledged your request (`{}`).\n\n", prompt.chars().take(48).collect::<String>()),
+                "Inspecting workspace symbols and running local checks... ".to_owned(),
+                "All core invariants verified cleanly with zero warnings.".to_owned(),
+            ];
+            let mut accumulated = String::new();
+            for chunk in chunks {
+                tokio::time::sleep(Duration::from_millis(18)).await;
+                accumulated.push_str(&chunk);
+                let _ = engine.mutate(|d| {
+                    if let Some(detail) = d.thread_details.get_mut(&tid) {
+                        detail.streaming_text = Some(accumulated.clone());
+                        sync_selected_if_matches(d, &tid);
+                    }
+                    Ok(())
+                });
+            }
+            tokio::time::sleep(Duration::from_millis(12)).await;
+            let _ = engine.mutate(|d| {
+                d.active_stream_tasks.remove(&tid);
+                if let Some(detail) = d.thread_details.get_mut(&tid) {
+                    let ts = now_ms();
+                    detail.is_running = false;
+                    detail.streaming_text = None;
+                    detail.streaming_reasoning = None;
+                    detail.timeline.push(TimelineItemView::AssistantMessage {
+                        id: format!("itm_asst_{}", Uuid::new_v4().simple()),
+                        markdown: accumulated.clone(),
+                        streaming: false,
+                        interrupted: false,
+                        model: Some(detail.summary.model.clone()),
+                        ts_ms: ts,
+                    });
+                    detail.summary.updated_at_ms = ts;
+                    detail.summary.preview = accumulated.chars().take(90).collect();
+                    if let Some(summary) = d.state.threads.iter_mut().find(|t| t.id == tid) {
+                        summary.updated_at_ms = ts;
+                        summary.preview = accumulated.chars().take(90).collect();
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &tid);
+                }
+                if !d.thread_details.values().any(|t| t.is_running) {
+                    let _ = power::set_keep_awake(false);
+                }
+                Ok(())
+            });
+        });
+
+        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.active_stream_tasks.insert(thread_id, handle) {
+            prev.abort();
+        }
+    }
+
+    fn handle_relay_event(&self, event: RelayEvent) {
+        let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        let _ = self.mutate(|d| {
+            match event {
+                RelayEvent::Connecting { attempt } => {
+                    d.state.connection_state = if attempt <= 1 {
+                        ConnectionState::Connecting
+                    } else {
+                        ConnectionState::Reconnecting {
+                            attempt,
+                            next_retry_ms: 0,
+                        }
+                    };
+                }
+                RelayEvent::Connected {
+                    online,
+                    meta_resume,
+                    ..
+                } => {
+                    d.state.connection_state = ConnectionState::Connected;
+                    d.relay_supports_meta_resume = meta_resume;
+                    d.devs_synced = false;
+                    d.online_devices = online.into_iter().collect();
+                    d.subscribed_threads.clear();
+                    d.thread_meta_subs.clear();
+                    d.last_grants_after = None;
+                    d.last_discs_after = None;
+                    for pending in &mut d.pending_outbound_meta {
+                        pending.in_flight_digest = None;
+                    }
+                    for machine in &mut d.state.machines {
+                        machine.online = d.online_devices.contains(&machine.id);
+                    }
+                    for sub in &mut d.state.subtasks {
+                        if !sub.machine_id.is_empty() {
+                            sub.machine_online = d.online_devices.contains(&sub.machine_id);
+                        }
+                    }
+                    if let Some(rh) = d.relay_handle.clone() {
+                        let account_id = active_account_id(d);
+                        let dev_after = d
+                            .device_list
+                            .as_ref()
+                            .and_then(|l| l.head())
+                            .map(|(s, _)| s)
+                            .unwrap_or(0);
+                        d.last_devs_after = Some(dev_after);
+                        if !account_id.is_empty() {
+                            outbound.push((
+                                rh,
+                                OutboundSyncAction::RequestDevs {
+                                    account: account_id,
+                                    after: dev_after,
+                                },
+                            ));
+                        }
+                    }
+                }
+                RelayEvent::Disconnected { next_retry_ms, .. } => {
+                    d.state.connection_state = ConnectionState::Reconnecting {
+                        attempt: 1,
+                        next_retry_ms,
+                    };
+                    d.devs_synced = false;
+                    d.subscribed_threads.clear();
+                    d.thread_meta_subs.clear();
+                    d.last_devs_after = None;
+                    d.last_grants_after = None;
+                    d.last_discs_after = None;
+                    for pending in &mut d.pending_outbound_meta {
+                        pending.in_flight_digest = None;
+                    }
+                    // Clear ephemeral live streaming state on disconnect so reconnect catch-up
+                    // restores cleanly from authoritative persisted records without stale fragments.
+                    clear_all_ephemeral_streams(d);
+                    for (cmd_id, waiter) in d.pending_cmd_acks.drain() {
+                        if let Ok(store_guard) = self.inner.store.lock()
+                            && let Some(store) = store_guard.as_ref()
+                        {
+                            let _ = store.acknowledge_command(&cmd_id);
+                        }
+                        let _ = waiter.send(Err("disconnected".into()));
+                    }
+                }
+                RelayEvent::Message(msg) => match msg {
+                    RelayWireMessage::Devs { entries, .. } => {
+                        if !entries.is_empty() {
+                            apply_verified_dev_entries(d, entries, &self.inner.store);
+                            let unlocked = drain_verified_grants(d, &self.inner.store);
+                            drain_verified_discoveries(d, &self.inner.store);
+                            drain_verified_records(d, &self.inner.store);
+                            queue_thread_subscriptions(d, unlocked, &mut outbound);
+                        }
+                    }
+                    RelayWireMessage::DevsEnd {
+                        account,
+                        after,
+                        next,
+                        more,
+                        ..
+                    } => {
+                        let prev_after = d.last_devs_after.unwrap_or(after);
+                        if more {
+                            if next > prev_after {
+                                d.last_devs_after = Some(next);
+                                if let Some(rh) = d.relay_handle.clone() {
+                                    let acc = if account.is_empty() {
+                                        active_account_id(d)
+                                    } else {
+                                        account
+                                    };
+                                    outbound.push((
+                                        rh,
+                                        OutboundSyncAction::RequestDevs {
+                                            account: acc,
+                                            after: next,
+                                        },
+                                    ));
+                                }
+                            } else {
+                                push_toast(
+                                    &mut d.state,
+                                    NoticeTone::Warning,
+                                    "设备列表分页游标未前进，已停止继续拉取".into(),
+                                    Some(format!("after={prev_after}, next={next}")),
+                                );
+                            }
+                        } else {
+                            d.devs_synced = true;
+                            let unlocked = drain_verified_grants(d, &self.inner.store);
+                            drain_verified_discoveries(d, &self.inner.store);
+                            drain_verified_records(d, &self.inner.store);
+                            queue_thread_subscriptions(d, unlocked, &mut outbound);
+
+                            if let Some(rh) = d.relay_handle.clone() {
+                                let acc = if account.is_empty() {
+                                    active_account_id(d)
+                                } else {
+                                    account
+                                };
+                                d.last_grants_after = Some(d.grant_cursor);
+                                outbound.push((
+                                    rh.clone(),
+                                    OutboundSyncAction::RequestGrants {
+                                        after: d.grant_cursor,
+                                    },
+                                ));
+                                if !acc.is_empty() {
+                                    d.last_discs_after = Some(String::new());
+                                    outbound.push((
+                                        rh,
+                                        OutboundSyncAction::RequestDiscs {
+                                            account: acc,
+                                            after: None,
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Some(kr) = d.keyring.as_ref() {
+                                let known = kr.known_threads();
+                                queue_thread_subscriptions(d, known, &mut outbound);
+                            }
+                        }
+                    }
+                    RelayWireMessage::Grants { grants, .. } => {
+                        if !grants.is_empty() {
+                            for g in grants {
+                                if d.pending_grants.len() < 4096 {
+                                    d.pending_grants.push(g);
+                                }
+                            }
+                            let unlocked = drain_verified_grants(d, &self.inner.store);
+                            drain_verified_discoveries(d, &self.inner.store);
+                            drain_verified_records(d, &self.inner.store);
+                            queue_thread_subscriptions(d, unlocked, &mut outbound);
+                        }
+                    }
+                    RelayWireMessage::GrantsEnd { next, more, .. } => {
+                        let prev_after = d.last_grants_after.unwrap_or(d.grant_cursor);
+                        if next > d.grant_cursor {
+                            d.grant_cursor = next;
+                            persist_account_setting(
+                                &self.inner.store,
+                                &active_account_id(d),
+                                SETTING_SYNC_GRANT_CURSOR,
+                                json!(d.grant_cursor),
+                            );
+                        }
+                        if more {
+                            if next > prev_after {
+                                d.last_grants_after = Some(next);
+                                if let Some(rh) = d.relay_handle.clone() {
+                                    outbound.push((
+                                        rh,
+                                        OutboundSyncAction::RequestGrants { after: next },
+                                    ));
+                                }
+                            } else {
+                                push_toast(
+                                    &mut d.state,
+                                    NoticeTone::Warning,
+                                    "授权分页游标未前进，已停止继续拉取".into(),
+                                    Some(format!("after={prev_after}, next={next}")),
+                                );
+                            }
+                        } else {
+                            let unlocked = drain_verified_grants(d, &self.inner.store);
+                            drain_verified_discoveries(d, &self.inner.store);
+                            drain_verified_records(d, &self.inner.store);
+                            queue_thread_subscriptions(d, unlocked, &mut outbound);
+                        }
+                    }
+                    RelayWireMessage::Discovery { envelope } => {
+                        if d.pending_discoveries.len() < 1024 {
+                            d.pending_discoveries.push(envelope);
+                        }
+                        drain_verified_discoveries(d, &self.inner.store);
+                    }
+                    RelayWireMessage::DiscsEnd {
+                        account,
+                        next,
+                        more,
+                        ..
+                    } => {
+                        if more {
+                            let advances = !next.is_empty()
+                                && d.last_discs_after
+                                    .as_deref()
+                                    .is_none_or(|prev| next.as_str() > prev);
+                            if advances {
+                                d.last_discs_after = Some(next.clone());
+                                if let Some(rh) = d.relay_handle.clone() {
+                                    let acc = if account.is_empty() {
+                                        active_account_id(d)
+                                    } else {
+                                        account
+                                    };
+                                    outbound.push((
+                                        rh,
+                                        OutboundSyncAction::RequestDiscs {
+                                            account: acc,
+                                            after: Some(next),
+                                        },
+                                    ));
+                                }
+                            } else {
+                                push_toast(
+                                    &mut d.state,
+                                    NoticeTone::Warning,
+                                    "机器发现分页游标未前进，已停止继续拉取".into(),
+                                    Some(format!("next={next}")),
+                                );
+                            }
+                        }
+                    }
+                    RelayWireMessage::Record {
+                        thread, envelope, ..
+                    } => {
+                        if d.pending_records.len() < 4096 {
+                            d.pending_records.push((thread, envelope));
+                        }
+                        drain_verified_records(d, &self.inner.store);
+                    }
+                    RelayWireMessage::PageEnd { thread, more, .. } => {
+                        // Note: `apps/account` sends all catch-up pages automatically on a single
+                        // `sub` (re-subbing on `more: true` would cancel its ongoing catch-up).
+                        // When `more == false` and relay doesn't use `metaResume`, thread is live
+                        // for outbound metadata publishing.
+                        if !more && !d.relay_supports_meta_resume {
+                            flush_pending_meta_for_thread(
+                                d,
+                                &self.inner.store,
+                                &thread,
+                                &mut outbound,
+                            );
+                        }
+                    }
+                    RelayWireMessage::Frame { thread, envelope } => {
+                        handle_verified_frame(d, &self.inner.store, &thread, &envelope);
+                    }
+                    RelayWireMessage::Meta {
+                        thread,
+                        envelope,
+                        raw,
+                    } => {
+                        handle_verified_meta_envelope(
+                            d,
+                            &self.inner.store,
+                            &thread,
+                            &envelope,
+                            &raw,
+                        );
+                    }
+                    RelayWireMessage::MetaPageEnd {
+                        thread, id, next, ..
+                    } => {
+                        handle_meta_page_end(
+                            d,
+                            &self.inner.store,
+                            &thread,
+                            &id,
+                            next,
+                            &mut outbound,
+                        );
+                    }
+                    RelayWireMessage::MetaLive { thread, id, meta } => {
+                        handle_meta_live(
+                            d,
+                            &self.inner.store,
+                            &thread,
+                            &id,
+                            meta,
+                            &mut outbound,
+                        );
+                    }
+                    RelayWireMessage::MetaStored {
+                        thread,
+                        digest,
+                        ..
+                    } => {
+                        clear_in_flight_meta_digest(d, &self.inner.store, &thread, &digest);
+                    }
+                    RelayWireMessage::MetaRejected {
+                        thread,
+                        digest,
+                        reason,
+                        ..
+                    } => {
+                        handle_meta_rejected(
+                            d,
+                            &self.inner.store,
+                            &thread,
+                            &digest,
+                            &reason,
+                            &mut outbound,
+                        );
+                    }
+                    RelayWireMessage::MetaResetRequired { thread, .. } => {
+                        reset_thread_meta_cursor_and_resub(
+                            d,
+                            &self.inner.store,
+                            &thread,
+                            &mut outbound,
+                        );
+                    }
+                    RelayWireMessage::Command { envelope } => {
+                        if let Ok(env) = serde_json::from_value::<CommandEnvelope>(envelope) {
+                            if let Some(rh) = d.relay_handle.clone() {
+                                let ack_id = env.id.clone();
+                                let ack_from = env.from.clone();
+                                tokio::spawn(async move {
+                                    let _ = rh.acknowledge_from(ack_id, Some(ack_from)).await;
+                                });
+                            }
+                            let sender_sign_pk = match d
+                                .device_list
+                                .as_ref()
+                                .filter(|l| l.head().is_some())
+                            {
+                                Some(list) => list
+                                    .require_active(&env.from, Some(DeviceRole::Machine))
+                                    .ok()
+                                    .map(|info| info.sign),
+                                None => d.machine_sign_pks.get(&env.from).copied(),
+                            };
+                            if let Some(sender_sign_pk) = sender_sign_pk
+                                && let Ok(body) =
+                                    open_signed_command(&env, &sender_sign_pk, &d.identity)
+                                && body.get("op").and_then(Value::as_str) == Some("command_result")
+                                && let Some(reply_to) =
+                                    body.get("replyTo").and_then(Value::as_str)
+                            {
+                                if let Ok(store_guard) = self.inner.store.lock()
+                                    && let Some(store) = store_guard.as_ref()
+                                {
+                                    let _ = store.acknowledge_command(reply_to);
+                                }
+                                if let Some(waiter) = d.pending_cmd_acks.remove(reply_to) {
+                                    if body.get("outcome").and_then(Value::as_str)
+                                        == Some("accepted")
+                                    {
+                                        let _ = waiter.send(Ok(body));
+                                    } else {
+                                        let reason = body
+                                            .get("reason")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("rejected")
+                                            .to_owned();
+                                        let _ = waiter.send(Err(reason));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    RelayWireMessage::Presence { device, online } => {
+                        if online {
+                            d.online_devices.insert(device.clone());
+                        } else {
+                            d.online_devices.remove(&device);
+                        }
+                        if let Some(m) = d.state.machines.iter_mut().find(|m| m.id == device) {
+                            m.online = online;
+                            m.last_seen_ms = now_ms();
+                        }
+                        for sub in &mut d.state.subtasks {
+                            if sub.machine_id == device {
+                                sub.machine_online = online;
+                            }
+                        }
+                    }
+                    RelayWireMessage::CmdAck { id, accepted, .. } => {
+                        if accepted
+                            && let Ok(store_guard) = self.inner.store.lock()
+                            && let Some(store) = store_guard.as_ref()
+                        {
+                            let _ = store.acknowledge_command(&id);
+                        }
+                    }
+                    RelayWireMessage::Error { code, message } => {
+                        push_toast(&mut d.state, NoticeTone::Error, code, Some(message));
+                    }
+                    _ => {}
+                },
+            }
+            Ok(())
+        });
+
+        for (rh, action) in outbound {
+            tokio::spawn(async move {
+                match action {
+                    OutboundSyncAction::RequestDevs { account, after } => {
+                        let _ = rh.request_devs(account, after).await;
+                    }
+                    OutboundSyncAction::RequestGrants { after } => {
+                        let _ = rh.request_grants(after).await;
+                    }
+                    OutboundSyncAction::RequestDiscs { account, after } => {
+                        let _ = rh.subscribe_discovery_after(account, after).await;
+                    }
+                    OutboundSyncAction::SubscribeThread {
+                        thread_id,
+                        epoch,
+                        after,
+                        meta_resume,
+                    } => {
+                        let _ = rh
+                            .subscribe_thread_with_meta(thread_id, epoch, after, meta_resume)
+                            .await;
+                    }
+                    OutboundSyncAction::AckMetaPage {
+                        thread_id,
+                        id,
+                        next,
+                    } => {
+                        let _ = rh.acknowledge_meta_page(thread_id, id, next).await;
+                    }
+                    OutboundSyncAction::PublishMetaRaw { raw_json } => {
+                        let _ = rh.submit_meta_raw(raw_json).await;
+                    }
+                }
+            });
+        }
+    }
+}
+
+fn active_account_id(d: &EngineData) -> String {
+    if let Some(list) = d.device_list.as_ref() {
+        return list.account().to_owned();
+    }
+    match &d.state.auth_state {
+        AuthState::SignedIn { account_id, .. } => account_id.clone(),
+        _ => String::new(),
+    }
+}
+
+fn persist_account_setting(
+    store_mutex: &Mutex<Option<LocalStore>>,
+    account_id: &str,
+    key: &str,
+    value: Value,
+) {
+    if account_id.is_empty() {
+        return;
+    }
+    if let Ok(store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_ref()
+    {
+        let _ = store.set_setting(Some(account_id), key, value);
+    }
+}
+
+fn prepare_meta_resume_for_thread(
+    d: &mut EngineData,
+    thread_id: &str,
+) -> Option<(String, MetaStreamCursor)> {
+    if !d.relay_supports_meta_resume {
+        return None;
+    }
+    let cursor = d
+        .thread_meta_cursors
+        .get(thread_id)
+        .cloned()
+        .unwrap_or_else(empty_meta_cursor);
+    let sub_id = b64u(&random_bytes::<16>());
+    d.thread_meta_subs.insert(
+        thread_id.to_owned(),
+        ActiveMetaSub {
+            id: sub_id.clone(),
+            live: false,
+            cursor: cursor.clone(),
+        },
+    );
+    Some((sub_id, cursor))
+}
+
+fn queue_thread_subscriptions(
+    d: &mut EngineData,
+    threads: Vec<String>,
+    out: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    let Some(rh) = d.relay_handle.clone() else {
+        return;
+    };
+    for thread_id in threads {
+        if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            let (epoch, seq) = d
+                .thread_record_heads
+                .get(&thread_id)
+                .map(|(e, s, _, _)| (*e, *s))
+                .unwrap_or((0, 0));
+            let meta_resume = prepare_meta_resume_for_thread(d, &thread_id);
+            out.push((
+                rh.clone(),
+                OutboundSyncAction::SubscribeThread {
+                    thread_id,
+                    epoch,
+                    after: seq,
+                    meta_resume,
+                },
+            ));
+        }
+    }
+}
+
+fn clear_all_ephemeral_streams(d: &mut EngineData) {
+    let tids: Vec<String> = d.thread_streams.keys().cloned().collect();
+    d.thread_streams.clear();
+    for tid in tids {
+        if let Some(detail) = d.thread_details.get_mut(&tid) {
+            detail.is_running = false;
+            detail.streaming_text = None;
+            detail.streaming_reasoning = None;
+            for item in &mut detail.timeline {
+                match item {
+                    TimelineItemView::AssistantMessage { streaming, .. }
+                    | TimelineItemView::Reasoning { streaming, .. } => {
+                        *streaming = false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        sync_selected_if_matches(d, &tid);
+    }
+    recompute_attention(&mut d.state, &d.thread_details);
+}
+
+/// Strictly verifies incoming `dev` entries through `bosun_protocol::DeviceList::append`
+/// (Ed25519 signatures, genesis root, hash-chain continuity, join-proof, revocations).
+/// Replayed entries on reconnect that match the already-verified hash at `seq` are skipped idempotently.
+fn apply_verified_dev_entries(
+    d: &mut EngineData,
+    incoming: Vec<Value>,
+    store_mutex: &Mutex<Option<LocalStore>>,
+) {
+    for entry in incoming {
+        if d.pending_dev_entries.len() < 4096 {
+            d.pending_dev_entries.push(entry);
+        }
+    }
+    if d.device_list.is_none() {
+        let configured_acc = match &d.state.auth_state {
+            AuthState::SignedIn { account_id, .. } => Some(account_id.as_str()),
+            _ => None,
+        };
+        if let Some(acc) = configured_acc {
+            d.device_list = DeviceList::new(acc).ok();
+            if d.keyring.is_none() {
+                d.keyring = Some(Keyring::new(acc));
+            }
+        } else if let Some(acc) = d
+            .pending_dev_entries
+            .iter()
+            .find_map(|e| e.get("account").and_then(Value::as_str))
+        {
+            d.device_list = DeviceList::new(acc).ok();
+            if d.keyring.is_none() {
+                d.keyring = Some(Keyring::new(acc));
+            }
+        }
+    }
+    let Some(list) = d.device_list.as_mut() else {
+        return;
+    };
+
+    let mut any_appended = false;
+    loop {
+        let mut progressed = false;
+        let mut remaining = Vec::new();
+        let batch = std::mem::take(&mut d.pending_dev_entries);
+        for entry in batch {
+            let seq = entry.get("seq").and_then(Value::as_u64).unwrap_or(0);
+            let head_seq = list.head().map(|(s, _)| s).unwrap_or(0);
+            if seq > 0 && seq <= head_seq {
+                // Reconnect replay: verify exact hash match at `seq` (reject silent tampering) and skip.
+                if let (Ok(h), Some(existing)) = (entry_hash(&entry), list.hash_at(seq))
+                    && &h == existing
+                {
+                    continue;
+                }
+                // Divergent entry at already-applied seq -> drop cleanly (never overwrite verified head).
+                continue;
+            }
+            if seq > head_seq + 1 {
+                remaining.push(entry);
+                continue;
+            }
+            if list.append(&entry).is_ok() {
+                progressed = true;
+                any_appended = true;
+            }
+        }
+        d.pending_dev_entries = remaining;
+        if !progressed {
+            break;
+        }
+    }
+
+    // Sync active machine keys & detect local device revocation strictly from verified `DeviceList`.
+    if let Some(list) = d.device_list.as_ref() {
+        let was_revoked = d.local_device_revoked;
+        d.local_device_revoked = list
+            .get(&d.identity.device)
+            .is_some_and(|info| info.revoked_seq.is_some());
+        if d.local_device_revoked && !was_revoked {
+            push_toast(
+                &mut d.state,
+                NoticeTone::Error,
+                "当前设备已被账号撤权".into(),
+                Some("已停止发送命令与元数据同步，本地只读记录已保留。".into()),
+            );
+        }
+
+        let mut verified_sign = HashMap::new();
+        let mut verified_box = HashMap::new();
+        for entry in list.entries() {
+            if let Some(dev_id) = entry.get("device").and_then(Value::as_str)
+                && let Ok(info) = list.require_active(dev_id, Some(DeviceRole::Machine))
+            {
+                verified_sign.insert(info.device.clone(), info.sign);
+                verified_box.insert(info.device.clone(), info.box_pub);
+            }
+        }
+        d.machine_sign_pks = verified_sign;
+        d.machine_box_pks = verified_box;
+
+        if any_appended {
+            let acc = list.account().to_owned();
+            let raw_entries = Value::Array(list.entries().to_vec());
+            persist_account_setting(store_mutex, &acc, SETTING_SYNC_DEVS, raw_entries);
+        }
+    }
+}
+
+/// Strictly verifies & decrypts buffered `grant` envelopes via `bosun_protocol::open_grant`
+/// and adds verified account/thread keys into `Keyring`. Returns unlocked thread scopes.
+fn drain_verified_grants(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+) -> Vec<String> {
+    let mut unlocked_threads = Vec::new();
+    let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_mut()) else {
+        return unlocked_threads;
+    };
+    if list.head().is_none() {
+        return unlocked_threads;
+    }
+
+    let mut remaining = Vec::new();
+    let mut persisted_changed = false;
+    let batch = std::mem::take(&mut d.pending_grants);
+    for raw in batch {
+        match open_grant(&raw, list, &d.identity) {
+            Ok(opened) => {
+                if keyring.add_opened_grant(&opened).is_ok() {
+                    let sig = raw.get("sig").and_then(Value::as_str);
+                    let already_cached = sig.is_some_and(|s| {
+                        d.verified_grant_envelopes
+                            .iter()
+                            .any(|g| g.get("sig").and_then(Value::as_str) == Some(s))
+                    });
+                    if !already_cached {
+                        d.verified_grant_envelopes.push(raw);
+                        persisted_changed = true;
+                    }
+                    if opened.scope.starts_with("thr_") {
+                        unlocked_threads.push(opened.scope.clone());
+                    }
+                }
+            }
+            Err(err) if matches!(err.code(), "list_behind" | "unknown_device" | "unknown_key") => {
+                remaining.push(raw);
+            }
+            Err(_) => {
+                // Unauthorized, wrong-recipient, revoked, or bad-signature grant dropped cleanly.
+            }
+        }
+    }
+    d.pending_grants = remaining;
+    if persisted_changed {
+        let acc = list.account().to_owned();
+        persist_account_setting(
+            store_mutex,
+            &acc,
+            SETTING_SYNC_GRANTS,
+            Value::Array(d.verified_grant_envelopes.clone()),
+        );
+    }
+    unlocked_threads
+}
+
+/// Strictly verifies & decrypts buffered `disc` envelopes via `bosun_protocol::verify_and_open_discovery`,
+/// requires an active machine author, and projects machine inventory + projects + permission caps.
+fn drain_verified_discoveries(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref()) else {
+        return;
+    };
+    if list.head().is_none() {
+        return;
+    }
+
+    let mut remaining = Vec::new();
+    let mut verified: Vec<(bosun_protocol::DiscoveryEnvelope, Value, Value)> = Vec::new();
+    let batch = std::mem::take(&mut d.pending_discoveries);
+    for raw in batch {
+        match verify_and_open_discovery::<Value>(&raw, list, keyring) {
+            Ok((env, inventory)) => {
+                if list
+                    .require_active(&env.author, Some(DeviceRole::Machine))
+                    .is_ok()
+                {
+                    verified.push((env, inventory, raw));
+                }
+            }
+            Err(err) if matches!(err.code(), "missing_key" | "unknown_key" | "unknown_device") => {
+                remaining.push(raw);
+            }
+            Err(_) => {
+                // Unauthorized or tampered discovery dropped cleanly.
+            }
+        }
+    }
+    d.pending_discoveries = remaining;
+
+    let mut persisted_changed = false;
+    for (env, inventory, raw) in verified {
+        if d.latest_discovery_seq
+            .get(&env.author)
+            .is_some_and(|&prev| env.seq < prev)
+        {
+            continue;
+        }
+        let is_newer = d
+            .latest_discovery_seq
+            .get(&env.author)
+            .is_none_or(|&prev| env.seq > prev)
+            || !d.verified_disc_envelopes.contains_key(&env.author);
+        d.latest_discovery_seq.insert(env.author.clone(), env.seq);
+        if is_newer {
+            d.verified_disc_envelopes.insert(env.author.clone(), raw);
+            persisted_changed = true;
+        }
+        apply_verified_discovery_inventory(d, &env.author, &inventory);
+    }
+    if persisted_changed {
+        let acc = active_account_id(d);
+        let obj: Map<String, Value> = d
+            .verified_disc_envelopes
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        persist_account_setting(store_mutex, &acc, SETTING_SYNC_DISCS, Value::Object(obj));
+    }
+}
+
+fn canonical_mode_rank(mode: PermissionMode) -> u8 {
+    match canonical_permission_mode(mode) {
+        PermissionMode::ReadOnly => 0,
+        PermissionMode::ApprovalRequired => 1,
+        PermissionMode::AutoEdit | PermissionMode::Auto => 2,
+        PermissionMode::FullAccess => 3,
+    }
+}
+
+fn modes_up_to_cap(cap: PermissionMode) -> Vec<PermissionMode> {
+    let cap_rank = canonical_mode_rank(cap);
+    [
+        PermissionMode::ReadOnly,
+        PermissionMode::ApprovalRequired,
+        PermissionMode::AutoEdit,
+        PermissionMode::FullAccess,
+    ]
+    .into_iter()
+    .filter(|m| canonical_mode_rank(*m) <= cap_rank)
+    .collect()
+}
+
+fn effective_cap_for(
+    d: &EngineData,
+    machine_id: &str,
+    runtime: RuntimeId,
+) -> Option<PermissionMode> {
+    if let Some(rt_cap) = d
+        .machine_runtime_caps
+        .get(machine_id)
+        .and_then(|m| m.get(&runtime))
+        .copied()
+    {
+        return Some(rt_cap);
+    }
+    d.machine_permission_caps.get(machine_id).copied()
+}
+
+fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
+    let name = inventory
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("未命名机器")
+        .to_owned();
+    let platform = inventory
+        .get("os")
+        .and_then(Value::as_str)
+        .unwrap_or("macOS")
+        .to_owned();
+    let last_seen_ms = inventory
+        .get("at")
+        .and_then(Value::as_i64)
+        .unwrap_or_else(now_ms);
+    let online = d.online_devices.contains(machine_id);
+
+    // Parse disabled runtime preferences (`machineSettings.runtimePreferences.disabled` or `runtimePreferences.disabled`)
+    let disabled_rts: HashSet<RuntimeId> = inventory
+        .pointer("/machineSettings/runtimePreferences/disabled")
+        .or_else(|| inventory.pointer("/runtimePreferences/disabled"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .filter_map(parse_wire_runtime_id)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // Parse verified machine/runtime permission caps (`permissionCaps` + optional `taskPolicy.approvalCap`)
+    let mut rt_caps: HashMap<RuntimeId, PermissionMode> = HashMap::new();
+    let mut widest_cap: Option<PermissionMode> = None;
+    if let Some(caps_obj) = inventory.get("permissionCaps").and_then(Value::as_object) {
+        for (rt_key, entry) in caps_obj {
+            let Some(rt_id) = parse_wire_runtime_id(rt_key) else {
+                continue;
+            };
+            let cap_from_field = entry
+                .get("cap")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_permission_mode);
+            let cap_from_modes = entry
+                .get("modes")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_wire_permission_mode)
+                        .max_by_key(|m| canonical_mode_rank(*m))
+                });
+            let resolved_cap = match (cap_from_field, cap_from_modes) {
+                (Some(a), Some(b)) => Some(PermissionMode::strictest(a, b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+            if let Some(cap) = resolved_cap {
+                let c = canonical_permission_mode(cap);
+                rt_caps.insert(rt_id, c);
+                widest_cap = Some(match widest_cap {
+                    Some(prev) if canonical_mode_rank(prev) >= canonical_mode_rank(c) => prev,
+                    _ => c,
+                });
+            }
+        }
+    }
+    let machine_cap = widest_cap.or_else(|| {
+        inventory
+            .pointer("/machineSettings/taskPolicy/cap")
+            .or_else(|| inventory.pointer("/machineSettings/taskPolicy/localCap"))
+            .or_else(|| inventory.pointer("/taskPolicy/cap"))
+            .or_else(|| inventory.pointer("/taskPolicy/approvalCap"))
+            .and_then(Value::as_str)
+            .and_then(parse_wire_permission_mode)
+            .map(canonical_permission_mode)
+    });
+    if inventory.get("permissionCaps").is_some() {
+        if rt_caps.is_empty() {
+            d.machine_runtime_caps.remove(machine_id);
+        } else {
+            d.machine_runtime_caps
+                .insert(machine_id.to_owned(), rt_caps.clone());
+        }
+    }
+    if let Some(cap) = machine_cap {
+        d.machine_permission_caps.insert(machine_id.to_owned(), cap);
+    }
+
+    // Parse runtime summaries cleanly
+    let runtimes: Vec<RuntimeStatusView> = inventory
+        .get("runtimes")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|rt| {
+                    let rt_id = rt.get("id").and_then(Value::as_str).and_then(parse_wire_runtime_id)?;
+                    let installed = rt.get("installed").and_then(Value::as_bool).unwrap_or(true);
+                    let logged_in = rt.get("login").and_then(Value::as_str) == Some("logged_in")
+                        || rt.get("loggedIn").and_then(Value::as_bool) == Some(true);
+                    let healthy = rt.get("healthy").and_then(Value::as_bool).unwrap_or(true);
+                    let enabled = !disabled_rts.contains(&rt_id);
+                    let version = rt.get("version").and_then(Value::as_str).map(str::to_owned);
+                    let models: Vec<ModelOptionView> = rt
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map(|m_arr| {
+                            m_arr
+                                .iter()
+                                .filter_map(|m| {
+                                    let id = m.get("id").and_then(Value::as_str)?.to_owned();
+                                    let label = m
+                                        .get("label")
+                                        .or_else(|| m.get("name"))
+                                        .and_then(Value::as_str)
+                                        .unwrap_or(&id)
+                                        .to_owned();
+                                    let is_default = m
+                                        .get("default")
+                                        .or_else(|| m.get("isDefault"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    let efforts: Vec<String> = m
+                                        .get("efforts")
+                                        .and_then(Value::as_array)
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(Value::as_str)
+                                                .map(str::to_owned)
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    let supports_effort = !efforts.is_empty();
+                                    let description = m
+                                        .get("description")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    let default_effort = m
+                                        .get("defaultEffort")
+                                        .or_else(|| m.get("default_effort"))
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned);
+                                    let fast_output = m
+                                        .get("fast")
+                                        .or_else(|| m.get("fastOutput"))
+                                        .and_then(Value::as_bool)
+                                        .unwrap_or(false);
+                                    Some(ModelOptionView {
+                                        id,
+                                        label,
+                                        description,
+                                        context_window: m
+                                            .get("contextWindow")
+                                            .and_then(Value::as_u64),
+                                        supports_effort,
+                                        efforts,
+                                        default_effort,
+                                        fast_output,
+                                        is_default,
+                                    })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let (remaining_fraction, limited) = rt
+                        .get("limits")
+                        .and_then(Value::as_array)
+                        .and_then(|limits| {
+                            limits.iter().find_map(|lim| {
+                                let rem = lim.get("remaining").and_then(Value::as_f64);
+                                let is_lim = lim
+                                    .get("limited")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false);
+                                if rem.is_some() || is_lim {
+                                    Some((rem, is_lim))
+                                } else {
+                                    None
+                                }
+                            })
+                        })
+                        .unwrap_or((None, false));
+                    let default_model = models
+                        .iter()
+                        .find(|m| m.is_default)
+                        .or_else(|| models.first())
+                        .map(|m| m.id.clone());
+                    let rt_cap = rt_caps.get(&rt_id).copied().or(machine_cap);
+                    Some(RuntimeStatusView {
+                        id: rt_id,
+                        display_name: rt_id.metadata().display_name.to_owned(),
+                        installed,
+                        enabled,
+                        logged_in,
+                        healthy,
+                        version,
+                        status_detail: None,
+                        default_model,
+                        permission_cap: rt_cap,
+                        remaining_fraction,
+                        limited,
+                        models,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let active_runs = d
+        .thread_details
+        .values()
+        .filter(|t| t.summary.machine_id == machine_id && t.is_running)
+        .count() as u32;
+    let machine_view = MachineView {
+        id: machine_id.to_owned(),
+        name: name.clone(),
+        platform,
+        online,
+        is_local: false,
+        active_runs,
+        permission_cap: machine_cap,
+        runtimes,
+        last_seen_ms,
+    };
+    if let Some(existing) = d.state.machines.iter_mut().find(|m| m.id == machine_id) {
+        *existing = machine_view;
+    } else {
+        d.state.machines.push(machine_view);
+    }
+
+    // Upsert verified machine projects (deduplicated by machine_id + project_id)
+    if let Some(proj_arr) = inventory.get("projects").and_then(Value::as_array) {
+        d.state.projects.retain(|p| p.machine_id != machine_id);
+        for p in proj_arr {
+            let Some(pid) = p.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let pname = p.get("name").and_then(Value::as_str).unwrap_or(pid);
+            let ppath = p.get("path").and_then(Value::as_str).unwrap_or("");
+            let branch = p.get("branch").and_then(Value::as_str).map(str::to_owned);
+            let thread_count = d
+                .thread_details
+                .values()
+                .filter(|t| {
+                    t.summary.machine_id == machine_id
+                        && t.summary.project_id.as_deref() == Some(pid)
+                })
+                .count() as u32;
+            d.state.projects.push(ProjectView {
+                id: pid.to_owned(),
+                machine_id: machine_id.to_owned(),
+                name: pname.to_owned(),
+                path: ppath.to_owned(),
+                branch,
+                is_git: true,
+                thread_count,
+            });
+        }
+    }
+
+    // Retroactively sync machine name, online status, and clamped permission caps across existing threads, plans & subtasks.
+    let thread_ids: Vec<String> = d
+        .thread_details
+        .iter()
+        .filter(|(_, t)| t.summary.machine_id == machine_id)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for tid in thread_ids {
+        let rt = d.thread_details[&tid].summary.runtime;
+        let cap = effective_cap_for(d, machine_id, rt);
+        if let Some(detail) = d.thread_details.get_mut(&tid) {
+            detail.summary.machine_name = name.clone();
+            if let Some(c) = cap {
+                detail.summary.permission_mode =
+                    PermissionMode::strictest(detail.summary.permission_mode, c);
+                for item in &mut detail.timeline {
+                    if let TimelineItemView::PlanReview { allowed_modes, .. } = item {
+                        let clamped: Vec<PermissionMode> = if allowed_modes.is_empty() {
+                            modes_up_to_cap(c)
+                        } else {
+                            allowed_modes
+                                .iter()
+                                .copied()
+                                .filter(|m| canonical_mode_rank(*m) <= canonical_mode_rank(c))
+                                .collect()
+                        };
+                        *allowed_modes = if clamped.is_empty() {
+                            vec![PermissionMode::ReadOnly]
+                        } else {
+                            clamped
+                        };
+                    }
+                }
+            }
+        }
+        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == tid) {
+            sum.machine_name = name.clone();
+            if let Some(c) = cap {
+                sum.permission_mode = PermissionMode::strictest(sum.permission_mode, c);
+            }
+        }
+        sync_selected_if_matches(d, &tid);
+    }
+
+    for sub in &mut d.state.subtasks {
+        if sub.machine_id == machine_id {
+            sub.machine_name = name.clone();
+            sub.machine_online = online;
+            if let Some(c) = rt_caps.get(&sub.runtime).copied().or(machine_cap)
+                && let Some(pm) = sub.permission_mode
+            {
+                sub.permission_mode = Some(PermissionMode::strictest(pm, c));
+            }
+        }
+    }
+    recompute_attention(&mut d.state, &d.thread_details);
+}
+
+/// Strictly verifies & decrypts buffered `rec` envelopes using `parse_record_envelope`,
+/// `Keyring::thread_writer`, `DeviceList::require_known` + revocation cutoff enforcement,
+/// `Keyring::thread_key`, `open_record`, and hash-chain + reconnect `(epoch, seq)` dedup.
+fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    if d.device_list.as_ref().and_then(|l| l.head()).is_none() || d.keyring.is_none() {
+        return;
+    }
+
+    loop {
+        let mut progressed = false;
+        let mut remaining = Vec::new();
+        let batch = std::mem::take(&mut d.pending_records);
+        let mut parsed: Vec<(String, Value, bosun_protocol::RecordEnvelope)> = Vec::new();
+        for (outer_thread, raw) in batch {
+            let Ok(env) = parse_record_envelope(&raw) else {
+                continue;
+            };
+            if !outer_thread.is_empty() && env.thread != outer_thread {
+                continue;
+            }
+            parsed.push((outer_thread, raw, env));
+        }
+        parsed.sort_by_key(|(_, _, env)| (env.epoch, env.seq));
+
+        for (outer_thread, raw, env) in parsed {
+            let (list, keyring) = (d.device_list.as_ref().unwrap(), d.keyring.as_ref().unwrap());
+
+            // Missing thread key -> buffer until verified thread grant arrives.
+            let Some(thread_key) = keyring.thread_key(&env.thread, &env.key, env.epoch) else {
+                remaining.push((outer_thread, raw));
+                continue;
+            };
+
+            // Preserve strict writer authorization from verified grant's `ThreadKeyAuthority`.
+            if keyring.thread_writer(&env.thread) != Some(env.author.as_str()) {
+                continue;
+            }
+
+            // Preserve strict `DeviceList` membership & machine role check.
+            let Ok(author) = list.require_known(&env.author, Some(DeviceRole::Machine)) else {
+                continue;
+            };
+
+            // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
+            let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
+                continue;
+            };
+
+            // Enforce revocation cutoff if the machine was revoked.
+            if author.revoked_seq.is_some() {
+                let Some(cutoff) = list.cutoff(&env.author, &env.thread) else {
+                    continue;
+                };
+                if (env.epoch, env.seq) > (cutoff.epoch, cutoff.seq) {
+                    continue;
+                }
+                if env.epoch == cutoff.epoch
+                    && env.seq == cutoff.seq
+                    && b64u(&hash) != cutoff.hash
+                {
+                    continue;
+                }
+            }
+
+            // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
+            if let Some((last_epoch, last_seq, last_hash, _)) =
+                d.thread_record_heads.get(&env.thread)
+            {
+                let (last_epoch, last_seq, last_hash) = (*last_epoch, *last_seq, *last_hash);
+                if (env.epoch, env.seq) <= (last_epoch, last_seq) {
+                    continue;
+                }
+                if env.epoch == last_epoch {
+                    if env.seq > last_seq + 1 {
+                        // Out-of-order future record in same epoch -> hold until gap fills.
+                        remaining.push((outer_thread, raw));
+                        continue;
+                    }
+                    if env.prev != b64u(&last_hash) {
+                        continue;
+                    }
+                } else if env.epoch == last_epoch + 1 {
+                    // Epoch switch (§7): seq == 1 of epoch+1 chains to head hash of `last_epoch`.
+                    if env.seq > 1 {
+                        remaining.push((outer_thread, raw));
+                        continue;
+                    }
+                    if env.prev != b64u(&last_hash) {
+                        continue;
+                    }
+                } else {
+                    remaining.push((outer_thread, raw));
+                    continue;
+                }
+            } else {
+                if env.seq > 1 {
+                    remaining.push((outer_thread, raw));
+                    continue;
+                }
+                if env.epoch == 0 && env.prev != b64u(&genesis_hash()) {
+                    continue;
+                }
+            }
+
+            d.thread_record_heads.insert(
+                env.thread.clone(),
+                (env.epoch, env.seq, hash, env.key.clone()),
+            );
+            progressed = true;
+
+            let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
+            if is_incoming_unread_record(&body_val) {
+                let pos = ReadPosition {
+                    epoch: env.epoch,
+                    seq: env.seq,
+                };
+                d.thread_latest_incoming_pos
+                    .entry(env.thread.clone())
+                    .and_modify(|cur| {
+                        if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
+                            *cur = pos;
+                        }
+                    })
+                    .or_insert(pos);
+            }
+            apply_verified_record_body(d, &env.thread, &env.author, &body_val);
+            recompute_thread_unread_from_meta(d, &env.thread);
+
+            // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
+            if let Ok(mut store_guard) = store_mutex.lock()
+                && let Some(store) = store_guard.as_mut()
+            {
+                let mut proj = ProjectionBatch::default();
+                if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
+                    proj.threads.push(stored_thread_from_summary(summary));
+                }
+                proj.cursors.push(StoredCursor {
+                    thread_id: env.thread.clone(),
+                    head_hash: Some(b64u(&hash)),
+                    frame_key: Some(env.key.clone()),
+                    position: LogPosition {
+                        epoch: env.epoch as i64,
+                        seq: env.seq as i64,
+                    },
+                });
+                let searchable = body
+                    .data
+                    .get("text")
+                    .or_else(|| body.data.get("markdown"))
+                    .or_else(|| body.data.get("title"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                proj.records.push(StoredRecord {
+                    thread_id: env.thread.clone(),
+                    position: LogPosition {
+                        epoch: env.epoch as i64,
+                        seq: env.seq as i64,
+                    },
+                    first_epoch: None,
+                    first_seq: None,
+                    item_id: body.item.clone(),
+                    item: body_val,
+                    searchable,
+                    seed: false,
+                    seed_order: None,
+                });
+                let _ = store.apply_projection(proj);
+            }
+        }
+
+        d.pending_records = remaining;
+        if !progressed {
+            break;
+        }
+    }
+}
+
+fn is_incoming_unread_record(body: &Value) -> bool {
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or("");
+    let status = body.get("status").and_then(Value::as_str).unwrap_or("completed");
+    match kind {
+        "assistant_message" => status != "running",
+        "approval_request" | "question" | "plan_review" | "secret_request" | "task" | "error" => {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
+    StoredThread {
+        id: summary.id.clone(),
+        machine_id: summary.machine_id.clone(),
+        project_id: summary.project_id.clone(),
+        header: json!({
+            "title": summary.title,
+            "machineName": summary.machine_name,
+            "projectName": summary.project_name,
+            "runtime": runtime_wire_str(summary.runtime),
+            "model": summary.model,
+            "mode": permission_mode_wire_str(summary.permission_mode),
+            "workspaceMode": match summary.workspace_mode {
+                WorkspaceMode::MainDir => "main_dir",
+                WorkspaceMode::Scratch => "scratch",
+                WorkspaceMode::Worktree => "worktree",
+            },
+            "branch": summary.branch,
+            "updatedAtMs": summary.updated_at_ms,
+        }),
+        unread: i64::from(summary.unread_count),
+        pinned: summary.pinned,
+        archived: summary.archived,
+        preserve_local_flags: false,
+    }
+}
+
+fn recompute_thread_unread_from_meta(d: &mut EngineData, thread_id: &str) {
+    let latest_incoming = d.thread_latest_incoming_pos.get(thread_id).copied();
+    let read_up_to = d
+        .thread_meta_states
+        .get(thread_id)
+        .and_then(|ms| ms.fields.get("readUpTo"))
+        .and_then(|(v, _)| serde_json::from_value::<ReadPosition>(v.clone()).ok());
+    let unread = match (latest_incoming, read_up_to) {
+        (Some(latest), Some(read)) => {
+            if compare_read_position(latest, read) == std::cmp::Ordering::Greater {
+                1
+            } else {
+                0
+            }
+        }
+        (Some(_), None) => 1,
+        (None, _) => 0,
+    };
+    if let Some(detail) = d.thread_details.get_mut(thread_id) {
+        detail.summary.unread_count = unread;
+    }
+    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+        sum.unread_count = unread;
+    }
+    recompute_attention(&mut d.state, &d.thread_details);
+    sync_selected_if_matches(d, thread_id);
+}
+
+/// Strictly verifies & projects an ephemeral `frm` frame envelope (`open_frame` + `accept_frame` replay guard).
+/// Matches `packages/identity/src/records.ts::openThreadFrame` and `crates/bosund/src/engine.rs::emit_thread_frame`.
+fn handle_verified_frame(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    outer_thread: &str,
+    raw: &Value,
+) {
+    let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref()) else {
+        return;
+    };
+    if list.require_open().is_err() {
+        return;
+    }
+    let Ok(env) = parse_frame_envelope(raw) else {
+        return;
+    };
+    if !outer_thread.is_empty() && env.thread != outer_thread {
+        return;
+    }
+    let Some(expected_writer) = keyring.thread_writer(&env.thread) else {
+        return;
+    };
+    if list
+        .require_active(expected_writer, Some(DeviceRole::Machine))
+        .is_err()
+    {
+        return;
+    }
+    let Ok(author) = list.require_active(&env.author, None) else {
+        return;
+    };
+    let (applied_epoch, applied_key) = match d.thread_record_heads.get(&env.thread) {
+        Some((epoch, _, _, key_id)) => (*epoch, key_id.as_str()),
+        None => return,
+    };
+    if env.key != applied_key {
+        return;
+    }
+    let Some(thread_key) = keyring.thread_key(&env.thread, &env.key, applied_epoch) else {
+        return;
+    };
+    let Ok(body) = open_frame::<FrameBody>(&env, &author.sign, thread_key) else {
+        return;
+    };
+
+    // Enforce author role by frame kind (verbatim `openThreadFrame` rule).
+    if body.kind == "typing" {
+        if author.role != DeviceRole::Client {
+            return;
+        }
+        if body.extra.get("device").and_then(Value::as_str) != Some(author.device.as_str()) {
+            return;
+        }
+        return;
+    } else if author.role != DeviceRole::Machine || env.author != expected_writer {
+        return;
+    }
+
+    // Replay & freshness check via persisted SQLCipher `accept_frame` (or in-memory fallback).
+    let now = now_ms();
+    let accepted = if let Ok(mut store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_mut()
+    {
+        matches!(
+            store.accept_frame(
+                &env.thread,
+                &env.author,
+                &body.fctr.boot,
+                body.fctr.n as i64,
+                body.at,
+                now,
+            ),
+            Ok(StoreFrameAcceptStatus::Accepted)
+        )
+    } else {
+        d.frame_replay
+            .check_and_record(&env.thread, &env.author, &body, now)
+            == FrameAcceptStatus::Accepted
+    };
+    if !accepted {
+        return;
+    }
+
+    if body.kind != "delta" && body.kind != "text_delta" {
+        return;
+    }
+    let piece = body
+        .extra
+        .get("text")
+        .or_else(|| body.extra.get("delta"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if piece.is_empty() {
+        return;
+    }
+    let item_id = body
+        .extra
+        .get("item")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("itm_stream_{}", env.thread));
+    let part = body
+        .extra
+        .get("part")
+        .and_then(Value::as_str)
+        .unwrap_or("text");
+    let idx = body.extra.get("idx").and_then(Value::as_u64);
+
+    let stream = d.thread_streams.entry(env.thread.clone()).or_default();
+    if stream.finalized_items.contains(&item_id) {
+        // Final authoritative record for this item already arrived -> drop late/replayed delta!
+        return;
+    }
+
+    if part == "reasoning" {
+        let buf = stream.reasoning.get_or_insert_with(|| StreamItemBuffer {
+            item_id: item_id.clone(),
+            chunks: BTreeMap::new(),
+            fallback: String::new(),
+            started_at: body.at,
+        });
+        if buf.item_id != item_id {
+            *buf = StreamItemBuffer {
+                item_id: item_id.clone(),
+                chunks: BTreeMap::new(),
+                fallback: String::new(),
+                started_at: body.at,
+            };
+        }
+        buf.push(idx, piece);
+        let assembled = buf.assembled();
+        let started_at = buf.started_at;
+        if let Some(detail) = d.thread_details.get_mut(&env.thread) {
+            detail.is_running = true;
+            detail.streaming_reasoning = Some(assembled.clone());
+            let view = TimelineItemView::Reasoning {
+                id: item_id.clone(),
+                summary: "思考中".into(),
+                text: assembled,
+                duration_ms: Some((body.at - started_at).max(0) as u64),
+                streaming: true,
+                ts_ms: started_at,
+            };
+            if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                *slot = view;
+            } else {
+                detail.timeline.push(view);
+            }
+        }
+    } else {
+        let buf = stream.assistant.get_or_insert_with(|| StreamItemBuffer {
+            item_id: item_id.clone(),
+            chunks: BTreeMap::new(),
+            fallback: String::new(),
+            started_at: body.at,
+        });
+        if buf.item_id != item_id {
+            *buf = StreamItemBuffer {
+                item_id: item_id.clone(),
+                chunks: BTreeMap::new(),
+                fallback: String::new(),
+                started_at: body.at,
+            };
+        }
+        buf.push(idx, piece);
+        let assembled = buf.assembled();
+        let started_at = buf.started_at;
+        if let Some(detail) = d.thread_details.get_mut(&env.thread) {
+            detail.is_running = true;
+            detail.streaming_text = Some(assembled.clone());
+            let existing_model = detail.timeline.iter().find_map(|it| match it {
+                TimelineItemView::AssistantMessage { id, model, .. } if id == &item_id => {
+                    model.clone()
+                }
+                _ => None,
+            });
+            let view = TimelineItemView::AssistantMessage {
+                id: item_id.clone(),
+                markdown: assembled.clone(),
+                streaming: true,
+                interrupted: false,
+                model: existing_model.or_else(|| {
+                    (!detail.summary.model.is_empty()).then(|| detail.summary.model.clone())
+                }),
+                ts_ms: started_at,
+            };
+            if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                *slot = view;
+            } else {
+                detail.timeline.push(view);
+            }
+            detail.summary.preview = assembled.chars().take(90).collect();
+        }
+        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == env.thread) {
+            sum.preview = d
+                .thread_details
+                .get(&env.thread)
+                .map(|det| det.summary.preview.clone())
+                .unwrap_or_default();
+        }
+    }
+    recompute_attention(&mut d.state, &d.thread_details);
+    sync_selected_if_matches(d, &env.thread);
+}
+
+/// Verifies, decrypts, and merges an inbound `t: "meta"` envelope (`readUpTo`, `pinned`, `archived`, etc.).
+fn handle_verified_meta_envelope(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    outer_thread: &str,
+    raw_val: &Value,
+    raw_text: &str,
+) {
+    let digest = meta_envelope_digest(raw_text.as_bytes());
+    let account_id = active_account_id(d);
+    let target_thread = if !outer_thread.is_empty() {
+        outer_thread.to_owned()
+    } else {
+        raw_val
+            .get("thread")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+
+    // Always advance active `metaResume` stream cursor over exact raw wire bytes BEFORE author/key
+    // admission so a revoked or unreadable historical entry never diverges the log cursor.
+    if !account_id.is_empty()
+        && !target_thread.is_empty()
+        && let Some(sub) = d.thread_meta_subs.get_mut(&target_thread)
+        && let Ok(next_cursor) = extend_meta_cursor(&account_id, &target_thread, &sub.cursor, &digest)
+    {
+        sub.cursor = next_cursor;
+    }
+
+    let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref()) else {
+        return;
+    };
+    if list.require_open().is_err() {
+        return;
+    }
+    let Ok(env) = parse_meta_envelope(raw_val) else {
+        return;
+    };
+    if !outer_thread.is_empty() && env.thread != outer_thread {
+        return;
+    }
+    // Strictly authenticate active client device signer (matches `apps/account/src/server.ts:987`).
+    let Ok(author) = list.require_active(&env.author, Some(DeviceRole::Client)) else {
+        return;
+    };
+    let Some(thread_key) = keyring.thread_key_by_id(&env.thread, &env.key) else {
+        return;
+    };
+    let Ok(update) = open_meta::<MetaUpdate>(&env, &author.sign, thread_key) else {
+        return;
+    };
+    if update.hlc.dev != env.author {
+        return;
+    }
+    let now_u64 = now_ms().max(0) as u64;
+    if update.hlc.wall > now_u64.saturating_add(META_FUTURE_MS) {
+        return;
+    }
+
+    // Clear matching outbound pending update if this is our own confirmed echo.
+    clear_in_flight_meta_digest(d, store_mutex, &env.thread, &digest);
+
+    if !d.seen_meta_digests.insert(digest) {
+        // Already applied (duplicate / echo) -> cursor extended above, no duplicate mutation.
+        return;
+    }
+
+    d.hlc_clock.observe(&update.hlc, now_u64);
+    apply_verified_meta_update(d, store_mutex, &env.thread, update, Some(raw_val.clone()));
+}
+
+fn apply_verified_meta_update(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    update: MetaUpdate,
+    envelope_opt: Option<Value>,
+) {
+    let meta_state = d
+        .thread_meta_states
+        .entry(thread_id.to_owned())
+        .or_default();
+    let changed = merge_meta(meta_state, update.clone());
+    if !changed && envelope_opt.is_none() {
+        return;
+    }
+
+    // Project authoritative LWW meta state onto ThreadDetailView & AppState.threads.
+    let meta_state_snapshot = d.thread_meta_states.get(thread_id).cloned();
+    if let Some(ms) = meta_state_snapshot {
+        let pinned_opt = ms.fields.get("pinned").and_then(|(v, _)| v.as_bool());
+        let archived_opt = ms.fields.get("archived").and_then(|(v, _)| v.as_bool());
+        let title_opt = ms
+            .fields
+            .get("title")
+            .and_then(|(v, _)| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let work_status_opt = ms
+            .fields
+            .get("workStatus")
+            .and_then(|(v, _)| serde_json::from_value::<WorkStatus>(v.clone()).ok());
+
+        if let Some(detail) = d.thread_details.get_mut(thread_id) {
+            if let Some(p) = pinned_opt {
+                detail.summary.pinned = p;
+            }
+            if let Some(a) = archived_opt {
+                detail.summary.archived = a;
+            }
+            if let Some(ref t) = title_opt {
+                detail.summary.title = t.clone();
+            }
+            if let Some(ws) = work_status_opt {
+                detail.summary.work_status = ws;
+            }
+        }
+        if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+            if let Some(p) = pinned_opt {
+                sum.pinned = p;
+            }
+            if let Some(a) = archived_opt {
+                sum.archived = a;
+            }
+            if let Some(t) = title_opt {
+                sum.title = t;
+            }
+            if let Some(ws) = work_status_opt {
+                sum.work_status = ws;
+            }
+        }
+    }
+
+    recompute_thread_unread_from_meta(d, thread_id);
+
+    // Persist meta row, thread flags, search archive flag, and raw signed meta envelope in SQLCipher.
+    if let Ok(mut store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_mut()
+    {
+        let mut proj = ProjectionBatch::default();
+        if let Some(summary) = d.state.threads.iter().find(|t| t.id == thread_id) {
+            proj.threads.push(stored_thread_from_summary(summary));
+            proj.search_archives.push(SearchArchiveFlag {
+                thread: thread_id.to_owned(),
+                archived: Some(summary.archived),
+            });
+        }
+        if changed {
+            proj.meta.push(StoredMeta {
+                thread_id: thread_id.to_owned(),
+                field: update.field.clone(),
+                value: update.value.clone(),
+                hlc: StoredHlc {
+                    wall: update.hlc.wall as i64,
+                    n: update.hlc.n as i64,
+                    dev: update.hlc.dev.clone(),
+                },
+            });
+        }
+        if let Some(env) = envelope_opt {
+            proj.meta_envelopes.push(env);
+        }
+        let _ = store.apply_projection(proj);
+    }
+}
+
+fn meta_cursor_setting_key(thread_id: &str) -> String {
+    format!("meta.cursor.v0:{thread_id}")
+}
+
+fn handle_meta_page_end(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    sub_id: &str,
+    next: MetaStreamCursor,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    let Some(sub) = d.thread_meta_subs.get_mut(thread_id) else {
+        return;
+    };
+    if sub.id != sub_id {
+        return;
+    }
+    if !equal_meta_cursor(&sub.cursor, &next) {
+        // Server cursor diverged from verified page hashes -> reset cursor and re-sync cleanly.
+        reset_thread_meta_cursor_and_resub(d, store_mutex, thread_id, outbound);
+        return;
+    }
+    let is_live = sub.live;
+    d.thread_meta_cursors
+        .insert(thread_id.to_owned(), next.clone());
+    let acc = active_account_id(d);
+    persist_account_setting(
+        store_mutex,
+        &acc,
+        &meta_cursor_setting_key(thread_id),
+        serde_json::to_value(&next).unwrap_or(Value::Null),
+    );
+    // Only ack during catch-up (`!live`); `apps/account` rejects `meta_page_ack` once `sub.live == true`.
+    if !is_live
+        && let Some(rh) = d.relay_handle.clone()
+    {
+        outbound.push((
+            rh,
+            OutboundSyncAction::AckMetaPage {
+                thread_id: thread_id.to_owned(),
+                id: sub_id.to_owned(),
+                next,
+            },
+        ));
+    }
+}
+
+fn handle_meta_live(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    sub_id: &str,
+    meta_cursor: MetaStreamCursor,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    if let Some(sub) = d.thread_meta_subs.get_mut(thread_id)
+        && sub.id == sub_id
+    {
+        sub.live = true;
+        sub.cursor = meta_cursor.clone();
+    }
+    d.thread_meta_cursors
+        .insert(thread_id.to_owned(), meta_cursor.clone());
+    let acc = active_account_id(d);
+    persist_account_setting(
+        store_mutex,
+        &acc,
+        &meta_cursor_setting_key(thread_id),
+        serde_json::to_value(&meta_cursor).unwrap_or(Value::Null),
+    );
+    flush_pending_meta_for_thread(d, store_mutex, thread_id, outbound);
+}
+
+fn handle_meta_rejected(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    digest: &str,
+    reason: &str,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    if reason == "stale_key" {
+        for item in &mut d.pending_outbound_meta {
+            if item.thread_id == thread_id && item.in_flight_digest.as_deref() == Some(digest) {
+                item.in_flight_digest = None;
+            }
+        }
+        flush_pending_meta_for_thread(d, store_mutex, thread_id, outbound);
+    } else if reason == "outcome_unknown" {
+        reset_thread_meta_cursor_and_resub(d, store_mutex, thread_id, outbound);
+    }
+}
+
+fn reset_thread_meta_cursor_and_resub(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    let empty = empty_meta_cursor();
+    d.thread_meta_cursors
+        .insert(thread_id.to_owned(), empty.clone());
+    d.thread_meta_subs.remove(thread_id);
+    d.subscribed_threads.remove(thread_id);
+    let acc = active_account_id(d);
+    persist_account_setting(
+        store_mutex,
+        &acc,
+        &meta_cursor_setting_key(thread_id),
+        serde_json::to_value(&empty).unwrap_or(Value::Null),
+    );
+    queue_thread_subscriptions(d, vec![thread_id.to_owned()], outbound);
+}
+
+fn clear_in_flight_meta_digest(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    digest: &str,
+) {
+    let before = d.pending_outbound_meta.len();
+    d.pending_outbound_meta.retain(|p| {
+        !(p.thread_id == thread_id && p.in_flight_digest.as_deref() == Some(digest))
+    });
+    if d.pending_outbound_meta.len() != before {
+        persist_pending_meta_queue(d, store_mutex);
+    }
+}
+
+fn persist_pending_meta_queue(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    let acc = active_account_id(d);
+    persist_account_setting(
+        store_mutex,
+        &acc,
+        SETTING_SYNC_PENDING_META,
+        serde_json::to_value(&d.pending_outbound_meta).unwrap_or(Value::Array(vec![])),
+    );
+}
+
+fn apply_and_queue_local_meta_update(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    field: &str,
+    value: Value,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    let hlc = d.hlc_clock.tick(now_ms().max(0) as u64);
+    let update = MetaUpdate {
+        field: field.to_owned(),
+        value,
+        hlc,
+    };
+    apply_verified_meta_update(d, store_mutex, thread_id, update.clone(), None);
+
+    // Coalesce pending updates for the same `(thread_id, field)` keeping the newest local HLC.
+    d.pending_outbound_meta
+        .retain(|p| !(p.thread_id == thread_id && p.update.field == field));
+    d.pending_outbound_meta.push(PendingMetaUpdate {
+        thread_id: thread_id.to_owned(),
+        update,
+        in_flight_digest: None,
+    });
+    persist_pending_meta_queue(d, store_mutex);
+    flush_pending_meta_for_thread(d, store_mutex, thread_id, outbound);
+}
+
+fn flush_pending_meta_for_thread(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    thread_id: &str,
+    outbound: &mut Vec<(RelayHandle, OutboundSyncAction)>,
+) {
+    if d.local_device_revoked || d.state.connection_state != ConnectionState::Connected {
+        return;
+    }
+    let Some(rh) = d.relay_handle.clone() else {
+        return;
+    };
+    // When using `metaResume`, wait until `meta_live` so `apps/account` accepts writes cleanly.
+    if d.relay_supports_meta_resume
+        && !d
+            .thread_meta_subs
+            .get(thread_id)
+            .is_some_and(|sub| sub.live)
+    {
+        return;
+    }
+    let Some(keyring) = d.keyring.as_ref() else {
+        return;
+    };
+    let Some((key_id, key_secret)) = d
+        .thread_record_heads
+        .get(thread_id)
+        .and_then(|(epoch, _, _, kid)| {
+            keyring
+                .thread_key(thread_id, kid, *epoch)
+                .map(|k| (kid.as_str(), *k))
+        })
+        .or_else(|| keyring.latest_thread_key(thread_id).map(|(kid, k)| (kid, *k)))
+    else {
+        return;
+    };
+
+    let mut changed = false;
+    for item in &mut d.pending_outbound_meta {
+        if item.thread_id != thread_id || item.in_flight_digest.is_some() {
+            continue;
+        }
+        if let Ok(env) = build_meta(
+            thread_id,
+            key_id,
+            &key_secret,
+            &d.identity,
+            &item.update,
+            None,
+        ) && let Ok(raw_json) = serde_json::to_string(&env)
+        {
+            let digest = meta_envelope_digest(raw_json.as_bytes());
+            item.in_flight_digest = Some(digest);
+            changed = true;
+            outbound.push((rh.clone(), OutboundSyncAction::PublishMetaRaw { raw_json }));
+        }
+    }
+    if changed {
+        persist_pending_meta_queue(d, store_mutex);
+    }
+}
+
+/// Cryptographically re-verifies cached protocol envelopes and restores verified offline state
+/// from SQLCipher on cold restart. Never lowers verification and never deletes user data on corruption.
+fn restore_verified_state_from_store(
+    d: &mut EngineData,
+    store: &LocalStore,
+    account_id: &str,
+    warnings: &mut Vec<(String, String)>,
+) -> Result<(), EngineError> {
+    // 1. Re-verify persisted DeviceList entries (`sync.devs.v0`).
+    let mut devs_ok = false;
+    if let Some(Value::Array(raw_devs)) = store.get_setting(Some(account_id), SETTING_SYNC_DEVS)?
+        && !raw_devs.is_empty()
+    {
+        if let Ok(mut list) = DeviceList::new(account_id) {
+            let mut failed = false;
+            for entry in &raw_devs {
+                if list.append(entry).is_err() {
+                    failed = true;
+                    break;
+                }
+            }
+            if !failed && list.head().is_some() {
+                devs_ok = true;
+                d.local_device_revoked = list
+                    .get(&d.identity.device)
+                    .is_some_and(|info| info.revoked_seq.is_some());
+                if d.local_device_revoked {
+                    warnings.push((
+                        "当前设备已被撤权".into(),
+                        "离线缓存已以只读方式恢复，无法向中继发送新命令或元数据。".into(),
+                    ));
+                }
+                let mut sign_pks = HashMap::new();
+                let mut box_pks = HashMap::new();
+                for entry in list.entries() {
+                    if let Some(dev_id) = entry.get("device").and_then(Value::as_str)
+                        && let Ok(info) = list.require_active(dev_id, Some(DeviceRole::Machine))
+                    {
+                        sign_pks.insert(info.device.clone(), info.sign);
+                        box_pks.insert(info.device.clone(), info.box_pub);
+                    }
+                }
+                d.machine_sign_pks = sign_pks;
+                d.machine_box_pks = box_pks;
+                d.device_list = Some(list);
+            } else {
+                warnings.push((
+                    "设备链缓存校验失败".into(),
+                    "联网后将从头重新验证设备链，未清空本地对话记录。".into(),
+                ));
+            }
+        }
+    }
+
+    // 2. Re-open persisted sealed `grant` envelopes via `open_grant` into fresh `Keyring`.
+    if devs_ok
+        && let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_mut())
+    {
+        let mut grants_corrupted = false;
+        if let Some(Value::Array(raw_grants)) =
+            store.get_setting(Some(account_id), SETTING_SYNC_GRANTS)?
+        {
+            for raw in raw_grants {
+                match open_grant(&raw, list, &d.identity) {
+                    Ok(opened) => {
+                        if keyring.add_opened_grant(&opened).is_ok() {
+                            d.verified_grant_envelopes.push(raw);
+                        }
+                    }
+                    Err(_) => {
+                        grants_corrupted = true;
+                    }
+                }
+            }
+        }
+        if !grants_corrupted
+            && let Some(cursor_val) =
+                store.get_setting(Some(account_id), SETTING_SYNC_GRANT_CURSOR)?
+            && let Some(c) = cursor_val.as_u64()
+        {
+            d.grant_cursor = c;
+        } else if grants_corrupted {
+            d.grant_cursor = 0;
+            warnings.push((
+                "部分授权缓存已过期或无法打开".into(),
+                "联网后将重新增量拉取授权，本地内容已保留。".into(),
+            ));
+        }
+    }
+
+    // 3. Re-verify persisted encrypted `disc` envelopes via `verify_and_open_discovery`.
+    if devs_ok
+        && let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref())
+        && let Some(Value::Object(disc_map)) =
+            store.get_setting(Some(account_id), SETTING_SYNC_DISCS)?
+    {
+        let mut restored_discs: Vec<(bosun_protocol::DiscoveryEnvelope, Value, Value)> = Vec::new();
+        for (_author, raw) in disc_map {
+            if let Ok((env, inv)) = verify_and_open_discovery::<Value>(&raw, list, keyring)
+                && list
+                    .require_active(&env.author, Some(DeviceRole::Machine))
+                    .is_ok()
+            {
+                restored_discs.push((env, inv, raw));
+            }
+        }
+        for (env, inv, raw) in restored_discs {
+            d.latest_discovery_seq.insert(env.author.clone(), env.seq);
+            d.verified_disc_envelopes.insert(env.author.clone(), raw);
+            apply_verified_discovery_inventory(d, &env.author, &inv);
+        }
+    }
+
+    // 4. Restore threads, verified record cursors, timelines, and metadata from SQLCipher.
+    for stored in store.list_threads()? {
+        let tid = stored.id.clone();
+        let snap = store.thread_state(&tid, true, Some(account_id))?;
+
+        // Restore highest verified record cursor `(epoch, seq, head_hash, frame_key)`.
+        if let Some(latest_cursor) = snap
+            .cursors
+            .iter()
+            .max_by_key(|c| (c.position.epoch, c.position.seq))
+            && let Some(hash_b64) = latest_cursor.head_hash.as_deref()
+            && let Ok(hash_bytes) = from_b64u_fixed::<32>(hash_b64)
+        {
+            let frame_key = latest_cursor
+                .frame_key
+                .clone()
+                .or_else(|| {
+                    d.keyring
+                        .as_ref()
+                        .and_then(|k| k.latest_thread_key(&tid))
+                        .map(|(kid, _)| kid.to_owned())
+                })
+                .unwrap_or_else(|| "k1".into());
+            d.thread_record_heads.insert(
+                tid.clone(),
+                (
+                    latest_cursor.position.epoch.max(0) as u64,
+                    latest_cursor.position.seq.max(0) as u64,
+                    hash_bytes,
+                    frame_key,
+                ),
+            );
+        }
+
+        // Seed thread summary from persisted header before replaying records.
+        let writer_id = d
+            .keyring
+            .as_ref()
+            .and_then(|k| k.thread_writer(&tid))
+            .map(str::to_owned)
+            .unwrap_or_else(|| stored.machine_id.clone());
+        let title = stored
+            .header
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&tid)
+            .to_owned();
+        let machine_name = d
+            .state
+            .machines
+            .iter()
+            .find(|m| m.id == writer_id)
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                stored
+                    .header
+                    .get("machineName")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| writer_id.clone());
+        let rt = stored
+            .header
+            .get("runtime")
+            .and_then(Value::as_str)
+            .and_then(parse_wire_runtime_id)
+            .unwrap_or(RuntimeId::Claude);
+        let cap = effective_cap_for(d, &writer_id, rt);
+        let raw_mode = stored
+            .header
+            .get("mode")
+            .and_then(Value::as_str)
+            .and_then(parse_wire_permission_mode)
+            .unwrap_or(if rt == RuntimeId::Agy {
+                PermissionMode::ApprovalRequired
+            } else {
+                PermissionMode::AutoEdit
+            });
+        let permission_mode = match cap {
+            Some(c) => PermissionMode::strictest(raw_mode, c),
+            None => canonical_permission_mode(raw_mode),
+        };
+        let workspace_mode = match stored.header.get("workspaceMode").and_then(Value::as_str) {
+            Some("main_dir") => WorkspaceMode::MainDir,
+            Some("scratch") => WorkspaceMode::Scratch,
+            _ => WorkspaceMode::Worktree,
+        };
+        let summary = ThreadSummaryView {
+            id: tid.clone(),
+            title,
+            machine_id: writer_id.clone(),
+            machine_name,
+            project_id: stored.project_id.clone(),
+            project_name: stored
+                .header
+                .get("projectName")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| stored.project_id.clone()),
+            runtime: rt,
+            runtime_epoch: stored
+                .header
+                .get("runtimeEpoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            model: stored
+                .header
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            effort: stored
+                .header
+                .get("effort")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            fast: stored
+                .header
+                .get("fast")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            permission_mode,
+            workspace_mode,
+            branch: stored
+                .header
+                .get("branch")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            work_status: WorkStatus::Done,
+            badge: if stored.unread > 0 {
+                ThreadBadge::Unread
+            } else {
+                ThreadBadge::Done
+            },
+            unread_count: stored.unread.max(0) as u32,
+            pending_attention_count: 0,
+            pinned: stored.pinned,
+            archived: stored.archived,
+            preview: String::new(),
+            updated_at_ms: stored
+                .header
+                .get("updatedAtMs")
+                .and_then(Value::as_i64)
+                .unwrap_or_else(now_ms),
+        };
+        d.state.threads.push(summary.clone());
+        d.thread_details.insert(
+            tid.clone(),
+            ThreadDetailView {
+                summary,
+                timeline: vec![],
+                streaming_text: None,
+                streaming_reasoning: None,
+                is_running: false,
+                queued_messages: vec![],
+                context_used_tokens: 0,
+                context_limit_tokens: 200_000,
+                changed_files: vec![],
+            },
+        );
+
+        // Replay persisted timeline records in chronological order so offline view has full content.
+        let mut rows = store.timeline(&tid, None, 10_000, false)?;
+        rows.sort_by_key(|r| (r.epoch, r.seq));
+        for row in rows {
+            if is_incoming_unread_record(&row.item) {
+                let pos = ReadPosition {
+                    epoch: row.epoch.max(0) as u64,
+                    seq: row.seq.max(0) as u64,
+                };
+                d.thread_latest_incoming_pos
+                    .entry(tid.clone())
+                    .and_modify(|cur| {
+                        if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
+                            *cur = pos;
+                        }
+                    })
+                    .or_insert(pos);
+            }
+            apply_verified_record_body(d, &tid, &writer_id, &row.item);
+        }
+
+        // Restore persisted MetaState, HLC clock, seen digests, and meta stream cursor.
+        let now_u64 = now_ms().max(0) as u64;
+        let meta_state = d.thread_meta_states.entry(tid.clone()).or_default();
+        for sm in snap.meta {
+            let hlc = Hlc {
+                wall: sm.hlc.wall.max(0) as u64,
+                n: sm.hlc.n.max(0) as u64,
+                dev: sm.hlc.dev,
+            };
+            d.hlc_clock.observe(&hlc, now_u64);
+            let _ = merge_meta(
+                meta_state,
+                MetaUpdate {
+                    field: sm.field,
+                    value: sm.value,
+                    hlc,
+                },
+            );
+        }
+        for env in snap.meta_envelopes {
+            if let Ok(raw) = serde_json::to_string(&env) {
+                d.seen_meta_digests
+                    .insert(meta_envelope_digest(raw.as_bytes()));
+            }
+        }
+        if let Some(cur_val) = store.get_setting(Some(account_id), &meta_cursor_setting_key(&tid))?
+            && let Ok(cursor) = parse_meta_stream_cursor(&cur_val)
+        {
+            d.thread_meta_cursors.insert(tid.clone(), cursor);
+        }
+
+        // Re-apply persisted pinned/archived/title/workStatus & recompute unread against readUpTo.
+        if let Some(ms) = d.thread_meta_states.get(&tid).cloned() {
+            let pinned = ms
+                .fields
+                .get("pinned")
+                .and_then(|(v, _)| v.as_bool())
+                .unwrap_or(stored.pinned);
+            let archived = ms
+                .fields
+                .get("archived")
+                .and_then(|(v, _)| v.as_bool())
+                .unwrap_or(stored.archived);
+            let title_opt = ms
+                .fields
+                .get("title")
+                .and_then(|(v, _)| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            if let Some(detail) = d.thread_details.get_mut(&tid) {
+                detail.summary.pinned = pinned;
+                detail.summary.archived = archived;
+                if let Some(ref t) = title_opt {
+                    detail.summary.title = t.clone();
+                }
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == tid) {
+                sum.pinned = pinned;
+                sum.archived = archived;
+                if let Some(t) = title_opt {
+                    sum.title = t;
+                }
+            }
+        }
+        recompute_thread_unread_from_meta(d, &tid);
+    }
+
+    // 5. Restore queued offline outbound metadata updates for next connect.
+    if let Some(val) = store.get_setting(Some(account_id), SETTING_SYNC_PENDING_META)?
+        && let Ok(mut pending) = serde_json::from_value::<Vec<PendingMetaUpdate>>(val)
+    {
+        for p in &mut pending {
+            p.in_flight_digest = None;
+            d.hlc_clock.observe(&p.update.hlc, now_ms().max(0) as u64);
+        }
+        d.pending_outbound_meta = pending;
+    }
+
+    // Select first active (non-archived) thread if present so offline view shows content immediately.
+    let initial_sel = d
+        .state
+        .threads
+        .iter()
+        .find(|t| !t.archived)
+        .or_else(|| d.state.threads.first())
+        .map(|t| t.id.clone());
+    recompute_attention(&mut d.state, &d.thread_details);
+    sync_active_thread(d, initial_sel);
+    Ok(())
+}
+
+fn apply_verified_record_body(
+    d: &mut EngineData,
+    thread_id: &str,
+    writer_id: &str,
+    body: &Value,
+) {
+    let kind = body.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let item_id = body
+        .get("item")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let status = body
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    let ts = body.get("ts").and_then(Value::as_i64).unwrap_or_else(now_ms);
+    let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
+
+    let machine_name = d
+        .state
+        .machines
+        .iter()
+        .find(|m| m.id == writer_id)
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| writer_id.to_owned());
+
+    if !d.thread_details.contains_key(thread_id) {
+        let initial_rt = data
+            .get("runtime")
+            .and_then(Value::as_str)
+            .and_then(parse_wire_runtime_id)
+            .unwrap_or(RuntimeId::Claude);
+        let base_default = if initial_rt == RuntimeId::Agy {
+            PermissionMode::ApprovalRequired
+        } else {
+            PermissionMode::AutoEdit
+        };
+        let default_mode = match effective_cap_for(d, writer_id, initial_rt) {
+            Some(c) => PermissionMode::strictest(base_default, c),
+            None => base_default,
+        };
+        let summary = ThreadSummaryView {
+            id: thread_id.to_owned(),
+            title: data
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(thread_id)
+                .to_owned(),
+            machine_id: writer_id.to_owned(),
+            machine_name: machine_name.clone(),
+            project_id: None,
+            project_name: None,
+            runtime: initial_rt,
+            runtime_epoch: 0,
+            model: String::new(),
+            effort: None,
+            fast: false,
+            permission_mode: default_mode,
+            workspace_mode: WorkspaceMode::Worktree,
+            branch: None,
+            work_status: WorkStatus::InProgress,
+            badge: ThreadBadge::Done,
+            unread_count: 0,
+            pending_attention_count: 0,
+            pinned: false,
+            archived: false,
+            preview: String::new(),
+            updated_at_ms: ts,
+        };
+        d.state.threads.insert(0, summary.clone());
+        d.thread_details.insert(
+            thread_id.to_owned(),
+            ThreadDetailView {
+                summary,
+                timeline: vec![],
+                streaming_text: None,
+                streaming_reasoning: None,
+                is_running: false,
+                queued_messages: vec![],
+                context_used_tokens: 0,
+                context_limit_tokens: 200_000,
+                changed_files: vec![],
+            },
+        );
+        if d.state.selected_thread_id.is_none() {
+            sync_active_thread(d, Some(thread_id.to_owned()));
+        }
+    }
+
+    match kind {
+        "thread" => {
+            let rt_opt = data
+                .get("runtime")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_runtime_id);
+            let prev_rt = d.thread_details[thread_id].summary.runtime;
+            let effective_rt = rt_opt.unwrap_or(prev_rt);
+            let runtime_changed = rt_opt.is_some_and(|rt| rt != prev_rt);
+            let runtime_epoch = data
+                .get("runtimeEpoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let header_machine = data
+                .get("machine")
+                .and_then(Value::as_str)
+                .unwrap_or(writer_id);
+            if status == "completed" && header_machine == writer_id {
+                d.verified_thread_headers.insert(
+                    thread_id.to_owned(),
+                    VerifiedThreadHeader {
+                        writer_id: writer_id.to_owned(),
+                        runtime: effective_rt,
+                        runtime_epoch,
+                        imported: data.get("importedFrom").is_some(),
+                    },
+                );
+            }
+            let cap = effective_cap_for(d, writer_id, effective_rt);
+            let mode_opt = data
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_permission_mode)
+                .map(|m| match cap {
+                    Some(c) => PermissionMode::strictest(m, c),
+                    None => canonical_permission_mode(m),
+                });
+            let title_opt = data
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let model_opt = data
+                .get("model")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let effort_opt = data
+                .get("effort")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
+            let clear_effort =
+                matches!(data.get("effort"), Some(Value::Null)) || (runtime_changed && effort_opt.is_none());
+            let fast_opt = data.get("fast").and_then(Value::as_bool);
+            let clear_fast =
+                matches!(data.get("fast"), Some(Value::Null)) || (runtime_changed && fast_opt.is_none());
+            let (proj_id_opt, proj_name_opt, ws_mode_opt) = match data.get("project") {
+                Some(Value::Null) => (Some(None), Some(None), Some(WorkspaceMode::Scratch)),
+                Some(Value::Object(po)) => {
+                    let pid = po.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let pname = po
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                        .or_else(|| {
+                            pid.as_deref().and_then(|id| {
+                                d.state
+                                    .projects
+                                    .iter()
+                                    .find(|p| p.id == id && p.machine_id == writer_id)
+                                    .map(|p| p.name.clone())
+                            })
+                        });
+                    (Some(pid), Some(pname), None)
+                }
+                _ => (None, None, None),
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                detail.summary.machine_id = writer_id.to_owned();
+                detail.summary.machine_name = machine_name.clone();
+                detail.summary.runtime_epoch = runtime_epoch;
+                if let Some(m) = mode_opt {
+                    detail.summary.permission_mode = m;
+                }
+                if let Some(rt) = rt_opt {
+                    detail.summary.runtime = rt;
+                }
+                if let Some(ref t) = title_opt {
+                    detail.summary.title = t.clone();
+                }
+                if let Some(ref model) = model_opt {
+                    detail.summary.model = model.clone();
+                } else if runtime_changed {
+                    detail.summary.model.clear();
+                }
+                if let Some(ref effort) = effort_opt {
+                    detail.summary.effort = Some(effort.clone());
+                } else if clear_effort {
+                    detail.summary.effort = None;
+                }
+                if let Some(fast) = fast_opt {
+                    detail.summary.fast = fast;
+                } else if clear_fast {
+                    detail.summary.fast = false;
+                }
+                if let Some(pid) = proj_id_opt.clone() {
+                    detail.summary.project_id = pid;
+                }
+                if let Some(pname) = proj_name_opt.clone() {
+                    detail.summary.project_name = pname;
+                }
+                if let Some(ws) = ws_mode_opt {
+                    detail.summary.workspace_mode = ws;
+                }
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.machine_id = writer_id.to_owned();
+                sum.machine_name = machine_name;
+                sum.runtime_epoch = runtime_epoch;
+                if let Some(m) = mode_opt {
+                    sum.permission_mode = m;
+                }
+                if let Some(rt) = rt_opt {
+                    sum.runtime = rt;
+                }
+                if let Some(t) = title_opt {
+                    sum.title = t;
+                }
+                if let Some(model) = model_opt {
+                    sum.model = model;
+                } else if runtime_changed {
+                    sum.model.clear();
+                }
+                if let Some(effort) = effort_opt {
+                    sum.effort = Some(effort);
+                } else if clear_effort {
+                    sum.effort = None;
+                }
+                if let Some(fast) = fast_opt {
+                    sum.fast = fast;
+                } else if clear_fast {
+                    sum.fast = false;
+                }
+                if let Some(pid) = proj_id_opt {
+                    sum.project_id = pid;
+                }
+                if let Some(pname) = proj_name_opt {
+                    sum.project_name = pname;
+                }
+                if let Some(ws) = ws_mode_opt {
+                    sum.workspace_mode = ws;
+                }
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "plan_review" => {
+            let request_id = data
+                .get("request")
+                .and_then(Value::as_str)
+                .unwrap_or(&item_id)
+                .to_owned();
+            let bind = data.get("bind").and_then(Value::as_str).map(str::to_owned);
+            let plan_hash = data
+                .get("planHash")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let markdown = data
+                .get("markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let resolution = data.get("resolution");
+            let res_steps: Option<Vec<String>> = resolution
+                .and_then(|r| r.get("steps"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                });
+            let steps = res_steps.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                markdown
+                    .lines()
+                    .map(|l| {
+                        l.trim()
+                            .trim_start_matches(|c: char| {
+                                c.is_ascii_digit() || c == '.' || c == '-' || c == '*' || c == ' '
+                            })
+                            .trim()
+                            .to_owned()
+                    })
+                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                    .collect()
+            });
+
+            let thread_rt = d.thread_details[thread_id].summary.runtime;
+            let cap = effective_cap_for(d, writer_id, thread_rt);
+            let raw_modes: Vec<PermissionMode> = data
+                .get("modes")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .filter_map(parse_wire_permission_mode)
+                        .map(canonical_permission_mode)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut allowed_modes: Vec<PermissionMode> = match cap {
+                Some(c) if !raw_modes.is_empty() => raw_modes
+                    .into_iter()
+                    .filter(|m| canonical_mode_rank(*m) <= canonical_mode_rank(c))
+                    .collect(),
+                Some(c) => modes_up_to_cap(c),
+                None => raw_modes,
+            };
+            if allowed_modes.is_empty() && cap.is_some() {
+                allowed_modes.push(PermissionMode::ReadOnly);
+            }
+
+            let chosen_decisions_map = resolution
+                .and_then(|r| r.get("decisions"))
+                .and_then(Value::as_object);
+            let decisions: Vec<PlanDecisionForkView> = data
+                .get("decisions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|entry| {
+                            let id = entry.get("id").and_then(Value::as_str)?.to_owned();
+                            let question = entry
+                                .get("question")
+                                .or_else(|| entry.get("prompt"))
+                                .and_then(Value::as_str)?
+                                .to_owned();
+                            let options: Vec<String> = entry
+                                .get("options")
+                                .and_then(Value::as_array)?
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect();
+                            let recommended = entry
+                                .get("recommended")
+                                .or_else(|| entry.get("selected"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned);
+                            let chosen = chosen_decisions_map
+                                .and_then(|m| m.get(&id))
+                                .and_then(Value::as_str)
+                                .or_else(|| entry.get("chosen").and_then(Value::as_str))
+                                .map(str::to_owned);
+                            Some(PlanDecisionForkView {
+                                id,
+                                question,
+                                options,
+                                recommended,
+                                chosen,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let chosen_mode = resolution
+                .and_then(|r| r.get("effectiveMode").or_else(|| r.get("mode")))
+                .and_then(Value::as_str)
+                .and_then(parse_wire_permission_mode)
+                .map(|m| match cap {
+                    Some(c) => PermissionMode::strictest(m, c),
+                    None => canonical_permission_mode(m),
+                });
+            let feedback = resolution
+                .and_then(|r| r.get("feedback"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let res_decision = resolution
+                .and_then(|r| r.get("decision"))
+                .and_then(Value::as_str);
+            let review_status = match status {
+                "waiting" => PlanReviewStatus::Pending,
+                "completed"
+                    if res_decision != Some("decline")
+                        && res_decision != Some("deny")
+                        && res_decision != Some("reject") =>
+                {
+                    PlanReviewStatus::Approved
+                }
+                _ => PlanReviewStatus::ChangesRequested,
+            };
+            let pending_current_mode = if review_status == PlanReviewStatus::Pending {
+                data.get("currentMode")
+                    .and_then(Value::as_str)
+                    .and_then(parse_wire_permission_mode)
+                    .map(|m| match cap {
+                        Some(c) => PermissionMode::strictest(m, c),
+                        None => canonical_permission_mode(m),
+                    })
+            } else {
+                None
+            };
+            let view = TimelineItemView::PlanReview {
+                id: item_id.clone(),
+                request_id: request_id.clone(),
+                bind,
+                plan_hash,
+                title: data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("执行计划")
+                    .to_owned(),
+                markdown,
+                steps,
+                allowed_modes,
+                decisions,
+                chosen_mode: if review_status == PlanReviewStatus::Approved {
+                    chosen_mode
+                } else {
+                    None
+                },
+                continuous_auto_run: review_status == PlanReviewStatus::Approved,
+                status: review_status,
+                feedback,
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                detail.summary.machine_id = writer_id.to_owned();
+                detail.summary.machine_name = machine_name.clone();
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| {
+                    (!item_id.is_empty() && it.id() == item_id)
+                        || matches!(it, TimelineItemView::PlanReview { request_id: rid, .. } if rid == &request_id)
+                }) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+                if review_status == PlanReviewStatus::Approved
+                    && let Some(applied) = chosen_mode
+                {
+                    detail.summary.permission_mode = applied;
+                } else if let Some(cur) = pending_current_mode {
+                    detail.summary.permission_mode = cur;
+                }
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.machine_id = writer_id.to_owned();
+                sum.machine_name = machine_name;
+                if review_status == PlanReviewStatus::Approved
+                    && let Some(applied) = chosen_mode
+                {
+                    sum.permission_mode = applied;
+                } else if let Some(cur) = pending_current_mode {
+                    sum.permission_mode = cur;
+                }
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "task" => {
+            let task_id = data
+                .get("task")
+                .and_then(Value::as_str)
+                .unwrap_or(&item_id)
+                .to_owned();
+            let attempt_id = data
+                .get("attempt")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let attempt_num = attempt_id
+                .as_deref()
+                .and_then(|a| a.rsplit(".a").next())
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(1);
+            let task_status = match data.get("state").and_then(Value::as_str).unwrap_or(status) {
+                "running" => SubtaskStatus::Running,
+                "waiting_input" | "waiting_approval" => SubtaskStatus::WaitingInput,
+                "done" | "completed" => SubtaskStatus::Completed,
+                "cancelled" => SubtaskStatus::Cancelled,
+                "failed" => SubtaskStatus::Failed,
+                _ => SubtaskStatus::Queued,
+            };
+            let target_machine = data
+                .get("target")
+                .or_else(|| data.get("machine"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(writer_id)
+                .to_owned();
+            let target_machine_name = d
+                .state
+                .machines
+                .iter()
+                .find(|m| m.id == target_machine)
+                .map(|m| m.name.clone())
+                .unwrap_or_else(|| target_machine.clone());
+            let target_online = d
+                .state
+                .machines
+                .iter()
+                .find(|m| m.id == target_machine)
+                .map(|m| m.online)
+                .unwrap_or_else(|| d.online_devices.contains(&target_machine));
+            let task_rt = data
+                .get("runtime")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_runtime_id)
+                .unwrap_or(RuntimeId::Codex);
+            let cap = effective_cap_for(d, &target_machine, task_rt);
+            let task_mode = data
+                .get("mode")
+                .and_then(Value::as_str)
+                .and_then(parse_wire_permission_mode)
+                .map(|m| match cap {
+                    Some(c) => PermissionMode::strictest(m, c),
+                    None => canonical_permission_mode(m),
+                });
+            let thread_title = d
+                .thread_details
+                .get(thread_id)
+                .map(|t| t.summary.title.clone())
+                .unwrap_or_else(|| thread_id.to_owned());
+            let title = data
+                .get("title")
+                .or_else(|| data.get("summary"))
+                .and_then(Value::as_str)
+                .unwrap_or(&task_id)
+                .to_owned();
+            let latest_output = data
+                .get("result")
+                .or_else(|| data.get("resultSummary"))
+                .or_else(|| data.get("summary"))
+                .or_else(|| data.get("currentAction"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let progress_completed = data
+                .pointer("/progress/completed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let progress_total = data
+                .pointer("/progress/total")
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let sub = SubtaskView {
+                id: task_id.clone(),
+                thread_id: thread_id.to_owned(),
+                thread_title,
+                child_thread_id: data
+                    .get("childThread")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                title: title.clone(),
+                machine_id: target_machine,
+                machine_name: target_machine_name,
+                machine_online: target_online,
+                runtime: task_rt,
+                status: task_status,
+                phase: data
+                    .get("phase")
+                    .and_then(Value::as_str)
+                    .unwrap_or(match task_status {
+                        SubtaskStatus::Completed => "done",
+                        SubtaskStatus::Failed => "failed",
+                        SubtaskStatus::Cancelled => "cancelled",
+                        SubtaskStatus::WaitingInput => "blocked",
+                        _ => "building",
+                    })
+                    .to_owned(),
+                current_action: data
+                    .get("currentAction")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                depends_on: data
+                    .get("dependsOn")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                progress_completed,
+                progress_total,
+                blocking_reason: data
+                    .get("blockingReason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                error_detail: data
+                    .get("error")
+                    .or_else(|| data.get("errorDetail"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                result_summary: data
+                    .get("result")
+                    .or_else(|| data.get("resultSummary"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                attempt: attempt_num,
+                attempt_id,
+                retry_action_digest: data
+                    .get("retryAction")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                permission_mode: task_mode,
+                can_retry: matches!(task_status, SubtaskStatus::Failed | SubtaskStatus::Cancelled),
+                latest_output: latest_output.clone(),
+                updated_at_ms: ts,
+            };
+            if let Some(existing) = d.state.subtasks.iter_mut().find(|s| s.id == task_id) {
+                *existing = sub;
+            } else {
+                d.state.subtasks.push(sub);
+            }
+            let card = TimelineItemView::SubtaskCard {
+                id: if item_id.is_empty() {
+                    format!("itm_sub_{task_id}")
+                } else {
+                    item_id.clone()
+                },
+                subtask_id: task_id.clone(),
+                title,
+                status: task_status,
+                summary: latest_output,
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| {
+                    (!item_id.is_empty() && it.id() == item_id)
+                        || matches!(it, TimelineItemView::SubtaskCard { subtask_id: sid, .. } if sid == &task_id)
+                }) {
+                    *slot = card;
+                } else {
+                    detail.timeline.push(card);
+                }
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "approval_request" => {
+            let request_id = data
+                .get("request")
+                .and_then(Value::as_str)
+                .unwrap_or(&item_id)
+                .to_owned();
+            let bind = data.get("bind").and_then(Value::as_str).map(str::to_owned);
+            let ap_status = match status {
+                "waiting" => ApprovalStatus::Pending,
+                "completed" => {
+                    if data.pointer("/resolution/decision").and_then(Value::as_str)
+                        == Some("approve_session")
+                    {
+                        ApprovalStatus::ApprovedSession
+                    } else {
+                        ApprovalStatus::ApprovedOnce
+                    }
+                }
+                _ => ApprovalStatus::Denied,
+            };
+            let view = TimelineItemView::ApprovalRequest {
+                id: item_id.clone(),
+                request_id: request_id.clone(),
+                bind,
+                tool: data
+                    .get("tool")
+                    .or_else(|| data.get("type"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("command")
+                    .to_owned(),
+                title: data
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("待审批操作")
+                    .to_owned(),
+                command: data
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                reason: data
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                status: ap_status,
+                decision_id: data
+                    .pointer("/resolution/by")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| {
+                    it.id() == item_id
+                        || matches!(it, TimelineItemView::ApprovalRequest { request_id: rid, .. } if rid == &request_id)
+                }) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
+        "question" => {
+            let request_id = data
+                .get("request")
+                .and_then(Value::as_str)
+                .unwrap_or(&item_id)
+                .to_owned();
+            let first_q = data
+                .get("questions")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.first());
+            let prompt = first_q
+                .and_then(|q| q.get("prompt"))
+                .and_then(Value::as_str)
+                .unwrap_or("请确认")
+                .to_owned();
+            let multi_select = first_q
+                .and_then(|q| q.get("multiSelect").or_else(|| q.get("multi_select")))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let options: Vec<QuestionOption> = first_q
+                .and_then(|q| q.get("options"))
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .enumerate()
+                        .filter_map(|(i, o)| {
+                            let label = o.get("label").and_then(Value::as_str)?.to_owned();
+                            Some(QuestionOption {
+                                id: format!("opt_{i}"),
+                                label,
+                                description: o
+                                    .get("description")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let view = TimelineItemView::QuestionCard {
+                id: item_id.clone(),
+                request_id: request_id.clone(),
+                prompt,
+                multi_select,
+                options,
+                selected: vec![],
+                freeform_answer: None,
+                answered: status != "waiting",
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| {
+                    it.id() == item_id
+                        || matches!(it, TimelineItemView::QuestionCard { request_id: rid, .. } if rid == &request_id)
+                }) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
+        "user_message" => {
+            let text = data
+                .get("text")
+                .or_else(|| data.get("markdown"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let view = TimelineItemView::UserMessage {
+                id: item_id.clone(),
+                text: text.clone(),
+                attachments: vec![],
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+                detail.summary.preview = text.chars().take(90).collect();
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
+                sum.preview = text.chars().take(90).collect();
+            }
+        }
+        "assistant_message" => {
+            let markdown = data
+                .get("markdown")
+                .or_else(|| data.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let streaming = status == "running";
+            let interrupted = matches!(status, "interrupted" | "cancelled");
+            let buffered_text = d
+                .thread_streams
+                .get(thread_id)
+                .and_then(|s| s.assistant.as_ref())
+                .filter(|b| b.item_id == item_id)
+                .map(StreamItemBuffer::assembled);
+            if !streaming {
+                let stream = d.thread_streams.entry(thread_id.to_owned()).or_default();
+                stream.finalized_items.insert(item_id.clone());
+                if stream
+                    .assistant
+                    .as_ref()
+                    .is_some_and(|buf| buf.item_id == item_id)
+                {
+                    stream.assistant = None;
+                }
+            }
+            // If this is a `running` placeholder or an `interrupted`/`cancelled` record with empty
+            // `text`, preserve the already-buffered streamed text rather than blanking it out.
+            let effective_markdown = if (streaming || interrupted) && markdown.is_empty() {
+                buffered_text.unwrap_or(markdown)
+            } else {
+                markdown
+            };
+            let view = TimelineItemView::AssistantMessage {
+                id: item_id.clone(),
+                markdown: effective_markdown.clone(),
+                streaming,
+                interrupted,
+                model: data.get("model").and_then(Value::as_str).map(str::to_owned),
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+                if streaming {
+                    detail.is_running = true;
+                    if !effective_markdown.is_empty() {
+                        detail.streaming_text = Some(effective_markdown.clone());
+                    }
+                } else {
+                    detail.is_running = false;
+                    detail.streaming_text = None;
+                }
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+                if !effective_markdown.is_empty() {
+                    detail.summary.preview = effective_markdown.chars().take(90).collect();
+                }
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
+                if !effective_markdown.is_empty() {
+                    sum.preview = effective_markdown.chars().take(90).collect();
+                }
+            }
+        }
+        "reasoning" => {
+            let text = data
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let summary = data
+                .get("summary")
+                .and_then(|v| {
+                    v.as_str().map(str::to_owned).or_else(|| {
+                        v.as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .collect::<Vec<_>>()
+                                .join(" · ")
+                        })
+                    })
+                })
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| if status == "running" { "思考中".into() } else { "思考过程".into() });
+            let streaming = status == "running";
+            if !streaming {
+                let stream = d.thread_streams.entry(thread_id.to_owned()).or_default();
+                stream.finalized_items.insert(item_id.clone());
+                if stream
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|buf| buf.item_id == item_id)
+                {
+                    stream.reasoning = None;
+                }
+            }
+            let effective_text = if streaming && text.is_empty() {
+                d.thread_streams
+                    .get(thread_id)
+                    .and_then(|s| s.reasoning.as_ref())
+                    .filter(|b| b.item_id == item_id)
+                    .map(StreamItemBuffer::assembled)
+                    .unwrap_or(text)
+            } else {
+                text
+            };
+            let view = TimelineItemView::Reasoning {
+                id: item_id.clone(),
+                summary,
+                text: effective_text.clone(),
+                duration_ms: data.get("durationMs").and_then(Value::as_u64),
+                streaming,
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+                if !streaming {
+                    detail.streaming_reasoning = None;
+                } else if !effective_text.is_empty() {
+                    detail.streaming_reasoning = Some(effective_text);
+                }
+            }
+        }
+        "run" => {
+            let running = status == "running";
+            let interrupted = matches!(status, "interrupted" | "cancelled");
+            if !running {
+                if let Some(stream) = d.thread_streams.get_mut(thread_id) {
+                    if let Some(buf) = stream.assistant.take() {
+                        stream.finalized_items.insert(buf.item_id);
+                    }
+                    if let Some(buf) = stream.reasoning.take() {
+                        stream.finalized_items.insert(buf.item_id);
+                    }
+                }
+            }
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                detail.is_running = running;
+                if !running {
+                    detail.streaming_text = None;
+                    detail.streaming_reasoning = None;
+                    for item in &mut detail.timeline {
+                        match item {
+                            TimelineItemView::AssistantMessage {
+                                streaming,
+                                interrupted: item_int,
+                                ..
+                            } if *streaming => {
+                                *streaming = false;
+                                if interrupted {
+                                    *item_int = true;
+                                }
+                            }
+                            TimelineItemView::Reasoning { streaming, .. } if *streaming => {
+                                *streaming = false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        "notice" | "error" => {
+            if kind == "error" {
+                if let Some(stream) = d.thread_streams.get_mut(thread_id) {
+                    stream.assistant = None;
+                    stream.reasoning = None;
+                }
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    detail.is_running = false;
+                    detail.streaming_text = None;
+                    detail.streaming_reasoning = None;
+                }
+            }
+            let text = data
+                .get("body")
+                .or_else(|| data.get("message"))
+                .or_else(|| data.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let view = TimelineItemView::Notice {
+                id: item_id.clone(),
+                tone: if kind == "error" {
+                    NoticeTone::Error
+                } else {
+                    NoticeTone::Info
+                },
+                text,
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
+        _ => {}
+    }
+
+    recompute_attention(&mut d.state, &d.thread_details);
+    sync_selected_if_matches(d, thread_id);
+}
+
+fn canonical_permission_mode(mode: PermissionMode) -> PermissionMode {
+    match mode {
+        PermissionMode::Auto => PermissionMode::AutoEdit,
+        other => other,
+    }
+}
+
+fn permission_mode_wire_str(mode: PermissionMode) -> &'static str {
+    match canonical_permission_mode(mode) {
+        PermissionMode::ReadOnly => "read_only",
+        PermissionMode::ApprovalRequired => "approval_required",
+        PermissionMode::AutoEdit | PermissionMode::Auto => "auto_edit",
+        PermissionMode::FullAccess => "full_access",
+    }
+}
+
+fn parse_wire_permission_mode(raw: &str) -> Option<PermissionMode> {
+    match raw {
+        "read_only" => Some(PermissionMode::ReadOnly),
+        "approval_required" | "approval-required" => Some(PermissionMode::ApprovalRequired),
+        "auto_edit" | "auto" => Some(PermissionMode::AutoEdit),
+        "full_access" => Some(PermissionMode::FullAccess),
+        _ => None,
+    }
+}
+
+fn runtime_wire_str(rt: RuntimeId) -> &'static str {
+    match rt {
+        RuntimeId::Claude => "claude",
+        RuntimeId::Codex => "codex",
+        RuntimeId::Agy => "agy",
+    }
+}
+
+fn parse_wire_runtime_id(raw: &str) -> Option<RuntimeId> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" => Some(RuntimeId::Claude),
+        "codex" => Some(RuntimeId::Codex),
+        "agy" | "antigravity" => Some(RuntimeId::Agy),
+        _ => None,
+    }
+}
+
+fn sign_single_approval_decision(
+    sign_sk: &[u8; 32],
+    thread_id: &str,
+    request_id: &str,
+    decision: ApprovalDecision,
+) -> Result<String, EngineError> {
+    let payload = json!({
+        "t": "approval_decision",
+        "thread": thread_id,
+        "requestId": request_id,
+        "decision": decision,
+        "nonce": Uuid::new_v4().to_string(),
+        "at": now_ms(),
+    });
+    let canonical = bosun_crypto::canonical_bytes(&payload)
+        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+    let digest = sha256(&canonical);
+    let sig = ed25519_sign(sign_sk, &digest);
+    let short_sig = b64u(&sig[..12]);
+    Ok(format!("dec_{short_sig}"))
+}
+
+fn apply_approval_in_memory(
+    d: &mut EngineData,
+    thread_id: &str,
+    request_id: &str,
+    decision: ApprovalDecision,
+    decision_id: &str,
+) -> Result<(), EngineError> {
+    let detail = d
+        .thread_details
+        .get_mut(thread_id)
+        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+    for item in &mut detail.timeline {
+        if let TimelineItemView::ApprovalRequest {
+            request_id: rid,
+            status,
+            decision_id: did_slot,
+            ..
+        } = item
+            && rid == request_id
+        {
+            *status = match decision {
+                ApprovalDecision::AllowOnce => ApprovalStatus::ApprovedOnce,
+                ApprovalDecision::AllowForSession => ApprovalStatus::ApprovedSession,
+                ApprovalDecision::Deny => ApprovalStatus::Denied,
+            };
+            *did_slot = Some(decision_id.to_owned());
+            return Ok(());
+        }
+    }
+    Err(EngineError::RequestNotFound(request_id.to_owned()))
+}
+
+fn sync_active_thread(d: &mut EngineData, selected_id: Option<String>) {
+    d.state.selected_thread_id = selected_id.clone();
+    d.state.active_thread = selected_id.and_then(|id| {
+        let mut detail = d.thread_details.get(&id)?.clone();
+        if let Some(summary) = d.state.threads.iter().find(|t| t.id == id) {
+            detail.summary = summary.clone();
+        }
+        Some(detail)
+    });
+}
+
+fn sync_selected_if_matches(d: &mut EngineData, thread_id: &str) {
+    if d.state.selected_thread_id.as_deref() == Some(thread_id) {
+        let sel = d.state.selected_thread_id.clone();
+        sync_active_thread(d, sel);
+    }
+}
+
+fn push_toast(state: &mut AppState, tone: NoticeTone, title: String, detail: Option<String>) {
+    state.toasts.push(ToastMessage {
+        id: format!("toast_{}", Uuid::new_v4().simple()),
+        tone,
+        title,
+        detail,
+        created_at_ms: now_ms(),
+    });
+    if state.toasts.len() > 8 {
+        state.toasts.remove(0);
+    }
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}

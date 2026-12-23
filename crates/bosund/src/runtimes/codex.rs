@@ -1835,29 +1835,48 @@ async fn handle_codex_server_request(
 
             // Only the injected registration can attest this native call. The daemon
             // independently enforces spawn authorization, profiles and peer intake.
+            // Under `AutoEdit` / `Auto` / `FullAccess` (or for read-only inspection tools),
+            // attested internal `bosun` MCP calls avoid stacking a redundant Codex elicitation
+            // card while `task_mcp.rs` enforces Bosun's authoritative signed authorization gate.
             let registration = task_mcp_registration
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let has_full_access = || {
-                ctx.permissions
-                    .effective_thread_mode(&thread_id, PermissionMode::ApprovalRequired)
-                    == PermissionMode::FullAccess
+            let allows_auto_bosun_elicitation = || {
+                let effective = ctx
+                    .permissions
+                    .effective_thread_mode(&thread_id, PermissionMode::ApprovalRequired);
+                matches!(
+                    effective,
+                    PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
+                ) || crate::task_mcp::is_bosun_readonly_tool(tool_name)
             };
+            if external_mcp.is_none()
+                && is_valid_bosun_elicitation
+                && ctx
+                    .permissions
+                    .effective_thread_mode(&thread_id, live_mode)
+                    == PermissionMode::ReadOnly
+                && !crate::task_mcp::is_bosun_readonly_tool(tool_name)
+            {
+                reply_mcp_elicitation(&stdin, &req_id, "decline").await;
+                return;
+            }
             if let Some(registration) = registration {
                 let is_current = || {
                     let hooks = hooks.lock().unwrap_or_else(|e| e.into_inner());
                     hooks.extras.task_mcp.as_ref() == Some(&registration.endpoint)
                 };
-                if is_valid_bosun_elicitation
+                if external_mcp.is_none()
+                    && is_valid_bosun_elicitation
                     && matches_live_task_call
                     && events_tx.is_some()
                     && turn_gen.load(Ordering::SeqCst) == req_turn_gen
                     && params["threadId"].as_str() == Some(registration.thread_id.as_str())
-                    && has_full_access()
+                    && allows_auto_bosun_elicitation()
                     && is_current()
                     && registration.attests_tool(&rpc, tool_name).await
-                    && has_full_access()
+                    && allows_auto_bosun_elicitation()
                     && is_current()
                     && turn_gen.load(Ordering::SeqCst) == req_turn_gen
                 {
@@ -2875,7 +2894,7 @@ impl RuntimeAdapter for CodexAdapter {
                     .unwrap_or_default();
                 let effective_mode = mode_override
                     .or_else(|| st.config.as_ref().map(|c| c.mode))
-                    .unwrap_or(PermissionMode::ApprovalRequired);
+                    .unwrap_or(PermissionMode::AutoEdit);
                 let cwd_str = st
                     .config
                     .as_ref()

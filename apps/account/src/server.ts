@@ -1,5 +1,5 @@
 import { canonicalize, ed25519Verify, issueRelayAccessToken, recordHash, sha256 } from "@bosun/crypto";
-import { DeviceList, entryHash, isAccountId, isDeviceId, parseCommandEnvelope, parseRecoveryRotationAbort,
+import { DeviceList, entryHash, isAccountId, isDeviceId, isWebPushP256dh, parseCommandEnvelope, parseRecoveryRotationAbort,
   parseThreadDeleteStatus, parseThreadDeletions, parseRecoveryRotationSupport, recoveryAuthV1Digest,
   verifyRecoveryRotationAbort, verifyRecoveryRotationSupport, verifyRecoveryRotationSupportRequest,
   verifyDiscovery, verifyGrant, type ThreadDeletionsPage } from "@bosun/identity";
@@ -13,6 +13,7 @@ import type { ServerWebSocket } from "bun";
 import { InProcessActorHost, type ActorHost } from "./actor.ts";
 import { LOGIN_METHODS_PATH, relayAccount, relayAccounts, type AccountOptions } from "./accounts.ts";
 import { AccountSettingsRelay, PgAccountSettingsRelay } from "./account-settings.ts";
+import { applyCorsHeaders, corsPreflightResponse, normalizeWebOrigins } from "./cors.ts";
 import { Pairings } from "./pair.ts";
 import {
   BETTER_UPLOAD_COMMIT_PATH, BETTER_UPLOAD_DOWNLOAD_PATH, BETTER_UPLOAD_PATH,
@@ -33,6 +34,8 @@ import { ThreadPurge } from "./thread-purge.ts";
 import { deletionReply, readDeletionMarker, type DeletionRow } from "./thread-deletion-journal.ts";
 import { errorCode, forwardDirect, isId, parseCommand, parseDevice, parseDisc, parseFrame, parseGrantEnv, parseMeta, parseRecord, validated } from "./wire.ts";
 
+export const VAPID_PUBLIC_KEY_PATH = "/v1/push/vapid-public-key";
+
 export interface RelayOptions {
   port?: number;
   hostname?: string;
@@ -43,6 +46,8 @@ export interface RelayOptions {
   devToken?: string;
   /** Public WebSocket origin, for deployments behind a proxy. */
   origin?: string;
+  /** Additional browser origins allowed for CORS HTTP routes and WebSocket upgrades. */
+  webOrigins?: readonly string[];
   accountAuth?: AccountOptions;
   /** Normalized peer IP from a trusted deployment ingress, if configured. */
   pairIpHeader?: string;
@@ -77,6 +82,11 @@ export interface RelayOptions {
   metaLimits?: Partial<MetaLimits>;
   pushGateway?: PushGateway;
   pushFcm?: boolean;
+  pushWeb?: boolean;
+  /** Base64url 65-byte uncompressed P-256 VAPID application server public key for Web Push clients. */
+  webPushPublicKey?: string;
+  /** Test-only override allowing loopback Web Push subscription endpoints. */
+  allowLoopbackWebPush?: boolean;
   metrics?: boolean;
   relayTransport?: {
     issuer: string; origin: string; kid: string; signingKey: Uint8Array;
@@ -165,6 +175,30 @@ export function serveRelay(
     const secure = origin.protocol === "wss:" || (origin.protocol === "ws:" && isRelayLoopback(origin.hostname));
     if (!secure || origin.origin !== opts.origin) throw new Error("relay origin must be WSS or loopback WS");
   }
+  if (opts.webPushPublicKey !== undefined && !isWebPushP256dh(opts.webPushPublicKey)) {
+    throw new Error("Invalid web push VAPID public key");
+  }
+  const webPushEnabled = opts.pushWeb ?? Boolean(opts.webPushPublicKey);
+  const parsedAccountOrigin = opts.accountAuth ? URL.parse(opts.accountAuth.origin) : null;
+  const parsedRelayOrigin = opts.origin ? URL.parse(opts.origin) : null;
+  const allowLoopbackHttp = parsedAccountOrigin
+    ? isRelayLoopback(parsedAccountOrigin.hostname)
+    : parsedRelayOrigin
+      ? isRelayLoopback(parsedRelayOrigin.hostname)
+      : opts.hostname === undefined || isRelayLoopback(opts.hostname);
+  const webOrigins = normalizeWebOrigins(
+    [...(opts.webOrigins ?? []), ...(opts.accountAuth?.webOrigins ?? [])],
+    { allowLoopbackHttp },
+  );
+  const corsEnabled = webOrigins.length > 0;
+  const allowedCorsOrigins = new Set<string>([
+    ...webOrigins,
+    ...(opts.accountAuth ? [opts.accountAuth.origin] : []),
+  ]);
+  const allowedWsOrigins = new Set<string>([
+    ...allowedCorsOrigins,
+    ...(opts.origin ? [opts.origin.replace(/^ws/, "http")] : []),
+  ]);
   const deletionFixture = pendingDeletionFixture === "loopback-fixture";
   if (deletionFixture && (opts.hostname !== "127.0.0.1" || opts.accountAuth || opts.origin)) {
     throw new Error("Thread deletion fixtures require a loopback server without production authentication");
@@ -1603,8 +1637,12 @@ export function serveRelay(
     });
   }
 
-  const createAccounts = () => opts.accountAuth ? relayAccounts(store, opts.accountAuth, {
+  const createAccounts = () => opts.accountAuth ? relayAccounts(store, {
+    ...opts.accountAuth,
+    ...(webOrigins.length > 0 && { webOrigins }),
+  }, {
     listOf, now,
+    ...(opts.webPushPublicKey && { webPushPublicKey: opts.webPushPublicKey }),
     withAccount: (account, fn) => runWrite(`acc:${account}`, fn),
     recovery: {
       configured: () => rotation.configured,
@@ -1676,7 +1714,7 @@ export function serveRelay(
     if (opts.pushGateway) {
       push = new RelayPush(store, opts.pushGateway, now, withPushAccount, work => {
         void trackWrite(work).catch(() => { stats.handler_errors_total++; });
-      }, opts.pushFcm);
+      }, opts.pushFcm, webPushEnabled, opts.allowLoopbackWebPush);
       await push.ready;
     }
   }
@@ -1706,7 +1744,15 @@ export function serveRelay(
     }
     const direct = opts.relayTransport;
     send(ws, { v: 0, t: "welcome", device, online: [...online], ...(mode === "device" && {
-      metaResume: true, metaReject: true, ...(push && { push: true, ...(opts.pushFcm && { pushFcm: true }) }),
+      metaResume: true, metaReject: true,
+      ...(push && {
+        push: true,
+        ...(opts.pushFcm && { pushFcm: true }),
+        ...(webPushEnabled && {
+          pushWeb: true,
+          ...(opts.webPushPublicKey && { webPushPublicKey: opts.webPushPublicKey }),
+        }),
+      }),
       ...(blobs && { metaCompact: true }),
       ...(account && threadDeletion(account) && { threadDelete: true }),
       ...(direct && { relayTransport: true, relayOrigin: direct.origin, minRelayTransportVersion: 1 }),
@@ -1970,7 +2016,7 @@ export function serveRelay(
       if (JSON.stringify(msg) !== text) return invalid("invalid");
       return withPushAccount(account, async state => {
         if (!canRead(ws)) return;
-        if ((msg.t === "push_register" || msg.t === "push_register_fcm") && ws.data.pushWriterSuperseded) {
+        if ((msg.t === "push_register" || msg.t === "push_register_fcm" || msg.t === "push_register_web") && ws.data.pushWriterSuperseded) {
           return invalid("stale_push_key");
         }
         const reply = await activePush.handle(device, state, msg);
@@ -2055,60 +2101,14 @@ export function serveRelay(
         const forwarded = opts.pairIpHeader ? req.headers.get(opts.pairIpHeader) : null;
         return forwarded && isIP(forwarded) ? forwarded : srv.requestIP(req)?.address ?? "";
       };
-      if (blobs && url.pathname.startsWith(BLOB_UPLOAD_PATH)) {
-        if (!accepting) return unavailable();
-        return trackWrite(blobs.upload(req));
-      }
-      if (blobs && url.pathname === BETTER_UPLOAD_PATH) {
-        if (!accepting) return unavailable();
-        return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
-      }
-      if (blobs && url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
-        if (!accepting) return unavailable();
-        return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
-      }
-      if (blobs && url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
-        if (!accepting) return unavailable();
-        return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
-      }
-      if (url.pathname === "/health") return accepting ? new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
-        headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
-          ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
-          ...(opts.accountAuth.sendEmail && { [stagingEmailHeader]: "resend" }) },
-      } : undefined) : unavailable();
-      if (url.pathname === "/metrics") {
-        if (opts.metrics === false) return new Response(null, { status: 404 });
-        const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };
-        const body = Object.entries(metrics).map(([name, value]) => `bosun_relay_${name} ${value}\n`).join("");
-        return new Response(body, { headers: { "Content-Type": "text/plain; version=0.0.4", "Cache-Control": "no-store" } });
-      }
-      if (url.pathname === "/v0/join-announcements" && !accounts) {
-        return new Response(null, { status: 404 });
-      }
-      if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
-        if (closingStore) return unavailable();
-        return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(() => {
-          stats.handler_errors_total++;
-          return new Response("relay operation failed", { status: 500 });
-        });
-      }
-      if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
-          url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
-          url.pathname === "/v0/accounts/reset" ||
-          url.pathname.startsWith("/v0/auth/") ||
-          url.pathname === "/m/pair" ||
-          url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||
-          url.pathname === "/admin" || url.pathname.startsWith("/admin/") ||
-          url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
-          url.pathname === RECOVERY_ROTATE_PATH)) {
-        if (!accepting) return unavailable();
-        return accounts.fetch(req, url.pathname, clientIp()).catch(() => {
-          stats.handler_errors_total++;
-          return new Response("relay operation failed", { status: 500 });
-        });
-      }
       if (url.pathname === "/ws") {
         if (!accepting) return unavailable();
+        if (corsEnabled) {
+          const reqOrigin = req.headers.get("Origin");
+          if (reqOrigin !== null && !allowedWsOrigins.has(reqOrigin) && reqOrigin !== url.origin) {
+            return Response.json({ error: "forbidden" }, { status: 403, headers: { "Cache-Control": "no-store" } });
+          }
+        }
         if (connections.size >= maxConnections) {
           stats.connection_limit_total++;
           return unavailable();
@@ -2122,7 +2122,83 @@ export function serveRelay(
         if (srv.upgrade(req, { data })) return;
         return new Response("upgrade failed", { status: 400 });
       }
-      return new Response("bosun-relay\n");
+      const isAdminRoute = url.pathname === "/admin" || url.pathname.startsWith("/admin/");
+      const reqOrigin = req.headers.get("Origin");
+      if (corsEnabled && !isAdminRoute && req.method === "OPTIONS" && reqOrigin !== null) {
+        return corsPreflightResponse(reqOrigin, allowedCorsOrigins);
+      }
+      const routeHttp = (): Response | Promise<Response> => {
+        if (url.pathname === VAPID_PUBLIC_KEY_PATH) {
+          if (!accepting) return unavailable();
+          if (!opts.webPushPublicKey) {
+            return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+          }
+          if (req.method !== "GET") {
+            return Response.json(
+              { error: "method_not_allowed" },
+              { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } },
+            );
+          }
+          return Response.json({ publicKey: opts.webPushPublicKey }, { headers: { "Cache-Control": "no-store" } });
+        }
+        if (blobs && url.pathname.startsWith(BLOB_UPLOAD_PATH)) {
+          if (!accepting) return unavailable();
+          return trackWrite(blobs.upload(req));
+        }
+        if (blobs && url.pathname === BETTER_UPLOAD_PATH) {
+          if (!accepting) return unavailable();
+          return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
+        }
+        if (blobs && url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
+          if (!accepting) return unavailable();
+          return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
+        }
+        if (blobs && url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
+          if (!accepting) return unavailable();
+          return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
+        }
+        if (url.pathname === "/health") return accepting ? new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
+          headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
+            ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
+            ...(opts.accountAuth.sendEmail && { [stagingEmailHeader]: "resend" }) },
+        } : undefined) : unavailable();
+        if (url.pathname === "/metrics") {
+          if (opts.metrics === false) return new Response(null, { status: 404 });
+          const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };
+          const body = Object.entries(metrics).map(([name, value]) => `bosun_relay_${name} ${value}\n`).join("");
+          return new Response(body, { headers: { "Content-Type": "text/plain; version=0.0.4", "Cache-Control": "no-store" } });
+        }
+        if (url.pathname === "/v0/join-announcements" && !accounts) {
+          return new Response(null, { status: 404 });
+        }
+        if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
+          if (closingStore) return unavailable();
+          return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(() => {
+            stats.handler_errors_total++;
+            return new Response("relay operation failed", { status: 500 });
+          });
+        }
+        if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
+            url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
+            url.pathname.startsWith("/v0/auth/") ||
+            url.pathname === "/m/pair" ||
+            url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/") ||
+            url.pathname === "/admin" || url.pathname.startsWith("/admin/") ||
+            url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
+            url.pathname === RECOVERY_ROTATE_PATH)) {
+          if (!accepting) return unavailable();
+          return accounts.fetch(req, url.pathname, clientIp()).catch(() => {
+            stats.handler_errors_total++;
+            return new Response("relay operation failed", { status: 500 });
+          });
+        }
+        return new Response("bosun-relay\n");
+      };
+      const result = routeHttp();
+      if (!corsEnabled || isAdminRoute) return result;
+      return result instanceof Promise
+        ? result.then(response => applyCorsHeaders(response, reqOrigin, allowedCorsOrigins))
+        : applyCorsHeaders(result, reqOrigin, allowedCorsOrigins);
     },
     websocket: {
       idleTimeout: 960, // Native fallback; the relay's timers send an explicit close much sooner.

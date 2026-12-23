@@ -85,13 +85,13 @@ pub enum PermissionMode {
 
 impl PermissionMode {
     /// Numeric privilege rank for enforcing `task_approval_cap`.
+    /// Canonical ordering: `ReadOnly (0) < ApprovalRequired (1) < AutoEdit/Auto (2) < FullAccess (3)`.
     pub const fn rank(self) -> u8 {
         match self {
             PermissionMode::ReadOnly => 0,
             PermissionMode::ApprovalRequired => 1,
-            PermissionMode::AutoEdit => 2,
-            PermissionMode::Auto => 3,
-            PermissionMode::FullAccess => 4,
+            PermissionMode::AutoEdit | PermissionMode::Auto => 2,
+            PermissionMode::FullAccess => 3,
         }
     }
 
@@ -654,7 +654,12 @@ pub struct TaskSpawnRequest {
     pub prompt: String,
     #[serde(default)]
     pub peers: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub created_at: i64,
+    /// Optional absolute expiry timestamp (epoch ms). Expired spawns must never execute.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_after_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

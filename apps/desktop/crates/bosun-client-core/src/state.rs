@@ -1,0 +1,728 @@
+//! GPUI-friendly, cloneable view-model state types rendered directly by `bosun-desktop`.
+
+use bosun_protocol::{ArtifactKind, PermissionMode, RuntimeId, WorkStatus, WorkspaceMode};
+use serde::{Deserialize, Serialize};
+
+use crate::editor::EditorId;
+
+/// Account / session authentication state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AuthState {
+    SignedOut,
+    LocalOnly,
+    SignedIn {
+        account_id: String,
+        device_id: String,
+        email: String,
+    },
+}
+
+/// Live relay / backend transport state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ConnectionState {
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting { attempt: u32, next_retry_ms: u64 },
+    Demo,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageChartStyle {
+    Swimlanes,
+    Stacked,
+    CumulativeMatrix,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOptionView {
+    pub id: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub context_window: Option<u64>,
+    pub supports_effort: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_effort: Option<String>,
+    #[serde(default)]
+    pub fast_output: bool,
+    pub is_default: bool,
+}
+
+/// Runtime availability and health on a specific Bosun machine.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RuntimeStatusView {
+    pub id: RuntimeId,
+    pub display_name: String,
+    pub installed: bool,
+    pub enabled: bool,
+    pub logged_in: bool,
+    pub healthy: bool,
+    pub version: Option<String>,
+    pub status_detail: Option<String>,
+    pub default_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_cap: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_fraction: Option<f64>,
+    #[serde(default)]
+    pub limited: bool,
+    pub models: Vec<ModelOptionView>,
+}
+
+impl RuntimeStatusView {
+    /// Bosun iron rule: only `installed && enabled && logged_in && healthy` runtimes may appear
+    /// in new-thread pickers, model selectors, or status bars.
+    pub fn is_visible(&self) -> bool {
+        self.installed && self.enabled && self.logged_in && self.healthy
+    }
+}
+
+/// Enforces the Bosun runtime visibility rule (`installed && enabled && logged_in && healthy`).
+pub fn visible_runtimes(machine: &MachineView) -> Vec<&RuntimeStatusView> {
+    machine.runtimes.iter().filter(|rt| rt.is_visible()).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MachineView {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub online: bool,
+    pub is_local: bool,
+    pub active_runs: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_cap: Option<PermissionMode>,
+    pub runtimes: Vec<RuntimeStatusView>,
+    pub last_seen_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectView {
+    pub id: String,
+    pub machine_id: String,
+    pub name: String,
+    pub path: String,
+    pub branch: Option<String>,
+    pub is_git: bool,
+    pub thread_count: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingKind {
+    Approval,
+    Question,
+    PlanReview,
+    Secret,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadBadge {
+    Running,
+    Waiting(WaitingKind),
+    Unread,
+    Done,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadSummaryView {
+    pub id: String,
+    pub title: String,
+    pub machine_id: String,
+    pub machine_name: String,
+    pub project_id: Option<String>,
+    pub project_name: Option<String>,
+    pub runtime: RuntimeId,
+    #[serde(default)]
+    pub runtime_epoch: u64,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub fast: bool,
+    pub permission_mode: PermissionMode,
+    pub workspace_mode: WorkspaceMode,
+    pub branch: Option<String>,
+    pub work_status: WorkStatus,
+    pub badge: ThreadBadge,
+    pub unread_count: u32,
+    pub pending_attention_count: u32,
+    pub pinned: bool,
+    pub archived: bool,
+    pub preview: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    AllowOnce,
+    AllowForSession,
+    Deny,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalStatus {
+    Pending,
+    ApprovedOnce,
+    ApprovedSession,
+    Denied,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanDecisionForkView {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanDecision {
+    Approve,
+    RequestChanges,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanReviewStatus {
+    Pending,
+    Approved,
+    ChangesRequested,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretRequestStatus {
+    Pending,
+    Submitted,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuestionOption {
+    pub id: String,
+    pub label: String,
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtaskStatus {
+    Queued,
+    Running,
+    WaitingInput,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingAttachment {
+    pub id: String,
+    pub filename: String,
+    pub mime_type: String,
+    pub byte_len: usize,
+    pub preview: Option<String>,
+    /// Optional raw bytes (kept in memory until encrypted upload/dispatch; omitted from logs).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<Vec<u8>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueuedMessageView {
+    pub id: String,
+    pub text: String,
+    pub attachment_count: usize,
+    pub queued_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TimelineItemView {
+    UserMessage {
+        id: String,
+        text: String,
+        attachments: Vec<String>,
+        ts_ms: i64,
+    },
+    AssistantMessage {
+        id: String,
+        markdown: String,
+        streaming: bool,
+        #[serde(default)]
+        interrupted: bool,
+        model: Option<String>,
+        ts_ms: i64,
+    },
+    Reasoning {
+        id: String,
+        summary: String,
+        text: String,
+        duration_ms: Option<u64>,
+        streaming: bool,
+        ts_ms: i64,
+    },
+    ToolCall {
+        id: String,
+        tool: String,
+        title: String,
+        command: Option<String>,
+        output: Option<String>,
+        status: String,
+        duration_ms: Option<u64>,
+        ts_ms: i64,
+    },
+    FileEdit {
+        id: String,
+        path: String,
+        summary: String,
+        diff: String,
+        additions: u32,
+        deletions: u32,
+        ts_ms: i64,
+    },
+    ApprovalRequest {
+        id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        tool: String,
+        title: String,
+        command: Option<String>,
+        reason: Option<String>,
+        status: ApprovalStatus,
+        decision_id: Option<String>,
+        ts_ms: i64,
+    },
+    QuestionCard {
+        id: String,
+        request_id: String,
+        prompt: String,
+        multi_select: bool,
+        options: Vec<QuestionOption>,
+        selected: Vec<String>,
+        freeform_answer: Option<String>,
+        answered: bool,
+        ts_ms: i64,
+    },
+    PlanReview {
+        id: String,
+        request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        plan_hash: Option<String>,
+        title: String,
+        markdown: String,
+        #[serde(default)]
+        steps: Vec<String>,
+        #[serde(default)]
+        allowed_modes: Vec<PermissionMode>,
+        #[serde(default)]
+        decisions: Vec<PlanDecisionForkView>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_mode: Option<PermissionMode>,
+        #[serde(default)]
+        continuous_auto_run: bool,
+        status: PlanReviewStatus,
+        feedback: Option<String>,
+        ts_ms: i64,
+    },
+    SecretRequest {
+        id: String,
+        request_id: String,
+        env_name: String,
+        description: String,
+        status: SecretRequestStatus,
+        ts_ms: i64,
+    },
+    SubtaskCard {
+        id: String,
+        subtask_id: String,
+        title: String,
+        status: SubtaskStatus,
+        summary: String,
+        ts_ms: i64,
+    },
+    SubagentCard {
+        id: String,
+        agent_name: String,
+        role: String,
+        status: String,
+        summary: String,
+        ts_ms: i64,
+    },
+    ArtifactCard {
+        id: String,
+        artifact_id: String,
+        title: String,
+        artifact_kind: ArtifactKind,
+        entry: Option<String>,
+        byte_len: u64,
+        preview_url: Option<String>,
+        ts_ms: i64,
+    },
+    Notice {
+        id: String,
+        tone: NoticeTone,
+        text: String,
+        ts_ms: i64,
+    },
+}
+
+impl TimelineItemView {
+    pub fn id(&self) -> &str {
+        match self {
+            Self::UserMessage { id, .. }
+            | Self::AssistantMessage { id, .. }
+            | Self::Reasoning { id, .. }
+            | Self::ToolCall { id, .. }
+            | Self::FileEdit { id, .. }
+            | Self::ApprovalRequest { id, .. }
+            | Self::QuestionCard { id, .. }
+            | Self::PlanReview { id, .. }
+            | Self::SecretRequest { id, .. }
+            | Self::SubtaskCard { id, .. }
+            | Self::SubagentCard { id, .. }
+            | Self::ArtifactCard { id, .. }
+            | Self::Notice { id, .. } => id,
+        }
+    }
+
+    pub fn searchable_text(&self) -> String {
+        match self {
+            Self::UserMessage { text, .. } => text.clone(),
+            Self::AssistantMessage { markdown, .. } => markdown.clone(),
+            Self::Reasoning { summary, text, .. } => format!("{summary} {text}"),
+            Self::ToolCall {
+                tool,
+                title,
+                command,
+                output,
+                ..
+            } => format!(
+                "{tool} {title} {} {}",
+                command.as_deref().unwrap_or(""),
+                output.as_deref().unwrap_or("")
+            ),
+            Self::FileEdit {
+                path,
+                summary,
+                diff,
+                ..
+            } => format!("{path} {summary} {diff}"),
+            Self::ApprovalRequest {
+                tool,
+                title,
+                command,
+                reason,
+                ..
+            } => format!(
+                "{tool} {title} {} {}",
+                command.as_deref().unwrap_or(""),
+                reason.as_deref().unwrap_or("")
+            ),
+            Self::QuestionCard { prompt, .. } => prompt.clone(),
+            Self::PlanReview {
+                title, markdown, ..
+            } => format!("{title} {markdown}"),
+            // Note: SecretRequest NEVER stores secret plaintext — only env_name + description.
+            Self::SecretRequest {
+                env_name,
+                description,
+                ..
+            } => format!("{env_name} {description}"),
+            Self::SubtaskCard { title, summary, .. } => format!("{title} {summary}"),
+            Self::SubagentCard {
+                agent_name,
+                role,
+                summary,
+                ..
+            } => format!("{agent_name} {role} {summary}"),
+            Self::ArtifactCard { title, .. } => title.clone(),
+            Self::Notice { text, .. } => text.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadDetailView {
+    pub summary: ThreadSummaryView,
+    pub timeline: Vec<TimelineItemView>,
+    pub streaming_text: Option<String>,
+    pub streaming_reasoning: Option<String>,
+    pub is_running: bool,
+    pub queued_messages: Vec<QueuedMessageView>,
+    pub context_used_tokens: u64,
+    pub context_limit_tokens: u64,
+    pub changed_files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    Approval,
+    Question,
+    PlanReview,
+    Secret,
+    SubtaskInput,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttentionItem {
+    pub id: String,
+    pub request_id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    pub machine_name: String,
+    pub kind: AttentionKind,
+    pub title: String,
+    pub subtitle: String,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SubtaskView {
+    pub id: String,
+    pub thread_id: String,
+    pub thread_title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_thread_id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub machine_id: String,
+    #[serde(default)]
+    pub machine_name: String,
+    #[serde(default = "default_true")]
+    pub machine_online: bool,
+    pub runtime: RuntimeId,
+    pub status: SubtaskStatus,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub current_action: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub progress_completed: u32,
+    #[serde(default)]
+    pub progress_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocking_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_summary: Option<String>,
+    #[serde(default = "default_one")]
+    pub attempt: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_action_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub can_retry: bool,
+    pub latest_output: String,
+    pub updated_at_ms: i64,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_one() -> u32 {
+    1
+}
+
+/// Live quota bar (e.g., 5h rolling window or 7d weekly allowance).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaBarView {
+    pub id: String,
+    pub runtime: RuntimeId,
+    pub label: String,
+    /// Remaining fraction in `0.0..=1.0`.
+    pub remaining_fraction: f64,
+    /// Used fraction in `0.0..=1.0`.
+    pub used_fraction: f64,
+    /// `true` when remaining capacity is <= 15% (triggers Bosun warm low-quota warning).
+    pub low_remaining_warning: bool,
+    pub resets_in_label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageDayPoint {
+    pub date: String,
+    pub claude_tokens: u64,
+    pub codex_tokens: u64,
+    pub agy_tokens: u64,
+    pub claude_cost_usd: f64,
+    pub codex_cost_usd: f64,
+    pub agy_cost_usd: f64,
+}
+
+impl UsageDayPoint {
+    pub fn total_tokens(&self) -> u64 {
+        self.claude_tokens
+            .saturating_add(self.codex_tokens)
+            .saturating_add(self.agy_tokens)
+    }
+
+    pub fn total_cost_usd(&self) -> f64 {
+        self.claude_cost_usd + self.codex_cost_usd + self.agy_cost_usd
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageRuntimeBreakdown {
+    pub runtime: RuntimeId,
+    pub label: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub total_tokens: u64,
+    pub cost_usd: f64,
+    pub session_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageSnapshotView {
+    pub window_label: String,
+    pub total_tokens: u64,
+    pub total_cost_usd: f64,
+    pub active_sessions: u32,
+    pub daily: Vec<UsageDayPoint>,
+    pub by_runtime: Vec<UsageRuntimeBreakdown>,
+    pub quotas: Vec<QuotaBarView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsView {
+    pub relay_url: String,
+    pub account_url: String,
+    pub keep_awake_when_running: bool,
+    pub preferred_editor: Option<EditorId>,
+    pub installed_editors: Vec<EditorId>,
+    pub local_daemon_running: bool,
+    pub default_workspace_mode: WorkspaceMode,
+    pub default_permission_mode: PermissionMode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToastMessage {
+    pub id: String,
+    pub tone: NoticeTone,
+    pub title: String,
+    pub detail: Option<String>,
+    pub created_at_ms: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchHit {
+    pub thread_id: String,
+    pub thread_title: String,
+    pub item_id: String,
+    pub snippet: String,
+    pub ts_ms: i64,
+}
+
+/// Top-level immutable snapshot of the Bosun Desktop client state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppState {
+    pub auth_state: AuthState,
+    pub connection_state: ConnectionState,
+    pub onboarding_completed: bool,
+    pub theme_mode: ThemeMode,
+    pub usage_chart_style: UsageChartStyle,
+    pub machines: Vec<MachineView>,
+    pub projects: Vec<ProjectView>,
+    pub threads: Vec<ThreadSummaryView>,
+    pub attention: Vec<AttentionItem>,
+    pub selected_thread_id: Option<String>,
+    pub active_thread: Option<ThreadDetailView>,
+    pub subtasks: Vec<SubtaskView>,
+    pub usage: UsageSnapshotView,
+    pub settings: SettingsView,
+    pub toasts: Vec<ToastMessage>,
+}
+
+impl AppState {
+    pub fn visible_runtimes_for_machine(&self, machine_id: &str) -> Vec<&RuntimeStatusView> {
+        self.machines
+            .iter()
+            .find(|m| m.id == machine_id)
+            .map(visible_runtimes)
+            .unwrap_or_default()
+    }
+
+    pub fn pending_approval_ids_in_active_thread(&self) -> Vec<String> {
+        self.active_thread
+            .as_ref()
+            .map(|detail| {
+                detail
+                    .timeline
+                    .iter()
+                    .filter_map(|item| match item {
+                        TimelineItemView::ApprovalRequest {
+                            request_id,
+                            status: ApprovalStatus::Pending,
+                            ..
+                        } => Some(request_id.clone()),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}

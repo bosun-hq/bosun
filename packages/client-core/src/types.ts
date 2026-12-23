@@ -1,0 +1,621 @@
+import type { RuntimeSummary } from "@bosun/identity";
+import type { PermissionMode, WorkspaceCleanupAfter } from "@bosun/protocol";
+
+export type { PermissionMode, RuntimeSummary, WorkspaceCleanupAfter };
+
+export type MachineId = string;
+export type ThreadId = string;
+export type RuntimeId = RuntimeSummary["id"];
+
+export type RuntimeLabel =
+  | "Claude Code"
+  | "Codex"
+  | "Antigravity"
+  | "DSH"
+  | "Cursor"
+  | "OpenCode"
+  | "Grok"
+  | "Kiro"
+  | "Pi"
+  | "Muse Code"
+  | "fx";
+
+export type ConnectionState =
+  | "connected"
+  | "connecting"
+  | "reconnecting"
+  | "offline"
+  | "needs_recovery";
+
+export type WorkspaceMode = "worktree" | "main" | "scratch";
+
+export type UsageRange = "24h" | "7d" | "30d";
+export type UsageChartStyle = "swimlanes" | "stacked" | "cumulative_matrix";
+export type UsageMetric = "cost" | "tokens";
+export type UsageViewTab = UsageMetric | "limits";
+export type ThemePreference = "light" | "dark" | "system";
+export type SendKeyPreference = "enter" | "mod_enter";
+
+export interface ProjectInfo {
+  id: string;
+  name: string;
+  path: string;
+  branch?: string;
+  dirty?: boolean;
+}
+
+export interface Machine {
+  id: MachineId;
+  name: string;
+  os: "macOS" | "Linux";
+  online: boolean;
+  lastSeen: string;
+  lastSeenAt?: number;
+  permissionCap?: PermissionMode;
+  permissionCaps?: Partial<Record<RuntimeId, PermissionMode>>;
+  runtimes: RuntimeSummary[];
+  disabledRuntimes?: RuntimeId[];
+  blockedRuntimes?: RuntimeId[];
+  projects: ProjectInfo[];
+  workspaceCleanup?: WorkspaceCleanupAfter;
+  supportsWorktree?: boolean;
+  supportsScratch?: boolean;
+}
+
+export interface ModelOption {
+  id: string;
+  name: string;
+  description?: string;
+  efforts?: { id: string; label: string }[];
+  defaultEffort?: string;
+  fastOutput?: boolean;
+}
+
+export interface ModelChoice {
+  runtime: RuntimeLabel;
+  runtimeId: RuntimeId;
+  model?: string;
+  effort?: string;
+  fast?: boolean;
+}
+
+export interface ModelCatalog {
+  runtimeId: RuntimeId;
+  runtime: RuntimeLabel;
+  shortLabel: string;
+  version?: string;
+  experimental?: boolean;
+  models: ModelOption[];
+  defaultModel?: string;
+  remainingPct?: number | null;
+  limited?: boolean;
+}
+
+export type ThreadBadge = "waiting_approval" | "running" | "new_result" | null;
+export type WaitingKind = "approval" | "question" | "plan" | "secret";
+
+export interface ThreadLocation {
+  machineId: MachineId;
+  machineName: string;
+  runtimeId: RuntimeId;
+  runtime: RuntimeLabel;
+  project: string;
+  projectId?: string;
+  path: string;
+  branch: string;
+  workspaceMode: WorkspaceMode;
+  model: string;
+  effort?: string;
+  fast?: boolean;
+  permissionMode: PermissionMode;
+}
+
+export interface ThreadSummary {
+  id: ThreadId;
+  title: string;
+  location: ThreadLocation;
+  runtimeEpoch?: number;
+  updatedAt: number;
+  badge: ThreadBadge;
+  unread: number;
+  messageCount: number;
+  waiting: WaitingKind[];
+  archived?: boolean;
+  pinned?: boolean;
+  running: boolean;
+  lastPreview?: string;
+}
+
+export interface AttachmentMeta {
+  id: string;
+  name: string;
+  bytes: number;
+  kind: "image" | "file";
+  mime: string;
+  previewUrl?: string;
+  pastedText?: boolean;
+  textContent?: string;
+}
+
+export interface PendingAttachment extends AttachmentMeta {
+  status: "pending" | "uploading" | "encrypted" | "failed";
+  progress?: number;
+  error?: string;
+  blob?: Blob;
+}
+
+export interface DiffLine {
+  type: "context" | "add" | "del" | "hunk";
+  oldLine?: number;
+  newLine?: number;
+  text: string;
+}
+
+export interface UnifiedFileDiff {
+  path: string;
+  kind: "add" | "update" | "delete";
+  added: number;
+  removed: number;
+  lines: DiffLine[];
+}
+
+export interface UserItem {
+  kind: "user";
+  id: string;
+  md: string;
+  ts: number;
+  steer?: boolean;
+  attachments?: AttachmentMeta[];
+  from?: string;
+}
+
+export interface AssistantItem {
+  kind: "assistant";
+  id: string;
+  md: string;
+  ts: number;
+  streaming: boolean;
+  interrupted?: boolean;
+  run?: string;
+}
+
+export interface ReasoningItem {
+  kind: "reasoning";
+  id: string;
+  summary: string;
+  text: string;
+  durationMs: number;
+  ts: number;
+}
+
+export type ToolStepKind = "read" | "search" | "shell" | "edit" | "web" | "mcp" | "other";
+
+export interface ToolStep {
+  id: string;
+  kind: ToolStepKind;
+  status: "ok" | "failed" | "running" | "interrupted";
+  title: string;
+  code?: string;
+  duration: string;
+  exitCode?: number;
+  output?: string;
+  diff?: UnifiedFileDiff;
+}
+
+export interface ToolRunItem {
+  kind: "tool_run";
+  id: string;
+  summary: string;
+  steps: ToolStep[];
+  ts: number;
+}
+
+export type ApprovalType = "command" | "file_change" | "network" | "tool";
+export type ApprovalState = "pending" | "approved" | "declined" | "cancelled";
+export type ApprovalDecision = "approve_once" | "approve_session" | "decline";
+
+export interface ApprovalReceipt {
+  decision: ApprovalDecision;
+  by: string;
+  at: number;
+  signaturePreview: string;
+  feedback?: string;
+}
+
+export interface ApprovalScopeTarget {
+  machine: string;
+  local: boolean;
+  sameWorkspace?: boolean;
+  trustedAutoAccept: boolean;
+  project: string;
+  runtime: string;
+  mode: PermissionMode;
+  cap?: PermissionMode;
+  workspace?: string;
+}
+
+export interface ApprovalScopeSummary {
+  taskCount: number;
+  callerMode: PermissionMode;
+  reasons: string[];
+  impact: string;
+  targets: ApprovalScopeTarget[];
+}
+
+export interface ApprovalItem {
+  kind: "approval";
+  id: string;
+  requestId: string;
+  bindDigest: string;
+  type: ApprovalType;
+  who: string;
+  cwd: string;
+  command: string;
+  reason: string;
+  state: ApprovalState;
+  onceOnly?: boolean;
+  mediated?: boolean;
+  scopeSummary?: ApprovalScopeSummary;
+  diffs?: UnifiedFileDiff[];
+  hosts?: string[];
+  tool?: {
+    server: string;
+    name: string;
+    writes: boolean;
+    args: [string, string][];
+  };
+  receipt?: ApprovalReceipt;
+  ts: number;
+}
+
+export interface QuestionOption {
+  label: string;
+  description?: string;
+  recommended?: boolean;
+}
+
+export interface QuestionPrompt {
+  id: string;
+  header: string;
+  prompt: string;
+  multiSelect: boolean;
+  allowOther: boolean;
+  options: QuestionOption[];
+}
+
+export type QuestionAnswer = Record<string, { selected: string[]; other: string | null }>;
+
+export interface QuestionItem {
+  kind: "question";
+  id: string;
+  requestId?: string;
+  bindDigest?: string;
+  machine: string;
+  runtime: RuntimeLabel;
+  questions: QuestionPrompt[];
+  state: "waiting" | "answered" | "skipped";
+  answer?: QuestionAnswer;
+  resolution?: string;
+  ts: number;
+}
+
+export interface PlanDecisionFork {
+  id: string;
+  question: string;
+  options: string[];
+  recommended?: string;
+  chosen?: string;
+}
+
+export interface PlanReviewItem {
+  kind: "plan_review";
+  id: string;
+  requestId?: string;
+  bindDigest?: string;
+  planHash?: string;
+  machine: string;
+  runtime: RuntimeLabel;
+  title: string;
+  steps: string[];
+  /** Optional decision forks shown only when genuine human input is needed (Magi-style). */
+  decisions?: PlanDecisionFork[];
+  /** Per-step runtime status once confirmed for continuous execution. */
+  stepStates?: ("pending" | "running" | "done")[];
+  /** True once confirmed: executes continuously within authorized mode ceiling without per-step prompts. */
+  continuousAutoRun?: boolean;
+  /** Modes allowed up to the thread's permission ceiling (strictest first). */
+  allowedModes: PermissionMode[];
+  currentMode: PermissionMode;
+  state: "waiting" | "approved" | "declined" | "cancelled";
+  chosenMode?: PermissionMode;
+  feedback?: string;
+  resolution?: string;
+  ts: number;
+}
+
+export type SecretDelivery = "use" | "runtime_login" | "file";
+
+export interface SecretItem {
+  kind: "secret";
+  id: string;
+  machine: string;
+  runtime: RuntimeLabel;
+  label: string;
+  reason: string;
+  url?: string;
+  consumer: { kind: "http"; host: string } | null;
+  login: { runtime: string } | null;
+  ttlHours: number;
+  state: "waiting" | "saved" | "declined" | "deleted";
+  deliveredMode?: SecretDelivery;
+  resolution?: string;
+  ts: number;
+}
+
+export type SubtaskState =
+  | "waiting_approval"
+  | "waiting_input"
+  | "queued"
+  | "running"
+  | "done"
+  | "failed"
+  | "cancelled"
+  | "paused";
+
+export type SubtaskPhase =
+  | "planning"
+  | "building"
+  | "testing"
+  | "reviewing"
+  | "blocked"
+  | "done"
+  | "failed"
+  | "cancelled";
+
+export interface SubtaskItem {
+  kind: "subtask";
+  id: string;
+  parentThreadId: ThreadId;
+  parentThreadTitle: string;
+  childThreadId?: ThreadId;
+  title: string;
+  machineId?: MachineId;
+  machine: string;
+  machineOnline?: boolean;
+  runtime: RuntimeLabel;
+  permissionMode?: PermissionMode;
+  state: SubtaskState;
+  phase?: SubtaskPhase;
+  currentAction?: string;
+  dependsOn?: string[];
+  progress?: { completed: number; total: number };
+  blockingReason?: string;
+  errorDetail?: string;
+  resultSummary?: string;
+  attempt?: number;
+  attemptId?: string;
+  retryActionDigest?: string;
+  canRetry?: boolean;
+  summary: string;
+  pendingPrompt?: string;
+  updatedAt: number;
+  ts: number;
+}
+
+export interface ArtifactItem {
+  kind: "artifact";
+  id: string;
+  title: string;
+  artifactKind: "html" | "site" | "markdown" | "image";
+  version: number;
+  bytes: number;
+  mime: string;
+  state: "active" | "deleted";
+  previewHtml?: string;
+  previewText?: string;
+  ts: number;
+}
+
+export interface NoticeItem {
+  kind: "notice";
+  id: string;
+  tone: "danger" | "warning" | "info" | "neutral";
+  title: string;
+  body: string;
+  quiet?: boolean;
+  ts: number;
+}
+
+export type TimelineItem =
+  | UserItem
+  | AssistantItem
+  | ReasoningItem
+  | ToolRunItem
+  | ApprovalItem
+  | QuestionItem
+  | PlanReviewItem
+  | SecretItem
+  | SubtaskItem
+  | ArtifactItem
+  | NoticeItem;
+
+export interface QueuedMessage {
+  id: string;
+  text: string;
+  attachments?: AttachmentMeta[];
+  createdAt: number;
+  replyToSubtaskId?: string;
+}
+
+export interface ThreadSnapshot {
+  summary: ThreadSummary;
+  items: TimelineItem[];
+  queued: QueuedMessage[];
+  contextUsedTokens?: number;
+  contextLimitTokens?: number;
+  changedFiles?: string[];
+  fileDiffs?: UnifiedFileDiff[];
+}
+
+export interface AttentionItem {
+  id: string;
+  threadId: ThreadId;
+  threadTitle: string;
+  machineId: MachineId;
+  machineName: string;
+  runtime: RuntimeLabel;
+  kind: WaitingKind;
+  itemId: string;
+  title: string;
+  subtitle: string;
+  ts: number;
+}
+
+export interface UsageBucket {
+  key: string;
+  label: string;
+  byRuntimeCost: Partial<Record<RuntimeLabel, number>>;
+  byRuntimeTokens: Partial<Record<RuntimeLabel, number>>;
+}
+
+export interface UsageModelRow {
+  model: string;
+  runtime: RuntimeLabel;
+  costUsd: number;
+  tokens: number;
+  shareCost: number;
+  shareTokens: number;
+}
+
+export interface UsageTokenSplit {
+  cacheRead: number;
+  cacheWrite: number;
+  output: number;
+  uncachedInput: number;
+  cacheSavingsUsd: number;
+}
+
+export interface QuotaLimitItem {
+  id: string;
+  machineId: MachineId;
+  machineName: string;
+  runtimeId: RuntimeId | "custom";
+  runtime: string;
+  windowLabel: string;
+  kind: "percent" | "tokens" | "balance";
+  /** For `percent`: 0..100 remaining. */
+  remainingPct?: number;
+  /** Uniform pace reference 0..100 (where expected remaining would be). */
+  pacePct?: number;
+  limited?: boolean;
+  resetAt?: number;
+  /** For `tokens`: raw numeric count (formatted via compactNumber). */
+  tokenCount?: number;
+  tokenPeriodLabel?: string;
+  /** For `balance`: USD balance (formatted via formatBalance). */
+  balanceUsd?: number;
+}
+
+export interface UsageSnapshot {
+  range: UsageRange;
+  sessions: number;
+  activeRuntimes: RuntimeLabel[];
+  totalCostUsd: number;
+  totalTokens: number;
+  tokenSplit: UsageTokenSplit;
+  buckets: UsageBucket[];
+  models: UsageModelRow[];
+  limits: QuotaLimitItem[];
+}
+
+export interface DeviceRosterItem {
+  device: string;
+  name: string;
+  role: "client" | "machine";
+  platform: string;
+  addedAt: number;
+  revokedAt?: number;
+  current: boolean;
+  online?: boolean;
+  securityCode: string[];
+}
+
+export interface CreateThreadInput {
+  machineId: MachineId;
+  projectId?: string;
+  workspaceMode: WorkspaceMode;
+  runtimeId: RuntimeId;
+  model?: string;
+  effort?: string;
+  fast?: boolean;
+  permissionMode: PermissionMode;
+  text: string;
+  attachments?: PendingAttachment[];
+}
+
+export type DataEvent =
+  | { type: "connection"; state: ConnectionState }
+  | { type: "machines" }
+  | { type: "threads" }
+  | { type: "thread"; threadId: ThreadId }
+  | { type: "subtasks" }
+  | { type: "usage" }
+  | { type: "devices" };
+
+export interface BosunDataSource {
+  readonly mode: "demo" | "live";
+  readonly accountId?: string | undefined;
+  readonly relayUrl?: string | undefined;
+  readonly deviceId?: string | undefined;
+  connection(): ConnectionState;
+  machines(): Machine[];
+  threads(): ThreadSummary[];
+  thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  attentionItems(): AttentionItem[];
+  subtasks(): SubtaskItem[];
+  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
+  devices(): DeviceRosterItem[];
+  subscribe(listener: (event: DataEvent) => void): () => void;
+
+  sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
+  steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
+  queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
+  editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
+  removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;
+  interrupt(threadId: ThreadId): Promise<void>;
+
+  approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt>;
+  answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void>;
+  reviewPlan(
+    threadId: ThreadId,
+    itemId: string,
+    decision:
+      | { start: true; mode: PermissionMode; steps?: string[]; decisions?: Record<string, string> }
+      | { start: false; feedback: string },
+  ): Promise<void>;
+  provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void>;
+  declineSecret(threadId: ThreadId, itemId: string): Promise<void>;
+
+  replyToSubtask(subtaskId: string, text: string): Promise<void>;
+  approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void>;
+  cancelSubtask(subtaskId: string): Promise<void>;
+  retrySubtask?(subtaskId: string): Promise<void>;
+  openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
+
+  createThread(input: CreateThreadInput): Promise<ThreadId>;
+  setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;
+  setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void>;
+  markThreadRead?(threadId: ThreadId): Promise<void>;
+  setThreadPinned?(threadId: ThreadId, pinned: boolean): Promise<void>;
+  setThreadArchived?(threadId: ThreadId, archived: boolean): Promise<void>;
+  setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
+  refreshUsage(): Promise<void>;
+  registerWebPush?(subscription: WebPushRegistrationPayload | null): Promise<boolean>;
+  close?(): void;
+}
+
+export interface WebPushRegistrationPayload {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}

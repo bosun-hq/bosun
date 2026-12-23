@@ -1,0 +1,67 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/bosun-crypto",
+    "crates/bosun-protocol",
+    "crates/bosun-client-core",
+    "crates/bosun-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+rust-version = "1.97"
+
+[workspace.dependencies]
+bosun-crypto = { path = "crates/bosun-crypto" }
+bosun-protocol = { path = "crates/bosun-protocol" }
+bosun-client-core = { path = "crates/bosun-client-core" }
+gpui = "=0.3.0"
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "wayland", "x11", "runtime_shaders"] }
+gpui-component = "1.1.0"
+gpui-kit-assets = "1.1.0"
+
+async-channel = "2.5"
+base64 = "0.22"
+blake2 = "0.10"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+crypto_box = { version = "0.9", features = ["seal", "salsa20"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+futures-util = { version = "0.3", features = ["sink"] }
+hex = "0.4"
+hkdf = "0.12"
+hmac = "0.12"
+libc = "0.2"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.37", features = ["bundled-sqlcipher", "functions"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-pki-types = "1"
+rustls-webpki = "0.103"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json_canonicalizer = "0.4"
+sha2 = "0.10"
+socket2 = "0.6"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "process", "io-util", "net", "signal"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+tracing = "0.1"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+zeroize = { version = "1", features = ["derive"] }
+
+# macOS keychain dependencies
+core-foundation = "0.10"
+security-framework = "3.7"
+security-framework-sys = "2.17"
+
+# Linux secret service dependencies
+secret-service = { version = "6.0", features = ["crypto-rust"] }
+zbus = { version = "6.5", default-features = false, features = ["proxy"] }
+zruntime = { version = "0.2", features = ["helper"] }

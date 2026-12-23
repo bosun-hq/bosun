@@ -1,0 +1,388 @@
+//! Native macOS `WKWebView` host attached full-bleed inside the GPUI `NSWindow`'s `contentView`.
+//!
+//! Bosun runs ONE shared Web UI (`apps/web`) inside the native macOS window without a secondary
+//! GPUI shell fallback or wrapper titlebar. This module explicitly references WebKit Objective-C
+//! class symbols (and ensures `WebKit.framework` is loaded via `dlopen`) so release linkers
+//! (`ld64`/`ld_prime` with `-dead_strip` / `-dead_strip_dylibs`) can never strip WebKit.
+
+use gpui::Window;
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::ffi::{CStr, c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    use gpui::Window;
+    use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
+    use objc2::{msg_send, sel};
+    use objc2_foundation::{NSPoint, NSRect, NSSize, NSString, NSURL, NSURLRequest};
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    // Hard symbol references into WebKit.framework so `-dead_strip_dylibs` / release LTO
+    // can never drop LC_LOAD_DYLIB for WebKit.framework.
+    #[link(name = "WebKit", kind = "framework")]
+    unsafe extern "C" {
+        #[link_name = "OBJC_CLASS_$_WKWebView"]
+        static OBJC_CLASS_WK_WEB_VIEW: c_void;
+        #[link_name = "OBJC_CLASS_$_WKWebViewConfiguration"]
+        static OBJC_CLASS_WK_WEB_VIEW_CONFIGURATION: c_void;
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flag: c_int) -> *mut c_void;
+    }
+
+    const RTLD_LAZY: c_int = 0x1;
+    const RTLD_GLOBAL: c_int = 0x8;
+    const NS_VIEW_WIDTH_SIZABLE: usize = 1 << 1;
+    const NS_VIEW_HEIGHT_SIZABLE: usize = 1 << 4;
+
+    /// Ensures `WebKit.framework` is linked and loaded at runtime.
+    pub fn ensure_webkit_loaded() -> bool {
+        unsafe {
+            // Read addresses of the hard-linked WebKit ObjC class symbols so the linker retains them.
+            let wk_view_sym = std::ptr::addr_of!(OBJC_CLASS_WK_WEB_VIEW);
+            let wk_cfg_sym = std::ptr::addr_of!(OBJC_CLASS_WK_WEB_VIEW_CONFIGURATION);
+            std::hint::black_box((wk_view_sym, wk_cfg_sym));
+
+            if AnyClass::get(c"WKWebView").is_none()
+                || AnyClass::get(c"WKWebViewConfiguration").is_none()
+            {
+                let path = c"/System/Library/Frameworks/WebKit.framework/WebKit";
+                let _ = dlopen(path.as_ptr(), RTLD_LAZY | RTLD_GLOBAL);
+            }
+        }
+        AnyClass::get(c"WKWebView").is_some()
+            && AnyClass::get(c"WKWebViewConfiguration").is_some()
+    }
+
+    fn bridge_delegate_class() -> &'static AnyClass {
+        static CLASS: OnceLock<&'static AnyClass> = OnceLock::new();
+        CLASS.get_or_init(|| {
+            let superclass = AnyClass::get(c"NSObject").expect("NSObject class available");
+            let mut builder = ClassBuilder::new(c"BosunWKBridgeDelegate", superclass)
+                .expect("BosunWKBridgeDelegate class name unique");
+            unsafe {
+                builder.add_method(
+                    sel!(userContentController:didReceiveScriptMessage:),
+                    on_script_message
+                        as extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject),
+                );
+                builder.add_method(
+                    sel!(webView:didFailNavigation:withError:),
+                    on_nav_failed
+                        as extern "C" fn(
+                            *mut AnyObject,
+                            Sel,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                        ),
+                );
+                builder.add_method(
+                    sel!(webView:didFailProvisionalNavigation:withError:),
+                    on_nav_failed
+                        as extern "C" fn(
+                            *mut AnyObject,
+                            Sel,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                            *mut AnyObject,
+                        ),
+                );
+            }
+            builder.register()
+        })
+    }
+
+    extern "C" fn on_script_message(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _controller: *mut AnyObject,
+        message: *mut AnyObject,
+    ) {
+        if message.is_null() {
+            return;
+        }
+        unsafe {
+            let body: *mut AnyObject = msg_send![message, body];
+            if body.is_null() {
+                return;
+            }
+            let ns_str_cls = AnyClass::get(c"NSString");
+            let is_str = ns_str_cls.is_some_and(|cls| {
+                let ok: Bool = msg_send![body, isKindOfClass: cls];
+                ok.as_bool()
+            });
+            if !is_str {
+                return;
+            }
+            let utf8: *const c_char = msg_send![body, UTF8String];
+            if utf8.is_null() {
+                return;
+            }
+            let action = CStr::from_ptr(utf8).to_string_lossy();
+            let webview: *mut AnyObject = msg_send![message, webView];
+            if webview.is_null() {
+                return;
+            }
+            let ns_window: *mut AnyObject = msg_send![webview, window];
+            if ns_window.is_null() {
+                return;
+            }
+            match action.as_ref() {
+                "startDrag" => {
+                    if let Some(app_cls) = AnyClass::get(c"NSApplication") {
+                        let shared_app: *mut AnyObject = msg_send![app_cls, sharedApplication];
+                        if !shared_app.is_null() {
+                            let current_event: *mut AnyObject = msg_send![shared_app, currentEvent];
+                            if !current_event.is_null() {
+                                let _: () =
+                                    msg_send![ns_window, performWindowDragWithEvent: current_event];
+                            }
+                        }
+                    }
+                }
+                "zoom" => {
+                    let nil: *mut AnyObject = std::ptr::null_mut();
+                    let _: () = msg_send![ns_window, performZoom: nil];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    extern "C" fn on_nav_failed(
+        _this: *mut AnyObject,
+        _cmd: Sel,
+        _webview: *mut AnyObject,
+        _navigation: *mut AnyObject,
+        error: *mut AnyObject,
+    ) {
+        if error.is_null() {
+            return;
+        }
+        unsafe {
+            let desc: *mut AnyObject = msg_send![error, localizedDescription];
+            if !desc.is_null() {
+                let utf8: *const c_char = msg_send![desc, UTF8String];
+                if !utf8.is_null() {
+                    let text = CStr::from_ptr(utf8).to_string_lossy();
+                    eprintln!("Bosun Desktop WKWebView navigation error: {text}");
+                }
+            }
+        }
+    }
+
+    pub struct DesktopWebView {
+        webview: *mut AnyObject,
+        delegate: *mut AnyObject,
+    }
+
+    impl DesktopWebView {
+        pub fn attach(window: &mut Window, url: &str, top_inset_px: f64) -> Result<Self, String> {
+            if !ensure_webkit_loaded() {
+                return Err("WebKit.framework could not be loaded (WKWebView unavailable)".to_owned());
+            }
+
+            let handle = HasWindowHandle::window_handle(window)
+                .map_err(|e| format!("failed to obtain native window handle: {e}"))?;
+            let ns_view_ptr: *mut AnyObject = match handle.as_raw() {
+                RawWindowHandle::AppKit(appkit) => appkit.ns_view.as_ptr().cast(),
+                other => return Err(format!("expected AppKit window handle, got {other:?}")),
+            };
+            if ns_view_ptr.is_null() {
+                return Err("AppKit ns_view handle was null".to_owned());
+            }
+
+            let wk_cfg_cls = AnyClass::get(c"WKWebViewConfiguration")
+                .ok_or_else(|| "WKWebViewConfiguration class unavailable".to_owned())?;
+            let wk_view_cls = AnyClass::get(c"WKWebView")
+                .ok_or_else(|| "WKWebView class unavailable".to_owned())?;
+
+            let ns_url_str = NSString::from_str(url);
+            let ns_url = NSURL::URLWithString(&ns_url_str)
+                .ok_or_else(|| format!("invalid loopback webview url: {url}"))?;
+            let request = NSURLRequest::requestWithURL(&ns_url);
+
+            unsafe {
+                let bounds: NSRect = msg_send![ns_view_ptr, bounds];
+                let flipped: Bool = msg_send![ns_view_ptr, isFlipped];
+                let frame = compute_frame(bounds, flipped.as_bool(), top_inset_px);
+
+                let cfg_alloc: *mut AnyObject = msg_send![wk_cfg_cls, alloc];
+                let cfg: *mut AnyObject = msg_send![cfg_alloc, init];
+                if cfg.is_null() {
+                    return Err("failed to allocate WKWebViewConfiguration".to_owned());
+                }
+
+                let delegate_cls = bridge_delegate_class();
+                let del_alloc: *mut AnyObject = msg_send![delegate_cls, alloc];
+                let delegate: *mut AnyObject = msg_send![del_alloc, init];
+                if !delegate.is_null() {
+                    let ucc: *mut AnyObject = msg_send![cfg, userContentController];
+                    if !ucc.is_null() {
+                        let handler_name = NSString::from_str("bosunWindow");
+                        let name_ptr: *const NSString = &*handler_name;
+                        let _: () = msg_send![ucc, addScriptMessageHandler: delegate, name: name_ptr];
+                    }
+                }
+
+                let wv_alloc: *mut AnyObject = msg_send![wk_view_cls, alloc];
+                let webview: *mut AnyObject =
+                    msg_send![wv_alloc, initWithFrame: frame, configuration: cfg];
+                let _: () = msg_send![cfg, release];
+                if webview.is_null() {
+                    if !delegate.is_null() {
+                        let _: () = msg_send![delegate, release];
+                    }
+                    return Err("failed to initialize WKWebView".to_owned());
+                }
+
+                // Transparent WebView background so dark/light themes never flash white on startup.
+                if let Some(ns_number_cls) = AnyClass::get(c"NSNumber") {
+                    let no_num: *mut AnyObject = msg_send![ns_number_cls, numberWithBool: Bool::NO];
+                    let key = NSString::from_str("drawsBackground");
+                    let key_ptr: *const NSString = &*key;
+                    let _: () = msg_send![webview, setValue: no_num, forKey: key_ptr];
+                }
+
+                if !delegate.is_null() {
+                    let _: () = msg_send![webview, setNavigationDelegate: delegate];
+                }
+
+                let mask: usize = NS_VIEW_WIDTH_SIZABLE | NS_VIEW_HEIGHT_SIZABLE;
+                let _: () = msg_send![webview, setAutoresizingMask: mask];
+                let _: () = msg_send![ns_view_ptr, addSubview: webview];
+                let req_ptr: *const NSURLRequest = &*request;
+                let _: *mut AnyObject = msg_send![webview, loadRequest: req_ptr];
+
+                Ok(Self { webview, delegate })
+            }
+        }
+
+        pub fn set_visible(&self, visible: bool) {
+            if self.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let hidden = Bool::new(!visible);
+                let _: () = msg_send![self.webview, setHidden: hidden];
+            }
+        }
+
+        pub fn reload(&self) {
+            if self.webview.is_null() {
+                return;
+            }
+            unsafe {
+                let _: *mut AnyObject = msg_send![self.webview, reload];
+            }
+        }
+
+        pub fn sync_frame(&self, window: &mut Window, top_inset_px: f64) {
+            if self.webview.is_null() {
+                return;
+            }
+            let Ok(handle) = HasWindowHandle::window_handle(window) else {
+                return;
+            };
+            let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+                return;
+            };
+            let ns_view_ptr: *mut AnyObject = appkit.ns_view.as_ptr().cast();
+            if ns_view_ptr.is_null() {
+                return;
+            }
+            unsafe {
+                let bounds: NSRect = msg_send![ns_view_ptr, bounds];
+                let flipped: Bool = msg_send![ns_view_ptr, isFlipped];
+                let frame = compute_frame(bounds, flipped.as_bool(), top_inset_px);
+                let _: () = msg_send![self.webview, setFrame: frame];
+            }
+        }
+    }
+
+    impl Drop for DesktopWebView {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.webview.is_null() {
+                    let nil: *mut AnyObject = std::ptr::null_mut();
+                    let _: () = msg_send![self.webview, setNavigationDelegate: nil];
+                    let cfg: *mut AnyObject = msg_send![self.webview, configuration];
+                    if !cfg.is_null() {
+                        let ucc: *mut AnyObject = msg_send![cfg, userContentController];
+                        if !ucc.is_null() {
+                            let handler_name = NSString::from_str("bosunWindow");
+                            let name_ptr: *const NSString = &*handler_name;
+                            let _: () = msg_send![ucc, removeScriptMessageHandlerForName: name_ptr];
+                        }
+                    }
+                    let _: () = msg_send![self.webview, removeFromSuperview];
+                    let _: () = msg_send![self.webview, release];
+                    self.webview = std::ptr::null_mut();
+                }
+                if !self.delegate.is_null() {
+                    let _: () = msg_send![self.delegate, release];
+                    self.delegate = std::ptr::null_mut();
+                }
+            }
+        }
+    }
+
+    fn compute_frame(bounds: NSRect, flipped: bool, top_inset_px: f64) -> NSRect {
+        let height = (bounds.size.height - top_inset_px).max(0.0);
+        let y = if flipped { top_inset_px } else { 0.0 };
+        NSRect::new(
+            NSPoint::new(0.0, y),
+            NSSize::new(bounds.size.width.max(0.0), height),
+        )
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use gpui::Window;
+
+    pub fn ensure_webkit_loaded() -> bool {
+        false
+    }
+
+    pub struct DesktopWebView;
+
+    impl DesktopWebView {
+        pub fn attach(_window: &mut Window, _url: &str, _top_inset_px: f64) -> Result<Self, String> {
+            Err("embedded WKWebView is macOS-only".to_owned())
+        }
+
+        pub fn set_visible(&self, _visible: bool) {}
+        pub fn reload(&self) {}
+        pub fn sync_frame(&self, _window: &mut Window, _top_inset_px: f64) {}
+    }
+}
+
+pub use imp::{DesktopWebView, ensure_webkit_loaded};
+
+pub fn attach_desktop_webview(
+    window: &mut Window,
+    url: &str,
+    top_inset_px: f64,
+) -> Result<DesktopWebView, String> {
+    DesktopWebView::attach(window, url, top_inset_px)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn webkit_framework_classes_resolve_on_macos() {
+        assert!(
+            ensure_webkit_loaded(),
+            "WKWebView and WKWebViewConfiguration must resolve at runtime on macOS"
+        );
+    }
+}

@@ -1,0 +1,69 @@
+//! Bosun Desktop Core (`bosun-client-core`) — pure Rust client engine, encrypted SQLCipher store,
+//! platform services, loopback ArtifactHost (with system browser launch), live Relay WebSocket
+//! client, and GPUI-ready `AppState` view models. Zero `nsh-core` dependencies.
+
+pub mod account_http;
+pub mod artifact_host;
+pub mod credentials;
+pub mod demo;
+pub mod editor;
+pub mod engine;
+pub mod formatting;
+pub mod local_store;
+pub mod power;
+pub mod private_ws;
+pub mod relay;
+pub mod state;
+
+// Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
+pub use account_http::{
+    AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
+    LoginMethodsResponse, PasskeyInfo,
+};
+pub use artifact_host::{
+    ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
+    SANDBOX_CSP, SHELL_CSP, open_in_system_browser, validate_browser_url,
+};
+pub use credentials::{
+    CredentialError, CredentialKey, CredentialStore, EncryptedFileCredentialStore,
+    MemoryCredentialStore, OsCredentialStore, default_data_directory,
+};
+pub use editor::{
+    EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalOpenRequest,
+    PickedProjectDirectory, discover_editors, open_in_editor, open_via_local_daemon,
+    probe_local_daemon, start_local_daemon_service,
+};
+pub use engine::{
+    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,
+};
+pub use formatting::{
+    MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
+    format_compact_number, format_percent, format_usd,
+};
+pub use local_store::{
+    LocalStore, LocalStoreError, LogPosition, OutboxEntry, ProjectionBatch, SearchResultRow,
+    StoredRecord, StoredThread, TimelineCursor, TimelineRow,
+};
+pub use power::{KeepAwakeGuard, PowerError, set_keep_awake};
+pub use private_ws::{
+    PrivateWsConnection, PrivateWsError, PrivateWsEvent, parse_pin, validate_private_destination,
+};
+pub use relay::{
+    BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
+    RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
+    open_signed_command, parse_relay_message,
+};
+pub use state::{
+    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
+    ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PlanDecision,
+    PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView,
+    QuotaBarView,
+    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
+    visible_runtimes,
+};
+
+// Re-export protocol & crypto crates so `bosun-desktop` can use common enums directly.
+pub use bosun_crypto;
+pub use bosun_protocol;

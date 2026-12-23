@@ -1,0 +1,513 @@
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import {
+  Archive,
+  ArchiveRestore,
+  ArrowLeft,
+  CheckCheck,
+  Lock,
+  Paperclip,
+  Pin,
+  PinOff,
+  Search,
+  X,
+} from "lucide-react";
+import {
+  formatBytes,
+  formatClock,
+  type ApprovalDecision,
+  type ApprovalItem,
+  type BosunDataSource,
+  type ModelChoice,
+  type SubtaskItem,
+  type ThreadId,
+} from "@bosun/client-core";
+import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
+import { MarkdownBody } from "../components/MarkdownBody.tsx";
+import { MobileComposer } from "../components/MobileComposer.tsx";
+import { StatusDot } from "../components/Primitives.tsx";
+import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
+import {
+  ApprovalCard,
+  ArtifactCard,
+  NoticeBanner,
+  PlanReviewCard,
+  QuestionCard,
+  ReasoningRow,
+  SecretCard,
+  SubtaskOrchestrationGroup,
+  ToolRunCard,
+} from "../components/TimelineCards.tsx";
+
+export function ThreadScreen({
+  source,
+  threadId,
+  focusItemId,
+  showBackButton,
+  desktop = false,
+  findOpen = false,
+  onCloseFind,
+  onBack,
+  onOpenThread,
+  onNewThread,
+  onToggleTerminal,
+  onOpenMachineSettings,
+}: {
+  source: BosunDataSource;
+  threadId: ThreadId;
+  focusItemId?: string | null;
+  showBackButton: boolean;
+  desktop?: boolean;
+  findOpen?: boolean;
+  onCloseFind?: () => void;
+  onBack: () => void;
+  onOpenThread?: (threadId: ThreadId) => void;
+  onNewThread?: () => void;
+  onToggleTerminal?: () => void;
+  onOpenMachineSettings: (machineId: string) => void;
+}) {
+  const snapshot = source.thread(threadId);
+  const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const findInputRef = useRef<HTMLInputElement | null>(null);
+
+  const machine = useMemo(
+    () => source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null,
+    [source, snapshot?.summary.location.machineId],
+  );
+
+  const pendingApprovals = useMemo<ApprovalItem[]>(
+    () =>
+      snapshot
+        ? snapshot.items.filter((i): i is ApprovalItem => i.kind === "approval" && i.state === "pending")
+        : [],
+    [snapshot],
+  );
+
+  const jumpToItem = (itemId: string) => {
+    setHighlightedId(itemId);
+    const el = document.getElementById(`timeline-item-${itemId}`);
+    if (el && typeof el.scrollIntoView === "function") {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+    setTimeout(() => {
+      setHighlightedId(prev => (prev === itemId ? null : prev));
+    }, 2400);
+  };
+
+  useEffect(() => {
+    if (focusItemId) {
+      jumpToItem(focusItemId);
+    }
+  }, [focusItemId, threadId]);
+
+  useEffect(() => {
+    if (findOpen) {
+      requestAnimationFrame(() => findInputRef.current?.focus());
+    } else {
+      setFindQuery("");
+    }
+  }, [findOpen]);
+
+  const mentionFiles = useMemo(() => {
+    if (!snapshot) return [];
+    const set = new Set<string>(snapshot.changedFiles ?? []);
+    for (const item of snapshot.items) {
+      if (item.kind === "approval" && item.diffs) {
+        for (const d of item.diffs) set.add(d.path);
+      } else if (item.kind === "tool_run") {
+        for (const step of item.steps) {
+          if (step.diff?.path) set.add(step.diff.path);
+        }
+      }
+    }
+    return [...set];
+  }, [snapshot]);
+
+  if (!snapshot) {
+    return (
+      <div style={{ padding: 24, color: "var(--description)" }}>
+        未找到对应对话线程。
+      </div>
+    );
+  }
+
+  const { summary, items, queued } = snapshot;
+  const threadSubtasks = items.filter((i): i is SubtaskItem => i.kind === "subtask");
+  const firstSubtaskId = threadSubtasks[0]?.id ?? null;
+
+  const currentModelChoice: ModelChoice = {
+    runtimeId: summary.location.runtimeId,
+    runtime: summary.location.runtime,
+    ...(summary.location.model ? { model: summary.location.model } : {}),
+    ...(summary.location.effort ? { effort: summary.location.effort } : {}),
+    ...(summary.location.fast !== undefined ? { fast: summary.location.fast } : {}),
+  };
+
+  const machineCap =
+    machine?.permissionCaps?.[summary.location.runtimeId] ?? machine?.permissionCap;
+  const isNativeProfileLocked = summary.location.runtimeId === "agy";
+
+  const handleBatchApprove = async (targets: ApprovalItem[], decision: ApprovalDecision = "approve_once") => {
+    if (batchBusy) return;
+    setBatchBusy(true);
+    try {
+      // STRICT SECURITY INVARIANT: Sign & dispatch each approval individually, never bundled!
+      for (const approval of targets) {
+        await source.approve(threadId, approval.id, decision);
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleDeclineAll = async (targets: ApprovalItem[]) => {
+    await handleBatchApprove(targets, "decline");
+  };
+
+  const findNeedle = findQuery.trim().toLowerCase();
+  const visibleItems = useMemo(() => {
+    if (!findNeedle) return items;
+    return items.filter(item => {
+      if (item.kind === "user" || item.kind === "assistant") {
+        return item.md.toLowerCase().includes(findNeedle);
+      }
+      if (item.kind === "reasoning") {
+        return item.summary.toLowerCase().includes(findNeedle) || item.text.toLowerCase().includes(findNeedle);
+      }
+      if (item.kind === "tool_run") {
+        return item.summary.toLowerCase().includes(findNeedle) ||
+          item.steps.some(s => s.title.toLowerCase().includes(findNeedle) || (s.code ?? "").toLowerCase().includes(findNeedle));
+      }
+      if (item.kind === "approval") {
+        return item.command.toLowerCase().includes(findNeedle) || item.reason.toLowerCase().includes(findNeedle);
+      }
+      if (item.kind === "plan_review") {
+        return item.title.toLowerCase().includes(findNeedle) || item.steps.some(s => s.toLowerCase().includes(findNeedle));
+      }
+      if (item.kind === "subtask") {
+        return item.title.toLowerCase().includes(findNeedle) || item.summary.toLowerCase().includes(findNeedle);
+      }
+      return true;
+    });
+  }, [items, findNeedle]);
+
+  const workspaceLabel =
+    summary.location.workspaceMode === "worktree" ? "隔离工作树" :
+    summary.location.workspaceMode === "scratch" ? "临时目录" : "主目录";
+
+  return (
+    <div
+      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}
+      data-testid="thread-screen"
+    >
+      {/* Mobile-only header (`< 900px`); Desktop uses `DesktopTopBar` (`ChromeBar`) above the workspace card */}
+      {!desktop && (
+        <header className="top-header" style={{ paddingLeft: showBackButton ? 6 : 16 }}>
+          {showBackButton && (
+            <button
+              type="button"
+              className="btn--icon"
+              data-testid="thread-back-btn"
+              aria-label="返回对话列表"
+              onClick={onBack}
+            >
+              <ArrowLeft size={20} strokeWidth={1.8} />
+            </button>
+          )}
+          <div style={{ flex: 1, minWidth: 0, padding: "6px 0" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
+              <h1 className="top-header__title truncate" style={{ fontSize: 15.5 }}>
+                {summary.title}
+              </h1>
+              <Lock
+                size={13}
+                strokeWidth={1.8}
+                aria-label="端到端加密"
+                style={{ color: "var(--success-fg)", flexShrink: 0 }}
+              />
+            </div>
+            <div className="top-header__sub truncate">
+              {summary.location.machineName} · {summary.location.project} ·{" "}
+              <span className="mono">{summary.location.branch}</span> · {workspaceLabel}
+            </div>
+          </div>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {source.markThreadRead && summary.unread > 0 && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-mark-read-btn"
+                aria-label="标为已读"
+                title="标为已读"
+                onClick={() => void source.markThreadRead?.(threadId)}
+              >
+                <CheckCheck size={17} strokeWidth={1.8} />
+              </button>
+            )}
+            {source.setThreadPinned && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-pin-btn"
+                aria-label={summary.pinned ? "取消置顶" : "置顶对话"}
+                aria-pressed={Boolean(summary.pinned)}
+                title={summary.pinned ? "取消置顶" : "置顶对话"}
+                style={summary.pinned ? { color: "var(--info-fg)" } : undefined}
+                onClick={() => void source.setThreadPinned?.(threadId, !summary.pinned)}
+              >
+                {summary.pinned ? <PinOff size={17} strokeWidth={1.8} /> : <Pin size={17} strokeWidth={1.8} />}
+              </button>
+            )}
+            {source.setThreadArchived && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-archive-btn"
+                aria-label={summary.archived ? "恢复对话" : "归档对话"}
+                aria-pressed={Boolean(summary.archived)}
+                title={summary.archived ? "恢复对话" : "归档对话"}
+                style={summary.archived ? { color: "var(--warning-fg)" } : undefined}
+                onClick={() => void source.setThreadArchived?.(threadId, !summary.archived)}
+              >
+                {summary.archived ? <ArchiveRestore size={17} strokeWidth={1.8} /> : <Archive size={17} strokeWidth={1.8} />}
+              </button>
+            )}
+          </div>
+        </header>
+      )}
+
+      {/* Optional in-thread Find bar (`⌘F`) */}
+      {findOpen && (
+        <div className="bosun-find-bar" data-testid="thread-find-bar">
+          <Search size={14} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
+          <input
+            ref={findInputRef}
+            type="text"
+            className="bosun-find-bar__input"
+            placeholder="在当前对话中查找…"
+            value={findQuery}
+            onChange={e => setFindQuery(e.target.value)}
+            onKeyDown={e => {
+              if (e.key === "Escape") onCloseFind?.();
+            }}
+          />
+          {findNeedle && (
+            <span className="tabular" style={{ fontSize: 11.5, color: "var(--description)" }}>
+              {visibleItems.length} 项匹配
+            </span>
+          )}
+          <button
+            type="button"
+            className="bosun-chrome-icon-btn"
+            aria-label="关闭查找"
+            onClick={() => onCloseFind?.()}
+          >
+            <X size={14} strokeWidth={1.8} />
+          </button>
+        </div>
+      )}
+
+      <div ref={scrollRef} className="scroll-body">
+        <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
+          {visibleItems.map(item => {
+            switch (item.kind) {
+              case "user":
+                return (
+                  <div key={item.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                    <div className="user-bubble">
+                      {item.steer && (
+                        <div style={{ fontSize: 11.5, color: "var(--info-fg)", fontWeight: 500, marginBottom: 4 }}>
+                          插话指令
+                        </div>
+                      )}
+                      <div style={{ fontSize: 14 }}>
+                        <MarkdownBody markdown={item.md} />
+                      </div>
+                      {item.attachments && item.attachments.length > 0 && (
+                        <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 8 }}>
+                          {item.attachments.map(att => (
+                            <span key={att.id} className="badge badge--neutral mono">
+                              <Paperclip size={11} strokeWidth={1.8} />
+                              <span>{att.name}</span>
+                              <span className="tabular">({formatBytes(att.bytes)})</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--helper)" }}>
+                      {item.from ? `${item.from} · ` : ""}{formatClock(item.ts)}
+                    </span>
+                  </div>
+                );
+
+              case "assistant":
+                return (
+                  <article key={item.id} className="assistant-block">
+                    <MarkdownBody markdown={item.md} />
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
+                      {item.streaming && (
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--info-fg)" }}>
+                          <StatusDot tone="info" pulse />
+                          <span>正在生成</span>
+                        </span>
+                      )}
+                      {item.interrupted && (
+                        <span style={{ color: "var(--warning-fg)" }}>已停止生成</span>
+                      )}
+                      <span className="tabular">{formatClock(item.ts)}</span>
+                    </div>
+                  </article>
+                );
+
+              case "reasoning":
+                return <ReasoningRow key={item.id} item={item} />;
+
+              case "tool_run":
+                return <ToolRunCard key={item.id} item={item} />;
+
+              case "approval":
+                return (
+                  <ApprovalCard
+                    key={item.id}
+                    item={item}
+                    highlighted={highlightedId === item.id}
+                    onApprove={async (id, decision, feedback) => {
+                      await source.approve(threadId, id, decision, feedback);
+                    }}
+                  />
+                );
+
+              case "question":
+                return (
+                  <QuestionCard
+                    key={item.id}
+                    item={item}
+                    highlighted={highlightedId === item.id}
+                    onAnswer={(id, ans) => source.answerQuestion(threadId, id, ans)}
+                  />
+                );
+
+              case "plan_review":
+                return (
+                  <PlanReviewCard
+                    key={item.id}
+                    item={item}
+                    highlighted={highlightedId === item.id}
+                    onReview={(id, dec) => source.reviewPlan(threadId, id, dec)}
+                  />
+                );
+
+              case "secret":
+                return (
+                  <SecretCard
+                    key={item.id}
+                    item={item}
+                    highlighted={highlightedId === item.id}
+                    onProvide={(id, val, delivery) => source.provideSecret(threadId, id, val, delivery)}
+                    onDecline={id => source.declineSecret(threadId, id)}
+                  />
+                );
+
+              case "subtask":
+                if (item.id !== firstSubtaskId) return null;
+                return (
+                  <SubtaskOrchestrationGroup
+                    key={`subtasks-${threadId}`}
+                    title="子任务编排"
+                    subtasks={threadSubtasks}
+                    testId="thread-subtasks-panel"
+                    {...(onOpenThread ? { onOpenThread } : {})}
+                    onReply={(id, text) => source.replyToSubtask(id, text)}
+                    onApprove={(id, dec) => source.approveSubtask(id, dec)}
+                    onCancel={id => source.cancelSubtask(id)}
+                    {...(source.retrySubtask ? { onRetry: id => source.retrySubtask!(id) } : {})}
+                  />
+                );
+
+              case "artifact":
+                return (
+                  <ArtifactCard
+                    key={item.id}
+                    item={item}
+                    {...(source.openArtifactExternal
+                      ? { onOpenExternal: (artifactId: string) => source.openArtifactExternal!(threadId, artifactId) }
+                      : {})}
+                  />
+                );
+
+              case "notice":
+                return <NoticeBanner key={item.id} tone={item.tone} title={item.title} body={item.body} />;
+
+              default:
+                return null;
+            }
+          })}
+
+          {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
+          <QueuedBubbles
+            items={queued}
+            running={summary.running}
+            onPromote={async item => {
+              await source.steer(threadId, item.text, []);
+              await source.removeQueued(threadId, item.id);
+            }}
+            onEdit={(id, text) => source.editQueued(threadId, id, text)}
+            onRemove={id => source.removeQueued(threadId, id)}
+          />
+        </div>
+      </div>
+
+      {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
+      {pendingApprovals.length >= 2 && (
+        <div className={desktop ? "bosun-approval-dock bosun-approval-dock--desktop" : "bosun-approval-dock"}>
+          <div className="composer-inner" style={{ gap: 6 }}>
+            <ApprovalReviewControl
+              pendingItems={pendingApprovals}
+              busy={batchBusy}
+              onApproveSelected={handleBatchApprove}
+              onDeclineAll={handleDeclineAll}
+            />
+            <ApprovalBatchBar
+              pendingItems={pendingApprovals}
+              busy={batchBusy}
+              onInspect={jumpToItem}
+              onApproveGroup={itemsToApprove => handleBatchApprove(itemsToApprove, "approve_once")}
+            />
+          </div>
+        </div>
+      )}
+
+      <MobileComposer
+        machine={machine}
+        modelChoice={currentModelChoice}
+        permissionMode={summary.location.permissionMode}
+        {...(machineCap ? { permissionCeiling: machineCap } : {})}
+        nativeProfileLocked={isNativeProfileLocked}
+        inThread
+        desktop={desktop}
+        mentionFiles={mentionFiles}
+        pendingApprovalCount={pendingApprovals.length}
+        meta={{
+          machineName: summary.location.machineName,
+          machineOnline: machine?.online ?? true,
+          projectName: summary.location.project,
+          branch: summary.location.branch,
+          workspaceMode: summary.location.workspaceMode,
+        }}
+        running={summary.running}
+        onModelChange={choice => source.setThreadModel(threadId, choice)}
+        onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
+        onSend={(text, attachments) => source.sendMessage(threadId, text, attachments)}
+        onSteer={(text, attachments) => source.steer(threadId, text, attachments)}
+        onQueue={(text, attachments) => source.queueMessage(threadId, text, attachments)}
+        onInterrupt={() => source.interrupt(threadId)}
+        {...(onNewThread ? { onNewThread } : {})}
+        {...(onToggleTerminal ? { onToggleTerminal } : {})}
+        onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
+      />
+    </div>
+  );
+}

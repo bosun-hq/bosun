@@ -105,7 +105,7 @@ describe("account service login simplification", () => {
 
         // Verify zero-plaintext device_join push was delivered to sponsor's token.
         await Bun.sleep(30);
-        expect(deliveries.some(d => d.kind === "device_join" && d.token === "aa".repeat(32))).toBe(true);
+        expect(deliveries.some(d => d.kind === "device_join" && d.provider !== "web" && d.token === "aa".repeat(32))).toBe(true);
 
         // Sponsor reconnects after tapping notification -> automatically receives replayed join_announce!
         const reconnected = await connectDevice(wsUrl, keys.account, sponsor);
@@ -378,7 +378,7 @@ describe("account service login simplification", () => {
       recWs.send(JSON.stringify(entry));
       expect((await recv()).t).toBe("dev_appended");
       await Bun.sleep(40);
-      expect(deliveries.some(d => d.kind === "account_recovery" && d.token === "cc".repeat(32))).toBe(true);
+      expect(deliveries.some(d => d.kind === "account_recovery" && d.provider !== "web" && d.token === "cc".repeat(32))).toBe(true);
       recWs.close();
       ownerWs.close();
     } finally {

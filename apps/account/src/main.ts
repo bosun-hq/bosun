@@ -1,6 +1,7 @@
 import { decodeRelayAccessKey } from "@bosun/crypto";
-import { isAccountId } from "@bosun/identity";
+import { isAccountId, isWebPushP256dh } from "@bosun/identity";
 import { isRelayLoopback } from "@bosun/protocol";
+import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
 import { startRelay, type RelayOptions } from "./server.ts";
 import { configuredPushGateway } from "./push.ts";
@@ -92,6 +93,15 @@ const cloudflareJurisdiction = cloudflareJurisdictionRaw === "eu" || cloudflareJ
 const pushUrl = Bun.env.BOSUN_ACCOUNT_PUSH_URL;
 const pushCredentialFile = Bun.env.BOSUN_ACCOUNT_PUSH_CREDENTIAL_FILE;
 if (!!pushUrl !== !!pushCredentialFile) throw new Error("Both account push settings are required");
+const webPushPublicKey = Bun.env.BOSUN_ACCOUNT_WEB_PUSH_PUBLIC_KEY?.trim() ||
+  Bun.env.BOSUN_PUSH_VAPID_PUBLIC_KEY?.trim() || undefined;
+if (webPushPublicKey !== undefined && !isWebPushP256dh(webPushPublicKey)) {
+  throw new Error("Invalid BOSUN_ACCOUNT_WEB_PUSH_PUBLIC_KEY");
+}
+const pushWeb = Bun.env.BOSUN_ACCOUNT_PUSH_WEB === "1" || Boolean(webPushPublicKey);
+const parsedAccountOrigin = origin ? URL.parse(origin) : null;
+const allowLoopbackWebOrigins = dev || (parsedAccountOrigin !== null && isRelayLoopback(parsedAccountOrigin.hostname));
+const webOrigins = parseWebOriginsEnv(Bun.env.BOSUN_WEB_ORIGINS, { allowLoopbackHttp: allowLoopbackWebOrigins });
 const restorePath = Bun.env.BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_FILE;
 const restoreHash = Bun.env.BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_SHA256;
 const restoring = restorePath !== undefined || restoreHash !== undefined;
@@ -116,8 +126,10 @@ try {
     ...(dev && { hostname: "127.0.0.1" }),
     ...(devToken ? { devToken } : {}),
     ...(origin ? { origin: origin.replace(/^http/, "ws") } : {}),
+    ...(webOrigins.length > 0 && { webOrigins }),
     ...(origin && secret ? { accountAuth: {
       origin, secret, registration, stagingFixedOtp,
+      ...(webOrigins.length > 0 && { webOrigins }),
       ...(testerOtp && { testerOtp }),
       ...(sendEmail ? { sendEmail } : {}),
       ...(clientId && clientSecret ? { github: { clientId, clientSecret } } : {}),
@@ -125,6 +137,8 @@ try {
     } } : {}),
     ...(pushUrl && pushCredentialFile ? { pushGateway: await configuredPushGateway(pushUrl, pushCredentialFile) } : {}),
     pushFcm: Bun.env.BOSUN_ACCOUNT_PUSH_FCM === "1",
+    ...(pushWeb && { pushWeb: true }),
+    ...(webPushPublicKey && { webPushPublicKey }),
     metaPrune: Bun.env.BOSUN_ACCOUNT_META_PRUNE === "1",
     ...(threadDeletionAccounts.length && { threadDeletionAccounts: new Set(threadDeletionAccounts) }),
     ...(recoveryCheckpointPath !== undefined && { recoveryCheckpointPath }),

@@ -196,7 +196,7 @@ impl BosunConfig {
             },
             relay: None,
             live_relay: None,
-            task_approval_cap: Some(PermissionMode::Auto),
+            task_approval_cap: Some(PermissionMode::AutoEdit),
             trusted_auto_accept: false,
             max_active_children: Some(8),
             queue_limit: Some(128),

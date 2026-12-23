@@ -3,6 +3,7 @@
 import { timingSafeEqual } from "node:crypto";
 import type { ApnsNotification, ApnsTransport } from "./apns.ts";
 import type { FcmMessage, FcmTransport } from "./fcm.ts";
+import { isWebPushAuth, isWebPushEndpoint, isWebPushP256dh, type WebPushTransport } from "./webpush.ts";
 
 export const MAX_REQUEST_BYTES = 8192;
 const MAX_APNS_BYTES = 4096;
@@ -24,11 +25,19 @@ const BANNERS = {
   device_join: "A new device wants to join your account",
   account_recovery: "A device was added to your account using a recovery key",
 } as const;
+const WEB_WAKE_BODY = "New activity in Bosun";
 
 type ApnsRequest =
   | { token: string; kind: "wake" | keyof typeof BANNERS }
   | { token: string; kind: "activity"; event: "start" | "update" | "end"; sealed: string };
-type PushRequest = (ApnsRequest & { provider?: undefined }) | (FcmMessage & { provider: "fcm" });
+type WebPushRequest = {
+  provider: "web";
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  kind: "wake" | keyof typeof BANNERS;
+};
+type PushRequest = (ApnsRequest & { provider?: undefined }) | (FcmMessage & { provider: "fcm" }) | WebPushRequest;
 
 function isBase64url(value: string): boolean {
   if (!value || /[^A-Za-z0-9_-]/.test(value)) return false;
@@ -41,11 +50,10 @@ function isBase64url(value: string): boolean {
   }
 }
 
-function parsePushRequest(source: string): PushRequest | undefined {
+function parsePushRequest(source: string, allowLoopbackWebPush = false): PushRequest | undefined {
   const value: unknown = JSON.parse(source);
   if (value === null || typeof value !== "object" || Array.isArray(value)) return;
-  const { token, kind, event, sealed, provider } = value as Record<string, unknown>;
-  if (typeof token !== "string") return;
+  const { token, kind, event, sealed, provider, endpoint, p256dh, auth } = value as Record<string, unknown>;
 
   // All allowed values are strings. Counting JSON string literals after parsing
   // also rejects duplicate keys that JSON.parse would otherwise overwrite.
@@ -53,6 +61,15 @@ function parsePushRequest(source: string): PushRequest | undefined {
   if (source.match(/"(?:[^"\\]|\\.)*"/gs)?.length !== fields * 2) return;
   const notice = kind === "wake" || (typeof kind === "string" && Object.hasOwn(BANNERS, kind))
     ? kind as "wake" | keyof typeof BANNERS : undefined;
+  if (provider === "web") {
+    if (fields === 5 && notice &&
+        isWebPushEndpoint(endpoint, { allowLoopback: allowLoopbackWebPush }) &&
+        isWebPushP256dh(p256dh) && isWebPushAuth(auth)) {
+      return { provider, endpoint, p256dh, auth, kind: notice };
+    }
+    return;
+  }
+  if (typeof token !== "string") return;
   const bundle = typeof sealed === "string" && SEALED_LENGTHS.has(sealed.length) && isBase64url(sealed)
     ? sealed : undefined;
   if (provider === "fcm") {
@@ -200,11 +217,13 @@ function rateLimited(retryAfter: number): Response {
 }
 
 export function createPushGateway({
-  relays, send, sendFcm, now = Date.now, monotonicNow = () => performance.now(),
+  relays, send, sendFcm, sendWeb, allowLoopbackWebPush = false, now = Date.now, monotonicNow = () => performance.now(),
 }: {
   relays: unknown;
   send?: ApnsTransport;
   sendFcm?: FcmTransport;
+  sendWeb?: WebPushTransport;
+  allowLoopbackWebPush?: boolean;
   now?: () => number;
   monotonicNow?: () => number;
 }) {
@@ -234,16 +253,34 @@ export function createPushGateway({
     try {
       const body = await readBody(request);
       if (body === undefined) return error(413, "payload_too_large");
-      push = parsePushRequest(body);
+      push = parsePushRequest(body, allowLoopbackWebPush);
     } catch {
       return error(400, "invalid_request");
     }
     if (!push) return error(400, "invalid_request");
 
-    const retryAfter = limitToken(`${push.provider ?? "apns"}:${push.token}`, monotonicNow());
+    const targetKey = push.provider === "web" ? `web:${push.endpoint}` : `${push.provider ?? "apns"}:${push.token}`;
+    const retryAfter = limitToken(targetKey, monotonicNow());
     if (retryAfter) return rateLimited(retryAfter);
     try {
-      if (push.provider === "fcm") {
+      if (push.provider === "web") {
+        const payload = JSON.stringify({
+          v: 0,
+          kind: push.kind,
+          title: "Bosun",
+          body: push.kind === "wake" ? WEB_WAKE_BODY : BANNERS[push.kind],
+        });
+        const result = await sendWeb?.({
+          endpoint: push.endpoint,
+          p256dh: push.p256dh,
+          auth: push.auth,
+          kind: push.kind,
+          payload,
+        });
+        if (result === "accepted") return new Response(null, { status: 204 });
+        if (result === "invalid_token") return error(410, "invalid_token");
+        if (typeof result === "object") return rateLimited(result.retryAfterSeconds);
+      } else if (push.provider === "fcm") {
         const result = await sendFcm?.(push);
         if (result === "accepted") return new Response(null, { status: 204 });
         if (result === "invalid_token") return error(410, "invalid_token");

@@ -1,0 +1,966 @@
+import { describe, expect, test } from "bun:test";
+import { createAccount, createDevice, DeviceList, genesisEntry, joinRequest } from "@bosun/identity";
+import { b64u, FRAME_BOOT_LIMIT, FRAME_FRESHNESS_MS, fromB64u, relayAuthDigest } from "@bosun/protocol";
+import { ed25519Verify } from "@bosun/crypto";
+import {
+  batchGroups,
+  batchKey,
+  buildWebPushRegisterMessage,
+  compactNumber,
+  DemoDataSource,
+  DesktopBridgeDataSource,
+  detectWebPushEnvironment,
+  ENCRYPTION_KEY_SLOT,
+  formatBalance,
+  formatBytes,
+  formatMoney,
+  formatPasteFilename,
+  getDesktopBridgeConfig,
+  IndexedDbLocalStore,
+  loadDeviceKeys,
+  MemoryDeviceKeyStore,
+  MemoryLocalStore,
+  PASTE_TEXT_LIMIT,
+  permissionModesUpTo,
+  processPastedText,
+  runtimeCatalogs,
+  saveDeviceKeys,
+  SIGNING_KEY_SLOT,
+  urlBase64ToUint8Array,
+  validateRelayUrl,
+  visibleMachineRuntimes,
+  WebAccountClient,
+  WebDeviceKeys,
+  WebLiveSession,
+  type ApprovalItem,
+  type Machine,
+} from "./index.ts";
+
+describe("WebDeviceKeys & MemoryDeviceKeyStore", () => {
+  test("wraps device keys with non-extractable WebCrypto AES-GCM and round-trips", async () => {
+    const store = new MemoryDeviceKeyStore();
+    const device = await loadDeviceKeys(store, false);
+    expect(device.device).toMatch(/^dev_/);
+
+    // Raw ciphertext record must exist and never equal plaintext base64url bytes
+    const rawSign = store.inspectRawRecord(SIGNING_KEY_SLOT);
+    const rawBox = store.inspectRawRecord(ENCRYPTION_KEY_SLOT);
+    expect(rawSign?.v).toBe(1);
+    expect(rawSign?.iv.byteLength).toBe(12);
+    expect(rawSign?.ct.byteLength).toBeGreaterThan(32);
+    expect(rawBox?.v).toBe(1);
+
+    const reloaded = await loadDeviceKeys(store, true);
+    expect(reloaded.device).toBe(device.device);
+    expect(reloaded.sign.publicKey).toEqual(device.sign.publicKey);
+    expect(reloaded.box.publicKey).toEqual(device.box.publicKey);
+  });
+
+  test("rejects overwriting existing device keys with a different identity", async () => {
+    const store = new WebDeviceKeys();
+    const first = createDevice("client");
+    const second = createDevice("client");
+    await saveDeviceKeys(store, first);
+    await expect(saveDeviceKeys(store, second)).rejects.toThrow(/another device/i);
+    await store.clear();
+    expect(await store.get(SIGNING_KEY_SLOT)).toBeNull();
+  });
+});
+
+describe("IndexedDbLocalStore / MemoryLocalStore", () => {
+  test("persists settings, projections, timeline queries, search, and outbox", async () => {
+    const store = new IndexedDbLocalStore();
+    await store.setSetting(null, "theme", "dark");
+    expect(await store.getSetting(null, "theme")).toBe("dark");
+    await store.setSetting(null, "theme", null);
+    expect(await store.getSetting(null, "theme")).toBeNull();
+
+    await store.applyProjection({
+      threads: [
+        { id: "thr_1", machineId: "dev_1", projectId: "prj_1", header: { title: "Alpha" }, unread: 3, pinned: true, archived: false },
+      ],
+      records: [
+        { threadId: "thr_1", epoch: 0, seq: 1, itemId: "itm_1", item: { text: "first message" }, searchable: "first message" },
+        { threadId: "thr_1", epoch: 0, seq: 2, itemId: "itm_2", item: { text: "second webpush" }, searchable: "second webpush" },
+        { threadId: "thr_1", epoch: 0, seq: 3, itemId: "itm_3", item: { text: "third reply" }, searchable: "third reply" },
+      ],
+      cursors: [
+        { threadId: "thr_1", epoch: 0, seq: 3, headHash: "abc123", frameKey: "k1" },
+      ],
+    });
+
+    // preserveLocalFlags keeps pinned/unread intact
+    await store.applyProjection({
+      threads: [
+        { id: "thr_1", machineId: "dev_1", projectId: "prj_1", header: { title: "Alpha updated" }, unread: 0, pinned: false, archived: false, preserveLocalFlags: true },
+      ],
+    });
+    const header = await store.getThread("thr_1");
+    expect(header?.unread).toBe(3);
+    expect(header?.pinned).toBe(true);
+
+    const newestFirst = await store.timeline("thr_1", null, 2);
+    expect(newestFirst.map(r => r.itemId)).toEqual(["itm_3", "itm_2"]);
+
+    const around = await store.timelineAround("thr_1", "itm_2", 1);
+    expect(around?.item.itemId).toBe("itm_2");
+    expect(around?.older.map(r => r.itemId)).toEqual(["itm_1"]);
+    expect(around?.newer.map(r => r.itemId)).toEqual(["itm_3"]);
+
+    const hits = await store.search("webpush", 10);
+    expect(hits).toHaveLength(1);
+    expect(hits[0]?.itemId).toBe("itm_2");
+
+    // Command outbox
+    await store.enqueue({ id: "cmd_1", target: "dev_1", op: "send", envelope: { t: "cmd" }, createdAt: 100 });
+    expect((await store.pendingCommands()).map(c => c.id)).toEqual(["cmd_1"]);
+    await store.markFailed("cmd_1", "timeout");
+    expect(await store.pendingCommands()).toHaveLength(0);
+    await store.enqueue({ id: "cmd_2", target: "dev_1", op: "approve", envelope: { t: "cmd" }, createdAt: 200 });
+    await store.acknowledge("cmd_2");
+    expect(await store.pendingCommands()).toHaveLength(0);
+  });
+
+  test("acceptFrame enforces freshness, monotonic sequence replay protection, and boot cap", async () => {
+    const store = new MemoryLocalStore();
+    const now = 1_700_000_000_000;
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_1", 1, now, now)).toBe("accepted");
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_1", 1, now, now)).toBe("replay");
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_1", 0, now, now)).toBe("replay");
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_1", 2, now, now)).toBe("accepted");
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_1", 3, now - FRAME_FRESHNESS_MS - 1, now)).toBe("stale_frame");
+
+    for (let i = 2; i <= FRAME_BOOT_LIMIT; i++) {
+      expect(await store.acceptFrame("thr_1", "dev_m", `boot_${i}`, 1, now, now)).toBe("accepted");
+    }
+    expect(await store.acceptFrame("thr_1", "dev_m", "boot_overflow", 1, now, now)).toBe("too_many_boots");
+  });
+});
+
+describe("Runtime Visibility IRON RULE", () => {
+  test("filters out disabled, logged_out, unknown, unhealthy, blocked, and non-V1 runtimes", () => {
+    const machine: Machine = {
+      id: "dev_test",
+      name: "Test Mac",
+      os: "macOS",
+      online: true,
+      lastSeen: "刚刚",
+      projects: [],
+      disabledRuntimes: ["codex"],
+      blockedRuntimes: ["agy"],
+      runtimes: [
+        { id: "claude", version: "2.1.48", login: "logged_in", healthy: true, accountCount: 1, limits: [], models: [{ id: "sonnet", label: "Sonnet", default: true }] },
+        { id: "codex", version: "0.178.0", login: "logged_in", healthy: true, accountCount: 1, limits: [] },
+        { id: "agy", version: "1.6.4", login: "logged_in", healthy: true, accountCount: 1, limits: [] },
+        { id: "cursor", version: "0.49.0", login: "logged_out", healthy: true, accountCount: 0, limits: [] },
+        { id: "grok", version: "0.9.0", login: "logged_in", healthy: false, accountCount: 1, limits: [] },
+      ],
+    };
+
+    const visible = visibleMachineRuntimes(machine);
+    expect(visible.map(r => r.id)).toEqual(["claude"]);
+
+    const catalogs = runtimeCatalogs(machine);
+    expect(catalogs).toHaveLength(1);
+    expect(catalogs[0]?.runtime).toBe("Claude Code");
+  });
+
+  test("excludes unhealthy or logged_out visible runtimes and returns empty when none ready", () => {
+    const machine: Machine = {
+      id: "dev_empty",
+      name: "Empty Host",
+      os: "Linux",
+      online: true,
+      lastSeen: "刚刚",
+      projects: [],
+      runtimes: [
+        { id: "claude", version: "2.1.48", login: "logged_out", healthy: true, accountCount: 0, limits: [] },
+        { id: "codex", version: "0.178.0", login: "logged_in", healthy: false, accountCount: 1, limits: [] },
+      ],
+    };
+    expect(runtimeCatalogs(machine)).toHaveLength(0);
+  });
+});
+
+describe("Formatting & 400KB Paste Rule", () => {
+  test("formats numbers compactly without raw token concatenation", () => {
+    expect(compactNumber(72513)).toBe("72.5k");
+    expect(compactNumber(1_240_000)).toBe("1.24M");
+    expect(compactNumber(512)).toBe("512");
+    expect(formatMoney(946.42)).toBe("US$946.42");
+    expect(formatMoney(0.004)).toBe("<US$0.01");
+    expect(formatBalance(42.8)).toBe("$42.80");
+    expect(formatBytes(412 * 1024)).toBe("412 KB");
+  });
+
+  test("converts pasted text > 400 KB (UTF-8 bytes) to a .txt attachment", () => {
+    const small = "a".repeat(PASTE_TEXT_LIMIT);
+    const keepRes = processPastedText(small);
+    expect(keepRes.converted).toBe(false);
+
+    // 140,000 CJK chars = 420,000 UTF-8 bytes (> 409,600)
+    const largeCjk = "中".repeat(140_000);
+    const fixedDate = new Date(2026, 11, 23, 9, 5, 7);
+    expect(formatPasteFilename(fixedDate)).toBe("pasted-text-20261223-090507.txt");
+
+    const converted = processPastedText(largeCjk, fixedDate);
+    expect(converted.converted).toBe(true);
+    if (converted.converted) {
+      expect(converted.attachment.name).toBe("pasted-text-20261223-090507.txt");
+      expect(converted.attachment.mime).toBe("text/plain");
+      expect(converted.attachment.pastedText).toBe(true);
+      expect(converted.byteLength).toBe(420_000);
+      expect(converted.notice).toContain("粘贴文本转为文件附件");
+    }
+  });
+});
+
+describe("WebAccountClient, Web Push, & Protocol Compatibility", () => {
+  test("validates wss:// and loopback ws:// URLs, rejects non-loopback ws://", () => {
+    expect(validateRelayUrl("wss://relay.bosun.sh").socketUrl).toBe("wss://relay.bosun.sh/ws");
+    expect(validateRelayUrl("ws://127.0.0.1:8787", true).httpOrigin).toBe("http://127.0.0.1:8787");
+    expect(() => validateRelayUrl("ws://example.com/ws", true)).toThrow();
+  });
+
+  test("builds push_register_web payloads and detects iOS Safari non-standalone mode", () => {
+    const msg = buildWebPushRegisterMessage({
+      endpoint: "https://push.example/sub/123",
+      p256dh: "BKey",
+      auth: "AuthSecret",
+    });
+    expect(msg).toEqual({
+      v: 0,
+      t: "push_register_web",
+      subscription: {
+        endpoint: "https://push.example/sub/123",
+        p256dh: "BKey",
+        auth: "AuthSecret",
+      },
+    });
+    expect(buildWebPushRegisterMessage(null)).toEqual({
+      v: 0,
+      t: "push_register_web",
+      subscription: null,
+    });
+    expect(urlBase64ToUint8Array("AQID").length).toBe(3);
+
+    const iosSafari = detectWebPushEnvironment(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      false,
+    );
+    expect(iosSafari.isIos).toBe(true);
+    expect(iosSafari.needsIosHomeScreenInstall).toBe(true);
+
+    const iosPwa = detectWebPushEnvironment(
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+      true,
+    );
+    expect(iosPwa.needsIosHomeScreenInstall).toBe(false);
+  });
+
+  test("prepares first-device enrollment and verifies recovery code", () => {
+    const client = new WebAccountClient({ relayUrl: "ws://127.0.0.1:8787" });
+    const prepared = client.prepareFirstDeviceEnrollment();
+    const groups = prepared.recoveryCode.split("-");
+    const expectedGroup = groups[prepared.confirmationGroup - 1]!;
+    expect(prepared.confirmGroup("WRONG")).toBe(false);
+    expect(prepared.confirmGroup(expectedGroup)).toBe(true);
+
+    const list = DeviceList.verify([prepared.genesis], { account: prepared.accountId });
+    expect(client.verifyRecoveryCodeForAccount(prepared.recoveryCode, prepared.accountId, list)).toBe(true);
+    expect(client.verifyRecoveryCodeForAccount("AAAA-BBBB-CCCC", prepared.accountId, list)).toBe(false);
+  });
+
+  test("WebLiveSession signs valid Ed25519 relayAuthResponse during handshake", async () => {
+    const { keys } = createAccount();
+    const device = createDevice("client");
+    const genesis = genesisEntry(keys, joinRequest(device, keys.account), Date.now());
+    const keyStore = new MemoryDeviceKeyStore();
+    await saveDeviceKeys(keyStore, device);
+    const localStore = new MemoryLocalStore();
+
+    const sent: Record<string, unknown>[] = [];
+    let activeSocket: {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      onclose: (() => void) | null;
+      onerror: (() => void) | null;
+      send(data: string): void;
+      close(): void;
+    } | null = null;
+
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:8787/ws",
+      accountId: keys.account,
+      keyStore,
+      localStore,
+      initialDeviceEntries: [genesis],
+      openSocket: () => {
+        activeSocket = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send(data: string) {
+            sent.push(JSON.parse(data) as Record<string, unknown>);
+          },
+          close() {
+            this.readyState = 3;
+          },
+        };
+        return activeSocket as unknown as WebSocket;
+      },
+    });
+
+    await session.start();
+    activeSocket!.onopen!();
+    expect(sent[0]?.t).toBe("hello");
+    expect(sent[0]?.account).toBe(keys.account);
+    expect(sent[0]?.device).toBe(device.device);
+
+    const nonceBytes = new Uint8Array(32);
+    crypto.getRandomValues(nonceBytes);
+    const challenge = {
+      nonce: b64u(nonceBytes),
+      relay: "ws://127.0.0.1:8787",
+      at: Date.now(),
+    };
+    activeSocket!.onmessage!({ data: JSON.stringify({ v: 0, t: "challenge", ...challenge }) });
+    await Promise.resolve();
+
+    const auth = sent[1]!;
+    expect(auth.t).toBe("auth");
+
+    const digest = relayAuthDigest(keys.account, device.device, challenge, "device");
+    expect(ed25519Verify(device.sign.publicKey, digest, fromB64u(String(auth.sig)))).toBe(true);
+
+    // Welcome triggers real Bosun relay sync (`devs` -> `devs_end` -> `grants` + `discs`) and supports push_register_web
+    activeSocket!.onmessage!({
+      data: JSON.stringify({ v: 0, t: "welcome", pushWeb: true, webPushPublicKey: "BTestVapidKey65Bytes" }),
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(session.connection()).toBe("connected");
+    expect(session.getWebPushCapability()).toEqual({ supported: true, vapidPublicKey: "BTestVapidKey65Bytes" });
+    expect(sent.some(m => m.t === "devs")).toBe(true);
+
+    activeSocket!.onmessage!({
+      data: JSON.stringify({ v: 0, t: "devs_end", account: keys.account, after: 1, count: 0, next: 1, more: false }),
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(sent.some(m => m.t === "grants")).toBe(true);
+    expect(sent.some(m => m.t === "discs")).toBe(true);
+
+    const regPromise = session.registerWebPush({ endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" });
+    activeSocket!.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
+    expect(await regPromise).toBe(true);
+    expect(sent.find(m => m.t === "push_register_web")).toEqual({
+      v: 0,
+      t: "push_register_web",
+      subscription: { endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" },
+    });
+    session.close();
+  });
+});
+
+describe("DemoDataSource & DesktopBridgeDataSource", () => {
+  test("provides realistic machines (incl. offline target), Auto defaults, editable Plan, subtask retry, and individual approval signatures", async () => {
+    const demo = new DemoDataSource();
+    expect(demo.machines()).toHaveLength(3);
+    expect(demo.machines().some(m => !m.online)).toBe(true);
+    expect(demo.attentionItems().length).toBeGreaterThanOrEqual(5);
+
+    // Ordinary threads default to `auto_edit`
+    expect(demo.thread("thr_web_push")?.summary.location.permissionMode).toBe("auto_edit");
+    expect(demo.thread("thr_kv_cache")?.summary.location.permissionMode).toBe("auto_edit");
+
+    // Low-remaining runtime (<= 15%) is sorted first in limits
+    const usage = demo.usage({ range: "30d", machineId: null, runtime: null });
+    expect(usage.totalCostUsd).toBe(946.42);
+    expect(usage.limits[0]?.runtime).toBe("Codex");
+    expect(usage.limits[0]?.remainingPct).toBe(12);
+
+    // Individual signatures for each approval
+    const receipt1 = await demo.approve("thr_web_push", "itm_ap_file", "approve_once");
+    const receipt2 = await demo.approve("thr_web_push", "itm_ap_cmd", "approve_once");
+    expect(receipt1.signaturePreview).not.toBe(receipt2.signaturePreview);
+    expect(demo.signedApprovalLog).toHaveLength(2);
+
+    // Plan review strictly enforces thread permission ceiling & accepts inline step edits + decision forks
+    expect(permissionModesUpTo("auto_edit")).toEqual(["read_only", "approval_required", "auto_edit"]);
+    await expect(
+      demo.reviewPlan("thr_kv_cache", "itm_kv_plan1", { start: true, mode: "full_access" }),
+    ).rejects.toThrow(/权限上限/);
+    await demo.reviewPlan("thr_kv_cache", "itm_kv_plan1", {
+      start: true,
+      mode: "auto_edit",
+      steps: ["自定义第一步", "自定义第二步"],
+      decisions: { d1: "INT8 对称量化" },
+    });
+    const planItem = demo.thread("thr_kv_cache")?.items.find(i => i.id === "itm_kv_plan1");
+    expect(planItem?.kind).toBe("plan_review");
+    if (planItem?.kind === "plan_review") {
+      expect(planItem.steps).toEqual(["自定义第一步", "自定义第二步"]);
+      expect(planItem.continuousAutoRun).toBe(true);
+      expect(planItem.decisions?.[0]?.chosen).toBe("INT8 对称量化");
+    }
+
+    // Subtask retry works on online machine and reports offline blocking cleanly on offline machine
+    await demo.retrySubtask("sub_failed_demo");
+    const retried = demo.subtasks().find(s => s.id === "sub_failed_demo");
+    expect(retried?.state).toBe("running");
+    expect(retried?.attempt).toBe(2);
+
+    await demo.retrySubtask("itm_sub_offline_long");
+    const offline = demo.subtasks().find(s => s.id === "itm_sub_offline_long");
+    expect(offline?.state).toBe("failed");
+    expect(offline?.blockingReason).toContain("离线");
+
+    demo.close();
+  });
+
+  test("DesktopBridgeDataSource rejects non-loopback configs and projects Rust snapshots cleanly", () => {
+    expect(getDesktopBridgeConfig()).toBeNull();
+
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:45678", token: "test_token", client: "bosun-desktop", artifactExternalBrowser: true },
+      {
+        state: {
+          connectionState: "connected",
+          authState: { accountId: "acc_desk", deviceId: "dev_desk" },
+          machines: [
+            {
+              id: "dev_m1",
+              name: "Mac Studio",
+              platform: "macos-arm64",
+              online: true,
+              isLocal: true,
+              lastSeenMs: Date.now(),
+              runtimes: [
+                { id: "claude", displayName: "Claude Code", installed: true, enabled: true, loggedIn: true, healthy: true, models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }] },
+              ],
+            },
+          ],
+          projects: [{ id: "prj_1", machineId: "dev_m1", name: "bosun", path: "/tmp/bosun", branch: "main" }],
+          threads: [
+            {
+              id: "thr_desk_1",
+              title: "Desktop Shared UI Thread",
+              machineId: "dev_m1",
+              machineName: "Mac Studio",
+              projectId: "prj_1",
+              projectName: "bosun",
+              runtime: "claude",
+              model: "claude-sonnet-4-6",
+              permissionMode: "auto_edit",
+              workspaceMode: "worktree",
+              branch: "main",
+              badge: "done",
+              unreadCount: 0,
+              pendingAttentionCount: 0,
+              pinned: false,
+              archived: false,
+              preview: "Ready",
+              updatedAtMs: Date.now(),
+            },
+          ],
+          attention: [],
+          subtasks: [
+            {
+              id: "sub_desk_1",
+              threadId: "thr_desk_1",
+              threadTitle: "Desktop Shared UI Thread",
+              title: "Cross-machine build check",
+              machineId: "dev_m1",
+              machineName: "Mac Studio",
+              machineOnline: true,
+              runtime: "claude",
+              status: "failed",
+              phase: "failed",
+              currentAction: "Compile check failed",
+              dependsOn: ["lint"],
+              progressCompleted: 1,
+              progressTotal: 2,
+              errorDetail: "exit code 1",
+              canRetry: true,
+              latestOutput: "exit code 1",
+              updatedAtMs: Date.now(),
+            },
+          ],
+          usage: { totalTokens: 1000, totalCostUsd: 1.5, activeSessions: 2, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {
+          thr_desk_1: {
+            summary: {
+              id: "thr_desk_1",
+              title: "Desktop Shared UI Thread",
+              machineId: "dev_m1",
+              machineName: "Mac Studio",
+              projectId: "prj_1",
+              projectName: "bosun",
+              runtime: "claude",
+              model: "claude-sonnet-4-6",
+              permissionMode: "auto_edit",
+              workspaceMode: "worktree",
+              branch: "main",
+              badge: "done",
+              unreadCount: 0,
+              pendingAttentionCount: 0,
+              pinned: false,
+              archived: false,
+              preview: "Ready",
+              updatedAtMs: Date.now(),
+            },
+            timeline: [
+              { kind: "artifact_card", id: "itm_art", artifactId: "art_1", title: "Report.html", byteLen: 120, tsMs: Date.now() },
+            ],
+            isRunning: false,
+            queuedMessages: [],
+          },
+        },
+      },
+    );
+
+    expect(bridge.threads()[0]?.location.permissionMode).toBe("auto_edit");
+    expect(bridge.subtasks()[0]?.dependsOn).toEqual(["lint"]);
+    expect(bridge.subtasks()[0]?.canRetry).toBe(true);
+    expect(bridge.thread("thr_desk_1")?.items[0]?.kind).toBe("artifact");
+    expect(typeof bridge.openArtifactExternal).toBe("function");
+    bridge.close();
+  });
+
+  test("DesktopBridgeDataSource preserves verified machine permission caps, clamped PlanReview modes, Subtask state, and Attention routing", () => {
+    const bridge = new DesktopBridgeDataSource(
+      {
+        baseUrl: "http://127.0.0.1:43211",
+        token: "tok_test_verified_recv",
+        client: "bosun-desktop",
+        artifactExternalBrowser: true,
+      },
+      {
+        state: {
+          connectionState: { kind: "connected" },
+          authState: { kind: "signed_in", accountId: "acc_test", deviceId: "dev_cli", email: "dev@bosun.test" },
+          machines: [
+            {
+              id: "dev_studio",
+              name: "Studio Mac M4",
+              platform: "macOS",
+              online: true,
+              isLocal: false,
+              lastSeenMs: 1_765_000_001_000,
+              permissionCap: "auto_edit",
+              runtimes: [
+                {
+                  id: "claude",
+                  displayName: "Claude Code",
+                  installed: true,
+                  enabled: true,
+                  loggedIn: true,
+                  healthy: true,
+                  version: "2.1.48",
+                  defaultModel: "claude-sonnet-4-6",
+                  permissionCap: "approval_required",
+                  models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", isDefault: true }],
+                },
+                {
+                  id: "codex",
+                  displayName: "Codex",
+                  installed: true,
+                  enabled: true,
+                  loggedIn: true,
+                  healthy: true,
+                  version: "0.104.0",
+                  defaultModel: "gpt-5.3-codex",
+                  permissionCap: "auto_edit",
+                  models: [{ id: "gpt-5.3-codex", label: "GPT-5.3 Codex", isDefault: true }],
+                },
+              ],
+            },
+          ],
+          projects: [
+            { id: "prj_bosun", machineId: "dev_studio", name: "bosun", path: "/Users/dev/bosun", branch: "main" },
+          ],
+          threads: [
+            {
+              id: "thr_verified_1",
+              title: "Remote Plan & Subtask Thread",
+              machineId: "dev_studio",
+              machineName: "Studio Mac M4",
+              projectId: "prj_bosun",
+              projectName: "bosun",
+              runtime: "claude",
+              model: "claude-sonnet-4-6",
+              permissionMode: "approval_required",
+              workspaceMode: "worktree",
+              branch: "main",
+              badge: { waiting: "plan_review" },
+              unreadCount: 0,
+              pendingAttentionCount: 1,
+              pinned: false,
+              archived: false,
+              preview: "",
+              updatedAtMs: 1_765_000_002_200,
+            },
+          ],
+          attention: [
+            {
+              id: "att_itm_plan_v1",
+              requestId: "pln_verified_1",
+              threadId: "thr_verified_1",
+              threadTitle: "Remote Plan & Subtask Thread",
+              machineName: "Studio Mac M4",
+              kind: "plan_review",
+              title: "Deploy Cache Policy",
+              subtitle: "Review and approve implementation plan",
+              createdAtMs: 1_765_000_002_100,
+            },
+            {
+              id: "att_sub_tsk_verified_1",
+              requestId: "tsk_verified_1",
+              threadId: "thr_verified_1",
+              threadTitle: "Remote Plan & Subtask Thread",
+              machineName: "Studio Mac M4",
+              kind: "subtask_input",
+              title: "Verify remote cache shard",
+              subtitle: "Waiting for canary confirmation",
+              createdAtMs: 1_765_000_002_200,
+            },
+          ],
+          subtasks: [
+            {
+              id: "tsk_verified_1",
+              threadId: "thr_verified_1",
+              threadTitle: "Remote Plan & Subtask Thread",
+              title: "Verify remote cache shard",
+              machineId: "dev_studio",
+              machineName: "Studio Mac M4",
+              machineOnline: true,
+              runtime: "codex",
+              status: "waiting_input",
+              phase: "blocked",
+              currentAction: "Waiting for canary confirmation",
+              attempt: 1,
+              attemptId: "tsk_verified_1.a1",
+              permissionMode: "auto_edit",
+              canRetry: false,
+              latestOutput: "Waiting for canary confirmation",
+              updatedAtMs: 1_765_000_002_200,
+            },
+          ],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 1, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {
+          thr_verified_1: {
+            summary: {
+              id: "thr_verified_1",
+              title: "Remote Plan & Subtask Thread",
+              machineId: "dev_studio",
+              machineName: "Studio Mac M4",
+              projectId: "prj_bosun",
+              projectName: "bosun",
+              runtime: "claude",
+              model: "claude-sonnet-4-6",
+              permissionMode: "approval_required",
+              workspaceMode: "worktree",
+              branch: "main",
+              badge: { waiting: "plan_review" },
+              unreadCount: 0,
+              pendingAttentionCount: 1,
+              pinned: false,
+              archived: false,
+              preview: "",
+              updatedAtMs: 1_765_000_002_200,
+            },
+            timeline: [
+              {
+                kind: "plan_review",
+                id: "itm_plan_v1",
+                request_id: "pln_verified_1",
+                bind: "bind_verified_1",
+                plan_hash: "hash_v1",
+                title: "Deploy Cache Policy",
+                markdown: "1. Enforce machine permission cap\n2. Deduplicate replayed cards",
+                steps: ["Enforce machine permission cap", "Deduplicate replayed cards"],
+                allowed_modes: ["read_only", "approval_required", "auto_edit"],
+                decisions: [
+                  {
+                    id: "rollout_scope",
+                    question: "Rollout scope",
+                    options: ["Canary first", "All nodes"],
+                    recommended: "Canary first",
+                  },
+                ],
+                continuous_auto_run: false,
+                status: "pending",
+                ts_ms: 1_765_000_002_100,
+              },
+              {
+                kind: "subtask_card",
+                id: "itm_task_v1",
+                subtask_id: "tsk_verified_1",
+                title: "Verify remote cache shard",
+                status: "waiting_input",
+                summary: "Waiting for canary confirmation",
+                ts_ms: 1_765_000_002_200,
+              },
+            ],
+            isRunning: false,
+            queuedMessages: [],
+          },
+        },
+      },
+    );
+
+    const machines = bridge.machines();
+    expect(machines).toHaveLength(1);
+    expect(machines[0]?.name).toBe("Studio Mac M4");
+    expect(machines[0]?.permissionCap).toBe("auto_edit");
+    expect(machines[0]?.permissionCaps).toEqual({
+      claude: "approval_required",
+      codex: "auto_edit",
+    });
+
+    const snap = bridge.thread("thr_verified_1");
+    expect(snap).toBeDefined();
+    expect(snap?.summary.location.machineName).toBe("Studio Mac M4");
+    expect(snap?.summary.waiting).toEqual(["plan"]);
+
+    const plan = snap?.items.find(i => i.kind === "plan_review");
+    expect(plan?.kind).toBe("plan_review");
+    if (plan?.kind === "plan_review") {
+      expect(plan.requestId).toBe("pln_verified_1");
+      expect(plan.machine).toBe("Studio Mac M4");
+      expect(plan.allowedModes).toEqual(["read_only", "approval_required"]);
+      expect(plan.currentMode).toBe("approval_required");
+      expect(plan.state).toBe("waiting");
+    }
+
+    const sub = snap?.items.find(i => i.kind === "subtask");
+    expect(sub?.kind).toBe("subtask");
+    if (sub?.kind === "subtask") {
+      expect(sub.id).toBe("tsk_verified_1");
+      expect(sub.machine).toBe("Studio Mac M4");
+      expect(sub.machineId).toBe("dev_studio");
+      expect(sub.machineOnline).toBe(true);
+      expect(sub.runtime).toBe("Codex");
+      expect(sub.permissionMode).toBe("auto_edit");
+      expect(sub.attemptId).toBe("tsk_verified_1.a1");
+      expect(sub.state).toBe("waiting_input");
+    }
+
+    const attention = bridge.attentionItems();
+    expect(attention).toHaveLength(2);
+    const planAtt = attention.find(a => a.itemId === "pln_verified_1");
+    expect(planAtt?.machineId).toBe("dev_studio");
+    expect(planAtt?.machineName).toBe("Studio Mac M4");
+    expect(planAtt?.runtime).toBe("Claude Code");
+    const subAtt = attention.find(a => a.itemId === "tsk_verified_1");
+    expect(subAtt?.machineId).toBe("dev_studio");
+    expect(subAtt?.machineName).toBe("Studio Mac M4");
+    expect(subAtt?.runtime).toBe("Codex");
+
+    bridge.close();
+  });
+
+  test("batchGroups enforces exact matching scope and excludes mediated, onceOnly, bosun tools, and heterogeneous commands", () => {
+    const base: ApprovalItem = {
+      id: "ap_1",
+      kind: "approval",
+      requestId: "req_1",
+      bindDigest: "sha256:aaa",
+      type: "command",
+      who: "Claude Code · MacBook Pro",
+      command: "cargo test --offline",
+      cwd: "/repo/bosun",
+      reason: "运行单元测试",
+      state: "pending",
+      ts: 1000,
+    };
+
+    const items: ApprovalItem[] = [
+      base,
+      { ...base, id: "ap_2", requestId: "req_2", bindDigest: "sha256:bbb" },
+      // Different cwd -> MUST NOT join same group
+      { ...base, id: "ap_3", requestId: "req_3", bindDigest: "sha256:ccc", cwd: "/repo/other" },
+      // mediated -> NEVER batchable
+      { ...base, id: "ap_4", requestId: "req_4", bindDigest: "sha256:ddd", mediated: true },
+      // onceOnly -> NEVER batchable
+      { ...base, id: "ap_5", requestId: "req_5", bindDigest: "sha256:eee", onceOnly: true },
+      // bosun orchestration MCP tool -> NEVER batchable
+      {
+        ...base,
+        id: "ap_6",
+        requestId: "req_6",
+        bindDigest: "sha256:fff",
+        type: "tool",
+        tool: { server: "bosun", name: "spawn_tasks", writes: true, args: [["count", "2"]] },
+      },
+      {
+        ...base,
+        id: "ap_7",
+        requestId: "req_7",
+        bindDigest: "sha256:ggg",
+        type: "tool",
+        tool: { server: "bosun", name: "spawn_tasks", writes: true, args: [["count", "2"]] },
+      },
+      // Non-bosun MCP tool with identical args -> batchable
+      {
+        ...base,
+        id: "ap_8",
+        requestId: "req_8",
+        bindDigest: "sha256:hhh",
+        type: "tool",
+        tool: { server: "github", name: "get_pr", writes: false, args: [["id", "42"]] },
+      },
+      {
+        ...base,
+        id: "ap_9",
+        requestId: "req_9",
+        bindDigest: "sha256:iii",
+        type: "tool",
+        tool: { server: "github", name: "get_pr", writes: false, args: [["id", "42"]] },
+      },
+    ];
+
+    expect(batchKey(items[3]!)).toBeNull();
+    expect(batchKey(items[4]!)).toBeNull();
+    expect(batchKey(items[5]!)).toBeNull();
+
+    const groups = batchGroups(items);
+    expect(groups).toHaveLength(2);
+    expect(groups[0]?.entries.map(e => e.id)).toEqual(["ap_1", "ap_2"]);
+    expect(groups[1]?.entries.map(e => e.id)).toEqual(["ap_8", "ap_9"]);
+  });
+
+  test("DesktopBridgeDataSource maps real model catalogs without fake defaults and dispatches set_thread_model", async () => {
+    const dispatched: Array<{ token: string | null; body: Record<string, unknown> }> = [];
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === "/api/desktop/action" && req.method === "POST") {
+          dispatched.push({
+            token: req.headers.get("X-Bosun-Desktop-Token"),
+            body: (await req.json()) as Record<string, unknown>,
+          });
+          return Response.json({ ok: true, state: null });
+        }
+        return Response.json({ ok: true });
+      },
+    });
+
+    try {
+      const bridge = new DesktopBridgeDataSource(
+        { baseUrl: `http://127.0.0.1:${srv.port}`, token: "tok_test", client: "bosun-desktop" },
+        {
+          state: {
+            connectionState: { kind: "connected" },
+            authState: { kind: "signed_in", account_id: "acc_test", device_id: "dev_client" },
+            machines: [
+              {
+                id: "dev_m1",
+                name: "Workstation",
+                platform: "macOS",
+                online: true,
+                isLocal: true,
+                lastSeenMs: 1_765_000_000_000,
+                permissionCap: "auto_edit",
+                runtimes: [
+                  {
+                    id: "claude",
+                    displayName: "Claude Code",
+                    installed: true,
+                    loggedIn: true,
+                    healthy: true,
+                    enabled: true,
+                    version: "2.1.48",
+                    remainingFraction: 0.64,
+                    limited: false,
+                    models: [
+                      {
+                        id: "claude-opus-4-6",
+                        label: "Claude Opus 4.6",
+                        description: "深度推理模型",
+                        isDefault: true,
+                        efforts: ["medium", "high"],
+                        defaultEffort: "high",
+                        fastOutput: false,
+                      },
+                    ],
+                  },
+                ],
+              },
+            ],
+            projects: [],
+            threads: [
+              {
+                id: "thr_m1",
+                title: "Model bridge test",
+                machineId: "dev_m1",
+                machineName: "Workstation",
+                projectName: "bosun",
+                runtime: "claude",
+                runtimeEpoch: 2,
+                model: "claude-opus-4-6",
+                effort: "high",
+                fast: false,
+                permissionMode: "auto_edit",
+                workspaceMode: "worktree",
+                badge: "done",
+                unreadCount: 0,
+                pendingAttentionCount: 0,
+                pinned: false,
+                archived: false,
+                preview: "",
+                updatedAtMs: 1_765_000_000_000,
+              },
+            ],
+            attention: [],
+            subtasks: [],
+            usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 1, daily: [], byRuntime: [], quotas: [] },
+          },
+          threadDetails: {},
+        },
+      );
+
+      const rt = bridge.machines()[0]?.runtimes[0];
+      expect(rt?.limits?.[0]?.remaining).toBeCloseTo(0.64);
+      expect(rt?.models).toHaveLength(1);
+      expect(rt?.models?.[0]?.description).toBe("深度推理模型");
+      expect(rt?.models?.[0]?.efforts).toEqual(["medium", "high"]);
+      expect(rt?.models?.[0]?.defaultEffort).toBe("high");
+      expect(rt?.models?.[0]?.fast).toBeFalsy();
+      const cat = runtimeCatalogs(bridge.machines()[0])[0];
+      expect(Boolean(cat?.models[0]?.fastOutput)).toBe(false);
+
+      await bridge.setThreadModel("thr_m1", {
+        runtime: "Claude Code",
+        runtimeId: "claude",
+        model: "claude-opus-4-6",
+        effort: "medium",
+        fast: false,
+      });
+      expect(dispatched).toEqual([
+        {
+          token: "tok_test",
+          body: {
+            kind: "setThreadModel",
+            threadId: "thr_m1",
+            runtimeId: "claude",
+            expectedRuntimeEpoch: 2,
+            model: "claude-opus-4-6",
+            effort: "medium",
+            fast: false,
+          },
+        },
+      ]);
+
+      bridge.close();
+    } finally {
+      srv.stop(true);
+    }
+  });
+});

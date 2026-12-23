@@ -3,15 +3,17 @@ import { sql } from "drizzle-orm";
 import { ed25519Verify } from "@bosun/crypto";
 import {
   activityRowContext, activityRowSigningBytes, ACTIVITY_BUNDLE_BUCKETS, isDeviceId, isPushKind, isPushTime,
-  isFcmToken, isPushToken, MAX_ACTIVITY_ROW_BYTES, MAX_PUSH_TARGETS,
+  isFcmToken, isPushToken, isWebPushAuth, isWebPushEndpoint, isWebPushP256dh, MAX_ACTIVITY_ROW_BYTES, MAX_PUSH_TARGETS,
   PUSH_CLOCK_SKEW_MS, PUSH_ROW_LEASE_MS, pushBytes, verifyActivityKey,
-  type AccountPushKind, type ActivityKey, type ActivityTarget, type DeviceList, type PushDelivery,
+  type AccountPushKind, type ActivityKey, type ActivityTarget, type AnyPushKind, type DeviceList, type PushDelivery,
 } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
 import { PgStore } from "./pg-store.ts";
 import { Store } from "./store.ts";
 
-export const PUSH_OPERATIONS = new Set(["push_register", "push_register_fcm", "push_targets", "push_notify", "push_activity"]);
+export const PUSH_OPERATIONS = new Set([
+  "push_register", "push_register_fcm", "push_register_web", "push_targets", "push_notify", "push_activity",
+]);
 type Retryable = "retry" | { retryAfterMs: number };
 export type GatewayResult = "accepted" | "invalid_token" | "rejected" | Retryable;
 export type PushGateway = (delivery: PushDelivery) => Promise<GatewayResult>;
@@ -43,8 +45,9 @@ const schemas = [
 class TokenInUse extends Error {}
 
 type Registration = {
-  provider?: "fcm";
+  provider?: "fcm" | "web";
   notification: string | null;
+  webPush?: { p256dh: string; auth: string } | null;
   activity: (ActivityKey & { token: string }) | null;
   update: string | null;
   activityFence: number;
@@ -123,6 +126,42 @@ function parseFcmRegistration(message: Record<string, unknown>): Replacement | n
   return { ...empty, notification: notices ? token : null, activity: { token, key, issued, expires, sig } };
 }
 
+function parseWebRegistration(message: Record<string, unknown>, allowLoopback: boolean): Replacement | null {
+  if (!fields(message, ["v", "t", "subscription"])) return null;
+  const { subscription } = message;
+  const cleared = { provider: "web", notification: null, webPush: null, activity: null, update: null } as const;
+  if (subscription === null) return cleared;
+  if (!obj(subscription) || !fields(subscription, ["endpoint", "p256dh", "auth"])) return null;
+  const { endpoint, p256dh, auth } = subscription;
+  if (!isWebPushEndpoint(endpoint, { allowLoopback }) || !isWebPushP256dh(p256dh) || !isWebPushAuth(auth)) return null;
+  return { ...cleared, notification: endpoint, webPush: { p256dh, auth } };
+}
+
+function wakeDelivery(state: Registration, kind: AnyPushKind): WakeDelivery | null {
+  if (!state.notification) return null;
+  if (state.provider === "web") {
+    if (!state.webPush) return null;
+    return {
+      provider: "web",
+      endpoint: state.notification,
+      p256dh: state.webPush.p256dh,
+      auth: state.webPush.auth,
+      kind,
+    };
+  }
+  return { token: state.notification, kind, ...(state.provider && { provider: state.provider }) };
+}
+
+function wakeMatchesState(delivery: WakeDelivery, state?: Registration): boolean {
+  if (!state || state.provider !== delivery.provider) return false;
+  if (delivery.provider === "web") {
+    return state.notification === delivery.endpoint &&
+      state.webPush?.p256dh === delivery.p256dh &&
+      state.webPush?.auth === delivery.auth;
+  }
+  return state.notification === delivery.token;
+}
+
 export class RelayPush {
   readonly ready: Promise<void>;
   private readonly activities = new Map<string, Activity>();
@@ -141,8 +180,15 @@ export class RelayPush {
     private readonly withAccount: AccountActor,
     private readonly track: (work: Promise<void>) => void,
     private readonly fcmEnabled = false,
+    private readonly webEnabled = false,
+    private readonly allowLoopbackWebEndpoint = false,
   ) {
     this.ready = this.initialize();
+  }
+
+  private providerEnabled(provider?: "fcm" | "web"): boolean {
+    if (!provider) return true;
+    return provider === "fcm" ? this.fcmEnabled : this.webEnabled;
   }
 
   private async initialize() {
@@ -187,8 +233,12 @@ export class RelayPush {
     const candidates = [state.notification, state.activity?.token, state.update].filter((token): token is string => !!token);
     const unique = new Set(candidates);
     if (!state.provider && unique.size !== candidates.length) return false;
-    // Legacy APNs ownership keys are unchanged. FCM uses its own token namespace.
-    const tokens = [...unique].map(token => state.provider === "fcm" ? `fcm:${token}` : token);
+    // Legacy APNs ownership keys are unchanged. FCM and Web Push use isolated namespaces.
+    const tokens = [...unique].map(token =>
+      state.provider === "fcm" ? `fcm:${token}`
+        : state.provider === "web" ? `web:${token}`
+        : token,
+    );
     try {
       if (this.store instanceof PgStore) {
         await this.store.db.transaction(async tx => {
@@ -224,7 +274,8 @@ export class RelayPush {
     const registered = await this.registrations(account);
     for (const [device, state] of registered) {
       if (device === excludeDevice) continue;
-      if (state.notification && (this.fcmEnabled || !state.provider) && activeRole(list, device, "client")) {
+      if (state.notification && this.providerEnabled(state.provider) &&
+          (state.provider !== "web" || state.webPush) && activeRole(list, device, "client")) {
         return true;
       }
     }
@@ -243,12 +294,14 @@ export class RelayPush {
     if (!inCooldown) this.accountPushCooldown.set(cooldownKey, now);
     const registered = await this.registrations(account);
     let reachable = 0;
-    const targets: Array<[string, Registration]> = [];
+    const targets: Array<[string, Registration, WakeDelivery]> = [];
     for (const [recipient, state] of registered) {
       if (recipient === excludeDevice) continue;
-      if (!state.notification || (!this.fcmEnabled && state.provider) || !activeRole(list, recipient, "client")) continue;
+      if (!this.providerEnabled(state.provider) || !activeRole(list, recipient, "client")) continue;
+      const delivery = wakeDelivery(state, kind);
+      if (!delivery) continue;
       reachable++;
-      targets.push([recipient, state]);
+      targets.push([recipient, state, delivery]);
     }
     if (!reachable) {
       if (!inCooldown) {
@@ -258,10 +311,10 @@ export class RelayPush {
       return 0;
     }
     if (inCooldown) return reachable;
-    for (const [recipient, state] of targets) {
+    for (const [recipient, state, delivery] of targets) {
       const wake: Wake = {
         writer: null, recipient,
-        delivery: { token: state.notification!, kind, ...(state.provider && { provider: state.provider }) },
+        delivery,
         retry: retryUntil(now + RETRY_WINDOW_MS), sending: false,
       };
       if (!this.wakes.has(account)) this.wakes.set(account, new Set());
@@ -317,7 +370,8 @@ export class RelayPush {
   }
 
   private registrationChanged(account: string, device: string, previous: Registration, state: Registration) {
-    if (previous.provider !== state.provider || previous.notification !== state.notification) {
+    if (previous.provider !== state.provider || previous.notification !== state.notification ||
+        previous.webPush?.p256dh !== state.webPush?.p256dh || previous.webPush?.auth !== state.webPush?.auth) {
       this.dropWakes(account, wake => wake.recipient === device);
     }
     const id = `${account}/${device}`;
@@ -387,17 +441,25 @@ export class RelayPush {
     this.time = now;
     const spend = (operation: keyof typeof REQUESTS_PER_MINUTE, suffix = "") =>
       this.spend(`${account}/${device}/${operation}/${suffix}`, REQUESTS_PER_MINUTE[operation], now);
-    if (message.t === "push_register" || message.t === "push_register_fcm") {
+    if (message.t === "push_register" || message.t === "push_register_fcm" || message.t === "push_register_web") {
       if (sender.role !== "client") return reject("not_client");
       if (message.t === "push_register_fcm" && !this.fcmEnabled) return reject("unknown_type");
-      const registration = message.t === "push_register_fcm" ? parseFcmRegistration(message) : parseRegistration(message);
+      if (message.t === "push_register_web" && !this.webEnabled) return reject("unknown_type");
+      const registration = message.t === "push_register_fcm"
+        ? parseFcmRegistration(message)
+        : message.t === "push_register_web"
+          ? parseWebRegistration(message, this.allowLoopbackWebEndpoint)
+          : parseRegistration(message);
       if (!registration || (registration.activity && !verifyActivityKey(list, device, registration.activity, now))) return reject();
       if (!spend("push_register")) return reject("rate_limit");
       const all = await this.registrations(account);
       const previous = all.get(device) ?? empty();
       const proof = registration.activity;
       const exact = registration.provider === previous.provider && registration.notification === previous.notification &&
-        registration.update === previous.update && JSON.stringify(registration.activity) === JSON.stringify(previous.activity);
+        registration.update === previous.update &&
+        registration.webPush?.p256dh === previous.webPush?.p256dh &&
+        registration.webPush?.auth === previous.webPush?.auth &&
+        JSON.stringify(registration.activity) === JSON.stringify(previous.activity);
       if (proof && proof.issued <= previous.activityFence && !exact) return reject("stale_push_key");
       const state = {
         ...registration,
@@ -420,7 +482,7 @@ export class RelayPush {
       if (!spend("push_targets")) return reject("rate_limit");
       const targets: ActivityTarget[] = [];
       for (const [device, { activity, provider }] of await this.registrations(account)) {
-        if (!activity || (!this.fcmEnabled && provider) || !verifyActivityKey(list, device, activity, now)) continue;
+        if (!activity || !this.providerEnabled(provider) || !verifyActivityKey(list, device, activity, now)) continue;
         const { key, issued, expires, sig } = activity;
         targets.push({ device, key, issued, expires, sig });
         if (targets.length === MAX_PUSH_TARGETS) break;
@@ -435,10 +497,13 @@ export class RelayPush {
       if (!await this.claimWake(account, device, kind, id, now)) return;
       const registrations = await this.registrations(account);
       for (const [recipient, state] of registrations) {
-        if (!state.notification || (!this.fcmEnabled && state.provider) || !activeRole(list, recipient, "client")) continue;
-        const wake: Wake = { writer: device, recipient,
-          delivery: { token: state.notification, kind, ...(state.provider && { provider: state.provider }) },
-          retry: retryUntil(now + RETRY_WINDOW_MS), sending: false };
+        if (!this.providerEnabled(state.provider) || !activeRole(list, recipient, "client")) continue;
+        const delivery = wakeDelivery(state, kind);
+        if (!delivery) continue;
+        const wake: Wake = {
+          writer: device, recipient, delivery,
+          retry: retryUntil(now + RETRY_WINDOW_MS), sending: false,
+        };
         if (!this.wakes.has(account)) this.wakes.set(account, new Set());
         this.wakes.get(account)!.add(wake);
         this.deliverWake(account, wake, list, state);
@@ -455,7 +520,7 @@ export class RelayPush {
       activityRowSigningBytes(activityRowContext(account, to, key), bytes.subarray(0, -64)), bytes.subarray(-64))) return reject();
     if (!spend("push_activity")) return reject("rate_limit");
     const state = await this.registration(account, to);
-    if (!state?.activity || (!this.fcmEnabled && state.provider) || state.activity.key !== key ||
+    if (!state?.activity || !this.providerEnabled(state.provider) || state.activity.key !== key ||
         !verifyActivityKey(list, to, state.activity, now)) return reject("unknown_push_target");
     const id = `${account}/${to}`;
     const activity = this.activities.get(id) ?? {
@@ -506,7 +571,7 @@ export class RelayPush {
     const now = this.now();
     const writerValid = wake.writer === null || activeRole(list, wake.writer, "machine");
     if (!writerValid || !activeRole(list, wake.recipient, "client") ||
-        state?.notification !== wake.delivery.token || state.provider !== wake.delivery.provider || now >= wake.retry.expires) {
+        !wakeMatchesState(wake.delivery, state) || now >= wake.retry.expires) {
       this.removeWake(account, wake);
       return;
     }
@@ -520,14 +585,15 @@ export class RelayPush {
       if (enabled && activeRole(list, wake.recipient, "client")) {
         if (result === "invalid_token") {
           const current = await this.registration(account, wake.recipient);
-          if (current?.notification === wake.delivery.token && current.provider === wake.delivery.provider) {
-            const next = current.provider === "fcm" ? { ...empty(), activityFence: current.activityFence }
-              : { ...current, notification: null };
+          if (wakeMatchesState(wake.delivery, current)) {
+            const next = current!.provider === "fcm" || current!.provider === "web"
+              ? { ...empty(), activityFence: current!.activityFence }
+              : { ...current!, notification: null };
             await this.save(account, wake.recipient, next);
-            this.registrationChanged(account, wake.recipient, current, next);
+            this.registrationChanged(account, wake.recipient, current!, next);
           }
         } else if (result === "retry" || typeof result === "object") {
-          backOff(wake.retry, result, this.now(), 0, wake.delivery.provider === "fcm");
+          backOff(wake.retry, result, this.now(), 0, wake.delivery.provider === "fcm" || wake.delivery.provider === "web");
           const writerStillValid = wake.writer === null || activeRole(list, wake.writer, "machine");
           if (writerStillValid && wake.retry.attempts < MAX_ATTEMPTS &&
               wake.retry.next < wake.retry.expires) return;

@@ -22,11 +22,14 @@ import { parseDevice, validated } from "./wire.ts";
 import { isPrivateStagingOtp, isStagingAccountOrigin, randomEmailOtp, stagingDeletionFixtureEmail, stagingEmails, stagingOtp, type StagingOtpConfig } from "./staging-otp.ts";
 import { stagingOtpState, testerAttemptWindowMs } from "./staging-otp-state.ts";
 import { InProcessActorHost } from "./actor.ts";
+import { normalizeWebOrigins } from "./cors.ts";
 
 export type Registration = "closed" | "invite" | "open";
 export type EmailSender = (message: { email: string; otp: string }) => Promise<void>;
 export interface AccountOptions {
   origin: string;
+  /** Additional browser origins allowed to call account HTTP/WS APIs (CORS + Origin allowlist). */
+  webOrigins?: readonly string[];
   secret: string;
   registration?: Registration;
   sendEmail?: EmailSender;
@@ -67,6 +70,7 @@ interface Services {
     rotate(req: Request, ip: string, session: () => Promise<{ userId: string; createdAt: number } | null>): Promise<Response>;
     abort(req: Request, ip: string): Promise<Response>;
   };
+  webPushPublicKey?: string;
   now(): number;
 }
 
@@ -111,6 +115,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   if (url.origin !== options.origin || !secure || options.secret.length < 32) {
     throw new Error("relay accounts require an HTTPS origin (or HTTP on loopback) and a Better Auth secret of at least 32 characters");
   }
+  const webOrigins = normalizeWebOrigins(options.webOrigins, { allowLoopbackHttp: isRelayLoopback(url.hostname) });
+  const allowedOrigins = new Set<string>([options.origin, ...webOrigins]);
+  const isAllowedOrigin = (reqOrigin: string | null): reqOrigin is string =>
+    reqOrigin !== null && allowedOrigins.has(reqOrigin);
   const isAdmin = (userId: string) => pg ? pg.isAdmin(userId)
     : !!sqlite!.db.query("SELECT 1 FROM relay_admin WHERE userId = ?").get(userId);
   const invite = (email: string) => pg ? pg.invite(email)
@@ -172,6 +180,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
   const auth = betterAuth({
     baseURL: options.origin,
+    ...(webOrigins.length > 0 && { trustedOrigins: [options.origin, ...webOrigins] }),
     secret: options.secret,
     database: store instanceof Store
       ? drizzleAdapter(drizzle(store.db), { provider: "sqlite", schema: sqliteAuthSchema })
@@ -308,7 +317,8 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         },
       }),
       passkey({
-        rpName: "Bosun relay", rpID: url.hostname, origin: options.origin,
+        rpName: "Bosun relay", rpID: url.hostname,
+        origin: webOrigins.length > 0 ? [options.origin, ...webOrigins] : options.origin,
         authenticatorSelection: { residentKey: "required", userVerification: "required" },
       }),
     ],
@@ -496,7 +506,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const read = op === "" && req.method === "GET";
     const beginRegistration = op === "/passkeys/begin" && req.method === "GET";
     if (!read && !beginRegistration && req.method !== "POST") return reject("not_found", 404);
-    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
     if (!charge(loginRequests, clientIp || undefined)) return throttled(2);
     const headers = new Headers({ Origin: options.origin });
     const cookies = req.headers.get("Cookie");
@@ -684,7 +694,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
 
   async function announce(req: Request, userId: string, scoped?: { device: string; account: string; token: string }): Promise<Response> {
-    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
     let notice: JoinAnnouncement;
     try {
       const body = await smallJson(req);
@@ -887,7 +897,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         if (!parsedHeader) return reject("unauthorized", 401);
         accountId = parsedHeader.account;
       } else {
-        if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+        if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
         const session = await loginSession(req.headers);
         if (!session) return reject("unauthorized", 401);
         if (isTester(session.user.email)) return reject(testerReauthError, 403);
@@ -1045,7 +1055,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
 
   async function handleNativeOAuthExchange(req: Request, clientIp: string): Promise<Response> {
-    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
     if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
     const body = await smallJson(req, "application/json", 2048);
     if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
@@ -1067,7 +1077,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   }
 
   async function handleNativeOAuthPoll(req: Request, clientIp: string): Promise<Response> {
-    if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+    if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
     if (options.rateLimit !== false && !charge(oauthPolls, clientIp || undefined)) return throttled(2);
     const body = await smallJson(req, "application/json", 1024);
     if (typeof body !== "object") return reject("invalid", body === "too_large" ? 413 : 400);
@@ -1086,7 +1096,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
 
   async function handleMachineEmailSignIn(req: Request, path: string, clientIp: string): Promise<Response> {
     const reqOrigin = req.headers.get("Origin");
-    if (reqOrigin && reqOrigin !== options.origin) return reject("forbidden", 403);
+    if (reqOrigin && !isAllowedOrigin(reqOrigin)) return reject("forbidden", 403);
     if (options.rateLimit !== false && !charge(loginRequests, clientIp)) return throttled(2);
     const body = await smallJson(req);
     if (body === "too_large") return reject("invalid", 413);
@@ -1205,7 +1215,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if (path === RECOVERY_ROTATE_PATH) {
       if (req.method !== "POST" || !services.recovery?.available()) return recoveryError("recovery_upgrade_required", 404);
-      if (req.headers.get("Origin") !== options.origin) return recoveryError("forbidden", 403);
+      if (!isAllowedOrigin(req.headers.get("Origin"))) return recoveryError("forbidden", 403);
       return services.recovery.rotate(req, clientIp, async () => {
         const session = await auth.api.getSession({
           headers: req.headers, query: { disableCookieCache: true, disableRefresh: true },
@@ -1215,7 +1225,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     }
     if (path === RECOVERY_ROTATE_ABORT_PATH) {
       if (req.method !== "POST" || !services.recovery?.configured()) return recoveryError("recovery_upgrade_required", 404);
-      if (req.headers.get("Origin") !== options.origin) return recoveryError("forbidden", 403);
+      if (!isAllowedOrigin(req.headers.get("Origin"))) return recoveryError("forbidden", 403);
       return services.recovery.abort(req, clientIp);
     }
     if (req.method === "GET" && path === "/v0/auth/providers") {
@@ -1265,7 +1275,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     const account = await webAccount(user.id);
     if (account?.disabled) return reject("disabled", 403);
     if (path === "/v0/accounts/reset" && req.method === "POST") {
-      if (req.headers.get("Origin") !== options.origin) return reject("forbidden", 403);
+      if (!isAllowedOrigin(req.headers.get("Origin"))) return reject("forbidden", 403);
       if (!account || !user.emailVerified || !resetAllowed(user.email) || !fresh(session.session)) return reject("reauth_required", 403);
       return locked(account.accountId, async () => {
         const result = await createAccount(req, user, { old: account.accountId, session: session.session.id });
@@ -1312,11 +1322,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
           pairV1: true,
           vaults,
           ...(services.recovery?.available() && { recoveryRotationV1: true, recoveryRotationAbortV1: true }),
+          ...(services.webPushPublicKey && { webPushPublicKey: services.webPushPublicKey }),
         });
       }
       if (req.method === "POST") {
-        const origin = req.headers.get("Origin");
-        if (origin && origin !== options.origin) return reject("forbidden", 403);
+        const reqOrigin = req.headers.get("Origin");
+        if (reqOrigin && !isAllowedOrigin(reqOrigin)) return reject("forbidden", 403);
         if (!account && isTester(user.email) && !(user.emailVerified &&
             await testerState.mayBind(user.email.toLowerCase(), session.session.id, Date.now()))) return reject("tester_claim_required", 403);
         return createAccount(req, user);

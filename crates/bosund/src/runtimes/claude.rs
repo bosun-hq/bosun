@@ -9,16 +9,17 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::{mpsc, Mutex};
 use tracing::debug;
 
 use crate::approvals::{
-    classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
-    denied_project_component, sha256_b64u, ActionKind, ApprovalChoice, ApprovalPolicyAction,
-    ApprovalScope, ApprovalType, McpActionRef, PendingApprovalDetails, PolicyEvalContext,
-    QuestionAnswerEntry, QuestionDef, QuestionOptionDef, RuleEffect,
+    classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_plan_bind,
+    compute_question_bind, denied_project_component, permission_mode_str, plan_hash,
+    plan_modes_for_ceiling, sha256_b64u, strictest_mode, ActionKind, ApprovalChoice,
+    ApprovalPolicyAction, ApprovalScope, ApprovalType, McpActionRef, PendingApprovalDetails,
+    PolicyEvalContext, QuestionAnswerEntry, QuestionDef, QuestionOptionDef, RuleEffect,
 };
 use crate::config::user_home;
 use crate::protocol::{LimitWindowKind, PermissionMode, RuntimeId};
@@ -768,10 +769,79 @@ fn build_claude_control_deny(
     })
 }
 
-async fn write_claude_stdin(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
+async fn write_claude_stdin<W: AsyncWrite + Unpin>(stdin: &Arc<Mutex<W>>, payload: &Value) {
     let mut guard = stdin.lock().await;
     let _ = guard.write_all(format!("{payload}\n").as_bytes()).await;
     let _ = guard.flush().await;
+}
+
+fn extract_plan_markdown(input: &Value) -> String {
+    if let Some(plan) = input
+        .get("plan")
+        .or_else(|| input.get("markdown"))
+        .and_then(Value::as_str)
+    {
+        if !plan.trim().is_empty() {
+            return plan.to_owned();
+        }
+    }
+    if let Some(steps) = input.get("steps").and_then(Value::as_array) {
+        let rendered: Vec<String> = steps
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .enumerate()
+            .map(|(idx, s)| format!("{}. {}", idx + 1, s))
+            .collect();
+        if !rendered.is_empty() {
+            return rendered.join("\n");
+        }
+    }
+    serde_json::to_string_pretty(input).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn build_updated_plan_input(
+    original_input: &Value,
+    res: &crate::approvals::ApprovalResolution,
+) -> Value {
+    let mut obj = original_input
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if let Some(steps) = &res.plan_steps {
+        obj.insert("planSteps".to_owned(), json!(steps));
+        let mut rendered = steps
+            .iter()
+            .enumerate()
+            .map(|(idx, step)| format!("{}. {}", idx + 1, step))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Some(decisions) = &res.plan_decisions {
+            if !decisions.is_empty() {
+                rendered.push_str("\n\nSelected decisions:\n");
+                for (k, v) in decisions {
+                    rendered.push_str(&format!("- {k}: {v}\n"));
+                }
+            }
+        }
+        obj.insert("plan".to_owned(), Value::String(rendered));
+    }
+    if let Some(decisions) = &res.plan_decisions {
+        obj.insert("planDecisions".to_owned(), json!(decisions));
+    }
+    if let Some(eff_mode) = res.effective_mode {
+        obj.insert(
+            "mode".to_owned(),
+            Value::String(permission_mode_str(eff_mode).to_owned()),
+        );
+    }
+    if let Some(fb) = &res.feedback {
+        if !fb.trim().is_empty() {
+            obj.insert("feedback".to_owned(), Value::String(fb.clone()));
+        }
+    }
+    Value::Object(obj)
 }
 
 fn build_claude_policy_and_binding(
@@ -995,7 +1065,7 @@ fn build_claude_policy_and_binding(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn handle_claude_control_request(
+pub(crate) async fn handle_claude_control_request<W: AsyncWrite + Unpin>(
     request_id: String,
     subtype: String,
     request: Value,
@@ -1003,7 +1073,7 @@ async fn handle_claude_control_request(
     cwd: PathBuf,
     fallback_mode: PermissionMode,
     runtime_gen: String,
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: Arc<Mutex<W>>,
     events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     interaction_ctx: Option<RuntimeInteractionCtx>,
     has_task_mcp: bool,
@@ -1124,6 +1194,202 @@ async fn handle_claude_control_request(
         };
         write_claude_stdin(&stdin, &reply).await;
         return;
+    }
+
+    // 1a. ExitPlanMode -> plan_review / InteractionBroker with planHash + plan_modes binding
+    if classify_claude_tool(&tool_name) == "plan_review" {
+        let Some(ctx) = interaction_ctx else {
+            let deny = build_claude_control_deny(
+                &request_id,
+                "Interactive plan review broker is unavailable.",
+                false,
+                tool_use_id.as_deref(),
+            );
+            write_claude_stdin(&stdin, &deny).await;
+            return;
+        };
+        let markdown = extract_plan_markdown(&input);
+        let p_hash = plan_hash(&markdown);
+        let live_mode = ctx
+            .permissions
+            .thread_mode(&thread_id)
+            .unwrap_or(ctx.mode);
+        let cap = ctx.permissions.mode_cap();
+        let plan_ceiling = if live_mode == PermissionMode::FullAccess {
+            cap
+        } else {
+            strictest_mode(cap, PermissionMode::AutoEdit)
+        };
+        let plan_modes = plan_modes_for_ceiling(plan_ceiling);
+        let mode_strings: Vec<String> = plan_modes
+            .iter()
+            .map(|m| permission_mode_str(*m).to_owned())
+            .collect();
+        let apr_id = new_interaction_id("pln");
+        let item_id = new_interaction_id("itm");
+        let bind = compute_plan_bind(&apr_id, &p_hash, &mode_strings, &runtime_gen)
+            .unwrap_or_else(|_| sha256_b64u(&apr_id));
+        let title = input
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let decisions = input.get("decisions").cloned();
+        let native = json!({
+            "provider": "claude",
+            "thread": thread_id,
+            "item": tool_use_id,
+            "requestId": request_id,
+        });
+        let mut action_obj = Map::new();
+        action_obj.insert("markdown".to_owned(), Value::String(markdown.clone()));
+        action_obj.insert(
+            "currentMode".to_owned(),
+            Value::String(permission_mode_str(live_mode).to_owned()),
+        );
+        if let Some(ref t) = title {
+            action_obj.insert("title".to_owned(), Value::String(t.clone()));
+        }
+        if let Some(ref d) = decisions {
+            action_obj.insert("decisions".to_owned(), d.clone());
+        }
+        let details = PendingApprovalDetails {
+            item_id: item_id.clone(),
+            run_id: None,
+            approval_type: ApprovalType::Tool,
+            action_kind: None,
+            tool: Some(tool_name.clone()),
+            action: Value::Object(action_obj),
+            choices: vec![ApprovalChoice::ApproveOnce, ApprovalChoice::Decline],
+            scopes: vec![ApprovalScope::Once],
+            native,
+            runtime_gen: runtime_gen.clone(),
+            project: ctx.project_id.clone(),
+            workspace: Some(cwd.to_string_lossy().into_owned()),
+            runtime: Some("claude".to_owned()),
+            reason: request
+                .get("decision_reason")
+                .or_else(|| request.get("description"))
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            title: title.clone(),
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            path: None,
+            command: None,
+            changes: None,
+            plan_hash: Some(p_hash.clone()),
+            plan_modes: plan_modes.clone(),
+            exact_action_key: None,
+            profile: None,
+        };
+        let rx = ctx.broker.register_approval(
+            thread_id.clone(),
+            apr_id.clone(),
+            bind.clone(),
+            details,
+        );
+        if let Some(ref tx) = events_tx {
+            let mut detail_obj = Map::new();
+            detail_obj.insert("markdown".to_owned(), Value::String(markdown));
+            detail_obj.insert("planHash".to_owned(), Value::String(p_hash));
+            detail_obj.insert("modes".to_owned(), json!(mode_strings));
+            detail_obj.insert(
+                "currentMode".to_owned(),
+                Value::String(permission_mode_str(live_mode).to_owned()),
+            );
+            detail_obj.insert("runtimeGen".to_owned(), Value::String(runtime_gen));
+            if let Some(ref t) = title {
+                detail_obj.insert("title".to_owned(), Value::String(t.clone()));
+            }
+            if let Some(ref d) = decisions {
+                detail_obj.insert("decisions".to_owned(), d.clone());
+            }
+            let _ = tx.send(TurnEvent::ApprovalRequested {
+                item_id: item_id.clone(),
+                request_id: apr_id.clone(),
+                bind,
+                approval_type: "plan_review".to_owned(),
+                tool: tool_name,
+                summary: title.unwrap_or_else(|| "Plan review".to_owned()),
+                detail: Value::Object(detail_obj),
+            });
+        }
+        let reply = match rx.await {
+            Ok(res) if res.decision == ApprovalChoice::ApproveOnce && !res.cancelled => {
+                if let Some(eff_mode) = res.effective_mode {
+                    ctx.permissions.set_thread_mode(&thread_id, eff_mode);
+                }
+                if let Some(ref tx) = events_tx {
+                    let _ = tx.send(TurnEvent::ApprovalResolved {
+                        item_id,
+                        request_id: apr_id,
+                        decision: res.decision.as_str().to_owned(),
+                    });
+                }
+                let updated = build_updated_plan_input(&input, &res);
+                build_claude_control_allow(&request_id, updated, tool_use_id.as_deref())
+            }
+            Ok(res) => {
+                let cancelled = res.cancelled || res.decision == ApprovalChoice::Cancel;
+                let decision_str = if cancelled { "cancelled" } else { "decline" };
+                if let Some(ref tx) = events_tx {
+                    let _ = tx.send(TurnEvent::ApprovalResolved {
+                        item_id,
+                        request_id: apr_id,
+                        decision: decision_str.to_owned(),
+                    });
+                }
+                let msg = res
+                    .feedback
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("The user declined the plan and requested changes.");
+                build_claude_control_deny(&request_id, msg, cancelled, tool_use_id.as_deref())
+            }
+            Err(_) => {
+                if let Some(ref tx) = events_tx {
+                    let _ = tx.send(TurnEvent::ApprovalResolved {
+                        item_id,
+                        request_id: apr_id,
+                        decision: "cancelled".to_owned(),
+                    });
+                }
+                build_claude_control_deny(
+                    &request_id,
+                    "The plan review was cancelled.",
+                    true,
+                    tool_use_id.as_deref(),
+                )
+            }
+        };
+        write_claude_stdin(&stdin, &reply).await;
+        return;
+    }
+
+    // 1b. Bosun's own embedded loopback Task MCP server (`mcp__bosun__<tool>`).
+    // `task_mcp.rs` enforces Bosun's authoritative signed policy + scope approval gate.
+    // Do NOT stack a redundant Claude-layer approval card on top of `task_mcp.rs`!
+    if let Some(bosun_tool) = tool_name.strip_prefix("mcp__bosun__") {
+        if crate::task_mcp::is_bosun_task_tool(bosun_tool) {
+            let live_mode = interaction_ctx
+                .as_ref()
+                .map(|ctx| ctx.permissions.thread_mode(&thread_id).unwrap_or(ctx.mode))
+                .unwrap_or(fallback_mode);
+            let reply = if live_mode == PermissionMode::ReadOnly
+                && !crate::task_mcp::is_bosun_readonly_tool(bosun_tool)
+            {
+                build_claude_control_deny(
+                    &request_id,
+                    "Read-only mode forbids mutating Bosun orchestration tools.",
+                    false,
+                    tool_use_id.as_deref(),
+                )
+            } else {
+                build_claude_control_allow(&request_id, input, tool_use_id.as_deref())
+            };
+            write_claude_stdin(&stdin, &reply).await;
+            return;
+        }
     }
 
     // 2. General tool -> evaluate PermissionPolicyStore, then prompt via InteractionBroker if Ask.
@@ -1552,7 +1818,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 .config
                 .as_ref()
                 .map(|c| c.mode)
-                .unwrap_or(PermissionMode::ApprovalRequired);
+                .unwrap_or(PermissionMode::AutoEdit);
 
             let attachments = self.take_attachments();
             let mut image_blocks: Vec<Value> = Vec::new();

@@ -1,0 +1,2412 @@
+import { sealBox, sha256 } from "@bosun/crypto";
+import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
+import {
+  authenticateThreadMeta,
+  buildCommand,
+  DeviceList,
+  Keyring,
+  newThread,
+  openCommand,
+  openDiscovery,
+  openGrant,
+  openThreadFrame,
+  openThreadRecord,
+  readProjectSummaries,
+  readRuntimeSummaries,
+  RUNTIME_IDS,
+  type DeviceIdentity,
+} from "@bosun/identity";
+import {
+  b64u,
+  buildMeta,
+  compareReadPosition,
+  EMPTY_META_CURSOR,
+  equalMetaCursor,
+  extendMetaCursor,
+  HlcClock,
+  META_FUTURE_MS,
+  mergeMeta,
+  metaEnvelopeDigest,
+  parseMetaStreamCursor,
+  ProtocolError,
+  relayAuthResponse,
+  type CommandEnvelope,
+  type MetaState,
+  type MetaStreamCursor,
+  type MetaUpdate,
+  type PermissionMode,
+  type ReadPosition,
+  type RecordBody,
+  type WorkspaceCleanupAfter,
+} from "@bosun/protocol";
+import { formatRelativeTime } from "./models/format.ts";
+import { runtimeMeta } from "./models/runtime-visibility.ts";
+import type { WebLocalStore } from "./indexeddb-local-store.ts";
+import type {
+  ApprovalDecision,
+  ApprovalItem,
+  ApprovalReceipt,
+  AttentionItem,
+  BosunDataSource,
+  ConnectionState,
+  CreateThreadInput,
+  DataEvent,
+  DeviceRosterItem,
+  Machine,
+  MachineId,
+  ModelChoice,
+  PendingAttachment,
+  PlanDecisionFork,
+  PlanReviewItem,
+  QuestionAnswer,
+  QuestionItem,
+  QuestionPrompt,
+  RuntimeId,
+  RuntimeLabel,
+  SecretDelivery,
+  SubtaskItem,
+  SubtaskPhase,
+  SubtaskState,
+  ThreadId,
+  ThreadSnapshot,
+  ThreadSummary,
+  TimelineItem,
+  UsageRange,
+  UsageSnapshot,
+  WebPushRegistrationPayload,
+} from "./types.ts";
+import { buildWebPushRegisterMessage, validateRelayUrl } from "./web-account.ts";
+import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
+
+export interface WebLiveSessionOptions {
+  relayUrl: string;
+  accountId: string;
+  keyStore: DeviceKeyStore;
+  localStore: WebLocalStore;
+  allowInsecureLoopback?: boolean;
+  openSocket?: (url: string) => WebSocket;
+  fetchImpl?: typeof fetch;
+  initialDeviceEntries?: readonly unknown[];
+  /** Timeout waiting for real daemon `command_result` acknowledgment (ms). Defaults to 15000. */
+  commandAckTimeoutMs?: number;
+}
+
+const SETTING_DEVS_CACHE = "sync.devs.v0";
+const SETTING_GRANTS_CACHE = "sync.grants.v0";
+const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
+const SETTING_PENDING_META = "sync.pending_meta.v0";
+const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
+const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
+
+interface StreamItemState {
+  itemId: string;
+  chunks: Map<number, string>;
+  fallback: string;
+  startedAt: number;
+}
+
+interface ThreadStreamState {
+  assistant: StreamItemState | null;
+  reasoning: StreamItemState | null;
+  finalizedItems: Set<string>;
+}
+
+interface ActiveMetaSub {
+  id: string;
+  live: boolean;
+  cursor: MetaStreamCursor;
+}
+
+interface PendingOutboundMeta {
+  threadId: ThreadId;
+  update: MetaUpdate;
+  inFlightDigest?: string;
+}
+
+function assembleStreamItem(buf: StreamItemState): string {
+  const ordered = [...buf.chunks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, chunk]) => chunk)
+    .join("");
+  return ordered + buf.fallback;
+}
+
+function isIncomingUnreadRecord(body: { kind?: unknown; status?: unknown }): boolean {
+  const kind = typeof body.kind === "string" ? body.kind : "";
+  const status = typeof body.status === "string" ? body.status : "completed";
+  switch (kind) {
+    case "assistant_message":
+      return status !== "running";
+    case "approval_request":
+    case "question":
+    case "plan_review":
+    case "secret_request":
+    case "task":
+    case "error":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function randomCommandId(): string {
+  return `cmd_${b64u(crypto.getRandomValues(new Uint8Array(18)))}`;
+}
+
+function normalizeLiveMode(raw: unknown): PermissionMode {
+  if (raw === "read_only" || raw === "approval_required" || raw === "auto_edit" || raw === "full_access") {
+    return raw;
+  }
+  if (raw === "auto") return "auto_edit";
+  return "auto_edit";
+}
+
+function normalizeLiveRuntimeId(raw: unknown): RuntimeId {
+  if (raw === "claude" || raw === "codex" || raw === "agy") return raw;
+  return "claude";
+}
+
+function parseMarkdownPlanSteps(markdown: string): string[] {
+  const lines = markdown
+    .split("\n")
+    .map(l => l.replace(/^\s*(?:\d+\.|[-*])\s*/, "").trim())
+    .filter(l => l.length > 0 && !l.startsWith("#"));
+  return lines.length > 0 ? lines : (markdown.trim() ? [markdown.trim()] : []);
+}
+
+function parsePlanDecisions(raw: unknown, chosenMap?: Record<string, unknown>): PlanDecisionFork[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PlanDecisionFork[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id : "";
+    const question = typeof obj.question === "string"
+      ? obj.question
+      : typeof obj.prompt === "string"
+        ? obj.prompt
+        : "";
+    const options = Array.isArray(obj.options)
+      ? obj.options.filter((o): o is string => typeof o === "string" && o.length > 0)
+      : [];
+    if (!id || !question || options.length === 0) continue;
+    const recommended = typeof obj.recommended === "string"
+      ? obj.recommended
+      : typeof obj.selected === "string"
+        ? obj.selected
+        : undefined;
+    const chosenRaw = chosenMap && typeof chosenMap[id] === "string"
+      ? (chosenMap[id] as string)
+      : typeof obj.chosen === "string"
+        ? obj.chosen
+        : undefined;
+    out.push({
+      id,
+      question,
+      options,
+      ...(recommended ? { recommended } : {}),
+      ...(chosenRaw ? { chosen: chosenRaw } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseSubtaskState(raw: unknown): SubtaskState {
+  switch (raw) {
+    case "waiting_approval":
+    case "waiting_input":
+    case "queued":
+    case "running":
+    case "done":
+    case "failed":
+    case "cancelled":
+    case "paused":
+      return raw;
+    default:
+      return "queued";
+  }
+}
+
+function parseSubtaskPhase(raw: unknown): SubtaskPhase | undefined {
+  switch (raw) {
+    case "planning":
+    case "building":
+    case "testing":
+    case "reviewing":
+    case "blocked":
+    case "done":
+    case "failed":
+    case "cancelled":
+      return raw;
+    default:
+      return undefined;
+  }
+}
+
+function recordBodyToTimelineItem(
+  body: RecordBody,
+  machineName: string,
+  ctx?: {
+    threadId?: ThreadId;
+    threadTitle?: string;
+    runtimeLabel?: RuntimeLabel;
+    machinesMap?: Map<MachineId, Machine>;
+  },
+): TimelineItem | null {
+  const data = (body.data ?? {}) as Record<string, unknown>;
+  const ts = typeof body.ts === "number" ? body.ts : Date.now();
+  const runtimeLabel: RuntimeLabel = ctx?.runtimeLabel ?? "Claude Code";
+  switch (body.kind) {
+    case "user_message":
+      return {
+        kind: "user",
+        id: body.item,
+        md: typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
+        ts,
+      };
+    case "assistant_message":
+      return {
+        kind: "assistant",
+        id: body.item,
+        md: typeof data.markdown === "string" ? data.markdown : typeof data.text === "string" ? data.text : "",
+        streaming: body.status === "running",
+        ...(body.status === "interrupted" ? { interrupted: true } : {}),
+        ...(typeof body.run === "string" ? { run: body.run } : {}),
+        ts,
+      };
+    case "reasoning":
+      return {
+        kind: "reasoning",
+        id: body.item,
+        summary: "思考过程",
+        text: typeof data.text === "string" ? data.text : "",
+        durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
+        ts,
+      };
+    case "approval_request": {
+      const state = body.status === "waiting"
+        ? "pending"
+        : body.status === "completed"
+          ? "approved"
+          : body.status === "cancelled"
+            ? "cancelled"
+            : "declined";
+      return {
+        kind: "approval",
+        id: body.item,
+        requestId: typeof data.request === "string" ? data.request : body.item,
+        bindDigest: typeof data.bind === "string" ? data.bind : "",
+        type: data.type === "file_change" || data.type === "network" || data.type === "tool" ? data.type : "command",
+        who: machineName,
+        cwd: typeof data.cwd === "string" ? data.cwd : "",
+        command: typeof data.command === "string" ? data.command : typeof data.title === "string" ? data.title : "待审批操作",
+        reason: typeof data.reason === "string" ? data.reason : "",
+        state,
+        ts,
+      };
+    }
+    case "plan_review": {
+      const state: PlanReviewItem["state"] = body.status === "waiting"
+        ? "waiting"
+        : body.status === "completed"
+          ? "approved"
+          : body.status === "cancelled"
+            ? "cancelled"
+            : "declined";
+      const resolutionObj = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : undefined;
+      const resolutionSteps = Array.isArray(resolutionObj?.steps)
+        ? (resolutionObj.steps as unknown[]).filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : undefined;
+      const markdown = typeof data.markdown === "string" ? data.markdown : "";
+      const steps = resolutionSteps && resolutionSteps.length > 0
+        ? resolutionSteps
+        : parseMarkdownPlanSteps(markdown);
+      const rawModes = Array.isArray(data.modes) ? data.modes : [];
+      const allowedModes: PermissionMode[] = rawModes
+        .map(m => normalizeLiveMode(m))
+        .filter((m, idx, arr) => arr.indexOf(m) === idx);
+      const currentMode = normalizeLiveMode(data.currentMode);
+      const effectiveModes: PermissionMode[] = allowedModes.length > 0
+        ? allowedModes
+        : currentMode === "read_only"
+          ? ["read_only"]
+          : currentMode === "approval_required"
+            ? ["read_only", "approval_required"]
+            : ["read_only", "approval_required", "auto_edit"];
+      const chosenModeRaw = resolutionObj?.effectiveMode ?? resolutionObj?.mode;
+      const chosenMode = typeof chosenModeRaw === "string" ? normalizeLiveMode(chosenModeRaw) : undefined;
+      const chosenDecisionMap = resolutionObj?.decisions && typeof resolutionObj.decisions === "object"
+        ? (resolutionObj.decisions as Record<string, unknown>)
+        : undefined;
+      const decisions = parsePlanDecisions(data.decisions, chosenDecisionMap);
+      const feedback = typeof resolutionObj?.feedback === "string" ? resolutionObj.feedback : undefined;
+      const requestId = typeof data.request === "string" ? data.request : body.item;
+      const bindDigest = typeof data.bind === "string" ? data.bind : undefined;
+      const planHash = typeof data.planHash === "string" ? data.planHash : undefined;
+      const title = typeof data.title === "string" && data.title.trim() ? data.title : "执行计划";
+      return {
+        kind: "plan_review",
+        id: body.item,
+        requestId,
+        ...(bindDigest ? { bindDigest } : {}),
+        ...(planHash ? { planHash } : {}),
+        machine: machineName,
+        runtime: runtimeLabel,
+        title,
+        steps,
+        ...(decisions ? { decisions } : {}),
+        allowedModes: effectiveModes,
+        currentMode,
+        state,
+        ...(state === "approved" ? { continuousAutoRun: true } : {}),
+        ...(chosenMode ? { chosenMode } : {}),
+        ...(feedback ? { feedback } : {}),
+        ...(state === "approved"
+          ? { resolution: `已确认并开始执行${chosenMode ? `（${chosenMode}）` : ""}` }
+          : state === "declined"
+            ? { resolution: feedback ? `已发回修改：${feedback}` : "已发回修改" }
+            : {}),
+        ts,
+      };
+    }
+    case "question": {
+      const rawQuestions = Array.isArray(data.questions) ? data.questions : [];
+      const questions: QuestionPrompt[] = rawQuestions
+        .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+        .map((q, idx) => ({
+          id: typeof q.id === "string" ? q.id : `q_${idx}`,
+          header: typeof q.header === "string" ? q.header : "确认项",
+          prompt: typeof q.prompt === "string" ? q.prompt : "",
+          multiSelect: Boolean(q.multiSelect ?? q.multi_select),
+          allowOther: Boolean(q.allowOther ?? q.allow_other),
+          options: Array.isArray(q.options)
+            ? (q.options as Record<string, unknown>[]).map(o => ({
+                label: typeof o.label === "string" ? o.label : "",
+                ...(typeof o.description === "string" ? { description: o.description } : {}),
+                ...(o.recommended === true ? { recommended: true } : {}),
+              }))
+            : [],
+        }));
+      const qState: QuestionItem["state"] = body.status === "waiting"
+        ? "waiting"
+        : body.status === "completed"
+          ? "answered"
+          : "skipped";
+      return {
+        kind: "question",
+        id: body.item,
+        ...(typeof data.request === "string" ? { requestId: data.request } : {}),
+        ...(typeof data.bind === "string" ? { bindDigest: data.bind } : {}),
+        machine: machineName,
+        runtime: runtimeLabel,
+        questions,
+        state: qState,
+        ts,
+      };
+    }
+    case "task": {
+      const taskId = typeof data.task === "string" ? data.task : body.item;
+      const attemptId = typeof data.attempt === "string" ? data.attempt : undefined;
+      const targetMachineId = typeof data.target === "string"
+        ? data.target
+        : typeof data.machine === "string"
+          ? data.machine
+          : undefined;
+      const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
+      const taskRuntimeId = normalizeLiveRuntimeId(data.runtime);
+      const taskState = parseSubtaskState(data.state ?? body.status);
+      const phase = parseSubtaskPhase(data.phase);
+      const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
+      const attemptNum = attemptNumMatch ? Number(attemptNumMatch[1]) : undefined;
+      const dependsOn = Array.isArray(data.dependsOn)
+        ? (data.dependsOn as unknown[]).filter((d): d is string => typeof d === "string")
+        : undefined;
+      return {
+        kind: "subtask",
+        id: taskId,
+        parentThreadId: ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : ""),
+        parentThreadTitle: ctx?.threadTitle ?? "",
+        ...(typeof data.childThread === "string" ? { childThreadId: data.childThread } : {}),
+        title: typeof data.title === "string" && data.title
+          ? data.title
+          : typeof data.summary === "string" && data.summary
+            ? data.summary
+            : taskId,
+        ...(targetMachineId ? { machineId: targetMachineId } : {}),
+        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ?? machineName),
+        ...(machineEntry ? { machineOnline: machineEntry.online } : {}),
+        runtime: runtimeMeta(taskRuntimeId).label,
+        ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
+        state: taskState,
+        ...(phase ? { phase } : {}),
+        ...(typeof data.currentAction === "string" ? { currentAction: data.currentAction } : {}),
+        ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
+        ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
+        ...(typeof data.error === "string"
+          ? { errorDetail: data.error }
+          : typeof data.errorDetail === "string"
+            ? { errorDetail: data.errorDetail }
+            : {}),
+        ...(typeof data.result === "string"
+          ? { resultSummary: data.result }
+          : typeof data.resultSummary === "string"
+            ? { resultSummary: data.resultSummary }
+            : {}),
+        ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
+        ...(attemptId ? { attemptId } : {}),
+        ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
+        ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
+        summary: typeof data.summary === "string" ? data.summary : typeof data.text === "string" ? data.text : taskId,
+        updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
+        ts,
+      };
+    }
+    case "secret_request": {
+      const rawStatus = body.status as string;
+      const st = rawStatus === "waiting"
+        ? "waiting"
+        : rawStatus === "completed"
+          ? "saved"
+          : rawStatus === "deleted"
+            ? "deleted"
+            : "declined";
+      return {
+        kind: "secret",
+        id: body.item,
+        machine: machineName,
+        runtime: runtimeLabel,
+        label: typeof data.label === "string" ? data.label : typeof data.env === "string" ? data.env : "SECRET",
+        reason: typeof data.reason === "string" ? data.reason : typeof data.description === "string" ? data.description : "",
+        ...(typeof data.url === "string" ? { url: data.url } : {}),
+        consumer: data.consumer && typeof data.consumer === "object"
+          ? { kind: "http", host: String((data.consumer as Record<string, unknown>).host ?? machineName) }
+          : null,
+        login: data.login && typeof data.login === "object"
+          ? { runtime: String((data.login as Record<string, unknown>).runtime ?? "") }
+          : null,
+        ttlHours: typeof data.ttlHours === "number" ? data.ttlHours : 2,
+        state: st,
+        ts,
+      };
+    }
+    case "notice":
+    case "error":
+      return {
+        kind: "notice",
+        id: body.item,
+        tone: body.kind === "error" ? "danger" : "info",
+        title: typeof data.title === "string" ? data.title : body.kind === "error" ? "运行异常" : "提示",
+        body: typeof data.body === "string" ? data.body : typeof data.message === "string" ? data.message : "",
+        ts,
+      };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Browser-native E2EE live session implementing `BosunDataSource`.
+ * Connects `WebDeviceKeys` + `IndexedDbLocalStore` + Bosun's authenticated Relay WebSocket
+ * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
+ * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
+ */
+export class WebLiveSession implements BosunDataSource {
+  readonly mode = "live" as const;
+  readonly accountId: string;
+  readonly relayUrl: string;
+  deviceId: string | undefined;
+
+  private readonly socketUrl: string;
+  private readonly keyStore: DeviceKeyStore;
+  private readonly localStore: WebLocalStore;
+  private readonly openSocket: (url: string) => WebSocket;
+  private readonly listeners = new Set<(event: DataEvent) => void>();
+
+  private device: DeviceIdentity | null = null;
+  private list: DeviceList;
+  private readonly keyrings = new Map<string, Keyring>();
+  private readonly machinesMap = new Map<MachineId, Machine>();
+  private readonly threadsMap = new Map<ThreadId, ThreadSnapshot>();
+  private readonly verifiedThreadHeaders = new Map<
+    ThreadId,
+    { writer: MachineId; runtimeId: RuntimeId; runtimeEpoch: number; imported: boolean }
+  >();
+  private readonly followedThreads = new Set<ThreadId>();
+  private readonly pendingEntries: unknown[] = [];
+  private readonly pendingDiscoveries: Record<string, unknown>[] = [];
+  private readonly pendingGrants: Record<string, unknown>[] = [];
+  private readonly verifiedGrantEnvelopes: Record<string, unknown>[] = [];
+  private devsSynced = false;
+  private lastDevsAfter: number | null = null;
+  private grantCursor = 0;
+  private lastGrantsAfter: number | null = null;
+  private lastDiscsAfter: string | null = null;
+  private metaResumeSupported = false;
+  private hlcClock: HlcClock | null = null;
+  private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
+  private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
+  private readonly threadLatestIncomingPos = new Map<ThreadId, ReadPosition>();
+  private readonly threadMetaStates = new Map<ThreadId, MetaState>();
+  private readonly threadMetaCursors = new Map<ThreadId, MetaStreamCursor>();
+  private readonly activeMetaSubs = new Map<ThreadId, ActiveMetaSub>();
+  private readonly seenMetaDigests = new Set<string>();
+  private pendingOutboundMeta: PendingOutboundMeta[] = [];
+
+  private state: ConnectionState = "offline";
+  private socket: WebSocket | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private closed = false;
+  private blobs: ThreadBlobTransfers;
+  private readonly commandAckTimeoutMs: number;
+  private readonly pendingCommands = new Map<
+    string,
+    {
+      resolve: (body: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private pushWebSupported = false;
+  private pushVapidPublicKey: string | undefined;
+  private pendingPushAck: ((ok: boolean) => void) | null = null;
+
+  constructor(options: WebLiveSessionOptions) {
+    const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
+    this.relayUrl = options.relayUrl;
+    this.socketUrl = validated.socketUrl;
+    this.accountId = options.accountId;
+    this.keyStore = options.keyStore;
+    this.localStore = options.localStore;
+    this.openSocket = options.openSocket ?? ((url: string) => new WebSocket(url));
+    this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
+    this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
+    this.blobs = new ThreadBlobTransfers(
+      this.socketUrl,
+      message => this.sendWire(message),
+      () => false,
+      options.fetchImpl,
+      options.allowInsecureLoopback ? { allowInsecureLoopback: true } : undefined,
+    );
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+    this.device = await loadDeviceKeys(this.keyStore, false);
+    this.deviceId = this.device.device;
+    this.hlcClock = new HlcClock(this.device.device);
+    await this.hydrateFromCache();
+    this.connect();
+  }
+
+  close(): void {
+    this.closed = true;
+    for (const [id, waiter] of this.pendingCommands.entries()) {
+      clearTimeout(waiter.timer);
+      void this.localStore.acknowledge(id);
+      waiter.reject(new ProtocolError("disconnected", `会话已关闭，命令 ${id} 未收到确认`));
+    }
+    this.pendingCommands.clear();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.blobs.disconnect();
+    if (this.socket) {
+      try {
+        this.socket.close(1000, "client_closed");
+      } catch {
+        // Ignore close errors.
+      }
+      this.socket = null;
+    }
+    this.setState("offline");
+  }
+
+  connection(): ConnectionState {
+    return this.state;
+  }
+
+  machines(): Machine[] {
+    return [...this.machinesMap.values()];
+  }
+
+  threads(): ThreadSummary[] {
+    return [...this.threadsMap.values()]
+      .map(snap => snap.summary)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  thread(threadId: ThreadId): ThreadSnapshot | undefined {
+    return this.threadsMap.get(threadId);
+  }
+
+  attentionItems(): AttentionItem[] {
+    const out: AttentionItem[] = [];
+    for (const snap of this.threadsMap.values()) {
+      for (const item of snap.items) {
+        if (item.kind === "approval" && item.state === "pending") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "approval",
+            itemId: item.id,
+            title: item.command,
+            subtitle: item.reason || item.cwd,
+            ts: item.ts,
+          });
+        } else if (item.kind === "question" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "question",
+            itemId: item.id,
+            title: item.questions[0]?.prompt ?? "待回答提问",
+            subtitle: `${item.questions.length} 个问题`,
+            ts: item.ts,
+          });
+        } else if (item.kind === "plan_review" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "plan",
+            itemId: item.id,
+            title: item.title,
+            subtitle: `${item.steps.length} 步执行计划`,
+            ts: item.ts,
+          });
+        } else if (item.kind === "secret" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "secret",
+            itemId: item.id,
+            title: `需要凭据：${item.label}`,
+            subtitle: item.reason,
+            ts: item.ts,
+          });
+        }
+      }
+    }
+    return out.sort((a, b) => b.ts - a.ts);
+  }
+
+  subtasks(): SubtaskItem[] {
+    const out: SubtaskItem[] = [];
+    for (const snap of this.threadsMap.values()) {
+      for (const item of snap.items) {
+        if (item.kind === "subtask") out.push(item);
+      }
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+    const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
+    const activeRuntimes = new Set<RuntimeLabel>();
+    const limits: UsageSnapshot["limits"] = [];
+    for (const machine of machines) {
+      for (const rt of machine.runtimes) {
+        if (rt.login !== "logged_in" || rt.healthy === false) continue;
+        const meta = runtimeMeta(rt.id);
+        if (filter.runtime && meta.label !== filter.runtime) continue;
+        activeRuntimes.add(meta.label);
+        for (const win of rt.limits) {
+          if (win.remaining === null && !win.limited) continue;
+          limits.push({
+            id: `${machine.id}:${rt.id}:${win.window}`,
+            machineId: machine.id,
+            machineName: machine.name,
+            runtimeId: rt.id,
+            runtime: meta.label,
+            windowLabel: win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口",
+            kind: "percent",
+            remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
+            limited: win.limited,
+            ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
+          });
+        }
+      }
+    }
+    return {
+      range: filter.range,
+      sessions: this.threadsMap.size,
+      activeRuntimes: [...activeRuntimes],
+      totalCostUsd: 0,
+      totalTokens: 0,
+      tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
+      buckets: [],
+      models: [],
+      limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
+    };
+  }
+
+  devices(): DeviceRosterItem[] {
+    const out = new Map<string, DeviceRosterItem>();
+    for (const entry of this.list.entries) {
+      if (entry.op === "add") {
+        const info = this.list.get(entry.device);
+        const digest = info ? sha256(new Uint8Array([...info.sign, ...info.box])).slice(0, 16) : new Uint8Array(16);
+        const hex = [...digest].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+        const securityCode = Array.from({ length: 8 }, (_, idx) => hex.slice(idx * 4, idx * 4 + 4));
+        const machine = this.machinesMap.get(entry.device);
+        out.set(entry.device, {
+          device: entry.device,
+          name: machine?.name ?? (entry.device === this.deviceId ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
+          role: entry.role,
+          platform: machine?.os ?? (entry.device === this.deviceId ? "Web PWA" : "Client"),
+          addedAt: entry.at,
+          current: entry.device === this.deviceId,
+          ...(machine ? { online: machine.online } : {}),
+          securityCode,
+        });
+      } else if (entry.op === "revoke") {
+        const existing = out.get(entry.device);
+        if (existing) existing.revokedAt = entry.at;
+      }
+    }
+    return [...out.values()];
+  }
+
+  subscribe(listener: (event: DataEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: DataEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Independent listener failures must not interrupt sync.
+      }
+    }
+  }
+
+  private setState(next: ConnectionState): void {
+    if (this.state === next) return;
+    this.state = next;
+    this.emit({ type: "connection", state: next });
+  }
+
+  private async hydrateFromCache(): Promise<void> {
+    // Re-verify cached DeviceList entries and sealed grant envelopes (never plaintext keys).
+    const savedDevs = await this.localStore.getSetting(this.accountId, SETTING_DEVS_CACHE);
+    if (Array.isArray(savedDevs)) {
+      for (const entry of savedDevs) {
+        try {
+          this.list.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied or corrupt entries; live sync will recover from verified head.
+        }
+      }
+    }
+    const savedGrants = await this.localStore.getSetting(this.accountId, SETTING_GRANTS_CACHE);
+    let grantsRehydrated = 0;
+    if (Array.isArray(savedGrants) && this.device) {
+      for (const grant of savedGrants) {
+        if (!grant || typeof grant !== "object") continue;
+        try {
+          const material = openGrant(grant, { list: this.list, reader: this.device });
+          const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
+          ring.add(material);
+          this.keyrings.set(material.scope, ring);
+          this.verifiedGrantEnvelopes.push(grant as Record<string, unknown>);
+          grantsRehydrated++;
+        } catch {
+          // Ignore stale or unverified grant envelopes.
+        }
+      }
+    }
+    const savedGrantCursor = await this.localStore.getSetting(this.accountId, SETTING_GRANT_CURSOR);
+    if (
+      grantsRehydrated > 0 &&
+      typeof savedGrantCursor === "number" &&
+      Number.isSafeInteger(savedGrantCursor) &&
+      savedGrantCursor >= 0
+    ) {
+      this.grantCursor = Math.max(this.grantCursor, savedGrantCursor);
+    }
+    const savedPendingMeta = await this.localStore.getSetting(this.accountId, SETTING_PENDING_META);
+    if (Array.isArray(savedPendingMeta)) {
+      this.pendingOutboundMeta = savedPendingMeta
+        .filter((e): e is PendingOutboundMeta => Boolean(e && typeof e === "object" && typeof (e as { threadId?: unknown }).threadId === "string"))
+        .map(e => ({ threadId: e.threadId, update: e.update }));
+      for (const entry of this.pendingOutboundMeta) {
+        if (entry.update?.hlc) this.hlcClock?.observe(entry.update.hlc);
+      }
+    }
+    const headers = await this.localStore.listThreads();
+    for (const row of headers) {
+      const state = await this.localStore.threadState(row.id);
+      const savedCursor = await this.localStore.getSetting(this.accountId, metaCursorSettingKey(row.id));
+      if (savedCursor) {
+        try {
+          this.threadMetaCursors.set(row.id, parseMetaStreamCursor(savedCursor));
+        } catch {
+          this.threadMetaCursors.set(row.id, { ...EMPTY_META_CURSOR });
+        }
+      }
+      const savedMetaState = await this.localStore.getSetting(this.accountId, metaStateSettingKey(row.id));
+      if (savedMetaState && typeof savedMetaState === "object") {
+        const ms = savedMetaState as MetaState;
+        this.threadMetaStates.set(row.id, ms);
+        for (const entry of Object.values(ms)) {
+          if (entry?.hlc) this.hlcClock?.observe(entry.hlc);
+        }
+      }
+      const items: TimelineItem[] = [];
+      let restoredRuntimeEpoch: number | undefined;
+      for (const rec of state.records) {
+        const body = rec.item as RecordBody;
+        if (body.kind === "thread" && body.status === "completed") {
+          const d = (body.data ?? {}) as Record<string, unknown>;
+          const epoch =
+            typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
+              ? d.runtimeEpoch
+              : 0;
+          const rtId = typeof d.runtime === "string" ? normalizeLiveRuntimeId(d.runtime) : undefined;
+          const headerMachine = typeof d.machine === "string" ? d.machine : row.machineId;
+          if (rtId && headerMachine === row.machineId) {
+            restoredRuntimeEpoch = epoch;
+            this.verifiedThreadHeaders.set(row.id, {
+              writer: row.machineId,
+              runtimeId: rtId,
+              runtimeEpoch: epoch,
+              imported: Object.hasOwn(d, "importedFrom"),
+            });
+          }
+        }
+        const mapped = recordBodyToTimelineItem(body, row.machineId);
+        if (mapped) items.push(mapped);
+        const pos = { epoch: rec.epoch, seq: rec.seq };
+        this.recordPositionSeen(row.id, pos, body);
+      }
+      if (state.cursor) {
+        const curPos = { epoch: state.cursor.epoch, seq: state.cursor.seq };
+        const prev = this.threadLatestPos.get(row.id);
+        if (!prev || compareReadPosition(curPos, prev) > 0) {
+          this.threadLatestPos.set(row.id, curPos);
+        }
+      }
+      const headerObj = (row.header && typeof row.header === "object" ? row.header : {}) as Record<string, unknown>;
+      const title = typeof headerObj.title === "string" && headerObj.title ? headerObj.title : row.id;
+      const restoredVerified = this.verifiedThreadHeaders.get(row.id);
+      const restoredRtId = restoredVerified?.runtimeId ?? "claude";
+      const snap: ThreadSnapshot = {
+        summary: {
+          id: row.id,
+          title,
+          location: {
+            machineId: row.machineId,
+            machineName: this.machinesMap.get(row.machineId)?.name ?? row.machineId,
+            runtimeId: restoredRtId,
+            runtime: runtimeMeta(restoredRtId).label,
+            project: row.projectId ?? "项目",
+            ...(row.projectId ? { projectId: row.projectId } : {}),
+            path: "",
+            branch: "main",
+            workspaceMode: "worktree",
+            model: "",
+            permissionMode: "auto_edit",
+          },
+          ...(restoredRuntimeEpoch !== undefined ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+          updatedAt: Date.now(),
+          badge: null,
+          unread: row.unread,
+          messageCount: items.length,
+          waiting: [],
+          archived: row.archived,
+          pinned: row.pinned,
+          running: false,
+        },
+        items,
+        queued: [],
+      };
+      this.applyMetaStateToSummary(row.id, snap);
+      this.threadsMap.set(row.id, snap);
+    }
+    if (headers.length) this.emit({ type: "threads" });
+  }
+
+  private connect(): void {
+    if (this.closed || !this.device) return;
+    this.setState(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
+    const ws = this.openSocket(this.socketUrl);
+    this.socket = ws;
+
+    ws.onopen = () => {
+      if (!this.device) return;
+      this.sendWire({ v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device });
+    };
+    ws.onmessage = event => {
+      void this.handleMessage(String(event.data));
+    };
+    ws.onclose = () => {
+      if (this.socket === ws) this.socket = null;
+      this.blobs.disconnect();
+      this.followedThreads.clear();
+      this.activeMetaSubs.clear();
+      this.lastDevsAfter = null;
+      this.lastGrantsAfter = null;
+      this.lastDiscsAfter = null;
+      // Clear transient streaming buffers & spinners on disconnect so reconnect never leaves ghosts.
+      for (const [tid, snap] of this.threadsMap.entries()) {
+        let changed = false;
+        if (snap.summary.running) {
+          snap.summary.running = false;
+          changed = true;
+        }
+        for (const item of snap.items) {
+          if (item.kind === "assistant" && item.streaming) {
+            item.streaming = false;
+            changed = true;
+          }
+        }
+        const st = this.threadStreams.get(tid);
+        if (st) {
+          st.assistant = null;
+          st.reasoning = null;
+        }
+        if (changed) this.emit({ type: "thread", threadId: tid });
+      }
+      for (const entry of this.pendingOutboundMeta) {
+        delete entry.inFlightDigest;
+      }
+      for (const [id, waiter] of this.pendingCommands.entries()) {
+        clearTimeout(waiter.timer);
+        void this.localStore.acknowledge(id);
+        waiter.reject(new ProtocolError("disconnected", `连接中断，命令 ${id} 未收到确认`));
+      }
+      this.pendingCommands.clear();
+      if (this.closed) return;
+      this.setState("reconnecting");
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
+      this.reconnectAttempt++;
+      this.reconnectTimer = setTimeout(() => this.connect(), delay);
+    };
+    ws.onerror = () => {
+      // Handled by onclose reconnect cycle.
+    };
+  }
+
+  private sendWire(message: Record<string, unknown>): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(message));
+    return true;
+  }
+
+  private sendRawWire(rawText: string): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(rawText);
+    return true;
+  }
+
+  private async handleMessage(rawText: string): Promise<void> {
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (this.blobs.receive(msg)) return;
+    const type = msg.t;
+
+    if (type === "challenge" && this.device) {
+      const auth = relayAuthResponse(msg, this.socketUrl, this.accountId, this.device.device, this.device.sign.seed);
+      this.sendWire(auth);
+      return;
+    }
+
+    if (type === "welcome") {
+      this.reconnectAttempt = 0;
+      this.devsSynced = false;
+      this.metaResumeSupported = msg.metaResume === true;
+      this.followedThreads.clear();
+      this.activeMetaSubs.clear();
+      this.lastGrantsAfter = null;
+      this.lastDiscsAfter = null;
+      this.pushWebSupported = msg.pushWeb === true;
+      this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
+        ? msg.webPushPublicKey
+        : undefined;
+      this.setState("connected");
+      const after = this.list.head?.seq ?? 0;
+      this.lastDevsAfter = after;
+      this.pendingEntries.length = 0;
+      this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+      return;
+    }
+
+    if (type === "push_registered") {
+      this.pendingPushAck?.(true);
+      this.pendingPushAck = null;
+      return;
+    }
+
+    if (type === "dev") {
+      try {
+        this.list.appendFromRelay(msg);
+        this.emit({ type: "devices" });
+      } catch {
+        this.pendingEntries.push(msg);
+      }
+      return;
+    }
+
+    if (type === "devs_end") {
+      for (const entry of this.pendingEntries.splice(0)) {
+        try {
+          this.list.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied or invalid entries.
+        }
+      }
+      if (msg.more === true) {
+        const next = msg.next;
+        if (
+          typeof next === "number" &&
+          Number.isSafeInteger(next) &&
+          (this.lastDevsAfter === null || next > this.lastDevsAfter)
+        ) {
+          this.lastDevsAfter = next;
+          this.sendWire({ v: 0, t: "devs", account: this.accountId, after: next });
+          return;
+        }
+        // Zero-progress cursor: refuse infinite pagination loop and stop paging `devs`.
+      }
+      this.devsSynced = true;
+      await this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+      this.emit({ type: "devices" });
+      for (const grant of this.pendingGrants.splice(0)) {
+        await this.applyGrant(grant);
+      }
+      // Re-subscribe already-known threads on reconnect before/alongside incremental grants.
+      for (const scope of this.keyrings.keys()) {
+        if (scope.startsWith("thr_") && !this.followedThreads.has(scope)) {
+          await this.followThread(scope);
+        }
+      }
+      this.lastGrantsAfter = this.grantCursor;
+      this.sendWire({ v: 0, t: "grants", after: this.grantCursor });
+      this.lastDiscsAfter = "";
+      this.sendWire({ v: 0, t: "discs", account: this.accountId });
+      await this.flushOutbox();
+      return;
+    }
+
+    if (type === "grant" && this.device) {
+      if (!this.devsSynced) {
+        this.pendingGrants.push(msg);
+        return;
+      }
+      await this.applyGrant(msg);
+      return;
+    }
+
+    if (type === "grants_end") {
+      const next = msg.next;
+      if (typeof next === "number" && Number.isSafeInteger(next) && next > this.grantCursor) {
+        this.grantCursor = next;
+        await this.localStore.setSetting(this.accountId, SETTING_GRANT_CURSOR, this.grantCursor);
+      }
+      if (msg.more === true) {
+        if (
+          typeof next === "number" &&
+          Number.isSafeInteger(next) &&
+          (this.lastGrantsAfter === null || next > this.lastGrantsAfter)
+        ) {
+          this.lastGrantsAfter = next;
+          this.sendWire({ v: 0, t: "grants", after: next });
+        }
+        // Otherwise zero-progress cursor: stop paging to prevent infinite loop.
+      }
+      return;
+    }
+
+    if (type === "disc") {
+      await this.applyDiscovery(msg);
+      return;
+    }
+
+    if (type === "discs_end") {
+      if (msg.more === true) {
+        const next = msg.next;
+        if (
+          typeof next === "string" &&
+          next.length > 0 &&
+          (this.lastDiscsAfter === null || next > this.lastDiscsAfter)
+        ) {
+          this.lastDiscsAfter = next;
+          this.sendWire({ v: 0, t: "discs", account: this.accountId, after: next });
+        }
+        // Otherwise zero-progress cursor: stop paging to prevent infinite loop.
+      }
+      return;
+    }
+
+    if (type === "rec" && typeof msg.thread === "string") {
+      await this.handleRecord(msg.thread, msg);
+      return;
+    }
+
+    if (type === "frm" && typeof msg.thread === "string") {
+      await this.handleFrame(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta" && typeof msg.thread === "string") {
+      await this.handleIncomingMeta(msg.thread, msg, rawText);
+      return;
+    }
+
+    if (type === "meta_page_end" && typeof msg.thread === "string") {
+      await this.handleMetaPageEnd(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_live" && typeof msg.thread === "string") {
+      await this.handleMetaLive(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_stored" && typeof msg.digest === "string") {
+      await this.handleMetaStored(msg.digest);
+      return;
+    }
+
+    if (type === "meta_rejected" && typeof msg.thread === "string") {
+      await this.handleMetaRejected(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_reset_required" && typeof msg.thread === "string") {
+      await this.resetMetaCursorAndResub(msg.thread);
+      return;
+    }
+
+    if (type === "cmd" && typeof msg.id === "string" && typeof msg.from === "string") {
+      this.sendWire({ v: 0, t: "ack", id: msg.id, from: msg.from });
+      if (this.device) {
+        try {
+          const opened = openCommand(msg, { list: this.list, me: this.device });
+          await this.handleIncomingCommand(opened.body as Record<string, unknown>);
+        } catch {
+          // Ignore unverified / unreadable command envelopes.
+        }
+      }
+      return;
+    }
+
+    if ((type === "queued" || type === "cmd_ack") && typeof msg.id === "string") {
+      await this.localStore.acknowledge(msg.id);
+    }
+  }
+
+  private async applyGrant(msg: Record<string, unknown>): Promise<void> {
+    if (!this.device) return;
+    try {
+      const material = openGrant(msg, { list: this.list, reader: this.device });
+      const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
+      ring.add(material);
+      this.keyrings.set(material.scope, ring);
+      const sig = typeof msg.sig === "string" ? msg.sig : "";
+      if (sig && !this.verifiedGrantEnvelopes.some(g => g.sig === sig)) {
+        this.verifiedGrantEnvelopes.push(msg);
+        await this.localStore.setSetting(this.accountId, SETTING_GRANTS_CACHE, this.verifiedGrantEnvelopes);
+      }
+      if (material.scope === this.accountId && this.pendingDiscoveries.length > 0) {
+        for (const disc of this.pendingDiscoveries.splice(0)) {
+          await this.applyDiscovery(disc);
+        }
+      }
+      if (material.scope.startsWith("thr_") && !this.followedThreads.has(material.scope)) {
+        await this.followThread(material.scope);
+      }
+    } catch {
+      // Unverified grant ignored.
+    }
+  }
+
+  private async applyDiscovery(msg: Record<string, unknown>): Promise<void> {
+    const accountKeys = this.keyrings.get(this.accountId);
+    if (!accountKeys) {
+      this.pendingDiscoveries.push(msg);
+      return;
+    }
+    try {
+      const opened = openDiscovery(msg, { list: this.list, accountKeys });
+      const inv = opened.inventory;
+      const runtimes = readRuntimeSummaries(inv.runtimes) ?? [];
+      const projects = (readProjectSummaries(inv.projects) ?? []).map(p => ({
+        id: p.id,
+        name: p.name,
+        path: "",
+        ...(p.dirty !== undefined ? { dirty: p.dirty } : {}),
+      }));
+      const rawDisabled = inv.machineSettings?.runtimePreferences?.disabled ?? inv.runtimePreferences?.disabled;
+      const disabledRuntimes = rawDisabled?.filter((id): id is (typeof RUNTIME_IDS)[number] =>
+        (RUNTIME_IDS as readonly string[]).includes(id),
+      );
+      const permissionCaps: Partial<Record<RuntimeId, PermissionMode>> = {};
+      const invAny = inv as Record<string, unknown>;
+      if (invAny.permissionCaps && typeof invAny.permissionCaps === "object") {
+        for (const [rtKey, entry] of Object.entries(invAny.permissionCaps as Record<string, unknown>)) {
+          if ((RUNTIME_IDS as readonly string[]).includes(rtKey) && entry && typeof entry === "object") {
+            const capStr = (entry as Record<string, unknown>).cap;
+            if (typeof capStr === "string") {
+              permissionCaps[rtKey as RuntimeId] = normalizeLiveMode(capStr);
+            }
+          }
+        }
+      }
+      const taskPolicyCap = (inv.machineSettings as Record<string, unknown> | undefined)?.taskPolicy;
+      const policyCapStr = taskPolicyCap && typeof taskPolicyCap === "object"
+        ? (taskPolicyCap as Record<string, unknown>).cap
+        : undefined;
+      const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
+        ? normalizeLiveMode(policyCapStr)
+        : Object.values(permissionCaps)[0];
+      const machine: Machine = {
+        id: opened.envelope.author,
+        name: inv.name || "未命名机器",
+        os: "macOS",
+        online: true,
+        lastSeen: formatRelativeTime(inv.at),
+        lastSeenAt: inv.at,
+        ...(permissionCap ? { permissionCap } : {}),
+        ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
+        runtimes,
+        ...(disabledRuntimes ? { disabledRuntimes } : {}),
+        projects,
+        supportsWorktree: true,
+        ...(inv.scratchThreads ? { supportsScratch: true } : {}),
+      };
+      this.machinesMap.set(machine.id, machine);
+      this.emit({ type: "machines" });
+    } catch {
+      // Ignore unverified discovery records.
+    }
+  }
+
+  async followThread(threadId: ThreadId): Promise<void> {
+    this.followedThreads.add(threadId);
+    const state = await this.localStore.threadState(threadId);
+    const epoch = state.cursor?.epoch ?? 0;
+    const after = state.cursor?.seq ?? 0;
+    if (this.metaResumeSupported) {
+      let cursor = this.threadMetaCursors.get(threadId);
+      if (!cursor) {
+        const stored = await this.localStore.getSetting(this.accountId, metaCursorSettingKey(threadId));
+        if (stored) {
+          try {
+            cursor = parseMetaStreamCursor(stored);
+          } catch {
+            cursor = { ...EMPTY_META_CURSOR };
+          }
+        } else {
+          cursor = { ...EMPTY_META_CURSOR };
+        }
+        this.threadMetaCursors.set(threadId, cursor);
+      }
+      const id = b64u(crypto.getRandomValues(new Uint8Array(16)));
+      this.activeMetaSubs.set(threadId, { id, live: false, cursor: { ...cursor } });
+      this.sendWire({
+        v: 0,
+        t: "sub",
+        thread: threadId,
+        epoch,
+        after,
+        metaResume: { id, after: cursor, reject: true },
+      });
+    } else {
+      this.sendWire({ v: 0, t: "sub", thread: threadId, epoch, after, meta: true });
+    }
+  }
+
+  private streamStateOf(threadId: ThreadId): ThreadStreamState {
+    let st = this.threadStreams.get(threadId);
+    if (!st) {
+      st = { assistant: null, reasoning: null, finalizedItems: new Set() };
+      this.threadStreams.set(threadId, st);
+    }
+    return st;
+  }
+
+  private recordPositionSeen(threadId: ThreadId, pos: ReadPosition, body: { kind?: unknown; status?: unknown }): void {
+    const prev = this.threadLatestPos.get(threadId);
+    if (!prev || compareReadPosition(pos, prev) > 0) {
+      this.threadLatestPos.set(threadId, pos);
+    }
+    if (isIncomingUnreadRecord(body)) {
+      const prevIn = this.threadLatestIncomingPos.get(threadId);
+      if (!prevIn || compareReadPosition(pos, prevIn) > 0) {
+        this.threadLatestIncomingPos.set(threadId, pos);
+      }
+    }
+  }
+
+  private applyMetaStateToSummary(threadId: ThreadId, snap: ThreadSnapshot): void {
+    const ms = this.threadMetaStates.get(threadId);
+    if (ms) {
+      if (ms.pinned && typeof ms.pinned.value === "boolean") {
+        snap.summary.pinned = ms.pinned.value;
+      }
+      if (ms.archived && typeof ms.archived.value === "boolean") {
+        snap.summary.archived = ms.archived.value;
+      }
+    }
+    const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
+    const latestIn = this.threadLatestIncomingPos.get(threadId);
+    if (latestIn) {
+      snap.summary.unread = !readUpTo || compareReadPosition(latestIn, readUpTo) > 0 ? 1 : 0;
+    } else if (readUpTo) {
+      snap.summary.unread = 0;
+    }
+  }
+
+  private async persistThreadFlags(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
+    await this.localStore.applyProjection({
+      threads: [{
+        id: threadId,
+        machineId: snap.summary.location.machineId,
+        projectId: snap.summary.location.projectId ?? null,
+        header: { title: snap.summary.title },
+        unread: snap.summary.unread,
+        pinned: Boolean(snap.summary.pinned),
+        archived: Boolean(snap.summary.archived),
+      }],
+    });
+  }
+
+  private async persistPendingMeta(): Promise<void> {
+    const serializable = this.pendingOutboundMeta.map(({ threadId, update }) => ({ threadId, update }));
+    await this.localStore.setSetting(this.accountId, SETTING_PENDING_META, serializable);
+  }
+
+  private async handleIncomingMeta(threadId: ThreadId, raw: Record<string, unknown>, rawText: string): Promise<void> {
+    const digest = metaEnvelopeDigest(new TextEncoder().encode(rawText));
+    const sub = this.activeMetaSubs.get(threadId);
+    if (sub) {
+      sub.cursor = extendMetaCursor(this.accountId, threadId, sub.cursor, digest);
+    }
+    if (this.seenMetaDigests.has(digest)) {
+      await this.handleMetaStored(digest);
+      return;
+    }
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    const state = await this.localStore.threadState(threadId);
+    const headEpoch = state.cursor?.epoch ?? this.threadLatestPos.get(threadId)?.epoch ?? 0;
+    try {
+      const proof = authenticateThreadMeta(raw, { list: this.list, keyring });
+      const update = proof.open(headEpoch);
+      if (!update) return;
+      if (update.hlc.dev !== proof.envelope.author) return;
+      if (update.hlc.wall > Date.now() + META_FUTURE_MS) return;
+      this.seenMetaDigests.add(digest);
+      this.hlcClock?.observe(update.hlc);
+      const prev = this.threadMetaStates.get(threadId) ?? {};
+      const next = mergeMeta(prev, update);
+      this.threadMetaStates.set(threadId, next);
+      await this.localStore.setSetting(this.accountId, metaStateSettingKey(threadId), next);
+      const snap = this.threadsMap.get(threadId);
+      if (snap) {
+        this.applyMetaStateToSummary(threadId, snap);
+        await this.persistThreadFlags(threadId, snap);
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+      }
+      await this.handleMetaStored(digest);
+    } catch {
+      // Unverified, unauthorized, or undecryptable meta envelope ignored.
+    }
+  }
+
+  private async handleMetaPageEnd(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const sub = this.activeMetaSubs.get(threadId);
+    if (!sub || msg.id !== sub.id) return;
+    try {
+      const serverNext = parseMetaStreamCursor(msg.next);
+      if (!equalMetaCursor(sub.cursor, serverNext)) {
+        await this.resetMetaCursorAndResub(threadId);
+        return;
+      }
+      this.threadMetaCursors.set(threadId, { ...sub.cursor });
+      await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), sub.cursor);
+      // Relay rejects `meta_page_ack` once live (`server.ts:926`); only ack catch-up pages.
+      if (!sub.live) {
+        this.sendWire({ v: 0, t: "meta_page_ack", thread: threadId, id: sub.id, next: sub.cursor });
+      }
+    } catch {
+      await this.resetMetaCursorAndResub(threadId);
+    }
+  }
+
+  private async handleMetaLive(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const sub = this.activeMetaSubs.get(threadId);
+    if (!sub || msg.id !== sub.id) return;
+    sub.live = true;
+    this.threadMetaCursors.set(threadId, { ...sub.cursor });
+    await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), sub.cursor);
+    await this.flushPendingMetaForThread(threadId);
+  }
+
+  private async handleMetaStored(digest: string): Promise<void> {
+    const before = this.pendingOutboundMeta.length;
+    this.pendingOutboundMeta = this.pendingOutboundMeta.filter(e => e.inFlightDigest !== digest);
+    if (this.pendingOutboundMeta.length !== before) {
+      await this.persistPendingMeta();
+    }
+  }
+
+  private async handleMetaRejected(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const reason = typeof msg.reason === "string" ? msg.reason : "";
+    const digest = typeof msg.digest === "string" ? msg.digest : undefined;
+    if (reason === "stale_key") {
+      for (const entry of this.pendingOutboundMeta) {
+        if (entry.threadId === threadId && (!digest || entry.inFlightDigest === digest)) {
+          delete entry.inFlightDigest;
+        }
+      }
+      await this.flushPendingMetaForThread(threadId);
+    } else if (reason === "outcome_unknown") {
+      await this.resetMetaCursorAndResub(threadId);
+    } else if (digest) {
+      await this.handleMetaStored(digest);
+    }
+  }
+
+  private async resetMetaCursorAndResub(threadId: ThreadId): Promise<void> {
+    const empty = { ...EMPTY_META_CURSOR };
+    this.threadMetaCursors.set(threadId, empty);
+    this.activeMetaSubs.delete(threadId);
+    await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), empty);
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      await this.followThread(threadId);
+    }
+  }
+
+  private async flushPendingMetaForThread(threadId: ThreadId): Promise<void> {
+    if (!this.device || !this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    try {
+      this.list.requireOpen();
+      this.list.requireActive(this.device.device, "client");
+      if (keyring.writer) this.list.requireActive(keyring.writer, "machine");
+    } catch {
+      return;
+    }
+    const state = await this.localStore.threadState(threadId);
+    const appliedKeyId = state.cursor?.frameKey ?? undefined;
+    const headEpoch = state.cursor?.epoch ?? this.threadLatestPos.get(threadId)?.epoch ?? 0;
+    const heldKey = (appliedKeyId ? keyring.get(appliedKeyId) : undefined)
+      ?? keyring.frameKey(headEpoch)
+      ?? keyring.current;
+    if (!heldKey) return;
+
+    for (const entry of this.pendingOutboundMeta) {
+      if (entry.threadId !== threadId || entry.inFlightDigest) continue;
+      const env = buildMeta({
+        thread: threadId,
+        key: { id: heldKey.key, key: heldKey.secret },
+        author: { deviceId: this.device.device, signingSeed: this.device.sign.seed },
+        update: entry.update,
+      });
+      const rawJson = JSON.stringify(env);
+      const digest = metaEnvelopeDigest(new TextEncoder().encode(rawJson));
+      if (this.sendRawWire(rawJson)) {
+        entry.inFlightDigest = digest;
+      }
+    }
+  }
+
+  private async applyAndPublishMeta(threadId: ThreadId, update: MetaUpdate): Promise<void> {
+    if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    this.list.requireOpen();
+    this.list.requireActive(this.device.device, "client");
+    const snap = this.threadsMap.get(threadId);
+    if (!snap) throw new ProtocolError("unknown_thread", "未找到对应线程");
+
+    const prev = this.threadMetaStates.get(threadId) ?? {};
+    const next = mergeMeta(prev, update);
+    this.threadMetaStates.set(threadId, next);
+    this.applyMetaStateToSummary(threadId, snap);
+    await this.localStore.setSetting(this.accountId, metaStateSettingKey(threadId), next);
+    await this.persistThreadFlags(threadId, snap);
+
+    // Replace any older pending update for the same (threadId, field).
+    this.pendingOutboundMeta = this.pendingOutboundMeta.filter(
+      e => !(e.threadId === threadId && e.update.field === update.field),
+    );
+    this.pendingOutboundMeta.push({ threadId, update });
+    await this.persistPendingMeta();
+
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+
+    const sub = this.activeMetaSubs.get(threadId);
+    const canSendNow = !this.metaResumeSupported || Boolean(sub?.live);
+    if (canSendNow) {
+      await this.flushPendingMetaForThread(threadId);
+    }
+  }
+
+  async markThreadRead(threadId: ThreadId): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    if (!snap || !this.device || !this.hlcClock) return;
+    const pos = this.threadLatestPos.get(threadId) ?? { epoch: 0, seq: 0 };
+    const existingRead = this.threadMetaStates.get(threadId)?.readUpTo?.value as ReadPosition | undefined;
+    if (existingRead && compareReadPosition(pos, existingRead) <= 0 && snap.summary.unread === 0) {
+      return;
+    }
+    const update: MetaUpdate = { field: "readUpTo", value: pos, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  async setThreadPinned(threadId: ThreadId, pinned: boolean): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    const update: MetaUpdate = { field: "pinned", value: pinned, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    const update: MetaUpdate = { field: "archived", value: archived, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  private async handleIncomingCommand(body: Record<string, unknown>): Promise<void> {
+    if (body.op === "command_result" && typeof body.replyTo === "string") {
+      const waiter = this.pendingCommands.get(body.replyTo);
+      await this.localStore.acknowledge(body.replyTo);
+      if (!waiter) return;
+      this.pendingCommands.delete(body.replyTo);
+      clearTimeout(waiter.timer);
+      if (body.outcome === "accepted") {
+        waiter.resolve(body);
+      } else {
+        const reason = typeof body.reason === "string" && body.reason ? body.reason : "rejected";
+        waiter.reject(new ProtocolError(reason, `命令被拒绝：${reason}`));
+      }
+    }
+  }
+
+  private recomputeThreadWaiting(snap: ThreadSnapshot): void {
+    const waiting: ("approval" | "question" | "plan" | "secret")[] = [];
+    for (const item of snap.items) {
+      if (item.kind === "approval" && item.state === "pending" && !waiting.includes("approval")) {
+        waiting.push("approval");
+      } else if (item.kind === "question" && item.state === "waiting" && !waiting.includes("question")) {
+        waiting.push("question");
+      } else if (item.kind === "plan_review" && item.state === "waiting" && !waiting.includes("plan")) {
+        waiting.push("plan");
+      } else if (item.kind === "secret" && item.state === "waiting" && !waiting.includes("secret")) {
+        waiting.push("secret");
+      }
+    }
+    snap.summary.waiting = waiting;
+  }
+
+  private async handleRecord(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    try {
+      const opened = openThreadRecord(raw, { list: this.list, keyring });
+      if (!opened.supported) return;
+      const writerId = opened.envelope.author;
+      const machineName = this.machinesMap.get(writerId)?.name ?? writerId;
+      await this.localStore.applyProjection({
+        records: [{
+          threadId,
+          epoch: opened.envelope.epoch,
+          seq: opened.envelope.seq,
+          itemId: opened.body.item,
+          item: opened.body,
+        }],
+        cursors: [{
+          threadId,
+          epoch: opened.envelope.epoch,
+          seq: opened.envelope.seq,
+          headHash: b64u(opened.hash),
+          frameKey: opened.envelope.key,
+        }],
+      });
+      let snap = this.threadsMap.get(threadId);
+      if (!snap) {
+        snap = {
+          summary: {
+            id: threadId,
+            title: typeof opened.body.data.title === "string" ? opened.body.data.title : threadId,
+            location: {
+              machineId: writerId,
+              machineName,
+              runtimeId: "claude",
+              runtime: "Claude Code",
+              project: "项目",
+              path: "",
+              branch: "main",
+              workspaceMode: "worktree",
+              model: "",
+              permissionMode: "auto_edit",
+            },
+            updatedAt: opened.body.ts,
+            badge: null,
+            unread: 0,
+            messageCount: 0,
+            waiting: [],
+            running: false,
+          },
+          items: [],
+          queued: [],
+        };
+        this.threadsMap.set(threadId, snap);
+      }
+      const pos: ReadPosition = { epoch: opened.envelope.epoch, seq: opened.envelope.seq };
+      this.recordPositionSeen(threadId, pos, opened.body);
+      const streamState = this.streamStateOf(threadId);
+      if (opened.body.kind === "thread") {
+        const d = (opened.body.data ?? {}) as Record<string, unknown>;
+        const prevRuntimeId = snap.summary.location.runtimeId;
+        if (typeof d.title === "string" && d.title.trim()) {
+          snap.summary.title = d.title;
+        }
+        let nextRuntimeId = prevRuntimeId;
+        if (typeof d.runtime === "string") {
+          const rtId = normalizeLiveRuntimeId(d.runtime);
+          nextRuntimeId = rtId;
+          snap.summary.location.runtimeId = rtId;
+          snap.summary.location.runtime = runtimeMeta(rtId).label;
+        }
+        const runtimeChanged = nextRuntimeId !== prevRuntimeId;
+        const parsedEpoch =
+          typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
+            ? d.runtimeEpoch
+            : 0;
+        snap.summary.runtimeEpoch = parsedEpoch;
+        if (opened.body.status === "completed") {
+          const headerMachine = typeof d.machine === "string" ? d.machine : writerId;
+          if (headerMachine === writerId) {
+            this.verifiedThreadHeaders.set(threadId, {
+              writer: writerId,
+              runtimeId: nextRuntimeId,
+              runtimeEpoch: parsedEpoch,
+              imported: Object.hasOwn(d, "importedFrom"),
+            });
+          }
+        }
+        if (typeof d.mode === "string") {
+          snap.summary.location.permissionMode = normalizeLiveMode(d.mode);
+        }
+        if (typeof d.model === "string") {
+          snap.summary.location.model = d.model;
+        } else if (runtimeChanged) {
+          snap.summary.location.model = "";
+        }
+        if (typeof d.effort === "string" && d.effort) {
+          snap.summary.location.effort = d.effort;
+        } else if (d.effort === null || runtimeChanged) {
+          delete snap.summary.location.effort;
+        }
+        if (typeof d.fast === "boolean") {
+          snap.summary.location.fast = d.fast;
+        } else if (d.fast === null || runtimeChanged) {
+          snap.summary.location.fast = false;
+        }
+        if (d.project === null) {
+          snap.summary.location.workspaceMode = "scratch";
+          snap.summary.location.project = "临时会话";
+          delete snap.summary.location.projectId;
+        } else if (d.project && typeof d.project === "object") {
+          const pObj = d.project as Record<string, unknown>;
+          if (typeof pObj.id === "string") snap.summary.location.projectId = pObj.id;
+          if (typeof pObj.name === "string" && pObj.name) snap.summary.location.project = pObj.name;
+          if (typeof pObj.path === "string") snap.summary.location.path = pObj.path;
+        }
+        snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+      } else if (opened.body.kind === "run") {
+        const terminal =
+          opened.body.status === "completed" ||
+          opened.body.status === "failed" ||
+          opened.body.status === "interrupted" ||
+          opened.body.status === "cancelled";
+        if (terminal) {
+          snap.summary.running = false;
+          streamState.assistant = null;
+          streamState.reasoning = null;
+          for (const item of snap.items) {
+            if (item.kind === "assistant" && item.streaming) {
+              item.streaming = false;
+              if (opened.body.status === "interrupted" || opened.body.status === "cancelled") {
+                item.interrupted = true;
+              }
+            }
+          }
+        } else if (opened.body.status === "running") {
+          snap.summary.running = true;
+        }
+        snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+      } else {
+        const mapped = recordBodyToTimelineItem(opened.body, machineName, {
+          threadId,
+          threadTitle: snap.summary.title,
+          runtimeLabel: snap.summary.location.runtime,
+          machinesMap: this.machinesMap,
+        });
+        if (mapped) {
+          if (mapped.kind === "assistant") {
+            if (opened.body.status === "running") {
+              const existing = snap.items.find(i => i.kind === "assistant" && i.id === mapped.id);
+              if (existing && existing.kind === "assistant" && !mapped.md && existing.md) {
+                mapped.md = existing.md;
+              }
+              snap.summary.running = true;
+            } else {
+              // Authoritative final record replaces live stream cleanly without duplication or leftover spinner.
+              streamState.finalizedItems.add(mapped.id);
+              const buffered = streamState.assistant?.itemId === mapped.id
+                ? assembleStreamItem(streamState.assistant)
+                : "";
+              if (!mapped.md && buffered && (opened.body.status === "interrupted" || opened.body.status === "cancelled")) {
+                mapped.md = buffered;
+              }
+              if (opened.body.status === "interrupted" || opened.body.status === "cancelled") {
+                mapped.interrupted = true;
+              }
+              mapped.streaming = false;
+              if (streamState.assistant?.itemId === mapped.id) {
+                streamState.assistant = null;
+              }
+              if (streamState.reasoning) {
+                streamState.reasoning = null;
+              }
+              snap.summary.running = false;
+            }
+          } else if (mapped.kind === "reasoning") {
+            if (opened.body.status !== "running") {
+              streamState.finalizedItems.add(mapped.id);
+              if (streamState.reasoning?.itemId === mapped.id) {
+                streamState.reasoning = null;
+              }
+            }
+          } else if (mapped.kind === "notice" && opened.body.kind === "error") {
+            snap.summary.running = false;
+            streamState.assistant = null;
+            streamState.reasoning = null;
+            for (const item of snap.items) {
+              if (item.kind === "assistant" && item.streaming) {
+                item.streaming = false;
+                item.interrupted = true;
+              }
+            }
+          }
+          const idx = snap.items.findIndex(item => item.id === mapped.id);
+          if (idx >= 0) snap.items[idx] = mapped;
+          else snap.items.push(mapped);
+          snap.summary.messageCount = snap.items.length;
+          snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+          this.recomputeThreadWaiting(snap);
+        }
+      }
+      this.applyMetaStateToSummary(threadId, snap);
+      await this.persistThreadFlags(threadId, snap);
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+      if (this.pendingOutboundMeta.some(e => e.threadId === threadId && !e.inFlightDigest)) {
+        const sub = this.activeMetaSubs.get(threadId);
+        if (!this.metaResumeSupported || sub?.live) {
+          await this.flushPendingMetaForThread(threadId);
+        }
+      }
+    } catch {
+      // Unverified record rejected.
+    }
+  }
+
+  private async handleFrame(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    const state = await this.localStore.threadState(threadId);
+    const epoch = state.cursor?.epoch ?? 0;
+    const frameKey = state.cursor?.frameKey;
+    if (!frameKey) return;
+    try {
+      const opened = await openThreadFrame(raw, {
+        list: this.list,
+        keyring,
+        appliedEpoch: epoch,
+        appliedKey: frameKey,
+        acceptFrame: ({ thread, author, boot, n, at, now }) =>
+          this.localStore.acceptFrame(thread, author, boot, n, at, now),
+      });
+      const snap = this.threadsMap.get(threadId);
+      if (!snap) return;
+      const body = opened.body as Record<string, unknown>;
+      if (body.kind !== "delta" || typeof body.text !== "string" || typeof body.item !== "string") {
+        return;
+      }
+      const itemId = body.item;
+      const streamState = this.streamStateOf(threadId);
+      // Late frames after the authoritative durable record arrived must never resurrect or duplicate content.
+      if (streamState.finalizedItems.has(itemId)) return;
+
+      const idx = typeof body.idx === "number" && Number.isSafeInteger(body.idx) && body.idx >= 0
+        ? body.idx
+        : null;
+      const at = typeof body.at === "number" ? body.at : Date.now();
+      const part = body.part === "reasoning" ? "reasoning" : "text";
+
+      if (part === "reasoning") {
+        if (!streamState.reasoning || streamState.reasoning.itemId !== itemId) {
+          streamState.reasoning = { itemId, chunks: new Map(), fallback: "", startedAt: at };
+        }
+        if (idx !== null) {
+          if (!streamState.reasoning.chunks.has(idx)) {
+            streamState.reasoning.chunks.set(idx, body.text);
+          }
+        } else {
+          streamState.reasoning.fallback += body.text;
+        }
+        const assembled = assembleStreamItem(streamState.reasoning);
+        const existing = snap.items.find(i => i.kind === "reasoning" && i.id === itemId);
+        if (existing && existing.kind === "reasoning") {
+          existing.text = assembled;
+          existing.durationMs = Math.max(0, Date.now() - streamState.reasoning.startedAt);
+        } else {
+          snap.items.push({
+            kind: "reasoning",
+            id: itemId,
+            summary: "正在思考…",
+            text: assembled,
+            durationMs: 0,
+            ts: at,
+          });
+        }
+        snap.summary.running = true;
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+        return;
+      }
+
+      if (!streamState.assistant || streamState.assistant.itemId !== itemId) {
+        streamState.assistant = { itemId, chunks: new Map(), fallback: "", startedAt: at };
+      }
+      if (idx !== null) {
+        if (!streamState.assistant.chunks.has(idx)) {
+          streamState.assistant.chunks.set(idx, body.text);
+        }
+      } else {
+        streamState.assistant.fallback += body.text;
+      }
+      const assembled = assembleStreamItem(streamState.assistant);
+      const existing = snap.items.find(i => i.kind === "assistant" && i.id === itemId);
+      if (existing && existing.kind === "assistant") {
+        existing.md = assembled;
+        existing.streaming = true;
+        delete existing.interrupted;
+      } else {
+        snap.items.push({
+          kind: "assistant",
+          id: itemId,
+          md: assembled,
+          streaming: true,
+          ts: at,
+        });
+      }
+      snap.summary.running = true;
+      snap.summary.updatedAt = Math.max(snap.summary.updatedAt, at);
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    } catch {
+      // Dropped frame error.
+    }
+  }
+
+  private async signDispatchAndAwaitAck(
+    target: string,
+    body: { op: string; [k: string]: unknown },
+    threadId?: string,
+  ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
+    if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+    }
+    const id = randomCommandId();
+    const envelope = buildCommand({
+      list: this.list,
+      from: this.device,
+      to: target,
+      id,
+      body,
+    });
+    const ackPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCommands.delete(id)) {
+          void this.localStore.acknowledge(id);
+          reject(new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
+        }
+      }, this.commandAckTimeoutMs);
+      this.pendingCommands.set(id, { resolve, reject, timer });
+    });
+    await this.localStore.enqueue({
+      id,
+      target,
+      op: body.op,
+      envelope: { ...envelope },
+      createdAt: Date.now(),
+      ...(threadId ? { threadId } : {}),
+    });
+    let sent = false;
+    try {
+      sent = this.sendWire({ ...envelope });
+    } catch {
+      sent = false;
+    }
+    if (!sent) {
+      const waiter = this.pendingCommands.get(id);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.pendingCommands.delete(id);
+      }
+      await this.localStore.acknowledge(id);
+      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+    }
+    try {
+      const result = await ackPromise;
+      return { envelope, result };
+    } catch (err) {
+      await this.localStore.acknowledge(id);
+      throw err;
+    }
+  }
+
+  private async flushOutbox(): Promise<void> {
+    const pending = await this.localStore.pendingCommands();
+    for (const item of pending) {
+      this.sendWire(item.envelope);
+    }
+  }
+
+  private writerOf(threadId: ThreadId): string {
+    const snap = this.threadsMap.get(threadId);
+    if (!snap) throw new ProtocolError("unknown_thread", "未找到对应线程");
+    return snap.summary.location.machineId;
+  }
+
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const target = this.writerOf(threadId);
+    const uploadedRefs = [];
+    for (const att of attachments ?? []) {
+      if (att.blob) {
+        const bytes = new Uint8Array(await att.blob.arrayBuffer());
+        const ref = await this.blobs.upload(threadId, bytes);
+        uploadedRefs.push({ name: att.name, mime: att.mime, ...ref });
+      }
+    }
+    await this.signDispatchAndAwaitAck(target, {
+      op: "send",
+      thread: threadId,
+      delivery: "new",
+      text,
+      ...(uploadedRefs.length ? { attachments: uploadedRefs } : {}),
+    }, threadId);
+  }
+
+  async steer(threadId: ThreadId, text: string, _attachments?: PendingAttachment[]): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "send",
+      thread: threadId,
+      delivery: "steer",
+      text,
+    }, threadId);
+  }
+
+  async queueMessage(threadId: ThreadId, text: string, _attachments?: PendingAttachment[]): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "send",
+      thread: threadId,
+      delivery: "queue",
+      text,
+    }, threadId);
+  }
+
+  async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "queue_edit",
+      thread: threadId,
+      item: queuedId,
+      action: "text",
+      text,
+    }, threadId);
+  }
+
+  async removeQueued(threadId: ThreadId, queuedId: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "queue_edit",
+      thread: threadId,
+      item: queuedId,
+      action: "cancel",
+    }, threadId);
+  }
+
+  async interrupt(threadId: ThreadId): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "interrupt", thread: threadId }, threadId);
+  }
+
+  async approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is ApprovalItem =>
+      i.kind === "approval" && (i.id === itemId || i.requestId === itemId),
+    );
+    const scope = decision === "approve_session" ? "session" : "once";
+    const { envelope } = await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "approve",
+      thread: threadId,
+      request: item?.requestId ?? itemId,
+      bind: item?.bindDigest ?? "",
+      decision,
+      scope,
+      ...(feedback ? { feedback } : {}),
+    }, threadId);
+    return {
+      decision,
+      by: "当前 Web 设备",
+      at: Date.now(),
+      signaturePreview: envelope.sig.slice(0, 12),
+      ...(feedback ? { feedback } : {}),
+    };
+  }
+
+  async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is QuestionItem =>
+      i.kind === "question" && (i.id === itemId || i.requestId === itemId),
+    );
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "answer",
+      thread: threadId,
+      item: item?.id ?? itemId,
+      request: item?.requestId ?? itemId,
+      bind: item?.bindDigest ?? "",
+      origin: "user",
+      ...(answer === null ? { decline: true, answer: {} } : { answer }),
+    }, threadId);
+  }
+
+  async reviewPlan(
+    threadId: ThreadId,
+    itemId: string,
+    decision:
+      | { start: true; mode: PermissionMode; steps?: string[]; decisions?: Record<string, string> }
+      | { start: false; feedback: string },
+  ): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is PlanReviewItem =>
+      i.kind === "plan_review" && (i.id === itemId || i.requestId === itemId),
+    );
+    if (!item) {
+      throw new ProtocolError("unknown_request", "未找到待确认的执行计划");
+    }
+    const planHash = item.planHash
+      ?? b64u(sha256(new TextEncoder().encode(item.steps.map((s, idx) => `${idx + 1}. ${s}`).join("\n"))));
+    const cleanedSteps = decision.start && decision.steps
+      ? decision.steps.map(s => s.trim()).filter(Boolean)
+      : undefined;
+    const payload: { op: string; [k: string]: unknown } = decision.start
+      ? {
+          op: "approve",
+          thread: threadId,
+          request: item.requestId ?? item.id,
+          bind: item.bindDigest ?? "",
+          planHash,
+          decision: "approve_once",
+          scope: "once",
+          mode: decision.mode,
+          ...(cleanedSteps && cleanedSteps.length > 0 ? { planSteps: cleanedSteps } : {}),
+          ...(decision.decisions && Object.keys(decision.decisions).length > 0
+            ? { planDecisions: decision.decisions }
+            : {}),
+        }
+      : {
+          op: "approve",
+          thread: threadId,
+          request: item.requestId ?? item.id,
+          bind: item.bindDigest ?? "",
+          planHash,
+          decision: "decline",
+          scope: "once",
+          feedback: decision.feedback,
+        };
+    // Strictly await real daemon `command_result` ack before reflecting state;
+    // never mutate thread mode on decline or rejection.
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), payload, threadId);
+    if (decision.start) {
+      item.state = "approved";
+      item.chosenMode = decision.mode;
+      item.continuousAutoRun = true;
+      if (cleanedSteps && cleanedSteps.length > 0) {
+        item.steps = cleanedSteps;
+      }
+      if (decision.decisions && item.decisions) {
+        item.decisions = item.decisions.map(d => {
+          const picked = decision.decisions?.[d.id];
+          return picked ? { ...d, chosen: picked } : d;
+        });
+      }
+      if (snap) {
+        snap.summary.location.permissionMode = decision.mode;
+        this.recomputeThreadWaiting(snap);
+      }
+    } else {
+      item.state = "declined";
+      item.feedback = decision.feedback;
+      if (snap) {
+        this.recomputeThreadWaiting(snap);
+      }
+    }
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
+    const target = this.writerOf(threadId);
+    const recipient = this.list.requireActive(target, "machine");
+    const plaintext = new TextEncoder().encode(value);
+    try {
+      const sealed = sealBox(recipient.box, plaintext);
+      await this.signDispatchAndAwaitAck(target, {
+        op: "secret_provide",
+        thread: threadId,
+        item: itemId,
+        delivery,
+        sealed: b64u(sealed),
+      }, threadId);
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+
+  async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "secret_decline", thread: threadId, item: itemId }, threadId);
+  }
+
+  async replyToSubtask(subtaskId: string, text: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_send",
+      taskId: task.id,
+      thread: task.parentThreadId,
+      text,
+    }, task.parentThreadId);
+  }
+
+  async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    await this.approve(task.parentThreadId, subtaskId, decision);
+  }
+
+  async cancelSubtask(subtaskId: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    const attempt = task.attemptId ?? `${task.id}.a${task.attempt ?? 1}`;
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_cancel",
+      thread: task.parentThreadId,
+      task: task.id,
+      attempt,
+      origin: "user",
+    }, task.parentThreadId);
+  }
+
+  async retrySubtask(subtaskId: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    const attempt = task.attemptId ?? `${task.id}.a${task.attempt ?? 1}`;
+    const mode: PermissionMode = task.permissionMode ?? "auto_edit";
+    const action = task.retryActionDigest
+      ?? b64u(sha256(new TextEncoder().encode(`retry:${task.id}:${attempt}:${mode}`)));
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_retry",
+      thread: task.parentThreadId,
+      task: task.id,
+      attempt,
+      action,
+      mode,
+      origin: "user",
+    }, task.parentThreadId);
+  }
+
+  async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    const descriptor = newThread(this.accountId, input.machineId);
+    const isProfileRuntime = input.runtimeId === "agy";
+    const mode: PermissionMode = isProfileRuntime
+      ? "approval_required"
+      : (input.permissionMode ?? "auto_edit");
+    const isScratch = !input.projectId || input.workspaceMode === "scratch";
+    const createBody: { op: string; [k: string]: unknown } = {
+      op: "thread_create",
+      thread: descriptor.thread,
+      nonce: descriptor.nonce,
+      project: isScratch ? null : input.projectId!,
+      runtime: input.runtimeId,
+      mode,
+      ...(!isScratch ? { workspace: input.workspaceMode === "main" ? "shared" : "worktree" } : {}),
+      ...(input.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    };
+    await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread);
+
+    const machine = this.machinesMap.get(input.machineId);
+    const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
+    if (!this.threadsMap.has(descriptor.thread)) {
+      this.threadsMap.set(descriptor.thread, {
+        summary: {
+          id: descriptor.thread,
+          title: input.text.trim().slice(0, 48) || "新会话",
+          location: {
+            machineId: input.machineId,
+            machineName: machine?.name ?? input.machineId,
+            runtimeId: input.runtimeId,
+            runtime: runtimeMeta(input.runtimeId).label,
+            project: isScratch ? "临时会话" : (projectObj?.name ?? input.projectId!),
+            ...(!isScratch && input.projectId ? { projectId: input.projectId } : {}),
+            path: projectObj?.path ?? "",
+            branch: "main",
+            workspaceMode: isScratch ? "scratch" : input.workspaceMode,
+            model: input.model ?? "",
+            permissionMode: mode,
+          },
+          updatedAt: Date.now(),
+          badge: null,
+          unread: 0,
+          messageCount: 0,
+          waiting: [],
+          running: false,
+        },
+        items: [],
+        queued: [],
+      });
+      this.emit({ type: "threads" });
+    }
+    await this.followThread(descriptor.thread);
+
+    if (input.text.trim().length > 0) {
+      await this.signDispatchAndAwaitAck(input.machineId, {
+        op: "send",
+        thread: descriptor.thread,
+        delivery: "new",
+        text: input.text,
+      }, descriptor.thread);
+    }
+    return descriptor.thread;
+  }
+
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+    const writer = this.writerOf(threadId);
+    const snap = this.threadsMap.get(threadId);
+    const verified = this.verifiedThreadHeaders.get(threadId);
+    const currentRuntimeId = verified?.runtimeId ?? snap?.summary.location.runtimeId;
+    const isRuntimeSwitch = Boolean(
+      choice.runtimeId && currentRuntimeId && choice.runtimeId !== currentRuntimeId,
+    );
+
+    if (isRuntimeSwitch) {
+      if (!verified || verified.writer !== writer) {
+        throw new Error("Verified thread header is unavailable for runtime switch");
+      }
+      if (verified.imported) {
+        throw new Error("Imported thread is read-only");
+      }
+      await this.signDispatchAndAwaitAck(writer, {
+        op: "thread_runtime_switch",
+        thread: threadId,
+        expectedRuntimeEpoch: verified.runtimeEpoch,
+        runtime: choice.runtimeId,
+        ...(choice.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        ...(choice.model ? { model: choice.model } : {}),
+        ...(choice.effort ? { effort: choice.effort } : {}),
+        ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+      }, threadId);
+      return;
+    }
+
+    await this.signDispatchAndAwaitAck(writer, {
+      op: "thread_settings",
+      thread: threadId,
+      ...(choice.model ? { model: choice.model } : {}),
+      ...(choice.effort ? { effort: choice.effort } : {}),
+      ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+    }, threadId);
+  }
+
+  async setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "permission_mode_set",
+      thread: threadId,
+      mode,
+    }, threadId);
+  }
+
+  async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
+    await this.signDispatchAndAwaitAck(machineId, {
+      op: "workspace_cleanup_settings",
+      after,
+    });
+  }
+
+  async refreshUsage(): Promise<void> {
+    for (const machine of this.machinesMap.values()) {
+      if (machine.online) {
+        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" }).catch(() => {
+          // Best-effort refresh across online machines.
+        });
+      }
+    }
+  }
+
+  getWebPushCapability(): { supported: boolean; vapidPublicKey?: string } {
+    return {
+      supported: this.pushWebSupported,
+      ...(this.pushVapidPublicKey ? { vapidPublicKey: this.pushVapidPublicKey } : {}),
+    };
+  }
+
+  async registerWebPush(subscription: WebPushRegistrationPayload | null): Promise<boolean> {
+    const sent = this.sendWire(buildWebPushRegisterMessage(subscription));
+    if (!sent) return false;
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => {
+        if (this.pendingPushAck) {
+          this.pendingPushAck = null;
+          resolve(true);
+        }
+      }, 3_000);
+      this.pendingPushAck = ok => {
+        clearTimeout(timer);
+        resolve(ok);
+      };
+    });
+  }
+}

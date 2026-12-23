@@ -1,6 +1,7 @@
 import { createApnsTransport } from "./apns.ts";
 import { createFcmTransport } from "./fcm.ts";
 import { createPushGateway, MAX_REQUEST_BYTES } from "./gateway.ts";
+import { createWebPushTransport } from "./webpush.ts";
 
 async function readMount(name: string): Promise<string> {
   const path = Bun.env[name];
@@ -31,8 +32,24 @@ async function start() {
       onAuthorizationFailure: () => console.error("bosun-push FCM authorization failed. Check the mounted identity and project permissions."),
     })
     : undefined;
-  if (!send && !sendFcm) throw new Error("No push transport configured");
-  const gateway = createPushGateway({ relays, ...(send && { send }), ...(sendFcm && { sendFcm }) });
+  const vapidKeyFile = Bun.env.BOSUN_PUSH_VAPID_PRIVATE_KEY_FILE;
+  const vapidSubject = Bun.env.BOSUN_PUSH_VAPID_SUBJECT?.trim();
+  if (!!vapidKeyFile !== !!vapidSubject) throw new Error("Both VAPID private key file and subject are required");
+  const sendWeb = vapidKeyFile && vapidSubject
+    ? createWebPushTransport({
+      privateKey: (await readMount("BOSUN_PUSH_VAPID_PRIVATE_KEY_FILE")).trim(),
+      subject: vapidSubject,
+    }, {
+      onAuthorizationFailure: () => console.error("bosun-push Web Push VAPID authorization failed. Check the mounted VAPID key and subject."),
+    })
+    : undefined;
+  if (!send && !sendFcm && !sendWeb) throw new Error("No push transport configured");
+  const gateway = createPushGateway({
+    relays,
+    ...(send && { send }),
+    ...(sendFcm && { sendFcm }),
+    ...(sendWeb && { sendWeb }),
+  });
   process.on("SIGHUP", () => {
     void readMount("BOSUN_PUSH_RELAY_CREDENTIALS_FILE")
       .then(text => { gateway.reloadRelays(JSON.parse(text)); })

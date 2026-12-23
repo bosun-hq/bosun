@@ -1,0 +1,24 @@
+{
+  "name": "@bosun/client-core",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./demo": "./src/demo.ts",
+    "./live-session": "./src/live-session.ts",
+    "./web-account": "./src/web-account.ts",
+    "./web-device-keys": "./src/web-device-keys.ts",
+    "./indexeddb-local-store": "./src/indexeddb-local-store.ts"
+  },
+  "dependencies": {
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc -p tsconfig.json"
+  }
+}

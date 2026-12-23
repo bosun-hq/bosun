@@ -1,0 +1,244 @@
+import { runtimeLimitIsCurrent, type RuntimeSummary } from "@bosun/identity";
+import type { Machine, ModelCatalog, ModelChoice, ModelOption, PermissionMode, RuntimeId, RuntimeLabel } from "../types.ts";
+
+export interface RuntimeMetadata {
+  id: RuntimeId;
+  label: RuntimeLabel;
+  shortLabel: string;
+  visibleInV1: boolean;
+  experimental?: boolean;
+  apiKeyAuth?: boolean;
+  colorVar: string;
+  rank: number;
+}
+
+export const RUNTIME_REGISTRY: readonly RuntimeMetadata[] = [
+  { id: "claude", label: "Claude Code", shortLabel: "Claude", visibleInV1: true, colorVar: "var(--series-claude)", rank: 0 },
+  { id: "codex", label: "Codex", shortLabel: "Codex", visibleInV1: true, apiKeyAuth: true, colorVar: "var(--series-codex)", rank: 1 },
+  { id: "agy", label: "Antigravity", shortLabel: "Antigravity", visibleInV1: true, colorVar: "var(--fish-2)", rank: 2 },
+  { id: "dsh", label: "DSH", shortLabel: "DSH", visibleInV1: false, colorVar: "var(--series-dsh)", rank: 3 },
+  { id: "cursor", label: "Cursor", shortLabel: "Cursor", visibleInV1: false, experimental: true, colorVar: "var(--fish-2)", rank: 4 },
+  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", rank: 5 },
+  { id: "grok", label: "Grok", shortLabel: "Grok", visibleInV1: false, experimental: true, colorVar: "var(--fish-4)", rank: 6 },
+  { id: "kiro", label: "Kiro", shortLabel: "Kiro", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", rank: 7 },
+  { id: "pi", label: "Pi", shortLabel: "Pi", visibleInV1: false, experimental: true, colorVar: "var(--fish-6)", rank: 8 },
+  { id: "muse", label: "Muse Code", shortLabel: "Muse", visibleInV1: false, experimental: true, colorVar: "var(--fish-7)", rank: 9 },
+  { id: "fx", label: "fx", shortLabel: "fx", visibleInV1: false, experimental: true, colorVar: "var(--fish-8)", rank: 10 },
+] as const;
+
+const BY_ID = new Map<string, RuntimeMetadata>(RUNTIME_REGISTRY.map(r => [r.id, r]));
+const BY_LABEL = new Map<string, RuntimeMetadata>(RUNTIME_REGISTRY.map(r => [r.label, r]));
+
+export function runtimeMeta(idOrLabel: string): RuntimeMetadata {
+  return BY_ID.get(idOrLabel) ?? BY_LABEL.get(idOrLabel) ?? RUNTIME_REGISTRY[0]!;
+}
+
+export const EFFORT_LABELS: Readonly<Record<string, string>> = {
+  low: "低",
+  medium: "中",
+  high: "高",
+  xhigh: "极高",
+  max: "最高",
+};
+
+export function effortLabel(id: string): string {
+  return EFFORT_LABELS[id] ?? id;
+}
+
+/**
+ * Permission mode ordering from strictest to widest.
+ * Never silently elevate beyond a thread's ceiling.
+ */
+export const PERMISSION_MODE_ORDER: readonly PermissionMode[] = [
+  "read_only",
+  "approval_required",
+  "auto_edit",
+  "full_access",
+] as const;
+
+export const PERMISSION_MODE_META: Readonly<Record<PermissionMode, { label: string; shortLabel: string; description: string }>> = {
+  read_only: {
+    label: "只读",
+    shortLabel: "只读",
+    description: "本线程仅允许只读查看，不再放行改文件或执行命令；立即对后续操作生效。",
+  },
+  approval_required: {
+    label: "需审批",
+    shortLabel: "需审批",
+    description: "本线程在修改文件和执行命令前都会先询问你；立即对后续操作生效。",
+  },
+  auto_edit: {
+    label: "自动编辑",
+    shortLabel: "自动编辑",
+    description: "本线程修改项目内文件不再询问，授权范围内连续执行子任务，跨边界与高风险仍会询问；立即对后续操作生效。",
+  },
+  full_access: {
+    label: "完全放行",
+    shortLabel: "完全放行",
+    description: "本线程后续操作默认不再询问（仍遵守禁止规则与沙箱限制）；立即对后续操作生效。",
+  },
+};
+
+export function modeMenuDescription(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
+  const isCodex = runtime === "codex" || runtime === "Codex";
+  if (isCodex) {
+    switch (mode) {
+      case "read_only":
+        return "本线程可运行只读命令，不能修改文件，立即对后续操作生效。";
+      case "approval_required":
+        return "本线程可直接运行可信的只读命令，其他命令需审批，立即对后续操作生效。";
+      case "auto_edit":
+        return "本线程可直接编辑工作区并在授权范围内连续执行子任务，跨边界命令仍需审批，立即对后续操作生效。";
+      case "full_access":
+        return "本线程将关闭沙箱，可修改项目外的文件，不再询问，立即对后续操作生效。";
+    }
+  }
+  return PERMISSION_MODE_META[mode].description;
+}
+
+export function modeConfirmationCopy(mode: PermissionMode, runtime?: RuntimeId | RuntimeLabel): string {
+  const isCodex = runtime === "codex" || runtime === "Codex";
+  if (mode === "full_access") {
+    return isCodex
+      ? "将关闭沙箱，允许直接运行命令和修改项目外的文件，不再逐条询问。"
+      : "智能体会直接运行命令、修改文件，不再逐条询问。";
+  }
+  return modeMenuDescription(mode, runtime);
+}
+
+export const MODE_RANK: Readonly<Record<PermissionMode, number>> = {
+  read_only: 0,
+  approval_required: 1,
+  auto_edit: 2,
+  full_access: 3,
+};
+
+export function strictestMode(...modes: (PermissionMode | undefined)[]): PermissionMode {
+  const known = modes.filter((m): m is PermissionMode => m !== undefined && m in MODE_RANK);
+  return known.reduce((a, b) => (MODE_RANK[b] < MODE_RANK[a] ? b : a), "full_access" as PermissionMode);
+}
+
+export function permissionModesUpTo(ceiling: PermissionMode): PermissionMode[] {
+  const maxIndex = PERMISSION_MODE_ORDER.indexOf(ceiling);
+  if (maxIndex < 0) return ["read_only", "approval_required"];
+  return PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
+}
+
+export interface ExtendedRuntimeSummary extends RuntimeSummary {
+  installed?: boolean;
+  enabled?: boolean;
+}
+
+/**
+ * IRON RULE (`bosun-uxui/02-home-composer-statusbar.md` & `06-mobile.md`):
+ * ONLY show runtimes that are:
+ *   1. Known & visible in V1 UI (`visibleInV1`)
+ *   2. Installed (`installed !== false`)
+ *   3. Enabled (not in `machine.disabledRuntimes` and `enabled !== false`)
+ *   4. Logged in (`login === "logged_in"`)
+ *   5. Healthy (`healthy !== false`)
+ *   6. Not blocked (`!machine.blockedRuntimes?.includes(row.id)` and `!row.buildState`)
+ */
+export function isRuntimeVisibleOnMachine(
+  row: ExtendedRuntimeSummary,
+  machine: Pick<Machine, "disabledRuntimes" | "blockedRuntimes">,
+): boolean {
+  const meta = BY_ID.get(row.id);
+  if (!meta || !meta.visibleInV1) return false;
+  if (row.installed === false) return false;
+  if (row.enabled === false) return false;
+  if (machine.disabledRuntimes?.includes(row.id)) return false;
+  if (machine.blockedRuntimes?.includes(row.id)) return false;
+  if (row.buildState !== undefined) return false;
+  if (row.login !== "logged_in") return false;
+  if (row.healthy === false) return false;
+  return true;
+}
+
+export function visibleMachineRuntimes(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+): RuntimeSummary[] {
+  if (!machine?.runtimes?.length) return [];
+  return machine.runtimes
+    .filter(row => isRuntimeVisibleOnMachine(row as ExtendedRuntimeSummary, machine))
+    .sort((a, b) => runtimeMeta(a.id).rank - runtimeMeta(b.id).rank);
+}
+
+export function runtimeCatalogs(
+  machine: Pick<Machine, "runtimes" | "disabledRuntimes" | "blockedRuntimes"> | null | undefined,
+  now = Date.now(),
+): ModelCatalog[] {
+  return visibleMachineRuntimes(machine).map(row => {
+    const meta = runtimeMeta(row.id);
+    const models: ModelOption[] = (row.models ?? []).map(m => ({
+      id: m.id,
+      name: m.label,
+      ...(m.description !== undefined ? { description: m.description } : {}),
+      ...(m.efforts ? { efforts: m.efforts.map(id => ({ id, label: effortLabel(id) })) } : {}),
+      ...(m.defaultEffort !== undefined ? { defaultEffort: m.defaultEffort } : {}),
+      ...(m.fast ? { fastOutput: true } : {}),
+    }));
+    const defaultModel = row.models?.find(m => m.default)?.id ?? models[0]?.id;
+    const activeLimit = row.limits.find(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining !== null));
+    const remainingPct = activeLimit?.remaining != null ? Math.round(activeLimit.remaining * 100) : null;
+
+    return {
+      runtimeId: row.id,
+      runtime: meta.label,
+      shortLabel: meta.shortLabel,
+      ...(row.version ? { version: row.version } : {}),
+      ...(meta.experimental ? { experimental: true } : {}),
+      models,
+      ...(defaultModel !== undefined ? { defaultModel } : {}),
+      remainingPct,
+      ...(activeLimit?.limited ? { limited: true } : {}),
+    };
+  });
+}
+
+export function defaultEffortForModel(model: ModelOption | undefined): string | undefined {
+  if (!model?.efforts?.length) return undefined;
+  const medium = model.efforts.find(e => e.id === "medium")?.id;
+  const advertised = model.efforts.find(e => e.id === model.defaultEffort)?.id;
+  return medium ?? advertised ?? model.efforts[0]?.id;
+}
+
+export function buildModelChoice(
+  catalog: ModelCatalog,
+  modelId?: string,
+  effort?: string,
+  fast?: boolean,
+): ModelChoice {
+  const model = catalog.models.find(m => m.id === modelId)
+    ?? catalog.models.find(m => m.id === catalog.defaultModel)
+    ?? catalog.models[0];
+  const resolvedEffort = effort && model?.efforts?.some(e => e.id === effort)
+    ? effort
+    : defaultEffortForModel(model);
+  const resolvedFast = model?.fastOutput ? Boolean(fast) : undefined;
+  return {
+    runtimeId: catalog.runtimeId,
+    runtime: catalog.runtime,
+    ...(model ? { model: model.id } : {}),
+    ...(resolvedEffort ? { effort: resolvedEffort } : {}),
+    ...(resolvedFast !== undefined ? { fast: resolvedFast } : {}),
+  };
+}
+
+export function modelChoiceParts(
+  choice: ModelChoice,
+  catalogs: readonly ModelCatalog[],
+): { name: string; effort?: string } {
+  const catalog = catalogs.find(c => c.runtimeId === choice.runtimeId);
+  const model = catalog?.models.find(m => m.id === choice.model);
+  const name = model?.name ?? choice.model ?? `${choice.runtime} 默认模型`;
+  const eff = choice.effort && (!model || model.efforts?.some(e => e.id === choice.effort))
+    ? effortLabel(choice.effort)
+    : undefined;
+  return eff ? { name, effort: eff } : { name };
+}
+
+export function formatModelChoiceLabel(choice: ModelChoice, catalogs: readonly ModelCatalog[]): string {
+  const { name, effort } = modelChoiceParts(choice, catalogs);
+  return effort ? `${name} · ${effort}` : name;
+}

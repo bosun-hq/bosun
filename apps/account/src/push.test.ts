@@ -14,7 +14,7 @@ const stores: Store[] = [];
 afterEach(() => { for (const store of stores.splice(0)) store.close(); });
 const activityKey = b64u(x25519PublicKey(new Uint8Array(32).fill(17)));
 
-async function fixture(gateway: PushGateway, fcm = false) {
+async function fixture(gateway: PushGateway, fcm = false, web = false) {
   const { keys } = createAccount();
   const phone = createDevice("client");
   const list = new DeviceList(keys.account);
@@ -34,7 +34,7 @@ async function fixture(gateway: PushGateway, fcm = false) {
   const inFlight = new Set<Promise<void>>();
   const push = new RelayPush(store, gateway, () => clock.now, (account, fn) => actor.run(account, () => fn(state)), work => {
     inFlight.add(work);
-  }, fcm);
+  }, fcm, web);
   await push.ready;
   const send = (device: DeviceIdentity, message: Record<string, unknown>) =>
     actor.run(keys.account, () => push.handle(device.device, state, message));
@@ -44,6 +44,8 @@ async function fixture(gateway: PushGateway, fcm = false) {
   const registerFcm = (device: DeviceIdentity, token: string | null, notices: boolean, progress: boolean, at = clock.now) =>
     send(device, { v: 0, t: "push_register_fcm", token, notices,
       activity: progress ? signActivityKey(keys.account, device, activityKey, at) : null });
+  const registerWeb = (device: DeviceIdentity, subscription: { endpoint: string; p256dh: string; auth: string } | null) =>
+    send(device, { v: 0, t: "push_register_web", subscription });
   const row = (active = true, key = activityKey) => {
     const body = new Uint8Array(80).fill(clock.now % 251);
     const context = activityRowContext(keys.account, phone.device, key);
@@ -69,7 +71,7 @@ async function fixture(gateway: PushGateway, fcm = false) {
     list.append(revokeEntry(list, deviceSigner(phone), device.device, clock.now));
     await push.revoke(keys.account, device.device);
   });
-  return { add, phone, machine, clock, state, row, register, registerFcm, notify, settle, sweep, revoke, send };
+  return { add, phone, machine, clock, state, push, row, register, registerFcm, registerWeb, notify, settle, sweep, revoke, send };
 }
 
 test("FCM registration shares target proofs, respects notice opt-in and sends signed terminal rows", async () => {
@@ -189,7 +191,8 @@ test("ambiguous starts wait for an update token; definite rate limits use Retry-
 
 test("wake retries are bounded per recipient and independent of the durable event dedupe", async () => {
   const deliveries: string[] = [];
-  const f = await fixture(async ({ token }) => {
+  const f = await fixture(async delivery => {
+    const token = delivery.provider === "web" ? delivery.endpoint : delivery.token;
     deliveries.push(token);
     return token === "22" ? "accepted" : { retryAfterMs: 30_000 };
   });
@@ -210,7 +213,10 @@ test("wake retries are bounded per recipient and independent of the durable even
 test("the next attempt checks both devices, account status and token rotation", async () => {
   for (const change of ["writer", "recipient", "account", "token"] as const) {
     const deliveries: string[] = [];
-    const f = await fixture(async ({ token }) => { deliveries.push(token); return "retry"; });
+    const f = await fixture(async delivery => {
+      deliveries.push(delivery.provider === "web" ? delivery.endpoint : delivery.token);
+      return "retry";
+    });
     const recipient = f.add("client");
     await f.register(recipient, "11");
     await f.notify(1);
@@ -231,8 +237,8 @@ test("a late invalid-token response cannot clear a token rotated away and back",
   for (const kind of ["wake", "activity"] as const) {
     const failure = Promise.withResolvers<"invalid_token">();
     const deliveries: string[] = [];
-    const f = await fixture(async ({ token }) => {
-      deliveries.push(token);
+    const f = await fixture(async delivery => {
+      deliveries.push(delivery.provider === "web" ? delivery.endpoint : delivery.token);
       return deliveries.length === 1 ? failure.promise : "accepted";
     });
     const register = (token: string) => kind === "wake" ? f.register(f.phone, token) : f.register(f.phone, null, token);
@@ -263,5 +269,60 @@ test("an expired activity-only registration cannot renew into a full account", a
   }
   expect(await f.register(f.phone, null, "ff")).toMatchObject({ code: "push_limit" });
   expect(await f.register(f.phone, "fe")).toMatchObject({ code: "push_limit" });
+});
+
+test("web push registration enforces gating, roles, ownership, SSRF validation, wake delivery, and invalid_token cleanup", async () => {
+  const endpoint = "https://updates.push.services.mozilla.com/wpush/v2/sub-alpha";
+  const p256dh = "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
+  const auth = "BTBZMqHH6r4Tts7J_aSIgg";
+
+  // Disabled by default -> unknown_type
+  const disabled = await fixture(async () => "accepted", false, false);
+  expect(await disabled.registerWeb(disabled.phone, { endpoint, p256dh, auth })).toMatchObject({ code: "unknown_type" });
+
+  // Enabled -> client-only, strict validation, endpoint ownership, wake + account push delivery, invalid_token eviction
+  const delivered: PushDelivery[] = [];
+  let gatewayOutcome: "accepted" | "invalid_token" = "accepted";
+  const f = await fixture(async delivery => {
+    delivered.push(delivery);
+    return gatewayOutcome;
+  }, false, true);
+  const other = f.add("client");
+
+  // Machine cannot register
+  expect(await f.registerWeb(f.machine, { endpoint, p256dh, auth })).toMatchObject({ code: "not_client" });
+
+  // Invalid shapes & SSRF endpoints rejected
+  expect(await f.send(f.phone, { v: 0, t: "push_register_web", subscription: { endpoint, p256dh, auth, extra: 1 } })).toMatchObject({ code: "invalid" });
+  expect(await f.registerWeb(f.phone, { endpoint: "https://127.0.0.1/push", p256dh, auth })).toMatchObject({ code: "invalid" });
+  expect(await f.registerWeb(f.phone, { endpoint: "http://updates.push.services.mozilla.com/push", p256dh, auth })).toMatchObject({ code: "invalid" });
+  expect(await f.registerWeb(f.phone, { endpoint, p256dh: "bad", auth })).toMatchObject({ code: "invalid" });
+  expect(await f.registerWeb(f.phone, { endpoint, p256dh, auth: "short" })).toMatchObject({ code: "invalid" });
+
+  // Valid register & ownership enforcement
+  expect(await f.registerWeb(f.phone, { endpoint, p256dh, auth })).toMatchObject({ t: "push_registered", changed: false });
+  expect(await f.registerWeb(other, { endpoint, p256dh, auth })).toMatchObject({ code: "push_token_in_use" });
+  expect(await f.push.hasNotificationTargets(f.state.list.account, f.state.list)).toBe(true);
+
+  // Machine push_notify + account notifyAccountClients both deliver with provider: "web"
+  await f.notify(1);
+  await f.push.notifyAccountClients(f.state.list.account, f.state.list, "device_join", other.device);
+  await f.settle();
+  expect(delivered).toEqual([
+    { provider: "web", endpoint, p256dh, auth, kind: "wake" },
+    { provider: "web", endpoint, p256dh, auth, kind: "device_join" },
+  ]);
+
+  // 410 / invalid_token clears subscription and releases endpoint ownership
+  gatewayOutcome = "invalid_token";
+  await f.notify(2);
+  await f.settle();
+  expect(await f.push.hasNotificationTargets(f.state.list.account, f.state.list)).toBe(false);
+  expect(await f.registerWeb(other, { endpoint, p256dh, auth })).toMatchObject({ t: "push_registered" });
+
+  // Unregister with subscription: null clears target and releases endpoint
+  expect(await f.registerWeb(other, null)).toMatchObject({ t: "push_registered" });
+  expect(await f.push.hasNotificationTargets(f.state.list.account, f.state.list)).toBe(false);
+  expect(await f.registerWeb(f.phone, { endpoint, p256dh, auth })).toMatchObject({ t: "push_registered" });
 });
 

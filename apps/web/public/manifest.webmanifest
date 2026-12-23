@@ -1,0 +1,25 @@
+{
+  "name": "Bosun",
+  "short_name": "Bosun",
+  "description": "End-to-end encrypted mobile workspace for local AI coding agents",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#fbfaf9",
+  "theme_color": "#fbfaf9",
+  "icons": [
+    {
+      "src": "/icons/app-icon-ios.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icons/bosun-mark.svg",
+      "sizes": "64x64",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

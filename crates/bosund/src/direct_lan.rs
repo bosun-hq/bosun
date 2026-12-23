@@ -1385,6 +1385,126 @@ fn extract_pem_block(pem: &str, begin_marker: &str, end_marker: &str) -> Option<
     Some((full, der))
 }
 
+/// Encodes a DER TLV (tag + length + payload).
+fn der_wrap(tag: u8, payload: &[u8]) -> Vec<u8> {
+    let len = payload.len();
+    let mut out = Vec::with_capacity(1 + 5 + len);
+    out.push(tag);
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xff) as u8);
+    }
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Parses one DER TLV element at `input`, returning `(tag, value_slice, rest)`.
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len_byte = input.get(1)?;
+    let (len, header_len) = if len_byte < 0x80 {
+        (len_byte as usize, 2)
+    } else {
+        let count = (len_byte & 0x7f) as usize;
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return None;
+        }
+        let mut v = 0usize;
+        for &b in &input[2..2 + count] {
+            v = (v << 8) | (b as usize);
+        }
+        (v, 2 + count)
+    };
+    let end = header_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[header_len..end], &input[end..]))
+}
+
+/// Normalizes an RFC 5915 SEC1 `ECPrivateKey` whose P-256 `privateKey` OCTET STRING was emitted
+/// without leading zero padding (e.g., 31 bytes by macOS LibreSSL 3.3.6, 1/256 keygens) into a
+/// canonical fixed 32-byte scalar so `ring` accepts it deterministically.
+fn pad_sec1_p256_scalar(sec1_der: &[u8]) -> Option<Vec<u8>> {
+    let (seq_tag, seq_body, trailing) = der_read_tlv(sec1_der)?;
+    if seq_tag != 0x30 || !trailing.is_empty() {
+        return None;
+    }
+    let (ver_tag, ver_val, after_ver) = der_read_tlv(seq_body)?;
+    if ver_tag != 0x02 || ver_val != [1u8] {
+        return None;
+    }
+    let (key_tag, key_val, rest) = der_read_tlv(after_ver)?;
+    if key_tag != 0x04 || key_val.is_empty() || key_val.len() >= 32 {
+        return None;
+    }
+    let mut padded = [0u8; 32];
+    padded[32 - key_val.len()..].copy_from_slice(key_val);
+    let mut new_body = Vec::with_capacity(seq_body.len() + (32 - key_val.len()));
+    new_body.extend_from_slice(&der_wrap(0x02, ver_val));
+    new_body.extend_from_slice(&der_wrap(0x04, &padded));
+    new_body.extend_from_slice(rest);
+    Some(der_wrap(0x30, &new_body))
+}
+
+/// Normalizes PKCS#8 `PrivateKeyInfo` wrapping a short-scalar SEC1 P-256 `ECPrivateKey`.
+fn pad_pkcs8_p256_scalar(pkcs8_der: &[u8]) -> Option<Vec<u8>> {
+    let (seq_tag, seq_body, trailing) = der_read_tlv(pkcs8_der)?;
+    if seq_tag != 0x30 || !trailing.is_empty() {
+        return None;
+    }
+    let (ver_tag, ver_val, after_ver) = der_read_tlv(seq_body)?;
+    if ver_tag != 0x02 || ver_val != [0u8] {
+        return None;
+    }
+    let (alg_tag, alg_val, after_alg) = der_read_tlv(after_ver)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (oct_tag, oct_val, rest) = der_read_tlv(after_alg)?;
+    if oct_tag != 0x04 {
+        return None;
+    }
+    let fixed_sec1 = pad_sec1_p256_scalar(oct_val)?;
+    let mut new_body = Vec::with_capacity(seq_body.len() + 4);
+    new_body.extend_from_slice(&der_wrap(0x02, ver_val));
+    new_body.extend_from_slice(&der_wrap(0x30, alg_val));
+    new_body.extend_from_slice(&der_wrap(0x04, &fixed_sec1));
+    new_body.extend_from_slice(rest);
+    Some(der_wrap(0x30, &new_body))
+}
+
+fn load_ecdsa_signing_key(
+    private_key_der: &PrivateKeyDer<'_>,
+) -> Result<Arc<dyn rustls::sign::SigningKey>, DirectLanError> {
+    if let Ok(key) = rustls::crypto::ring::sign::any_ecdsa_type(private_key_der) {
+        return Ok(key);
+    }
+    // LibreSSL 3.3.6 (macOS /usr/bin/openssl) occasionally strips leading 0x00 bytes from P-256
+    // scalars (31-byte OCTET STRING, ~1/256 keygens). Normalize to fixed 32-byte RFC 5915 encoding.
+    let normalized = match private_key_der {
+        PrivateKeyDer::Pkcs8(k) => pad_pkcs8_p256_scalar(k.secret_pkcs8_der())
+            .map(|der| PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(der))),
+        PrivateKeyDer::Sec1(k) => pad_sec1_p256_scalar(k.secret_sec1_der())
+            .map(|der| PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(der))),
+        _ => None,
+    };
+    if let Some(norm) = normalized {
+        if let Ok(key) = rustls::crypto::ring::sign::any_ecdsa_type(&norm) {
+            return Ok(key);
+        }
+    }
+    Err(DirectLanError::Certificate(
+        "invalid private TLS key".into(),
+    ))
+}
+
 fn parse_certificate_bundle(pem: &str) -> Result<DirectCertificate, DirectLanError> {
     let (cert_pem, cert_der) = extract_pem_block(
         pem,
@@ -1412,8 +1532,7 @@ fn parse_certificate_bundle(pem: &str) -> Result<DirectCertificate, DirectLanErr
     };
 
     let (spki_der, ec_pub_point, expires_at) = parse_x509_p256_spki_and_expiry(&cert_der)?;
-    let signing_key = rustls::crypto::ring::sign::any_ecdsa_type(&private_key_der)
-        .map_err(|_| DirectLanError::Certificate("invalid private TLS key".into()))?;
+    let signing_key = load_ecdsa_signing_key(&private_key_der)?;
 
     // Verify private key is ECDSA P-256 and cryptographically matches the certificate public key.
     let signer = signing_key
@@ -5213,5 +5332,42 @@ mod tests {
         assert_eq!(u16::from(cf3.unwrap().code), 4401);
 
         mgr.stop();
+    }
+
+    #[test]
+    fn normalizes_libressl_31_byte_p256_private_scalar_deterministically() {
+        // Real test-only self-signed EC P-256 key+cert emitted by macOS LibreSSL 3.3.6 whose
+        // private scalar has a leading 0x00 byte stripped (31-byte OCTET STRING in PKCS#8).
+        const LIBRESSL_31B_BUNDLE: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGGAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBGwwagIBAQQfj05+hGJArc0BYTUg
+KQc9x3zhQjuKleJIpbVfYZTbz6FEA0IABDaWkUF+MXIBozaGvaGAaavUS82u7kcW
+ySG9oQw9Okw+/NGYqHg+zSiwF6jNpqlBJSdkWV/2EmWhVDXuuw7TKOw=
+-----END PRIVATE KEY-----
+-----BEGIN CERTIFICATE-----
+MIIBGTCBwAIJALLuiFtQfncPMAoGCCqGSM49BAMCMBUxEzARBgNVBAMMCkJvc3Vu
+IFRlc3QwHhcNMjYxMjIzMDkwNTMyWhcNMzYxMjIwMDkwNTMyWjAVMRMwEQYDVQQD
+DApCb3N1biBUZXN0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAENpaRQX4xcgGj
+Noa9oYBpq9RLza7uRxbJIb2hDD06TD780ZioeD7NKLAXqM2mqUElJ2RZX/YSZaFU
+Ne67DtMo7DAKBggqhkjOPQQDAgNIADBFAiEAoYvmfbLsc2rkrpKRe1s8ZUNVC8dV
+QHIHw/yECTay+2cCICvpCqUuL6T2kfaR1J7qRqE1OjoGLfmVQeXXLwH9RVhA
+-----END CERTIFICATE-----
+";
+        let (_, key_der) = extract_pem_block(
+            LIBRESSL_31B_BUNDLE,
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+        )
+        .unwrap();
+        let raw_short_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der));
+        // Confirm raw ring rejects LibreSSL 3.3.6's unpadded 31-byte scalar.
+        assert!(
+            rustls::crypto::ring::sign::any_ecdsa_type(&raw_short_der).is_err(),
+            "raw ring must reject unpadded 31-byte P-256 scalar"
+        );
+        // Full `parse_certificate_bundle` normalizes it and passes cryptographic sign+verify probe!
+        let parsed = parse_certificate_bundle(LIBRESSL_31B_BUNDLE)
+            .expect("parse_certificate_bundle must accept normalized LibreSSL 31-byte P-256 key");
+        assert!(!parsed.pin.is_empty());
     }
 }

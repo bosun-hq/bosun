@@ -25,10 +25,11 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::approvals::{
-    build_approval_request_record, build_approval_resolved_record, build_question_record,
-    build_question_resolved_record, ApprovalChoice, ApprovalResolution, ApprovalScope,
-    ApprovalType, InteractionBroker, McpManager, McpRisk, PendingApprovalDetails,
-    PermissionPolicyStore, QuestionDef, QuestionResolution, RuleEffect,
+    build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
+    build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
+    normalize_permission_mode, ApprovalChoice, ApprovalResolution, ApprovalScope, ApprovalType,
+    InteractionBroker, McpManager, McpRisk, PendingApprovalDetails, PermissionPolicyStore,
+    QuestionDef, QuestionResolution, RuleEffect,
 };
 use crate::config::{
     default_ssh_host, load_or_create_config, load_or_create_identity, save_config, user_home,
@@ -603,12 +604,22 @@ pub async fn start_daemon(
             local_account: initial_account.clone(),
             local_machine: identity.device.clone(),
             trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
+            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(&queue_engine)),
     ));
+    orchestrator.set_default_decision(cfg.task_policy_default_decision.clone());
+    orchestrator.set_allowed_projects(cfg.task_policy_projects.clone());
+    orchestrator.set_disabled_runtimes(
+        cfg.disabled_runtimes
+            .iter()
+            .filter_map(|s| s.parse::<RuntimeId>().ok()),
+    );
+    for peer in &cfg.task_policy_peers {
+        orchestrator.set_peer_decision(&peer.source, &peer.decision);
+    }
     *shared.orchestrator.lock().unwrap() = Some(Arc::clone(&orchestrator));
 
     // Start LocalRelayBroker unless disabled.
@@ -2294,6 +2305,98 @@ fn parse_approval_type_wire(s: &str) -> ApprovalType {
     }
 }
 
+fn attach_plan_review_extra_fields(rec: &mut RecordBody, details: &PendingApprovalDetails) {
+    let Some(obj) = rec.data.as_object_mut() else {
+        return;
+    };
+    if let Some(title) = details
+        .title
+        .as_deref()
+        .or_else(|| details.action.get("title").and_then(Value::as_str))
+    {
+        obj.insert("title".into(), Value::String(title.to_owned()));
+    }
+    if let Some(decisions) = details.action.get("decisions") {
+        obj.insert("decisions".into(), decisions.clone());
+    }
+}
+
+fn build_waiting_interaction_record(
+    item_id: String,
+    run_id: Option<String>,
+    ts: i64,
+    request_id: &str,
+    bind: &str,
+    details: &PendingApprovalDetails,
+) -> RecordBody {
+    if details.plan_hash.is_some() {
+        let markdown = details
+            .action
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_mode = details
+            .action
+            .get("currentMode")
+            .and_then(Value::as_str)
+            .and_then(normalize_permission_mode)
+            .unwrap_or(PermissionMode::AutoEdit);
+        if let Ok(mut rec) = build_plan_review_record(
+            item_id.clone(),
+            run_id.clone(),
+            ts,
+            request_id,
+            markdown,
+            &details.plan_modes,
+            current_mode,
+            &details.runtime_gen,
+        ) {
+            attach_plan_review_extra_fields(&mut rec, details);
+            return rec;
+        }
+    }
+    build_approval_request_record(item_id, run_id, ts, request_id, bind, details)
+}
+
+fn build_resolved_interaction_record(
+    item_id: String,
+    run_id: Option<String>,
+    ts: i64,
+    request_id: &str,
+    bind: &str,
+    details: &PendingApprovalDetails,
+    resolution: &ApprovalResolution,
+) -> RecordBody {
+    if details.plan_hash.is_some() {
+        let markdown = details
+            .action
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_mode = details
+            .action
+            .get("currentMode")
+            .and_then(Value::as_str)
+            .and_then(normalize_permission_mode)
+            .unwrap_or(PermissionMode::AutoEdit);
+        if let Ok(mut rec) = build_plan_review_resolved_record(
+            item_id.clone(),
+            run_id.clone(),
+            ts,
+            request_id,
+            markdown,
+            &details.plan_modes,
+            current_mode,
+            &details.runtime_gen,
+            resolution,
+        ) {
+            attach_plan_review_extra_fields(&mut rec, details);
+            return rec;
+        }
+    }
+    build_approval_resolved_record(item_id, run_id, ts, request_id, bind, details, resolution)
+}
+
 /// Formats a command value matching `nativeCommand` in `apps/bosund/src/adapters/codex/records.ts`
 /// and `command()` in `apps/client/src/data/record-view.ts:48` (`string[] | { shell: string } | null`).
 fn native_command_value(raw: &Value) -> Value {
@@ -2881,11 +2984,13 @@ fn flush_unsettled_turn_state(
                 rule_id: None,
                 mode: None,
                 effective_mode: None,
+                plan_steps: None,
+                plan_decisions: None,
                 feedback: None,
                 cancelled: true,
                 cancel_reason: Some(cancel_reason.to_owned()),
             };
-            let rec = build_approval_resolved_record(
+            let rec = build_resolved_interaction_record(
                 details.item_id.clone(),
                 Some(run_id.to_owned()),
                 now_ts,
@@ -3321,13 +3426,19 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             .map(|t| t.attempt_id)
                     })
                 });
+            let active_depth = payload["depth"]
+                .as_u64()
+                .and_then(|d| u8::try_from(d).ok())
+                .unwrap_or(if is_child_thread { 1 } else { 0 });
             let task_mcp_session = self.shared.current_task_mcp().map(|srv| {
                 srv.begin_turn(crate::task_mcp::ActiveTurnBinding {
                     thread_id: thread_id.to_owned(),
                     run_id: run_id.clone(),
                     mode,
                     runtime_gen: "gen_1".to_owned(),
+                    project_id: project_id.clone(),
                     is_child: is_child_thread,
+                    depth: active_depth,
                     task_id: task_id.clone(),
                     attempt_id: active_attempt_id.clone(),
                 })
@@ -4570,7 +4681,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             pending_approvals
                                 .insert(request_id.clone(), (bind.clone(), details.clone()));
                             if has_thread_key {
-                                let rec = build_approval_request_record(
+                                let rec = build_waiting_interaction_record(
                                     item_id,
                                     Some(stream_run.clone()),
                                     Utc::now().timestamp_millis(),
@@ -4599,21 +4710,26 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     let choice = ApprovalChoice::parse(&decision)
                                         .unwrap_or(ApprovalChoice::Decline);
                                     let cancelled = choice == ApprovalChoice::Cancel || decision == "cancelled";
-                                    ApprovalResolution {
-                                        request: request_id,
-                                        item_id,
-                                        thread: stream_tid.clone(),
-                                        decision: choice,
-                                        scope: ApprovalScope::Once,
-                                        by: stream_shared.identity.device.clone(),
-                                        at: now_ms,
-                                        rule_id: None,
-                                        mode: None,
-                                        effective_mode: None,
-                                        feedback: None,
-                                        cancelled,
-                                        cancel_reason: cancelled.then(|| "cancelled".to_owned()),
-                                    }
+                                    stream_shared
+                                        .interactions
+                                        .resolved_approval(&request_id)
+                                        .unwrap_or_else(|| ApprovalResolution {
+                                            request: request_id,
+                                            item_id,
+                                            thread: stream_tid.clone(),
+                                            decision: choice,
+                                            scope: ApprovalScope::Once,
+                                            by: stream_shared.identity.device.clone(),
+                                            at: now_ms,
+                                            rule_id: None,
+                                            mode: None,
+                                            effective_mode: None,
+                                            plan_steps: None,
+                                            plan_decisions: None,
+                                            feedback: None,
+                                            cancelled,
+                                            cancel_reason: cancelled.then(|| "cancelled".to_owned()),
+                                        })
                                 }
                                 _ => unreachable!(),
                             };
@@ -4621,7 +4737,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 if !has_thread_key {
                                     continue;
                                 }
-                                if resolution.feedback.is_some() {
+                                if details.plan_hash.is_none() && resolution.feedback.is_some() {
                                     if runtime != RuntimeId::Codex
                                         || !details.supports_native_decline_feedback()
                                         || details.item_id != resolution.item_id
@@ -4649,8 +4765,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                         });
                                     }
                                 }
-                                let rec = build_approval_resolved_record(
-                                    &resolution.item_id,
+                                let rec = build_resolved_interaction_record(
+                                    resolution.item_id.clone(),
                                     Some(stream_run.clone()),
                                     now_ms,
                                     &resolution.request,
@@ -6048,12 +6164,22 @@ fn refresh_orchestrator_account(
             local_account: account.to_owned(),
             local_machine: shared.identity.device.clone(),
             trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
+            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(queue_engine)),
     ));
+    fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
+    fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
+    fresh_orch.set_disabled_runtimes(
+        cfg.disabled_runtimes
+            .iter()
+            .filter_map(|s| s.parse::<RuntimeId>().ok()),
+    );
+    for peer in &cfg.task_policy_peers {
+        fresh_orch.set_peer_decision(&peer.source, &peer.decision);
+    }
     *shared.orchestrator.lock().unwrap() = Some(fresh_orch);
 }
 
@@ -8793,7 +8919,9 @@ async fn handle_local_ipc_request(
                         effort: clean_effort.clone(),
                         prompt: prompt.clone(),
                         peers: vec![],
+                        depends_on: vec![],
                         created_at: Utc::now().timestamp_millis(),
+                        not_after_ms: None,
                     };
 
                     let decision_preview = orch.evaluate_spawn(&req);
@@ -14226,6 +14354,7 @@ done
         daemon.shutdown().await;
     }
 
+
     #[tokio::test]
     async fn startup_resync_recovers_cleanly_after_interrupted_mid_tail_replay() {
         let dir = tempdir().unwrap();
@@ -14540,7 +14669,9 @@ done
             run_id: "run_live_mode".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -14611,7 +14742,9 @@ done
             run_id: "run_sec_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: Some("prj_1".into()),
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -14698,7 +14831,9 @@ done
             effort: None,
             prompt: "ping".into(),
             peers: Vec::new(),
+            depends_on: Vec::new(),
             created_at: now,
+            not_after_ms: None,
         })
         .unwrap();
 
@@ -15229,6 +15364,7 @@ done
         daemon.shutdown().await;
     }
 
+
     #[tokio::test]
     async fn task_mcp_lost_socket_and_ended_parent_withdraw_exact_approval() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15257,7 +15393,9 @@ done
             let (endpoint, guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
                 thread_id: tid.to_owned(), run_id: run_id.clone(),
                 mode: PermissionMode::ApprovalRequired, runtime_gen: "gen_fixture".into(),
-                is_child: false, task_id: None, attempt_id: None,
+                project_id: None,
+                is_child: false,
+                depth: 0, task_id: None, attempt_id: None,
             });
             let body = json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -15719,6 +15857,7 @@ done
         drop(client);
         daemon.shutdown().await;
     }
+
 
     #[tokio::test]
     async fn usage_consent_gates_reads_allows_subset_remembers_deny_and_survives_restart() {
@@ -17649,7 +17788,9 @@ done
             run_id: "run_xm_parent_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18049,7 +18190,9 @@ done
             run_id: "run_xm_parent_2".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18221,7 +18364,9 @@ done
             run_id: "run_xm_parent_3".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18305,7 +18450,10 @@ done
                 effort: None,
                 prompt: "Rejected on target".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let wait3_auth = endpoint3.auth_header.clone();
@@ -18379,7 +18527,9 @@ done
             run_id: "run_xm_parent_4".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18402,7 +18552,10 @@ done
                 effort: None,
                 prompt: "Raw command_result rejected".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         parent_daemon
@@ -18791,7 +18944,9 @@ done
             run_id: "run_drop_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_parent".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18811,7 +18966,10 @@ done
                 effort: None,
                 prompt: "task 1".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
 
@@ -18908,7 +19066,9 @@ done
             run_id: "run_receipt_2".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_parent".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18928,7 +19088,10 @@ done
                 effort: None,
                 prompt: "task 2".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task2, _) = orch
@@ -19010,7 +19173,10 @@ done
                 effort: None,
                 prompt: "task 3".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task3, _) = orch
@@ -19064,7 +19230,10 @@ done
                 effort: None,
                 prompt: "task 4".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task4, _) = orch
@@ -19272,5 +19441,1435 @@ done
         );
         assert!(rt_outdated.summary.quota_groups.is_none());
         assert_eq!(rt_outdated.summary.healthy, Some(false));
+    }
+
+    #[tokio::test]
+    async fn auto_edit_default_spawns_three_routine_and_trusted_remote_subtasks_with_zero_extra_approvals() {
+        let dir = tempdir().unwrap();
+        let proj_dir = dir.path().join("auto-orch-demo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj, _) = daemon
+            .projects
+            .add_path(&proj_dir, Some("auto-proj"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        // 1. Default thread_create WITHOUT `mode` field MUST default to `auto_edit` (AutoEdit)!
+        let nonce = b64u(&random_bytes::<16>());
+        let parent_tid = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
+        let create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_auto_default",
+            json!({
+                "op": "thread_create",
+                "thread": parent_tid,
+                "nonce": nonce,
+                "project": proj.id,
+                "runtime": "codex",
+            }),
+        )
+        .await;
+        assert_eq!(create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&parent_tid),
+            Some(PermissionMode::AutoEdit),
+            "new sessions must default to AutoEdit when mode is omitted"
+        );
+
+        let mcp = daemon
+            .shared
+            .current_task_mcp()
+            .expect("embedded task_mcp server must start");
+        let orch = daemon.shared.current_orchestrator().unwrap();
+
+        // Register two remote same-account peers:
+        // - `peer_trusted`: explicitly configured with `trusted_auto_accept: true` & cap `auto_edit`
+        // - `peer_untrusted`: newly joined peer with default `trusted_auto_accept: false`
+        let peer_trusted = crate::crypto::create_device(DeviceRole::Machine);
+        let peer_untrusted = crate::crypto::create_device(DeviceRole::Machine);
+        let peer_other_acct = crate::crypto::create_device(DeviceRole::Machine);
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_trusted.device.clone(),
+            account_id: bundle.account.clone(),
+            active: true,
+            box_public: peer_trusted.box_public,
+            sign_public: peer_trusted.sign_public,
+        });
+        orch.set_remote_target_policy(
+            &peer_trusted.device,
+            crate::orchestration::RemoteTargetPolicy {
+                trusted_auto_accept: true,
+                explicit_reject: false,
+                cap: PermissionMode::AutoEdit,
+                online: true,
+                projects: vec!["prj_remote_gpu".into()],
+                runtimes: vec![RuntimeId::Claude, RuntimeId::Codex],
+            },
+        );
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_untrusted.device.clone(),
+            account_id: bundle.account.clone(),
+            active: true,
+            box_public: peer_untrusted.box_public,
+            sign_public: peer_untrusted.sign_public,
+        });
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_other_acct.device.clone(),
+            account_id: "acc_different_account_999999999".into(),
+            active: true,
+            box_public: peer_other_acct.box_public,
+            sign_public: peer_other_acct.sign_public,
+        });
+
+        let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_auto_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port: u16 = endpoint
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .unwrap();
+
+        // 2. Spawn 3 routine local subtasks sequentially under AutoEdit -> 0 approval cards!
+        let mut spawned_ids = Vec::new();
+        for idx in 1..=3 {
+            let (st, resp) = post_task_mcp(
+                port,
+                &endpoint.auth_header,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("req_local_{idx}"),
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": daemon.identity.device,
+                            "project": proj.id,
+                            "runtime": if idx == 2 { "claude" } else { "codex" },
+                            "text": format!("Routine subtask #{idx} within workspace"),
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(
+                !resp["result"]["isError"].as_bool().unwrap_or(false),
+                "routine local subtask #{idx} must succeed without error: {resp}"
+            );
+            let parsed: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed["mode"], "auto_edit", "must NEVER escalate to full_access");
+            spawned_ids.push(parsed["task"].as_str().unwrap().to_owned());
+        }
+
+        // Duplicate/reconnected JSON-RPC request_id MUST return identical task ID (no duplicate child)!
+        let (_st_dup, resp_dup) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_local_1",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Routine subtask #1 within workspace",
+                    }
+                }
+            }),
+        )
+        .await;
+        let dup_parsed: Value =
+            serde_json::from_str(resp_dup["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dup_parsed["task"], spawned_ids[0]);
+
+        // 3. Trusted & authorized cross-machine spawn -> 0 extra confirmations!
+        let (_st_remote, resp_remote) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_remote_trusted",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": peer_trusted.device,
+                        "project": "prj_remote_gpu",
+                        "runtime": "codex",
+                        "text": "Run GPU benchmark on trusted remote machine",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !resp_remote["result"]["isError"].as_bool().unwrap_or(false),
+            "trusted remote spawn must succeed with 0 extra confirmations: {resp_remote}"
+        );
+        let remote_parsed: Value =
+            serde_json::from_str(resp_remote["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(remote_parsed["target"], peer_trusted.device);
+        assert_eq!(remote_parsed["mode"], "auto_edit");
+
+        // Verify ZERO approval_request cards were emitted for all 3 routine local + 1 trusted remote!
+        let approval_count_after_auto = daemon
+            .events
+            .read_records(&parent_tid, 0, 0, 256)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+            .filter(|r| r.kind == "approval_request")
+            .count();
+        assert_eq!(
+            approval_count_after_auto, 0,
+            "AutoEdit routine local + trusted remote spawns must produce 0 approval cards"
+        );
+
+        // 4. Over-cap privilege escalation (`full_access` under `auto_edit`) MUST be rejected!
+        let (_st_esc, resp_esc) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_over_cap",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "mode": "full_access",
+                        "text": "Attempt privilege escalation",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_esc["result"]["isError"], true);
+        let esc_err: Value =
+            serde_json::from_str(resp_esc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(esc_err["error"], "policy_rejected");
+
+        // 5. Cross-account dispatch MUST be rejected!
+        let (_st_xacct, resp_xacct) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_cross_acct",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": peer_other_acct.device,
+                        "project": "prj_other",
+                        "runtime": "codex",
+                        "text": "Cross account attempt",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_xacct["result"]["isError"], true);
+        let xacct_err: Value =
+            serde_json::from_str(resp_xacct["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(xacct_err["error"], "wrong_account");
+
+        // 6. Untrusted remote machine batch of 2 tasks -> MUST consolidate into 1 single scope confirmation!
+        let untrusted_auth = endpoint.auth_header.clone();
+        let untrusted_target = peer_untrusted.device.clone();
+        let spawn_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &untrusted_auth,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "req_untrusted_batch",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_tasks",
+                        "arguments": {
+                            "tasks": [
+                                {
+                                    "target": untrusted_target,
+                                    "project": "prj_new_box",
+                                    "runtime": "codex",
+                                    "text": "Untrusted batch task 1"
+                                },
+                                {
+                                    "target": untrusted_target,
+                                    "project": "prj_new_box",
+                                    "runtime": "claude",
+                                    "text": "Untrusted batch task 2"
+                                }
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        // Wait for the single consolidated approval card, inspect its scopeSummary, then DECLINE it!
+        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
+                    for stored in records {
+                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                            if body.kind == "approval_request" && body.status == "waiting" {
+                                let scope = &body.data["action"]["input"]["scopeSummary"];
+                                assert_eq!(scope["taskCount"], 2);
+                                assert!(scope["reasons"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|r| r
+                                        .as_str()
+                                        .is_some_and(|s| s.starts_with("untrusted_remote_target:"))));
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("untrusted remote batch must emit 1 consolidated scope approval card");
+
+        let tasks_before_decline = orch.list_tasks().len();
+        let decline_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_untrusted_batch",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_req,
+                "decision": "decline",
+                "bind": apr_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(decline_reply["outcome"], "accepted");
+
+        let (_st_untrusted, resp_untrusted) = spawn_handle.await.unwrap();
+        assert_eq!(resp_untrusted["result"]["isError"], true);
+        // Declined batch created ZERO new tasks!
+        assert_eq!(orch.list_tasks().len(), tasks_before_decline);
+
+        // Total approval cards across 3 local + 1 trusted remote + 2 untrusted batch = EXACTLY 1!
+        let total_approval_requests = daemon
+            .events
+            .read_records(&parent_tid, 0, 0, 256)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+            .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+            .count();
+        assert_eq!(total_approval_requests, 1);
+
+        // 7. Nested child spawn works within depth bound when `allow_child_spawn = true`,
+        //    and is blocked at MAX_NESTED_SUBTASK_DEPTH.
+        let (child_ep, _child_guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: "thr_nested_child_at_max".into(),
+            run_id: "run_nested_max".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: true,
+            depth: crate::task_mcp::MAX_NESTED_SUBTASK_DEPTH,
+            task_id: Some("tsk_nested".into()),
+            attempt_id: Some("tsk_nested.a1".into()),
+        });
+        let (_st_max, resp_max) = post_task_mcp(
+            port,
+            &child_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_nested_max",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Too deep nested spawn",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_max["result"]["isError"], true);
+        let max_err: Value =
+            serde_json::from_str(resp_max["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(max_err["error"], "max_depth_exceeded");
+
+        drop(client);
+        daemon.shutdown().await;
+    }
+
+
+    #[tokio::test]
+    async fn e2e_workspace_scope_explicit_ask_reject_live_mode_retry_nested_and_three_routine_children() {
+        let dir = tempdir().unwrap();
+        let proj_a_dir = dir.path().join("proj-parent-scope");
+        let proj_b_dir = dir.path().join("proj-unrelated-local");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj_a, _) = daemon
+            .projects
+            .add_path(&proj_a_dir, Some("proj-a"))
+            .unwrap();
+        let (proj_b, _) = daemon
+            .projects
+            .add_path(&proj_b_dir, Some("proj-b"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        let nonce = b64u(&random_bytes::<16>());
+        let parent_tid = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
+        let create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_scope_parent",
+            json!({
+                "op": "thread_create",
+                "thread": parent_tid,
+                "nonce": nonce,
+                "project": proj_a.id,
+                "runtime": "codex",
+                // Omit mode -> defaults to AutoEdit!
+            }),
+        )
+        .await;
+        assert_eq!(create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&parent_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+
+        // Register child factory that actually runs all 3 routine children and returns unique outputs.
+        *daemon.shared.test_adapter_factory.lock().unwrap() = Some(Arc::new(
+            |tid: &str, rt: RuntimeId| -> Arc<dyn crate::runtimes::RuntimeAdapter> {
+                Arc::new(ScriptedChildAdapter {
+                    runtime: rt,
+                    reply: format!("CHILD_DONE:{tid}:{}", rt.as_str()),
+                    delay_ms: 15,
+                    alive: std::sync::atomic::AtomicBool::new(false),
+                })
+            },
+        ));
+
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let orch = daemon.shared.current_orchestrator().unwrap();
+
+        let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_scope_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port: u16 = endpoint
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .unwrap();
+
+        // A. Spawn 3 routine in-scope local children (same workspace `proj_a`) -> 0 approval cards!
+        let mut child_tasks = Vec::new();
+        for idx in 1..=3 {
+            let (st, resp) = post_task_mcp(
+                port,
+                &endpoint.auth_header,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("in_scope_{idx}"),
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": daemon.identity.device,
+                            "project": proj_a.id,
+                            "runtime": "codex",
+                            "text": format!("In-scope routine child #{idx}"),
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
+            let parsed: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed["mode"], "auto_edit");
+            child_tasks.push(parsed["task"].as_str().unwrap().to_owned());
+        }
+
+        // Wait for all 3 routine children to actually complete!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = child_tasks
+                    .iter()
+                    .filter(|tid| {
+                        orch.get_task(tid)
+                            .is_some_and(|t| t.state == crate::protocol::TaskState::Done)
+                    })
+                    .count();
+                if done == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 3 routine in-scope children must complete");
+
+        let count_waiting_approvals = || {
+            daemon
+                .events
+                .read_records(&parent_tid, 0, 0, 512)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+                .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+                .count()
+        };
+        assert_eq!(
+            count_waiting_approvals(),
+            0,
+            "3 routine in-scope children under AutoEdit must prompt 0 times"
+        );
+
+        // Allow any child-result wakeup turns on `parent_tid` to settle, then bind a clean active
+        // parent turn (`run_scope_2`) for subsequent policy assertions.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(_guard);
+        let (endpoint, _guard2) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_scope_2".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+
+        // B. Unrelated local registered project (`proj_b != proj_a`) MUST NOT be auto-granted!
+        let auth_b = endpoint.auth_header.clone();
+        let dev_id = daemon.identity.device.clone();
+        let proj_b_id = proj_b.id.clone();
+        let other_proj_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_b,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "cross_workspace_local",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": dev_id,
+                            "project": proj_b_id,
+                            "runtime": "codex",
+                            "text": "Touch unrelated local project",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let (apr_ws_req, apr_ws_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons.iter().any(|r| {
+                                r.as_str() == Some(&format!("cross_workspace_project:{}", proj_b.id))
+                            }) {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("unrelated local project MUST emit a cross_workspace_project approval card");
+
+        // Decline it -> 0 children created for proj_b!
+        let decl = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_cross_ws",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_ws_req,
+                "decision": "decline",
+                "bind": apr_ws_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(decl["outcome"], "accepted");
+        let (_st_b, resp_b) = other_proj_handle.await.unwrap();
+        assert_eq!(resp_b["result"]["isError"], true);
+
+        // C. Explicit local `ask` policy MUST trigger confirmation even on same workspace!
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
+        let auth_ask = endpoint.auth_header.clone();
+        let dev_ask = daemon.identity.device.clone();
+        let proj_a_ask = proj_a.id.clone();
+        let ask_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_ask,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "explicit_ask_local",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": dev_ask,
+                            "project": proj_a_ask,
+                            "runtime": "codex",
+                            "text": "Should require confirmation under explicit ask policy",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let (apr_ask_req, apr_ask_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons.iter().any(|r| {
+                                r.as_str() == Some(&format!("explicit_ask_policy:{}", daemon.identity.device))
+                            }) {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("explicit ask policy must require confirmation");
+        let _ = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_ask",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_ask_req,
+                "decision": "decline",
+                "bind": apr_ask_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(ask_handle.await.unwrap().1["result"]["isError"], true);
+
+        // D. Explicit local `reject` policy rejects immediately without approval card!
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("reject".into());
+        let (_st_rej, resp_rej) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "explicit_reject_local",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Must be rejected under explicit reject policy",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_rej["result"]["isError"], true);
+        let rej_err: Value =
+            serde_json::from_str(resp_rej["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rej_err["error"], "policy_rejected");
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = None;
+
+        // E. Live parent mode tightening mid-turn (`AutoEdit` -> `ReadOnly`) blocks spawn immediately!
+        daemon
+            .shared
+            .permissions
+            .set_thread_mode(&parent_tid, PermissionMode::ReadOnly);
+        let (_st_ro, resp_ro) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "live_mode_readonly",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Must fail because parent narrowed live to ReadOnly",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_ro["result"]["isError"], true);
+        let ro_err: Value =
+            serde_json::from_str(resp_ro["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ro_err["error"], "read_only");
+        // Restore parent live mode to AutoEdit.
+        daemon
+            .shared
+            .permissions
+            .set_thread_mode(&parent_tid, PermissionMode::AutoEdit);
+
+        // F. `retry_task` checks expiry AND requires fresh confirmation for a previously Declined task!
+        let declined_task_id = "tsk_declined_retry_check";
+        orch.register_authorized_spawn(TaskSpawnRequest {
+            task_id: declined_task_id.into(),
+            attempt_id: format!("{declined_task_id}.a1"),
+            parent_thread: parent_tid.clone(),
+            child_thread: "thr_declined_child".into(),
+            source_account: bundle.account.clone(),
+            source_machine: daemon.identity.device.clone(),
+            target_machine: daemon.identity.device.clone(),
+            project: proj_a.id.clone(),
+            runtime: RuntimeId::Codex,
+            mode: PermissionMode::AutoEdit,
+            model: None,
+            effort: None,
+            prompt: "Original declined task".into(),
+            peers: vec![],
+            depends_on: vec![],
+            created_at: Utc::now().timestamp_millis(),
+            not_after_ms: None,
+        })
+        .unwrap();
+        orch.decline_task(declined_task_id, Some("denied earlier"))
+            .unwrap();
+
+        // Expired retry -> rejected with `expired`
+        let (_st_exp, resp_exp) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "retry_expired",
+                "method": "tools/call",
+                "params": {
+                    "name": "retry_task",
+                    "arguments": {
+                        "task": declined_task_id,
+                        "notAfter": Utc::now().timestamp_millis() - 10_000,
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_exp["result"]["isError"], true);
+        let exp_err: Value =
+            serde_json::from_str(resp_exp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(exp_err["error"], "expired");
+
+        // Non-expired retry of Declined task -> MUST prompt with `previously_declined_retry`!
+        let auth_retry = endpoint.auth_header.clone();
+        let retry_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_retry,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "retry_declined",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "retry_task",
+                        "arguments": {
+                            "task": declined_task_id,
+                            "text": "Retry previously declined task",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let (apr_rt_req, apr_rt_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons
+                                .iter()
+                                .any(|r| r.as_str() == Some("previously_declined_retry"))
+                            {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("retrying a declined task must require fresh confirmation");
+        let _ = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_retry_again",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_rt_req,
+                "decision": "decline",
+                "bind": apr_rt_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(retry_handle.await.unwrap().1["result"]["isError"], true);
+
+        // G. Nested child spawn in AutoEdit same workspace succeeds with 0 extra approvals when
+        //    `allow_child_spawn = true`, and fails when `allow_child_spawn = false`!
+        let (nested_ep, _nested_guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: "thr_nested_depth1".into(),
+            run_id: "run_nested_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: true,
+            depth: 1,
+            task_id: Some("tsk_depth1".into()),
+            attempt_id: Some("tsk_depth1.a1".into()),
+        });
+        let (_st_nest_ok, resp_nest_ok) = post_task_mcp(
+            port,
+            &nested_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "nested_in_scope_ok",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Nested depth-2 routine subtask in same workspace",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !resp_nest_ok["result"]["isError"].as_bool().unwrap_or(false),
+            "nested in-scope spawn under AutoEdit with allow_child_spawn=true must auto-dispatch: {resp_nest_ok}"
+        );
+
+        daemon.shared.config.lock().unwrap().allow_child_spawn = Some(false);
+        let (_st_nest_deny, resp_nest_deny) = post_task_mcp(
+            port,
+            &nested_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "nested_disabled",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Should fail when allow_child_spawn = false",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_nest_deny["result"]["isError"], true);
+        let nest_err: Value =
+            serde_json::from_str(resp_nest_deny["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(nest_err["error"], "child_spawn_denied");
+
+        drop(client);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_live_plan_review_auto_thread_and_subtask_controls() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempdir().unwrap();
+        let proj_dir = dir.path().join("proj-live-plan");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj, _) = daemon
+            .projects
+            .add_path(&proj_dir, Some("proj-live-plan"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        // 1. Auto scratch thread_create (no project, no mode -> defaults to AutoEdit; forbids extra keys).
+        let scratch_nonce = b64u(&random_bytes::<16>());
+        let scratch_tid =
+            thread_id_of(&bundle.account, &daemon.identity.device, &scratch_nonce).unwrap();
+        let scratch_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_auto_scratch",
+            json!({
+                "op": "thread_create",
+                "thread": scratch_tid,
+                "nonce": scratch_nonce,
+                "project": null,
+                "runtime": "claude",
+            }),
+        )
+        .await;
+        assert_eq!(scratch_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&scratch_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+
+        // Create a project thread starting in approval_required so we can verify:
+        // - decline & invalid bind / over-ceiling requests do NOT change mode
+        // - approved plan_review updates mode to auto_edit and delivers edited steps & decisions to Claude stdin
+        // - replay of the identical approve command is rejected with already_resolved and runs only ONCE!
+        let plan_nonce = b64u(&random_bytes::<16>());
+        let plan_tid = thread_id_of(&bundle.account, &daemon.identity.device, &plan_nonce).unwrap();
+        let plan_create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_plan_thread",
+            json!({
+                "op": "thread_create",
+                "thread": plan_tid,
+                "nonce": plan_nonce,
+                "project": proj.id,
+                "workspace": "shared",
+                "runtime": "claude",
+                "mode": "approval_required",
+            }),
+        )
+        .await;
+        assert_eq!(plan_create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2. Real Claude ExitPlanMode #1 -> reject bad bind & over-ceiling mode -> decline with feedback -> zero mode change.
+        let (client_stdin_write, daemon_stdin_read) = tokio::io::duplex(16 * 1024);
+        let stdin_arc = Arc::new(tokio::sync::Mutex::new(client_stdin_write));
+        let mut stdin_lines = tokio::io::BufReader::new(daemon_stdin_read).lines();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let interaction_ctx = crate::runtimes::RuntimeInteractionCtx {
+            broker: Arc::clone(&daemon.shared.interactions),
+            permissions: Arc::clone(&daemon.shared.permissions),
+            project_id: Some(proj.id.clone()),
+            project_root: Some(proj_dir.clone()),
+            mode: PermissionMode::ApprovalRequired,
+        };
+
+        let decl_handle = tokio::spawn(crate::runtimes::claude::handle_claude_control_request(
+            "creq_plan_decline".into(),
+            "can_use_tool".into(),
+            json!({
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "tu_plan_1",
+                "input": {
+                    "title": "Plan: Cache architecture",
+                    "plan": "1. Add Redis cache\n2. Wire fallback\n",
+                    "decisions": [
+                        {
+                            "id": "cache_backend",
+                            "prompt": "Cache backend?",
+                            "options": ["Local LRU", "Redis"],
+                            "selected": "Redis"
+                        }
+                    ]
+                }
+            }),
+            plan_tid.clone(),
+            proj_dir.clone(),
+            PermissionMode::ApprovalRequired,
+            "gen_1".into(),
+            Arc::clone(&stdin_arc),
+            Some(ev_tx.clone()),
+            Some(interaction_ctx.clone()),
+            false,
+        ));
+
+        let (req1_id, req1_bind, req1_hash, req1_modes) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(crate::runtimes::TurnEvent::ApprovalRequested {
+                        request_id,
+                        bind,
+                        approval_type,
+                        detail,
+                        ..
+                    }) = ev_rx.recv().await
+                    {
+                        assert_eq!(approval_type, "plan_review");
+                        return (
+                            request_id,
+                            bind,
+                            detail["planHash"].as_str().unwrap().to_owned(),
+                            detail["modes"].clone(),
+                        );
+                    }
+                }
+            })
+            .await
+            .expect("ExitPlanMode must emit plan_review ApprovalRequested");
+
+        // Offered modes must NEVER silently include full_access above AutoEdit ceiling.
+        let offered: Vec<&str> = req1_modes
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(offered, vec!["read_only", "approval_required", "auto_edit"]);
+
+        // 2a. Over-ceiling mode (full_access) -> rejected, zero mode change!
+        let over_cap_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_over_cap",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "approve_once",
+                "bind": req1_bind,
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "full_access",
+            }),
+        )
+        .await;
+        assert_eq!(over_cap_reply["outcome"], "rejected");
+        assert_eq!(over_cap_reply["reason"], "choice_not_offered");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2b. Wrong bind -> rejected, zero mode change!
+        let bad_bind_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_bad_bind",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "approve_once",
+                "bind": "tampered_bind_digest",
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(bad_bind_reply["outcome"], "rejected");
+        assert_eq!(bad_bind_reply["reason"], "bind_mismatch");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2c. Decline with feedback (even if caller erroneously passes mode) -> accepted,
+        //     Claude stdin receives deny with exact feedback, and thread mode MUST NOT change!
+        let decline_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_decline",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "decline",
+                "bind": req1_bind,
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "auto_edit",
+                "feedback": "Keep cache strictly in-memory first.",
+            }),
+        )
+        .await;
+        assert_eq!(decline_reply["outcome"], "accepted");
+        decl_handle.await.unwrap();
+        let deny_line = tokio::time::timeout(Duration::from_secs(3), stdin_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let deny_json: Value = serde_json::from_str(&deny_line).unwrap();
+        assert_eq!(deny_json["response"]["request_id"], "creq_plan_decline");
+        assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
+        assert_eq!(
+            deny_json["response"]["response"]["message"],
+            "Keep cache strictly in-memory first."
+        );
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired),
+            "declining a plan MUST NOT change thread mode"
+        );
+        assert_eq!(
+            daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
+            PermissionMode::ApprovalRequired
+        );
+
+        // 3. Real Claude ExitPlanMode #2 -> approve with edited planSteps, planDecisions,
+        //    mode=auto_edit, feedback -> accepted, mode becomes auto_edit, Claude stdin gets
+        //    edited steps + decisions ONCE; replay is rejected with already_resolved and writes 0 extra lines!
+        let approve_handle = tokio::spawn(crate::runtimes::claude::handle_claude_control_request(
+            "creq_plan_approve".into(),
+            "can_use_tool".into(),
+            json!({
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "tu_plan_2",
+                "input": {
+                    "title": "Plan: Revised local LRU cache",
+                    "plan": "1. Add local LRU\n2. Add unit tests\n",
+                    "decisions": [
+                        {
+                            "id": "cache_backend",
+                            "prompt": "Cache backend?",
+                            "options": ["Local LRU", "Redis"],
+                            "selected": "Local LRU"
+                        }
+                    ]
+                }
+            }),
+            plan_tid.clone(),
+            proj_dir.clone(),
+            PermissionMode::ApprovalRequired,
+            "gen_1".into(),
+            Arc::clone(&stdin_arc),
+            Some(ev_tx.clone()),
+            Some(interaction_ctx.clone()),
+            false,
+        ));
+
+        let (req2_id, req2_bind, req2_hash) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(crate::runtimes::TurnEvent::ApprovalRequested {
+                    request_id,
+                    bind,
+                    approval_type,
+                    detail,
+                    ..
+                }) = ev_rx.recv().await
+                {
+                    if approval_type == "plan_review" && request_id != req1_id {
+                        return (
+                            request_id,
+                            bind,
+                            detail["planHash"].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("second ExitPlanMode must emit plan_review");
+
+        let approve_payload = json!({
+            "op": "approve",
+            "thread": plan_tid,
+            "request": req2_id,
+            "decision": "approve_once",
+            "bind": req2_bind,
+            "scope": "once",
+            "planHash": req2_hash,
+            "mode": "auto_edit",
+            "planSteps": [
+                "Implement bounded in-memory LRU cache",
+                "Add hit/eviction tests and wire metrics"
+            ],
+            "planDecisions": {
+                "cache_backend": "Local LRU"
+            },
+            "feedback": "Proceed cleanly without extra prompts."
+        });
+        let approve_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_approve_once",
+            approve_payload.clone(),
+        )
+        .await;
+        assert_eq!(approve_reply["outcome"], "accepted");
+        approve_handle.await.unwrap();
+
+        let allow_line = tokio::time::timeout(Duration::from_secs(3), stdin_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let allow_json: Value = serde_json::from_str(&allow_line).unwrap();
+        assert_eq!(allow_json["response"]["request_id"], "creq_plan_approve");
+        assert_eq!(allow_json["response"]["response"]["behavior"], "allow");
+        let updated = &allow_json["response"]["response"]["updatedInput"];
+        assert_eq!(
+            updated["planSteps"],
+            json!([
+                "Implement bounded in-memory LRU cache",
+                "Add hit/eviction tests and wire metrics"
+            ])
+        );
+        assert_eq!(updated["planDecisions"]["cache_backend"], "Local LRU");
+        assert_eq!(updated["mode"], "auto_edit");
+        assert_eq!(updated["feedback"], "Proceed cleanly without extra prompts.");
+        assert!(updated["plan"]
+            .as_str()
+            .unwrap()
+            .contains("Implement bounded in-memory LRU cache"));
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+        assert_eq!(
+            daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
+            PermissionMode::AutoEdit
+        );
+
+        // Replay the identical plan approval with a new command id -> rejected `already_resolved`,
+        // 0 additional runtime stdin responses, and mode unchanged!
+        let replay_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_approve_replay",
+            approve_payload,
+        )
+        .await;
+        assert_eq!(replay_reply["outcome"], "rejected");
+        assert_eq!(replay_reply["reason"], "already_resolved");
+        drop(stdin_arc);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), stdin_lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "replay must not emit a second control_response to the runtime"
+        );
+
+        // 4. Verify live subtask wire controls (`task_send`, `task_cancel`, `task_retry`) with exact
+        //    bosund schema contracts!
+        *daemon.shared.test_adapter_factory.lock().unwrap() = Some(Arc::new(
+            |tid: &str, rt: RuntimeId| -> Arc<dyn crate::runtimes::RuntimeAdapter> {
+                Arc::new(ScriptedChildAdapter {
+                    runtime: rt,
+                    reply: format!("LIVE_SUBTASK_OK:{tid}"),
+                    delay_ms: 400,
+                    alive: std::sync::atomic::AtomicBool::new(false),
+                })
+            },
+        ));
+        let orch = daemon.shared.current_orchestrator().unwrap();
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let (ep, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: plan_tid.clone(),
+            run_id: "run_live_subtask".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let (st_sp, resp_sp) = post_task_mcp(
+            mcp.port(),
+            &ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "spawn_for_live_controls",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Subtask for live send/cancel/retry controls",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_sp, 200);
+        let sp_json: Value =
+            serde_json::from_str(resp_sp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let spawned_task_id = sp_json["task"].as_str().unwrap().to_owned();
+        let spawned_attempt_id = sp_json["attempt"].as_str().unwrap().to_owned();
+
+        // 4a. `task_send` (replaces broken `subtask_reply`) -> accepted!
+        let send_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_send",
+            json!({
+                "op": "task_send",
+                "taskId": spawned_task_id,
+                "thread": plan_tid,
+                "text": "Also verify cache eviction order",
+            }),
+        )
+        .await;
+        assert_eq!(send_task_reply["outcome"], "accepted", "task_send must succeed: {send_task_reply}");
+
+        // 4b. `task_cancel` (exact keys: thread, task, attempt, origin="user") -> accepted!
+        let cancel_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_cancel",
+            json!({
+                "op": "task_cancel",
+                "thread": plan_tid,
+                "task": spawned_task_id,
+                "attempt": spawned_attempt_id,
+                "origin": "user",
+            }),
+        )
+        .await;
+        assert_eq!(cancel_task_reply["outcome"], "accepted", "task_cancel must succeed: {cancel_task_reply}");
+        assert_eq!(
+            orch.get_task(&spawned_task_id).unwrap().state,
+            crate::protocol::TaskState::Cancelled
+        );
+
+        // 4c. `task_retry` (exact keys: thread, task, attempt, action, mode, origin="user") -> accepted!
+        let retry_action_digest = crate::approvals::sha256_b64u(&format!(
+            "retry:{}:{}:auto_edit",
+            spawned_task_id, spawned_attempt_id
+        ));
+        let retry_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_retry",
+            json!({
+                "op": "task_retry",
+                "thread": plan_tid,
+                "task": spawned_task_id,
+                "attempt": spawned_attempt_id,
+                "action": retry_action_digest,
+                "mode": "auto_edit",
+                "origin": "user",
+            }),
+        )
+        .await;
+        assert_eq!(retry_task_reply["outcome"], "accepted", "task_retry must succeed: {retry_task_reply}");
+        assert_ne!(
+            orch.get_task(&spawned_task_id).unwrap().attempt_id,
+            spawned_attempt_id,
+            "task_retry must advance attempt_id"
+        );
+
+        drop(_guard);
+        drop(client);
+        daemon.shutdown().await;
     }
 }

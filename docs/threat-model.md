@@ -49,3 +49,12 @@ A verified GitHub or Google email links to the existing user with that email. Co
 ### Email-authorized destructive reset
 
 Control of the verified mailbox lets an attacker discard access to the old synchronized history and enroll a fresh device. The new genesis has independent keys. Reset never transfers a previous private key, grant, recovery vault or encrypted history into the replacement namespace. Previously registered reachable devices receive a best-effort account_recovery alert. Offline devices may retain previously decrypted data locally. A server backup predating a reset must not be restored into service without reconciling the archived account and its replacement binding.
+
+### Web PWA client trust boundary
+
+The browser PWA (`apps/web`) preserves end-to-end encryption over the relay, but expands the endpoint trust boundary compared to pinned native binaries:
+
+- **Web asset origin.** The host or CDN serving the PWA bundle enters the endpoint trust boundary. An attacker who compromises the web asset origin can serve modified JavaScript on reload and read keys or plaintext held by that browser profile. Account and relay CORS/WebSocket allowlists (`BOSUN_WEB_ORIGINS`) restrict browser access to explicitly configured canonical `https://` origins (loopback `http://` only in local development) with exact-origin matching and no wildcard credentials.
+- **Browser key and history storage.** Device signing and encryption secrets are stored in IndexedDB wrapped under a non-extractable WebCrypto AES-GCM key rather than an OS keychain, and decrypted history projections are cached in IndexedDB within the browser profile boundary.
+- **Transport.** Browser clients cannot establish raw LAN direct sockets and synchronize solely over authenticated WSS relay connections.
+- **Web Push notices (RFC 8291 / RFC 8292).** Browser push subscriptions are registered through `push_register_web` with strict HTTPS/non-private endpoint validation (preventing SSRF from the push gateway) and per-endpoint ownership checks. Push notifications are authenticated with VAPID ES256 (`apps/push`) and encrypted with `aes128gcm` using fixed generic notice copy only—no thread titles, prompts, or plaintext ever reach the account service, push gateway, or browser push provider.
