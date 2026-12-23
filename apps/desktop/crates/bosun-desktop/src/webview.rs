@@ -68,6 +68,33 @@ mod imp {
         }
     }
 
+    unsafe fn find_window_responder(window: *mut AnyObject, action_sel: Sel) -> *mut AnyObject {
+        // Walk only from `window.firstResponder` up to `window` itself. Never pass `to: nil` to
+        // `NSApplication::sendAction:to:from:`, because GPUI's application delegate implements edit
+        // selectors via `handle_menu_item` where a nil sender defaults to menu tag 0 (`Quit`).
+        unsafe {
+            let mut current: *mut AnyObject = msg_send![window, firstResponder];
+            let mut hops = 0usize;
+            while !current.is_null() && hops < 64 {
+                let responds: Bool = msg_send![current, respondsToSelector: action_sel];
+                if responds.as_bool() {
+                    return current;
+                }
+                if std::ptr::eq(current, window) {
+                    break;
+                }
+                current = msg_send![current, nextResponder];
+                hops += 1;
+            }
+            let window_responds: Bool = msg_send![window, respondsToSelector: action_sel];
+            if window_responds.as_bool() {
+                window
+            } else {
+                std::ptr::null_mut()
+            }
+        }
+    }
+
     pub fn dispatch_edit_action(action: EditAction) -> bool {
         unsafe {
             let Some(app_cls) = AnyClass::get(c"NSApplication") else {
@@ -77,11 +104,23 @@ mod imp {
             if shared_app.is_null() {
                 return false;
             }
+            let mut window: *mut AnyObject = msg_send![shared_app, keyWindow];
+            if window.is_null() {
+                window = msg_send![shared_app, mainWindow];
+            }
+            if window.is_null() {
+                return false;
+            }
+            let action_sel = selector_for_edit(action);
+            let target = find_window_responder(window, action_sel);
+            if target.is_null() {
+                return false;
+            }
             let nil: *mut AnyObject = std::ptr::null_mut();
             let handled: Bool = msg_send![
                 shared_app,
-                sendAction: selector_for_edit(action),
-                to: nil,
+                sendAction: action_sel,
+                to: target,
                 from: nil
             ];
             handled.as_bool()
@@ -145,23 +184,10 @@ mod imp {
                                 (true, "z") => Some(EditAction::Redo),
                                 _ => None,
                             };
-                            if let Some(action) = edit_action {
-                                if let Some(app_cls) = AnyClass::get(c"NSApplication") {
-                                    let shared_app: *mut AnyObject =
-                                        msg_send![app_cls, sharedApplication];
-                                    if !shared_app.is_null() {
-                                        let nil: *mut AnyObject = std::ptr::null_mut();
-                                        let handled: Bool = msg_send![
-                                            shared_app,
-                                            sendAction: selector_for_edit(action),
-                                            to: nil,
-                                            from: this
-                                        ];
-                                        if handled.as_bool() {
-                                            return Bool::YES;
-                                        }
-                                    }
-                                }
+                            if let Some(action) = edit_action
+                                && dispatch_edit_action(action)
+                            {
+                                return Bool::YES;
                             }
                         }
                     }
@@ -549,6 +575,13 @@ pub fn attach_desktop_webview(
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
+    use crate::app::{
+        CopyAction, CutAction, PasteAction, QuitAppAction, RedoAction, SelectAllAction, UndoAction,
+        macos_global_key_bindings,
+    };
+    use gpui::{Action, Keystroke};
+    use objc2::runtime::{AnyClass, Bool};
+    use objc2::{msg_send, sel};
 
     #[test]
     fn webkit_framework_classes_resolve_on_macos() {
@@ -556,5 +589,74 @@ mod tests {
             ensure_webkit_loaded(),
             "WKWebView and WKWebViewConfiguration must resolve at runtime on macOS"
         );
+    }
+
+    #[test]
+    fn macos_edit_and_quit_keybindings_register_exact_shortcuts_without_hijacking_web_keys() {
+        let bindings = macos_global_key_bindings();
+        let expected: Vec<(&str, &str)> = vec![
+            ("cmd-q", QuitAppAction.name()),
+            ("cmd-z", UndoAction.name()),
+            ("cmd-shift-z", RedoAction.name()),
+            ("cmd-x", CutAction.name()),
+            ("cmd-c", CopyAction.name()),
+            ("cmd-v", PasteAction.name()),
+            ("cmd-a", SelectAllAction.name()),
+        ];
+        assert_eq!(bindings.len(), expected.len());
+        for (binding, (spec, action_name)) in bindings.iter().zip(expected.iter()) {
+            let parsed = Keystroke::parse(spec).expect("valid macOS keystroke spec");
+            assert_eq!(binding.keystrokes().len(), 1);
+            let bound = &binding.keystrokes()[0];
+            assert_eq!(bound.key(), parsed.key.as_str());
+            assert_eq!(*bound.modifiers(), parsed.modifiers);
+            assert_eq!(binding.action().name(), *action_name);
+            assert!(
+                binding.predicate().is_none(),
+                "macOS menu shortcut {spec} must be global so menu equivalents and WKWebView focus both resolve it"
+            );
+        }
+
+        // Verify Bosun Web shortcuts remain unbound globally on macOS so WKWebView receives them cleanly.
+        for web_spec in ["cmd-k", "cmd-n", "cmd-shift-a", "cmd-b", "cmd-,"] {
+            let ks = Keystroke::parse(web_spec).expect("valid web shortcut spec");
+            assert!(
+                bindings.iter().all(|b| {
+                    b.keystrokes().len() != 1
+                        || b.keystrokes()[0].key() != ks.key.as_str()
+                        || *b.keystrokes()[0].modifiers() != ks.modifiers
+                }),
+                "web shortcut {web_spec} must not be intercepted by macOS global bindings"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_edit_selectors_resolve_on_wkwebview_and_nswindow_and_noop_without_window() {
+        assert!(ensure_webkit_loaded());
+        let wk_cls = AnyClass::get(c"WKWebView").expect("WKWebView class");
+        let win_cls = AnyClass::get(c"NSWindow").expect("NSWindow class");
+        unsafe {
+            for sel_item in [sel!(cut:), sel!(copy:), sel!(paste:), sel!(selectAll:)] {
+                let responds: Bool = msg_send![wk_cls, instancesRespondToSelector: sel_item];
+                assert!(responds.as_bool(), "WKWebView must respond to {sel_item:?}");
+            }
+            for sel_item in [sel!(undo:), sel!(redo:)] {
+                let responds: Bool = msg_send![win_cls, instancesRespondToSelector: sel_item];
+                assert!(responds.as_bool(), "NSWindow must respond to {sel_item:?}");
+            }
+        }
+        // Without a key/main NSWindow in headless tests, dispatch_edit_action returns false cleanly
+        // and never falls through to NSApplication delegate.
+        for action in [
+            EditAction::Undo,
+            EditAction::Redo,
+            EditAction::Cut,
+            EditAction::Copy,
+            EditAction::Paste,
+            EditAction::SelectAll,
+        ] {
+            assert!(!dispatch_edit_action(action));
+        }
     }
 }

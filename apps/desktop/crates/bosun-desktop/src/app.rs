@@ -62,10 +62,23 @@ pub struct CustomUsageSource {
     pub error: Option<String>,
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn macos_global_key_bindings() -> Vec<KeyBinding> {
+    vec![
+        KeyBinding::new("cmd-q", QuitAppAction, None),
+        KeyBinding::new("cmd-z", UndoAction, None),
+        KeyBinding::new("cmd-shift-z", RedoAction, None),
+        KeyBinding::new("cmd-x", CutAction, None),
+        KeyBinding::new("cmd-c", CopyAction, None),
+        KeyBinding::new("cmd-v", PasteAction, None),
+        KeyBinding::new("cmd-a", SelectAllAction, None),
+    ]
+}
+
 /// Bind global Bosun desktop keyboard shortcuts once on startup.
 pub fn bind_global_keys(cx: &mut App) {
     #[cfg(target_os = "macos")]
-    cx.bind_keys([KeyBinding::new("cmd-q", QuitAppAction, None)]);
+    cx.bind_keys(macos_global_key_bindings());
 
     #[cfg(not(target_os = "macos"))]
     cx.bind_keys([
