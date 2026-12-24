@@ -1036,11 +1036,6 @@ function BosunShell({
         setNewProjectOpen(false);
         openThread(id);
       }}
-      onAddFolder={() => {
-        setNewProjectOpen(false);
-        if (isDesktop) setDesktopSettings({ section: "projects" });
-        else openMachineSettings();
-      }}
     />
   );
 

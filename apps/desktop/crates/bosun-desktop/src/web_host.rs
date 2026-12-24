@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
-    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
+    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput,
     ThemeMode,
 };
@@ -830,6 +830,29 @@ enum DesktopBridgeAction {
         thread_id: String,
         context: Value,
     },
+    BrowseFolders {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: Option<String>,
+        child: Option<u32>,
+    },
+    AddFolder {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: String,
+    },
+    AddDiscovered {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        candidate: String,
+    },
+    CloneProject {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: String,
+        remote: String,
+        name: String,
+    },
     SetThreadPermissionMode {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -1313,6 +1336,38 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
         }
+        DesktopBridgeAction::BrowseFolders {
+            machine_id,
+            folder,
+            child,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Browse { folder, child },
+        },
+        DesktopBridgeAction::AddFolder { machine_id, folder } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Register { folder },
+        },
+        DesktopBridgeAction::AddDiscovered {
+            machine_id,
+            candidate,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::RegisterDiscovered { candidate },
+        },
+        DesktopBridgeAction::CloneProject {
+            machine_id,
+            folder,
+            remote,
+            name,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Clone {
+                folder,
+                remote,
+                name,
+            },
+        },
         DesktopBridgeAction::SetThreadPermissionMode { thread_id, mode } => {
             ClientAction::SetThreadPermissionMode { thread_id, mode }
         }
@@ -1494,6 +1549,12 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::Folders(page) => {
+                    json!({ "kind": "folders", "projectFolders": page })
+                }
+                ActionOutcome::ProjectRegistered { project_id } => {
+                    json!({ "kind": "projectRegistered", "projectId": project_id })
+                }
                 ActionOutcome::ApprovalSigned {
                     request_id,
                     decision_id,
@@ -1595,8 +1656,10 @@ async fn handle_bridge_action(
         }
         Err(err) => {
             let mut body = json!({ "ok": false, "error": err.to_string() });
-            if let EngineError::CommandRejected(reason) = &err {
-                body["code"] = json!(reason);
+            match &err {
+                EngineError::CommandRejected(reason) => body["code"] = json!(reason),
+                EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
+                _ => {}
             }
             write_json_response(stream, 400, "Bad Request", &body)
             .await

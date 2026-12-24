@@ -32,6 +32,7 @@ import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
+import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
@@ -122,10 +123,8 @@ export function ThreadScreen({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
-  const machine = useMemo(
-    () => source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null,
-    [source, snapshot?.summary.location.machineId],
-  );
+  // Not memoized: whether the machine is online changes without the session changing.
+  const machine = source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null;
 
   const pendingApprovals = useMemo<ApprovalItem[]>(
     () =>
@@ -690,6 +689,8 @@ export function ThreadScreen({
         secondary={secondary}
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
+
+      <MachineOfflineNotice source={source} threadId={threadId} />
 
       <MobileComposer
         machine={machine}

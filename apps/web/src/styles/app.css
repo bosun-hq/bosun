@@ -9251,6 +9251,11 @@ button.settings-row:hover {
   animation: bosun-spin 900ms linear infinite;
 }
 
+.bosun-modal .bosun-choice__trigger--full {
+  min-height: 40px;
+  font-weight: 400;
+}
+
 .bosun-inline-action {
   display: inline-flex;
   align-items: center;
@@ -11131,6 +11136,255 @@ button.settings-row:hover {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.bosun-new-thread__machine-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--description);
+}
+
+.bosun-modal-backdrop[hidden] {
+  display: none;
+}
+
+.bosun-inline-action {
+  margin-left: 4px;
+  color: var(--title);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.bosun-folders {
+  min-width: 0;
+  border: 1px solid var(--input-border);
+  border-radius: 8px;
+  background: var(--surface-medium);
+  overflow: hidden;
+}
+
+.bosun-folders__path {
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 12px;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  color: var(--title);
+}
+
+.bosun-folders__path button {
+  width: 32px;
+  height: 32px;
+  margin-left: -8px;
+  flex: none;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--subtitle);
+}
+
+.bosun-folders__list {
+  height: 200px;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  overflow-y: auto;
+}
+
+.bosun-folders__group,
+.bosun-folders__note {
+  padding: 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-folders__note[role="alert"] {
+  color: var(--danger);
+}
+
+.bosun-folders__row {
+  width: 100%;
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  text-align: left;
+  color: var(--title);
+}
+
+.bosun-folders__path button:hover,
+.bosun-folders__row:hover:not(:disabled),
+.bosun-folders__row[aria-pressed="true"],
+.bosun-offline li button:hover {
+  background: var(--fill);
+}
+
+.bosun-folders__row svg {
+  flex: none;
+  color: var(--description);
+}
+
+.bosun-folders__row svg:last-child {
+  margin-left: auto;
+}
+
+.bosun-folders__row--more {
+  color: var(--description);
+}
+
+.bosun-folders__two {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-folders__two small {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-project-machines {
+  max-width: 640px;
+  margin-top: 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.bosun-project-machines h2 {
+  margin: 0;
+  font-weight: 400;
+}
+
+.bosun-project-machines > p {
+  overflow-wrap: anywhere;
+}
+
+.bosun-project-machines > .btn {
+  margin-top: 8px;
+}
+
+.bosun-project-machines ul {
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bosun-project-machines li {
+  min-width: 0;
+  min-height: 56px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--title);
+}
+
+.bosun-project-machines li:last-child {
+  border-bottom: 0;
+}
+
+.bosun-offline {
+  width: 100%;
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 8px 16px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-offline p {
+  margin: 0;
+}
+
+.bosun-offline p span {
+  margin-left: 8px;
+}
+
+.bosun-offline strong {
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-offline ul {
+  margin: 0 0 8px;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bosun-offline li {
+  min-width: 0;
+  min-height: 40px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: var(--fill-weak);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--title);
+}
+
+.bosun-offline li small {
+  margin-left: auto;
+  flex: none;
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-offline li button {
+  width: 32px;
+  height: 32px;
+  margin-right: -8px;
+  flex: none;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (max-width: 767px) {
+  .bosun-folders__path,
+  .bosun-folders__row {
+    min-height: 44px;
+  }
+
+  .bosun-folders__path button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .bosun-project-machines .btn--sm,
+  .bosun-new-thread__machine-note .btn--sm {
+    min-height: 44px;
+    padding-inline: 16px;
+  }
 }
 
 .bosun-new-thread__context {

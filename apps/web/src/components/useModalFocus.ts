@@ -9,7 +9,8 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>): void {
 
   useEffect(() => {
     const onTab = (e: KeyboardEvent) => {
-      if (e.key !== "Tab" || !dialog.current) return;
+      // A dialog that waits behind another one is hidden.
+      if (e.key !== "Tab" || !dialog.current || dialog.current.closest("[hidden]")) return;
       const items = [...dialog.current.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
         el => el.tabIndex >= 0 && !el.matches(":disabled"),
       );

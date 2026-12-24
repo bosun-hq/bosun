@@ -3362,7 +3362,7 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
-  it("prefers local machine (isLocal) as default with subtle 本机 label, guides absent/logged-out provider CLIs, and keeps streaming + changed-files UI aligned with authoritative run state", async () => {
+  it("starts on a machine with a usable agent and marks the local one with a subtle 本机 label, guides absent/logged-out provider CLIs, and keeps streaming + changed-files UI aligned with authoritative run state", async () => {
     setDesktopViewport();
     const base = new DemoDataSource();
     const [origFirst, origSecond] = base.machines();
@@ -3462,9 +3462,12 @@ describe("Bosun Mobile Web PWA", () => {
       });
       expect(screen.queryByTestId("thread-running-indicator")).not.toBeInTheDocument();
 
-      // 2. NewThread defaults to localSecond (isLocal: true) even though remoteFirst is machines[0], with subtle 本机 tag!
+      // 2. The local machine has no usable agent, so NewThread starts on the one that has. The local one stays available.
       fireEvent.click(screen.getByTestId("new-thread-btn"));
       const machineBtn = screen.getByTestId("new-thread-machine-btn");
+      expect(machineBtn).toHaveTextContent(remoteFirst.name);
+      fireEvent.click(machineBtn);
+      fireEvent.click(within(screen.getByRole("dialog", { name: "选择机器" })).getByText(localSecond.name));
       expect(machineBtn).toHaveTextContent(localSecond.name);
       expect(screen.getByTestId("new-thread-local-machine-tag")).toHaveTextContent("本机");
 

@@ -156,7 +156,7 @@ describe("requests in the list", () => {
 
 describe("NewProjectDialog", () => {
   function open(source: BosunDataSource = demo) {
-    const calls = { onClose: vi.fn(), onOpenProject: vi.fn(), onCreated: vi.fn(), onAddFolder: vi.fn() };
+    const calls = { onClose: vi.fn(), onOpenProject: vi.fn(), onCreated: vi.fn() };
     render(<NewProjectDialog source={source} homes={buildProjectHomes(source.machines(), source.threads())} {...calls} />);
     return calls;
   }

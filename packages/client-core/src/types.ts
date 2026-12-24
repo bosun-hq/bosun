@@ -1,5 +1,5 @@
-import type { RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { PermissionMode, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
+import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -19,7 +19,7 @@ import type {
 } from "./automation.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 
-export type { PermissionMode, RuntimeSummary, WorkspaceCleanupAfter };
+export type { DiscoveredProject, FolderNavigation, PermissionMode, ProjectFolders, RuntimeSummary, WorkspaceCleanupAfter };
 
 export type MachineId = string;
 export type ThreadId = string;
@@ -88,6 +88,12 @@ export interface Machine {
   supportsProjectChat?: boolean;
   /** The machine gives its Threads the context of their project. */
   supportsProjectContext?: boolean;
+  /** The machine lists its folders and registers one that the user picks. */
+  supportsProjectFolders?: boolean;
+  /** The machine can clone a repository into one of its folders. */
+  supportsProjectClone?: boolean;
+  /** Directories the machine's agents used lately that are not registered. */
+  discovered?: DiscoveredProject[];
 }
 
 export interface ModelOption {
@@ -162,6 +168,18 @@ export interface ThreadSummary {
   pinned?: boolean;
   running: boolean;
   lastPreview?: string;
+  /** The machine reported work in this session's directory that is not pushed anywhere. */
+  localChanges?: boolean;
+}
+
+/** A message that waits in the mailbox of an offline machine. */
+export interface WaitingMessage {
+  id: string;
+  text: string;
+  files: number;
+  sentAt: number;
+  /** The machine refused it, or it waited too long. */
+  failed?: boolean;
 }
 
 export interface AttachmentMeta {
@@ -633,6 +651,12 @@ export interface MachineInviteHandle {
   close(): void;
 }
 
+export interface CloneProjectInput {
+  folder: string;
+  remote: string;
+  name: string;
+}
+
 export interface CreateThreadInput {
   machineId: MachineId;
   projectId?: string;
@@ -689,6 +713,9 @@ export interface BosunDataSource {
   queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
   removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;
+  /** Messages that an offline machine has not received yet. */
+  waitingMessages?(threadId: ThreadId): WaitingMessage[];
+  dismissWaitingMessage?(threadId: ThreadId, id: string): Promise<void>;
   /** Sends a queued message to the active run in one step. Without it, callers steer and then remove. */
   promoteQueued?(threadId: ThreadId, queuedId: string): Promise<void>;
   interrupt(threadId: ThreadId): Promise<void>;
@@ -713,6 +740,14 @@ export interface BosunDataSource {
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
+  browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
+  /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
+  addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /** Registers one of the machine's `discovered` directories. */
+  addDiscovered?(machineId: MachineId, candidate: string): Promise<string>;
+  /** Clones `remote` into a new directory `name` inside the folder a page shows, and registers it. */
+  cloneProject?(machineId: MachineId, input: CloneProjectInput): Promise<string>;
   /** Replaces the context of a project. Fails when `context.rev` is no longer the current one. */
   setProjectContext?(chatId: ThreadId, context: ProjectContext): Promise<void>;
   setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;

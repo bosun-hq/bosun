@@ -144,6 +144,11 @@ describe("buildProjectIndex", () => {
     expect(two.registered).not.toContain(two.resolve(location));
   });
 
+  it("never joins same-named directories without a remote", () => {
+    const index = buildProjectIndex([machine("a", [{}]), machine("b", [{}])]);
+    expect(index.registered.map(p => p.members.map(m => m.machineId))).toEqual([["a"], ["b"]]);
+  });
+
   it("groups scratch sessions per machine", () => {
     const index = buildProjectIndex([]);
     expect(index.resolve(thread("t", {}, { workspaceMode: "scratch" }).location).key).toBe("scratch:a");

@@ -1,6 +1,6 @@
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
-import { b64u, type PermissionMode, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { b64u, ProtocolError, type FolderNavigation, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
@@ -26,6 +26,7 @@ import type {
   ApprovalReceipt,
   AttentionItem,
   BosunDataSource,
+  CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
@@ -34,6 +35,7 @@ import type {
   MachineId,
   ModelChoice,
   PendingAttachment,
+  ProjectInfo,
   QuestionAnswer,
   QuotaLimitItem,
   RuntimeLabel,
@@ -47,13 +49,24 @@ import type {
   UsageModelRow,
   UsageRange,
   UsageSnapshot,
+  WaitingMessage,
   WebPushRegistrationPayload,
 } from "./types.ts";
 import type { ProjectContext } from "./models/project-context.ts";
+import { parseCloneAddress } from "./models/repositories.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/** The folders of every demo machine, by path from the home folder. */
+const DEMO_FOLDERS: Readonly<Record<string, readonly string[]>> = {
+  "": ["Desktop", "Documents", "work"],
+  Desktop: ["project"],
+  "Desktop/project": ["prototype"],
+  Documents: ["notes"],
+  work: ["bosun-site", "design-tokens", "playground"],
+};
 
 function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineId | null, runtimeFilter: RuntimeLabel | null): UsageBucket[] {
   const machineScale = machineFilter === "dev_macbook_pro" ? 0.64 : machineFilter === "dev_gpu_box_01" ? 0.36 : 1;
@@ -146,6 +159,8 @@ export class DemoDataSource implements BosunDataSource {
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private readonly now: () => number;
   private machinesList: Machine[];
+  private readonly folderPages = new Map<string, { machineId: MachineId; path: string[] }>();
+  private readonly waiting = new Map<ThreadId, WaitingMessage[]>();
   private threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private extraSubtasks: SubtaskItem[] = [];
   private devicesList: DeviceRosterItem[];
@@ -180,10 +195,16 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
           { id: "prj_tokens", name: "design-tokens", path: "/Users/demo/work/design-tokens", branch: "main", dirty: false },
+        ],
+        discovered: [
+          { candidate: "cand_aaaaaaaaaaaaaaaaaaaaaaaaaa", name: "bosun-site", path: "~/work/bosun-site", remote: "github.com/bosun-hq/bosun-site", branch: "main", lastUsedAt: t - 3 * HOUR, runtimes: ["claude"] },
+          { candidate: "cand_bbbbbbbbbbbbbbbbbbbbbbbbbb", name: "notes", path: "~/Documents/notes", lastUsedAt: t - 2 * DAY, runtimes: ["codex"] },
         ],
         runtimes: [
           {
@@ -263,6 +284,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
         projects: [
           { id: "prj_inference", name: "inference-engine", path: "/srv/ml/inference-engine", branch: "fix/kv-cache", dirty: true },
         ],
@@ -316,6 +339,8 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
@@ -1955,6 +1980,12 @@ export function deriveWebPushCekAndNonce(
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
+    if (this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online === false) {
+      const message = { id: `cmd_${ts.toString(36)}_${this.waitingMessages(threadId).length}`, text, files: attachments?.length ?? 0, sentAt: ts };
+      this.waiting.set(threadId, [...this.waitingMessages(threadId), message]);
+      this.emit({ type: "thread", threadId });
+      return;
+    }
     snap.items.push({
       kind: "user",
       id: `itm_u_${ts.toString(36)}`,
@@ -2319,6 +2350,82 @@ export function deriveWebPushCekAndNonce(
     task.updatedAt = this.now();
     this.emit({ type: "subtasks" });
     this.emit({ type: "thread", threadId: task.parentThreadId });
+  }
+
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    this.onlineMachine(machineId);
+    let path: string[] = [];
+    if (navigation) {
+      const page = this.folderPages.get(navigation.folder);
+      if (!page || page.machineId !== machineId) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+      const child = "child" in navigation ? DEMO_FOLDERS[page.path.join("/")]?.[navigation.child] : undefined;
+      if (!child) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+      path = [...page.path, child];
+    }
+    const folder = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+    this.folderPages.set(folder, { machineId, path });
+    return { folder, names: [...(DEMO_FOLDERS[path.join("/")] ?? [])], more: false, canAdd: path.length > 0 };
+  }
+
+  private onlineMachine(machineId: MachineId): Machine {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine?.online) throw new ProtocolError("offline", "机器离线");
+    return machine;
+  }
+
+  private openFolder(machineId: MachineId, folder: string): string[] {
+    const page = this.folderPages.get(folder);
+    if (!page || page.machineId !== machineId) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+    return page.path;
+  }
+
+  private registerProject(machineId: MachineId, project: Omit<ProjectInfo, "id">): string {
+    const machine = this.onlineMachine(machineId);
+    const known = machine.projects.find(p => p.path === project.path);
+    if (known) return known.id;
+    const id = `prj_demo_${machine.projects.length + 1}_${this.now().toString(36)}`;
+    this.machinesList = this.machinesList.map(m =>
+      m === machine ? { ...m, projects: [...m.projects, { id, ...project }] } : m,
+    );
+    this.emit({ type: "machines" });
+    return id;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    const path = this.openFolder(machineId, folder);
+    return this.registerProject(machineId, { name: path.at(-1)!, path: `~/${path.join("/")}` });
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    const found = this.onlineMachine(machineId).discovered?.find(d => d.candidate === candidate);
+    if (!found) throw new ProtocolError("unknown_candidate", "找不到这个目录");
+    const { name, path, remote, branch } = found;
+    const id = this.registerProject(machineId, { name, path, ...(remote ? { remote } : {}), ...(branch ? { branch } : {}) });
+    this.machinesList = this.machinesList.map(m =>
+      m.id === machineId ? { ...m, discovered: m.discovered!.filter(d => d.candidate !== candidate) } : m,
+    );
+    this.emit({ type: "machines" });
+    return id;
+  }
+
+  async cloneProject(machineId: MachineId, { folder, remote, name }: CloneProjectInput): Promise<string> {
+    const path = this.openFolder(machineId, folder);
+    const repository = parseCloneAddress(remote)?.repository;
+    return this.registerProject(machineId, {
+      name,
+      path: ["~", ...path, name].join("/"),
+      ...(repository ? { remote: repository } : {}),
+      branch: "main",
+    });
+  }
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    return this.waiting.get(threadId) ?? [];
+  }
+
+  async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
+    this.waiting.set(threadId, this.waitingMessages(threadId).filter(w => w.id !== id));
+    this.emit({ type: "thread", threadId });
   }
 
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
