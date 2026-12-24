@@ -426,6 +426,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             effort: None,
             role: None,
             home: None,
+            successor: None,
         }))
         .await
         .unwrap();

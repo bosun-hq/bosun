@@ -12,7 +12,8 @@ use bosun_client_core::bosun_protocol::{
 };
 use bosun_client_core::{
     ActionOutcome, ClientAction, ClientEngine, ConnectionState, DirectoryAction, EngineError,
-    LiveEngineConfig, MemoryCredentialStore, TimelineItemView, build_signed_command,
+    LiveEngineConfig, MemoryCredentialStore, ThreadMovePhase, ThreadMoveState, TimelineItemView,
+    build_signed_command,
     open_signed_command,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -928,4 +929,115 @@ async fn a_sent_message_shows_once() {
     wait_until(|| !h.items(&engine).is_empty()).await;
     settle().await;
     assert_eq!(h.items(&engine), ["itm_from_machine"]);
+}
+
+#[tokio::test]
+async fn a_move_between_machines_reads_the_same_after_a_restart() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    let next = thread_id_of(&h.account, &h.laptop.device, &b64u(&random_bytes::<16>())).unwrap();
+    let project = |engine: &ClientEngine| engine.state().threads[0].project.clone();
+    let act = async |action: ClientAction, reply: Value| {
+        h.relay.lock().unwrap().reply = reply;
+        let result = engine.dispatch(action).await;
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        body.as_object_mut().unwrap().remove("ckpt");
+        (result, body)
+    };
+    let step = |phase: ThreadMovePhase| ClientAction::MoveThread {
+        thread_id: h.thread.clone(),
+        to: next.clone(),
+        phase,
+    };
+
+    let answer = json!({ "to": next, "skipped": [".env"], "schedules": 1, "queued": 0 });
+    let (prepared, mut body) = act(step(ThreadMovePhase::Prepare), json!({ "move": answer })).await;
+    assert!(matches!(prepared, Ok(ActionOutcome::ThreadMove(got)) if got == answer));
+    let expires = body.as_object_mut().unwrap().remove("expiresAt").unwrap();
+    assert!((200_000..=300_000).contains(&(expires.as_i64().unwrap() - now_ms())));
+    assert_eq!(
+        body,
+        json!({ "op": "thread_move", "thread": h.thread, "phase": "prepare", "to": next })
+    );
+
+    // A refusal names the thread that carries on, so the caller knows where to send instead.
+    let send = ClientAction::SendMessage {
+        thread_id: h.thread.clone(),
+        text: "继续".into(),
+        attachments: vec![],
+    };
+    let refusal = json!({ "outcome": "rejected", "reason": "closed", "to": next });
+    let (refused, _) = act(send, refusal).await;
+    assert!(
+        matches!(refused, Err(EngineError::ThreadMoved { ref code, ref to }) if code == "closed" && *to == next)
+    );
+    let (_, body) = act(step(ThreadMovePhase::Commit), json!({})).await;
+    assert_eq!(
+        body,
+        json!({ "op": "thread_move", "thread": h.thread, "phase": "commit", "to": next })
+    );
+
+    engine
+        .dispatch(ClientAction::SetThreadMovedTo {
+            thread_id: h.thread.clone(),
+            to: next.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .dispatch(ClientAction::SetThreadTitle {
+            thread_id: h.thread.clone(),
+            title: "新名称".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(project(&engine).moved_to.as_ref(), Some(&next));
+    assert_eq!(h.title(&engine), "新名称");
+
+    for state in ["moving", "moved"] {
+        h.publish("itm_moved", "thread_moved", "completed", json!({ "state": state, "to": next }));
+    }
+    let moved = |engine: &ClientEngine| {
+        project(engine)
+            .move_record
+            .is_some_and(|m| m.state == ThreadMoveState::Moved && m.to == next && m.at > 0)
+    };
+    wait_until(|| moved(&engine)).await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let restarted = h.open();
+    assert!(moved(&restarted));
+    assert_eq!(project(&restarted).moved_to.as_ref(), Some(&next));
+}
+
+#[tokio::test]
+async fn a_name_for_the_next_thread_from_another_device_is_kept() {
+    let mut h = Harness::new().await;
+    let old = format!("thr_{}", "a".repeat(22));
+    h.publish(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({ "title": "记录标题", "runtime": "claude", "mode": "auto_edit", "continues": old }),
+    );
+    let engine = h.connect().await;
+    let thread = h.thread.clone();
+    wait_until(|| engine.state().threads[0].project.continues.is_some()).await;
+    settle().await;
+    h.meta("movedTo", json!("thr_next"));
+    wait_until(|| {
+        let state = engine.state();
+        let summary = state.threads.iter().find(|t| t.id == thread).unwrap();
+        summary.project.moved_to.as_deref() == Some("thr_next")
+    })
+    .await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let project = h.open().state().threads[0].project.clone();
+    assert_eq!(project.continues, Some(old));
+    assert_eq!(project.moved_to.as_deref(), Some("thr_next"));
 }

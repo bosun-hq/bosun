@@ -44,6 +44,7 @@ pub use editor::{
 };
 pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError,
+    SuccessorRequest, ThreadMovePhase,
     LiveEngineConfig, LocalMachineReconcileOutcome, ScheduleWakeInput,
 };
 pub use formatting::{
@@ -75,7 +76,7 @@ pub use state::{
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
     WakeJobView, WakeRunView, visible_runtimes,
 };

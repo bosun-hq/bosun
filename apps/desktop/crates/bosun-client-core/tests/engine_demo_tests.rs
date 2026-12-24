@@ -61,6 +61,7 @@ async fn demo_engine_full_interactive_flow() {
             effort: None,
             role: None,
             home: None,
+            successor: None,
         })
         .await
         .unwrap_err();
@@ -242,6 +243,7 @@ async fn demo_engine_full_interactive_flow() {
             effort: None,
             role: None,
             home: None,
+            successor: None,
         })
         .await
         .unwrap();
@@ -333,6 +335,7 @@ async fn project_context_is_saved_on_the_version_it_was_based_on() {
             effort: None,
             role: Some("project".into()),
             home: None,
+            successor: None,
         })
         .await
         .unwrap();

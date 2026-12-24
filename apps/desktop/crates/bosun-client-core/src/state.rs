@@ -132,6 +132,9 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon hands threads over to other machines, and takes them over.
+    #[serde(default)]
+    pub supports_thread_move: bool,
     /// Directories its agents used lately that are not registered, as the daemon sent them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered: Option<serde_json::Value>,
@@ -211,6 +214,42 @@ pub struct ThreadProjectView {
     /// Its machine reported work in its directory that is not pushed anywhere.
     #[serde(default)]
     pub local_changes: bool,
+    /// The thread on another machine that this one says it carries on. It proves nothing by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    /// What this thread's machine last recorded about moving it.
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub move_record: Option<ThreadMoveView>,
+    /// The thread that a client signed as the one that carries on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMoveView {
+    pub state: ThreadMoveState,
+    pub to: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMoveState {
+    Moving,
+    Moved,
+    Cancelled,
+}
+
+impl ThreadProjectView {
+    /// Whether the thread takes nothing new because it is moving or was moved.
+    pub fn is_handed_over(&self) -> bool {
+        self.moved_to.is_some()
+            || self
+                .move_record
+                .as_ref()
+                .is_some_and(|m| m.state != ThreadMoveState::Cancelled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

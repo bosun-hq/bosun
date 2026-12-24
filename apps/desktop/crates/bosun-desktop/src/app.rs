@@ -761,6 +761,7 @@ impl BosunApp {
                 effort: None,
                 role: None,
                 home: None,
+                successor: None,
             };
             let rx = self
                 .bridge
