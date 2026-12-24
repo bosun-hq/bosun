@@ -979,6 +979,18 @@ function BosunShell({
       desktop={isDesktop}
       onViewChange={view => setProjectView({ key: home.key, view })}
       renderChat={renderChat}
+      renderNewThread={(tabs, onClose) => (
+        <NewThreadScreen
+          source={source}
+          home={home}
+          tabs={tabs}
+          desktop={isDesktop}
+          onBack={onClose}
+          onCreated={id => openThread(id)}
+          onOpenMachineSettings={openMachineSettings}
+          onOpenConnectMachine={openConnectMachine}
+        />
+      )}
       onBack={() => {
         setEmptyProjectKey(null);
         setActiveThreadId(null);

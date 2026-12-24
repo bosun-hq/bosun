@@ -66,7 +66,7 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
   const ofThread = (threadId: ThreadId): ProjectHome | undefined => {
     // Work belongs to the project whose main chat started it, even when it runs in another directory.
     const seen = new Set<ThreadId>();
-    for (let t = threadById.get(threadId); t && !seen.has(t.id); t = t.parentThreadId ? threadById.get(t.parentThreadId) : undefined) {
+    for (let t = threadById.get(threadId); t && !seen.has(t.id); t = threadById.get(t.parentThreadId ?? t.homeThreadId ?? "")) {
       seen.add(t.id);
       const home = byChat.get(t.id);
       if (home) return home;

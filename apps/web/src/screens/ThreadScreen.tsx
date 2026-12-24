@@ -30,6 +30,7 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
+import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
@@ -614,6 +615,9 @@ export function ThreadScreen({
                       : {})}
                   />
                 );
+
+              case "thread_result":
+                return <ThreadResultCard key={item.id} md={item.md} ts={item.ts} />;
 
               case "notice":
                 return <NoticeBanner key={item.id} tone={item.tone} title={item.title} body={item.body} />;

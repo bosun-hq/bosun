@@ -136,6 +136,7 @@ import type {
   UsageSnapshot,
   WebPushRegistrationPayload,
 } from "./types.ts";
+import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
@@ -568,13 +569,18 @@ function recordBodyToTimelineItem(
     case "task": {
       const taskId = typeof data.task === "string" ? data.task : body.item;
       const attemptId = typeof data.attempt === "string" ? data.attempt : undefined;
-      const targetMachineId = typeof data.target === "string"
-        ? data.target
-        : typeof data.machine === "string"
-          ? data.machine
-          : undefined;
+      const objectOf = (value: unknown): Record<string, unknown> =>
+        value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+      const firstText = (...values: unknown[]) => values.find((v): v is string => typeof v === "string" && v.trim() !== "");
+      // The daemon nests the target and the result. Older cards kept them flat.
+      const target = objectOf(data.target);
+      const targetMachineId = firstText(target.machine, data.target, data.machine);
+      const currentAction = firstText(data.now, data.currentAction);
+      const errorDetail = firstText(data.error, data.errorDetail, data.reason);
+      const resultSummary = firstText(objectOf(data.result).summary, data.result, data.resultSummary);
+      const pendingPrompt = firstText(objectOf(data.pending).question);
       const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
-      const taskRuntimeId = normalizeLiveRuntimeId(data.runtime);
+      const taskRuntimeId = normalizeLiveRuntimeId(target.runtime ?? data.runtime);
       const taskState = parseSubtaskState(data.state ?? body.status);
       const phase = parseSubtaskPhase(data.phase);
       const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
@@ -600,24 +606,17 @@ function recordBodyToTimelineItem(
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
         state: taskState,
         ...(phase ? { phase } : {}),
-        ...(typeof data.currentAction === "string" ? { currentAction: data.currentAction } : {}),
+        ...(currentAction ? { currentAction } : {}),
         ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
-        ...(typeof data.error === "string"
-          ? { errorDetail: data.error }
-          : typeof data.errorDetail === "string"
-            ? { errorDetail: data.errorDetail }
-            : {}),
-        ...(typeof data.result === "string"
-          ? { resultSummary: data.result }
-          : typeof data.resultSummary === "string"
-            ? { resultSummary: data.resultSummary }
-            : {}),
+        ...(errorDetail ? { errorDetail } : {}),
+        ...(resultSummary ? { resultSummary } : {}),
+        ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
         ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
         ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
-        summary: typeof data.summary === "string" ? data.summary : typeof data.text === "string" ? data.text : taskId,
+        summary: firstText(resultSummary, data.summary, data.text) ?? "",
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
       };
@@ -691,6 +690,10 @@ function recordBodyToTimelineItem(
         ts: d.updatedAt,
       };
     }
+    case "thread_result": {
+      const result = readThreadResult(data, ts);
+      return result ? { kind: "thread_result", id: body.item, md: result.summary, ts } : null;
+    }
     case "notice":
     case "error":
       return {
@@ -712,11 +715,17 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "parentThreadId">;
 
 /** The parts of a thread header that never change after the thread was created. */
-function readThreadIdentity(header: Record<string, unknown>): ThreadIdentity {
+function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
+  const other = (id: unknown) => (typeof id === "string" && id.trim() && id.trim() !== threadId ? id.trim() : undefined);
+  const nested = header.parent && typeof header.parent === "object" ? (header.parent as Record<string, unknown>).thread : undefined;
+  const parentThreadId = other(header.parentThread) ?? other(nested);
+  const homeThreadId = other(header.home);
   return {
+    ...(parentThreadId ? { parentThreadId } : {}),
+    ...(homeThreadId ? { homeThreadId } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
   };
@@ -1292,12 +1301,13 @@ export class WebLiveSession implements BosunDataSource {
       let restoredRuntimeEpoch: number | undefined;
       let restoredIdentity: ThreadIdentity = {};
       let restoredProjectPath = "";
+      let restoredContext: ProjectContext | undefined;
       for (const rec of state.records) {
         const body = rec.item as RecordBody;
         const pos = { epoch: rec.epoch, seq: rec.seq };
         if (body.kind === "thread") {
           const d = (body.data ?? {}) as Record<string, unknown>;
-          restoredIdentity = readThreadIdentity(d);
+          restoredIdentity = readThreadIdentity(row.id, d);
           if (d.project && typeof d.project === "object" && typeof (d.project as Record<string, unknown>).path === "string") {
             restoredProjectPath = (d.project as Record<string, unknown>).path as string;
           }
@@ -1320,6 +1330,8 @@ export class WebLiveSession implements BosunDataSource {
           }
         } else if (body.kind === "run") {
           this.observeRunRecord(row.id, body.item, body.status, pos);
+        } else if (body.kind === "project_context") {
+          restoredContext = readProjectContext(body.data) ?? restoredContext;
         } else {
           const mapped = recordBodyToTimelineItem(body, row.machineId, {
             threadId: row.id,
@@ -1327,7 +1339,10 @@ export class WebLiveSession implements BosunDataSource {
           });
           if (mapped) {
             const existingIdx = items.findIndex(item => item.id === mapped.id);
-            if (existingIdx >= 0) items[existingIdx] = mapped;
+            if (existingIdx >= 0 && mapped.kind === "thread_result") {
+              items.splice(existingIdx, 1);
+              items.push(mapped);
+            } else if (existingIdx >= 0) items[existingIdx] = mapped;
             else items.push(mapped);
           }
         }
@@ -1363,6 +1378,7 @@ export class WebLiveSession implements BosunDataSource {
           },
           ...(restoredRuntimeEpoch !== undefined ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
           ...restoredIdentity,
+          ...(restoredContext ? { projectContext: restoredContext } : {}),
           updatedAt: Date.now(),
           badge: null,
           unread: row.unread,
@@ -1883,6 +1899,7 @@ export class WebLiveSession implements BosunDataSource {
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
         ...(inv.projectChat ? { supportsProjectChat: true } : {}),
+        ...(inv.projectContext ? { supportsProjectContext: true } : {}),
       };
       this.machinesMap.set(machine.id, machine);
       this.emit({ type: "machines" });
@@ -2762,6 +2779,8 @@ export class WebLiveSession implements BosunDataSource {
       }
     }
     snap.summary.waiting = waiting;
+    const result = snap.items.findLast(item => item.kind === "thread_result");
+    if (result?.kind === "thread_result") snap.summary.result = { summary: result.md, ts: result.ts };
   }
 
   private async handleRecord(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
@@ -2824,18 +2843,9 @@ export class WebLiveSession implements BosunDataSource {
       if (opened.body.kind === "thread") {
         const d = (opened.body.data ?? {}) as Record<string, unknown>;
         const prevRuntimeId = snap.summary.location.runtimeId;
-        Object.assign(snap.summary, readThreadIdentity(d));
+        Object.assign(snap.summary, readThreadIdentity(threadId, d));
         if (typeof d.title === "string" && d.title.trim()) {
           snap.summary.title = d.title;
-        }
-        const rawParentThread =
-          typeof d.parentThread === "string" && d.parentThread.trim()
-            ? d.parentThread.trim()
-            : d.parent && typeof d.parent === "object" && typeof (d.parent as Record<string, unknown>).thread === "string"
-              ? String((d.parent as Record<string, unknown>).thread).trim()
-              : undefined;
-        if (rawParentThread && rawParentThread !== threadId) {
-          snap.summary.parentThreadId = rawParentThread;
         }
         let nextRuntimeId = prevRuntimeId;
         if (typeof d.runtime === "string") {
@@ -2891,6 +2901,9 @@ export class WebLiveSession implements BosunDataSource {
         }
         snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
         this.recomputeThreadFiles(snap);
+      } else if (opened.body.kind === "project_context") {
+        const context = readProjectContext(opened.body.data);
+        if (context) snap.summary.projectContext = context;
       } else if (opened.body.kind === "run") {
         this.observeRunRecord(threadId, opened.body.item, opened.body.status, pos);
         if (isTerminalRunStatus(opened.body.status)) {
@@ -3001,7 +3014,11 @@ export class WebLiveSession implements BosunDataSource {
             }
           }
           const idx = snap.items.findIndex(item => item.id === mapped.id);
-          if (idx >= 0) snap.items[idx] = mapped;
+          if (idx >= 0 && mapped.kind === "thread_result") {
+            // A Thread that finishes again shows its new summary at the end.
+            snap.items.splice(idx, 1);
+            snap.items.push(mapped);
+          } else if (idx >= 0) snap.items[idx] = mapped;
           else snap.items.push(mapped);
           snap.summary.messageCount = snap.items.length;
           snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
@@ -3457,6 +3474,12 @@ export class WebLiveSession implements BosunDataSource {
       ? "approval_required"
       : (input.permissionMode ?? "auto_edit");
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
+    // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
+    const home = input.home ? this.threadsMap.get(input.home)?.summary : undefined;
+    const remoteContext =
+      home?.projectContext && home.location.machineId !== input.machineId
+        ? { goal: home.projectContext.goal, rules: home.projectContext.rules, decisions: home.projectContext.decisions }
+        : undefined;
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -3469,7 +3492,9 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
       ...(input.role ? { role: input.role } : {}),
-      ...(input.role && input.title ? { title: input.title } : {}),
+      ...(input.home ? { home: input.home } : {}),
+      ...((input.role || input.home) && input.title ? { title: input.title } : {}),
+      ...(remoteContext ? { context: remoteContext } : {}),
     };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread);
 
@@ -3480,6 +3505,7 @@ export class WebLiveSession implements BosunDataSource {
         summary: {
           id: descriptor.thread,
           ...(input.role ? { role: input.role } : {}),
+          ...(input.home ? { homeThreadId: input.home } : {}),
           title: input.title || input.text.trim().slice(0, 48) || "新会话",
           location: {
             machineId: input.machineId,
@@ -3512,6 +3538,21 @@ export class WebLiveSession implements BosunDataSource {
       await this.sendMessage(descriptor.thread, input.text, input.attachments);
     }
     return descriptor.thread;
+  }
+
+  async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
+    const { rev, goal, rules, decisions } = context;
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(chatId),
+      { op: "project_context_set", thread: chatId, rev, goal, rules, decisions },
+      chatId,
+    );
+    // The stored record follows the receipt. Until then this device shows what was just accepted.
+    const summary = this.threadsMap.get(chatId)?.summary;
+    if (summary && (summary.projectContext?.rev ?? 0) <= rev) {
+      summary.projectContext = { ...context, rev: rev + 1 };
+      this.emit({ type: "threads" });
+    }
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {

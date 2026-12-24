@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { ArrowLeft, ChevronDown, Network, Plus } from "lucide-react";
+import { ArrowLeft, ChevronDown, Network, Plus, Split } from "lucide-react";
 import {
   projectSource,
   type BosunDataSource,
@@ -10,13 +10,14 @@ import {
   type WorkTaskTarget,
 } from "@bosun/client-core";
 import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
+import { ProjectContextPanel } from "../components/ProjectContextPanel.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
 import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
 import { PROJECT_TOOL_TITLE, ProjectToolPanel, type ProjectTool } from "./TasksTab.tsx";
 
-export type ProjectView = "chat" | "tasks" | ProjectTool;
+export type ProjectView = "chat" | "tasks" | "context" | ProjectTool;
 
 const TOOLS = Object.keys(PROJECT_TOOL_TITLE) as ProjectTool[];
 
@@ -33,10 +34,11 @@ export function ProjectTabs({
   onViewChange: (view: ProjectView) => void;
 }) {
   const [moreOpen, setMoreOpen] = useState(false);
-  const tool = view === "chat" || view === "tasks" ? null : view;
+  const tool = view === "chat" || view === "tasks" || view === "context" ? null : view;
   const main = [
     { id: "chat", label: "对话", testId: "project-tab:chat" },
-    { id: "tasks", label: "任务", testId: "project-tab:tasks" },
+    { id: "tasks", label: "线程", testId: "project-tab:tasks" },
+    { id: "context", label: "上下文", testId: "project-tab:context" },
   ] as const;
 
   if (!narrow) {
@@ -53,13 +55,13 @@ export function ProjectTabs({
   }
   return (
     <>
-      <SegmentedControl<"chat" | "tasks" | "more">
+      <SegmentedControl<"chat" | "tasks" | "context" | "more">
         label="项目内容"
         equal={touch}
         size={touch ? "md" : "sm"}
         touch={touch}
         testId="project-tabs"
-        value={tool ? "more" : (view as "chat" | "tasks")}
+        value={tool ? "more" : (view as "chat" | "tasks" | "context")}
         onChange={next => (next === "more" ? setMoreOpen(true) : onViewChange(next))}
         items={[
           ...main,
@@ -94,6 +96,7 @@ export function ProjectScreen({
   tabsInPage,
   onViewChange,
   renderChat,
+  renderNewThread,
   onBack,
   onOpenThread,
   onOpenSubtask,
@@ -110,6 +113,8 @@ export function ProjectScreen({
   onViewChange: (view: ProjectView) => void;
   /** Draws the main chat, with the page's tabs under its header. */
   renderChat: (tabs: React.ReactNode) => React.ReactNode;
+  /** Draws the page that starts a Thread in this project. */
+  renderNewThread: (tabs: React.ReactNode, onClose: () => void) => React.ReactNode;
   onBack?: () => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
@@ -117,6 +122,9 @@ export function ProjectScreen({
   onOpenConnectMachine?: () => void;
 }) {
   const [mapOpen, setMapOpen] = useState(false);
+  const [starting, setStarting] = useState(false);
+  // Another section replaces the page that starts a Thread.
+  if (starting && view !== "tasks") setStarting(false);
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
 
   const tabs = tabsInPage && (
@@ -125,6 +133,7 @@ export function ProjectScreen({
     </div>
   );
   if (view === "chat") return <>{renderChat(tabs)}</>;
+  if (starting) return <>{renderNewThread(tabs, () => setStarting(false))}</>;
 
   const scoped = projectSource(source, homes, home.key);
   const { ready, reason } = orchestrationReadiness(source);
@@ -165,8 +174,12 @@ export function ProjectScreen({
           <div className="bosun-task-board__inner">
             {view === "tasks" ? (
               <>
-                {desktop && (
-                  <div className="bosun-overview-tools">
+                <div className="bosun-overview-tools">
+                  <button type="button" data-testid="project-new-thread" className="btn btn--primary btn--sm" onClick={() => setStarting(true)}>
+                    <Plus size={16} strokeWidth={1.8} aria-hidden="true" />
+                    <span>新线程</span>
+                  </button>
+                  {desktop && (
                     <button
                       type="button"
                       data-testid="task-board-orchestrate"
@@ -175,17 +188,17 @@ export function ProjectScreen({
                       title={reason}
                       onClick={() => setOrchestratorOpen(true)}
                     >
-                      <Plus size={13} strokeWidth={1.8} />
+                      <Split size={13} strokeWidth={1.8} />
                       <span>指定机器派发</span>
                     </button>
-                    {hasDependencies && (
-                      <button type="button" data-testid="project-map-btn" className="bosun-pill-btn" onClick={() => setMapOpen(true)}>
-                        <Network size={13} strokeWidth={1.8} />
-                        <span>编排图</span>
-                      </button>
-                    )}
-                  </div>
-                )}
+                  )}
+                  {desktop && hasDependencies && (
+                    <button type="button" data-testid="project-map-btn" className="bosun-pill-btn" onClick={() => setMapOpen(true)}>
+                      <Network size={13} strokeWidth={1.8} />
+                      <span>编排图</span>
+                    </button>
+                  )}
+                </div>
                 <TaskList
                   source={scoped}
                   desktop={desktop}
@@ -196,6 +209,13 @@ export function ProjectScreen({
                   {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
                 />
               </>
+            ) : view === "context" ? (
+              <ProjectContextPanel
+                source={source}
+                home={home}
+                onOpenThread={onOpenThread}
+                onOpenChat={() => onViewChange("chat")}
+              />
             ) : (
               <ProjectToolPanel tool={view} source={scoped} onOpenThread={onOpenThread} />
             )}

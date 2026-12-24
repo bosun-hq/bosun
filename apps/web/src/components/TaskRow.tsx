@@ -1,5 +1,5 @@
 import React, { useMemo, useRef } from "react";
-import { ChevronRight, GitMerge, GitPullRequest } from "lucide-react";
+import { GitMerge, GitPullRequest } from "lucide-react";
 import {
   buildWorkTasks,
   formatRelativeTime,
@@ -16,6 +16,7 @@ import {
 } from "@bosun/client-core";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 
 function PullRequestRow({ pr, rowsBelow, active }: { pr: WorkTaskPullRequest; rowsBelow: number; active: boolean }) {
@@ -112,17 +113,7 @@ export function TaskRow({
       {task.requests.length > 0 && (
         <div className="bosun-task-requests">
           {task.requests.map(request => (
-            <button
-              key={request.id}
-              type="button"
-              data-testid={`task-request:${request.id}`}
-              className="bosun-task-request"
-              onClick={() => onOpenTarget(request.target)}
-            >
-              <span className="badge badge--warning">{request.label}</span>
-              <span className="truncate bosun-task-request__title">{request.title}</span>
-              <ChevronRight size={14} strokeWidth={1.8} />
-            </button>
+            <TaskRequestRow key={request.id} request={request} source={source} onOpenTarget={onOpenTarget} />
           ))}
         </div>
       )}

@@ -1922,6 +1922,17 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect(created[1]).toMatchObject({ role: "project", title: "接口性能", project: null });
     expect(session.threads().find(t => t.id === chat)).toMatchObject({ role: "project", title: "接口性能" });
     expect(sent).toHaveLength(1);
+
+    // The machine that holds the main chat reads the project's context itself. Any other one gets a copy.
+    const context = { rev: 3, goal: "降到 200 毫秒", rules: "", decisions: [{ id: "dec_1", text: "用 Redis", ts: 1 }] };
+    session.threads().find(t => t.id === chat)!.projectContext = context;
+    await session.createThread({ ...base, home: chat, title: "加缓存", text: "" });
+    expect(created[2]).toMatchObject({ home: chat, title: "加缓存" });
+    expect(created[2]).not.toHaveProperty("context");
+    const { rev: _, ...copy } = context;
+    const remote = await session.createThread({ ...base, machineId: "dev_b", home: chat, title: "压测", text: "" });
+    expect(created[3]).toMatchObject({ home: chat, context: copy });
+    expect(session.threads().find(t => t.id === remote)?.homeThreadId).toBe(chat);
     session.close();
   });
 });

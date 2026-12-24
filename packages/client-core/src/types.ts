@@ -17,6 +17,7 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
+import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 
 export type { PermissionMode, RuntimeSummary, WorkspaceCleanupAfter };
 
@@ -85,6 +86,8 @@ export interface Machine {
   supportsScratch?: boolean;
   /** True when the machine can run the main chat of a project. */
   supportsProjectChat?: boolean;
+  /** The machine gives its Threads the context of their project. */
+  supportsProjectContext?: boolean;
 }
 
 export interface ModelOption {
@@ -140,7 +143,13 @@ export interface ThreadSummary {
   parentThreadId?: ThreadId;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
+  /** The main chat of the project that the user opened this Thread in. */
+  homeThreadId?: ThreadId;
   createdAt?: number;
+  /** On a main chat: what every Thread of the project starts from. */
+  projectContext?: ProjectContext;
+  /** The closing summary, once the agent called the Thread finished. */
+  result?: ThreadResult;
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
@@ -445,6 +454,13 @@ export interface ArtifactItem {
   ts: number;
 }
 
+export interface ThreadResultItem {
+  kind: "thread_result";
+  id: string;
+  md: string;
+  ts: number;
+}
+
 export interface NoticeItem {
   kind: "notice";
   id: string;
@@ -466,7 +482,8 @@ export type TimelineItem =
   | SecretItem
   | SubtaskItem
   | ArtifactItem
-  | NoticeItem;
+  | NoticeItem
+  | ThreadResultItem;
 
 export interface QueuedMessage {
   id: string;
@@ -627,6 +644,8 @@ export interface CreateThreadInput {
   permissionMode: PermissionMode;
   /** Makes this the main chat of the project, named `title`. */
   role?: "project";
+  /** Opens a Thread in the project of this main chat. It needs a `title`. */
+  home?: ThreadId;
   title?: string;
   text: string;
   attachments?: PendingAttachment[];
@@ -692,6 +711,8 @@ export interface BosunDataSource {
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Replaces the context of a project. Fails when `context.rev` is no longer the current one. */
+  setProjectContext?(chatId: ThreadId, context: ProjectContext): Promise<void>;
   setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;
   setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void>;
   markThreadRead?(threadId: ThreadId): Promise<void>;

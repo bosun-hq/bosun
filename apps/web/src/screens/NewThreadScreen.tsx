@@ -15,6 +15,12 @@ import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 
+/** The first line of what the user asked for names the Thread. */
+function threadTitle(text: string, attachments: readonly PendingAttachment[]): string {
+  const line = text.trim().split("\n")[0]!.trim() || attachments[0]?.name || "新线程";
+  return [...line].slice(0, 48).join("");
+}
+
 const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
   { id: "worktree", label: "新工作树" },
   { id: "main", label: "主目录" },
@@ -29,6 +35,7 @@ const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
 export function NewThreadScreen({
   source,
   project,
+  home,
   tabs,
   desktop = false,
   draft,
@@ -44,6 +51,8 @@ export function NewThreadScreen({
   source: BosunDataSource;
   /** Starts the main chat of this project instead of a separate session. */
   project?: ProjectHome;
+  /** Opens the new session as a Thread of this project. */
+  home?: ProjectHome;
   tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
@@ -58,12 +67,14 @@ export function NewThreadScreen({
 }) {
   const machines = useMemo(() => {
     const all = source.machines();
-    if (!project) return all;
+    const members = (project ?? home)?.members ?? [];
+    // A project without a directory runs anywhere.
+    if (members.length === 0) return all;
     return all.flatMap(m => {
-      const own = m.projects.filter(p => project.members.some(x => x.machineId === m.id && x.projectId === p.id));
+      const own = m.projects.filter(p => members.some(x => x.machineId === m.id && x.projectId === p.id));
       return own.length > 0 ? [{ ...m, projects: own }] : [];
     });
-  }, [source, source.machines(), project]);
+  }, [source, source.machines(), project, home]);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const activeMachine = useMemo(() => {
     if (selectedMachineId) {
@@ -78,7 +89,9 @@ export function NewThreadScreen({
     );
   }, [machines, selectedMachineId]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(project ? "main" : "worktree");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
+    project ? "main" : home && home.members.length === 0 ? "scratch" : "worktree",
+  );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
@@ -105,6 +118,7 @@ export function NewThreadScreen({
   const activeProject = activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0];
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
+  const inProject = Boolean(home?.chat && activeMachine?.supportsProjectContext);
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported);
 
@@ -132,6 +146,7 @@ export function NewThreadScreen({
       ...(effectiveChoice.fast !== undefined ? { fast: effectiveChoice.fast } : {}),
       permissionMode: effectivePermissionMode,
       ...(project ? { role: "project" as const, title: project.name } : {}),
+      ...(inProject ? { home: home!.chat!.id, title: threadTitle(text, attachments) } : {}),
       text,
       attachments,
     });
@@ -140,9 +155,15 @@ export function NewThreadScreen({
 
   const desktopTitle = project
     ? `想在 ${project.name} 里推进什么？`
-    : workspaceMode !== "scratch" && activeProject
-      ? `要在 ${activeProject.name} 里做什么？`
+    : home || (workspaceMode !== "scratch" && activeProject)
+      ? `要在 ${home?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
+
+  const contextNote = inProject
+    ? "会带上项目的目标、规则和决定，不带其他线程的对话。"
+    : home?.chat && activeMachine
+      ? `${activeMachine.name} 上的 Bosun 版本还不支持项目上下文，这个线程不会带上它。`
+      : null;
 
   const handleOpenConnectMachine = () => {
     if (onOpenConnectMachine) {
@@ -198,6 +219,7 @@ export function NewThreadScreen({
       <div className="bosun-new-thread-desktop" data-testid={project ? "project-start" : "new-thread-screen"}>
         <div className="bosun-new-thread-desktop__col">
           <h1 className="bosun-new-thread-desktop__title">{desktopTitle}</h1>
+          {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
 
           <div className="bosun-new-thread-desktop__composer">
             <MobileComposer
@@ -365,7 +387,7 @@ export function NewThreadScreen({
         <button type="button" className="btn--icon" aria-label="返回" onClick={onBack}>
           <ArrowLeft size={20} strokeWidth={1.8} />
         </button>
-        <h1 className="top-header__title truncate">{project ? project.name : "新建对话"}</h1>
+        <h1 className="top-header__title truncate">{project ? project.name : home ? `${home.name} · 新线程` : "新建对话"}</h1>
       </header>
       {tabs}
 
@@ -375,6 +397,7 @@ export function NewThreadScreen({
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 600, color: "var(--title)" }}>
               {desktopTitle}
             </h2>
+            {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
             {isNativeProfileRuntime && (
               <div
                 data-testid="agy-native-profile-notice"

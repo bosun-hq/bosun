@@ -49,6 +49,7 @@ import type {
   UsageSnapshot,
   WebPushRegistrationPayload,
 } from "./types.ts";
+import type { ProjectContext } from "./models/project-context.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -178,6 +179,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
+        supportsProjectContext: true,
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -260,6 +262,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
+        supportsProjectContext: true,
         projects: [
           { id: "prj_inference", name: "inference-engine", path: "/srv/ml/inference-engine", branch: "fix/kv-cache", dirty: true },
         ],
@@ -312,6 +315,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
+        supportsProjectContext: true,
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
@@ -750,6 +754,20 @@ export class DemoDataSource implements BosunDataSource {
         id,
         role: "project",
         createdAt: t - 3 * DAY,
+        projectContext: {
+          rev: 4,
+          goal: "手机和桌面都能放心地管理跨机器的 Agent 工作。",
+          rules: "界面改动要在 375 和 320 宽的屏幕上验证。\n改协议前先更新文档。",
+          decisions: [
+            {
+              id: "dec_push_aes",
+              text: "推送内容只带事件类型，正文由客户端解密后显示。",
+              ts: t - 2 * DAY,
+              thread: "thr_web_push",
+            },
+            { id: "dec_tabs", text: "手机底部导航固定四项，不再增加。", ts: t - 26 * 60 * MINUTE },
+          ],
+        },
         title: "bosun",
         location: {
           machineId: "dev_macbook_pro",
@@ -1467,6 +1485,7 @@ export function deriveWebPushCekAndNonce(
         waiting: [],
         running: false,
         lastPreview: "已确认 Access-Control-Allow-Credentials 与精确 Origin 匹配，未允许通配符 *",
+        result: { summary: "带凭证的请求只对登记过的 Origin 放行，没有使用通配符，不需要改代码。", ts: t - 7 * MINUTE },
       },
       queued: [],
       changedFiles: ["apps/api/src/accounts.ts"],
@@ -1502,6 +1521,12 @@ export function deriveWebPushCekAndNonce(
           streaming: false,
           ts: t - 7 * MINUTE,
           md: "全部 6 项 CORS 预检断言已通过：\n- 携带凭证请求严格回显已登记的精确 Origin，不返回通配符 `*`\n- 未登记 Origin 直接返回 `403` 且不附带 `Access-Control-Allow-Origin`\n- 响应头已包含 `Vary: Origin`",
+        },
+        {
+          kind: "thread_result",
+          id: "itm_result",
+          ts: t - 7 * MINUTE,
+          md: "带凭证的请求只对登记过的 Origin 放行，没有使用通配符，不需要改代码。",
         },
       ],
     };
@@ -2312,6 +2337,7 @@ export function deriveWebPushCekAndNonce(
       summary: {
         id,
         ...(input.role ? { role: input.role } : {}),
+        ...(input.home ? { homeThreadId: input.home } : {}),
         createdAt: ts,
         title,
         location: {
@@ -2374,6 +2400,15 @@ export function deriveWebPushCekAndNonce(
     snap.summary.unread = 0;
     this.recomputeSummary(snap);
     this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
+    const { summary } = this.getThreadOrThrow(chatId);
+    if ((summary.projectContext?.rev ?? 0) !== context.rev) {
+      throw Object.assign(new Error("项目内容已更新"), { code: "conflict" });
+    }
+    summary.projectContext = { ...context, rev: context.rev + 1 };
     this.emit({ type: "threads" });
   }
 

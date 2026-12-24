@@ -3,6 +3,7 @@ import { ChevronDown, FileText, Folder, Plus, X } from "lucide-react";
 import {
   buildModelChoice,
   createPendingAttachmentFromFile,
+  EMPTY_PROJECT_CONTEXT,
   runtimeCatalogs,
   strictestMode,
   type BosunDataSource,
@@ -42,6 +43,7 @@ export function NewProjectDialog({
   const fileInput = useRef<HTMLInputElement>(null);
   // Kept so that a retry after a failed first message does not create a second project.
   const createdId = useRef<ThreadId | null>(null);
+  const goalSaved = useRef(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -105,7 +107,13 @@ export function NewProjectDialog({
         title,
         text: "",
       });
-      if (goal.trim() || files.length > 0) await source.sendMessage(createdId.current, goal.trim(), files);
+      const keepsGoal = Boolean(machine.supportsProjectContext && source.setProjectContext);
+      if (keepsGoal && goal.trim() && !goalSaved.current) {
+        await source.setProjectContext!(createdId.current, { ...EMPTY_PROJECT_CONTEXT, goal: goal.trim() });
+        goalSaved.current = true;
+      }
+      const message = keepsGoal ? "" : goal.trim();
+      if (message || files.length > 0) await source.sendMessage(createdId.current, message, files);
       onCreated(createdId.current);
     } catch (err) {
       setError(err instanceof Error ? err.message : "新建项目失败，请重试。");

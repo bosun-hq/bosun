@@ -156,7 +156,10 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   const subtaskByChild = new Map(input.subtasks.flatMap(s => (s.childThreadId ? [[s.childThreadId, s] as const] : [])));
 
   const attentionByThread = new Map<ThreadId, WorkTaskRequest[]>();
+  const subtaskIds = new Set(input.subtasks.map(s => s.id));
   for (const item of input.attentionItems) {
+    // A waiting subtask has its own row, which also holds the way to answer it.
+    if (subtaskIds.has(item.itemId)) continue;
     push(attentionByThread, item.threadId, {
       id: item.id,
       label: REQUEST_LABEL[item.kind],
@@ -167,7 +170,6 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
 
   const decisionsBySubtask = new Map<string, WorkTaskRequest[]>();
   const recordsByThread = new Map<ThreadId, WorkTaskRequest[]>();
-  const subtaskIds = new Set(input.subtasks.map(s => s.id));
   for (const decision of input.childDecisions ?? []) {
     if (decision.state !== "pending_user") continue;
     const request: WorkTaskRequest = { id: decision.id, label: "待决定", title: decision.question, target: { type: "plans", threadId: decision.parentThreadId } };
@@ -304,6 +306,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const note = thread.archived
       ? "已归档"
       : [...(openSubtasks > 0 ? [`${openSubtasks} 个子任务未结束`] : []), ...waits, ...(timer ? [timer] : [])].join(" · ");
+    const latest = (!running && thread.result?.summary) || thread.lastPreview;
     const parentTitle = thread.parentThreadId ? threadById.get(thread.parentThreadId)?.title : undefined;
     tasks.push({
       id: thread.id,
@@ -313,7 +316,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       ...(note ? { note } : {}),
       requests: status === "done" ? [] : requests,
       pullRequests: pullRequests.get(thread.id) ?? [],
-      ...(thread.lastPreview ? { latest: thread.lastPreview } : {}),
+      ...(latest ? { latest } : {}),
       threadId: thread.id,
       ...(parentTitle ? { parentTitle } : {}),
       machineId: thread.location.machineId,

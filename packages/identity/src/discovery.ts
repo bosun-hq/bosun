@@ -33,6 +33,7 @@ export interface Inventory {
   scratchThreads?: true;
   /** The machine can run the main chat of a project (`role: "project"` in `thread_create`). */
   projectChat?: true;
+  projectContext?: true;
   scratchDirectoryManagement?: true;
   /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
   workspaceAttach?: true;
@@ -195,6 +196,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;
   if (author.role !== "machine" || inventory.threadDeletion !== true) delete inventory.threadDeletion;
   if (author.role !== "machine" || inventory.projectChat !== true) delete inventory.projectChat;
+  if (author.role !== "machine" || inventory.projectContext !== true) delete inventory.projectContext;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;
   if (inventory.worktreeWorkspace !== true || inventory.workspaceAttach !== true) delete inventory.workspaceAttach;

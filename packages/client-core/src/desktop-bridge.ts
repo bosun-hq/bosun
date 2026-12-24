@@ -981,6 +981,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
+      ...(sub.blockingReason && mapSubtaskState(String(sub.status)) === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
       ...(sub.errorDetail ? { errorDetail: sub.errorDetail } : {}),
       ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),

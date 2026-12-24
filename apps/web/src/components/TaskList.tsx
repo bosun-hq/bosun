@@ -132,7 +132,7 @@ function StatusSelect({
   if (desktop) {
     return (
       <ChoiceSelect<StatusFilter>
-        ariaLabel="任务状态"
+        ariaLabel="线程状态"
         testId="tasks-filter"
         value={value}
         options={filters.map(f => ({ value: f.id, label: `${f.label} ${f.count}` }))}
@@ -155,7 +155,7 @@ function StatusSelect({
       </button>
       <ChoiceSheet<StatusFilter>
         open={open}
-        title="任务状态"
+        title="线程状态"
         testId="tasks-filter"
         choices={filters.map(f => ({ id: f.id, label: f.label, subtitle: `${f.count} 个` }))}
         selected={value}
@@ -227,7 +227,7 @@ export function TaskList({
     <>
       {offline && (
         <div data-testid="task-board-offline" className="bosun-task-board__lead">
-          已离线。显示的是上次同步的任务，重新连接后更新。
+          已离线。显示的是上次同步的内容，重新连接后更新。
         </div>
       )}
 
@@ -237,10 +237,10 @@ export function TaskList({
           icon={<ListTodo size={24} strokeWidth={1.8} />}
           message={
             !hasMachines
-              ? "还没有已连接的机器，连接机器后即可开始任务。"
+              ? "还没有已连接的机器，连接机器后即可开始。"
               : !offline && !ready
                 ? "当前没有在线且已登记项目的机器。"
-                : "还没有任务。"
+                : "还没有线程。"
           }
           {...(!ready && !offline && connectAction
             ? {
@@ -284,12 +284,12 @@ export function TaskList({
           )}
 
           <div className="bosun-task-filter">
-            <span className="tabular">{filters.find(f => f.id === statusFilter)!.count} 个任务</span>
+            <span className="tabular">{filters.find(f => f.id === statusFilter)!.count} 个线程</span>
             <StatusSelect desktop={desktop} value={statusFilter} filters={filters} onChange={setStatusFilter} />
           </div>
 
           {visibleStatuses.length === 0 && (
-            <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有这个状态的任务。" />
+            <EmptyState compact icon={<ListTodo size={24} strokeWidth={1.8} />} message="没有这个状态的线程。" />
           )}
           {visibleStatuses.map(status => (
             <StatusGroup

@@ -151,6 +151,17 @@ describe("buildProjectIndex", () => {
 });
 
 describe("buildWorkTasks", () => {
+  it("leaves a waiting subtask's request on its own row, even when it is reported for the parent", () => {
+    const tasks = tasksById({
+      threads: [thread("root"), thread("child")],
+      subtasks: [subtask("tsk_1", { childThreadId: "child", state: "waiting_input" })],
+      attentionItems: [approval("root", "tsk_1"), approval("child", "itm_ask")],
+    });
+    const requests = [...tasks.values()].flatMap(t => t.requests.map(r => r.target));
+    expect(tasks.get("root")!.requests).toEqual([]);
+    expect(requests).toEqual([expect.objectContaining({ threadId: "child", itemId: "itm_ask" })]);
+  });
+
   it("shows a dispatched session once, as its subtask", () => {
     const tasks = tasksById({
       threads: [thread("root"), thread("child", { parentThreadId: "root" })],

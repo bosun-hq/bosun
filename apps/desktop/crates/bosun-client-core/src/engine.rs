@@ -8866,10 +8866,14 @@ fn apply_verified_record_body(
                 "failed" => SubtaskStatus::Failed,
                 _ => SubtaskStatus::Queued,
             };
-            let target_machine = data
-                .get("target")
-                .or_else(|| data.get("machine"))
-                .and_then(Value::as_str)
+            // The daemon nests the target and the result. Older cards kept them flat.
+            let text_at = |paths: &[&str]| {
+                paths
+                    .iter()
+                    .filter_map(|path| data.pointer(path).and_then(Value::as_str))
+                    .find(|text| !text.trim().is_empty())
+            };
+            let target_machine = text_at(&["/target/machine", "/target", "/machine"])
                 .filter(|s| !s.is_empty())
                 .unwrap_or(writer_id)
                 .to_owned();
@@ -8887,9 +8891,7 @@ fn apply_verified_record_body(
                 .find(|m| m.id == target_machine)
                 .map(|m| m.online)
                 .unwrap_or_else(|| d.online_devices.contains(&target_machine));
-            let task_rt = data
-                .get("runtime")
-                .and_then(Value::as_str)
+            let task_rt = text_at(&["/target/runtime", "/runtime"])
                 .and_then(parse_wire_runtime_id)
                 .unwrap_or(RuntimeId::Codex);
             let cap = effective_cap_for(d, &target_machine, task_rt);
@@ -8912,12 +8914,7 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or(&task_id)
                 .to_owned();
-            let latest_output = data
-                .get("result")
-                .or_else(|| data.get("resultSummary"))
-                .or_else(|| data.get("summary"))
-                .or_else(|| data.get("currentAction"))
-                .and_then(Value::as_str)
+            let latest_output = text_at(&["/result/summary", "/result", "/resultSummary", "/summary", "/now", "/currentAction"])
                 .unwrap_or_default()
                 .to_owned();
             let progress_completed = data
@@ -8953,9 +8950,7 @@ fn apply_verified_record_body(
                         _ => "building",
                     })
                     .to_owned(),
-                current_action: data
-                    .get("currentAction")
-                    .and_then(Value::as_str)
+                current_action: text_at(&["/now", "/currentAction"])
                     .unwrap_or_default()
                     .to_owned(),
                 depends_on: data
@@ -8970,19 +8965,11 @@ fn apply_verified_record_body(
                     .unwrap_or_default(),
                 progress_completed,
                 progress_total,
-                blocking_reason: data
-                    .get("blockingReason")
-                    .and_then(Value::as_str)
+                blocking_reason: text_at(&["/pending/question", "/blockingReason"])
                     .map(str::to_owned),
-                error_detail: data
-                    .get("error")
-                    .or_else(|| data.get("errorDetail"))
-                    .and_then(Value::as_str)
+                error_detail: text_at(&["/error", "/errorDetail", "/reason"])
                     .map(str::to_owned),
-                result_summary: data
-                    .get("result")
-                    .or_else(|| data.get("resultSummary"))
-                    .and_then(Value::as_str)
+                result_summary: text_at(&["/result/summary", "/result", "/resultSummary"])
                     .map(str::to_owned),
                 attempt: attempt_num,
                 attempt_id,
@@ -9059,9 +9046,9 @@ fn apply_verified_record_body(
                     .and_then(Value::as_str)
                     .unwrap_or("command")
                     .to_owned(),
-                title: data
-                    .get("title")
-                    .and_then(Value::as_str)
+                title: ["title", "command", "path"]
+                    .iter()
+                    .find_map(|key| data.get(*key).and_then(Value::as_str).filter(|text| !text.is_empty()))
                     .unwrap_or("待审批操作")
                     .to_owned(),
                 command: data

@@ -905,7 +905,7 @@ pub(crate) fn recompute_attention(
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Approval,
                         title: title.clone(),
-                        subtitle: command.clone().unwrap_or_else(|| "Tool approval".into()),
+                        subtitle: command.clone().unwrap_or_else(|| "工具审批".into()),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -926,8 +926,8 @@ pub(crate) fn recompute_attention(
                         thread_title: summary.title.clone(),
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Question,
-                        title: "Question awaiting answer".into(),
-                        subtitle: prompt.clone(),
+                        title: prompt.clone(),
+                        subtitle: "等待回答".into(),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -949,7 +949,7 @@ pub(crate) fn recompute_attention(
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::PlanReview,
                         title: title.clone(),
-                        subtitle: "Review and approve implementation plan".into(),
+                        subtitle: "确认执行计划".into(),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -971,7 +971,7 @@ pub(crate) fn recompute_attention(
                         thread_title: summary.title.clone(),
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Secret,
-                        title: format!("Secret requested: {env_name}"),
+                        title: format!("需要密钥：{env_name}"),
                         subtitle: description.clone(),
                         created_at_ms: *ts_ms,
                     });
@@ -996,7 +996,12 @@ pub(crate) fn recompute_attention(
     }
 
     for sub in &state.subtasks {
-        if sub.status == SubtaskStatus::WaitingInput {
+        // The request itself, when this device has it, already asks for the user.
+        let asks_in_child = sub
+            .child_thread_id
+            .as_ref()
+            .is_some_and(|child| attention.iter().any(|item| &item.thread_id == child));
+        if sub.status == SubtaskStatus::WaitingInput && !asks_in_child {
             attention.push(AttentionItem {
                 id: format!("att_sub_{}", sub.id),
                 request_id: sub.id.clone(),

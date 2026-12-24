@@ -10733,3 +10733,204 @@ button.settings-row:hover {
     outline-offset: 2px;
   }
 }
+
+/* Project context: goal, rules and decisions that every Thread starts from */
+.bosun-project-context {
+  max-width: 640px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 20px;
+}
+
+.bosun-project-context > .btn {
+  align-self: flex-start;
+}
+
+.bosun-project-context textarea.field {
+  min-height: 80px;
+  field-sizing: content;
+  max-height: 320px;
+}
+
+.bosun-project-context__note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-project-context h2 {
+  margin: 0;
+  font-weight: 400;
+}
+
+.bosun-project-context__decisions {
+  margin: 0 0 4px;
+  padding: 0;
+  list-style: none;
+}
+
+.bosun-project-context__decisions li {
+  min-width: 0;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.bosun-project-context__decisions textarea.field {
+  flex: 1;
+  min-width: 0;
+  min-height: 60px;
+}
+
+.bosun-project-context__decision {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bosun-project-context__decision p {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-project-context__decision .bosun-project-context__note {
+  min-width: 0;
+  display: flex;
+  gap: 8px;
+}
+
+.bosun-project-context__note button {
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bosun-project-context__note button:hover {
+  color: var(--title);
+  text-decoration: underline;
+}
+
+.bosun-project-context__note .tabular {
+  flex-shrink: 0;
+}
+
+.bosun-project-context__actions {
+  flex-shrink: 0;
+  display: inline-flex;
+}
+
+.bosun-project-context__foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.bosun-new-thread__context {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+/* The closing summary at the end of a Thread */
+.bosun-thread-result {
+  padding-top: 16px;
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-thread-result header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-thread-result h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+@media (max-width: 639px) {
+  .bosun-project-context__foot {
+    flex-direction: column-reverse;
+  }
+}
+
+.bosun-new-thread-desktop .bosun-new-thread__context {
+  text-align: center;
+}
+
+/* A request that can be settled in the list */
+.bosun-task-request-group {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  border-radius: 8px;
+  background: var(--fill-weak);
+}
+
+.bosun-task-request-group .bosun-task-request {
+  align-items: flex-start;
+  background: none;
+}
+
+.bosun-task-request-group .bosun-task-request:hover {
+  background: var(--fill);
+}
+
+.bosun-task-request__title--full {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 160px;
+  overflow-y: auto;
+}
+
+.bosun-task-request__title--full small {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-task-request__answers {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 4px 8px 8px;
+}
+
+.bosun-task-request__answers .btn {
+  max-width: 100%;
+}
+
+.bosun-task-request__error {
+  margin: 0;
+  padding: 0 8px 8px;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--danger);
+}

@@ -537,6 +537,9 @@ export function MobileComposer({
       setAttachments([]);
       setPasteNotice(null);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
+    } catch (err) {
+      // What was typed stays in place, so the user can send it again.
+      setPasteNotice(`没有发送：${err instanceof Error && err.message ? err.message : "请重试"}`);
     } finally {
       setSending(false);
     }
