@@ -136,6 +136,7 @@ pub(crate) async fn dispatch_command(
         "approve" => handle_approve(session, shared, sender, cmd_id, body).await,
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
+        "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -438,6 +439,7 @@ async fn handle_thread_create(
                 && st.project_id == parsed.project
                 && st.mode == parsed.mode
                 && st.is_project_chat() == parsed.project_chat
+                && crate::project_context::home_of(st) == parsed.home.as_deref()
             {
                 let mut extra = Map::new();
                 extra.insert("item".into(), json!("itm_thread"));
@@ -657,6 +659,9 @@ async fn handle_thread_create(
     if parsed.project_chat {
         data.insert("role".into(), json!(PROJECT_CHAT_ROLE));
     }
+    if let Some(ref home) = parsed.home {
+        data.insert("home".into(), json!(home));
+    }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
     }
@@ -725,6 +730,9 @@ async fn handle_thread_create(
         warn!(thread = %parsed.thread, error = %err, "failed to emit genesis record");
         shared.threads.lock().unwrap().remove(&parsed.thread);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
+    }
+    if let Some(ref context) = parsed.context {
+        crate::project_context::save_snapshot(shared, &parsed.thread, context);
     }
 
     match ws_meta {
@@ -1653,7 +1661,7 @@ async fn handle_thread_fork(
         thread_ops::ForkMethod::Context => "context",
         thread_ops::ForkMethod::Native => "native",
     };
-    let genesis = build_thread_genesis_record(&ThreadGenesisInput {
+    let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
         machine: shared.identity.device.clone(),
         runtime: source.runtime,
@@ -1681,6 +1689,9 @@ async fn handle_thread_fork(
         parent: None,
         created_at: now_ms,
     });
+    if let Some(home) = crate::project_context::fork_home(shared, &parsed.source_thread) {
+        genesis.data["home"] = json!(home);
+    }
 
     {
         let mut threads = shared.threads.lock().unwrap();
@@ -1721,6 +1732,8 @@ async fn handle_thread_fork(
         shared.threads.lock().unwrap().remove(&parsed.thread);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
+
+    crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -3365,6 +3378,9 @@ fn launch_admitted_incoming_task(
             route_override: Some(entry.route),
         },
     )?;
+    if let Some(ref context) = entry.context {
+        crate::project_context::save_snapshot(shared, &entry.child_key.thread, context);
+    }
 
     if entry.workspace.as_deref() == Some("worktree") {
         let mut ws_req = json!({
@@ -3649,6 +3665,12 @@ fn handle_canonical_task_spawn(
         Some(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
     };
 
+    let context = match obj.get("context").map(crate::project_context::ProjectContext::parse_snapshot) {
+        None => None,
+        Some(Ok(context)) => Some(context),
+        Some(Err(err)) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    };
+
     let wire_without_ckpt = strip_ckpt_from_body(body);
     let Ok(spawn_digest) = command_digest(&wire_without_ckpt) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
@@ -3714,6 +3736,7 @@ fn handle_canonical_task_spawn(
             workspace: workspace.clone(),
             base: base.clone(),
             profile: profile.clone(),
+            context: context.clone(),
             text: text.to_owned(),
             child_key: child_key.clone(),
             spawn_digest: spawn_digest.clone(),
@@ -3810,6 +3833,7 @@ fn handle_canonical_task_spawn(
         workspace: workspace.clone(),
         base: base.clone(),
         profile: profile.clone(),
+        context: context.clone(),
         text: text.to_owned(),
         child_key: child_key.clone(),
         spawn_digest: spawn_digest.clone(),

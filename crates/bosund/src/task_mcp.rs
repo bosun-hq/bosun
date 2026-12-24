@@ -45,6 +45,7 @@ use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime,
 };
+use crate::project_context::{self, PROJECT_TOOLS};
 use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 
 pub const TASK_MCP_NAME: &str = "bosun";
@@ -71,7 +72,11 @@ pub const PROJECT_CHAT_GUIDANCE: &str = "\
 This is the project's main chat, where the user follows the whole project.\n\
 Hand each separate piece of work to a subtask with spawn_task or spawn_tasks, and tell the user in one line what you handed over.\n\
 Answer short questions directly.\n\
-When a subtask finishes, post its result here in a few sentences.\n";
+When a subtask finishes, post its result here in a few sentences.\n\
+Each subtask is a Thread of this project. A Thread is one goal and ends with finish_thread.\n\
+Before you hand work over, call list_threads. For the same goal, continue the existing Thread: use send_to_task while it runs and retry_task with the new text once it has ended. If the entry has no task, the user opened it, so ask the user to continue there. For a new goal, open a new Thread.\n\
+Say in that line which Thread you continued or opened.\n\
+Use record_decision for a decision that every later Thread has to know.\n";
 
 pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "list_targets",
@@ -89,7 +94,7 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
 ];
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
-    BOSUN_TASK_TOOLS.contains(&name)
+    BOSUN_TASK_TOOLS.contains(&name) || PROJECT_TOOLS.contains(&name)
 }
 
 pub fn is_bosun_readonly_tool(name: &str) -> bool {
@@ -99,6 +104,8 @@ pub fn is_bosun_readonly_tool(name: &str) -> bool {
         // The user decides about each credential on its own card.
         | "request_secret" | "secret_fetch"
     )
+    // These only write Bosun's own records, and a repeated call changes nothing.
+    || PROJECT_TOOLS.contains(&name)
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +248,7 @@ impl TaskMcpServer {
             guidance: if project_chat {
                 format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}")
             } else {
-                ORCHESTRATION_GUIDANCE.to_owned()
+                format!("{ORCHESTRATION_GUIDANCE}{}", project_context::thread_guidance(&self.shared, thread_id))
             },
             is_child,
         }
@@ -777,7 +784,7 @@ async fn handle_mcp_rpc(
             "jsonrpc": "2.0",
             "id": id,
             "result": {
-                "tools": build_tool_catalog(),
+                "tools": thread_tool_catalog(&server.shared, &slot.thread_id),
                 "_meta": { "bosunEndpoint": slot.catalog_id },
             }
         })),
@@ -838,6 +845,14 @@ fn mcp_err(code: &str, message: Option<&str>) -> Value {
         }],
         "isError": true,
     })
+}
+
+fn thread_tool_catalog(shared: &EngineShared, thread_id: &str) -> Value {
+    let mut catalog = build_tool_catalog();
+    if let Value::Array(ref mut tools) = catalog {
+        tools.extend(project_context::tool_catalog(shared, thread_id));
+    }
+    catalog
 }
 
 fn build_tool_catalog() -> Value {
@@ -1073,6 +1088,13 @@ async fn execute_bosun_tool(
             };
             (reply, None)
         }
+        _ if PROJECT_TOOLS.contains(&tool_name) => (
+            match project_context::call_tool(&server.shared, thread_id, &caller.run_id, tool_name, &args) {
+                Ok(reply) => mcp_ok(reply),
+                Err((code, message)) => mcp_err(code, Some(message)),
+            },
+            None,
+        ),
         _ => (mcp_err("unknown_tool", None), None),
     };
 
@@ -2393,6 +2415,15 @@ async fn handle_spawn_batch(
             }
             if let Some(ref p) = entry.profile {
                 wire.insert("profile".into(), json!(p));
+            }
+            // An older daemon does not know the field.
+            let knows_context = peer_inventories
+                .get(&entry.target)
+                .is_some_and(|peer| peer.inventory["projectContext"] == true);
+            if let Some(context) =
+                project_context::for_remote_task(shared, &caller.thread_id).filter(|_| knows_context)
+            {
+                wire.insert("context".into(), json!(context));
             }
 
             let spawn_cmd_id = format!("cmd_task_spawn_{}", gen_id("spw"));

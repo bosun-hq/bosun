@@ -20,6 +20,7 @@ pub mod local_relay;
 pub mod orchestration;
 pub mod plan_lifecycle;
 pub mod project_add;
+mod project_context;
 pub mod projects;
 pub mod protocol;
 pub mod prs;
