@@ -906,6 +906,12 @@ fn build_tool_catalog() -> Value {
                 Use type and properties to describe object fields. If the tool returns invalid_schema, correct the schema before retrying. \
                 Omit returns when no structured result is needed.",
         },
+        "refs": {
+            "type": "array",
+            "maxItems": 32,
+            "items": object(json!({ "ref": id() }), json!(["ref"])),
+            "description": "References of this thread that the child may read.",
+        },
         "dependsOn": ids("Tasks that must be done before this one starts."),
         "include": { "type": "string", "enum": ["results"], "description": "Add the results of the dependencies to the text." },
         "peers": ids("Optional explicit whitelist of peer task IDs (or intra-batch clientKeys) this task may message. Default off (empty).")
@@ -1028,7 +1034,10 @@ fn build_tool_catalog() -> Value {
         tool(
             "read_ref",
             "Read a reference authorized for this thread.",
-            object(json!({ "ref": id() }), json!(["ref"])),
+            object(json!({
+                "ref": id(),
+                "range": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "minItems": 2, "maxItems": 2, "description": "First and last line, starting at 1." },
+            }), json!(["ref"])),
         ),
     ]);
     if let Value::Array(ref mut tools) = catalog {
@@ -1127,7 +1136,10 @@ async fn execute_bosun_tool(
             handle_retry_task(server, &caller, turn.ended.subscribe(), args).await,
             None,
         ),
-        "read_ref" => (handle_read_ref(&server.shared, &caller, args), None),
+        "read_ref" => {
+            let found = crate::task_refs::read_tool(&server.shared, thread_id, &args);
+            (found.map_or_else(|code| mcp_err(code, None), mcp_ok), None)
+        }
         _ if SECRET_TOOLS.contains(&tool_name) => {
             let mut ended = turn.ended.subscribe();
             let call = server.shared.call_secret_tool(thread_id, &caller.run_id, tool_name, &args);
@@ -1486,6 +1498,9 @@ pub(crate) struct PreparedSpawnEntry {
     /// JSON Schema of the result the child must submit.
     #[serde(default)]
     pub(crate) returns: Option<Value>,
+    /// Passages captured in the parent's thread that the child may read.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
     pub(crate) not_after_ms: Option<i64>,
     pub(crate) raw_peers: Vec<String>,
     pub(crate) raw_deps: Vec<String>,
@@ -2120,11 +2135,13 @@ async fn handle_spawn_batch(
                 return mcp_err("unsupported_target", Some("this runtime cannot return a structured result"));
             }
         }
-        for field in ["refs", "attachments"] {
-            if obj.get(field).and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
-                return mcp_err("unsupported", Some("refs and attachments cannot be passed to a subtask; put the content or its path in text"));
-            }
+        if obj.get("attachments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
+            return mcp_err("unsupported", Some("attachments cannot be passed to a subtask; put the content or its path in text"));
         }
+        let refs = match crate::task_refs::chosen(shared, &caller.thread_id, obj.get("refs")) {
+            Ok(refs) => refs,
+            Err(code) => return mcp_err(code, Some("refs must name references captured in this thread")),
+        };
 
         let client_key = match obj.get("clientKey") {
             None | Some(Value::Null) => None,
@@ -2201,6 +2218,7 @@ async fn handle_spawn_batch(
             workspace,
             base,
             returns,
+            refs,
             not_after_ms,
             raw_peers,
             raw_deps,
@@ -3077,19 +3095,6 @@ pub(crate) async fn stop_attempt(
     emit_task_card_if_tracked_with_run(shared, orch, &updated, None);
     shared.task_wait_notify.notify_waiters();
     Ok(updated)
-}
-
-fn handle_read_ref(shared: &EngineShared, caller: &ActiveTurnBinding, args: Value) -> Value {
-    let Some(ref_id) = args.get("ref").or_else(|| args.get("id")).and_then(Value::as_str) else {
-        return mcp_err("invalid", Some("ref is required"));
-    };
-    let guard = shared.stored_refs.lock().unwrap();
-    if let Some(entry) = guard.get(ref_id) {
-        if entry.thread == caller.thread_id {
-            return mcp_ok(json!({ "id": ref_id, "value": entry.record }));
-        }
-    }
-    mcp_err("unknown_ref", None)
 }
 
 pub fn next_attempt_id(task_id: &str, current_attempt: &str) -> String {

@@ -65,6 +65,17 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     return answers(machine, name).at(-1);
   };
 
+  /** The user captures "alpha" in the parent's thread. */
+  const capture = async (source: typeof t.source, parent: string) => {
+    await source.send(parent, "alpha beta");
+    await source.waitFor(parent, r => r.kind === "assistant_message", "answer");
+    const { seq, body } = source.client.records.get(parent)!.findLast(r => r.body.kind === "assistant_message" && r.body.status === "completed")!;
+    const captured = await source.client.call({ op: "capture_ref", thread: parent, epoch: 0, item: body.item, sourceEpoch: 0, sourceSeq: seq,
+      type: "message_text", selection: [4, 9] }) as any;
+    expect(captured).toMatchObject({ outcome: "accepted", thread: parent });
+    return captured.item as string;
+  };
+
   describe("on one machine", () => {
     let source: typeof t.source, parent: string, target: string, project: string;
     const start = async (config: Record<string, unknown> = {}) => {
@@ -339,6 +350,19 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         ["bosun_search", "project", "allowed"], ["bosun_search", "project", "allowed"], ["bosun_thread_read", "project", "allowed"],
         ["bosun_thread_list", "machine", "denied"], ["bosun_thread_list", "machine", "allowed"]]);
     }, 60_000);
+
+    test("an agent reads a captured passage, also after a restart", async () => {
+      await start();
+      const ref = await capture(source, parent);
+      await source.stop();
+      source.start();
+      await until(() => source.log().split("remote relay authenticated").length > 2, 10_000, "restart");
+      await source.send(parent, run({ call: "read_ref", args: { ref } }, { call: "spawn_task", args: job(
+        run({ call: "read_ref", args: { ref } }, { say: "read" }), { refs: [{ ref }] }) }, { say: "spawned" }));
+      await until(() => source.tools("read_ref").length === 2, 10_000, "read_ref");
+      expect(answers(source, "read_ref")).toMatchObject([{ text: "alpha" }, { text: "alpha" }]);
+      expect(source.prompts().some(p => p.endsWith(`open these shared references: ["${ref}"]`))).toBe(true);
+    }, 60_000);
   });
 
   describe("across machines", () => {
@@ -600,6 +624,16 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const items = answers(source, "bosun_search")[0].items.filter((item: any) => item.thread !== parent);
       expect(items).toMatchObject([
         { thread: far, role: "user", text: "the harbour is Trieste" }, { thread: far, role: "assistant", text: "ok: the harbour is Trieste" }]);
+    }, 90_000);
+
+    test("a child on another machine reads what its parent shows it", async () => {
+      await start();
+      const ref = await capture(source, parent);
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ call: "read_ref", args: { ref } }, { say: "read" }), { refs: [{ ref }] }) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "done");
+      expect(answers(target, "read_ref")).toMatchObject([{ text: "alpha", source: "snapshot" }]);
+      expect(card(parent, task).data.contextSent).toMatchObject({ refs: [{ ref }] });
     }, 90_000);
   });
 });

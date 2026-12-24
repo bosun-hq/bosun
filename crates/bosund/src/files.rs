@@ -4249,7 +4249,7 @@ pub fn parse_read_ref(body: &Value) -> Result<ReadRefRequest, &'static str> {
 }
 
 /// Lookup result returned by the caller's thread/ref store to [`handle_read_ref`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredRefEntry {
     pub thread: String,
     pub record: Value,

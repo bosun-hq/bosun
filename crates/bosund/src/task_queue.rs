@@ -23,6 +23,7 @@ use crate::protocol::{
 };
 use crate::task_outcome::{self, Contract};
 use crate::task_mcp::{next_attempt_id, PreparedSpawnEntry};
+use crate::task_refs;
 use crate::task_store;
 use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime};
 
@@ -374,6 +375,7 @@ fn send_local(
     if let Some(ref schema) = e.returns {
         task_outcome::put_contract(shared, &e.attempt_id, &Contract::new(schema.clone()));
     }
+    task_refs::share(shared, &e.child_thread, e.refs.iter().filter_map(|id| Some((id.clone(), shared.stored_ref(id)?))));
     // The child's first message, so an opened child thread shows what it was asked.
     let _ = shared.emit_thread_record(
         &e.child_thread,
@@ -383,7 +385,7 @@ fn send_local(
             run: None,
             ts: Utc::now().timestamp_millis(),
             status: "completed".to_owned(),
-            data: json!({ "text": text, "origin": "agent", "from": d.parent_thread }),
+            data: json!({ "text": text, "origin": "agent", "from": d.parent_thread, "refs": task_refs::to_json(&e.refs) }),
             native: None,
         },
     );
@@ -393,6 +395,7 @@ fn send_local(
         "attemptId": e.attempt_id,
         "runtime": e.runtime.as_str(),
         "depth": d.depth,
+        "refs": task_refs::to_json(&e.refs),
     });
     if let Some(ref model) = e.model {
         payload["model"] = json!(model);
@@ -451,7 +454,7 @@ fn send_remote(
     wire.insert("runtime".into(), json!(e.runtime.as_str()));
     wire.insert("mode".into(), json!(permission_mode_wire_str(e.effective_mode)));
     wire.insert("text".into(), json!(text));
-    wire.insert("refs".into(), json!([]));
+    wire.insert("refs".into(), task_refs::to_wire(shared, &e.refs));
     wire.insert("attachments".into(), json!([]));
     wire.insert(
         "childKey".into(),
@@ -537,6 +540,7 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
             workspace: None,
             base: None,
             returns: None,
+            refs: Vec::new(),
             not_after_ms: None,
             raw_peers: Vec::new(),
             raw_deps: Vec::new(),

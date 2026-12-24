@@ -2509,9 +2509,7 @@ fn handle_read_ref(
     cmd_id: &str,
     body: &Value,
 ) {
-    let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| {
-        shared.stored_refs.lock().unwrap().get(ref_id).cloned()
-    });
+    let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| shared.stored_ref(ref_id));
     match res {
         Ok(reference) => {
             let mut extra = Map::new();
@@ -2551,14 +2549,14 @@ fn handle_capture_ref(
                 .unwrap()
                 .get(&captured.thread)
                 .map(|s| s.workspace_root.clone().unwrap_or_else(|| s.cwd.clone()));
-            shared.stored_refs.lock().unwrap().insert(
-                captured.ref_id.clone(),
-                StoredRefEntry {
-                    thread: captured.thread.clone(),
-                    record: captured.record.clone(),
-                    root,
-                },
-            );
+            let entry = StoredRefEntry {
+                thread: captured.thread.clone(),
+                record: captured.record.clone(),
+                root,
+            };
+            if shared.task_store.put(crate::task_store::REFERENCE, &captured.ref_id, &entry).is_err() {
+                return session.send_rejected(shared, sender, cmd_id, "unavailable");
+            }
             if let Ok(rec_body) = serde_json::from_value::<RecordBody>(captured.record.clone()) {
                 let _ = shared.emit_thread_record(&captured.thread, &rec_body);
             }
@@ -3430,6 +3428,7 @@ fn launch_admitted_incoming_task(
                 "text": entry.text,
                 "origin": "agent",
                 "from": entry.parent_thread,
+                "refs": crate::task_refs::to_json(&entry.refs),
             }),
             native: None,
         },
@@ -3474,6 +3473,7 @@ fn launch_admitted_incoming_task(
         "taskId": entry.task,
         "attemptId": entry.attempt,
         "runtime": entry.runtime.as_str(),
+        "refs": crate::task_refs::to_json(&entry.refs),
     });
     if let Some(ref m) = entry.model {
         payload["model"] = json!(m);
@@ -3576,6 +3576,10 @@ fn handle_canonical_task_spawn(
             return session.send_rejected(shared, sender, cmd_id, "invalid");
         }
     }
+    let refs = match crate::task_refs::from_wire(&obj["refs"], parent_thread, &sender.device) {
+        Ok(refs) => refs,
+        Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+    };
     let Some(atts_val) = obj.get("attachments").and_then(Value::as_array) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
@@ -3747,6 +3751,7 @@ fn handle_canonical_task_spawn(
             outcome_ack: Some(ack.clone()),
             request_id: None,
             inbox_thread: None,
+            refs: Vec::new(),
             request_card_data: None,
             expires_at: not_after,
             policy_revision: 0,
@@ -3829,6 +3834,7 @@ fn handle_canonical_task_spawn(
     // Profile spawns always ask unless explicitly consented; non-profile spawns follow policy.
     let must_ask = policy_decision == "ask" || profile.is_some();
 
+    crate::task_refs::share(shared, &child_key.thread, refs.iter().cloned());
     if let Some(schema) = obj.get("returns") {
         let contract = crate::task_outcome::Contract::new(schema.clone());
         crate::task_outcome::put_contract(shared, attempt, &contract);
@@ -3853,6 +3859,7 @@ fn handle_canonical_task_spawn(
         outcome_ack: None,
         request_id: None,
         inbox_thread: None,
+        refs: refs.iter().map(|(id, _)| id.clone()).collect(),
         request_card_data: None,
         expires_at: not_after.min(now_ms + TASK_REQUEST_MAX_TTL_MS),
         policy_revision: cfg.task_policy_revision,

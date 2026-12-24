@@ -42,6 +42,7 @@ mod task_actions;
 mod task_followup;
 mod task_peers;
 mod task_queue;
+mod task_refs;
 mod task_schema;
 pub mod task_store;
 mod task_watch;

@@ -602,7 +602,6 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(HashMap::new()),
-        stored_refs: Mutex::new(HashMap::new()),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
@@ -1210,6 +1209,9 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) expires_at: i64,
     pub(crate) policy_revision: u64,
     pub(crate) route: DirectRouteTarget,
+    /// Passages of the parent's thread that the child may read.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
 }
 
 /// A finished subtask whose result has not reached the parent thread's queue yet.
@@ -1394,7 +1396,6 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
-    pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
@@ -2267,6 +2268,14 @@ impl EngineShared {
             error!(task = %entry.task, error = %err, "failed to persist incoming task");
         }
         map.insert(entry.attempt.clone(), entry);
+    }
+
+    /// A passage the user captured in one of this machine's threads.
+    pub(crate) fn stored_ref(&self, id: &str) -> Option<StoredRefEntry> {
+        self.task_store.get(task_store::REFERENCE, id).unwrap_or_else(|err| {
+            error!(id, error = %err, "failed to read a captured reference");
+            None
+        })
     }
 
     /// Records the state last reported to the source machine for an incoming attempt.
@@ -4269,6 +4278,10 @@ impl EngineTurnDispatcher {
                     crate::task_peers::delivery_text(&message)
                 }
                 _ => prompt,
+            };
+            let prompt = match crate::task_refs::hint(&payload) {
+                Some(hint) => format!("{prompt}\n\n{hint}"),
+                None => prompt,
             };
             let mut results = ResultDelivery::new(&self.shared, thread_id, &payload);
             if results.withdraw_consumed() {
@@ -23445,6 +23458,7 @@ done
             state: TaskState::PendingPolicy,
             outcome_ack: None,
             request_id: Some("req_1".into()),
+            refs: Vec::new(),
             inbox_thread: None,
             request_card_data: None,
             expires_at: i64::MAX,

@@ -39,6 +39,7 @@ fn default_model(shared: &EngineShared, target: &str, runtime: RuntimeId) -> Opt
 fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> Option<Value> {
     let e = &d.entry;
     if !e.resolved_deps.is_empty()
+        || !e.refs.is_empty()
         || !e.resolved_peers.is_empty()
         || d.sent_text.as_ref().is_some_and(|sent| *sent != e.text)
     {
@@ -110,7 +111,7 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
     if text.len() > MAX_ENVELOPE_BYTES / 4 {
         return;
     }
-    card["contextSent"] = json!({ "text": text, "refs": [], "attachments": [], "parentHistory": false });
+    card["contextSent"] = json!({ "text": text, "refs": crate::task_refs::to_json(&d.entry.refs), "attachments": [], "parentHistory": false });
     if d.sent_text.is_none() {
         card["contextSent"]["unsent"] = json!(true);
     }

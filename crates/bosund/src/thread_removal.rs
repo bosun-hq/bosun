@@ -46,6 +46,7 @@ pub(crate) fn family(shared: &EngineShared, orch: &Orchestrator, root: &str) -> 
 
 /// Removes the stored tasks of a deleted thread, with the copies of their texts and keys.
 pub(crate) fn forget_tasks(shared: &EngineShared, orch: &Orchestrator, thread: &str) {
+    crate::task_refs::forget(shared, thread);
     for task in orch.forget_thread(thread) {
         for (kind, id) in [
             (task_store::DELEGATION, &task.task_id),
