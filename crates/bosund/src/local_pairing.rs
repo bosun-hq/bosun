@@ -19,6 +19,7 @@ use crate::identity_ext::{create_local_identity_bundle, parse_checkpoint, Identi
 use crate::local_relay::{
     bind_private_socket, LocalAccountUpgradeRequest, LocalRelayBroker, LocalRelayError,
 };
+use crate::pairing::PLATFORM;
 use crate::upgrade::{perform_local_account_upgrade, UpgradeContext};
 
 pub(crate) const PAIR_SOCKET: &str = "pair.sock";
@@ -88,8 +89,7 @@ impl LocalPairing {
             join["t"] = json!("join_request");
             join["account"] = json!(account);
             join["name"] = json!(self.machine_name);
-            // The names that the TypeScript daemon reports.
-            join["platform"] = json!(if cfg!(target_os = "macos") { "darwin" } else { std::env::consts::OS });
+            join["platform"] = json!(PLATFORM);
             write_message(&mut writer, &join).await?;
 
             let done = read_message(&mut reader, "pair_done").await?;
@@ -115,6 +115,32 @@ impl LocalPairing {
         }
         Ok(())
     }
+}
+
+/// Adds this machine to an account that has it in its device list already: the last step of
+/// `bosund join` and `bosund login`.
+pub(crate) async fn commit_join(
+    broker: &LocalRelayBroker,
+    upgrade: &UpgradeContext,
+    account: &str,
+    relay: &str,
+    added: ListCheckpoint,
+) -> Result<(), IdentityError> {
+    if broker.attached_account().is_some() {
+        return Err(IdentityError::new("already_paired", "this machine is already paired"));
+    }
+    let request = LocalAccountUpgradeRequest {
+        action: "commit".to_owned(),
+        account: account.to_owned(),
+        relay: relay.to_owned(),
+        daemon_instance_id: broker.daemon_instance_id().to_owned(),
+        checkpoint: Some(added),
+        local_account: broker.active_account().unwrap_or_default(),
+        local_device: upgrade.identity.device.clone(),
+    };
+    perform_local_account_upgrade(upgrade, request).await?;
+    ensure_local_identity(broker, &upgrade.identity)?;
+    Ok(())
 }
 
 /// The engine always runs on a local account, next to the user's account. A machine that joined an

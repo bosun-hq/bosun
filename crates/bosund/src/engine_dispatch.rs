@@ -2154,7 +2154,7 @@ async fn handle_project_remove(
     else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    if shared.terminals.project_busy(project) {
+    if shared.project_busy(project) {
         return session.send_rejected(shared, sender, cmd_id, "busy");
     }
 
@@ -2323,7 +2323,7 @@ fn handle_scratch_list(
     cmd_id: &str,
 ) {
     let dirs = files::list_scratch_directories_with_state(&shared.paths.home, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid)
     });
     let mut extra = Map::new();
     extra.insert("scratchDirectories".into(), dirs);
@@ -2339,7 +2339,7 @@ fn handle_scratch_remove(
 ) {
     let now_ms = Utc::now().timestamp_millis();
     match files::handle_scratch_remove(body, &shared.paths.home, now_ms, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid)
     }) {
         Ok(val) => {
             let mut extra = Map::new();
@@ -2657,7 +2657,10 @@ async fn handle_pr_or_github_command(
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
         "pr.diff" => prs::handle_pr_diff(body, &cwd).await,
         "pr.merge" => prs::handle_pr_merge(body, &cwd).await,
-        "pr.checkout" => prs::handle_pr_checkout(body, &cwd).await,
+        "pr.checkout" => match shared.checkout_refusal(thread_opt.as_deref(), &cwd) {
+            Some(code) => Err(code),
+            None => prs::handle_pr_checkout(body, &cwd).await,
+        },
         "github.preview" | "github.previewPage" => prs::handle_github_preview(body, &cwd).await,
         _ => Err("unsupported_op"),
     };
