@@ -6,7 +6,6 @@ pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
-pub mod shell_path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -383,16 +382,10 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
     // `vars()` panics on a value that isn't UTF-8.
-    let mut env = scrub_env_iter(
+    scrub_env_iter(
         std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-    );
-    let path = env.get("PATH").map_or("", String::as_str);
-    let path = shell_path::with_login_shell_path(path);
-    if !path.is_empty() {
-        env.insert("PATH".to_owned(), path);
-    }
-    env
+    )
 }
 
 fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<String, String> {

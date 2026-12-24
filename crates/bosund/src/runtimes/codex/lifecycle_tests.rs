@@ -207,7 +207,7 @@ async fn commands_get_the_login_path_but_no_inherited_credentials() {
     ]);
     remove_codex_credentials(&mut env);
     assert_eq!(env.into_keys().collect::<Vec<_>>(), ["HOME"]);
-    assert_eq!(codex_shell_path_args("/a\"b\\c:/d\u{7f}")[1],
+    assert_eq!(codex_shell_path_args("rel::/a\"b\\c:/d\u{7f}")[1],
         r#"shell_environment_policy.set.PATH="/a\"b\\c:/d\u007f""#);
 }
 

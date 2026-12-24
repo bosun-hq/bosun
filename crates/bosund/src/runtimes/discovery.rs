@@ -157,10 +157,9 @@ pub fn find_runtime_binary(runtime: RuntimeId, home: &Path) -> Option<PathBuf> {
         .map(|paths| env::split_paths(&paths).collect())
         .unwrap_or_default();
 
-    if let Some(login) = super::shell_path::login_shell_path() {
-        search_dirs.extend(env::split_paths(login));
-    }
-    search_dirs.extend(super::shell_path::default_extra_dirs(home));
+    search_dirs.push(home.join(".local/bin"));
+    search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    search_dirs.push(PathBuf::from("/usr/local/bin"));
 
     for dir in search_dirs {
         let candidate = dir.join(cmd);

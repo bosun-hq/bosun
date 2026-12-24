@@ -29,7 +29,6 @@ use crate::protocol::{PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
 use crate::runtimes::discovery::find_runtime_binary;
-use crate::runtimes::shell_path::command_search_path;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
     is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
@@ -114,8 +113,11 @@ pub fn build_codex_app_server_args() -> Vec<String> {
     args
 }
 
-/// Sets `PATH` for the commands Codex runs, as one TOML string.
+/// Sets `PATH` for the commands Codex runs, as one TOML string. A relative or empty entry would
+/// find programs in the project.
 fn codex_shell_path_args(path: &str) -> [String; 2] {
+    let dirs: Vec<&str> = path.split(':').filter(|dir| dir.starts_with('/')).collect();
+    let path = if dirs.is_empty() { "/usr/bin:/bin:/usr/sbin:/sbin".to_owned() } else { dirs.join(":") };
     let literal = Value::from(path).to_string().replace('\u{7f}', "\\u007f");
     [
         "-c".to_owned(),
@@ -2233,7 +2235,7 @@ impl CodexProcess {
         let env = codex_launch_env_with_extra(&extra_env);
         let mut args = build_codex_app_server_args();
         let path = env.get("PATH").map_or("", String::as_str);
-        args.extend(codex_shell_path_args(&command_search_path(path)));
+        args.extend(codex_shell_path_args(path));
         let mut cmd = Command::new(binary);
         cmd.args(&args)
             .current_dir(cwd)

@@ -1987,14 +1987,14 @@ pub type PtyOutputCallback = Arc<dyn Fn(&[u8], u64) + Send + Sync>;
 pub type PtyExitCallback = Arc<dyn Fn(TerminalExit) + Send + Sync>;
 
 #[cfg(unix)]
-pub(crate) struct UnixAccountInfo {
-    pub(crate) username: String,
-    pub(crate) homedir: String,
-    pub(crate) shell: String,
+struct UnixAccountInfo {
+    username: String,
+    homedir: String,
+    shell: String,
 }
 
 #[cfg(unix)]
-pub(crate) fn lookup_unix_account() -> UnixAccountInfo {
+fn lookup_unix_account() -> UnixAccountInfo {
     use std::ffi::CStr;
 
     let mut username = String::new();
