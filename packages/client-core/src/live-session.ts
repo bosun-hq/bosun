@@ -39,6 +39,8 @@ import {
   type DeviceIdentity,
   type PairRequest,
   type RendezvousLink,
+  isProjectId,
+  readDiscoveredProjects,
 } from "@bosun/identity";
 import {
   b64u,
@@ -69,6 +71,9 @@ import {
   type UserS3StorageConfig,
   type WorkspaceCleanupAfter,
   type OpenedRecord,
+  readProjectFolders,
+  type FolderNavigation,
+  type ProjectFolders,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -141,6 +146,8 @@ import type {
   UsageRange,
   UsageSnapshot,
   WebPushRegistrationPayload,
+  CloneProjectInput,
+  WaitingMessage,
 } from "./types.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
@@ -165,6 +172,7 @@ export interface WebLiveSessionOptions {
   requireExistingKeys?: boolean;
 }
 
+const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
@@ -318,6 +326,24 @@ function isListBehind(err: unknown): boolean {
 }
 
 /** Commands whose fate is unknown must not read as failed: sending again could run them twice. */
+/** Folder commands must reach the machine within a minute. This leaves room for a clock that is off. */
+const DIRECTORY_COMMAND_TTL_MS = 30_000;
+/** The machine answers a clone when it is done, which takes minutes for a large repository. */
+const CLONE_TIMEOUT_MS = 10 * 60_000;
+
+function registeredProject(result: Record<string, unknown>): string {
+  if (!isProjectId(result.project)) throw new ProtocolError("invalid", "机器没有返回项目 ID");
+  return result.project;
+}
+
+/** Undefined when the machine does not say whether the workspace holds work that exists nowhere else. */
+function readLocalChanges(data: unknown): boolean | undefined {
+  if (!data || typeof data !== "object") return undefined;
+  const { dirty, unpushed } = data as { dirty?: unknown; unpushed?: unknown };
+  if (dirty === undefined && unpushed === undefined) return undefined;
+  return dirty === true || (typeof unpushed === "number" && unpushed > 0);
+}
+
 function deliveryUnknown(): ProtocolError {
   return new ProtocolError("delivery_unknown", "机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。");
 }
@@ -936,8 +962,13 @@ export class WebLiveSession implements BosunDataSource {
       timer: ReturnType<typeof setTimeout>;
       /** Kept in the outbox and sent again under the same id after a reconnect. */
       durable: boolean;
+      /** Set for a message, which may wait in the relay for a machine that is offline. */
+      message?: { target: string; threadId: ThreadId; text: string; files: number };
+      /** The relay keeps the command for its target. */
+      stored?: boolean;
     }
   >();
+  private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
   private pushWebSupported = false;
   private pushVapidPublicKey: string | undefined;
   private registeredWebPush: WebPushRegistrationPayload | null = null;
@@ -1371,6 +1402,8 @@ export class WebLiveSession implements BosunDataSource {
 
   private async hydrateFromCache(): Promise<void> {
     // Re-verify cached DeviceList entries and sealed grant envelopes (never plaintext keys).
+    const savedWaiting = await this.localStore.getSetting(this.accountId, SETTING_WAITING_MESSAGES);
+    if (Array.isArray(savedWaiting)) this.waiting = savedWaiting as typeof this.waiting;
     const savedDevs = await this.localStore.getSetting(this.accountId, SETTING_DEVS_CACHE);
     if (Array.isArray(savedDevs)) {
       for (const entry of savedDevs) {
@@ -1703,6 +1736,8 @@ export class WebLiveSession implements BosunDataSource {
       const machine = this.machinesMap.get(msg.device);
       if (machine && machine.online !== online) {
         machine.online = online;
+        // Everything it wrote until now has arrived.
+        if (!online) machine.lastSeenAt = Date.now();
         this.emit({ type: "machines" });
         if (online && this.devsSynced) {
           this.automationHydratedEpoch.delete(machine.id);
@@ -1943,7 +1978,49 @@ export class WebLiveSession implements BosunDataSource {
 
     if ((type === "queued" || type === "cmd_ack") && typeof msg.id === "string") {
       await this.localStore.acknowledge(msg.id);
+      const command = this.pendingCommands.get(msg.id);
+      if (command) command.stored = true;
+      await this.parkMessage(msg.id);
+      return;
     }
+
+    if (type === "expired" && typeof msg.id === "string") await this.settleWaitingMessage(msg.id, true);
+  }
+
+  /** Shows a message as waiting once the relay keeps it for a machine that is offline. */
+  private async parkMessage(id: string): Promise<boolean> {
+    const command = this.pendingCommands.get(id);
+    const message = command?.message;
+    if (!command?.stored || !message || !this.hasPresenceRoster || this.onlineDevices.has(message.target)) return false;
+    this.pendingCommands.delete(id);
+    clearTimeout(command.timer);
+    const { threadId, text, files } = message;
+    this.waiting.push({ id, threadId, text, files, sentAt: Date.now() });
+    command.resolve({});
+    await this.saveWaiting(threadId);
+    return true;
+  }
+
+  private async settleWaitingMessage(id: string, failed: boolean): Promise<void> {
+    const message = this.waiting.find(w => w.id === id);
+    if (!message) return;
+    this.waiting = failed
+      ? this.waiting.map(w => (w === message ? { ...w, failed: true } : w))
+      : this.waiting.filter(w => w !== message);
+    await this.saveWaiting(message.threadId);
+  }
+
+  private async saveWaiting(threadId: ThreadId): Promise<void> {
+    this.emit({ type: "thread", threadId });
+    await this.saveSetting(SETTING_WAITING_MESSAGES, this.waiting);
+  }
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    return this.waiting.filter(w => w.threadId === threadId);
+  }
+
+  async dismissWaitingMessage(_threadId: ThreadId, id: string): Promise<void> {
+    await this.settleWaitingMessage(id, false);
   }
 
   /** A device entry can make held-back grants, records and metadata verifiable. */
@@ -2183,6 +2260,7 @@ export class WebLiveSession implements BosunDataSource {
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
       const usage = readUsageSummary(invAny.usage, inv.at);
+      const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
         id: opened.envelope.author,
         name: inv.name || "未命名机器",
@@ -2200,6 +2278,9 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
         ...(inv.projectChat ? { supportsProjectChat: true } : {}),
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
+        ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
+        ...(inv.projectClone ? { supportsProjectClone: true } : {}),
+        ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
       this.machinesMap.set(machine.id, machine);
@@ -3141,10 +3222,13 @@ export class WebLiveSession implements BosunDataSource {
     if (body.op === "command_result" && typeof body.replyTo === "string") {
       const waiter = this.pendingCommands.get(body.replyTo);
       await this.localStore.acknowledge(body.replyTo);
+      await this.settleWaitingMessage(body.replyTo, body.outcome !== "accepted");
       if (!waiter) return;
       this.pendingCommands.delete(body.replyTo);
       clearTimeout(waiter.timer);
-      if (body.outcome === "accepted") {
+      // A directory that is already registered comes back as a rejection that names its project.
+      const registered = body.reason === "duplicate" && typeof body.project === "string";
+      if (body.outcome === "accepted" || registered) {
         waiter.resolve(body);
       } else if (body.outcome === "indeterminate") {
         waiter.reject(deliveryUnknown());
@@ -3400,7 +3484,11 @@ export class WebLiveSession implements BosunDataSource {
         snap.summary.title = titleFromMessage(text) || threadId;
       }
     }
-    if (body.kind === "workspace" || body.kind === "workspace_attachment") snap.summary.location.workspaceMode = "worktree";
+    if (body.kind === "workspace" || body.kind === "workspace_attachment") {
+      snap.summary.location.workspaceMode = "worktree";
+      const localChanges = readLocalChanges(body.data);
+      if (localChanges !== undefined) snap.summary.localChanges = localChanges;
+    }
     const mapped = recordBodyToTimelineItem(body, machineName, {
       threadId,
       threadTitle: snap.summary.title,
@@ -3734,7 +3822,7 @@ export class WebLiveSession implements BosunDataSource {
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
-    options?: { persistOutbox?: boolean },
+    options?: { persistOutbox?: boolean; ackTimeoutMs?: number },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
@@ -3750,15 +3838,20 @@ export class WebLiveSession implements BosunDataSource {
       body,
     });
     const ackPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = setTimeout(async () => {
+        // The machine can go offline after the message left.
+        if (await this.parkMessage(id)) return;
         if (this.pendingCommands.delete(id)) {
           if (persistOutbox) void this.localStore.acknowledge(id);
           reject(persistOutbox
             ? deliveryUnknown()
             : new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
         }
-      }, this.commandAckTimeoutMs);
-      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox });
+      }, options?.ackTimeoutMs ?? this.commandAckTimeoutMs);
+      const message = body.op === "send" && threadId && typeof body.text === "string"
+        ? { target, threadId, text: body.text, files: Array.isArray(body.attachments) ? body.attachments.length : 0 }
+        : undefined;
+      this.pendingCommands.set(id, { resolve, reject, timer, durable: persistOutbox, ...(message ? { message } : {}) });
     });
     if (persistOutbox) {
       await this.localStore.enqueue({
@@ -4154,6 +4247,52 @@ export class WebLiveSession implements BosunDataSource {
       await this.sendMessage(descriptor.thread, input.text, input.attachments);
     }
     return descriptor.thread;
+  }
+
+  /** Directory commands name what the user sees right now, so they are never sent again after a reconnect. */
+  private async directoryCommand(
+    machineId: MachineId,
+    body: { op: string; [k: string]: unknown },
+    ackTimeoutMs?: number,
+  ): Promise<Record<string, unknown>> {
+    const { result } = await this.signDispatchAndAwaitAck(machineId, body, undefined, {
+      persistOutbox: false,
+      ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
+    });
+    return result;
+  }
+
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    const result = await this.directoryCommand(machineId, {
+      op: "project_folders",
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+      ...navigation,
+    });
+    const page = readProjectFolders(result.projectFolders);
+    if (!page) throw new ProtocolError("invalid", "机器返回的文件夹列表无法识别");
+    return page;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    return registeredProject(await this.directoryCommand(machineId, {
+      op: "project_folder_add",
+      folder,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    }));
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    return registeredProject(await this.directoryCommand(machineId, { op: "project_add", candidate }));
+  }
+
+  async cloneProject(machineId: MachineId, input: CloneProjectInput): Promise<string> {
+    return registeredProject(await this.directoryCommand(machineId, {
+      op: "project_clone",
+      folder: input.folder,
+      remote: input.remote,
+      name: input.name,
+      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+    }, CLONE_TIMEOUT_MS));
   }
 
   async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {

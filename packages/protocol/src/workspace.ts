@@ -24,6 +24,8 @@ export type WorkspaceCleanupAfter = typeof WORKSPACE_CLEANUP_DELAYS[number];
 export type WorkspaceCleanup = { after: WorkspaceCleanupAfter; bytes: number };
 export type WorkspaceCleanupBlocker = typeof cleanupBlockers[number];
 export type WorkspaceView = {
+  /** Work that exists only in this worktree: changes that are not committed, and commits that are not pushed. */
+  dirty?: boolean; unpushed?: number;
   id: string; owner: string; branch: string; baseCommit: string; pinned: boolean;
   state: typeof states[number]; cleanAt: number | null;
   bytes?: number; cleanupBlockers?: WorkspaceCleanupBlocker[];
@@ -108,11 +110,13 @@ export function readWorkspaceCleanup(raw: unknown): WorkspaceCleanup | undefined
 
 export function parseWorkspaceRecord(body: RecordBody): RecordBody {
   const { id, owner, branch, baseCommit, pinned, state, cleanAt, head, statusSummary, discardBind, discardExpiresAt,
-    bytes, cleanupBlockers: blockers, held, attached } = body.data;
+    bytes, cleanupBlockers: blockers, held, attached, dirty, unpushed } = body.data;
   if (body.kind !== "workspace" || !isId(id) || !isId(owner) || branch !== `bosun/${id}` ||
       !isWorkspaceCommit(baseCommit) || typeof pinned !== "boolean" || !includes(states, state) ||
       (cleanAt !== null && !count(cleanAt))) throw new ProtocolError("invalid", "invalid");
   const data: WorkspaceView = { id, owner, branch, baseCommit, pinned, state, cleanAt };
+  if (typeof dirty === "boolean") data.dirty = dirty;
+  if (count(unpushed)) data.unpushed = unpushed;
   const showsDiscard = [head, statusSummary, discardBind, discardExpiresAt].some(value => value !== undefined);
   if (bytes !== undefined) {
     if (!count(bytes) || (state === "cleaned" && bytes !== 0)) throw new ProtocolError("invalid", "invalid");

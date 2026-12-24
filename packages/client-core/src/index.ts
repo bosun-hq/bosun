@@ -15,6 +15,7 @@ export * from "./models/approval-batch.ts";
 export * from "./models/project-context.ts";
 export * from "./models/project-homes.ts";
 export * from "./models/project-index.ts";
+export * from "./models/repositories.ts";
 export * from "./models/pull-requests.ts";
 export * from "./models/work-tasks.ts";
 export * from "./models/composer-menu.ts";

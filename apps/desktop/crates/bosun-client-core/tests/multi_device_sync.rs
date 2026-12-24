@@ -11,8 +11,9 @@ use bosun_client_core::bosun_protocol::{
     sign_thread_deleted,
 };
 use bosun_client_core::{
-    ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore,
-    TimelineItemView, build_signed_command,
+    ActionOutcome, ClientAction, ClientEngine, ConnectionState, DirectoryAction, EngineError,
+    LiveEngineConfig, MemoryCredentialStore, TimelineItemView, build_signed_command,
+    open_signed_command,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -57,6 +58,8 @@ struct RelayState {
     /// The relay refuses every command with this code.
     refuse_commands: Option<&'static str>,
     deletions: Vec<Value>,
+    /// Replaces fields of the machine's answer.
+    reply: Value,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -466,7 +469,10 @@ async fn serve(
                                 out.push(json!({ "v": 0, "t": "error", "code": code, "id": msg["id"] }).to_string());
                             } else {
                                 let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
-                                let reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
+                                let mut reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
+                                for (key, value) in relay.reply.as_object().into_iter().flatten() {
+                                    reply[key] = value.clone();
+                                }
                                 let reply = build_signed_command(&machine, &desktop.device, &desktop.box_public, &format!("res_{}", env.id), &reply).unwrap();
                                 out.push(serde_json::to_string(&reply).unwrap());
                             }
@@ -671,7 +677,7 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
         "itm_workspace",
         "workspace",
         "completed",
-        json!({ "id": h.thread, "branch": "bosun/x" }),
+        json!({ "id": h.thread, "branch": "bosun/x", "dirty": false, "unpushed": 2 }),
     );
     for raw in [first, second, own] {
         h.send(&raw);
@@ -683,6 +689,80 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
     })
     .await;
     assert_eq!(h.title(&engine), "你好");
+    assert!(engine.state().threads[0].project.local_changes);
+}
+
+#[tokio::test]
+async fn directory_commands_name_folders_by_handle_and_are_not_kept_for_later() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    let act = async |action: DirectoryAction, reply: Value| {
+        h.relay.lock().unwrap().reply = reply;
+        let result = engine
+            .dispatch(ClientAction::Directory {
+                machine_id: h.machine.device.clone(),
+                action,
+            })
+            .await;
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("ckpt");
+        if let Some(expires_at) = fields.remove("expiresAt") {
+            let ahead = expires_at.as_i64().unwrap() - now_ms();
+            assert!((20_000..=30_000).contains(&ahead), "{ahead}");
+        }
+        (result, body)
+    };
+    let page = json!({ "folder": "A".repeat(24), "names": ["work"], "more": false, "canAdd": false });
+    let folder = "A".repeat(24);
+
+    let (home, body) = act(
+        DirectoryAction::Browse { folder: None, child: None },
+        json!({ "projectFolders": page }),
+    )
+    .await;
+    assert!(matches!(home, Ok(ActionOutcome::Folders(found)) if found == page));
+    assert_eq!(body, json!({ "op": "project_folders" }));
+
+    let (_, body) = act(
+        DirectoryAction::Browse { folder: Some(folder.clone()), child: Some(0) },
+        json!({ "projectFolders": page }),
+    )
+    .await;
+    assert_eq!(body, json!({ "op": "project_folders", "folder": folder, "child": 0 }));
+
+    let (cloned, body) = act(
+        DirectoryAction::Clone {
+            folder: folder.clone(),
+            remote: "https://github.com/a/b.git".into(),
+            name: "b".into(),
+        },
+        json!({ "project": "prj_1" }),
+    )
+    .await;
+    assert!(matches!(cloned, Ok(ActionOutcome::ProjectRegistered { project_id }) if project_id == "prj_1"));
+    assert_eq!(
+        body,
+        json!({ "op": "project_clone", "folder": folder, "remote": "https://github.com/a/b.git", "name": "b" })
+    );
+
+    // An already registered directory is refused, and the refusal names its project.
+    let (known, body) = act(
+        DirectoryAction::RegisterDiscovered { candidate: "cand_x".into() },
+        json!({ "outcome": "rejected", "reason": "duplicate", "project": "prj_2" }),
+    )
+    .await;
+    assert!(matches!(known, Ok(ActionOutcome::ProjectRegistered { project_id }) if project_id == "prj_2"));
+    assert_eq!(body, json!({ "op": "project_add", "candidate": "cand_x" }));
+
+    let (expired, _) = act(
+        DirectoryAction::Register { folder },
+        json!({ "outcome": "rejected", "reason": "unknown_candidate" }),
+    )
+    .await;
+    assert!(matches!(expired, Err(EngineError::CommandRejected(reason)) if reason == "unknown_candidate"));
 }
 
 fn say(h: &mut Harness, item: &str, text: &str) {

@@ -1177,12 +1177,20 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       await bridge.approve("thr_1", "apr_2", "decline");
       await bridge.declineSecret("thr_1", "sec_1");
       await bridge.setWorkspaceCleanup("dev_m1", "1h");
+      await bridge.addFolder("dev_m1", "f".repeat(24));
+      await bridge.addDiscovered("dev_m1", "cand_x");
+      await bridge.cloneProject("dev_m1", { folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" });
+      await expect(bridge.browseFolders("dev_m1", { folder: "f".repeat(24), child: 2 })).rejects.toMatchObject({ code: "invalid" });
       expect(dispatched).toEqual([
         { kind: "editQueued", threadId: "thr_1", queuedId: "itm_q", text: "Edited" },
         { kind: "approve", threadId: "thr_1", requestId: "apr_1", decision: "decline", feedback: "Use trash instead" },
         { kind: "approve", threadId: "thr_1", requestId: "apr_2", decision: "decline" },
         { kind: "declineSecret", threadId: "thr_1", requestId: "sec_1" },
         { kind: "setWorkspaceCleanup", machineId: "dev_m1", after: "1h" },
+        { kind: "addFolder", machineId: "dev_m1", folder: "f".repeat(24) },
+        { kind: "addDiscovered", machineId: "dev_m1", candidate: "cand_x" },
+        { kind: "cloneProject", machineId: "dev_m1", folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" },
+        { kind: "browseFolders", machineId: "dev_m1", folder: "f".repeat(24), child: 2 },
       ]);
       dispatched.length = 0;
       const answer = { db: { selected: ["SQLite"], other: null }, notes: { selected: [], other: "Keep it small" } };

@@ -127,6 +127,14 @@ pub struct MachineView {
     /// The daemon keeps the goal, rules and decisions that a project's threads share.
     #[serde(default)]
     pub supports_project_context: bool,
+    /// The daemon lists its folders and registers one of them.
+    #[serde(default)]
+    pub supports_project_folders: bool,
+    #[serde(default)]
+    pub supports_project_clone: bool,
+    /// Directories its agents used lately that are not registered, as the daemon sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discovered: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_cap: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -200,6 +208,9 @@ pub struct ThreadProjectView {
     pub project_context: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<ThreadResultView>,
+    /// Its machine reported work in its directory that is not pushed anywhere.
+    #[serde(default)]
+    pub local_changes: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -489,9 +489,95 @@ describe("what a device shows after a restart", () => {
     expect(session.thread(h.thread)?.summary.location.workspaceMode).toBe("main");
     h.publish({ item: "u1", kind: "user_message", ts: Date.now(), status: "completed", data: { text: "  你好  " } });
     h.publish({ item: "u2", kind: "user_message", ts: Date.now(), status: "completed", data: { text: "第二条" } });
-    h.publish({ item: "itm_workspace", kind: "workspace", ts: Date.now(), status: "completed", data: { id: h.thread, owner: h.machine.device, branch: `bosun/${h.thread}`, baseCommit: "a".repeat(40), pinned: false, state: "active", cleanAt: null } });
+    const workspace = (extra: Wire = {}) => h.publish({
+      item: "itm_workspace",
+      kind: "workspace",
+      data: { id: h.thread, owner: h.machine.device, branch: `bosun/${h.thread}`, baseCommit: "a".repeat(40), pinned: false, state: "active", cleanAt: null, ...extra },
+    });
+    workspace();
     await until(() => session.thread(h.thread)?.summary.location.workspaceMode === "worktree");
     expect(session.thread(h.thread)?.summary.title).toBe("你好");
+    expect(session.thread(h.thread)?.summary.localChanges).toBeUndefined();
+    workspace({ dirty: false, unpushed: 2 });
+    await until(() => session.thread(h.thread)?.summary.localChanges === true);
+    workspace({ dirty: false, unpushed: 0 });
+    await until(() => session.thread(h.thread)?.summary.localChanges === false);
+  });
+
+  test("a message for an offline machine waits, also over a restart, until the machine answers", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => session.thread(h.thread) !== undefined);
+    const commands: Wire[] = [];
+    h.onCommand((envelope, socket) => {
+      commands.push(envelope);
+      socket.push({ v: 0, t: "queued", id: envelope.id });
+    });
+    h.broadcast({ v: 0, t: "presence", device: h.machine.device, online: false });
+    await session.sendMessage(h.thread, "第一条");
+    await session.sendMessage(h.thread, "第二条");
+    expect(session.waitingMessages(h.thread).map(w => w.text)).toEqual(["第一条", "第二条"]);
+    await settle();
+    session.close();
+
+    const restarted = await h.connect(h.phone, store);
+    await until(() => restarted.thread(h.thread) !== undefined);
+    expect(restarted.waitingMessages(h.thread)).toHaveLength(2);
+    h.reply(commands[0]!);
+    h.reply(commands[1]!, { outcome: "rejected", reason: "closed" });
+    await until(() => restarted.waitingMessages(h.thread)[0]?.failed === true);
+    const [refused, ...others] = restarted.waitingMessages(h.thread);
+    expect([refused?.text, others.length]).toEqual(["第二条", 0]);
+    await restarted.dismissWaitingMessage(h.thread, refused!.id);
+    expect(restarted.waitingMessages(h.thread)).toEqual([]);
+  });
+
+  test("directory commands carry handles and an expiry, and are not sent again after a reconnect", async () => {
+    const h = await createAccountHarness();
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store, { commandAckTimeoutMs: 60 });
+    await until(() => session.connection() === "connected");
+    await settle();
+    const machine = h.machine.device;
+    const page = { folder: "A".repeat(24), names: ["work"], more: false, canAdd: false };
+    const bodies: Wire[] = [];
+    let reply: Wire = { projectFolders: page };
+    h.onCommand(envelope => {
+      const { ckpt: _, expiresAt, ...body } = h.openBody(envelope);
+      if (expiresAt !== undefined) expect(Math.abs((expiresAt as number) - Date.now() - 30_000)).toBeLessThan(5_000);
+      bodies.push({ ...body, expires: expiresAt !== undefined });
+      // A clone is answered later than any other command is waited for.
+      if (body.op === "project_clone") setTimeout(() => h.reply(envelope, reply), 120);
+      else h.reply(envelope, reply);
+    });
+    expect(await session.browseFolders(machine)).toEqual(page);
+    await session.browseFolders(machine, { folder: page.folder, child: 0 });
+    reply = { projectFolders: { ...page, names: ["../etc"] } };
+    await expect(session.browseFolders(machine, { folder: page.folder, next: true })).rejects.toMatchObject({ code: "invalid" });
+    reply = { project: "prj_1" };
+    expect(await session.addFolder(machine, page.folder)).toBe("prj_1");
+    expect(await session.cloneProject(machine, { folder: page.folder, remote: "https://github.com/a/b.git", name: "b" })).toBe("prj_1");
+    // An already registered directory is refused, and the refusal names its project.
+    reply = { outcome: "rejected", reason: "duplicate", project: "prj_2" };
+    expect(await session.addDiscovered(machine, "cand_x")).toBe("prj_2");
+    reply = { outcome: "rejected", reason: "unknown_candidate" };
+    await expect(session.addFolder(machine, page.folder)).rejects.toMatchObject({ code: "unknown_candidate" });
+    expect(bodies.slice(0, 6)).toEqual([
+      { op: "project_folders", expires: true },
+      { op: "project_folders", folder: page.folder, child: 0, expires: true },
+      { op: "project_folders", folder: page.folder, next: true, expires: true },
+      { op: "project_folder_add", folder: page.folder, expires: true },
+      { op: "project_clone", folder: page.folder, remote: "https://github.com/a/b.git", name: "b", expires: true },
+      { op: "project_add", candidate: "cand_x", expires: false },
+    ]);
+
+    h.onCommand(null);
+    const lost = session.addFolder(machine, page.folder).catch((err: { code: string }) => err.code);
+    await settle();
+    expect(await store.pendingCommands()).toEqual([]);
+    expect(await lost).toBe("timeout");
   });
 
   test("a queued message sits where it was sent, in the same order on every device", async () => {

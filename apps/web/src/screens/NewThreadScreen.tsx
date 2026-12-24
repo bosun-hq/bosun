@@ -2,6 +2,10 @@ import React, { useMemo, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop } from "lucide-react";
 import {
   buildModelChoice,
+  defaultMachine,
+  isMachineOffline,
+  lastMachineOf,
+  projectRemote,
   runtimeCatalogs,
   type BosunDataSource,
   type ModelChoice,
@@ -11,6 +15,7 @@ import {
   type ThreadId,
   type WorkspaceMode,
 } from "@bosun/client-core";
+import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
@@ -65,29 +70,41 @@ export function NewThreadScreen({
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
 }) {
-  const machines = useMemo(() => {
-    const all = source.machines();
-    const members = (project ?? home)?.members ?? [];
-    // A project without a directory runs anywhere.
-    if (members.length === 0) return all;
-    return all.flatMap(m => {
-      const own = m.projects.filter(p => members.some(x => x.machineId === m.id && x.projectId === p.id));
-      return own.length > 0 ? [{ ...m, projects: own }] : [];
-    });
-  }, [source, source.machines(), project, home]);
+  const members = useMemo(() => (project ?? home)?.members ?? [], [project, home]);
+  const allMachines = source.machines();
+  const machines = useMemo(
+    () =>
+      // A project without a directory runs anywhere.
+      members.length === 0
+        ? allMachines
+        : allMachines.map(m => ({
+            ...m,
+            projects: m.projects.filter(p => members.some(x => x.machineId === m.id && x.projectId === p.id)),
+          })),
+    [allMachines, members],
+  );
+  const chatId = (project ?? home)?.chat?.id;
+  const lastUsed = useMemo(() => {
+    const threads = source.threads();
+    const own = new Set(
+      threads
+        .filter(
+          t =>
+            (chatId && (t.id === chatId || t.homeThreadId === chatId)) ||
+            members.some(x => x.machineId === t.location.machineId && x.projectId === t.location.projectId),
+        )
+        .map(t => t.id),
+    );
+    return lastMachineOf(threads, id => own.has(id));
+  }, [source, source.threads(), chatId, members]);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const activeMachine = useMemo(() => {
     if (selectedMachineId) {
       const explicit = machines.find(m => m.id === selectedMachineId);
       if (explicit) return explicit;
     }
-    return (
-      machines.find(m => m.isLocal && m.online) ??
-      machines.find(m => m.isLocal) ??
-      machines[0] ??
-      null
-    );
-  }, [machines, selectedMachineId]);
+    return defaultMachine(members, machines, lastUsed) ?? null;
+  }, [machines, members, lastUsed, selectedMachineId]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
     project ? "main" : home && home.members.length === 0 ? "scratch" : "worktree",
@@ -105,6 +122,7 @@ export function NewThreadScreen({
 
   const [machineSheetOpen, setMachineSheetOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
 
   const connection = source.connection();
   const hasMachines = machines.length > 0 && activeMachine !== null;
@@ -120,7 +138,10 @@ export function NewThreadScreen({
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
   const inProject = Boolean(home?.chat && activeMachine?.supportsProjectContext);
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported);
+  const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline);
+  const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && workspaceMode !== "scratch");
+  const remote = projectRemote(members, allMachines);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
   const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
@@ -159,6 +180,33 @@ export function NewThreadScreen({
       ? `要在 ${home?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
 
+  const canAdd = Boolean(
+    activeMachine?.online &&
+      connection === "connected" &&
+      (missingRepository ? remote && canCloneOn(source, activeMachine) : !hasProjects && workspaceMode !== "scratch" && canAddRepository(source)),
+  );
+  const machineNote = !activeMachine
+    ? null
+    : machineOffline
+      ? `${activeMachine.name} 离线，上线后才能开始。也可以换一台机器。`
+      : missingRepository
+        ? remote
+          ? canAdd
+            ? `${activeMachine.name} 上还没有这个仓库。`
+            : `${activeMachine.name} 上还没有这个仓库，请换一台机器。`
+          : `这个目录没有远程地址，只在 ${allMachines.find(m => m.id === members[0]?.machineId)?.name ?? "另一台机器"} 上。`
+        : null;
+  const machineHint = (machineNote || canAdd) && (
+    <div className="bosun-new-thread__machine-note" data-testid="new-thread-machine-note">
+      {machineNote && <span role="status">{machineNote}</span>}
+      {canAdd && (
+        <button type="button" className="btn btn--secondary btn--sm" data-testid="new-thread-add-repository" onClick={() => setAdding(true)}>
+          {missingRepository ? "克隆到这台机器" : "添加仓库"}
+        </button>
+      )}
+    </div>
+  );
+
   const contextNote = chatUnsupported
     ? `${activeMachine!.name} 上的 Bosun 版本还不支持项目对话，升级后才能发送。`
     : inProject
@@ -185,7 +233,7 @@ export function NewThreadScreen({
           choices={machines.map(m => ({
             id: m.id,
             label: m.name,
-            subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.online ? "在线" : "离线"}`,
+            subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.online ? "在线" : "离线"}${members.length > 0 && m.projects.length === 0 ? " · 没有这个仓库" : ""}`,
           }))}
           onSelect={id => {
             setSelectedMachineId(id);
@@ -208,6 +256,20 @@ export function NewThreadScreen({
           }))}
           onSelect={id => setProjectId(id)}
           onClose={() => setProjectSheetOpen(false)}
+        />
+      )}
+
+      {adding && activeMachine && (
+        <AddRepositoryDialog
+          source={source}
+          machineId={activeMachine.id}
+          {...(missingRepository && remote ? { repository: remote } : {})}
+          onClose={() => setAdding(false)}
+          onAdded={(machineId, id) => {
+            setSelectedMachineId(machineId);
+            setProjectId(id);
+            setAdding(false);
+          }}
         />
       )}
     </>
@@ -330,7 +392,7 @@ export function NewThreadScreen({
                       >
                         <span>{workspaceMode === "scratch" ? "临时对话" : "使用临时对话"}</span>
                       </button>
-                      {workspaceMode !== "scratch" && (
+                      {workspaceMode !== "scratch" && !missingRepository && (
                         <span
                           data-testid="new-thread-no-projects-hint"
                           className="bosun-new-thread-desktop__hint"
@@ -365,6 +427,8 @@ export function NewThreadScreen({
                 </button>
               )}
             </div>
+
+            {machineHint}
 
             {isNativeProfileRuntime && (
               <div
@@ -508,6 +572,8 @@ export function NewThreadScreen({
             )}
           </div>
 
+          {machineHint}
+
           {!project && hasMachines && hasProjects && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <span style={{ fontSize: 12.5, color: "var(--description)", fontWeight: 500 }}>工作区模式</span>
@@ -523,7 +589,7 @@ export function NewThreadScreen({
             </div>
           )}
 
-          {hasMachines && !hasProjects && workspaceMode !== "scratch" && (
+          {hasMachines && !hasProjects && !missingRepository && workspaceMode !== "scratch" && (
             <span
               data-testid="new-thread-no-projects-hint"
               style={{ fontSize: 12.5, color: "var(--description)" }}

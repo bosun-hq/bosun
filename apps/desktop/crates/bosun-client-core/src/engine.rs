@@ -232,6 +232,11 @@ pub enum ClientAction {
         thread_id: String,
         context: Value,
     },
+    /// Looks at, registers or clones a directory on a machine.
+    Directory {
+        machine_id: String,
+        action: DirectoryAction,
+    },
     DecideApproval {
         thread_id: String,
         request_id: String,
@@ -487,6 +492,10 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
                 .finish(),
+            Self::Directory { machine_id, .. } => f
+                .debug_struct("Directory")
+                .field("machine_id", machine_id)
+                .finish(),
             Self::DecideApproval {
                 thread_id,
                 request_id,
@@ -740,11 +749,41 @@ pub enum LocalMachineReconcileOutcome {
     Skipped,
 }
 
+/// A machine names its folders by handles, so no path leaves this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryAction {
+    /// The home folder without a `folder`. With one, its `child` or its next page.
+    Browse {
+        folder: Option<String>,
+        child: Option<u32>,
+    },
+    Register {
+        folder: String,
+    },
+    RegisterDiscovered {
+        candidate: String,
+    },
+    Clone {
+        folder: String,
+        remote: String,
+        name: String,
+    },
+}
+
+/// Folder commands must reach the machine within a minute. This leaves room for a clock that is off.
+const DIRECTORY_COMMAND_TTL_MS: i64 = 30_000;
+const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The machine answers a clone when it is done, which takes minutes for a large repository.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// One page of folders, as the machine sent it.
+    Folders(Value),
+    ProjectRegistered { project_id: String },
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     ArtifactOpened(ArtifactSessionInfo),
@@ -3421,6 +3460,10 @@ impl ClientEngine {
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
+            }
+
+            ClientAction::Directory { machine_id, action } => {
+                self.directory_command(&machine_id, action).await
             }
 
             ClientAction::DecideApproval {
@@ -6917,11 +6960,88 @@ impl ClientEngine {
             .await
     }
 
+    /// Never kept for a later retry: it acts on what the user sees right now.
+    async fn directory_command(
+        &self,
+        machine_id: &str,
+        action: DirectoryAction,
+    ) -> Result<ActionOutcome, EngineError> {
+        if self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let expires_at = now_ms() + DIRECTORY_COMMAND_TTL_MS;
+        let timeout = match action {
+            DirectoryAction::Clone { .. } => CLONE_TIMEOUT,
+            _ => COMMAND_ACK_TIMEOUT,
+        };
+        let payload = match action {
+            DirectoryAction::Browse { folder, child } => {
+                let mut payload = json!({ "op": "project_folders", "expiresAt": expires_at });
+                if let Some(folder) = folder {
+                    payload["folder"] = json!(folder);
+                    match child {
+                        Some(child) => payload["child"] = json!(child),
+                        None => payload["next"] = json!(true),
+                    }
+                }
+                let (_, body) = self
+                    .send_live_command_within(machine_id, &payload, false, timeout)
+                    .await?;
+                let page = body.get("projectFolders").cloned();
+                return page.map(ActionOutcome::Folders).ok_or_else(|| {
+                    EngineError::CommandRejected("daemon ACK missing projectFolders".into())
+                });
+            }
+            DirectoryAction::Register { folder } => {
+                json!({ "op": "project_folder_add", "folder": folder, "expiresAt": expires_at })
+            }
+            DirectoryAction::RegisterDiscovered { candidate } => {
+                json!({ "op": "project_add", "candidate": candidate })
+            }
+            DirectoryAction::Clone {
+                folder,
+                remote,
+                name,
+            } => json!({
+                "op": "project_clone",
+                "folder": folder,
+                "remote": remote,
+                "name": name,
+                "expiresAt": expires_at,
+            }),
+        };
+        let (_, body) = self
+            .send_live_command_within(machine_id, &payload, false, timeout)
+            .await?;
+        let project_id = body.get("project").and_then(Value::as_str);
+        project_id
+            .map(|id| ActionOutcome::ProjectRegistered {
+                project_id: id.to_owned(),
+            })
+            .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
         payload: &Value,
         persist_outbox: bool,
+    ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_within(
+            target_machine_id,
+            payload,
+            persist_outbox,
+            COMMAND_ACK_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send_live_command_within(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
@@ -7006,7 +7126,7 @@ impl ClientEngine {
             return Err(EngineError::Relay(err));
         }
 
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
             Ok(Ok(Err(failure))) => {
                 cleanup_failed(&cmd_id);
@@ -7524,7 +7644,13 @@ impl ClientEngine {
                                 }
                                 if let Some(pending) = d.pending_cmd_acks.remove(reply_to) {
                                     let outcome = body.get("outcome").and_then(Value::as_str);
+                                    // A directory that is already registered comes back as a
+                                    // rejection that names its project.
+                                    let registered = body.get("reason").and_then(Value::as_str)
+                                        == Some("duplicate")
+                                        && body.get("project").is_some_and(Value::is_string);
                                     let result = match outcome {
+                                        _ if registered => Ok(body),
                                         Some("accepted") => Ok(body),
                                         Some("indeterminate") => Err(CommandFailure::Unknown),
                                         _ => Err(CommandFailure::Rejected(
@@ -8401,6 +8527,11 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_project_chat: inventory.get("projectChat").and_then(Value::as_bool) == Some(true),
         supports_project_context: inventory.get("projectContext").and_then(Value::as_bool)
             == Some(true),
+        supports_project_folders: inventory.get("projectFolders").and_then(Value::as_bool)
+            == Some(true),
+        supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
+            == Some(true),
+        discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
         workspace_cleanup: inventory
@@ -10249,11 +10380,22 @@ fn apply_verified_record_body(
             }
         }
         "workspace" | "workspace_attachment" => {
-            if let Some(detail) = d.thread_details.get_mut(thread_id) {
-                detail.summary.workspace_mode = WorkspaceMode::Worktree;
-            }
-            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+            // Absent when the machine does not say whether this work exists anywhere else.
+            let changed = |key: &str| {
+                data.get(key)
+                    .map(|v| v.as_bool().unwrap_or(false) || v.as_u64().is_some_and(|n| n > 0))
+            };
+            let local_changes = match (changed("dirty"), changed("unpushed")) {
+                (None, None) => None,
+                (dirty, unpushed) => Some(dirty == Some(true) || unpushed == Some(true)),
+            };
+            let detail = d.thread_details.get_mut(thread_id).map(|t| &mut t.summary);
+            let listed = d.state.threads.iter_mut().find(|t| t.id == thread_id);
+            for sum in detail.into_iter().chain(listed) {
                 sum.workspace_mode = WorkspaceMode::Worktree;
+                if let Some(local_changes) = local_changes {
+                    sum.project.local_changes = local_changes;
+                }
             }
         }
         "plan_review" => {

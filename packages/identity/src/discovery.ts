@@ -39,6 +39,8 @@ export interface Inventory {
   workspaceAttach?: true;
   projectRemoval?: true;
   projectFolders?: true;
+  /** The machine can clone a repository into a folder it listed (`project_clone`). */
+  projectClone?: true;
   prCheckoutRefusalDetails?: true;
   sendNotAfter?: true;
   threadDeletion?: true;
@@ -191,6 +193,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     else delete inventory.taskProfilePolicy;
   }
   if (author.role !== "machine" || inventory.projectFolders !== true) delete inventory.projectFolders;
+  if (author.role !== "machine" || inventory.projectClone !== true) delete inventory.projectClone;
   if (author.role !== "machine" || inventory.projectRemoval !== true) delete inventory.projectRemoval;
   if (author.role !== "machine" || inventory.prCheckoutRefusalDetails !== true) delete inventory.prCheckoutRefusalDetails;
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;

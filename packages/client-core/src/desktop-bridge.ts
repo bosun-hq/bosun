@@ -1,12 +1,20 @@
 import {
   LIMIT_WINDOWS,
+  readDiscoveredProjects,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
   type RuntimeQuotaWindow,
   type RuntimeSummary,
 } from "@bosun/identity";
-import { b64u, ProtocolError, WORKSPACE_CLEANUP_DELAYS } from "@bosun/protocol";
+import {
+  b64u,
+  ProtocolError,
+  readProjectFolders,
+  WORKSPACE_CLEANUP_DELAYS,
+  type FolderNavigation,
+  type ProjectFolders,
+} from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -26,6 +34,7 @@ import type {
   ApprovalReceipt,
   AttentionItem,
   BosunDataSource,
+  CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
@@ -58,6 +67,7 @@ import type {
   UsageRange,
   UsageSnapshot,
   WaitingKind,
+  WaitingMessage,
   WorkspaceCleanupAfter,
   WorkspaceMode,
 } from "./types.ts";
@@ -187,6 +197,9 @@ interface RustMachineView {
   permissionCap?: string | null;
   supportsProjectChat?: boolean;
   supportsProjectContext?: boolean;
+  supportsProjectFolders?: boolean;
+  supportsProjectClone?: boolean;
+  discovered?: unknown;
   usage?: unknown;
   workspaceCleanup?: string | null;
   runtimes: RustRuntimeStatus[];
@@ -227,6 +240,7 @@ interface RustThreadSummary {
   role?: string;
   createdAtMs?: number;
   homeThreadId?: string;
+  localChanges?: boolean;
   projectContext?: unknown;
   result?: { summary: string; ts: number };
 }
@@ -848,6 +862,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
       const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
       const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      const discovered = readDiscoveredProjects(m.discovered) ?? [];
       const workspaceCleanup = WORKSPACE_CLEANUP_DELAYS.find(delay => delay === m.workspaceCleanup);
       return {
         id: m.id,
@@ -867,6 +882,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
+        ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
+        ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
@@ -985,6 +1003,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
+      ...(t.localChanges ? { localChanges: true } : {}),
       ...(projectContext ? { projectContext } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
@@ -1779,15 +1798,43 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   readonly sendsFiles = true;
 
+  /** Messages sent while their machine was offline. They leave once the thread shows them. */
+  private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    const own = this.waiting.filter(w => w.threadId === threadId);
+    if (own.length === 0) return own;
+    const items = this.thread(threadId)?.items ?? [];
+    return own.filter(w => !items.some(i => i.kind === "user" && i.ts >= w.sentAt && i.md === w.text));
+  }
+
+  async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
+    this.waiting = this.waiting.filter(w => w.id !== id);
+    this.emit({ type: "thread", threadId });
+  }
+
+  private machineIsOffline(threadId: ThreadId): boolean {
+    const machineId = this.snapshot?.state.threads?.find(t => t.id === threadId)?.machineId;
+    const machine = this.snapshot?.state.machines?.find(m => m.id === machineId);
+    return Boolean(machine && !machine.online && !machine.presenceUnknown);
+  }
+
   private async deliver(
     kind: "sendMessage" | "steer" | "queueMessage",
     threadId: ThreadId,
     text: string,
     attachments: BridgeAttachmentPayload[],
   ): Promise<void> {
+    const sentAt = Date.now();
     try {
       await this.dispatchAction({ kind, threadId, text, attachments });
     } catch (err) {
+      // The relay keeps the message until its machine is back.
+      if (err instanceof ProtocolError && err.code === "delivery_unknown" && this.machineIsOffline(threadId)) {
+        this.waiting.push({ id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt });
+        this.emit({ type: "thread", threadId });
+        return;
+      }
       if (err instanceof ProtocolError && err.code === "stale_run") {
         throw new ProtocolError("stale_run", "当前没有正在运行的回复，请直接发送或加入队列。");
       }
@@ -1954,6 +2001,29 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     // Files are sealed for one thread, so they go with its first message once it exists.
     if (files.length) await this.deliver("sendMessage", threadId, input.text, files);
     return threadId;
+  }
+
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    const outcome = await this.dispatchAction({ kind: "browseFolders", machineId, ...navigation });
+    const page = readProjectFolders(outcome.projectFolders);
+    if (!page) throw new ProtocolError("invalid", "机器返回的文件夹列表无法识别");
+    return page;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
+    return String(outcome.projectId);
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addDiscovered", machineId, candidate });
+    return String(outcome.projectId);
+  }
+
+  async cloneProject(machineId: MachineId, input: CloneProjectInput): Promise<string> {
+    const { folder, remote, name } = input;
+    const outcome = await this.dispatchAction({ kind: "cloneProject", machineId, folder, remote, name });
+    return String(outcome.projectId);
   }
 
   async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {

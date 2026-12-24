@@ -3,6 +3,7 @@ import { GitMerge, GitPullRequest } from "lucide-react";
 import {
   buildWorkTasks,
   formatRelativeTime,
+  isMachineOffline,
   PULL_REQUEST_STATE_LABEL,
   pullRequestsOpenedIn,
   workTaskInput,
@@ -70,6 +71,12 @@ export function TaskRow({
     if (subtask && onOpenSubtask) onOpenSubtask(subtask.parentThreadId, subtask);
     else if (subtask?.childThreadId) onOpenThread(task.threadId);
   };
+  const machine = source.machines().find(m => m.id === task.machineId);
+  const offline = isMachineOffline(machine, source.connection() === "connected") && [
+    "机器离线",
+    machine?.lastSeenAt ? `最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : null,
+    source.threads().find(t => t.id === task.threadId)?.localChanges ? "改动还在那台机器上" : null,
+  ].filter(Boolean).join(" · ");
   const meta = [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
     .filter(Boolean)
     .join(" · ");
@@ -90,6 +97,11 @@ export function TaskRow({
           {task.latest && (
             <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
               {task.latest}
+            </span>
+          )}
+          {offline && (
+            <span data-testid={`task-offline:${task.id}`} className="bosun-task-row__meta">
+              {offline}
             </span>
           )}
           <span className="bosun-task-row__meta-line">
