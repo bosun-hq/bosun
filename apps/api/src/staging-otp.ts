@@ -1,4 +1,5 @@
 import { isStagingAccountOrigin } from "@bosun/identity";
+import { envSetting } from "./config-env.ts";
 
 export const stagingOtp = "121212";
 export const stagingDeletionFixtureEmail = "test3@bosun.test";
@@ -70,9 +71,9 @@ const production = /(?:^|[.-])(?:prod|production)(?:[.-]|$)/i;
 export { isStagingAccountOrigin, stagingAccountEndpoint } from "@bosun/identity";
 
 export function configureStagingOtp(env: Record<string, string | undefined>, warn = console.warn): boolean {
-  const enabled = env.BOSUN_ACCOUNT_FIXED_OTP;
+  const enabled = envSetting(env, "BOSUN_API_FIXED_OTP", "BOSUN_ACCOUNT_FIXED_OTP");
   if (enabled === undefined || enabled === "0") return false;
-  if (enabled !== "1") throw new Error("BOSUN_ACCOUNT_FIXED_OTP must be 0 or 1");
+  if (enabled !== "1") throw new Error("BOSUN_API_FIXED_OTP (or BOSUN_ACCOUNT_FIXED_OTP) must be 0 or 1");
 
   // Only the app's own deployment name decides; hosting platform environment labels do not.
   const deployment = env.BOSUN_DEPLOYMENT_ENV;
@@ -80,12 +81,12 @@ export function configureStagingOtp(env: Record<string, string | undefined>, war
   if (deployment !== "staging" && deployment !== "preview") {
     throw new Error("Fixed email OTP requires BOSUN_DEPLOYMENT_ENV=staging or preview");
   }
-  const origin = env.BOSUN_ACCOUNT_ORIGIN;
+  const origin = envSetting(env, "BOSUN_API_ORIGIN", "BOSUN_ACCOUNT_ORIGIN");
   if (!isStagingAccountOrigin(origin)) {
     throw new Error("Fixed email OTP requires a matching staging account origin");
   }
   const live = env.BOSUN_LIVE_RELAY_ORIGIN;
-  if (env.BOSUN_ACCOUNT_RELAY_TRANSPORT === "1") {
+  if (envSetting(env, "BOSUN_API_RELAY_TRANSPORT", "BOSUN_ACCOUNT_RELAY_TRANSPORT") === "1") {
     const relay = live && URL.parse(live);
     const account = origin && URL.parse(origin);
     if (!account || account.protocol !== "https:" || !relay || relay.origin !== live ||

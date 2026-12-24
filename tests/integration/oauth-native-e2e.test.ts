@@ -1,5 +1,5 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop.ts";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay.ts";
 import type { DataSource } from "../../apps/client/src/data/source.ts";

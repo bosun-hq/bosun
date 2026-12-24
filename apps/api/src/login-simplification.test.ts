@@ -61,9 +61,12 @@ describe("account service login simplification", () => {
     const relay = startRelay({
       dbPath: ":memory:",
       accountAuth: auth.options,
-      pushGateway: async (delivery) => {
-        deliveries.push(delivery);
-        return "accepted";
+      push: {
+        capabilities: { apns: true, fcm: false, web: false },
+        deliver: async (delivery) => {
+          deliveries.push(delivery);
+          return "accepted";
+        },
       },
     });
     try {
@@ -341,7 +344,10 @@ describe("account service login simplification", () => {
     const relay = startRelay({
       dbPath: ":memory:",
       accountAuth: auth.options,
-      pushGateway: async (delivery) => { deliveries.push(delivery); return "accepted"; },
+      push: {
+        capabilities: { apns: true, fcm: false, web: false },
+        deliver: async (delivery) => { deliveries.push(delivery); return "accepted"; },
+      },
     });
     try {
       await relay.ready;

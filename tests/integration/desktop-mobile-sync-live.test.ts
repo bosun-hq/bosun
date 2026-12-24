@@ -36,8 +36,8 @@ import {
   WebLiveSession,
   type FetchLike,
 } from "../../packages/client-core/src/index.ts";
-import { sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const PROBE_BIN = resolve(REPO_ROOT, "apps/desktop/target/debug/examples/desktop_sync_probe");
@@ -86,7 +86,7 @@ async function openDeviceWs(wsUrl: string, account: string, device: ReturnType<t
 }
 
 /**
- * Transparent WebSocket wire-tap proxy forwarding 1:1 to the real `apps/account` relay so tests
+ * Transparent WebSocket wire-tap proxy forwarding 1:1 to the real `apps/api` relay so tests
  * can assert exact wire cursors sent by independent OS processes (incremental resume proof)
  * and inject a deterministic mid-pagination socket drop.
  */

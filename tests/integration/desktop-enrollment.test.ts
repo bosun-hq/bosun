@@ -34,9 +34,9 @@ import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop";
 import { verifiedList } from "../../apps/client/src/enrollment/joined-device";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
 import { ClientIdentity, relayRevocationSlot } from "../../apps/client/src/identity";
-import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture";
-import { initializeRecoveryCheckpointLedger } from "../../apps/account/src/recovery-checkpoints";
-import { startRelay } from "../../apps/account/src/server";
+import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture";
+import { initializeRecoveryCheckpointLedger } from "../../apps/api/src/recovery-checkpoints";
+import { startRelay } from "../../apps/api/src/server";
 import { accountLoginMethodsPort } from "../../apps/client/src/enrollment/login-methods-port";
 import { hostAccount } from "../../apps/client/src/ui/settings/account-host";
 import { testFrameReplayStore } from "../../packages/identity/src/frame-replay.fixture";
@@ -84,7 +84,12 @@ function fixture(realOrigin = false, prepareSignOut?: () => Promise<void>, optio
   // listener can own the same numeric port as Bun's default bind and receive the OTP POST.
   const relay = startRelay({ hostname: "127.0.0.1", dbPath: ":memory:", accountAuth: auth.options,
     pageSize: 1, now: () => Date.now() + clockOffset, ...(port !== undefined && { port }),
-    ...(options.push && { pushGateway: async () => "accepted" as const, pushFcm: true }),
+    ...(options.push && {
+      push: {
+        capabilities: { apns: true, fcm: true, web: false },
+        deliver: async () => "accepted" as const,
+      },
+    }),
     ...(recoveryDir && { recoveryCheckpointPath: join(recoveryDir, "independent-checkpoint") }) });
   const endpoint = `ws://127.0.0.1:${relay.port}/ws`;
   const cleanup = new Set<() => void>();

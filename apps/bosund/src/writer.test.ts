@@ -6,7 +6,7 @@ import { mkdtempSync, rmSync } from "node:fs"; // no Bun-native temp dir helper
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { envelopeBytes, MAX_ENVELOPE_BYTES, openRecord, type RecordBody } from "@bosun/protocol";
-import { startRelay } from "../../account/src/server.ts";
+import { startRelay } from "../../api/src/server.ts";
 import { SqliteEventLog } from "./eventlog.ts";
 import { createDevice } from "@bosun/identity";
 import type { IdentityProvider } from "./identity.ts";

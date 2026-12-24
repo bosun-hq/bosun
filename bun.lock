@@ -18,8 +18,8 @@
         "typescript": "6.0.3",
       },
     },
-    "apps/account": {
-      "name": "@bosun/account",
+    "apps/api": {
+      "name": "@bosun/api",
       "version": "0.1.0",
       "dependencies": {
         "@better-auth/drizzle-adapter": "1.7.28",
@@ -60,10 +60,6 @@
       "devDependencies": {
         "@types/ws-node": "npm:@types/ws@8.18.2",
       },
-    },
-    "apps/push": {
-      "name": "@bosun/push",
-      "version": "0.1.0",
     },
     "apps/relay": {
       "name": "@bosun/relay",
@@ -230,7 +226,7 @@
 
     "@better-upload/server": ["@better-upload/server@3.0.20", "", { "dependencies": { "aws4fetch": "^1.0.20", "fast-xml-parser": "^5.7.2", "zod": "^4.3.6" } }, "sha512-KzHfOZjlyaCNcS/NB3PKfZBOuHMCO64ikLyMiv5u2+8ztzUrmavl59HwLnbg3AIB6oWi3+8tl+OfRQ7iGoIKSg=="],
 
-    "@bosun/account": ["@bosun/account@workspace:apps/account"],
+    "@bosun/api": ["@bosun/api@workspace:apps/api"],
 
     "@bosun/bosund": ["@bosun/bosund@workspace:apps/bosund"],
 
@@ -241,8 +237,6 @@
     "@bosun/identity": ["@bosun/identity@workspace:packages/identity"],
 
     "@bosun/protocol": ["@bosun/protocol@workspace:packages/protocol"],
-
-    "@bosun/push": ["@bosun/push@workspace:apps/push"],
 
     "@bosun/relay": ["@bosun/relay@workspace:apps/relay"],
 

@@ -28,9 +28,9 @@ import {
   WebLiveSession,
 } from "../../packages/client-core/src/index.ts";
 import { generateKeyPairSync } from "node:crypto";
-import { sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
-import { createVapidAuthorization, encryptWebPushPayload, parseVapidPrivateKey } from "../../apps/push/src/webpush.ts";
+import { sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
+import { createVapidAuthorization, encryptWebPushPayload, parseVapidPrivateKey } from "../../apps/api/src/push/webpush.ts";
 
 async function waitUntil(predicate: () => boolean, timeoutMs = 1_500, label = "condition"): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -83,28 +83,29 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
       dbPath: ":memory:",
       accountAuth: auth.options,
       webOrigins: [webOrigin],
-      pushWeb: true,
-      webPushPublicKey: vapid.publicKey,
-      pushGateway: async delivery => {
-        deliveredWebPushes.push(delivery);
-        expect(delivery.provider).toBe("web");
-        if (delivery.provider === "web") {
-          const encrypted = encryptWebPushPayload({
-            uaPublic: delivery.p256dh,
-            authSecret: delivery.auth,
-            plaintext: JSON.stringify({ v: 0, kind: delivery.kind, title: "Bosun", body: "A task needs your approval" }),
-          });
-          const authHeader = createVapidAuthorization({
-            audience: new URL(delivery.endpoint).origin,
-            subject: "mailto:ops@bosun.test",
-            privateKey: vapid.key,
-            publicKey: vapid.publicKey,
-            nowSeconds: Math.floor(Date.now() / 1000),
-          });
-          expect(encrypted.byteLength).toBeGreaterThan(86);
-          expect(authHeader.startsWith("vapid t=")).toBe(true);
-        }
-        return "accepted";
+      push: {
+        capabilities: { apns: false, fcm: false, web: true, webPushPublicKey: vapid.publicKey },
+        deliver: async delivery => {
+          deliveredWebPushes.push(delivery);
+          expect(delivery.provider).toBe("web");
+          if (delivery.provider === "web") {
+            const encrypted = encryptWebPushPayload({
+              uaPublic: delivery.p256dh,
+              authSecret: delivery.auth,
+              plaintext: JSON.stringify({ v: 0, kind: delivery.kind, title: "Bosun", body: "A task needs your approval" }),
+            });
+            const authHeader = createVapidAuthorization({
+              audience: new URL(delivery.endpoint).origin,
+              subject: "mailto:ops@bosun.test",
+              privateKey: vapid.key,
+              publicKey: vapid.publicKey,
+              nowSeconds: Math.floor(Date.now() / 1000),
+            });
+            expect(encrypted.byteLength).toBeGreaterThan(86);
+            expect(authHeader.startsWith("vapid t=")).toBe(true);
+          }
+          return "accepted";
+        },
       },
     });
 

@@ -11,8 +11,8 @@ import type { ProjectionStore } from "../../apps/client/src/data/record-projecti
 import type { JoinNotice } from "../../apps/client/src/enrollment/adapter";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
-import { testAccountAuth } from "../../apps/account/src/access-fixture";
-import { startRelay } from "../../apps/account/src/server";
+import { testAccountAuth } from "../../apps/api/src/access-fixture";
+import { startRelay } from "../../apps/api/src/server";
 import type { ClientIdentity } from "../../apps/client/src/identity";
 import { testFrameReplayStore } from "../../packages/identity/src/frame-replay.fixture";
 

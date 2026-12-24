@@ -7,14 +7,19 @@ import {
 } from "@bosun/identity";
 import { b64u, fromB64u } from "@bosun/protocol";
 import { InProcessActorHost } from "./actor.ts";
-import { packRows, RelayPush, type PushGateway } from "./push.ts";
+import { packRows, RelayPush, type PushDeliveryResult, type PushService } from "./push.ts";
 import { Store } from "./store.ts";
 
 const stores: Store[] = [];
 afterEach(() => { for (const store of stores.splice(0)) store.close(); });
 const activityKey = b64u(x25519PublicKey(new Uint8Array(32).fill(17)));
 
-async function fixture(gateway: PushGateway, fcm = false, web = false) {
+async function fixture(
+  deliver: (delivery: PushDelivery) => Promise<PushDeliveryResult>,
+  fcm = false,
+  web = false,
+  apns = true,
+) {
   const { keys } = createAccount();
   const phone = createDevice("client");
   const list = new DeviceList(keys.account);
@@ -32,9 +37,13 @@ async function fixture(gateway: PushGateway, fcm = false, web = false) {
   const clock = { now: 100_000 };
   const state = { enabled: true, list };
   const inFlight = new Set<Promise<void>>();
-  const push = new RelayPush(store, gateway, () => clock.now, (account, fn) => actor.run(account, () => fn(state)), work => {
+  const service: PushService = {
+    capabilities: { apns, fcm, web },
+    deliver,
+  };
+  const push = new RelayPush(store, service, () => clock.now, (account, fn) => actor.run(account, () => fn(state)), work => {
     inFlight.add(work);
-  }, fcm, web);
+  });
   await push.ready;
   const send = (device: DeviceIdentity, message: Record<string, unknown>) =>
     actor.run(keys.account, () => push.handle(device.device, state, message));

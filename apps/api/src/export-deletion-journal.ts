@@ -1,9 +1,9 @@
 import { exportPostgresDeletionJournal } from "./postgres-deletion-restore.ts";
 import { createPostgres } from "./postgres.ts";
-import { readSecretFile } from "./secret-file.ts";
+import { readSecretSetting } from "./config-env.ts";
 
 try {
-  const url = await readSecretFile("BOSUN_ACCOUNT_DATABASE_URL_FILE");
+  const url = await readSecretSetting("BOSUN_API_DATABASE_URL_FILE", "BOSUN_ACCOUNT_DATABASE_URL_FILE");
   if (!url) throw new Error("Missing PostgreSQL connection secret");
   const client = createPostgres(url);
   try {

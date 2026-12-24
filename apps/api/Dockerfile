@@ -3,7 +3,7 @@ LABEL dev.bosun.staging-testers-capability=2
 WORKDIR /app
 COPY package.json bun.lock ./
 COPY packages ./packages
-COPY apps/account ./apps/account
-RUN bun install --production --filter @bosun/account
+COPY apps/api ./apps/api
+RUN bun install --production --filter @bosun/api
 EXPOSE 3000
-CMD ["bun", "apps/account/src/main.ts"]
+CMD ["bun", "apps/api/src/main.ts"]

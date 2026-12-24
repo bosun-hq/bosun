@@ -6,8 +6,8 @@ import { pathToFileURL } from "node:url";
 const source = resolve(process.argv[2] ?? ".");
 const client = join(source, "apps/client");
 const templates = resolve(import.meta.dir, "../apps/client/testing/release-enrollment");
-const relayModule: typeof import("../apps/account/src/server") =
-  await import(pathToFileURL(join(source, "apps/account/src/server.ts")).href);
+const relayModule: typeof import("../apps/api/src/server") =
+  await import(pathToFileURL(join(source, "apps/api/src/server.ts")).href);
 
 const selected = process.argv.slice(3);
 const targets = selected.length ? selected : ["macos", "ios"];

@@ -544,7 +544,10 @@ test("push registration and targets enforce roles, exact replays, and rotation",
   });
   const { p, m, keys, phone, mini, list, publish } = await setup({
     now: () => at,
-    pushGateway: async delivery => { deliveries.push(delivery); return "accepted"; },
+    push: {
+      capabilities: { apns: true, fcm: false, web: false },
+      deliver: async delivery => { deliveries.push(delivery); return "accepted"; },
+    },
   }, true);
   const register = { v: 0, t: "push_register", notification: notification,
     activity: proof(keys.account, phone, at), update: null };
@@ -600,7 +603,10 @@ test("push registration and targets enforce roles, exact replays, and rotation",
 test("only a successful registration supersedes older signed sockets for that device", async () => {
   const deliveries: PushDelivery[] = [];
   const { r, keys, phone, p, m } = await setup({
-    pushGateway: async delivery => { deliveries.push(delivery); return "accepted"; },
+    push: {
+      capabilities: { apns: true, fcm: false, web: false },
+      deliver: async delivery => { deliveries.push(delivery); return "accepted"; },
+    },
   }, true);
   const newer = await new Client(r.port!).signed(keys.account, phone.device, phone.sign.seed);
   const register = { v: 0, t: "push_register", notification: "11", activity: null, update: null };
@@ -624,10 +630,13 @@ test("revocation commits during a gateway request and suppresses the queued fano
   const release = Promise.withResolvers<"retry">();
   const deliveries: PushDelivery[] = [];
   const { r, keys, phone, mini, p, m, list, publish } = await setup({
-    pushGateway: delivery => {
-      deliveries.push(delivery);
-      entered.resolve();
-      return release.promise;
+    push: {
+      capabilities: { apns: true, fcm: false, web: false },
+      deliver: delivery => {
+        deliveries.push(delivery);
+        entered.resolve();
+        return release.promise;
+      },
     },
   }, true);
   cleanup.push(() => release.resolve("retry"));
@@ -656,7 +665,11 @@ test("restart releases revoked durable token owners and keeps the activity fence
   cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "relay.db");
   const auth = testAccountAuth();
-  const options: Partial<RelayOptions> = { now: () => at, accountAuth: auth.options, pushGateway: async () => "accepted" };
+  const options: Partial<RelayOptions> = {
+    now: () => at,
+    accountAuth: auth.options,
+    push: { capabilities: { apns: true, fcm: false, web: false }, deliver: async () => "accepted" },
+  };
   const r = sqliteRelay(path, options);
   await r.ready;
   const request = webRequests(r);

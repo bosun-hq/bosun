@@ -11,7 +11,7 @@ import type { ProjectionStore } from "../../apps/client/src/data/record-projecti
 import { comparePosition } from "../../apps/client/src/data/types";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
-import { startRelay } from "../../apps/account/src/server";
+import { startRelay } from "../../apps/api/src/server";
 import { testFrameReplayStore } from "../../packages/identity/src/frame-replay.fixture";
 
 const MODEL = "claude-haiku-5-5";

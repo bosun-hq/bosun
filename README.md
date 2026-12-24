@@ -16,16 +16,15 @@ Bosun is a native client for coding agents on your own machines. Run Claude Code
 | --- | --- |
 | [Native client](apps/client/README.md) | Chats, approvals, files, and history on desktop and mobile |
 | [`bosund`](apps/bosund) and the `bosun` CLI | Run local agents, manage projects, and enroll the machine |
-| [Account service](apps/account/README.md) | Sign-in, device enrollment, and encrypted history and attachment storage |
-| [Live relay](deploy/relay/README.md) | Route encrypted traffic between enrolled devices over WebSockets |
-| [Push gateway](apps/push/README.md) | Deliver notifications to mobile devices |
+| [API service (`bosun-api`)](apps/api/README.md) | Sign-in, device enrollment, encrypted history and attachment storage, and optional in-process push notifications |
+| [Live relay (`bosun-relay`)](deploy/relay/README.md) | Route encrypted traffic between enrolled devices over WebSockets |
 
 ## Capabilities
 
 - **Work across machines.** Choose a project and agent runtime on a paired machine. Follow the thread from any enrolled client while the runtime stays on that machine.
 - **Review actions from your device.** A client-device signature authorizes approvals. Delegated work is limited by both the caller's permissions and the target machine's settings.
 - **Sync encrypted conversations and files.** Messages, tool output, attachments, and approvals are end-to-end encrypted. The services handle routing and account metadata. The [threat model](docs/threat-model.md) documents what services and endpoints can observe.
-- **Self-host the services.** Configure the [account service](apps/account/README.md) and [live relay](deploy/relay/README.md). For mobile notifications, see the [push gateway guide](apps/push/README.md).
+- **Self-host the services.** Deploy exactly two backend services: the [API service (`bosun-api`)](apps/api/README.md) (including optional in-process APNs, FCM, and Web Push notifications) and the [live relay (`bosun-relay`)](deploy/relay/README.md).
 
 ## Installation
 
@@ -53,7 +52,7 @@ The native app uses NSH 0.6.1. With the platform dependencies installed, run `ns
 
 The iOS job uploads the signed IPA to TestFlight. Google Play internal testing uses a separate manual workflow that uploads the AAB from the tag run. Set `BOSUN_PRODUCTION_RELAY_URL` in the release environments before tagging. See [release configuration and artifacts](docs/packaging.md#tag-release-candidates).
 
-The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-account` for Linux amd64 and arm64. Push a `relay-vMAJOR.MINOR.PATCH` tag to `bosun-hq/bosun` or run the workflow manually from its `main` branch. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
+The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux amd64 and arm64. Push a `relay-vMAJOR.MINOR.PATCH` tag to `bosun-hq/bosun` or run the workflow manually from its `main` branch. See the [GHCR release instructions](deploy/relay/README.md#publish-the-images) for first-time package visibility.
 
 ## Documentation
 
@@ -61,7 +60,7 @@ The [server image workflow](.github/workflows/relay-image.yml) publishes `ghcr.i
 | --- | --- |
 | [Packaging and installation](docs/packaging.md) | Build, sign, install, and upgrade Bosun |
 | [Native client](apps/client/README.md) and [Linux](docs/linux-client.md) | Develop the client, run native tests, and pair Linux hosts |
-| [Account service](apps/account/README.md) and [relay](deploy/relay/README.md) | Deploy and operate your own services |
+| [API service (`bosun-api`)](apps/api/README.md) and [relay (`bosun-relay`)](deploy/relay/README.md) | Deploy and operate your own services |
 | [Protocol](docs/protocol.md) and [threat model](docs/threat-model.md) | Understand encryption, device trust, and service visibility |
 | [Contributing](CONTRIBUTING.md) | Report issues and submit changes |
 

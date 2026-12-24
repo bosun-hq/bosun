@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 
 const EMAIL = "cross-machine@example.test";
 const PORT = 39326;

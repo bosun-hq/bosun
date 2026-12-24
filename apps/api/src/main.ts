@@ -1,10 +1,11 @@
 import { decodeRelayAccessKey } from "@bosun/crypto";
-import { isAccountId, isWebPushP256dh } from "@bosun/identity";
+import { isAccountId } from "@bosun/identity";
 import { isRelayLoopback } from "@bosun/protocol";
+import { envSetting, readSecretSetting } from "./config-env.ts";
 import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
+import { loadPushServiceFromEnv } from "./push/service.ts";
 import { startRelay, type RelayOptions } from "./server.ts";
-import { configuredPushGateway } from "./push.ts";
 import { StoreIncompatibleError } from "./store.ts";
 import { BLOB_UPLOAD_PATH, s3BlobObjects } from "./blobs.ts";
 import { resendSender } from "./email-resend.ts";
@@ -17,39 +18,53 @@ process.env.BETTER_AUTH_TELEMETRY = "false";
 
 const stagingFixedOtp = configureStagingOtp(Bun.env);
 const testerOtp = stagingFixedOtp ? stagingOtpConfig(
-  Bun.env.BOSUN_ACCOUNT_FIXED_OTP_EMAILS,
-  await readSecretFile("BOSUN_ACCOUNT_FIXED_OTP_FILE"),
-  await readSecretFile("BOSUN_ACCOUNT_FIXED_OTP_CLAIMS_FILE"),
+  envSetting(Bun.env, "BOSUN_API_FIXED_OTP_EMAILS", "BOSUN_ACCOUNT_FIXED_OTP_EMAILS"),
+  await readSecretSetting("BOSUN_API_FIXED_OTP_FILE", "BOSUN_ACCOUNT_FIXED_OTP_FILE"),
+  await readSecretSetting("BOSUN_API_FIXED_OTP_CLAIMS_FILE", "BOSUN_ACCOUNT_FIXED_OTP_CLAIMS_FILE"),
 ) : undefined;
 const dev = Bun.env.BOSUN_SHARED_TOKEN_RELAY === "1";
-const devToken = dev ? await readSecretFile("BOSUN_ACCOUNT_DEV_TOKEN_FILE") : undefined;
+const devToken = dev
+  ? await readSecretSetting("BOSUN_API_DEV_TOKEN_FILE", "BOSUN_ACCOUNT_DEV_TOKEN_FILE")
+  : undefined;
 const secret = await readSecretFile("BETTER_AUTH_SECRET_FILE", true);
-const origin = Bun.env.BOSUN_ACCOUNT_ORIGIN;
-const registration = Bun.env.BOSUN_ACCOUNT_REGISTRATION ?? "invite";
-const databaseUrl = await readSecretFile("BOSUN_ACCOUNT_DATABASE_URL_FILE");
-if (dev && !devToken) throw new Error("BOSUN_ACCOUNT_DEV_TOKEN_FILE is required in shared-token mode");
-if (!dev && (!origin || !secret || !databaseUrl)) throw new Error("Account origin, Better Auth secret file and PostgreSQL URL file are required");
-if (registration !== "closed" && registration !== "invite" && registration !== "open") {
-  throw new Error("BOSUN_ACCOUNT_REGISTRATION must be closed, invite or open");
+const origin = envSetting(Bun.env, "BOSUN_API_ORIGIN", "BOSUN_ACCOUNT_ORIGIN");
+const registration = envSetting(Bun.env, "BOSUN_API_REGISTRATION", "BOSUN_ACCOUNT_REGISTRATION") ?? "invite";
+const databaseUrl = await readSecretSetting("BOSUN_API_DATABASE_URL_FILE", "BOSUN_ACCOUNT_DATABASE_URL_FILE");
+if (dev && !devToken) throw new Error("BOSUN_API_DEV_TOKEN_FILE (or BOSUN_ACCOUNT_DEV_TOKEN_FILE) is required in shared-token mode");
+if (!dev && (!origin || !secret || !databaseUrl)) {
+  throw new Error("API origin, Better Auth secret file and PostgreSQL URL file are required");
 }
-const clientId = stagingFixedOtp ? undefined : Bun.env.BOSUN_ACCOUNT_GITHUB_CLIENT_ID;
-const clientSecret = stagingFixedOtp ? undefined : await readSecretFile("BOSUN_ACCOUNT_GITHUB_CLIENT_SECRET_FILE");
+if (registration !== "closed" && registration !== "invite" && registration !== "open") {
+  throw new Error("BOSUN_API_REGISTRATION must be closed, invite or open");
+}
+const clientId = stagingFixedOtp
+  ? undefined
+  : envSetting(Bun.env, "BOSUN_API_GITHUB_CLIENT_ID", "BOSUN_ACCOUNT_GITHUB_CLIENT_ID");
+const clientSecret = stagingFixedOtp
+  ? undefined
+  : await readSecretSetting("BOSUN_API_GITHUB_CLIENT_SECRET_FILE", "BOSUN_ACCOUNT_GITHUB_CLIENT_SECRET_FILE");
 if (!!clientId !== !!clientSecret) throw new Error("Both GitHub OAuth settings are required");
-const googleClientId = stagingFixedOtp ? undefined : Bun.env.BOSUN_ACCOUNT_GOOGLE_CLIENT_ID;
-const googleClientSecret = stagingFixedOtp ? undefined : await readSecretFile("BOSUN_ACCOUNT_GOOGLE_CLIENT_SECRET_FILE");
+const googleClientId = stagingFixedOtp
+  ? undefined
+  : envSetting(Bun.env, "BOSUN_API_GOOGLE_CLIENT_ID", "BOSUN_ACCOUNT_GOOGLE_CLIENT_ID");
+const googleClientSecret = stagingFixedOtp
+  ? undefined
+  : await readSecretSetting("BOSUN_API_GOOGLE_CLIENT_SECRET_FILE", "BOSUN_ACCOUNT_GOOGLE_CLIENT_SECRET_FILE");
 if (!!googleClientId !== !!googleClientSecret) throw new Error("Both Google OAuth settings are required");
 const emailKey = await readSecretFile("RESEND_API_KEY_FILE");
-const emailFrom = Bun.env.BOSUN_ACCOUNT_EMAIL_FROM;
+const emailFrom = envSetting(Bun.env, "BOSUN_API_EMAIL_FROM", "BOSUN_ACCOUNT_EMAIL_FROM");
 if (!!emailKey !== !!emailFrom) throw new Error("Both email settings are required");
 const sendEmail = emailKey && emailFrom ? resendSender({ apiKey: emailKey, from: emailFrom }) : undefined;
 
 let relayTransport: RelayOptions["relayTransport"];
-const configuredKeysPath = Bun.env.BOSUN_ACCOUNT_RELAY_PUBLIC_KEYS_FILE;
-if (Bun.env.BOSUN_ACCOUNT_RELAY_TRANSPORT === "1") {
+const configuredKeysPath = envSetting(Bun.env, "BOSUN_API_RELAY_PUBLIC_KEYS_FILE", "BOSUN_ACCOUNT_RELAY_PUBLIC_KEYS_FILE");
+if (envSetting(Bun.env, "BOSUN_API_RELAY_TRANSPORT", "BOSUN_ACCOUNT_RELAY_TRANSPORT") === "1") {
   const live = Bun.env.BOSUN_LIVE_RELAY_ORIGIN;
-  const kid = Bun.env.BOSUN_ACCOUNT_SIGNING_KID;
-  const signing = await readSecretFile("BOSUN_ACCOUNT_SIGNING_KEY_FILE");
-  if (!origin || !live || !kid || !signing) throw new Error("Split routing requires account origin, relay origin, signing key and key ID");
+  const kid = envSetting(Bun.env, "BOSUN_API_SIGNING_KID", "BOSUN_ACCOUNT_SIGNING_KID");
+  const signing = await readSecretSetting("BOSUN_API_SIGNING_KEY_FILE", "BOSUN_ACCOUNT_SIGNING_KEY_FILE");
+  if (!origin || !live || !kid || !signing) {
+    throw new Error("Split routing requires API origin, relay origin, signing key and key ID");
+  }
   if (!/^[\u0021-\u007e]{1,128}$/.test(kid)) throw new Error("Invalid relay signing key ID");
   const relayOrigin = URL.parse(live);
   if (relayOrigin?.origin !== live || (relayOrigin.protocol !== "wss:" &&
@@ -57,10 +72,12 @@ if (Bun.env.BOSUN_ACCOUNT_RELAY_TRANSPORT === "1") {
     throw new Error("Live relay must use a distinct canonical WSS or loopback WS origin");
   }
   const publicKeys = configuredKeysPath === undefined ? undefined : await loadRelayPublicKeys(configuredKeysPath).catch(() => {
-    throw new Error("Unable to load account relay verification keys");
+    throw new Error("Unable to load API relay verification keys");
   });
-  relayTransport = { issuer: origin, origin: live, kid, signingKey: decodeRelayAccessKey(signing),
-    ...(publicKeys && { publicKeys }) };
+  relayTransport = {
+    issuer: origin, origin: live, kid, signingKey: decodeRelayAccessKey(signing),
+    ...(publicKeys && { publicKeys }),
+  };
 }
 const pairIpHeader = Bun.env.BOSUN_TRUSTED_IP_HEADER;
 const bucket = Bun.env.S3_BUCKET;
@@ -68,7 +85,7 @@ const uploadBaseOrigin = origin ?? (dev ? `http://127.0.0.1:${Number(Bun.env.POR
 const uploadOriginUrl = uploadBaseOrigin ? URL.parse(uploadBaseOrigin) : null;
 const allowInsecureUploadOrigin = dev && uploadOriginUrl?.protocol === "http:" && isRelayLoopback(uploadOriginUrl.hostname);
 if (bucket && (!uploadOriginUrl || (uploadOriginUrl.protocol !== "https:" && !allowInsecureUploadOrigin))) {
-  throw new Error("Attachment storage requires an HTTPS BOSUN_ACCOUNT_ORIGIN");
+  throw new Error("Attachment storage requires an HTTPS BOSUN_API_ORIGIN (or BOSUN_ACCOUNT_ORIGIN)");
 }
 const accessKeyId = bucket && (await readSecretFile("S3_ACCESS_KEY_ID_FILE") ?? Bun.env.S3_ACCESS_KEY_ID?.trim());
 const secretAccessKey = bucket && (await readSecretFile("S3_SECRET_ACCESS_KEY_FILE") ?? Bun.env.S3_SECRET_ACCESS_KEY?.trim());
@@ -90,77 +107,77 @@ const cloudflareJurisdictionRaw = Bun.env.CLOUDFLARE_JURISDICTION?.trim().toLowe
 const cloudflareJurisdiction = cloudflareJurisdictionRaw === "eu" || cloudflareJurisdictionRaw === "fedramp"
   ? cloudflareJurisdictionRaw
   : undefined;
-const pushUrl = Bun.env.BOSUN_ACCOUNT_PUSH_URL;
-const pushCredentialFile = Bun.env.BOSUN_ACCOUNT_PUSH_CREDENTIAL_FILE;
-if (!!pushUrl !== !!pushCredentialFile) throw new Error("Both account push settings are required");
-const webPushPublicKey = Bun.env.BOSUN_ACCOUNT_WEB_PUSH_PUBLIC_KEY?.trim() ||
-  Bun.env.BOSUN_PUSH_VAPID_PUBLIC_KEY?.trim() || undefined;
-if (webPushPublicKey !== undefined && !isWebPushP256dh(webPushPublicKey)) {
-  throw new Error("Invalid BOSUN_ACCOUNT_WEB_PUSH_PUBLIC_KEY");
-}
-const pushWeb = Bun.env.BOSUN_ACCOUNT_PUSH_WEB === "1" || Boolean(webPushPublicKey);
-const parsedAccountOrigin = origin ? URL.parse(origin) : null;
-const allowLoopbackWebOrigins = dev || (parsedAccountOrigin !== null && isRelayLoopback(parsedAccountOrigin.hostname));
+
+const parsedApiOrigin = origin ? URL.parse(origin) : null;
+const allowLoopbackWebOrigins = dev || (parsedApiOrigin !== null && isRelayLoopback(parsedApiOrigin.hostname));
 const webOrigins = parseWebOriginsEnv(Bun.env.BOSUN_WEB_ORIGINS, { allowLoopbackHttp: allowLoopbackWebOrigins });
-const restorePath = Bun.env.BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_FILE;
-const restoreHash = Bun.env.BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_SHA256;
+// Production and runtime push endpoints never allow loopback targets (test injection only).
+const push = await loadPushServiceFromEnv(Bun.env);
+
+const restorePath = envSetting(Bun.env, "BOSUN_API_POSTGRES_RESTORE_JOURNAL_FILE", "BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_FILE");
+const restoreHash = envSetting(Bun.env, "BOSUN_API_POSTGRES_RESTORE_JOURNAL_SHA256", "BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_SHA256");
 const restoring = restorePath !== undefined || restoreHash !== undefined;
 const restore = restorePath && restoreHash ? { path: restorePath, sha256: restoreHash } : undefined;
-const deletionAccounts = Bun.env.BOSUN_ACCOUNT_THREAD_DELETION_ACCOUNTS?.trim();
-const recoveryCheckpointPath = Bun.env.BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE;
+const deletionAccounts = envSetting(Bun.env, "BOSUN_API_THREAD_DELETION_ACCOUNTS", "BOSUN_ACCOUNT_THREAD_DELETION_ACCOUNTS")?.trim();
+const recoveryCheckpointPath = envSetting(Bun.env, "BOSUN_API_RECOVERY_CHECKPOINT_FILE", "BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE");
 if (recoveryCheckpointPath !== undefined && (!databaseUrl || !recoveryCheckpointPath)) {
   throw new Error("Recovery rotation requires PostgreSQL and a provisioned recovery checkpoint file");
 }
 const threadDeletionAccounts = deletionAccounts ? deletionAccounts.split(",").map(id => id.trim()) : [];
 if (threadDeletionAccounts.some(id => !isAccountId(id))) {
-  throw new Error("BOSUN_ACCOUNT_THREAD_DELETION_ACCOUNTS must contain comma-separated account IDs");
+  throw new Error("BOSUN_API_THREAD_DELETION_ACCOUNTS must contain comma-separated account IDs");
 }
+const sqlitePath = envSetting(Bun.env, "BOSUN_API_SQLITE_PATH", "BOSUN_ACCOUNT_SQLITE_PATH") ?? ":memory:";
+const metaPrune = envSetting(Bun.env, "BOSUN_API_META_PRUNE", "BOSUN_ACCOUNT_META_PRUNE") === "1";
+
 let relay: ReturnType<typeof startRelay> | Awaited<ReturnType<typeof startPostgresAccount>>;
 try {
   if (restoring && (!databaseUrl || !restore)) {
     throw new Error("PostgreSQL restore requires the database URL, journal file and SHA-256");
   }
   const options: RelayOptions = {
-    port: Number(Bun.env.PORT ?? 3000), dbPath: Bun.env.BOSUN_ACCOUNT_SQLITE_PATH ?? ":memory:",
+    port: Number(Bun.env.PORT ?? 3000),
+    dbPath: sqlitePath,
     metrics: dev,
     ...(dev && { hostname: "127.0.0.1" }),
     ...(devToken ? { devToken } : {}),
     ...(origin ? { origin: origin.replace(/^http/, "ws") } : {}),
     ...(webOrigins.length > 0 && { webOrigins }),
-    ...(origin && secret ? { accountAuth: {
-      origin, secret, registration, stagingFixedOtp,
-      ...(webOrigins.length > 0 && { webOrigins }),
-      ...(testerOtp && { testerOtp }),
-      ...(sendEmail ? { sendEmail } : {}),
-      ...(clientId && clientSecret ? { github: { clientId, clientSecret } } : {}),
-      ...(googleClientId && googleClientSecret ? { google: { clientId: googleClientId, clientSecret: googleClientSecret } } : {}),
-    } } : {}),
-    ...(pushUrl && pushCredentialFile ? { pushGateway: await configuredPushGateway(pushUrl, pushCredentialFile) } : {}),
-    pushFcm: Bun.env.BOSUN_ACCOUNT_PUSH_FCM === "1",
-    ...(pushWeb && { pushWeb: true }),
-    ...(webPushPublicKey && { webPushPublicKey }),
-    metaPrune: Bun.env.BOSUN_ACCOUNT_META_PRUNE === "1",
+    ...(origin && secret ? {
+      accountAuth: {
+        origin, secret, registration, stagingFixedOtp,
+        ...(webOrigins.length > 0 && { webOrigins }),
+        ...(testerOtp && { testerOtp }),
+        ...(sendEmail ? { sendEmail } : {}),
+        ...(clientId && clientSecret ? { github: { clientId, clientSecret } } : {}),
+        ...(googleClientId && googleClientSecret ? { google: { clientId: googleClientId, clientSecret: googleClientSecret } } : {}),
+      },
+    } : {}),
+    ...(push && { push }),
+    metaPrune,
     ...(threadDeletionAccounts.length && { threadDeletionAccounts: new Set(threadDeletionAccounts) }),
     ...(recoveryCheckpointPath !== undefined && { recoveryCheckpointPath }),
     ...(pairIpHeader ? { pairIpHeader } : {}),
     ...(relayTransport && { relayTransport }),
-    ...(bucket && uploadBaseOrigin && accessKeyId && secretAccessKey ? { blobs: {
-      uploadUrl: new URL(BLOB_UPLOAD_PATH, uploadBaseOrigin).href,
-      ...(allowInsecureUploadOrigin && { allowInsecureUploadUrl: true }),
-      objects: s3BlobObjects({
-        bucket, accessKeyId, secretAccessKey,
-        ...(sessionToken && { sessionToken }),
-        ...(Bun.env.S3_ENDPOINT && { endpoint: Bun.env.S3_ENDPOINT }),
-        ...(Bun.env.S3_REGION && { region: Bun.env.S3_REGION }),
-        ...(s3Provider && { provider: s3Provider }),
-        ...(s3ForcePathStyle !== undefined && { forcePathStyle: s3ForcePathStyle }),
-        ...(cloudflareAccountId && { cloudflareAccountId }),
-        ...(cloudflareJurisdiction && { cloudflareJurisdiction }),
-        ...(allowInsecureUploadOrigin && Bun.env.S3_ENDPOINT?.startsWith("http://") && { allowInsecureUrl: true }),
-      }),
-      ...(Bun.env.BOSUN_BLOB_QUOTA_BYTES && { quotaBytes: Number(Bun.env.BOSUN_BLOB_QUOTA_BYTES) }),
-      ...(Bun.env.BOSUN_BLOB_RETENTION_DAYS && { retentionMs: Number(Bun.env.BOSUN_BLOB_RETENTION_DAYS) * 86_400_000 }),
-    } } : {}),
+    ...(bucket && uploadBaseOrigin && accessKeyId && secretAccessKey ? {
+      blobs: {
+        uploadUrl: new URL(BLOB_UPLOAD_PATH, uploadBaseOrigin).href,
+        ...(allowInsecureUploadOrigin && { allowInsecureUploadUrl: true }),
+        objects: s3BlobObjects({
+          bucket, accessKeyId, secretAccessKey,
+          ...(sessionToken && { sessionToken }),
+          ...(Bun.env.S3_ENDPOINT && { endpoint: Bun.env.S3_ENDPOINT }),
+          ...(Bun.env.S3_REGION && { region: Bun.env.S3_REGION }),
+          ...(s3Provider && { provider: s3Provider }),
+          ...(s3ForcePathStyle !== undefined && { forcePathStyle: s3ForcePathStyle }),
+          ...(cloudflareAccountId && { cloudflareAccountId }),
+          ...(cloudflareJurisdiction && { cloudflareJurisdiction }),
+          ...(allowInsecureUploadOrigin && Bun.env.S3_ENDPOINT?.startsWith("http://") && { allowInsecureUrl: true }),
+        }),
+        ...(Bun.env.BOSUN_BLOB_QUOTA_BYTES && { quotaBytes: Number(Bun.env.BOSUN_BLOB_QUOTA_BYTES) }),
+        ...(Bun.env.BOSUN_BLOB_RETENTION_DAYS && { retentionMs: Number(Bun.env.BOSUN_BLOB_RETENTION_DAYS) * 86_400_000 }),
+      },
+    } : {}),
   };
   if (databaseUrl !== undefined) {
     relay = await startPostgresAccount(options, databaseUrl, () => {

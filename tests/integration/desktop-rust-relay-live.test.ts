@@ -13,8 +13,8 @@ import {
   openCommand,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
-import { sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 
 const REPO_ROOT = resolve(import.meta.dir, "../..");
 const EXAMPLE_BIN = resolve(REPO_ROOT, "apps/desktop/target/debug/examples/live_relay_smoke");

@@ -9,14 +9,14 @@ import {
 } from "@bosun/identity";
 import { b64u } from "@bosun/protocol";
 import { PgStore } from "./pg-store.ts";
+import type { PushDeliveryResult, PushService } from "./push/service.ts";
 import { Store } from "./store.ts";
 
 export const PUSH_OPERATIONS = new Set([
   "push_register", "push_register_fcm", "push_register_web", "push_targets", "push_notify", "push_activity",
 ]);
 type Retryable = "retry" | { retryAfterMs: number };
-export type GatewayResult = "accepted" | "invalid_token" | "rejected" | Retryable;
-export type PushGateway = (delivery: PushDelivery) => Promise<GatewayResult>;
+export type { PushDeliveryResult, PushService };
 const MAX_REGISTRATIONS = MAX_PUSH_TARGETS;
 const MAX_ROWS = 64;
 const WAKE_WINDOW_MS = 60_000;
@@ -173,21 +173,26 @@ export class RelayPush {
   private time = 0;
   private delivering = 0;
 
+  private readonly apnsEnabled: boolean;
+  private readonly fcmEnabled: boolean;
+  private readonly webEnabled: boolean;
+
   constructor(
     private readonly store: Store | PgStore,
-    private readonly gateway: PushGateway,
+    private readonly service: PushService,
     private readonly now: () => number,
     private readonly withAccount: AccountActor,
     private readonly track: (work: Promise<void>) => void,
-    private readonly fcmEnabled = false,
-    private readonly webEnabled = false,
     private readonly allowLoopbackWebEndpoint = false,
   ) {
+    this.apnsEnabled = service.capabilities.apns;
+    this.fcmEnabled = service.capabilities.fcm;
+    this.webEnabled = service.capabilities.web;
     this.ready = this.initialize();
   }
 
   private providerEnabled(provider?: "fcm" | "web"): boolean {
-    if (!provider) return true;
+    if (!provider) return this.apnsEnabled;
     return provider === "fcm" ? this.fcmEnabled : this.webEnabled;
   }
 
@@ -443,6 +448,7 @@ export class RelayPush {
       this.spend(`${account}/${device}/${operation}/${suffix}`, REQUESTS_PER_MINUTE[operation], now);
     if (message.t === "push_register" || message.t === "push_register_fcm" || message.t === "push_register_web") {
       if (sender.role !== "client") return reject("not_client");
+      if (message.t === "push_register" && !this.apnsEnabled) return reject("unknown_type");
       if (message.t === "push_register_fcm" && !this.fcmEnabled) return reject("unknown_type");
       if (message.t === "push_register_web" && !this.webEnabled) return reject("unknown_type");
       const registration = message.t === "push_register_fcm"
@@ -561,9 +567,9 @@ export class RelayPush {
     }
   }
 
-  private async send(delivery: PushDelivery): Promise<GatewayResult> {
+  private async send(delivery: PushDelivery): Promise<PushDeliveryResult> {
     this.delivering++;
-    try { return await this.gateway(delivery); } catch { return "retry"; }
+    try { return await this.service.deliver(delivery); } catch { return "retry"; }
     finally { this.delivering--; }
   }
 
@@ -715,32 +721,4 @@ export function packRows(rows: Row[], terminalFirst = false): string {
     offset += 2 + bytes.length;
   }
   return b64u(payload);
-}
-
-export async function configuredPushGateway(url: string, credentialPath: string): Promise<PushGateway> {
-  const endpoint = new URL(url);
-  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password ||
-      endpoint.search || endpoint.hash || endpoint.pathname !== "/v1/push") throw new Error("Invalid push gateway URL");
-  const file = Bun.file(credentialPath);
-  const stat = await file.stat();
-  if (!stat.isFile() || (stat.mode & 0o077) !== 0) throw new Error("Push gateway credential must be a private file");
-  const credential = (await file.text()).trim();
-  if (!pushBytes(credential, 32)) throw new Error("Invalid push gateway credential");
-  return async delivery => {
-    const response = await fetch(endpoint, {
-      method: "POST",
-      redirect: "error",
-      headers: { authorization: `Bearer ${credential}`, "content-type": "application/json" },
-      body: JSON.stringify(delivery),
-      signal: AbortSignal.timeout(7_000),
-    });
-    if (response.body) await response.body.cancel().catch(() => {});
-    if (response.status === 204) return "accepted";
-    if (response.status === 410) return "invalid_token";
-    if (response.status === 429) {
-      const retryAfter = Number(response.headers.get("retry-after"));
-      return { retryAfterMs: Number.isFinite(retryAfter) ? Math.max(0, retryAfter * 1000) : 0 };
-    }
-    return response.status >= 500 ? "retry" : "rejected";
-  };
 }

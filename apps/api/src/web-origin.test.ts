@@ -111,10 +111,12 @@ describe("Web origin allowlist, CORS, and Web Push account integration", () => {
       dbPath: ":memory:",
       accountAuth: auth.options,
       webOrigins: [webOrigin],
-      webPushPublicKey: VALID_VAPID_PUBLIC_KEY,
-      pushGateway: async delivery => {
-        deliveries.push(delivery);
-        return "accepted";
+      push: {
+        capabilities: { apns: false, fcm: false, web: true, webPushPublicKey: VALID_VAPID_PUBLIC_KEY },
+        deliver: async delivery => {
+          deliveries.push(delivery);
+          return "accepted";
+        },
       },
     });
     try {
@@ -151,6 +153,12 @@ describe("Web origin allowlist, CORS, and Web Push account integration", () => {
       expect(badPreflight.status).toBe(403);
       expect(badPreflight.headers.get("Access-Control-Allow-Origin")).toBeNull();
       expect(badPreflight.headers.get("Vary")).toBe("Origin");
+
+      // Removed push gateway route returns 404; generic banner identifies bosun-api
+      expect((await fetch(`${baseUrl}/v1/push`, { method: "POST", headers: { Origin: webOrigin } })).status).toBe(404);
+      const rootBanner = await fetch(`${baseUrl}/`);
+      expect(rootBanner.status).toBe(200);
+      expect(await rootBanner.text()).toBe("bosun-api\n");
 
       // GET /v1/push/vapid-public-key returns configured key with CORS headers; POST returns 405
       const vapidRes = await fetch(`${baseUrl}${VAPID_PUBLIC_KEY_PATH}`, { headers: { Origin: webOrigin } });
@@ -197,14 +205,18 @@ describe("Web origin allowlist, CORS, and Web Push account integration", () => {
       });
       expect(blockedWsUpgrade.status).toBe(403);
 
-      // WebSocket upgrade from allowed webOrigin succeeds, advertises pushWeb + webPushPublicKey, and supports push_register_web
+      // WebSocket upgrade from allowed webOrigin succeeds, advertises ONLY pushWeb + webPushPublicKey (no APNs/FCM!), and supports push_register_web
       const webWs = await openDeviceWs(wsUrl, keys.account, client, webOrigin);
       try {
         expect(webWs.welcome).toMatchObject({
-          push: true,
           pushWeb: true,
           webPushPublicKey: VALID_VAPID_PUBLIC_KEY,
         });
+        expect(webWs.welcome.push).toBeUndefined();
+        expect(webWs.welcome.pushFcm).toBeUndefined();
+        // APNs registration is rejected when only Web Push is configured
+        webWs.send({ v: 0, t: "push_register", notification: "a1".repeat(32), activity: null, update: null });
+        expect(await webWs.nextOf("error")).toMatchObject({ code: "unknown_type" });
         webWs.send({ v: 0, t: "push_register_web", subscription: VALID_SUBSCRIPTION });
         expect(await webWs.nextOf("push_registered")).toEqual({ v: 0, t: "push_registered" });
 

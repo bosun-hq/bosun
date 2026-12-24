@@ -10,7 +10,7 @@ import { signS3Request } from "@bosun/crypto/s3-client";
 import { b64u } from "@bosun/protocol";
 import { addEntry, createDevice, deviceSigner, joinRequest } from "@bosun/identity";
 import { join } from "node:path";
-import { BLOB_UPLOAD_PATH, s3BlobObjects } from "../../apps/account/src/blobs.ts";
+import { BLOB_UPLOAD_PATH, s3BlobObjects } from "../../apps/api/src/blobs.ts";
 import { openCodexAdapter } from "../../apps/bosund/src/adapters/codex/index.ts";
 import { fixture, until } from "../../apps/bosund/src/testing/e2e.ts";
 import { LiveSession } from "../../apps/client/src/data/live-session.ts";

@@ -27,8 +27,8 @@ import {
   openGrant,
 } from "@bosun/identity";
 import { ProtocolError, relayAuthResponse } from "@bosun/protocol";
-import { testAccountAuth } from "../../apps/account/src/access-fixture.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 
 function allocateLoopbackPort(): number {
   const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });

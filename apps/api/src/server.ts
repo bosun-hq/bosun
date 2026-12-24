@@ -23,7 +23,7 @@ import {
 import { DeviceHttpAuthNonceCache, verifyDeviceHttpAuth } from "./better-upload.ts";
 import { META_LIMITS, pgOperation, type MetaLimits, type Operation } from "./meta-retention.ts";
 import { PgStore } from "./pg-store.ts";
-import { PUSH_OPERATIONS, RelayPush, type PushGateway } from "./push.ts";
+import { PUSH_OPERATIONS, RelayPush, type PushService } from "./push.ts";
 import { RelayPublicKeys } from "./relay-public-keys.ts";
 import { MAX_RECOVERY_SUPPORT, readRecoveryAbortBody, readRecoveryBody, RECOVERY_ROTATE_ABORT_PATH,
   RECOVERY_ROTATE_PATH, recoveryError, RecoveryRateLimits, RecoverySupportCollections } from "./recovery-admission.ts";
@@ -80,11 +80,7 @@ export interface RelayOptions {
   /** Opt-in after upgrading the account's metadata readers and writers. */
   metaPrune?: boolean;
   metaLimits?: Partial<MetaLimits>;
-  pushGateway?: PushGateway;
-  pushFcm?: boolean;
-  pushWeb?: boolean;
-  /** Base64url 65-byte uncompressed P-256 VAPID application server public key for Web Push clients. */
-  webPushPublicKey?: string;
+  push?: PushService;
   /** Test-only override allowing loopback Web Push subscription endpoints. */
   allowLoopbackWebPush?: boolean;
   metrics?: boolean;
@@ -175,10 +171,12 @@ export function serveRelay(
     const secure = origin.protocol === "wss:" || (origin.protocol === "ws:" && isRelayLoopback(origin.hostname));
     if (!secure || origin.origin !== opts.origin) throw new Error("relay origin must be WSS or loopback WS");
   }
-  if (opts.webPushPublicKey !== undefined && !isWebPushP256dh(opts.webPushPublicKey)) {
+  const pushCaps = opts.push?.capabilities;
+  const pushAnyEnabled = Boolean(pushCaps && (pushCaps.apns || pushCaps.fcm || pushCaps.web));
+  const webPushPublicKey = pushCaps?.web && pushCaps.webPushPublicKey ? pushCaps.webPushPublicKey : undefined;
+  if (webPushPublicKey !== undefined && !isWebPushP256dh(webPushPublicKey)) {
     throw new Error("Invalid web push VAPID public key");
   }
-  const webPushEnabled = opts.pushWeb ?? Boolean(opts.webPushPublicKey);
   const parsedAccountOrigin = opts.accountAuth ? URL.parse(opts.accountAuth.origin) : null;
   const parsedRelayOrigin = opts.origin ? URL.parse(opts.origin) : null;
   const allowLoopbackHttp = parsedAccountOrigin
@@ -1642,7 +1640,7 @@ export function serveRelay(
     ...(webOrigins.length > 0 && { webOrigins }),
   }, {
     listOf, now,
-    ...(opts.webPushPublicKey && { webPushPublicKey: opts.webPushPublicKey }),
+    ...(webPushPublicKey && { webPushPublicKey }),
     withAccount: (account, fn) => runWrite(`acc:${account}`, fn),
     recovery: {
       configured: () => rotation.configured,
@@ -1711,16 +1709,16 @@ export function serveRelay(
     await rotation.verify();
     await purge.reconcile();
     await blobs?.collect();
-    if (opts.pushGateway) {
-      push = new RelayPush(store, opts.pushGateway, now, withPushAccount, work => {
+    if (opts.push && pushAnyEnabled) {
+      push = new RelayPush(store, opts.push, now, withPushAccount, work => {
         void trackWrite(work).catch(() => { stats.handler_errors_total++; });
-      }, opts.pushFcm, webPushEnabled, opts.allowLoopbackWebPush);
+      }, opts.allowLoopbackWebPush);
       await push.ready;
     }
   }
 
   function welcome(ws: WS, device: string, mode: "dev" | "device" | "recovery", account?: string, relayTransportVersion?: number,
-    recoveryGeneration?: number) {
+    recoveryGeneration?: number, role?: "client" | "machine") {
     if (ws.data.mode || !canRead(ws)) return false;
     delete ws.data.challenge;
     ws.data.device = device;
@@ -1743,14 +1741,15 @@ export function serveRelay(
       if (socket.data.mode === mode && isOpen(socket)) online.add(socket.data.device!);
     }
     const direct = opts.relayTransport;
+    const advertisePush = role === "machine" ? pushAnyEnabled : Boolean(pushCaps?.apns);
     send(ws, { v: 0, t: "welcome", device, online: [...online], ...(mode === "device" && {
       metaResume: true, metaReject: true,
-      ...(push && {
-        push: true,
-        ...(opts.pushFcm && { pushFcm: true }),
-        ...(webPushEnabled && {
+      ...(push && pushCaps && {
+        ...(advertisePush && { push: true }),
+        ...(pushCaps.fcm && { pushFcm: true }),
+        ...(pushCaps.web && {
           pushWeb: true,
-          ...(opts.webPushPublicKey && { webPushPublicKey: opts.webPushPublicKey }),
+          ...(webPushPublicKey && { webPushPublicKey }),
         }),
       }),
       ...(blobs && { metaCompact: true }),
@@ -1839,8 +1838,10 @@ export function serveRelay(
         const list = await listOf(account);
         if (mode === "recovery" && list.recoveryGeneration !== recoveryGeneration) return invalid("stale_recovery_generation");
         if (rotated && msg.generation !== recoveryGeneration) return invalid("unauthorized");
+        let role: "client" | "machine" | undefined;
         try {
           const member = mode === "device" ? list.requireKnown(device) : undefined;
+          role = member?.role;
           const key = member?.sign ?? list.accountKeys.root;
           const digest = rotated ? recoveryAuthV1Digest({ ...value, account, generation: recoveryGeneration })
             : relayAuthDigest(account, device, value, mode);
@@ -1853,7 +1854,7 @@ export function serveRelay(
         if (mode === "device" && current()) await retainThreadDeletion(account);
         if (!current()) return;
         if (performance.now() >= ws.data.helloBy) return invalid("unauthorized");
-        return welcome(ws, device, mode, account, challenge.relayTransportVersion, recoveryGeneration);
+        return welcome(ws, device, mode, account, challenge.relayTransportVersion, recoveryGeneration, role);
       });
       if (enrolled && mode === "device") return drain(ws);
       return;
@@ -2128,9 +2129,12 @@ export function serveRelay(
         return corsPreflightResponse(reqOrigin, allowedCorsOrigins);
       }
       const routeHttp = (): Response | Promise<Response> => {
+        if (url.pathname === "/v1/push" || url.pathname === "/v1/push/") {
+          return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+        }
         if (url.pathname === VAPID_PUBLIC_KEY_PATH) {
           if (!accepting) return unavailable();
-          if (!opts.webPushPublicKey) {
+          if (!webPushPublicKey) {
             return Response.json({ error: "not_found" }, { status: 404, headers: { "Cache-Control": "no-store" } });
           }
           if (req.method !== "GET") {
@@ -2139,22 +2143,21 @@ export function serveRelay(
               { status: 405, headers: { Allow: "GET", "Cache-Control": "no-store" } },
             );
           }
-          return Response.json({ publicKey: opts.webPushPublicKey }, { headers: { "Cache-Control": "no-store" } });
+          return Response.json({ publicKey: webPushPublicKey }, { headers: { "Cache-Control": "no-store" } });
         }
-        if (blobs && url.pathname.startsWith(BLOB_UPLOAD_PATH)) {
+        if (url.pathname.startsWith(BLOB_UPLOAD_PATH) || url.pathname === BETTER_UPLOAD_PATH ||
+            url.pathname === BETTER_UPLOAD_COMMIT_PATH || url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
           if (!accepting) return unavailable();
-          return trackWrite(blobs.upload(req));
-        }
-        if (blobs && url.pathname === BETTER_UPLOAD_PATH) {
-          if (!accepting) return unavailable();
-          return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
-        }
-        if (blobs && url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
-          if (!accepting) return unavailable();
-          return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
-        }
-        if (blobs && url.pathname === BETTER_UPLOAD_DOWNLOAD_PATH) {
-          if (!accepting) return unavailable();
+          if (!blobs) {
+            return Response.json({ code: "storage_unavailable" }, { status: 404, headers: { "Cache-Control": "no-store" } });
+          }
+          if (url.pathname.startsWith(BLOB_UPLOAD_PATH)) return trackWrite(blobs.upload(req));
+          if (url.pathname === BETTER_UPLOAD_PATH) {
+            return trackWrite(blobs.handleBetterUpload(req, authenticateUploadDevice(clientIp())));
+          }
+          if (url.pathname === BETTER_UPLOAD_COMMIT_PATH) {
+            return trackWrite(blobs.handleBetterUploadCommit(req, authenticateUploadDevice(clientIp())));
+          }
           return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
         }
         if (url.pathname === "/health") return accepting ? new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
@@ -2168,7 +2171,8 @@ export function serveRelay(
           const body = Object.entries(metrics).map(([name, value]) => `bosun_relay_${name} ${value}\n`).join("");
           return new Response(body, { headers: { "Content-Type": "text/plain; version=0.0.4", "Cache-Control": "no-store" } });
         }
-        if (url.pathname === "/v0/join-announcements" && !accounts) {
+        if ((url.pathname === "/v0/join-announcements" ||
+            url.pathname === LOGIN_METHODS_PATH || url.pathname.startsWith(LOGIN_METHODS_PATH + "/")) && !accounts) {
           return new Response(null, { status: 404 });
         }
         if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
@@ -2192,7 +2196,7 @@ export function serveRelay(
             return new Response("relay operation failed", { status: 500 });
           });
         }
-        return new Response("bosun-relay\n");
+        return new Response("bosun-api\n");
       };
       const result = routeHttp();
       if (!corsEnabled || isAdminRoute) return result;
@@ -2328,7 +2332,7 @@ export function serveRelay(
   }, 60_000);
 
   const pushSweeps = new Set<string>();
-  const pushSweeper = opts.pushGateway && setInterval(() => {
+  const pushSweeper = pushAnyEnabled ? setInterval(() => {
     const activePush = push;
     if (!activePush || !initialized || !accepting) return;
     for (const account of activePush.accounts()) {
@@ -2338,7 +2342,7 @@ export function serveRelay(
         .catch(() => { stats.handler_errors_total++; })
         .finally(() => { pushSweeps.delete(account); });
     }
-  }, 5_000);
+  }, 5_000) : undefined;
 
   async function sweep() {
     schedulePurge();

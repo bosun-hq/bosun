@@ -1,11 +1,11 @@
-// Loopback smoke test: bun apps/account/smoke.ts <ws-url> (development token file).
+// Loopback smoke test: bun apps/api/smoke.ts <ws-url> (development token file).
 import { buildRecord, genesisHash, isRelayLoopback, openRecord } from "@bosun/protocol";
 import { ed25519PublicKey } from "@bosun/crypto";
-import { readSecretFile } from "./src/secret-file.ts";
+import { readSecretSetting } from "./src/config-env.ts";
 const url = URL.parse(Bun.argv[2] ?? "");
 if (!url || url.protocol !== "ws:" || !isRelayLoopback(url.hostname) || url.username || url.password) throw new Error("Expected a loopback WebSocket URL");
-const token = await readSecretFile("BOSUN_ACCOUNT_DEV_TOKEN_FILE");
-if (!token) throw new Error("BOSUN_ACCOUNT_DEV_TOKEN_FILE is required");
+const token = await readSecretSetting("BOSUN_API_DEV_TOKEN_FILE", "BOSUN_ACCOUNT_DEV_TOKEN_FILE");
+if (!token) throw new Error("BOSUN_API_DEV_TOKEN_FILE (or BOSUN_ACCOUNT_DEV_TOKEN_FILE) is required");
 const writer = { deviceId: "dev_smoke_writer", signingSeed: crypto.getRandomValues(new Uint8Array(32)) };
 const threadKey = { id: "k1", key: crypto.getRandomValues(new Uint8Array(32)) };
 const thread = `thr_smoke_${Date.now()}`;

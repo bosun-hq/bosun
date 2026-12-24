@@ -7,9 +7,9 @@ import {
   sealPassphraseRecoveryVault, type PushDelivery,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
-import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../apps/account/src/access-fixture.ts";
-import { initializeRecoveryCheckpointLedger } from "../../apps/account/src/recovery-checkpoints.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../apps/api/src/access-fixture.ts";
+import { initializeRecoveryCheckpointLedger } from "../../apps/api/src/recovery-checkpoints.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 import { LiveSession } from "../../apps/client/src/data/live-session.ts";
 import type { ProjectionStore } from "../../apps/client/src/data/record-projection.ts";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop.ts";
@@ -111,9 +111,12 @@ describe("Scheme D login simplification end-to-end", () => {
       port,
       dbPath: ":memory:",
       accountAuth: auth.options,
-      pushGateway: async (delivery) => {
-        deliveries.push(delivery);
-        return "accepted";
+      push: {
+        capabilities: { apns: true, fcm: false, web: false },
+        deliver: async (delivery) => {
+          deliveries.push(delivery);
+          return "accepted";
+        },
       },
     });
     try {

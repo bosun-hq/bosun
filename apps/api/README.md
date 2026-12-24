@@ -1,17 +1,30 @@
-# Bosun account service operations
+# Bosun API service (`bosun-api`) operations
 
 `GET /health` returns `200 ok` once the store is open and `503` while shutdown
-drains admitted writes. In loopback development, `GET /metrics` serves aggregate
-process counters and gauges without labels. Neither mode sends telemetry.
+drains admitted writes. `GET /` returns `200 bosun-api`. In loopback development,
+`GET /metrics` serves aggregate process counters and gauges without labels.
+Neither mode sends telemetry.
 
 ## Container image
 
 The [server image workflow](https://github.com/bosun-hq/bosun/blob/main/.github/workflows/relay-image.yml) publishes
-`bosun-account` and `bosun-relay` for Linux amd64 and arm64. Pull
-`ghcr.io/bosun-hq/bosun-account:<version>` using the published version tag.
-The account image runs as UID and GID `65532` and listens on port `3000`. Mount
+two backend images—`bosun-api` and `bosun-relay`—for Linux amd64 and arm64. Pull
+`ghcr.io/bosun-hq/bosun-api:<version>` using the published version tag.
+The API image runs as UID and GID `65532` and listens on port `3000`. Mount
 configuration files read-only with permissions that let that user read them.
 Provision PostgreSQL and the runtime secrets below before starting the service.
+
+> **Configuration compatibility:** `bosun-api` prefers `BOSUN_API_*` environment
+> variables and retains backwards compatibility with existing non-gateway
+> `BOSUN_ACCOUNT_*` variables (for example `BOSUN_ACCOUNT_ORIGIN`,
+> `BOSUN_ACCOUNT_DATABASE_URL_FILE`, `BOSUN_ACCOUNT_SQLITE_PATH`,
+> `BOSUN_ACCOUNT_REGISTRATION`, `BOSUN_ACCOUNT_EMAIL_FROM`,
+> `BOSUN_ACCOUNT_GITHUB_*`, `BOSUN_ACCOUNT_GOOGLE_*`,
+> `BOSUN_ACCOUNT_RELAY_TRANSPORT`, `BOSUN_ACCOUNT_SIGNING_*`,
+> `BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE`). Setting both a `BOSUN_API_*` variable
+> and its `BOSUN_ACCOUNT_*` counterpart to different values fails startup safely.
+> Existing public service URLs, account protocol routes, schemas, authenticators,
+> and signing contexts are preserved unchanged.
 
 ## Database configuration
 
@@ -19,20 +32,20 @@ Provision a dedicated PostgreSQL database and account role. Allow the
 account service to reach PostgreSQL over the private network. The role needs
 ownership of its database objects so startup can apply versioned Drizzle
 migrations and create indexes in the target's `public` schema. Set
-`BOSUN_ACCOUNT_DATABASE_URL_FILE` to a mounted secret file containing the URL. Configure the connection to verify the server's
+`BOSUN_API_DATABASE_URL_FILE` to a mounted secret file containing the URL. Configure the connection to verify the server's
 certificate when using TLS and use the hostname covered by that certificate.
 Keep the account service at one replica and connect directly to PostgreSQL or use
 session pooling. The process holds a PostgreSQL advisory lock for its
 lifetime. Socket routing, subscriptions, and live pairing rendezvous are
 local to the account process.
 
-Production account sign-in also requires `BOSUN_ACCOUNT_ORIGIN` and
+Production account sign-in also requires `BOSUN_API_ORIGIN` and
 `BETTER_AUTH_SECRET_FILE`. The sign-in and attachment options below list the
 additional variables for those features.
 
-For loopback SQLite development and tests, omit `BOSUN_ACCOUNT_DATABASE_URL_FILE`
-and set `BOSUN_ACCOUNT_SQLITE_PATH` to the database file. Use a mounted
-`BOSUN_ACCOUNT_DEV_TOKEN_FILE` and set `BOSUN_SHARED_TOKEN_RELAY=1`. The relay uses SQLite WAL with
+For loopback SQLite development and tests, omit `BOSUN_API_DATABASE_URL_FILE`
+and set `BOSUN_API_SQLITE_PATH` to the database file. Use a mounted
+`BOSUN_API_DEV_TOKEN_FILE` and set `BOSUN_SHARED_TOKEN_RELAY=1`. The relay uses SQLite WAL with
 `synchronous=FULL`, automatic checkpoints at
 1,000 pages, and a passive checkpoint every 30 seconds. Use a persistent volume
 that supports SQLite WAL, with one relay process per database. On SIGTERM or
@@ -48,10 +61,10 @@ holds committed changes and SQLite replays them on restart.
    together while the relay is stopped. Retain the original for recovery.
    Open an older snapshot with a current SQLite relay on a working copy and
    shut it down cleanly to upgrade it to the current SQLite format.
-2. Point `BOSUN_ACCOUNT_SQLITE_SNAPSHOT` at the snapshot. From the account app directory, run
+2. Point `BOSUN_API_SQLITE_SNAPSHOT` at the snapshot. From the API app directory, run
    `bun src/import-sqlite.ts --dry-run` to validate the source format and see
    row counts. This opens the snapshot read-only and requires only the source.
-3. Set `BOSUN_ACCOUNT_DATABASE_URL_FILE` to a mounted secret file for the empty,
+3. Set `BOSUN_API_DATABASE_URL_FILE` to a mounted secret file for the empty,
    dedicated target. Run `bun src/import-sqlite.ts` before starting the PostgreSQL-backed
    relay. The import applies the target migrations and copies all rows in one
    transaction. It preserves IDs, mailbox tombstones, cursor values, and
@@ -65,7 +78,7 @@ holds committed changes and SQLite replays them on restart.
    accepting writes. Stop the active relay before switching databases.
 
 When importing a rollback snapshot, set
-`BOSUN_ACCOUNT_DELETION_JOURNAL_SNAPSHOT` to a consistent copy of the latest
+`BOSUN_API_DELETION_JOURNAL_SNAPSHOT` to a consistent copy of the latest
 trusted SQLite journal database. Keep that source with the account backup
 metadata. A snapshot taken before a terminal marker was admitted can still
 contain the thread's ciphertext and older object keys. The import verifies
@@ -78,7 +91,7 @@ key with an S3 HEAD request.
 
 ### Enable permanent thread deletion for an account
 
-Set `BOSUN_ACCOUNT_THREAD_DELETION_ACCOUNTS` to a comma-separated list of exact
+Set `BOSUN_API_THREAD_DELETION_ACCOUNTS` to a comma-separated list of exact
 account IDs after updating the account service, the writers and every client
 enrolled in those accounts to a version that supports deletion replay. Other
 accounts retain their existing behavior. Shared-token, pairing and recovery
@@ -94,7 +107,7 @@ account's capability available.
 
 1. Fence ingress, drain the current account process, and keep it stopped.
    Export the latest deletion evidence from the trusted PostgreSQL source
-   with `BOSUN_ACCOUNT_DATABASE_URL_FILE` set for that source. From the account
+   with `BOSUN_API_DATABASE_URL_FILE` set for that source. From the API
    app directory, run the following with private output permissions:
 
    ```sh
@@ -115,11 +128,11 @@ account's capability available.
    account process against that target with the settings below, including
    when the trusted export contains an empty journal.
 
-   - `BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_FILE` points to the mounted,
+   - `BOSUN_API_POSTGRES_RESTORE_JOURNAL_FILE` points to the mounted,
      read-only export.
-   - `BOSUN_ACCOUNT_POSTGRES_RESTORE_JOURNAL_SHA256` is its lowercase
+   - `BOSUN_API_POSTGRES_RESTORE_JOURNAL_SHA256` is its lowercase
      SHA-256 from the protected backup metadata.
-   - `BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE` points to the independently
+   - `BOSUN_API_RECOVERY_CHECKPOINT_FILE` points to the independently
      retained, latest recovery witness. For a deployment that has never
      enabled rotation, provision an empty witness as described below.
      Retain the file on subsequent starts and never replace a lost witness
@@ -170,18 +183,18 @@ WebSocket ping/pong control frames do not consume the message budget. The relay 
 probes during send backpressure. See the [retry contract](../../docs/protocol.md#91-relay-admission-liveness-and-retries)
 for handling closes and scoped errors.
 
-Run the relay tests with `bun test apps/account`. To include the 24-client,
+Run the API tests with `bun test apps/api`. To include the 24-client,
 20-round reconnect soak and the 300-record catch-up at 256 KiB/s, run
-`BOSUN_RELAY_SOAK=1 bun test apps/account`.
+`BOSUN_RELAY_SOAK=1 bun test apps/api`.
 
 ## Configure device and web access
 
-Set `BOSUN_ACCOUNT_ORIGIN` to the existing public HTTPS origin and
+Set `BOSUN_API_ORIGIN` to the existing public HTTPS origin and
 `BETTER_AUTH_SECRET_FILE` to the mounted file containing the exact prior secret. The corresponding WebSocket origin is used in the signed
 challenge. Terminate TLS at the ingress and forward `/ws`, `/api/auth/`,
-`/admin` and `/v0/accounts` to the same account service.
+`/admin` and `/v0/accounts` to the same API service.
 
-- **Email sign-in.** Set `BOSUN_ACCOUNT_EMAIL_FROM` to a verified Resend sender
+- **Email sign-in.** Set `BOSUN_API_EMAIL_FROM` to a verified Resend sender
   address and `RESEND_API_KEY_FILE` to the mounted Sending access API key.
   Sign-in codes expire after five minutes and allow three guesses. Requesting
   another code replaces the previous one. The service permits up to three
@@ -190,13 +203,13 @@ challenge. Terminate TLS at the ingress and forward `/ws`, `/api/auth/`,
   reserves its code for the three fixture addresses. Other addresses use
   Resend when configured. Email changes stay within the current account's
   fixture or real-delivery group while fixed-OTP staging mode is on.
-- **GitHub sign-in.** Set `BOSUN_ACCOUNT_GITHUB_CLIENT_ID` and
-  `BOSUN_ACCOUNT_GITHUB_CLIENT_SECRET_FILE`. Register
+- **GitHub sign-in.** Set `BOSUN_API_GITHUB_CLIENT_ID` and
+  `BOSUN_API_GITHUB_CLIENT_SECRET_FILE`. Register
   `<origin>/api/auth/callback/github` as the OAuth callback.
 - **Passkeys.** Users can enroll and sign in at `/admin`. The relying party
   uses the public origin's hostname.
 - **Registration.** The first verified user becomes admin and can bootstrap
-  even when registration is closed. `BOSUN_ACCOUNT_REGISTRATION=invite` is the
+  even when registration is closed. `BOSUN_API_REGISTRATION=invite` is the
   default. The admin can add email invitations at `/admin`. `open` permits
   any signup and `closed` stops signups after the first. An authenticated user
   posts the signed sequence-one `add` entry as compact JSON to `POST /v0/accounts`.
@@ -212,8 +225,8 @@ challenge. Terminate TLS at the ingress and forward `/ws`, `/api/auth/`,
   the `relay_recovery_auth` domain with the account root key. Fetch
   device-list entries and escrow grants on that socket.
 
-Configure the client and daemon with this account origin and a separate live relay
-origin. `BOSUN_ACCOUNT_RELAY_TRANSPORT` stays disabled while clients upgrade.
+Configure the client and daemon with this API origin and a separate live relay
+origin. `BOSUN_API_RELAY_TRANSPORT` stays disabled while clients upgrade.
 See [the split transport contract](../../docs/protocol.md#1112-account-service-and-live-relay-561).
 
 The SQLite upgrade preserves Phase 1 thread and mailbox rows, including
@@ -257,7 +270,7 @@ these HTTP operations.
 
 ### Encrypted attachments
 
-Attachments require an HTTPS `BOSUN_ACCOUNT_ORIGIN` and a private `S3_BUCKET`.
+Attachments require an HTTPS `BOSUN_API_ORIGIN` and a private `S3_BUCKET`.
 Set `S3_ENDPOINT`, `S3_REGION`, and optionally `S3_PROVIDER` (`aws` / `cloudflare` / `minio` / `custom`),
 `S3_FORCE_PATH_STYLE` (`1` / `0`), `CLOUDFLARE_ACCOUNT_ID`, and `CLOUDFLARE_JURISDICTION` as needed.
 Mount credentials and set `S3_ACCESS_KEY_ID_FILE`, `S3_SECRET_ACCESS_KEY_FILE` and optionally
@@ -295,7 +308,7 @@ uploads if another application uses multipart uploads in the same bucket.
 
 ### Metadata retention
 
-Relays with attachment storage advertise `metaCompact`. Set `BOSUN_ACCOUNT_META_PRUNE=1`
+Relays with attachment storage advertise `metaCompact`. Set `BOSUN_API_META_PRUNE=1`
 after upgrading the account's metadata readers and writers to enable checkpoint
 installation. The relay retains metadata until an authorized client installs a signed
 checkpoint. A relay with pruning disabled returns `meta_prune_disabled` for a new
@@ -323,16 +336,79 @@ one serving writer under the existing PostgreSQL advisory lease.
 
 Create the witness once in a fresh deployment that has no recorded rotations.
 Run the repository's pinned Bun with the same user that will run the account
-service and with `BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE` set to the new file.
+service and with `BOSUN_API_RECOVERY_CHECKPOINT_FILE` set to the new file.
 
 ```sh
-bun --no-env-file -e 'import { initializeRecoveryCheckpointLedger } from "./apps/account/src/recovery-checkpoints.ts"; initializeRecoveryCheckpointLedger(Bun.env.BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE!)'
+bun --no-env-file -e 'import { initializeRecoveryCheckpointLedger } from "./apps/api/src/recovery-checkpoints.ts"; initializeRecoveryCheckpointLedger(Bun.env.BOSUN_API_RECOVERY_CHECKPOINT_FILE ?? Bun.env.BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE!)'
 ```
 
-Start the account service with that path in
-`BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE`. Preserve the witness across all
-account restarts and database restores. A missing or divergent witness blocks
+Start the API service with that path in
+`BOSUN_API_RECOVERY_CHECKPOINT_FILE` (or `BOSUN_ACCOUNT_RECOVERY_CHECKPOINT_FILE`). Preserve the witness across all
+API restarts and database restores. A missing or divergent witness blocks
 startup for a store with rotations. After an ambiguous commit, retain both
 copies and restore authoritative state before restarting. The witness records
 account IDs, sequence numbers, generations and entry hashes. Recovery secrets
 remain on the devices.
+
+## Push notifications (in-process)
+
+Push delivery runs directly in-process inside `bosun-api` (`apps/api/src/push`).
+There is no standalone `bosun-push` service, no inter-service credential, no
+extra listening port, and no `POST /v1/push` delivery route (requests to
+`/v1/push` return `404`).
+
+All three providers are optional. If no provider credential files are mounted,
+`bosun-api` starts cleanly and advertises no push capabilities (`GET /v1/push/vapid-public-key`
+returns `404`). Only configured providers are advertised to client sockets:
+- Client sockets receive `push: true` only when APNs is configured, `pushFcm: true`
+  only when FCM is configured, and `pushWeb: true` + `webPushPublicKey` only when
+  Web Push is configured.
+- Machine sockets (`bosund`) receive `push: true` whenever at least one provider
+  is configured so machines can emit provider-agnostic wakes and activity updates
+  in APNs-only, FCM-only, Web-only, or mixed deployments.
+
+Mount every provider credential as a private regular file owned by the service
+user with mode `0400` or `0600` (no group/other bits). Never pass raw secrets in
+environment variables.
+
+- **APNs (iOS / iPadOS):** Mount all three files and set
+  `BOSUN_PUSH_APNS_KEY_FILE` (`.p8` signing key), `BOSUN_PUSH_APNS_KEY_ID_FILE`,
+  and `BOSUN_PUSH_APNS_TEAM_ID_FILE`. Optionally set
+  `BOSUN_PUSH_APNS_ENVIRONMENT` to `production` (default) or `sandbox`.
+  APNs topics remain fixed to `dev.bosun.client` and
+  `dev.bosun.client.push-type.liveactivity`.
+- **FCM (Android):** Mount the Firebase service-account JSON key and set
+  `BOSUN_PUSH_FCM_CREDENTIALS_FILE`. `bosun-api` exchanges a signed RS256
+  assertion for a short-lived OAuth access token in memory and sends data-only
+  FCM HTTP v1 messages with fixed generic kinds or padded sealed activity rows.
+- **Web Push (PWA, RFC 8291 / RFC 8292):** Mount the VAPID P-256 private key
+  file (`BOSUN_PUSH_VAPID_PRIVATE_KEY_FILE`) and set `BOSUN_PUSH_VAPID_SUBJECT`
+  (`mailto:...` or public `https://...`). `bosun-api` derives the 65-byte
+  uncompressed P-256 public key automatically and serves it at
+  `GET /v1/push/vapid-public-key` and on `GET /v0/accounts` / `welcome`.
+  Loopback Web Push endpoints are always rejected in runtime deployments.
+
+Delivery enforces a process-wide burst/refill limit (60 burst, 1/s refill), a
+rolling per-token limit (10 attempts/minute keyed by SHA-256 digest), bounded
+retries with exponential backoff, closed fixed notice copy, and automatic
+cleanup of permanently invalid tokens (`410`, `BadDeviceToken`,
+`DeviceTokenNotForTopic`, `UNREGISTERED`, `SENDER_ID_MISMATCH`, and token-only
+`INVALID_ARGUMENT`) without logging credentials, tokens, endpoints, or payloads.
+
+### Upgrading from legacy standalone `bosun-push` gateway settings
+
+1. Stop and remove the legacy `bosun-push` process/container and its inter-service
+   relay credential file.
+2. Remove all legacy gateway environment variables from `bosun-api`:
+   `BOSUN_ACCOUNT_PUSH_URL`, `BOSUN_ACCOUNT_PUSH_CREDENTIAL_FILE`,
+   `BOSUN_RELAY_PUSH_URL`, `BOSUN_RELAY_PUSH_CREDENTIAL_FILE`,
+   `BOSUN_PUSH_RELAY_CREDENTIALS_FILE`, `BOSUN_PUSH_HOST`, `BOSUN_PUSH_PORT`,
+   `BOSUN_ACCOUNT_PUSH_FCM`, and `BOSUN_ACCOUNT_PUSH_WEB`.
+   `bosun-api` fails startup safely with a non-secret diagnostic listing any
+   removed gateway variable names still present in the environment.
+3. Mount the provider credential files (`BOSUN_PUSH_APNS_*`,
+   `BOSUN_PUSH_FCM_CREDENTIALS_FILE`, `BOSUN_PUSH_VAPID_PRIVATE_KEY_FILE` +
+   `BOSUN_PUSH_VAPID_SUBJECT`) directly into the `bosun-api` container with
+   private permissions (`0400` or `0600`). Setting only
+   `BOSUN_ACCOUNT_WEB_PUSH_PUBLIC_KEY` / `BOSUN_PUSH_VAPID_PUBLIC_KEY` without
+   the VAPID private key file and subject fails startup safely.

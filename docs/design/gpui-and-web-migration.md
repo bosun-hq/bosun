@@ -10,11 +10,11 @@
 
 ## 1. Core Architectural Invariants
 
-1. **User-Owned Runtimes & Zero-Knowledge Relay**: Users continue running `bosund` (Claude Code, Codex, Antigravity) on their own Mac/Linux machines. `apps/account` and `apps/relay` remain zero-knowledge encrypted routers.
+1. **User-Owned Runtimes & Zero-Knowledge Relay**: Users continue running `bosund` (Claude Code, Codex, Antigravity) on their own Mac/Linux machines. `apps/api` (`bosun-api`) and `apps/relay` (`bosun-relay`) remain zero-knowledge encrypted routers.
 2. **Protocol & Vector Parity**:
-   - TypeScript (`packages/{crypto,identity,protocol,client-core}`) and Rust (`apps/desktop/crates/{bosun-crypto,bosun-protocol,bosun-client-core}`) MUST pass the exact same golden vectors (`packages/crypto/vectors.json`, `packages/identity/vectors.json`) and interoperate live over `apps/account` + `apps/relay` + `bosund`.
+   - TypeScript (`packages/{crypto,identity,protocol,client-core}`) and Rust (`apps/desktop/crates/{bosun-crypto,bosun-protocol,bosun-client-core}`) MUST pass the exact same golden vectors (`packages/crypto/vectors.json`, `packages/identity/vectors.json`) and interoperate live over `apps/api` + `apps/relay` + `bosund`.
 3. **Zero Regression on Existing Code**:
-   - `apps/client` (legacy NSH), `crates/bosund`, `apps/account`, `apps/relay`, `apps/push` remain working and green during migration.
+   - `apps/client` (legacy NSH), `crates/bosund`, `apps/api` (including internal `apps/api/src/push`), and `apps/relay` remain working and green during migration.
    - `apps/desktop/Cargo.toml` is a standalone Cargo workspace isolated from `crates/bosund/Cargo.toml` and `apps/client/ext/Cargo.toml`.
 4. **Design System Fidelity**:
    - Both `apps/web` and `apps/desktop` strictly consume the semantic tokens in `apps/client/theme.json` and rules in `skills/design-system/SKILL.md`, `bosun-uxui/`, and `bosun-motion-ui/`:
@@ -40,9 +40,8 @@ packages/
                             #   browser IndexedDB LocalStore & WebDeviceKeys adapters, DemoSource)
 
 apps/
-  account/                  # Account + Relay service (+ BOSUN_WEB_ORIGINS CORS, push_register_web)
-  relay/                    # Live relay service
-  push/                     # Push gateway (+ RFC 8291/8292 VAPID Web Push sender)
+  api/                      # bosun-api service (+ BOSUN_WEB_ORIGINS CORS, in-process APNs/FCM/Web Push)
+  relay/                    # bosun-relay live WebSocket relay service
   web/                      # Mobile-first responsive PWA (React 19 + Vite + TS + Service Worker)
   desktop/                  # Rust GPUI Desktop Cargo workspace
     Cargo.toml
@@ -64,7 +63,7 @@ crates/
 
 | Track | Scope | Owned Paths | Verification |
 |---|---|---|---|
-| **Track 0 (Server)** | Web CORS allowlist (`BOSUN_WEB_ORIGINS`), `push_register_web`, RFC 8291/8292 VAPID Web Push in `apps/push`, threat-model web boundary note | `packages/identity/src/push.ts`, `apps/account/src/*`, `apps/push/src/*`, `docs/threat-model.md` | `bun test packages/identity apps/account apps/push` (incl. RFC 8291 Appendix A vector) |
+| **Track 0 (Server)** | Web CORS allowlist (`BOSUN_WEB_ORIGINS`), `push_register_web`, RFC 8291/8292 VAPID Web Push in `apps/api/src/push`, threat-model web boundary note | `packages/identity/src/push.ts`, `apps/api/src/*`, `docs/threat-model.md` | `bun test packages/identity apps/api` (incl. RFC 8291 Appendix A vector) |
 | **Track 1 (Mobile Web)** | `packages/client-core` (browser-safe extraction + IndexedDB store + WebCrypto key store + WebPush client) + `apps/web` PWA | `packages/client-core/**`, `apps/web/**` | `bun test packages/client-core`, `vitest`, `vite build`, live loopback relay E2E, Ego Lite visual QA (390×844 & desktop, light & dark) |
 | **Track 2 (Rust Core)** | `apps/desktop` Cargo workspace + `bosun-crypto` + `bosun-protocol` + `bosun-client-core` (stripped `ext/*` + SQLCipher + Relay + Projection + ArtifactHost system browser opener + Demo/Live sessions) | `apps/desktop/Cargo.toml`, `apps/desktop/crates/bosun-crypto/**`, `apps/desktop/crates/bosun-protocol/**`, `apps/desktop/crates/bosun-client-core/**` | `cargo test --manifest-path apps/desktop/Cargo.toml` (incl. JSON vector parity & live loopback relay test) |
 | **Track 3 (GPUI Desktop)** | `apps/desktop/crates/bosun-desktop` full native GPUI app + packaging script `scripts/package-desktop-gpui.ts` | `apps/desktop/crates/bosun-desktop/**`, `scripts/package-desktop-gpui.ts` | `cargo test -p bosun-desktop`, `cargo build --release -p bosun-desktop`, real macOS window launch & screenshot QA |

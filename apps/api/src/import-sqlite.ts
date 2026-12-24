@@ -2,7 +2,7 @@ import { Database, type SQLQueryBindings } from "bun:sqlite";
 import { createPostgres, migratePostgres } from "./postgres.ts";
 import { STORE_FORMAT } from "./store.ts";
 import { restoredDeletionRows, restoredPurgeObjects, sqlitePurgeCharges } from "./thread-deletion-restore.ts";
-import { readSecretFile } from "./secret-file.ts";
+import { envSetting, readSecretSetting } from "./config-env.ts";
 
 // Parents precede foreign keys. This list also prevents importing arbitrary SQLite data.
 const tables = [
@@ -134,10 +134,10 @@ async function run() {
   const args = process.argv.slice(2);
   const dryRun = args.length === 1 && args[0] === "--dry-run";
   if (args.length && !dryRun) throw new ImportError("Usage: bun src/import-sqlite.ts [--dry-run]");
-  const source = Bun.env.BOSUN_ACCOUNT_SQLITE_SNAPSHOT;
-  if (!source) throw new ImportError("Set BOSUN_ACCOUNT_SQLITE_SNAPSHOT to the SQLite snapshot path.");
+  const source = envSetting(Bun.env, "BOSUN_API_SQLITE_SNAPSHOT", "BOSUN_ACCOUNT_SQLITE_SNAPSHOT");
+  if (!source) throw new ImportError("Set BOSUN_API_SQLITE_SNAPSHOT (or BOSUN_ACCOUNT_SQLITE_SNAPSHOT) to the SQLite snapshot path.");
   const db = new Database(source, { readonly: true, safeIntegers: true });
-  const latestPath = Bun.env.BOSUN_ACCOUNT_DELETION_JOURNAL_SNAPSHOT;
+  const latestPath = envSetting(Bun.env, "BOSUN_API_DELETION_JOURNAL_SNAPSHOT", "BOSUN_ACCOUNT_DELETION_JOURNAL_SNAPSHOT");
   let latest: Database | undefined;
   try {
     db.run("BEGIN");
@@ -151,8 +151,8 @@ async function run() {
       console.log(JSON.stringify({ event: "dry_run", tables: counts }));
       return;
     }
-    const url = await readSecretFile("BOSUN_ACCOUNT_DATABASE_URL_FILE");
-    if (!url) throw new ImportError("Set BOSUN_ACCOUNT_DATABASE_URL_FILE to the mounted target connection secret.");
+    const url = await readSecretSetting("BOSUN_API_DATABASE_URL_FILE", "BOSUN_ACCOUNT_DATABASE_URL_FILE");
+    if (!url) throw new ImportError("Set BOSUN_API_DATABASE_URL_FILE (or BOSUN_ACCOUNT_DATABASE_URL_FILE) to the mounted target connection secret.");
     const client = createPostgres(url);
     try {
       const imported = await client.begin(async tx => {
