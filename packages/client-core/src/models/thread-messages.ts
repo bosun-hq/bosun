@@ -1,4 +1,4 @@
-import type { QuestionAnswer, QuestionItem, QueuedMessage, TimelineItem, UserItem } from "../types.ts";
+import type { QuestionAnswer, QuestionItem, QueuedMessage, TimelineItem, UserItem, WaitingMessage } from "../types.ts";
 
 /**
  * The outcome of a subtask reaches its parent as a message, written for the agent. This reads it back, so the user sees
@@ -11,13 +11,18 @@ export function readSubtaskResult(itemId: string, text: string): Pick<UserItem, 
 }
 
 /** A follow-up question does not hold up the agent. It is open until the person's next message, which answers it. */
-export function settleFollowUps(items: readonly TimelineItem[], queued: readonly QueuedMessage[]): void {
+export function settleFollowUps(
+  items: readonly TimelineItem[],
+  queued: readonly Pick<QueuedMessage, "createdAt">[],
+  onTheirWay: readonly WaitingMessage[] = [],
+): void {
+  const later = [...queued.map(q => q.createdAt), ...onTheirWay.filter(w => !w.failed).map(w => w.sentAt)];
   let replied = false;
   for (let i = items.length - 1; i >= 0; i--) {
     const item = items[i]!;
     if (item.kind === "user" && !item.subtaskResult) replied = true;
     else if (item.kind === "question" && item.followUp && item.state !== "skipped") {
-      item.state = replied || queued.some(q => q.createdAt >= item.ts) ? "answered" : "waiting";
+      item.state = replied || later.some(at => at >= item.ts) ? "answered" : "waiting";
     }
   }
 }

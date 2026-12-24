@@ -9,12 +9,10 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::config::user_home;
-use crate::crypto::{build_command, result_command_id};
 use crate::engine::{EngineSession, EngineShared};
 use crate::files::{
     denied_project_component, is_folder_name, validate_project_path, ProjectFolderBrowser,
@@ -396,48 +394,23 @@ pub(crate) fn handle_project_clone(
     let shared = Arc::clone(shared);
     let sender = sender.clone();
     let cmd_id = cmd_id.to_owned();
-    let route = session.route;
-    let ckpt = session.list.checkpoint().ok();
+    let session = session.detached(&shared);
+    let later = shared.commands.later(&sender.device, &cmd_id);
     tokio::spawn(async move {
         let _slot = slot;
         let result = clone_project(request, &home, &shared.paths.home, &shared.projects).await;
-        let mut reply = Map::new();
+        // The connection may have been replaced meanwhile, so this uses the current one.
+        let session = session.detached(&shared);
         match result {
             Ok(project) => {
                 shared.discovery_notify.notify_one();
-                reply.insert("outcome".into(), json!("accepted"));
-                reply.insert("disposition".into(), json!("applied"));
+                let mut reply = Map::new();
                 reply.insert("project".into(), json!(project));
+                session.send_accepted(&shared, &sender, &cmd_id, "applied", reply);
             }
-            Err(reason) => {
-                reply.insert("outcome".into(), json!("rejected"));
-                reply.insert("reason".into(), json!(reason));
-            }
+            Err(reason) => session.send_rejected(&shared, &sender, &cmd_id, reason),
         }
-        reply.insert("op".into(), json!("command_result"));
-        reply.insert("replyTo".into(), json!(cmd_id));
-        reply.insert("at".into(), json!(Utc::now().timestamp_millis()));
-        if let Some(ckpt) = ckpt.and_then(|ckpt| serde_json::to_value(ckpt).ok()) {
-            reply.insert("ckpt".into(), ckpt);
-        }
-        // The connection may have been replaced meanwhile, so this uses the current one.
-        let sent = result_command_id(&sender.device, &shared.identity.device, &cmd_id)
-            .and_then(|id| {
-                build_command(
-                    &shared.identity,
-                    &sender.device,
-                    &sender.box_pub,
-                    &id,
-                    &Value::Object(reply),
-                    None,
-                    None,
-                )
-            })
-            .ok()
-            .and_then(|envelope| serde_json::to_string(&envelope).ok());
-        if let Some(raw) = sent {
-            shared.send_raw_envelope_on(route, raw);
-        }
+        later.done(&session);
     });
 }
 

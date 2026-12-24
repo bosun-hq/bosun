@@ -167,7 +167,12 @@ export function ThreadScreen({
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
     if (el && typeof el.scrollIntoView === "function") {
-      follow(false);
+      // An item near the end does not take the view away from the newest message.
+      const view = scrollRef.current;
+      const from = view?.getBoundingClientRect();
+      const to = el.getBoundingClientRect();
+      const top = view && from ? view.scrollTop + to.top + to.height / 2 - from.top - view.clientHeight / 2 : 0;
+      follow(!view || top >= view.scrollHeight - view.clientHeight - 2);
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     setTimeout(() => {
@@ -534,6 +539,14 @@ export function ThreadScreen({
           lastTop.current = el.scrollTop;
           if (below < 2 || (!up && below < 80)) follow(true);
           else if (up) follow(false);
+        }}
+        onClickCapture={e => {
+          // What the user opens stays where it is instead of making room for the end of the page.
+          const toggle = (e.target as Element).closest("[aria-expanded]");
+          if (toggle?.getAttribute("aria-expanded") !== "false" || toggle.hasAttribute("aria-haspopup")) return;
+          const el = e.currentTarget;
+          following.current = false;
+          requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>

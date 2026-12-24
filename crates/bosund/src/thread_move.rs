@@ -595,18 +595,21 @@ pub(crate) async fn handle_thread_move(
         if matches!(phase, MovePhase::Commit(_)) {
             let mut waiting = shared.moves.unrecorded.lock().unwrap();
             waiting.entry(thread.clone()).or_insert_with(|| to.clone());
+            drop(waiting);
+            session.send_unsaved_rejection(shared, sender, cmd_id, reason);
+        } else {
+            answer(Err(reason.into()));
         }
-        Err(reason.into())
     };
     if !shared.threads.lock().unwrap().contains_key(&thread) {
-        return answer(match shared.events.get_thread(&thread) {
-            Ok(None) => Err("not_found".into()),
+        return match shared.events.get_thread(&thread) {
+            Ok(None) => answer(Err("not_found".into())),
             _ => unrecorded("unavailable"),
-        });
+        };
     }
     let state = match current(shared, &thread) {
         Ok(state) => state,
-        Err(reason) => return answer(unrecorded(reason)),
+        Err(reason) => return unrecorded(reason),
     };
     let chosen = shared.moves.unrecorded.lock().unwrap().get(&thread).cloned();
     if let (Some(to), false) = (&chosen, matches!(phase, MovePhase::Commit(_))) {
@@ -626,9 +629,12 @@ pub(crate) async fn handle_thread_move(
             let session = session.detached(shared);
             let (shared, queue) = (Arc::clone(shared), Arc::clone(queue));
             let (sender, cmd_id) = (sender.clone(), cmd_id.to_owned());
+            let later = shared.commands.later(&sender.device, &cmd_id);
             tokio::spawn(async move {
                 let result = prepare(&shared, &queue, &thread, &to, expires_at).await;
-                reply(&session.detached(&shared), &shared, &sender, &cmd_id, result);
+                let session = session.detached(&shared);
+                reply(&session, &shared, &sender, &cmd_id, result);
+                later.done(&session);
             });
         }
         MovePhase::Cancel => {
@@ -662,7 +668,7 @@ pub(crate) async fn handle_thread_move(
                     Some(m) if m.state == MoveState::Moved => m.to,
                     _ => match write_state(shared, &thread, MoveState::Moved, &to) {
                         Ok(()) => to,
-                        Err(reason) => return answer(unrecorded(reason)),
+                        Err(reason) => return unrecorded(reason),
                     },
                 }
             };
@@ -670,10 +676,13 @@ pub(crate) async fn handle_thread_move(
             let session = session.detached(shared);
             let shared = Arc::clone(shared);
             let (sender, cmd_id) = (sender.clone(), cmd_id.to_owned());
+            let later = shared.commands.later(&sender.device, &cmd_id);
             tokio::spawn(async move {
                 let (schedules, queued) = close(&shared, &thread).await;
                 let result = json!({ "to": to, "skipped": [], "schedules": schedules, "queued": queued });
-                reply(&session.detached(&shared), &shared, &sender, &cmd_id, Ok(result));
+                let session = session.detached(&shared);
+                reply(&session, &shared, &sender, &cmd_id, Ok(result));
+                later.done(&session);
             });
         }
     }
@@ -1153,12 +1162,14 @@ pub(crate) fn create_from_package(
     let session = session.detached(shared);
     let shared = Arc::clone(shared);
     let (sender, cmd_id) = (sender.clone(), cmd_id.to_owned());
+    let later = shared.commands.later(&sender.device, &cmd_id);
     tokio::spawn(async move {
         let serial = shared.moves.serial(&parsed.thread);
         let _serial = serial.lock().await;
         // The same command may have finished while this one waited.
-        if !admit_thread_create(&session.detached(&shared), &shared, &sender, &cmd_id, &parsed) {
-            return;
+        let admitted = session.detached(&shared);
+        if !admit_thread_create(&admitted, &shared, &sender, &cmd_id, &parsed) {
+            return later.done(&admitted);
         }
         let received = receive(&shared, &sender.device, &parsed).await;
         let session = session.detached(&shared);
@@ -1171,6 +1182,7 @@ pub(crate) fn create_from_package(
                 session.send_rejected(&shared, &sender, &cmd_id, reason);
             }
         }
+        later.done(&session);
     });
 }
 

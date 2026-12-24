@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { DesktopBridgeDataSource, type ApprovalItem } from "../index.ts";
-import { isCompleteCommandApproval } from "./diff-parser.ts";
+import { approvalGrants, isCompleteCommandApproval } from "./diff-parser.ts";
 
 describe("isCompleteCommandApproval", () => {
   it("accepts a command in every recorded form", () => {
@@ -22,6 +22,22 @@ describe("isCompleteCommandApproval", () => {
     ]) {
       expect(isCompleteCommandApproval(data)).toBe(false);
     }
+  });
+});
+
+describe("approvalGrants", () => {
+  it("names everything that approving gives besides the command", () => {
+    expect(approvalGrants({ permissions: { network: { enabled: true }, fileSystem: { read: ["/etc"], write: ["/srv", "/tmp"] } } })).toEqual([
+      "访问网络", "读取 /etc", "写入 /srv", "写入 /tmp",
+    ]);
+    expect(approvalGrants({ grantRoot: "/srv", env: { TOKEN: "x" } })).toEqual(["写入 /srv", "环境变量 TOKEN"]);
+    expect(approvalGrants({ command: ["ls"], env: {}, additionalPermissions: { network: null, fileSystem: null } })).toEqual([]);
+  });
+
+  it("shows a form it does not know as it is", () => {
+    const fileSystem = { entries: [{ path: "/srv", access: "write" }] };
+    const lines = approvalGrants({ additionalPermissions: { network: { enabled: true, ports: [22] }, fileSystem, macos: { x: 1 } } });
+    expect(lines).toEqual(['网络：{"enabled":true,"ports":[22]}', '文件权限：entries [{"path":"/srv","access":"write"}]', 'macos：{"x":1}']);
   });
 });
 

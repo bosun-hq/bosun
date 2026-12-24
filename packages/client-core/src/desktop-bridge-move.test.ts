@@ -8,7 +8,7 @@ let bridge: DesktopBridgeDataSource;
 afterEach(() => bridge.close());
 
 /** The desktop app's side: it keeps threads, and answers actions with a new snapshot. */
-function open(options: { online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
+function open(options: { timeline?: Row[];  online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
   const actions: Record<string, any>[] = [];
   const runtimes = [{ id: "claude", displayName: "Claude Code", installed: true, enabled: true, loggedIn: true, healthy: true, models: [] }];
   const machine = (id: string, online: boolean) =>
@@ -27,7 +27,7 @@ function open(options: { online?: boolean; refuse?: (action: Record<string, any>
       projects: [], threads: threads.map(t => ({ ...t })), attention: [], subtasks: [],
       usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
     },
-    threadDetails: {},
+    threadDetails: options.timeline ? { [OLD]: { summary: threads[0], timeline: options.timeline } } : {},
   });
   let next = "";
   const act = (action: Record<string, any>): Record<string, unknown> => {
@@ -150,4 +150,16 @@ test("a message to a machine that is known to be offline shows as waiting withou
   refusal = { code: "device_revoked" };
   await expect(bridge.sendMessage(OLD, "再来")).rejects.toMatchObject({ code: "device_revoked" });
   expect(bridge.waitingMessages(OLD)).toHaveLength(1);
+});
+
+test("an answer to a follow-up question waits for an offline machine like any other message", async () => {
+  const timeline = [{ kind: "question_card", id: "q", request_id: "q", prompt: "用哪种颜色？", options: [{ label: "蓝" }], answered: false, follow_up: true, ts_ms: 5 }];
+  const { actions } = open({ online: false, timeline, refuse: () => ({ code: "delivery_unknown" }) });
+  const card = () => bridge.thread(OLD)!.items.find(i => i.kind === "question")!;
+  expect(card()).toMatchObject({ state: "waiting", followUp: true });
+  await bridge.answerQuestion(OLD, card().id, { q0: { selected: ["蓝"], other: null } });
+  expect(actions.at(-1)).toMatchObject({ kind: "sendMessage", text: "蓝" });
+  expect(bridge.waitingMessages(OLD)).toMatchObject([{ text: "蓝" }]);
+  expect(card()).toMatchObject({ state: "answered" });
+  expect(bridge.thread(OLD)!.summary.waiting).toEqual([]);
 });

@@ -285,7 +285,7 @@ export interface ToolRunItem {
   ts: number;
 }
 
-export type ApprovalType = "command" | "file_change" | "network" | "tool";
+export type ApprovalType = "command" | "file_change" | "network" | "tool" | "permissions";
 export type ApprovalState = "pending" | "approved" | "declined" | "cancelled";
 export type ApprovalDecision = "approve_once" | "approve_session" | "decline";
 
@@ -335,6 +335,8 @@ export interface ApprovalItem {
   scopeSummary?: ApprovalScopeSummary;
   diffs?: UnifiedFileDiff[];
   hosts?: string[];
+  /** What approving gives besides `command` and `diffs`, one line for each. */
+  grants?: string[];
   tool?: {
     server: string;
     name: string;

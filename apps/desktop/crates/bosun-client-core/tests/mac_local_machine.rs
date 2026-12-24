@@ -23,7 +23,7 @@ use bosun_client_core::editor::{
     locate_bundled_bosun_cli, should_skip_launchd_for_daemon,
 };
 use bosun_client_core::{
-    AuthState, ClientAction, ClientEngine, EncryptedFileCredentialStore, LiveEngineConfig,
+    AuthState, ClientAction, ClientEngine, ConnectionState, EncryptedFileCredentialStore, LiveEngineConfig,
     LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
     resolve_default_service_endpoints,
 };
@@ -33,6 +33,20 @@ use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+/// Waits until the engine is connected and has verified the device list with this Mac on it.
+async fn connected(engine: &ClientEngine) {
+    let device = engine.device_identity().device.clone();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while engine.state().connection_state != ConnectionState::Connected
+            || !engine.verified_devices().iter().any(|entry| entry["device"] == device.as_str())
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("the engine must connect and verify the device list");
+}
 
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
@@ -1229,7 +1243,7 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    connected(&foreign_engine).await;
     let foreign_res = foreign_engine.reconcile_local_machine().await.unwrap();
     assert!(
         matches!(foreign_res, LocalMachineReconcileOutcome::RefusedForeignAccount { .. }),
@@ -1274,7 +1288,7 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    connected(&revoked_engine).await;
     let rev_res = revoked_engine.reconcile_local_machine().await.unwrap();
     assert_eq!(
         rev_res,
@@ -1380,7 +1394,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    connected(&engine).await;
 
     // 1. Clean fresh Mac first run -> spawns the daemon, enrolls over `pair.sock`!
     let enrolled = engine
@@ -1439,7 +1453,7 @@ async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    connected(&restarted).await;
 
     let reused = restarted
         .reconcile_local_machine()
@@ -1737,7 +1751,7 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    connected(&clean_engine).await;
 
     let t1 = tokio::time::Instant::now();
     assert_eq!(
@@ -1816,7 +1830,7 @@ async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_an
         })
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    connected(&post_conflict_engine).await;
 
     let post_outcome = post_conflict_engine.reconcile_local_machine().await.unwrap();
     assert!(

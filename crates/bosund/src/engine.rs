@@ -7367,6 +7367,32 @@ impl EngineSession {
         reply_to_id: &str,
         body: &Value,
     ) {
+        self.answer_command(shared, sender, reply_to_id, body, true);
+    }
+
+    /// Says what happened, but leaves the command open, so the relay delivers it again.
+    pub(crate) fn send_unsaved_rejection(
+        &self,
+        shared: &EngineShared,
+        sender: &DeviceInfo,
+        reply_to_id: &str,
+        reason: &str,
+    ) {
+        let body = json!({
+            "op": "command_result", "replyTo": reply_to_id, "at": Utc::now().timestamp_millis(),
+            "outcome": "rejected", "reason": reason,
+        });
+        self.answer_command(shared, sender, reply_to_id, &body, false);
+    }
+
+    fn answer_command(
+        &self,
+        shared: &EngineShared,
+        sender: &DeviceInfo,
+        reply_to_id: &str,
+        body: &Value,
+        save: bool,
+    ) {
         let Ok(res_id) = result_command_id(&sender.device, &shared.identity.device, reply_to_id)
         else {
             return;
@@ -7386,7 +7412,9 @@ impl EngineSession {
             None,
         ) {
             if let Ok(raw) = serde_json::to_string(&env) {
-                shared.commands.save_result(&sender.device, reply_to_id, &res_id, &raw);
+                if save {
+                    shared.commands.save_result(&sender.device, reply_to_id, &res_id, &raw);
+                }
                 self.send_raw_envelope(shared, raw);
             }
         }
@@ -12867,6 +12895,7 @@ pub(crate) mod tests {
             channel_override: Some(RelayChannel::Staging),
             allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
+            test_adapter_factory: Some(make_recording_adapter_factory(Arc::default())),
             ..Default::default()
         };
         let daemon = start_daemon(paths, opts).await.unwrap();
@@ -12879,7 +12908,7 @@ pub(crate) mod tests {
             &daemon.queue_engine,
             LocalIpcRequest::TaskSpawn {
                 runtime: "claude".to_owned(),
-                prompt: "Implement parity endpoint".to_owned(),
+                prompt: HANG_UNTIL_SHUTDOWN.to_owned(),
                 target: None,
                 mode: Some("auto".to_owned()),
                 parent_thread: Some(parent_thread.clone()),

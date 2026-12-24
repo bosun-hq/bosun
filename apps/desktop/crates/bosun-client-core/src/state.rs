@@ -525,6 +525,9 @@ pub enum TimelineItemView {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hosts: Vec<String>,
+        /// The parts of the action that give more than `command` and the changes show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grants: Option<serde_json::Value>,
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,

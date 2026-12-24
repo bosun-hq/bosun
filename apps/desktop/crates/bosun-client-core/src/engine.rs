@@ -12077,7 +12077,10 @@ fn apply_verified_record_body(
                     .or_else(|| data_text("path"))
                     .unwrap_or_else(|| "待审批操作".to_owned()),
                 command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
-                command: command.or_else(|| if is_command { None } else { data_text("path") }),
+                command: command
+                    .or_else(|| if is_command { None } else { data_text("path") })
+                    .or_else(|| data.pointer("/action/permissions").map(Value::to_string)),
+                grants: approval_grants(&data),
                 cwd: data_text("cwd").or_else(|| {
                     data.pointer("/action/cwd")
                         .and_then(Value::as_str)
@@ -12974,14 +12977,29 @@ fn approval_command_text(data: &Value) -> Option<String> {
 }
 
 fn approval_hosts(data: &Value) -> Vec<String> {
-    data.get("hosts")
-        .and_then(Value::as_array)
+    let hosts = |at: &str| data.pointer(at).and_then(Value::as_array).filter(|h| !h.is_empty());
+    hosts("/hosts")
+        .or_else(|| hosts("/action/hosts"))
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// What the card has to show besides the command and the changes, for `approvalGrants` in
+/// `packages/client-core/src/models/diff-parser.ts`.
+fn approval_grants(data: &Value) -> Option<Value> {
+    let grants: serde_json::Map<String, Value> =
+        ["permissions", "additionalPermissions", "grantRoot", "env"]
+            .into_iter()
+            .filter_map(|key| {
+                let value = data.get("action")?.get(key).filter(|v| !v.is_null())?;
+                Some((key.to_owned(), value.clone()))
+            })
+            .collect();
+    (!grants.is_empty()).then_some(Value::Object(grants))
 }
 
 /// Whether approving grants something the command text does not show.

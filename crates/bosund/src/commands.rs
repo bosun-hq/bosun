@@ -9,7 +9,7 @@
 
 use chrono::Utc;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -69,22 +69,62 @@ impl Lanes {
 }
 
 pub(crate) struct Commands {
-    ledger: CommandLedger,
+    pub(crate) ledger: CommandLedger,
     lanes: Lanes,
     /// How often the relay refused a result because the client's mailbox was full.
     refused: Mutex<HashMap<String, u32>>,
+    /// Commands whose work goes on after their turn in the lane, by sender and id.
+    open: Mutex<HashSet<(String, String)>>,
+}
+
+/// A command that is answered later. It is closed and acknowledged by `done`, after its result was
+/// saved. If the work ends without that, the relay delivers the command again and it runs again.
+pub(crate) struct Later {
+    commands: Arc<Commands>,
+    key: (String, String),
+}
+
+impl Later {
+    /// `session` belongs to the connection that is open now.
+    pub(crate) fn done(self, session: &EngineSession) {
+        self.commands.close(session, &self.key.0, &self.key.1);
+    }
+}
+
+impl Drop for Later {
+    fn drop(&mut self) {
+        self.commands.open.lock().unwrap().remove(&self.key);
+    }
 }
 
 impl Commands {
     pub(crate) fn new(ledger: CommandLedger) -> Self {
         ledger.prune(Utc::now().timestamp_millis());
-        Self { ledger, lanes: Lanes::default(), refused: Mutex::default() }
+        Self { ledger, lanes: Lanes::default(), refused: Mutex::default(), open: Mutex::default() }
     }
 
     pub(crate) fn save_result(&self, sender: &str, id: &str, result_id: &str, result: &str) {
         if let Err(err) = self.ledger.save_result(sender, id, result_id, result) {
             error!(command = id, error = %err, "failed to save a command result");
         }
+    }
+
+    /// Call this before the work is spawned.
+    pub(crate) fn later(self: &Arc<Self>, sender: &str, id: &str) -> Later {
+        let key = (sender.to_owned(), id.to_owned());
+        self.open.lock().unwrap().insert(key.clone());
+        Later { commands: Arc::clone(self), key }
+    }
+
+    pub(crate) fn is_open(&self, sender: &str, id: &str) -> bool {
+        self.open.lock().unwrap().contains(&(sender.to_owned(), id.to_owned()))
+    }
+
+    fn close(&self, session: &EngineSession, sender: &str, id: &str) {
+        if let Err(err) = self.ledger.finish(sender, id) {
+            error!(command = id, error = %err, "failed to close a command");
+        }
+        acknowledge(session, sender, id);
     }
 
     pub(crate) fn maintain(&self) {
@@ -137,7 +177,9 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
                 | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move" | "project_context_set"
         );
-    let keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
+    let mut keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
+    // A lane that waits for itself never moves.
+    keys.dedup();
     (in_lane && !keys.is_empty()).then_some(keys)
 }
 
@@ -278,6 +320,10 @@ async fn apply(
     // Answers to our own commands are not requests, and a read has nothing to protect.
     let recorded = op != "command_result" && op != "result_frame" && !is_read(op);
     if recorded {
+        // Delivered again by a new connection while it still runs. Its answer is on the way.
+        if shared.commands.is_open(&sender.device, id) {
+            return;
+        }
         let mut operation = body.clone();
         if let Some(fields) = operation.as_object_mut() {
             fields.remove("ckpt");
@@ -321,12 +367,11 @@ async fn apply(
     if op == "thread_move" && crate::thread_move::commit_unrecorded(shared, body) {
         return;
     }
-    if recorded {
-        if let Err(err) = shared.commands.ledger.finish(&sender.device, id) {
-            error!(command = id, error = %err, "failed to close a command");
-        }
+    if !recorded {
+        acknowledge(session, &sender.device, id);
+    } else if !shared.commands.is_open(&sender.device, id) {
+        shared.commands.close(session, &sender.device, id);
     }
-    acknowledge(session, &sender.device, id);
 }
 
 /// A command that was running when the daemon stopped. Returns false if it can run again.

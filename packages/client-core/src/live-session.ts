@@ -87,6 +87,8 @@ import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
   collectAuthoritativeFileDiffs,
   approvalCwd,
+  approvalGrants,
+  approvalHosts,
   formatApprovalCommand,
   isCompleteCommandApproval,
   parseRecordFileChanges,
@@ -585,11 +587,10 @@ function recordBodyToTimelineItem(
             ? "cancelled"
             : "declined";
       const approvalType: ApprovalItem["type"] =
-        data.type === "file_change" || data.type === "network" || data.type === "tool" ? data.type : "command";
+        data.type === "file_change" || data.type === "network" || data.type === "tool" || data.type === "permissions" ? data.type : "command";
       const diffs = parseRecordFileChanges(data.changes ?? data.diffs, { ...(projectPath ? { projectPath } : {}) });
-      const rawHosts = Array.isArray(data.hosts)
-        ? (data.hosts as unknown[]).filter((h): h is string => typeof h === "string" && h.length > 0)
-        : undefined;
+      const hosts = approvalHosts(data);
+      const grants = approvalGrants(data.action);
       const rawScope = Array.isArray(data.scope)
         ? (data.scope as unknown[]).filter((s): s is string => typeof s === "string")
         : undefined;
@@ -624,7 +625,8 @@ function recordBodyToTimelineItem(
         state,
         ...(onceOnly ? { onceOnly: true } : {}),
         ...(diffs.length > 0 ? { diffs } : {}),
-        ...(rawHosts && rawHosts.length > 0 ? { hosts: rawHosts } : {}),
+        ...(hosts.length > 0 ? { hosts } : {}),
+        ...(grants.length > 0 ? { grants } : {}),
         ...(receipt ? { receipt } : {}),
         ts,
       };
@@ -2151,6 +2153,12 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private async saveWaiting(threadId: ThreadId): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    if (snap) {
+      this.recomputeThreadWaiting(snap);
+      this.syncThreadStatus(threadId, snap);
+      this.emit({ type: "threads" });
+    }
     this.emit({ type: "thread", threadId });
     await this.saveSetting(SETTING_WAITING_MESSAGES, this.waiting);
   }
@@ -3402,7 +3410,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private recomputeThreadWaiting(snap: ThreadSnapshot): void {
-    settleFollowUps(snap.items, snap.queued);
+    settleFollowUps(snap.items, snap.queued, this.waitingMessages(snap.summary.id));
     const waiting: ("approval" | "question" | "plan" | "secret")[] = [];
     for (const item of snap.items) {
       if (item.kind === "approval" && item.state === "pending" && !waiting.includes("approval")) {

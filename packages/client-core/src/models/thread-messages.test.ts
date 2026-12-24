@@ -30,6 +30,15 @@ describe("follow-up questions", () => {
     expect(card.state).toBe("answered");
   });
 
+  test("count as answered while the reply waits for an offline machine, unless it failed", () => {
+    const card = question();
+    const reply = { id: "w", text: "蓝", files: 0, sentAt: 11 };
+    settleFollowUps([card], [], [{ ...reply, failed: true }]);
+    expect(card.state).toBe("waiting");
+    settleFollowUps([card], [], [reply]);
+    expect(card.state).toBe("answered");
+  });
+
   test("leave questions that the agent waits for, and skipped ones, alone", () => {
     const { followUp: _, ...rest } = question();
     const waited = rest as QuestionItem;

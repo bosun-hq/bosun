@@ -21,6 +21,7 @@ import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
+  approvalGrants,
   formatApprovalCommand,
   normalizeDiffPath,
   parseRecordFileChanges,
@@ -50,7 +51,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { readSubtaskResult } from "./models/thread-messages.ts";
+import { followUpReply, readSubtaskResult } from "./models/thread-messages.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -1130,7 +1131,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       for (const raw of detail.timeline) {
         const k = raw.kind;
         if (k === "approval_request" && raw.status === "pending") waiting.add("approval");
-        else if (k === "question_card" && raw.answered === false) waiting.add("question");
+        else if (k === "question_card" && raw.answered === false && !this.replyIsOnItsWay(t.id, raw)) waiting.add("question");
         else if (k === "plan_review" && raw.status === "pending") waiting.add("plan");
         else if (k === "secret_request" && raw.status === "pending") waiting.add("secret");
       }
@@ -1423,10 +1424,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             ? "file_change"
             : rawType === "network"
               ? "network"
+              : rawType === "permissions"
+                ? "permissions"
               : rawType === "tool"
                 ? "tool"
                 : "command";
-        const command = formatApprovalCommand(raw, approvalDiffs);
+        const command = approvalType === "permissions" ? formatApprovalCommand({ type: rawType }, []) : formatApprovalCommand(raw, approvalDiffs);
+        const grants = approvalGrants(raw.grants);
         const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
         items.push({
           kind: "approval",
@@ -1443,6 +1447,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           reason: daemonText(String(raw.reason ?? (raw.title !== command ? raw.title : undefined) ?? ""), this.machineNameOf),
           state,
           ...(hosts.length > 0 ? { hosts } : {}),
+          ...(grants.length > 0 ? { grants } : {}),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {
@@ -1474,7 +1479,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: requestId,
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
-          state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
           ...(raw.follow_up === true ? { followUp: true as const } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
@@ -2087,6 +2092,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       .map(w => (closed ? { ...w, failed: true } : w));
   }
 
+  /** A message for an offline machine also answers the follow-up questions before it. */
+  private replyIsOnItsWay(threadId: ThreadId, raw: Record<string, unknown>): boolean {
+    const asked = Number(raw.ts_ms ?? raw.tsMs ?? 0);
+    return raw.follow_up === true && this.waiting.some(w => w.threadId === threadId && !w.failed && w.sentAt >= asked);
+  }
+
   async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
     this.waiting = this.waiting.filter(w => w.id !== id);
     this.emit({ type: "thread", threadId });
@@ -2206,6 +2217,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
+    const item = this.thread(threadId)?.items.find((i): i is QuestionItem => i.kind === "question" && i.id === itemId);
+    if (item?.followUp) {
+      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      return;
+    }
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,

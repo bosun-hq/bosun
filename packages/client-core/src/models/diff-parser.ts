@@ -401,6 +401,49 @@ export function approvalCwd(data: Record<string, unknown>): string {
   return typeof cwd === "string" ? cwd : "";
 }
 
+/** What approving gives besides the command or the changes on the card, one line for each. */
+export function approvalGrants(action: unknown): string[] {
+  if (!action || typeof action !== "object") return [];
+  const { permissions, additionalPermissions, grantRoot, env } = action as Record<string, unknown>;
+  const lines: string[] = [];
+  // A form that is not known here is shown as it is. Nothing may be approved unseen.
+  const raw = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+  const isSet = (value: unknown) =>
+    value !== undefined && value !== null && (typeof value !== "object" || Object.keys(value).length > 0);
+  for (const wanted of [permissions, additionalPermissions]) {
+    if (!isSet(wanted)) continue;
+    if (typeof wanted !== "object") {
+      lines.push(`权限：${raw(wanted)}`);
+      continue;
+    }
+    const { network, fileSystem, ...others } = wanted as Record<string, unknown>;
+    if (isSet(network)) {
+      const { enabled, ...rest } = typeof network === "object" ? (network as Record<string, unknown>) : { rest: network };
+      if (enabled === true && Object.keys(rest).length === 0) lines.push("访问网络");
+      else lines.push(`网络：${raw(network)}`);
+    }
+    if (isSet(fileSystem)) {
+      const parts = typeof fileSystem === "object" && !Array.isArray(fileSystem) ? Object.entries(fileSystem as object) : [["", fileSystem]];
+      for (const [access, paths] of parts as [string, unknown][]) {
+        if (!isSet(paths)) continue;
+        const verb = access === "read" ? "读取" : access === "write" ? "写入" : "";
+        if (verb && Array.isArray(paths)) lines.push(...paths.map(path => `${verb} ${raw(path)}`));
+        else lines.push(`文件权限：${access ? `${access} ` : ""}${raw(paths)}`);
+      }
+    }
+    for (const [name, value] of Object.entries(others)) if (isSet(value)) lines.push(`${name}：${raw(value)}`);
+  }
+  if (isSet(grantRoot)) lines.push(`写入 ${raw(grantRoot)}`);
+  if (isSet(env)) lines.push(`环境变量 ${typeof env === "object" ? Object.keys(env as object).join("、") : raw(env)}`);
+  return [...new Set(lines)];
+}
+
+/** The hosts an approval opens. Codex keeps them in the action. */
+export function approvalHosts(data: Record<string, unknown>): string[] {
+  const hosts = Array.isArray(data.hosts) && data.hosts.length > 0 ? data.hosts : approvalAction(data).hosts;
+  return Array.isArray(hosts) ? hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
+}
+
 /** Whether an approval record is a command whose text shows everything that approving it grants. */
 export function isCompleteCommandApproval(data: Record<string, unknown>): boolean {
   if (data.type !== "command") return false;
@@ -420,6 +463,7 @@ export function formatApprovalCommand(
 ): string {
   const command = formatCommandValue(data.command) ?? formatCommandValue(approvalAction(data).command);
   if (command) return command;
+  if (data.type === "permissions") return "在这一轮里增加权限";
 
   if (diffs.length === 1) {
     const first = diffs[0]!;

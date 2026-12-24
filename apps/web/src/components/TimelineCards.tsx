@@ -313,12 +313,14 @@ export function ApprovalCard({
     item.type === "file_change" ? <FileCode2 size={16} strokeWidth={1.8} /> :
     item.type === "network" ? <Globe size={16} strokeWidth={1.8} /> :
     item.type === "tool" ? <Wrench size={16} strokeWidth={1.8} /> :
+    item.type === "permissions" ? <ShieldCheck size={16} strokeWidth={1.8} /> :
     <Terminal size={16} strokeWidth={1.8} />;
 
   const typeLabel =
     item.type === "file_change" ? "文件编辑审批" :
     item.type === "network" ? "网络访问审批" :
     item.type === "tool" ? "MCP 工具审批" :
+    item.type === "permissions" ? "权限审批" :
     "命令执行审批";
 
   const submit = async (decision: ApprovalDecision, note?: string) => {
@@ -381,6 +383,17 @@ export function ApprovalCard({
         {item.cwd && (
           <div className="mono truncate" style={{ fontSize: 11.5, color: "var(--description)" }}>
             目录：{item.cwd}
+          </div>
+        )}
+
+        {item.grants && (
+          <div style={{ fontSize: 13, color: "var(--title)" }}>
+            批准后还会允许：
+            <ul className="mono" style={{ margin: "4px 0 0", paddingLeft: 20, fontSize: 12.5, wordBreak: "break-all" }}>
+              {item.grants.map(line => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
           </div>
         )}
 

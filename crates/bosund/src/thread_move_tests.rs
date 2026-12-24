@@ -1,4 +1,6 @@
 use super::*;
+use crate::command_ledger::Admission;
+use crate::upgrade::DirectRouteTarget;
 use crate::config::BosunPaths;
 use crate::engine::tests::{
     auth_client, bootstrap_and_auth_client, call_client_cmd, fixture_v1_runtimes, local_task_request,
@@ -1158,4 +1160,52 @@ fn only_a_threads_own_commits_count_as_its_work() {
     assert_eq!(workspace_work(dir, "thr_a"), Some((true, 0)));
     git(dir, &["commit", "-qam", "second"]);
     assert_eq!(workspace_work(dir, "thr_a"), Some((false, 1)));
+}
+
+#[tokio::test]
+async fn a_commit_that_could_not_be_recorded_runs_again_after_a_restart() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let new = a.id().thread;
+    let shared = a.shared();
+    shared.threads.lock().unwrap().remove(&old);
+    a.refused(step(&old, "commit", &new), "unavailable", None).await;
+    assert_eq!(a.state(&old), None);
+    drop(shared);
+    a.stop().await;
+    // The relay still has the command, because it was not acknowledged.
+    a.boot().await;
+    until("the commit", || a.state(&old) == Some(MoveState::Moved)).await;
+    let send = json!({ "op": "send", "thread": old, "text": "late", "delivery": "queue" });
+    a.refused(send, "closed", Some(&new)).await;
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_later_is_saved() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let new = a.id().thread;
+    let commit = step(&old, "commit", &new);
+    let answer = a.call(commit.clone()).await;
+    assert_eq!(answer["outcome"], "accepted");
+    let shared = a.shared();
+    let device = a.bundle.client.device.clone();
+    let id = format!("cmd_move_{}", a.commands);
+    until("the end of the command", || !shared.commands.is_open(&device, &id)).await;
+    // A repeat gets the saved answer and does not run again.
+    let digest = crate::crypto::command_digest(&commit).unwrap();
+    let repeat = shared.commands.ledger.admit(&device, &id, &digest, DirectRouteTarget::Local, now()).unwrap();
+    assert!(matches!(repeat, Admission::Done(Some(_))), "{repeat:?}");
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_command_that_names_one_thread_twice_does_not_wait_for_itself() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let fork = json!({ "op": "thread_fork", "thread": old, "sourceThread": old });
+    assert_eq!(a.call(fork).await["outcome"], "rejected");
+    a.send(&old, "still here").await;
+    a.stop().await;
 }
