@@ -2462,11 +2462,13 @@ export class WebLiveSession implements BosunDataSource {
     target: string,
     body: { op: string; [k: string]: unknown },
     threadId?: string,
+    options?: { persistOutbox?: boolean },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
       throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
     }
+    const persistOutbox = options?.persistOutbox !== false;
     const id = randomCommandId();
     const envelope = buildCommand({
       list: this.list,
@@ -2478,20 +2480,22 @@ export class WebLiveSession implements BosunDataSource {
     const ackPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (this.pendingCommands.delete(id)) {
-          void this.localStore.acknowledge(id);
+          if (persistOutbox) void this.localStore.acknowledge(id);
           reject(new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
         }
       }, this.commandAckTimeoutMs);
       this.pendingCommands.set(id, { resolve, reject, timer });
     });
-    await this.localStore.enqueue({
-      id,
-      target,
-      op: body.op,
-      envelope: { ...envelope },
-      createdAt: Date.now(),
-      ...(threadId ? { threadId } : {}),
-    });
+    if (persistOutbox) {
+      await this.localStore.enqueue({
+        id,
+        target,
+        op: body.op,
+        envelope: { ...envelope },
+        createdAt: Date.now(),
+        ...(threadId ? { threadId } : {}),
+      });
+    }
     let sent = false;
     try {
       sent = this.sendWire({ ...envelope });
@@ -2504,14 +2508,14 @@ export class WebLiveSession implements BosunDataSource {
         clearTimeout(waiter.timer);
         this.pendingCommands.delete(id);
       }
-      await this.localStore.acknowledge(id);
+      if (persistOutbox) await this.localStore.acknowledge(id);
       throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
     }
     try {
       const result = await ackPromise;
       return { envelope, result };
     } catch (err) {
-      await this.localStore.acknowledge(id);
+      if (persistOutbox) await this.localStore.acknowledge(id);
       throw err;
     }
   }
@@ -3331,7 +3335,12 @@ export class WebLiveSession implements BosunDataSource {
     const results = await Promise.all(
       queries.map(async q => {
         try {
-          const { result } = await this.signDispatchAndAwaitAck(machineId, { op: q.op });
+          const { result } = await this.signDispatchAndAwaitAck(
+            machineId,
+            { op: q.op },
+            undefined,
+            { persistOutbox: false },
+          );
           const rows = this.requireAckRecordArray<{ id: string }>(result, q.field, q.op);
           return { ok: true as const, q, rows };
         } catch (err) {

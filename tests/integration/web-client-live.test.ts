@@ -309,75 +309,135 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
 
       // 6. Real bosund-strict machine command responder loop validating EVERY encrypted command
       //    from WebLiveSession and sending back real signed `command_result` acknowledgments!
+      const READ_ONLY_HYDRATION_LIST_OPS: Readonly<Record<string, Record<string, unknown>>> = {
+        wake_list: { jobs: [] },
+        webhook_list: { webhooks: [] },
+        plan_lifecycle_list: { plans: [] },
+        child_decision_list: { decisions: [] },
+        delivery_watch_list: { watches: [] },
+        browser_share_list: { sessions: [] },
+      };
+      const EXPECTED_HYDRATION_OPS = Object.keys(READ_ONLY_HYDRATION_LIST_OPS).sort();
       const seenCmds: Record<string, unknown>[] = [];
       const resolvedRequests = new Set<string>();
       let planApproveExecutions = 0;
 
-      const replyCommandResult = (replyTo: string, outcome: "accepted" | "rejected", reason?: string) => {
+      const replyCommandResult = (
+        replyTo: string,
+        outcome: "accepted" | "rejected",
+        reasonOrExtra?: string | Record<string, unknown>,
+      ) => {
         const resEnv = buildCommand({
           list,
           from: machineDevice,
           to: webDevice.device,
           id: `res_${b64u(crypto.getRandomValues(new Uint8Array(12)))}`,
           body: outcome === "accepted"
-            ? { op: "command_result", replyTo, outcome: "accepted", disposition: "applied" }
-            : { op: "command_result", replyTo, outcome: "rejected", reason: reason ?? "rejected" },
+            ? {
+                op: "command_result",
+                replyTo,
+                outcome: "accepted",
+                disposition: "applied",
+                ...(typeof reasonOrExtra === "object" && reasonOrExtra ? reasonOrExtra : {}),
+              }
+            : {
+                op: "command_result",
+                replyTo,
+                outcome: "rejected",
+                reason: typeof reasonOrExtra === "string" ? reasonOrExtra : "rejected",
+              },
         });
         machineWs.send(resEnv);
       };
 
+      const tryAckReadOnlyHydrationOp = (
+        envelopeId: string,
+        body: Record<string, unknown>,
+      ): string | null => {
+        const op = typeof body.op === "string" ? body.op : "";
+        const wirePayload = READ_ONLY_HYDRATION_LIST_OPS[op];
+        if (!wirePayload) return null;
+        expect(Object.keys(body).sort()).toEqual(["ckpt", "op"]);
+        expect(body.ckpt).toMatchObject({ seq: expect.any(Number), hash: expect.any(String) });
+        replyCommandResult(envelopeId, "accepted", wirePayload);
+        return op;
+      };
+
+      const ackReadOnlyHydrationBatch = async (): Promise<string[]> => {
+        const seen: string[] = [];
+        for (let i = 0; i < EXPECTED_HYDRATION_OPS.length; i++) {
+          const delivered = await machineWs.take("cmd");
+          const opened = openCommand(delivered, { list, me: machineDevice });
+          expect(opened.envelope.from).toBe(webDevice.device);
+          const body = opened.body as Record<string, unknown>;
+          const hydratedOp = tryAckReadOnlyHydrationOp(opened.envelope.id, body);
+          expect(hydratedOp).not.toBeNull();
+          seen.push(hydratedOp!);
+        }
+        return seen;
+      };
+
+      // Validate and ACK the 6 read-only discovery hydration list ops emitted after discovery.
+      const initialHydrationOps = await ackReadOnlyHydrationBatch();
+      expect(initialHydrationOps.sort()).toEqual(EXPECTED_HYDRATION_OPS);
+
       const handleNextMachineCmd = async () => {
-        const delivered = await machineWs.take("cmd");
-        const opened = openCommand(delivered, { list, me: machineDevice });
-        expect(opened.envelope.from).toBe(webDevice.device);
-        const body = opened.body as Record<string, unknown>;
-        seenCmds.push(body);
-        const op = body.op;
-        if (op === "approve") {
-          const reqId = String(body.request ?? "");
-          if (resolvedRequests.has(reqId)) {
-            replyCommandResult(opened.envelope.id, "rejected", "already_resolved");
+        while (true) {
+          const delivered = await machineWs.take("cmd");
+          const opened = openCommand(delivered, { list, me: machineDevice });
+          expect(opened.envelope.from).toBe(webDevice.device);
+          const body = opened.body as Record<string, unknown>;
+          if (tryAckReadOnlyHydrationOp(opened.envelope.id, body) !== null) {
+            continue;
+          }
+          seenCmds.push(body);
+          const op = body.op;
+          if (op === "approve") {
+            const reqId = String(body.request ?? "");
+            if (resolvedRequests.has(reqId)) {
+              replyCommandResult(opened.envelope.id, "rejected", "already_resolved");
+              return body;
+            }
+            if (body.bind === "bad_bind_reject") {
+              replyCommandResult(opened.envelope.id, "rejected", "bind_mismatch");
+              return body;
+            }
+            resolvedRequests.add(reqId);
+            if (body.decision === "approve_once" && typeof body.planHash === "string") {
+              planApproveExecutions++;
+            }
+            replyCommandResult(opened.envelope.id, "accepted");
             return body;
           }
-          if (body.bind === "bad_bind_reject") {
-            replyCommandResult(opened.envelope.id, "rejected", "bind_mismatch");
+          if (op === "thread_create") {
+            expect(body.project).toBeNull();
+            expect(body.workspace).toBeUndefined();
+            expect(body.text).toBeUndefined();
+            if (body.runtime === "agy") {
+              expect(body.mode).toBe("approval_required");
+              expect(body.profile).toBe("agy_native_default");
+            } else {
+              expect(body.mode).toBe("auto_edit");
+              expect(body.profile).toBeUndefined();
+            }
+            replyCommandResult(opened.envelope.id, "accepted");
             return body;
           }
-          resolvedRequests.add(reqId);
-          if (body.decision === "approve_once" && typeof body.planHash === "string") {
-            planApproveExecutions++;
-          }
-          replyCommandResult(opened.envelope.id, "accepted");
-          return body;
-        }
-        if (op === "thread_create") {
-          expect(body.project).toBeNull();
-          expect(body.workspace).toBeUndefined();
-          expect(body.text).toBeUndefined();
-          if (body.runtime === "agy") {
-            expect(body.mode).toBe("approval_required");
-            expect(body.profile).toBe("agy_native_default");
-          } else {
-            expect(body.mode).toBe("auto_edit");
-            expect(body.profile).toBeUndefined();
-          }
-          replyCommandResult(opened.envelope.id, "accepted");
-          return body;
-        }
-        if (op === "send" || op === "task_send" || op === "task_cancel" || op === "task_retry" || op === "thread_settings") {
-          replyCommandResult(opened.envelope.id, "accepted");
-          return body;
-        }
-        if (op === "thread_runtime_switch") {
-          if (body.model === "force-reject-model") {
-            replyCommandResult(opened.envelope.id, "rejected", "stale");
+          if (op === "send" || op === "task_send" || op === "task_cancel" || op === "task_retry" || op === "thread_settings") {
+            replyCommandResult(opened.envelope.id, "accepted");
             return body;
           }
-          replyCommandResult(opened.envelope.id, "accepted");
+          if (op === "thread_runtime_switch") {
+            if (body.model === "force-reject-model") {
+              replyCommandResult(opened.envelope.id, "rejected", "stale");
+              return body;
+            }
+            replyCommandResult(opened.envelope.id, "accepted");
+            return body;
+          }
+          replyCommandResult(opened.envelope.id, "rejected", `unsupported_op:${String(op)}`);
           return body;
         }
-        replyCommandResult(opened.envelope.id, "rejected", `unsupported_op:${String(op)}`);
-        return body;
       };
 
       // 6a. Signed approval with real `command_result` ack!
@@ -862,7 +922,8 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
       expect(offlineErr?.message).toContain("无法发送");
       expect(await localStore.pendingCommands()).toHaveLength(0);
 
-      // Reconnect a fresh session backed by the SAME localStore -> 0 ghost commands delivered to machine!
+      // Reconnect a fresh session backed by the SAME localStore -> ONLY the 6 read-only discovery
+      // hydration list ops may arrive on the machine, and ZERO ghost write/mutating commands!
       const reconnected = new WebLiveSession({
         relayUrl: wsUrl,
         accountId: keys.account,
@@ -873,8 +934,14 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
       });
       await reconnected.start();
       await waitUntil(() => reconnected.connection() === "connected", 5_000, "reconnected");
+      const reconnectHydrationOps = await ackReadOnlyHydrationBatch();
+      expect(reconnectHydrationOps.sort()).toEqual(EXPECTED_HYDRATION_OPS);
       await new Promise(r => setTimeout(r, 120));
-      expect(machineWs.inbox.some(m => m.t === "cmd")).toBe(false);
+      const strayReconnectCmds = machineWs.inbox
+        .filter(m => m.t === "cmd")
+        .map(m => openCommand(m, { list, me: machineDevice }).body);
+      expect(strayReconnectCmds).toEqual([]);
+      expect(await localStore.pendingCommands()).toHaveLength(0);
       reconnected.close();
       machineWs.close();
     } finally {
