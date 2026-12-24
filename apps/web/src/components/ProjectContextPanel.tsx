@@ -46,21 +46,26 @@ export function ProjectContextPanel({
       </div>
     );
   }
-  return <ContextForm key={chat.id} source={source} chatId={chat.id} context={chat.projectContext ?? EMPTY_PROJECT_CONTEXT} onOpenThread={onOpenThread} />;
+  // The chat gets a new ID when it moves to another machine. What was typed belongs to the project.
+  const draftId = chat.earlier?.[0]?.id ?? chat.id;
+  return <ContextForm key={draftId} source={source} draftId={draftId} chatId={chat.id} context={chat.projectContext ?? EMPTY_PROJECT_CONTEXT} onOpenThread={onOpenThread} />;
 }
 
 function ContextForm({
   source,
+  draftId,
   chatId,
   context,
   onOpenThread,
 }: {
   source: BosunDataSource;
+  draftId: ThreadId;
+  /** Where to save. */
   chatId: ThreadId;
   context: ProjectContext;
   onOpenThread: (threadId: ThreadId) => void;
 }) {
-  const [draft, setDraft] = useState<Draft | null>(() => drafts.get(chatId) ?? null);
+  const [draft, setDraft] = useState<Draft | null>(() => drafts.get(draftId) ?? null);
   const [editing, setEditing] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -68,8 +73,8 @@ function ContextForm({
   const edit = draft?.edit ?? {};
   const update = (next: ProjectContextEdit | null) => {
     const value = next && { base: draft?.base ?? context, edit: next };
-    if (value) drafts.set(chatId, value);
-    else drafts.delete(chatId);
+    if (value) drafts.set(draftId, value);
+    else drafts.delete(draftId);
     setDraft(value);
     setError(null);
   };

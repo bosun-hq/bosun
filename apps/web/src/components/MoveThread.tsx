@@ -118,6 +118,9 @@ export function MoveThreadDialog({
   homes,
   threadId,
   resume = false,
+  away,
+  hidden,
+  onAwayChange,
   onClose,
   onMoved,
 }: {
@@ -126,6 +129,11 @@ export function MoveThreadDialog({
   threadId: ThreadId;
   /** Goes on with a move that stopped halfway. */
   resume?: boolean;
+  /** The user closed the window while the move goes on. */
+  away: boolean;
+  /** Away, or waiting behind the window of another move. */
+  hidden: boolean;
+  onAwayChange: (away: boolean) => void;
   onClose: () => void;
   /** `follow` says that the user waited for it, or asked to see the thread. */
   onMoved: (threadId: ThreadId, follow: boolean) => void;
@@ -135,14 +143,20 @@ export function MoveThreadDialog({
   const [picked, setPicked] = useState<MachineId | null>(null);
   const [runtime, setRuntime] = useState<RuntimeId | null>(null);
   const [running, setRunning] = useState(resume);
-  const [away, setAway] = useState(false);
   const [cloning, setCloning] = useState<MachineId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<MoveThreadResult | null>(null);
   const dialog = useRef<HTMLFormElement>(null);
-  const hidden = useRef(false);
   const started = useRef(false);
-  useModalFocus(dialog);
+  // A move can take minutes. What it does at the end depends on the screen then, not on the one it started from.
+  const latest = useRef({ away, onMoved, onAwayChange });
+  latest.current = { away, onMoved, onAwayChange };
+  const shown = !hidden && !cloning;
+  useModalFocus(dialog, !hidden);
+  useEffect(() => {
+    // Also when the content changes under the focus: the buttons of the last step are gone then.
+    if (shown && !dialog.current?.contains(document.activeElement)) dialog.current?.focus();
+  }, [shown, running, result]);
 
   const target = targets.find(t => t.machine.id === picked && t.ready) ?? targets.find(t => t.ready);
   const catalogs = runtimeCatalogs(target?.machine ?? null);
@@ -163,16 +177,14 @@ export function MoveThreadDialog({
       if (done.skipped.length > 0 || done.schedules > 0) {
         setResult(done);
         setRunning(false);
-        setAway(false);
-        hidden.current = false;
+        latest.current.onAwayChange(false);
       } else {
-        onMoved(done.threadId, !hidden.current);
+        latest.current.onMoved(done.threadId, !latest.current.away);
       }
     } catch (reason) {
       setError(moveError(reason));
       setRunning(false);
-      setAway(false);
-      hidden.current = false;
+      latest.current.onAwayChange(false);
     }
   };
 
@@ -185,14 +197,13 @@ export function MoveThreadDialog({
   const close = () => {
     if (running) {
       // The move goes on, and the dialog comes back if there is something to say.
-      hidden.current = true;
-      setAway(true);
+      onAwayChange(true);
     } else if (result) onMoved(result.threadId, false);
     else onClose();
   };
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !cloning && !away) close();
+      if (e.key === "Escape" && shown) close();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -259,7 +270,7 @@ export function MoveThreadDialog({
       <div
         className="bosun-modal-backdrop"
         data-testid="move-thread-dialog"
-        hidden={Boolean(cloning) || away}
+        hidden={!shown}
         onMouseDown={e => {
           if (e.target === e.currentTarget && !running) close();
         }}
@@ -267,6 +278,7 @@ export function MoveThreadDialog({
         <form
           ref={dialog}
           className="bosun-modal"
+          tabIndex={-1}
           role="dialog"
           aria-modal="true"
           aria-labelledby="move-thread-title"
@@ -384,7 +396,7 @@ export function MoveThreadDialog({
             {error ? (
               <p className="bosun-new-project__caption" role="alert" data-testid="move-error">
                 {error}
-                {status ? " 可以在线程里接着搬，或者取消。" : " 原来的线程没有变，可以继续用。"}
+                {status ? "可以在线程里接着搬，或者取消。" : "原来的线程没有变，可以继续用。"}
               </p>
             ) : !running && !result && !stuck && (blocked || thread.running) ? (
               <p className="bosun-new-project__caption" role="status" data-testid="move-caption">
@@ -510,7 +522,7 @@ export function ThreadMoveNotice({
         <span role={error ? "alert" : undefined}>
           {error ?? STEPS[status?.step ?? "stopped"]}
           {running && "。"}
-          {!running && !error && wait > 0 && ` ${Math.ceil(wait / 60_000)} 分钟后可以取消。`}
+          {!running && !error && wait > 0 && `${Math.ceil(wait / 60_000)} 分钟后可以取消。`}
         </span>
       </p>
       {!running && (

@@ -389,6 +389,31 @@ export function useWorkspaceLayout(accountKey: string) {
     [updateScoped],
   );
 
+  /** Carries what was typed for a thread, in every pane, over to the thread that goes on for it. */
+  const moveDrafts = useCallback(
+    (moves: ReadonlyMap<ThreadId, ThreadId>) => {
+      updateScoped(cur => {
+        const next = { ...cur.paneDrafts };
+        let changed = false;
+        for (const [key, draft] of Object.entries(cur.paneDrafts)) {
+          const at = key.indexOf("::");
+          const to = moves.get(key.slice(at + 2));
+          if (!to) continue;
+          const toKey = paneDraftKey(key.slice(0, at), to);
+          const present = next[toKey];
+          delete next[key];
+          next[toKey] = {
+            text: [present?.text ?? "", draft.text].filter(t => t.trim()).join("\n\n"),
+            attachments: [...(present?.attachments ?? []), ...draft.attachments],
+          };
+          changed = true;
+        }
+        return changed ? { ...cur, paneDrafts: next } : cur;
+      });
+    },
+    [updateScoped],
+  );
+
   const clearDrafts = useCallback(() => {
     updateScoped(cur => (Object.keys(cur.paneDrafts).length === 0 ? cur : { ...cur, paneDrafts: {} }));
   }, [updateScoped]);
@@ -412,6 +437,7 @@ export function useWorkspaceLayout(accountKey: string) {
     closeDesktop,
     setPaneDraftText,
     setPaneDraftAttachments,
+    moveDrafts,
     clearDrafts,
   };
 }
