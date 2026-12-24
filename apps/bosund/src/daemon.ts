@@ -293,6 +293,10 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
         }),
         log: logLine,
         isPaired: () => pinnedAccount(store.log.db) !== null || pairedRelay(store.log.db) !== null,
+        pairedInfo: () => ({
+          account: pinnedAccount(store.log.db),
+          relay: pairedRelay(store.log.db),
+        }),
         reserveBootstrap: () => slotLock(paths, "pairing"),
         verifyPeer: createLocalPeerVerifier({
           channel,
@@ -315,8 +319,16 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
   }
   if (!pinnedAccount(store.log.db) && (!staging || managed)) {
     try {
-      const pairing = await startLocalPairing(managed ? paths.home : localPairDirectory(env, true), {
-        joiner: machineJoiner(store.log, machine, config.machineName, process.platform),
+      const baseJoiner = machineJoiner(store.log, machine, config.machineName, process.platform);
+      const pairDir = env.BOSUN_LOCAL_SOCKET_DIR || (managed ? paths.home : localPairDirectory(env, true));
+      const pairing = await startLocalPairing(pairDir, {
+        joiner: {
+          ...baseJoiner,
+          persist: async (result) => {
+            await baseJoiner.persist(result);
+            void activation.identityCommitted();
+          },
+        },
         isPaired: () => pinnedAccount(store.log.db) !== null,
         reserve: () => slotLock(paths, "pairing"),
         onError: () => logLine("local pairing did not complete"),
@@ -480,7 +492,8 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     inventoryService = created.inventory;
     if (paired && !staging && !stopping && !identity.enrollmentFenced) {
       try {
-        const socket = await serveTerminalAccess(localPairDirectory(env, true), paths, store.log.db, identity,
+        const dir = env.BOSUN_LOCAL_SOCKET_DIR || localPairDirectory(env, true);
+        const socket = await serveTerminalAccess(dir, paths, store.log.db, identity,
           projects, () => logLine("local terminal access request rejected"));
         if (stopping) await socket.stop();
         else localPairing = socket;
@@ -490,7 +503,7 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     }
     if (terminalSupported && !stopping && !identity.enrollmentFenced) {
       try {
-        const dir = staging ? paths.home : localPairDirectory(env, true);
+        const dir = env.BOSUN_LOCAL_SOCKET_DIR || (staging ? paths.home : localPairDirectory(env, true));
         const socket = await serveLocalProjectAdd(dir, paths, store.log.db, identity,
           projects, () => bosund?.projectsChanged());
         if (stopping) await socket.stop();
@@ -501,7 +514,8 @@ async function runLockedDaemon(paths: BosunPaths, env: Env, ready: () => void): 
     }
     if (consent && !staging && !stopping && !identity.enrollmentFenced) {
       try {
-        const socket = await serveNativeHistoryConsent(localPairDirectory(env, true), paths, consent,
+        const dir = env.BOSUN_LOCAL_SOCKET_DIR || localPairDirectory(env, true);
+        const socket = await serveNativeHistoryConsent(dir, paths, consent,
           enabled => bosund?.setNativeHistoryConsent(enabled), () => logLine("local native history request rejected"));
         if (stopping) await socket.stop();
         else localNativeHistoryConsent = socket;

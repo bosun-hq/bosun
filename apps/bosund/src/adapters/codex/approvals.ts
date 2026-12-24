@@ -1,8 +1,18 @@
+import { lstatSync, realpathSync } from "node:fs";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { sha256 } from "@bosun/crypto";
 import { b64u, commandDigest, type NativeIds } from "@bosun/protocol";
+import { classifyApprovalPath, type ApprovalPathClassification } from "../../approval-path-policy.ts";
+import {
+  evaluateApprovalPolicy,
+  type ApprovalPolicyAction,
+  type ApprovalPolicyDecision,
+  type ApprovalPolicyRule,
+} from "../../approval-policy.ts";
 import { parseSpawnInput, parseSpawnTasksInput, parseTaskActionInput, TASK_MCP_NAME } from "../../subtasks/tools.ts";
+import { verifyTerminalDirectory, type DirectoryIdentity } from "../../terminal/cwd.ts";
 import type { BindInput } from "../bind.ts";
-import type { ApprovalChoice, ApprovalScope } from "../types.ts";
+import type { ApprovalChoice, ApprovalScope, BosunMode } from "../types.ts";
 import { id, nativeCommand, type Change } from "./records.ts";
 import { object, type JsonObject } from "./rpc.ts";
 
@@ -242,4 +252,306 @@ export function approvalResult(approval: NativeApproval, decision: ApprovalChoic
   }
   const native = Object.entries(decisions).find(([, mapped]) => mapped === decision)?.[0];
   return { decision: native };
+}
+
+const CODEX_FILE_CHANGE_TOOL = "file_change";
+const FILE_WRITE_RULE_TOOLS = new Set(["file_change", "apply_patch", "Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+export interface CodexFileChangePolicyInput {
+  cwd: string;
+  requestCwd?: unknown;
+  grantRoot?: unknown;
+  changes: readonly Change[];
+  protectedPaths?: readonly string[];
+  projectRoot?: string;
+}
+
+function withinLexical(root: string, target: string): boolean {
+  const rel = relative(root, target);
+  return rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+}
+
+function classifyCodexPath(
+  root: string,
+  rawPath: string,
+  protectedPaths: readonly string[],
+): ApprovalPathClassification {
+  const resolvedRoot = resolve(root);
+  const direct = classifyApprovalPath(resolvedRoot, rawPath, protectedPaths);
+  if (
+    !direct.outsideProject ||
+    !rawPath ||
+    rawPath.includes("\0") ||
+    !isAbsolute(rawPath) ||
+    rawPath.split(sep).includes("..")
+  ) {
+    return direct;
+  }
+  // On macOS, temp/workspace roots can sit behind a symlinked OS ancestor (e.g. /var -> /private/var)
+  // while Codex reports canonical absolute paths. Re-classify against the physical root only when the
+  // lexical target is inside it; any symlink *inside* the workspace is still resolved by classifyApprovalPath.
+  try {
+    const physicalRoot = realpathSync(resolvedRoot);
+    if (physicalRoot !== resolvedRoot && withinLexical(physicalRoot, resolve(rawPath))) {
+      return classifyApprovalPath(physicalRoot, rawPath, protectedPaths);
+    }
+  } catch {
+    // Keep direct classification when the workspace root cannot be resolved.
+  }
+  return direct;
+}
+
+function resolveChangePath(base: string, rawPath: string): string {
+  // Preserve traversal segments so classifyApprovalPath detects `..` explicitly.
+  return isAbsolute(rawPath) ? rawPath : base + sep + rawPath;
+}
+
+function isValidPathString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes("\0");
+}
+
+function hasDotfileComponent(relPath: string | undefined): boolean {
+  return relPath?.split("/").some(segment => segment.startsWith(".")) ?? false;
+}
+
+function hasInWorkspaceSymlink(workspaceRoot: string, relPath: string | undefined): boolean {
+  if (!relPath) return false;
+  let current: string;
+  try {
+    current = realpathSync(resolve(workspaceRoot));
+  } catch {
+    return true;
+  }
+  for (const segment of relPath.split("/")) {
+    if (!segment) continue;
+    current = join(current, segment);
+    try {
+      if (lstatSync(current).isSymbolicLink()) return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns true ONLY when `workspaceRoot` is a currently verified Bosun-managed worktree
+ * (`<bosunStateRoot>/worktrees/<single-id>`) pinned by a live `rootIdentity`.
+ * Used to exempt plain files strictly inside the active worktree from the blanket `~/.bosun`
+ * ancestor guard while keeping all other `~/.bosun` state and sibling worktrees protected.
+ */
+export function isVerifiedManagedWorktree(
+  workspaceRoot: string,
+  bosunStateRoot: string,
+  rootIdentity: DirectoryIdentity | undefined,
+): boolean {
+  if (!rootIdentity) return false;
+  try {
+    const resolvedWorkspace = resolve(workspaceRoot);
+    if (!verifyTerminalDirectory({ path: resolvedWorkspace, ...rootIdentity })) return false;
+    const physicalState = realpathSync(resolve(bosunStateRoot));
+    const worktreesDir = join(physicalState, "worktrees");
+    const wtStat = lstatSync(worktreesDir);
+    if (!wtStat.isDirectory() || wtStat.isSymbolicLink()) return false;
+    const physicalWorktrees = realpathSync(worktreesDir);
+    if (physicalWorktrees !== worktreesDir) return false;
+    const physicalWorkspace = realpathSync(resolvedWorkspace);
+    const rel = relative(physicalWorktrees, physicalWorkspace);
+    if (!rel || rel === "." || rel === ".." || rel.startsWith(".") || rel.includes(sep) || rel.includes("/")) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Translate a Codex `item/fileChange/requestApproval` payload into Bosun's scoped ApprovalPolicyAction.
+ * Fails closed (`protectedEdit` / `outsideProject` / `pathTargetsUnknown` / `kind: "unknown"`) on any
+ * protected path, outside-project path, symlink escape, traversal, delete/rename, non-null grantRoot,
+ * or malformed/unknown input.
+ */
+export function codexFileChangePolicyAction(input: CodexFileChangePolicyInput): ApprovalPolicyAction {
+  const protectedPaths = input.protectedPaths ?? [];
+  if (!isValidPathString(input.cwd) || !isAbsolute(input.cwd) || !Array.isArray(input.changes) || input.changes.length === 0) {
+    return { tool: CODEX_FILE_CHANGE_TOOL, kind: "unknown", pathTargetsUnknown: true };
+  }
+
+  const workspaceRoot = resolve(input.cwd);
+  const projectRoot = input.projectRoot && isAbsolute(input.projectRoot) && resolve(input.projectRoot) !== workspaceRoot
+    ? resolve(input.projectRoot)
+    : undefined;
+
+  let outsideProject = false;
+  let pathTargetsUnknown = false;
+  let protectedEdit = false;
+  let hasUnknownKind = false;
+  let allCreates = true;
+  const canonicalPaths: string[] = [];
+  const lexicalPaths: string[] = [];
+  const projectCanonicalPaths: string[] = [];
+  const projectLexicalPaths: string[] = [];
+  let projectOutside = false;
+  let projectUnknown = false;
+
+  // Validate optional request-level cwd (e.g. subdirectory inside workspaceRoot).
+  let effectiveBase = workspaceRoot;
+  if (input.requestCwd !== undefined && input.requestCwd !== null) {
+    if (!isValidPathString(input.requestCwd) || input.requestCwd.split(sep).includes("..")) {
+      pathTargetsUnknown = true;
+      protectedEdit = true;
+    } else {
+      const cwdTarget = classifyCodexPath(workspaceRoot, input.requestCwd, protectedPaths);
+      if (cwdTarget.outsideProject) outsideProject = true;
+      if (!cwdTarget.resolved) pathTargetsUnknown = true;
+      if (cwdTarget.protectedPath || cwdTarget.regularFileOrNew === true) protectedEdit = true;
+      if (projectRoot) {
+        const projCwdTarget = classifyCodexPath(projectRoot, resolveChangePath(workspaceRoot, input.requestCwd), protectedPaths);
+        if (projCwdTarget.outsideProject) {
+          outsideProject = true;
+          projectOutside = true;
+        }
+        if (!projCwdTarget.resolved) {
+          pathTargetsUnknown = true;
+          projectUnknown = true;
+        }
+        if (projCwdTarget.protectedPath || projCwdTarget.regularFileOrNew === true) protectedEdit = true;
+      }
+      if (cwdTarget.resolved && !cwdTarget.outsideProject && !cwdTarget.protectedPath && cwdTarget.regularFileOrNew !== true) {
+        effectiveBase = resolve(workspaceRoot, input.requestCwd);
+      }
+    }
+  }
+
+  // Non-null grantRoot requests a wider write root grant; never auto-approve silently.
+  if (input.grantRoot !== undefined && input.grantRoot !== null) {
+    protectedEdit = true;
+    if (!isValidPathString(input.grantRoot)) {
+      pathTargetsUnknown = true;
+    } else {
+      const grantTarget = classifyCodexPath(workspaceRoot, input.grantRoot, protectedPaths);
+      if (grantTarget.outsideProject) outsideProject = true;
+      if (!grantTarget.resolved) pathTargetsUnknown = true;
+    }
+  }
+
+  const inspectPath = (rawPath: string) => {
+    const candidate = effectiveBase === workspaceRoot ? rawPath : resolveChangePath(effectiveBase, rawPath);
+    const target = classifyCodexPath(workspaceRoot, candidate, protectedPaths);
+    if (target.outsideProject) outsideProject = true;
+    if (!target.resolved || !target.canonical) pathTargetsUnknown = true;
+    if (
+      target.protectedPath ||
+      target.regularFileOrNew !== true ||
+      hasDotfileComponent(target.canonical) ||
+      hasDotfileComponent(target.lexical) ||
+      hasInWorkspaceSymlink(workspaceRoot, target.lexical) ||
+      hasInWorkspaceSymlink(workspaceRoot, target.canonical)
+    ) {
+      protectedEdit = true;
+    }
+    if (target.canonical) canonicalPaths.push(target.canonical);
+    if (target.lexical) lexicalPaths.push(target.lexical);
+
+    if (projectRoot) {
+      const projectCandidate = resolveChangePath(effectiveBase, rawPath);
+      const projTarget = classifyCodexPath(projectRoot, projectCandidate, protectedPaths);
+      if (projTarget.outsideProject) {
+        outsideProject = true;
+        projectOutside = true;
+      }
+      if (!projTarget.resolved || !projTarget.canonical) {
+        pathTargetsUnknown = true;
+        projectUnknown = true;
+      }
+      if (
+        projTarget.protectedPath ||
+        projTarget.regularFileOrNew !== true ||
+        hasDotfileComponent(projTarget.canonical) ||
+        hasDotfileComponent(projTarget.lexical) ||
+        hasInWorkspaceSymlink(projectRoot, projTarget.lexical) ||
+        hasInWorkspaceSymlink(projectRoot, projTarget.canonical)
+      ) {
+        protectedEdit = true;
+      }
+      if (projTarget.canonical) projectCanonicalPaths.push(projTarget.canonical);
+      if (projTarget.lexical) projectLexicalPaths.push(projTarget.lexical);
+    }
+  };
+
+  for (const change of input.changes) {
+    if (!change || typeof change !== "object") {
+      hasUnknownKind = true;
+      pathTargetsUnknown = true;
+      continue;
+    }
+    if (change.kind === "add") {
+      // eligible create
+    } else if (change.kind === "update") {
+      allCreates = false;
+    } else if (change.kind === "delete") {
+      allCreates = false;
+      protectedEdit = true;
+    } else {
+      allCreates = false;
+      hasUnknownKind = true;
+      pathTargetsUnknown = true;
+    }
+
+    if (!isValidPathString(change.path)) {
+      hasUnknownKind = true;
+      pathTargetsUnknown = true;
+    } else {
+      inspectPath(change.path);
+    }
+
+    if (change.movePath !== undefined) {
+      allCreates = false;
+      protectedEdit = true;
+      if (!isValidPathString(change.movePath)) {
+        pathTargetsUnknown = true;
+      } else {
+        inspectPath(change.movePath);
+      }
+    }
+  }
+
+  const kind: ApprovalPolicyAction["kind"] = hasUnknownKind ? "unknown" : allCreates ? "create" : "edit";
+  return {
+    tool: CODEX_FILE_CHANGE_TOOL,
+    kind,
+    ...(canonicalPaths.length > 0 && { paths: canonicalPaths }),
+    ...(lexicalPaths.length > 0 && { lexicalPaths }),
+    ...(outsideProject && { outsideProject: true }),
+    ...(pathTargetsUnknown && { pathTargetsUnknown: true }),
+    ...(protectedEdit && { protectedEdit: true }),
+    ...(projectRoot && {
+      projectRuleTarget: {
+        ...(projectCanonicalPaths.length > 0 && { paths: projectCanonicalPaths }),
+        ...(projectLexicalPaths.length > 0 && { lexicalPaths: projectLexicalPaths }),
+        ...(projectOutside && { outsideProject: true }),
+        ...(projectUnknown && { pathTargetsUnknown: true }),
+      },
+    }),
+  };
+}
+
+/**
+ * Evaluate Bosun's scoped approval policy for a Codex `item/fileChange/requestApproval`.
+ * Restrictive (`deny` / `ask`) file-write path_glob rules apply across file-write tool names.
+ */
+export function evaluateCodexFileChangePolicy(
+  mode: BosunMode,
+  input: CodexFileChangePolicyInput,
+  rules: readonly ApprovalPolicyRule[] = [],
+): ApprovalPolicyDecision {
+  const action = codexFileChangePolicyAction(input);
+  const effectiveRules = rules.map(rule =>
+    rule.effect !== "allow" && rule.pattern.kind === "path_glob" && FILE_WRITE_RULE_TOOLS.has(rule.tool)
+      ? { ...rule, tool: CODEX_FILE_CHANGE_TOOL }
+      : rule,
+  );
+  return evaluateApprovalPolicy(mode, action, effectiveRules);
 }

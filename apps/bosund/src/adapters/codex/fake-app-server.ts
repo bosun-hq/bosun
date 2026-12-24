@@ -745,6 +745,26 @@ if (import.meta.main) {
           ];
           request("add-file", "item/fileChange/requestApproval", "file", { reason: "Synthetic new file" });
           item({ type: "fileChange", id: "file", status: "inProgress", changes }, false);
+        } else if (scenario === "auto-edit-file-change") {
+          const spec = JSON.parse(process.argv[3] ?? "{}") as {
+            changes: Array<{ path: string; kind: { type: string; move_path?: string } | string; diff: string }>;
+            grantRoot?: unknown;
+            reason?: unknown;
+            cwd?: unknown;
+            order?: "item-first" | "request-first";
+          };
+          const reqParams: Record<string, unknown> = {
+            grantRoot: spec.grantRoot === undefined ? null : spec.grantRoot,
+            reason: spec.reason === undefined ? null : spec.reason,
+            ...(spec.cwd !== undefined && { cwd: spec.cwd }),
+          };
+          if (spec.order === "request-first") {
+            request("fc-auto", "item/fileChange/requestApproval", "fc-item", reqParams);
+            item({ type: "fileChange", id: "fc-item", status: "inProgress", changes: spec.changes }, false);
+          } else {
+            item({ type: "fileChange", id: "fc-item", status: "inProgress", changes: spec.changes }, false);
+            request("fc-auto", "item/fileChange/requestApproval", "fc-item", reqParams);
+          }
         } else if (scenario === "resume-with-usage") {
           event("model/rerouted", { fromModel: "fixture-model", toModel: "fixture-served-model" });
           const total = { inputTokens: 140, cachedInputTokens: 55, cacheWriteInputTokens: 14,
@@ -1059,6 +1079,23 @@ if (import.meta.main) {
       event("turn/completed", { turn: turn("completed") });
     } else if (frame.id === "add-file" && frame.result?.decision === (["oversize", "near-cap"].includes(process.argv[3] ?? "") ? "decline" : "accept")) {
       event("serverRequest/resolved", { requestId: frame.id });
+      event("turn/completed", { turn: turn("completed") });
+    } else if (frame.id === "fc-auto") {
+      const spec = JSON.parse(process.argv[3] ?? "{}") as {
+        changes: Array<{ path: string; kind: { type: string; move_path?: string } | string; diff: string }>;
+        expectDecision?: string;
+      };
+      const decision = frame.result?.decision;
+      if (spec.expectDecision && decision !== spec.expectDecision) {
+        fault(`expected decision ${spec.expectDecision}, got ${String(decision)}`);
+      }
+      event("serverRequest/resolved", { requestId: frame.id });
+      item({
+        type: "fileChange",
+        id: "fc-item",
+        status: decision === "accept" ? "completed" : "declined",
+        changes: spec.changes,
+      }, true);
       event("turn/completed", { turn: turn("completed") });
     } else if (frame.id === "shell-1" && frame.result?.decision === "acceptForSession" && replyCount++ === 0) {
       event("serverRequest/resolved", { requestId: frame.id });
