@@ -447,6 +447,46 @@ export function clearActivePendingOtp(storage?: Storage | null, now?: number): v
   persistPayload(parsed.payload, storage);
 }
 
+/**
+ * Retires a consumed pending OTP entry for one `(email, relayUrl)` identity (e.g., after OTP
+ * verification succeeds and the user enters existing-account device authorization), clearing
+ * `activeEmail` when it matches while leaving other identities' unverified pending OTPs intact.
+ */
+export function retirePendingOtp(options: {
+  email: string;
+  relayUrl?: string;
+  storage?: Storage | null;
+  now?: number;
+}): void {
+  const storage = options.storage;
+  const targetEmail = normalizePendingOtpEmail(options.email);
+  if (!targetEmail) return;
+  const raw = readRaw(storage);
+  if (raw === null) return;
+  const parsed = parseStorePayload(raw);
+  if (!parsed) {
+    removeRaw(storage);
+    return;
+  }
+  const existing = parsed.payload.byEmail[targetEmail];
+  const targetRelay = options.relayUrl !== undefined ? normalizePendingOtpRelayUrl(options.relayUrl) : undefined;
+  const relayMatches =
+    existing !== undefined && (targetRelay === undefined || targetRelay === "" || existing.relayUrl === targetRelay);
+  if (relayMatches) {
+    delete parsed.payload.byEmail[targetEmail];
+  }
+  if (
+    parsed.payload.activeEmail === targetEmail &&
+    (relayMatches || !parsed.payload.byEmail[targetEmail])
+  ) {
+    parsed.payload.activeEmail = null;
+  }
+  if (options.now !== undefined && Number.isFinite(options.now)) {
+    prunePayload(parsed.payload, options.now);
+  }
+  persistPayload(parsed.payload, storage);
+}
+
 export function clearAllPendingOtp(storage?: Storage | null): void {
   removeRaw(storage);
 }

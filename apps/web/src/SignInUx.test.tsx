@@ -4,6 +4,7 @@ import { resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import {
+  clearActivePendingOtp,
   clearAllPendingOtp,
   createPendingOtpRecord,
   MemoryDeviceKeyStore,
@@ -340,10 +341,9 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(svg.textContent).toContain("Antigravity");
     expect(svg.textContent).toContain("审查变更");
     expect(svg.textContent).toContain("合并");
-    for (const img of Array.from(svg.querySelectorAll("image"))) {
-      const href = img.getAttribute("href") ?? "";
-      expect(href).not.toMatch(/^https?:\/\//i);
-    }
+    expect(svg.querySelectorAll("image")).toHaveLength(0);
+    expect(svg.innerHTML).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/i);
+    expect(svg.innerHTML).not.toContain("lobe-icons");
 
     // Zero demo/preview footer, device simulator, or fake sample controls.
     const fullText = screen.getByTestId("signin-screen").textContent ?? "";
@@ -442,5 +442,108 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     } finally {
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  it("retires consumed pending OTP on existing-account authorization, resumes via verified session on reload, and falls back to email when session expires", async () => {
+    setViewportWidth(1280);
+    // Pre-seed another identity's unverified pending OTP to verify retirement is scoped to this identity.
+    savePendingOtp(
+      createPendingOtpRecord({
+        email: "other@example.test",
+        relayUrl: "wss://relay.bosun.sh",
+      }),
+    );
+    clearActivePendingOtp();
+
+    let sessionValid = false;
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes("/api/auth/email-otp/send-verification-otp")) {
+        return new Response(JSON.stringify({ success: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.includes("/api/auth/sign-in/email-otp")) {
+        sessionValid = true;
+        return new Response(JSON.stringify({ user: { email: "existing@example.test" } }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v0/accounts")) {
+        if (!sessionValid) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), {
+            status: 401,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(
+          JSON.stringify({
+            accountId: "acc_bbbbbbbbbbbbbbbbbbbbbbbbbb",
+            email: "existing@example.test",
+            sponsorOnline: true,
+            sponsorReachable: true,
+            pairV1: true,
+            vaults: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+
+    const authStore = new MemoryLocalStore();
+    const keyStore = new MemoryDeviceKeyStore();
+    const first = render(
+      <App authServices={{ authStore, keyStore, fetchImpl, allowInsecureLoopback: true }} />,
+    );
+
+    // 1. Send OTP and verify for existing encrypted account with no local keys -> enters existing-account authorization.
+    await waitFor(() => expect(screen.getByTestId("signin-email-input")).toBeTruthy());
+    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "existing@example.test" } });
+    fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeTruthy());
+
+    fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "654321" } });
+    fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-existing-account")).toBeTruthy());
+
+    // Consumed pending OTP for existing@example.test MUST be retired (other identity stays intact),
+    // and storage MUST NEVER contain OTP digits, accountId, or credentials.
+    const pendingRaw = window.localStorage.getItem(PENDING_OTP_STORAGE_KEY) ?? "";
+    expect(pendingRaw).not.toContain("existing@example.test");
+    expect(pendingRaw).toContain("other@example.test");
+    expect(pendingRaw).not.toContain("654321");
+    const sessionHintRaw = window.sessionStorage.getItem("bosun.web.pendingDeviceAuth.v1") ?? "";
+    expect(sessionHintRaw).not.toContain("654321");
+    expect(sessionHintRaw).not.toContain("acc_bbbbbbbbbbbbbbbbbbbbbbbbbb");
+    expect(sessionHintRaw).not.toContain("existing@example.test");
+
+    // 2. Refresh while verified server session is still active:
+    //    NEVER restores consumed OTP entry, NEVER skips device authorization into workspace,
+    //    safely resumes existing-account device authorization from live server verification.
+    first.unmount();
+    const second = render(
+      <App authServices={{ authStore, keyStore, fetchImpl, allowInsecureLoopback: true }} />,
+    );
+    await waitFor(() => expect(screen.getByTestId("signin-existing-account")).toBeTruthy());
+    expect(screen.queryByTestId("signin-otp-input")).toBeNull();
+    expect(screen.queryByTestId("bosun-app-shell")).toBeNull();
+    expect(screen.getByTestId("signin-existing-account").closest("[data-testid='signin-screen']")?.textContent).toContain(
+      "existing@example.test",
+    );
+
+    // 3. Refresh after server session expires (401 on /v0/accounts):
+    //    NEVER restores consumed OTP entry; starts cleanly at email without offering a stale resume link.
+    sessionValid = false;
+    second.unmount();
+    render(<App authServices={{ authStore, keyStore, fetchImpl, allowInsecureLoopback: true }} />);
+    await waitFor(() => expect(screen.getByTestId("signin-email-input")).toBeTruthy());
+    await waitFor(() => expect(window.sessionStorage.getItem("bosun.web.pendingDeviceAuth.v1")).toBeNull());
+    expect(screen.queryByTestId("signin-otp-input")).toBeNull();
+    expect(screen.queryByTestId("signin-existing-account")).toBeNull();
+    fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "existing@example.test" } });
+    expect(screen.queryByTestId("signin-resume-otp-btn")).toBeNull();
   });
 });

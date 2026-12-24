@@ -19,7 +19,8 @@ use bosun_client_core::bosun_protocol::{
     join_request, relay_auth_digest,
 };
 use bosun_client_core::editor::{
-    is_app_bundle_helper_cli, locate_bundled_bosun_cli, should_skip_launchd_for_daemon,
+    bundled_helper_manifest_path, is_app_bundle_helper_cli, locate_bundled_bosun_cli,
+    should_skip_launchd_for_daemon,
 };
 use bosun_client_core::{
     AuthState, ClientAction, ClientEngine, EncryptedFileCredentialStore, LiveEngineConfig,
@@ -28,6 +29,7 @@ use bosun_client_core::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
@@ -92,24 +94,66 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
 
     assert!(resolve_default_service_endpoints(Some("https://user:pass@beta.example.test")).is_err());
 
-    // 2. Helper path canonicalization: `/MacOS/../Helpers/bosun` -> `.../Bosun.app/Contents/Helpers/bosun`
+    // 2. Helper path canonicalization & Contents/Resources/bosun.build.json strict verification
     let tmp = TempDirGuard::new("bsn_hlp");
     let app_contents = tmp.0.join("Bosun.app/Contents");
     let macos_dir = app_contents.join("MacOS");
     let helpers_dir = app_contents.join("Helpers");
+    let resources_dir = app_contents.join("Resources");
     std::fs::create_dir_all(&macos_dir).unwrap();
     std::fs::create_dir_all(&helpers_dir).unwrap();
+    std::fs::create_dir_all(&resources_dir).unwrap();
 
+    let host_target = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "darwin-arm64",
+        ("macos", "x86_64") => "darwin-x64",
+        ("linux", "x86_64") => "linux-x64",
+        ("linux", "aarch64") => "linux-arm64",
+        _ => "darwin-arm64",
+    };
+    let wrong_target = if host_target == "darwin-arm64" {
+        "linux-x64"
+    } else {
+        "darwin-arm64"
+    };
+    let sha256_hex = |bytes: &[u8]| -> String {
+        let mut h = Sha256::new();
+        h.update(bytes);
+        h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    };
+
+    let helper_bytes = b"#!/bin/sh\necho ok\n";
+    let helper_hash = sha256_hex(helper_bytes);
     let helper_bin = helpers_dir.join("bosun");
-    std::fs::write(&helper_bin, "#!/bin/sh\necho ok\n").unwrap();
+    std::fs::write(&helper_bin, helper_bytes).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&helper_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+
+    // Bundle helper MUST resolve its manifest under Contents/Resources/bosun.build.json (NOT Helpers).
+    let expected_bundle_manifest = std::fs::canonicalize(&resources_dir)
+        .unwrap()
+        .join("bosun.build.json");
+    assert_eq!(
+        bundled_helper_manifest_path(&helper_bin),
+        Some(expected_bundle_manifest.clone())
+    );
+    // Missing Resources/bosun.build.json -> fail closed!
+    assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_none());
+
+    // Valid Resources/bosun.build.json (runtime + host target + matching sha256) -> accepted!
+    let resources_manifest = resources_dir.join("bosun.build.json");
     std::fs::write(
-        format!("{}.build.json", helper_bin.display()),
-        r#"{"runtime":"bun-standalone-ts","target":"darwin-arm64","version":"0.1.4"}"#,
+        &resources_manifest,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": host_target,
+            "version": "0.1.4",
+            "sha256": helper_hash,
+        })
+        .to_string(),
     )
     .unwrap();
 
@@ -125,8 +169,64 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     );
     assert!(is_app_bundle_helper_cli(&located));
 
-    // Reject Rust-only binary / manifest
-    let rust_bin = helpers_dir.join("bosund");
+    // Tampered sha256 in Resources/bosun.build.json -> rejected!
+    std::fs::write(
+        &resources_manifest,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": host_target,
+            "version": "0.1.4",
+            "sha256": "0".repeat(64),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_none());
+
+    // Wrong target in Resources/bosun.build.json -> rejected!
+    std::fs::write(
+        &resources_manifest,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": wrong_target,
+            "version": "0.1.4",
+            "sha256": helper_hash,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_none());
+
+    // Wrong runtime in Resources/bosun.build.json -> rejected!
+    std::fs::write(
+        &resources_manifest,
+        json!({
+            "runtime": "rust",
+            "target": host_target,
+            "version": "0.1.4",
+            "sha256": helper_hash,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_none());
+
+    // Restore valid bundle manifest for launchd isolation assertions below.
+    std::fs::write(
+        &resources_manifest,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": host_target,
+            "version": "0.1.4",
+            "sha256": helper_hash,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_some());
+
+    // Reject Rust-only binary name (`bosund`)
+    let rust_bin = tmp.0.join("bosund");
     std::fs::write(&rust_bin, "#!/bin/sh\necho rust\n").unwrap();
     #[cfg(unix)]
     {
@@ -135,20 +235,55 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     }
     assert!(locate_bundled_bosun_cli(Some(&rust_bin)).is_none());
 
-    let wrong_manifest_bin = tmp.0.join("bosun-wrong");
-    std::fs::write(&wrong_manifest_bin, "#!/bin/sh\necho x\n").unwrap();
+    // Standalone CLI compatibility outside .app bundle:
+    // (a) No sidecar manifest -> accepted.
+    let standalone_bin = tmp.0.join("bosun");
+    let standalone_bytes = b"#!/bin/sh\necho standalone\n";
+    let standalone_hash = sha256_hex(standalone_bytes);
+    std::fs::write(&standalone_bin, standalone_bytes).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&wrong_manifest_bin, std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        std::fs::set_permissions(&standalone_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_some());
+    assert_eq!(
+        bundled_helper_manifest_path(&standalone_bin),
+        Some(PathBuf::from(format!(
+            "{}.build.json",
+            std::fs::canonicalize(&standalone_bin).unwrap().display()
+        )))
+    );
+
+    // (b) Valid sidecar manifest beside standalone CLI -> accepted.
+    let standalone_sidecar = PathBuf::from(format!("{}.build.json", standalone_bin.display()));
     std::fs::write(
-        format!("{}.build.json", wrong_manifest_bin.display()),
-        r#"{"runtime":"rust"}"#,
+        &standalone_sidecar,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": host_target,
+            "sha256": standalone_hash,
+        })
+        .to_string(),
     )
     .unwrap();
-    assert!(locate_bundled_bosun_cli(Some(&wrong_manifest_bin)).is_none());
+    assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_some());
+
+    // (c) Standalone sidecar with bad sha256 or wrong runtime -> rejected.
+    std::fs::write(
+        &standalone_sidecar,
+        json!({
+            "runtime": "bun-standalone-ts",
+            "target": host_target,
+            "sha256": "f".repeat(64),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_none());
+
+    std::fs::write(&standalone_sidecar, r#"{"runtime":"rust"}"#).unwrap();
+    assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_none());
 
     // 3. Explicit BOSUN_HOME / BOSUN_LOCAL_SOCKET_DIR env or args must ALWAYS skip launchd
     assert!(should_skip_launchd_for_daemon(

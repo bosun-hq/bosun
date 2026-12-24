@@ -4,8 +4,9 @@
  *
  * Builds `apps/desktop/crates/bosun-desktop` in release mode and assembles:
  *  - macOS: `dist/Bosun.app` bundle (`Contents/MacOS/bosun-desktop`, `Contents/Info.plist`,
- *           `Contents/Resources/web-dist`, bundled signed standalone TS CLI `Contents/Helpers/bosun`
- *           + `Contents/Helpers/bosund` wrapper, optional icon & codesign).
+ *           `Contents/Resources/web-dist`, `Contents/Resources/AppIcon.icns`,
+ *           `Contents/Resources/bosun.build.json`, bundled signed standalone TS CLI
+ *           `Contents/Helpers/bosun`, optional codesign).
  *  - Linux: `dist/bosun-desktop-linux-<arch>.tar.gz` containing `bosun-desktop` + desktop metadata.
  *
  * Usage:
@@ -189,15 +190,24 @@ export interface StandaloneTsCliManifest {
   [key: string]: unknown;
 }
 
-export function verifyStandaloneTsCliBinary(binaryPath: string): StandaloneTsCliManifest {
+export function bundledHelperManifestPath(appContentsDir: string): string {
+  return join(appContentsDir, "Resources", "bosun.build.json");
+}
+
+const VALID_CLI_TARGETS = new Set(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);
+
+export function verifyStandaloneTsCliBinary(
+  binaryPath: string,
+  manifestPathOverride?: string,
+): StandaloneTsCliManifest {
   const resolved = resolve(binaryPath);
   if (!existsSync(resolved)) {
     throw new Error(`Bundled Bosun CLI binary not found at ${resolved}`);
   }
-  const manifestPath = `${resolved}.build.json`;
+  const manifestPath = manifestPathOverride ? resolve(manifestPathOverride) : `${resolved}.build.json`;
   if (!existsSync(manifestPath)) {
     throw new Error(
-      `Missing ${basename(manifestPath)} beside ${resolved}. Build the standalone TypeScript CLI with 'bun scripts/build-machine-cli.ts darwin-arm64' (Rust-only bosund binaries lack 'bosun join').`,
+      `Missing ${basename(manifestPath)} for ${resolved}. Build the standalone TypeScript CLI with 'bun scripts/build-machine-cli.ts darwin-arm64' (Rust-only bosund binaries lack 'bosun join').`,
     );
   }
   let parsed: Record<string, unknown>;
@@ -210,6 +220,11 @@ export function verifyStandaloneTsCliBinary(binaryPath: string): StandaloneTsCli
     throw new Error(
       `Refusing non-TypeScript CLI binary '${resolved}' (runtime=${String(parsed.runtime ?? "unknown")}). Expected runtime='bun-standalone-ts' supporting 'bosun join' and 'bosun daemon'.`,
     );
+  }
+  if (parsed.target !== undefined) {
+    if (typeof parsed.target !== "string" || !VALID_CLI_TARGETS.has(parsed.target)) {
+      throw new Error(`Invalid target in ${manifestPath}: ${String(parsed.target)}`);
+    }
   }
   if (parsed.sha256 !== undefined) {
     if (typeof parsed.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(parsed.sha256)) {
@@ -294,20 +309,25 @@ export function buildHelperCodesignPlan(
 }
 
 /**
- * Writes a refreshed sidecar `.build.json` manifest beside the bundled `Contents/Helpers/bosun`
- * AFTER any Mach-O codesigning so its `sha256` matches the final signed helper byte-for-byte.
+ * Writes a refreshed `.build.json` manifest for the bundled `Contents/Helpers/bosun` binary
+ * (placed under `Contents/Resources/bosun.build.json` for macOS `.app` bundles so `Contents/Helpers`
+ * holds ONLY signed Mach-O code objects) AFTER any Mach-O codesigning so its `sha256` matches the
+ * final signed helper byte-for-byte.
  */
 export async function writeBundledHelperManifest(
   destCli: string,
   sourceManifest: StandaloneTsCliManifest,
-): Promise<StandaloneTsCliManifest> {
+  manifestPath?: string,
+): Promise<StandaloneTsCliManifest & { sha256: string }> {
+  const outPath = manifestPath ? resolve(manifestPath) : `${destCli}.build.json`;
   const digest = await sha256(destCli);
-  const updated: StandaloneTsCliManifest = {
+  const updated: StandaloneTsCliManifest & { sha256: string } = {
     ...sourceManifest,
     runtime: "bun-standalone-ts",
     sha256: digest,
   };
-  writeFileSync(`${destCli}.build.json`, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
+  mkdirSync(dirname(outPath), { recursive: true });
+  writeFileSync(outPath, `${JSON.stringify(updated, null, 2)}\n`, "utf8");
   return updated;
 }
 
@@ -582,6 +602,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
     const webDestDir = join(resourcesDir, "web-dist");
     const helpersDir = join(contentsDir, "Helpers");
     const destIcns = join(resourcesDir, "AppIcon.icns");
+    const destHelperManifest = bundledHelperManifestPath(contentsDir);
     if (!iconPng) {
       throw new Error(
         `Missing macOS app icon PNG (checked apps/client/assets/brand/app-icon-macos.png and assets/brand/app-icon-macos.png under ${opts.repoRoot}).`,
@@ -601,7 +622,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
       if (opts.embedBosunCli) {
         const cliSource = opts.bosunCliBin ?? "bun scripts/build-machine-cli.ts darwin-arm64";
         console.log(`[dry-run] embed standalone TS Bosun CLI (${cliSource}) -> ${join(helpersDir, "bosun")}`);
-        console.log(`[dry-run] write daemon wrapper -> ${join(helpersDir, "bosund")}`);
+        console.log(`[dry-run] write helper manifest -> ${destHelperManifest}`);
       }
       if (opts.codesign) {
         const identity = typeof opts.codesign === "string" ? opts.codesign : "-";
@@ -609,7 +630,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
           const plan = buildHelperCodesignPlan(join(helpersDir, "bosun"), identity, opts.repoRoot);
           console.log(`[dry-run] ${plan.signArgv.join(" ")}`);
           console.log(`[dry-run] ${plan.verifyArgv.join(" ")}`);
-          console.log(`[dry-run] refresh ${join(helpersDir, "bosun.build.json")} sha256 after helper signing`);
+          console.log(`[dry-run] refresh ${destHelperManifest} sha256 after helper signing`);
         }
         const appRuntimeArgs = identity === "-" ? ["--timestamp=none"] : ["--options", "runtime", "--timestamp"];
         console.log(`[dry-run] ${codesign} --force ${appRuntimeArgs.join(" ")} --identifier ${opts.bundleId} --sign ${identity} -- ${appDir}`);
@@ -648,15 +669,9 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
       const destCli = join(helpersDir, "bosun");
       copyFileSync(cliSourcePath, destCli);
       chmodSync(destCli, 0o755);
-      const destDaemonWrapper = join(helpersDir, "bosund");
-      writeFileSync(
-        destDaemonWrapper,
-        "#!/bin/sh\nset -eu\nexec \"$(dirname \"$0\")/bosun\" daemon \"$@\"\n",
-        "utf8",
-      );
-      chmodSync(destDaemonWrapper, 0o755);
-      // Write initial manifest (will be refreshed with post-sign sha256 if codesign runs below).
-      await writeBundledHelperManifest(destCli, helperSourceManifest);
+      // Keep Contents/Helpers restricted to signed Mach-O helper binaries only; place metadata
+      // under Contents/Resources/bosun.build.json (refreshed with post-sign sha256 if codesigned).
+      await writeBundledHelperManifest(destCli, helperSourceManifest, destHelperManifest);
     }
 
     if (opts.codesign) {
@@ -670,8 +685,8 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
         }
         await runStep(plan.signArgv, opts.repoRoot, false);
         await runStep(plan.verifyArgv, opts.repoRoot, false);
-        // Re-hash signed Mach-O helper so bosun.build.json stays valid BEFORE sealing Bosun.app.
-        await writeBundledHelperManifest(destCli, helperSourceManifest);
+        // Re-hash signed Mach-O helper into Contents/Resources/bosun.build.json BEFORE sealing Bosun.app.
+        await writeBundledHelperManifest(destCli, helperSourceManifest, destHelperManifest);
       }
       await runStep(
         [codesign, "--force", ...appRuntimeArgs, "--identifier", opts.bundleId, "--sign", identity, "--", appDir],

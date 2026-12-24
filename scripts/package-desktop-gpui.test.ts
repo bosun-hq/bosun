@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { codesign } from "./macos-signing.ts";
 import {
   buildHelperCodesignPlan,
   buildInfoPlist,
   buildMacosAppIconIcns,
   buildStepEnv,
+  bundledHelperManifestPath,
   ICONUTIL_BIN,
   MACOS_ICONSET_ENTRIES,
   packageDesktopGpui,
@@ -187,7 +189,9 @@ describe("package-desktop-gpui.ts", () => {
     const plistWithoutIcon = buildInfoPlist(opts, false);
     expect(plistWithoutIcon).not.toContain("CFBundleIconFile");
 
-    // Dry-run packaging on macOS plans AppIcon.icns BEFORE codesign and never throws when icon exists.
+    // Dry-run packaging on macOS plans AppIcon.icns and Resources/bosun.build.json BEFORE codesign,
+    // keeps Contents/Helpers restricted to the signed `bosun` Mach-O binary (no bosun.build.json or
+    // unsigned shell wrapper in Helpers), and never copies a loose SVG icon.
     const logs: string[] = [];
     const origLog = console.log;
     console.log = (...args: unknown[]) => logs.push(args.map(String).join(" "));
@@ -201,6 +205,9 @@ describe("package-desktop-gpui.ts", () => {
     expect(icnsLogIdx).toBeGreaterThan(-1);
     expect(signLogIdx).toBeGreaterThan(icnsLogIdx);
     expect(logs.some(line => line.includes("app-icon-macos.svg"))).toBe(false);
+    expect(logs.some(line => line.includes("Contents/Resources/bosun.build.json"))).toBe(true);
+    expect(logs.some(line => line.includes("Contents/Helpers/bosun.build.json"))).toBe(false);
+    expect(logs.some(line => line.includes("Contents/Helpers/bosund"))).toBe(false);
 
     if (process.platform === "darwin" && iconPng) {
       const workDir = makeTempDir("bosun-icns-out-");
@@ -238,5 +245,89 @@ describe("package-desktop-gpui.ts", () => {
       });
       expect(await lint.exited).toBe(0);
     }
+  });
+
+  test("ad-hoc codesign seals Bosun.app cleanly with only Mach-O bosun in Helpers and manifest in Resources", async () => {
+    if (process.platform !== "darwin") return;
+    const repoRoot = resolve(import.meta.dir, "..");
+    const iconPng = resolveMacosIconPng(repoRoot);
+    expect(iconPng).not.toBeNull();
+
+    const workDir = makeTempDir("bosun-adhoc-bundle-");
+    const appDir = join(workDir, "Bosun.app");
+    const contentsDir = join(appDir, "Contents");
+    const macosDir = join(contentsDir, "MacOS");
+    const resourcesDir = join(contentsDir, "Resources");
+    const helpersDir = join(contentsDir, "Helpers");
+    mkdirSync(macosDir, { recursive: true });
+    mkdirSync(join(resourcesDir, "web-dist"), { recursive: true });
+    mkdirSync(helpersDir, { recursive: true });
+
+    // Use a real native Mach-O executable copied into the temp bundle (never touches system files).
+    const sampleMachO = "/usr/bin/true";
+    const destAppBin = join(macosDir, "bosun-desktop");
+    const destHelper = join(helpersDir, "bosun");
+    copyFileSync(sampleMachO, destAppBin);
+    chmodSync(destAppBin, 0o755);
+    copyFileSync(sampleMachO, destHelper);
+    chmodSync(destHelper, 0o755);
+    writeFileSync(join(resourcesDir, "web-dist", "index.html"), "<!doctype html><title>Bosun</title>\n", "utf8");
+
+    const opts = parseArgs(["--target", "macos"], repoRoot, {});
+    await buildMacosAppIconIcns(iconPng!, join(resourcesDir, "AppIcon.icns"), { cwd: repoRoot });
+    writeFileSync(join(contentsDir, "Info.plist"), buildInfoPlist(opts, true), "utf8");
+
+    const helperManifest = bundledHelperManifestPath(contentsDir);
+    expect(helperManifest).toBe(join(resourcesDir, "bosun.build.json"));
+
+    // Bottom-up ad-hoc signing (NO --deep during signing):
+    // 1. Sign Contents/Helpers/bosun with allow-jit entitlement & identifier dev.bosun.bosund
+    // 2. Verify signed helper strictly
+    // 3. Refresh Contents/Resources/bosun.build.json sha256 AFTER signing helper
+    // 4. Sign outer Bosun.app without --deep
+    // 5. Verify outer Bosun.app with codesign --verify --deep --strict
+    const plan = buildHelperCodesignPlan(destHelper, "-", repoRoot);
+    const runChecked = async (argv: string[]) => {
+      const p = Bun.spawn(argv, { cwd: repoRoot, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+      const [code, stdout, stderr] = await Promise.all([
+        p.exited,
+        new Response(p.stdout).text(),
+        new Response(p.stderr).text(),
+      ]);
+      if (code !== 0) {
+        throw new Error(`Command failed (${code}): ${argv.join(" ")}\n${stderr || stdout}`);
+      }
+    };
+
+    await runChecked(plan.signArgv);
+    await runChecked(plan.verifyArgv);
+    const hostTarget = `darwin-${process.arch}`;
+    const refreshed = await writeBundledHelperManifest(
+      destHelper,
+      { runtime: "bun-standalone-ts", target: hostTarget, version: opts.version },
+      helperManifest,
+    );
+    expect(() => verifyStandaloneTsCliBinary(destHelper, helperManifest)).not.toThrow();
+    expect(refreshed.sha256).toMatch(/^[a-f0-9]{64}$/);
+
+    // Helpers directory MUST contain ONLY the signed Mach-O helper binary `bosun`!
+    expect(readdirSync(helpersDir)).toEqual(["bosun"]);
+    expect(existsSync(join(helpersDir, "bosun.build.json"))).toBe(false);
+    expect(existsSync(join(helpersDir, "bosund"))).toBe(false);
+    expect(existsSync(helperManifest)).toBe(true);
+
+    // Sign outer Bosun.app WITHOUT --deep, then verify strictly WITH --verify --deep --strict!
+    await runChecked([
+      codesign,
+      "--force",
+      "--timestamp=none",
+      "--identifier",
+      opts.bundleId,
+      "--sign",
+      "-",
+      "--",
+      appDir,
+    ]);
+    await runChecked([codesign, "--verify", "--deep", "--strict", "--", appDir]);
   });
 });

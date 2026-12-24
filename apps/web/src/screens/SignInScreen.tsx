@@ -30,6 +30,7 @@ import {
   prepareAccountLocalStore,
   recoverySyncSlotFor,
   remainingCooldownSeconds,
+  retirePendingOtp,
   saveDeviceKeys,
   savePendingOtp,
   savePersistedWebSession,
@@ -102,6 +103,54 @@ const STALE_RECOVERY_CODES = new Set([
 ]);
 
 const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const PENDING_DEVICE_AUTH_SESSION_KEY = "bosun.web.pendingDeviceAuth.v1";
+
+interface PendingDeviceAuthHint {
+  v: 1;
+  relayUrl: string;
+}
+
+function readPendingDeviceAuthHint(): PendingDeviceAuthHint | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_DEVICE_AUTH_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingDeviceAuthHint> | null;
+    if (!parsed || parsed.v !== 1 || typeof parsed.relayUrl !== "string" || !parsed.relayUrl.trim()) {
+      window.sessionStorage.removeItem(PENDING_DEVICE_AUTH_SESSION_KEY);
+      return null;
+    }
+    return { v: 1, relayUrl: parsed.relayUrl.trim() };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Stores ONLY the non-secret relay origin marker in `sessionStorage` while awaiting cross-device
+ * authorization so refreshing the current tab can safely re-verify via `GET /v0/accounts` using the
+ * browser's HTTP-only session cookie. Never stores credentials, tokens, email, accountId, or OTP.
+ */
+function savePendingDeviceAuthHint(relayUrl: string): void {
+  if (typeof window === "undefined") return;
+  const trimmed = relayUrl.trim();
+  if (!trimmed) return;
+  try {
+    const payload: PendingDeviceAuthHint = { v: 1, relayUrl: trimmed };
+    window.sessionStorage.setItem(PENDING_DEVICE_AUTH_SESSION_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore restricted/private sessionStorage errors.
+  }
+}
+
+function clearPendingDeviceAuthHint(): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.removeItem(PENDING_DEVICE_AUTH_SESSION_KEY);
+  } catch {
+    // Ignore restricted/private sessionStorage errors.
+  }
+}
 
 function sanitizeOtpInput(raw: string): string {
   return raw.normalize("NFKC").replace(/\D+/g, "").slice(0, 6);
@@ -179,6 +228,7 @@ export function SignInScreen({
   const emailInputRef = useRef<HTMLInputElement | null>(null);
   const otpInputRef = useRef<HTMLInputElement | null>(null);
   const prevStepRef = useRef<"email" | "otp" | "existing-account">(step);
+  const userInteractedRef = useRef(false);
   const keyStoreRef = useRef<DeviceKeyStore | null>(null);
   const recoverySyncRef = useRef<RecoverySyncKeyStore | null>(null);
   const authStoreRef = useRef<WebLocalStore | null>(null);
@@ -378,6 +428,7 @@ export function SignInScreen({
         allowLoopback,
       );
       clearAllPendingOtp();
+      clearPendingDeviceAuthHint();
       setPendingOtp(null);
       onAuthenticated(session, {
         relayUrl: params.socketUrl,
@@ -391,7 +442,21 @@ export function SignInScreen({
     }
   };
 
-  const enterExistingAccountFallback = (ctx: ExistingAccountContext) => {
+  const enterExistingAccountFallback = (
+    ctx: ExistingAccountContext,
+    opts?: { relayUrl?: string; verifiedEmail?: string },
+  ) => {
+    if (!desktopBridge) {
+      const relay = opts?.relayUrl ?? urlInput;
+      if (opts?.verifiedEmail) {
+        retirePendingOtp({ email: opts.verifiedEmail, relayUrl: relay });
+      }
+      if (ctx.email) {
+        retirePendingOtp({ email: ctx.email, relayUrl: relay });
+      }
+      savePendingDeviceAuthHint(relay);
+    }
+    setPendingOtp(null);
     setExistingCtx(ctx);
     const hasPrimaryAlt = ctx.sponsorReachable || ctx.sponsorOnline || (!desktopBridge && ctx.hasPassphraseVault);
     setManualRecoveryOpen(!hasPrimaryAlt);
@@ -403,8 +468,70 @@ export function SignInScreen({
     );
   };
 
+  // On reload after verified OTP entered `existing-account` (with consumed pending OTP retired),
+  // safely verify the live server session via `GET /v0/accounts`: resume device authorization when
+  // the session is still valid, otherwise clear the hint and remain cleanly at the email step.
+  useEffect(() => {
+    if (desktopBridge || initialPending) return;
+    const hint = readPendingDeviceAuthHint();
+    if (!hint) return;
+    let validated: { socketUrl: string; httpOrigin: string };
+    try {
+      validated = validateRelayUrl(hint.relayUrl, allowLoopback);
+    } catch {
+      clearPendingDeviceAuthHint();
+      return;
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    const client = new WebAccountClient({
+      relayUrl: validated.socketUrl,
+      allowInsecureLoopback: allowLoopback,
+      ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+      ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
+    });
+
+    void client
+      .lookupAccount(controller.signal)
+      .then(lookup => {
+        if (cancelled || userInteractedRef.current) return;
+        if (!lookup.accountId) {
+          clearPendingDeviceAuthHint();
+          return;
+        }
+        const resolvedEmail = lookup.email ?? "";
+        if (resolvedEmail) setEmail(resolvedEmail);
+        setUrlInput(validated.socketUrl);
+        enterExistingAccountFallback(
+          {
+            accountId: lookup.accountId,
+            email: resolvedEmail,
+            sponsorOnline: lookup.sponsorOnline,
+            sponsorReachable: lookup.sponsorReachable,
+            pairV1: lookup.pairV1,
+            hasPassphraseVault: lookup.hasPassphraseVault,
+          },
+          { relayUrl: validated.socketUrl },
+        );
+      })
+      .catch(() => {
+        if (cancelled || controller.signal.aborted) return;
+        clearPendingDeviceAuthHint();
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+    // Mount-only resume check when reloading while awaiting device authorization.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   const handleSendOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    userInteractedRef.current = true;
+    clearPendingDeviceAuthHint();
     const trimmedEmail = email.trim();
     if (!trimmedEmail) return;
     if (!EMAIL_PATTERN.test(trimmedEmail)) {
@@ -665,15 +792,19 @@ export function SignInScreen({
       }
 
       // 4. Cross-device / non-managed legacy account with no local keys or recovery-sync slot:
-      //    preserve the account and offer ONLY real account-preserving authorization options.
-      enterExistingAccountFallback({
-        accountId: lookup.accountId,
-        email: resolvedEmail,
-        sponsorOnline: lookup.sponsorOnline,
-        sponsorReachable: lookup.sponsorReachable,
-        pairV1: lookup.pairV1,
-        hasPassphraseVault: lookup.hasPassphraseVault,
-      });
+      //    retire the consumed OTP for this identity and offer ONLY real account-preserving
+      //    authorization options.
+      enterExistingAccountFallback(
+        {
+          accountId: lookup.accountId,
+          email: resolvedEmail,
+          sponsorOnline: lookup.sponsorOnline,
+          sponsorReachable: lookup.sponsorReachable,
+          pairV1: lookup.pairV1,
+          hasPassphraseVault: lookup.hasPassphraseVault,
+        },
+        { relayUrl: validated.socketUrl, verifiedEmail: trimmedEmail },
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "登录验证失败，请重试。");
     } finally {
@@ -905,6 +1036,7 @@ export function SignInScreen({
   };
 
   const resetToEmailStep = () => {
+    userInteractedRef.current = true;
     pairingHandle?.cancel();
     setPairingHandle(null);
     if (desktopPairing && desktopBridge) {
@@ -912,6 +1044,7 @@ export function SignInScreen({
     }
     if (!desktopBridge) {
       clearActivePendingOtp();
+      clearPendingDeviceAuthHint();
     }
     setDesktopPairing(null);
     setExistingCtx(null);
@@ -1028,6 +1161,7 @@ export function SignInScreen({
                       id="signin-email-input"
                       type="email"
                       required
+                      readOnly={busy}
                       autoComplete="email"
                       inputMode="email"
                       aria-invalid={Boolean(errorMsg)}
@@ -1037,6 +1171,7 @@ export function SignInScreen({
                       placeholder="you@example.com"
                       value={email}
                       onChange={e => {
+                        userInteractedRef.current = true;
                         setEmail(e.target.value);
                         if (errorMsg) setErrorMsg(null);
                       }}
@@ -1096,6 +1231,7 @@ export function SignInScreen({
                       id="signin-otp-input"
                       ref={otpInputRef}
                       type="text"
+                      readOnly={busy}
                       inputMode="numeric"
                       pattern="[0-9]*"
                       maxLength={6}

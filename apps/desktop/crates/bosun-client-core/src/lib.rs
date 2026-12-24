@@ -36,9 +36,9 @@ pub use credentials::{
 pub use editor::resolve_local_socket_dir;
 pub use editor::{
     EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalDaemonStatus,
-    LocalOpenRequest, PickedProjectDirectory, discover_editors, inspect_local_daemon,
-    locate_bundled_bosun_cli, open_in_editor, open_via_local_daemon, probe_local_daemon,
-    start_bundled_bosun_daemon, start_local_daemon_service,
+    LocalOpenRequest, PickedProjectDirectory, bundled_helper_manifest_path, discover_editors,
+    inspect_local_daemon, locate_bundled_bosun_cli, open_in_editor, open_via_local_daemon,
+    probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,

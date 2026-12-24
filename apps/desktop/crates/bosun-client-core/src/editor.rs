@@ -12,6 +12,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 #[cfg(unix)]
@@ -378,28 +379,153 @@ pub fn should_skip_launchd_for_daemon(
     bosun_home.is_some() || socket_dir.is_some() || env_isolated || is_ts_script || cfg!(test)
 }
 
-/// Checks whether a candidate CLI binary is explicitly marked as a Rust-only `bosund` build
-/// (which lacks `bosun join`) via its sidecar `.build.json` manifest or executable name.
+/// Resolves the build manifest path for a `bosun` CLI binary:
+/// - For packaged macOS app helpers (`*.app/Contents/Helpers/bosun`), returns
+///   `*.app/Contents/Resources/bosun.build.json` so `Contents/Helpers` contains ONLY signed
+///   Mach-O binaries (macOS codesign rejects non-code files under `Contents/Helpers`).
+/// - For standalone CLI binaries outside an `.app` bundle, returns `<binary>.build.json`.
+pub fn bundled_helper_manifest_path(cli_path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(cli_path).unwrap_or_else(|_| cli_path.to_path_buf());
+    if is_app_bundle_helper_cli(&resolved) {
+        let contents_dir = resolved.parent()?.parent()?;
+        return Some(contents_dir.join("Resources").join("bosun.build.json"));
+    }
+    Some(PathBuf::from(format!("{}.build.json", resolved.display())))
+}
+
+fn expected_host_cli_target() -> Option<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        _ => None,
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_cli_manifest(
+    binary_path: &Path,
+    manifest_path: &Path,
+    require_strict_fields: bool,
+) -> bool {
+    let Ok(meta) = fs::metadata(manifest_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+
+    // Strict runtime check: MUST be the standalone TypeScript CLI supporting `bosun join`.
+    if obj.get("runtime").and_then(Value::as_str) != Some("bun-standalone-ts") {
+        return false;
+    }
+
+    // Strict target check: required for packaged app helpers, verified whenever present for standalone.
+    match obj.get("target") {
+        Some(target_val) => {
+            let Some(target) = target_val.as_str() else {
+                return false;
+            };
+            if let Some(expected) = expected_host_cli_target()
+                && target != expected
+            {
+                return false;
+            }
+        }
+        None if require_strict_fields => return false,
+        None => {}
+    }
+
+    // Strict SHA-256 hash check: required for packaged app helpers, verified whenever present for standalone.
+    match obj.get("sha256") {
+        Some(hash_val) => {
+            let Some(expected_hash) = hash_val.as_str() else {
+                return false;
+            };
+            if !is_valid_sha256_hex(expected_hash) {
+                return false;
+            }
+            let Some(actual_hash) = sha256_file_hex(binary_path) else {
+                return false;
+            };
+            if actual_hash != expected_hash {
+                return false;
+            }
+        }
+        None if require_strict_fields => return false,
+        None => {}
+    }
+
+    true
+}
+
+/// Checks whether a candidate CLI binary is a valid standalone TypeScript `bosun` build
+/// (supporting `bosun join` and `bosun daemon`, explicitly rejecting Rust-only `bosund`):
+/// - For packaged app helpers (`*.app/Contents/Helpers/bosun`), requires a valid
+///   `*.app/Contents/Resources/bosun.build.json` matching `runtime`, host `target`, and `sha256`.
+/// - For standalone CLI binaries outside `.app` bundles, preserves standalone compatibility when
+///   no sidecar `.build.json` exists, and strictly validates `runtime`, `target`, and `sha256`
+///   whenever a sidecar `<binary>.build.json` is present.
 fn is_valid_ts_bosun_cli(path: &Path) -> bool {
     if !is_executable(path) {
         // Also allow `.ts` entrypoint scripts in test/dev environments when explicitly supplied.
         let is_ts_script = path.extension().and_then(|e| e.to_str()) == Some("ts")
             && fs::metadata(path).is_ok_and(|m| m.is_file());
-        if !is_ts_script {
-            return false;
-        }
+        return is_ts_script;
     }
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if name == "bosund" {
         return false;
     }
-    let manifest = PathBuf::from(format!("{}.build.json", path.display()));
-    if let Ok(raw) = fs::read_to_string(&manifest)
-        && let Ok(parsed) = serde_json::from_str::<Value>(&raw)
-        && let Some(runtime) = parsed.get("runtime").and_then(Value::as_str)
-        && runtime != "bun-standalone-ts"
-    {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.file_name().and_then(|n| n.to_str()) == Some("bosund") {
         return false;
+    }
+
+    if is_app_bundle_helper_cli(&resolved) {
+        let Some(manifest) = bundled_helper_manifest_path(&resolved) else {
+            return false;
+        };
+        return validate_cli_manifest(&resolved, &manifest, true);
+    }
+
+    if let Some(sidecar) = bundled_helper_manifest_path(&resolved)
+        && fs::symlink_metadata(&sidecar).is_ok()
+    {
+        return validate_cli_manifest(&resolved, &sidecar, false);
     }
     true
 }

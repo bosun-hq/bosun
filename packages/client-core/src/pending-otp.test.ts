@@ -13,6 +13,7 @@ import {
   PENDING_OTP_STORAGE_KEY,
   remainingCooldownSeconds,
   remainingExpirySeconds,
+  retirePendingOtp,
   savePendingOtp,
   subscribePendingOtpCrossTab,
   updatePendingOtpCooldown,
@@ -437,5 +438,32 @@ describe("AccountHttpError & WebAccountClient Retry-After parsing", () => {
     expect((caught503 as AccountHttpError).status).toBe(503);
     expect((caught503 as AccountHttpError).message).toBe("Email sign-in unavailable");
     expect((caught503 as AccountHttpError).retryAfterSeconds).toBeUndefined();
+  });
+
+  test("retirePendingOtp removes only the verified identity/relay entry while preserving other identities", () => {
+    const storage = new MockStorage();
+    const t0 = 1_750_000_000_000;
+    const relayA = "wss://relay.bosun.sh";
+    const relayB = "wss://other.bosun.sh";
+    const alice = createPendingOtpRecord({ email: "alice@example.test", relayUrl: relayA, now: t0 });
+    const bob = createPendingOtpRecord({ email: "bob@example.test", relayUrl: relayA, now: t0 + 1_000 });
+    savePendingOtp(bob, storage, t0 + 1_000);
+    savePendingOtp(alice, storage, t0 + 2_000);
+
+    // Wrong relay must NOT retire Alice's record.
+    retirePendingOtp({ email: "alice@example.test", relayUrl: relayB, storage, now: t0 + 3_000 });
+    expect(loadPendingOtp({ relayUrl: relayA, now: t0 + 3_000, storage })?.email).toBe("alice@example.test");
+
+    // Matching identity + relay retires Alice (both activeEmail and byEmail) while keeping Bob intact.
+    retirePendingOtp({ email: "ALICE@example.test", relayUrl: relayA, storage, now: t0 + 4_000 });
+    expect(loadPendingOtp({ relayUrl: relayA, now: t0 + 4_000, storage })).toBeNull();
+    expect(loadPendingOtp({ email: "alice@example.test", relayUrl: relayA, now: t0 + 4_000, storage })).toBeNull();
+    expect(loadPendingOtp({ email: "bob@example.test", relayUrl: relayA, now: t0 + 4_000, storage })?.email).toBe(
+      "bob@example.test",
+    );
+
+    // Retiring the last remaining entry removes the storage key completely.
+    retirePendingOtp({ email: "bob@example.test", relayUrl: relayA, storage, now: t0 + 5_000 });
+    expect(storage.getItem(PENDING_OTP_STORAGE_KEY)).toBeNull();
   });
 });
