@@ -1,4 +1,4 @@
-import { canonicalBytes, sealBox, sha256 } from "@bosun/crypto";
+import { canonicalBytes, sealBox, sha256, type BlobReference } from "@bosun/crypto";
 import {
   BlobIntegrityError,
   BlobNetworkError,
@@ -33,6 +33,7 @@ import {
   readUsageSummary,
   RUNTIME_IDS,
   runPairSponsor,
+  stageThreadMetaProofs,
   waitForPair,
   WebSocketRendezvous,
   type CommittedKey,
@@ -53,6 +54,7 @@ import {
   genesisHash,
   HlcClock,
   META_FUTURE_MS,
+  stageSnapshot,
   THREAD_MOVED_KIND,
   type ThreadMoveCommand,
   mergeMeta,
@@ -64,6 +66,7 @@ import {
   ThreadCursor,
   type ArtifactRecordData,
   type CommandEnvelope,
+  type MetaEnvelope,
   type MetaState,
   type MetaStreamCursor,
   type MetaUpdate,
@@ -76,6 +79,7 @@ import {
   readProjectFolders,
   type FolderNavigation,
   type ProjectFolders,
+  validateWorkspaceRecordOwner,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -182,6 +186,7 @@ import {
   type MoveThreadResult,
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
+import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
@@ -284,6 +289,16 @@ interface ThreadHead {
   /** The last record was passed over unread, so the next one's `prev` cannot be checked. */
   unread?: boolean;
 }
+
+/** A thread that is new here and starts at a snapshot. */
+interface SnapshotStart {
+  /** The epoch to start at, after a later one did not work. The relay picks the latest when absent. */
+  epoch?: number;
+  /** What the relay sent for the thread while its snapshot is read. */
+  held?: [msg: Record<string, unknown>, rawText: string][] | undefined;
+}
+
+type SnapshotContent = { items: RecordBody[]; proofs: MetaEnvelope[] };
 
 /** Where a timeline item belongs (`first`) and which record it currently shows (`latest`). */
 interface ItemPosition {
@@ -959,7 +974,8 @@ export class WebLiveSession implements BosunDataSource {
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
   private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
   private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
-  private readonly threadLatestIncomingPos = new Map<ThreadId, ReadPosition>();
+  /** `ts` is set when a snapshot hides the exact record. */
+  private readonly threadLatestIncomingPos = new Map<ThreadId, ReadPosition & { ts?: number }>();
   private readonly threadMetaStates = new Map<ThreadId, MetaState>();
   private readonly threadMetaCursors = new Map<ThreadId, MetaStreamCursor>();
   private readonly activeMetaSubs = new Map<ThreadId, ActiveMetaSub>();
@@ -986,6 +1002,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly refetchingThreads = new Set<ThreadId>();
   /** Threads of removed machines whose history is being collected. It is checked as a whole before any of it shows. */
   private readonly removedWriterReads = new Map<ThreadId, RemovedWriterRead>();
+  private readonly snapshotStarts = new Map<ThreadId, SnapshotStart>();
   /** Threads deleted for good on any device. They never come back. */
   private readonly deletedThreads = new Set<ThreadId>();
   private deletionCursor = 0;
@@ -1776,6 +1793,13 @@ export class WebLiveSession implements BosunDataSource {
         await this.localStore.acknowledge(msg.id);
         return;
       }
+      const start = typeof msg.thread === "string" ? this.snapshotStarts.get(msg.thread) : undefined;
+      if (code === "invalid" && start && start.epoch === undefined) {
+        // This relay cannot pick the latest epoch.
+        start.epoch = 0;
+        await this.followThread(msg.thread as ThreadId);
+        return;
+      }
       if (this.pendingPushAck) {
         this.settlePendingPush(false);
       }
@@ -1811,6 +1835,7 @@ export class WebLiveSession implements BosunDataSource {
       this.blockedThreads.clear();
       this.refetchingThreads.clear();
       this.removedWriterReads.clear();
+      this.snapshotStarts.clear();
       this.deletionReplay = null;
       this.replayedThreads.clear();
       this.grantsSynced = false;
@@ -2039,6 +2064,12 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    const held = typeof msg.thread === "string" ? this.snapshotStarts.get(msg.thread)?.held : undefined;
+    if (held) {
+      held.push([msg, rawText]);
+      return;
+    }
+
     if (type === "rec" && typeof msg.thread === "string") {
       await this.handleRecord(msg.thread, msg);
       return;
@@ -2203,15 +2234,18 @@ export class WebLiveSession implements BosunDataSource {
    * record of each thread that is still valid: read up to there, then check the whole chain at once.
    */
   private async followRemovedWriter(threadId: ThreadId): Promise<void> {
+    this.snapshotStarts.delete(threadId);
     this.markRemovedMachine(threadId);
     const cutoff = this.list.cutoff(this.keyrings.get(threadId)!.writer!, threadId);
     // Without a cutoff nothing more can be verified. What this device verified before the removal stays.
     if (!cutoff || this.removedWriterReads.has(threadId)) return;
     const { cursor, unread } = this.headOf(threadId);
     if (!unread && compareReadPosition({ epoch: cursor.epoch, seq: cursor.lastAppliedSeq }, cutoff) >= 0) return;
-    const from = unread
-      ? { epoch: 0, seq: 0, headHash: genesisHash() }
-      : { epoch: cursor.epoch, seq: cursor.lastAppliedSeq, headHash: cursor.headHash };
+    const from = this.isNewThread(threadId)
+      ? { epoch: cutoff.epoch, seq: 0, headHash: genesisHash() }
+      : unread
+        ? { epoch: 0, seq: 0, headHash: genesisHash() }
+        : { epoch: cursor.epoch, seq: cursor.lastAppliedSeq, headHash: cursor.headHash };
     this.startRemovedWriterRead(threadId, from);
   }
 
@@ -2247,18 +2281,33 @@ export class WebLiveSession implements BosunDataSource {
         }
       }
     } catch {
-      if (from.seq > 0) this.startRemovedWriterRead(threadId, { epoch: 0, seq: 0, headHash: genesisHash() });
+      if (from.seq > 0 || from.epoch > 0) this.startRemovedWriterRead(threadId, { epoch: 0, seq: 0, headHash: genesisHash() });
+      return;
+    }
+    if (from.seq === 0 && from.epoch > 0) {
+      this.readSnapshot(threadId, history[0]!, async content => {
+        if (this.deletedThreads.has(threadId)) return;
+        if (!content) return this.startRemovedWriterRead(threadId, { epoch: 0, seq: 0, headHash: genesisHash() });
+        await this.applySnapshot(threadId, history[0]!, content);
+        await this.applyRemovedHistory(threadId, history.slice(1));
+      });
       return;
     }
     if (!complete) {
       this.skippedFrom.set(threadId, { cursor: new ThreadCursor(0, 0, genesisHash()), frameKey: null });
     }
+    await this.applyRemovedHistory(threadId, history);
+  }
+
+  private async applyRemovedHistory(threadId: ThreadId, history: readonly OpenedRecord[]): Promise<void> {
     for (const opened of history) await this.applyOpenedRecord(threadId, opened);
-    const last = history.at(-1)!;
-    this.threadHeads.set(threadId, {
-      cursor: new ThreadCursor(last.envelope.epoch, last.envelope.seq, last.hash),
-      frameKey: last.envelope.key,
-    });
+    const last = history.at(-1);
+    if (last) {
+      this.threadHeads.set(threadId, {
+        cursor: new ThreadCursor(last.envelope.epoch, last.envelope.seq, last.hash),
+        frameKey: last.envelope.key,
+      });
+    }
     this.markRemovedMachine(threadId);
   }
 
@@ -2303,7 +2352,7 @@ export class WebLiveSession implements BosunDataSource {
         this.threadsMap, this.threadHeads, this.threadStreams, this.threadRuns, this.threadLatestPos,
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
         this.incomingRecords, this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
-        this.removedWriterReads, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
+        this.removedWriterReads, this.snapshotStarts, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
       ]) state.delete(id);
       for (const [key, material] of this.openedKeyMaterials) {
         if (material.scope !== id) continue;
@@ -2955,7 +3004,11 @@ export class WebLiveSession implements BosunDataSource {
     this.followedThreads.add(threadId);
     this.blockedThreads.delete(threadId);
     if (this.isWriterRemoved(threadId)) return this.followRemovedWriter(threadId);
-    const { epoch, lastAppliedSeq: after } = this.headOf(threadId).cursor;
+    if (this.isNewThread(threadId) && !this.snapshotStarts.has(threadId)) this.snapshotStarts.set(threadId, {});
+    const start = this.snapshotStarts.get(threadId);
+    const { epoch, lastAppliedSeq } = this.headOf(threadId).cursor;
+    // Without a position the relay starts at the latest epoch.
+    const position = !start ? { epoch, after: lastAppliedSeq } : start.epoch === undefined ? {} : { epoch: start.epoch, after: 0 };
     if (this.metaResumeSupported) {
       let cursor = this.threadMetaCursors.get(threadId);
       if (!cursor) {
@@ -2977,18 +3030,23 @@ export class WebLiveSession implements BosunDataSource {
         v: 0,
         t: "sub",
         thread: threadId,
-        epoch,
-        after,
+        ...position,
         metaResume: { id, after: cursor, reject: true },
       });
     } else {
-      this.sendWire({ v: 0, t: "sub", thread: threadId, epoch, after, meta: true });
+      this.sendWire({ v: 0, t: "sub", thread: threadId, ...position, meta: true });
     }
     const existingSnap = this.threadsMap.get(threadId);
     if (existingSnap && this.syncThreadStatus(threadId, existingSnap)) {
       this.emit({ type: "thread", threadId });
       this.emit({ type: "threads" });
     }
+  }
+
+  /** Whether this device has shown or read nothing of the thread yet. */
+  private isNewThread(threadId: ThreadId): boolean {
+    const { cursor, unread } = this.headOf(threadId);
+    return !this.threadsMap.has(threadId) && !this.skippedFrom.has(threadId) && !unread && cursor.epoch === 0 && cursor.lastAppliedSeq === 0;
   }
 
   private headOf(threadId: ThreadId): ThreadHead {
@@ -3069,15 +3127,18 @@ export class WebLiveSession implements BosunDataSource {
     else delete snap.changedFiles;
   }
 
-  private recordPositionSeen(threadId: ThreadId, pos: ReadPosition, body: { kind?: unknown; status?: unknown }): void {
+  private recordPositionSeen(threadId: ThreadId, at: ReadPosition, body: RecordBody): void {
+    const inSnapshot = isSnapshotPosition(at);
+    const pos = { epoch: at.epoch, seq: Math.ceil(at.seq) };
     const prev = this.threadLatestPos.get(threadId);
     if (!prev || compareReadPosition(pos, prev) > 0) {
       this.threadLatestPos.set(threadId, pos);
     }
     if (isIncomingUnreadRecord(body)) {
       const prevIn = this.threadLatestIncomingPos.get(threadId);
-      if (!prevIn || compareReadPosition(pos, prevIn) > 0) {
-        this.threadLatestIncomingPos.set(threadId, pos);
+      const order = prevIn ? compareReadPosition(pos, prevIn) : 1;
+      if (order > 0 || (order === 0 && body.ts > (prevIn?.ts ?? Infinity))) {
+        this.threadLatestIncomingPos.set(threadId, { ...pos, ...(inSnapshot ? { ts: body.ts } : {}) });
       }
     }
   }
@@ -3108,7 +3169,9 @@ export class WebLiveSession implements BosunDataSource {
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
     if (latestIn) {
-      snap.summary.unread = !readUpTo || compareReadPosition(latestIn, readUpTo) > 0 ? 1 : 0;
+      // For an item from a snapshot, a mark set after it was written counts too.
+      const seen = readUpTo && (compareReadPosition(latestIn, readUpTo) <= 0 || (ms?.readUpTo?.hlc.wall ?? 0) >= (latestIn.ts ?? Infinity));
+      snap.summary.unread = seen ? 0 : 1;
     } else if (readUpTo) {
       snap.summary.unread = 0;
     }
@@ -3226,7 +3289,8 @@ export class WebLiveSession implements BosunDataSource {
 
   /** Deferred metadata lives in memory only, so the stored cursor must not pass it. */
   private async persistMetaCursor(threadId: ThreadId, cursor: MetaStreamCursor): Promise<void> {
-    if (this.deferredMeta.has(threadId) || this.settingsFailed) return;
+    // A restart forgets metadata of a thread that is not stored yet.
+    if (this.deferredMeta.has(threadId) || this.settingsFailed || !this.threadsMap.has(threadId)) return;
     await this.saveSetting(metaCursorSettingKey(threadId), cursor);
   }
 
@@ -3481,7 +3545,9 @@ export class WebLiveSession implements BosunDataSource {
   private itemOrder(threadId: ThreadId, item: TimelineItem): ReadPosition | null {
     const known = this.itemPositions.get(threadId)?.get(item.id);
     if (!known) return null; // Shown from live frames only, so it is newer than every record.
-    return item.kind === "user" || item.kind === "thread_result" ? known.latest : known.first;
+    // A replay finds the first record of an item from a snapshot, but not which one is its latest.
+    const latestKnown = !isSnapshotPosition(known.latest) || isSnapshotPosition(known.first);
+    return (item.kind === "user" || item.kind === "thread_result") && latestKnown ? known.latest : known.first;
   }
 
   private placeItem(snap: ThreadSnapshot, item: TimelineItem): void {
@@ -3533,6 +3599,7 @@ export class WebLiveSession implements BosunDataSource {
   ): void {
     const threadId = snap.summary.id;
     this.recordPositionSeen(threadId, pos, body);
+    if (body.kind === "snapshot") return;
     snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
@@ -3678,7 +3745,11 @@ export class WebLiveSession implements BosunDataSource {
     const streamState = this.streamStateOf(threadId);
     const machineName = this.machinesMap.get(writerId)?.name ?? writerId;
     if (body.kind === "user_message") {
-      if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
+      if (!this.admitItemPosition(threadId, body.item, pos, first)) {
+        const shown = snap.items.find(entry => entry.id === body.item);
+        if (shown) this.placeItem(snap, shown);
+        return;
+      }
       if (this.projectQueuedMessage(snap, body)) return;
       const text = (body.data as Record<string, unknown> | undefined)?.text;
       if (snap.summary.title === threadId && typeof text === "string") {
@@ -3722,6 +3793,13 @@ export class WebLiveSession implements BosunDataSource {
             mapped.md = assembleStreamItem(live);
           } else if (existing && existing.kind === "assistant" && existing.md.startsWith(mapped.md)) {
             mapped.md = existing.md;
+          }
+          const run = mapped.run === undefined ? undefined : runState.runs.get(mapped.run)?.status;
+          if (isTerminalRunStatus(run)) {
+            // The run ended without a final version, for example in a crash.
+            streamState.finalizedItems.add(mapped.id);
+            mapped.streaming = false;
+            if (run === "interrupted" || run === "cancelled") mapped.interrupted = true;
           }
           if (runState.latestRunId === null) {
             runState.untrackedStreaming = true;
@@ -3817,6 +3895,13 @@ export class WebLiveSession implements BosunDataSource {
       if (follows && cutoff && compareReadPosition({ epoch, seq }, cutoff) <= 0) read.raws.push(raw);
     }
     if (this.isWriterRemoved(threadId)) return;
+    const start = this.snapshotStarts.get(threadId);
+    if (start) {
+      // Anything else still comes from a subscription given up for an earlier epoch.
+      if (seq !== 1 || epoch !== (start.epoch ?? epoch)) return;
+      if (epoch > 0) return this.startAtSnapshot(threadId, start, raw);
+      this.snapshotStarts.delete(threadId);
+    }
     const head = this.headOf(threadId);
     let opened: ReturnType<typeof openThreadRecord>;
     try {
@@ -3870,7 +3955,7 @@ export class WebLiveSession implements BosunDataSource {
     const writerId = opened.envelope.author;
     const pos: ReadPosition = { epoch, seq };
     await this.persistProjection(threadId, {
-      ...(body ? { records: [{ threadId, epoch, seq, itemId: body.item, item: body }] } : {}),
+      ...(body && body.kind !== "snapshot" ? { records: [{ threadId, epoch, seq, itemId: body.item, item: body }] } : {}),
       ...(this.skippedFrom.has(threadId) ? {} : {
         cursors: [{ threadId, epoch, seq, headHash: b64u(opened.hash), frameKey: opened.envelope.key, contiguous: true }],
       }),
@@ -3879,13 +3964,7 @@ export class WebLiveSession implements BosunDataSource {
     const snap = this.threadsMap.get(threadId) ?? this.emptySnapshot(threadId, writerId);
     this.threadsMap.set(threadId, snap);
     this.projectRecord(snap, body, pos, pos, writerId);
-    this.recomputeThreadWaiting(snap);
-    this.recomputeThreadFiles(snap);
-    this.applyMetaStateToSummary(threadId, snap);
-    this.syncThreadStatus(threadId, snap);
-    await this.persistThreadFlags(threadId, snap);
-    this.emit({ type: "thread", threadId });
-    this.emit({ type: "threads" });
+    await this.publishThread(threadId, snap);
     if (seq === 1 && this.deferredMeta.has(threadId)) await this.retryDeferredMeta(threadId);
     if (this.pendingOutboundMeta.some(e => e.threadId === threadId && !e.inFlightDigest)) {
       const sub = this.activeMetaSubs.get(threadId);
@@ -3893,6 +3972,93 @@ export class WebLiveSession implements BosunDataSource {
         await this.flushPendingMetaForThread(threadId);
       }
     }
+  }
+
+  /** Follows new records and metadata in everything derived from them. */
+  private async publishThread(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
+    this.recomputeThreadWaiting(snap);
+    this.recomputeThreadFiles(snap);
+    this.applyMetaStateToSummary(threadId, snap);
+    this.syncThreadStatus(threadId, snap);
+    await this.persistThreadFlags(threadId, snap);
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  /** `raw` opens the epoch in which a new thread starts. If it cannot be used, the epoch before it is tried (§7). */
+  private async startAtSnapshot(threadId: ThreadId, start: SnapshotStart, raw: Record<string, unknown>): Promise<void> {
+    const earlier = async () => {
+      start.epoch = (raw.epoch as number) - 1;
+      start.held = undefined;
+      await this.followThread(threadId);
+    };
+    let opener: OpenedRecord;
+    try {
+      opener = openThreadRecord(raw, { list: this.list, keyring: this.keyrings.get(threadId)! });
+    } catch {
+      if (this.grantsSynced) return earlier();
+      // Its key may still arrive.
+      this.blockedThreads.add(threadId);
+      return;
+    }
+    const held: NonNullable<SnapshotStart["held"]> = [];
+    start.held = held;
+    this.readSnapshot(threadId, opener, async content => {
+      if (this.snapshotStarts.get(threadId) !== start || start.held !== held) return;
+      if (!content) return earlier();
+      this.snapshotStarts.delete(threadId);
+      await this.applySnapshot(threadId, opener, content);
+      for (const [msg, rawText] of held) await this.handleMessage(msg, rawText).catch(() => {});
+    });
+  }
+
+  /**
+   * Reads and verifies the content of a snapshot, and then calls `done` in turn with the relay's messages. The content
+   * is null if any part is missing or wrong. Other messages go on meanwhile, because the parts need some of them.
+   */
+  private readSnapshot(threadId: ThreadId, opener: OpenedRecord, done: (content: SnapshotContent | null) => Promise<void>): void {
+    const read = async (): Promise<SnapshotContent | null> => {
+      if (!opener.supported) return null;
+      const context = { list: this.list, keyring: this.keyrings.get(threadId)! };
+      const parts = {
+        download: (part: BlobReference, signal?: AbortSignal) => {
+          if (!part.storageId) return this.blobs.download(threadId, part, signal);
+          const client = this.userS3Client(part.storageId);
+          if (!client) throw new ProtocolError("snapshot_unavailable", "没有匹配的对象存储配置");
+          return client.downloadBlob({ ...part, storageId: part.storageId });
+        },
+      };
+      const staged = await stageSnapshot(opener, parts, (proofs, epoch) => stageThreadMetaProofs(proofs, context, epoch));
+      if ("carry" in staged) return null;
+      const items = staged.items.filter((item): item is RecordBody => item.kind !== "unsupported");
+      for (const item of items) validateWorkspaceRecordOwner(item, threadId, opener.envelope.author);
+      return { items, proofs: staged.proofs };
+    };
+    void read().catch(() => null).then(content => {
+      this.inbound = this.inbound.then(() => (this.closed ? undefined : done(content))).catch(() => {});
+    });
+  }
+
+  private async applySnapshot(threadId: ThreadId, opener: OpenedRecord, content: SnapshotContent): Promise<void> {
+    const { epoch, seq, author, key } = opener.envelope;
+    const cursor = ThreadCursor.fromSnapshot(opener);
+    this.threadHeads.set(threadId, { cursor, frameKey: key });
+    const end = { epoch: epoch - 1, seq: (opener as Extract<OpenedRecord, { supported: true }>).body.data.upToSeq as number };
+    const items = orderSnapshotItems(content.items)
+      .map((body, i, all) => ({ body, pos: snapshotItemPosition(end, i, all.length) }));
+    await this.persistProjection(threadId, {
+      records: items.map(({ body, pos }) => ({ threadId, ...pos, itemId: body.item, item: body, seed: true })),
+      cursors: [{ threadId, epoch, seq, headHash: b64u(opener.hash), frameKey: key, contiguous: true }],
+    });
+    const snap = this.threadsMap.get(threadId) ?? this.emptySnapshot(threadId, author);
+    this.threadsMap.set(threadId, snap);
+    for (const { body, pos } of items) this.projectRecord(snap, body, pos, pos, author);
+    this.threadLatestPos.set(threadId, { epoch, seq });
+    await this.publishThread(threadId, snap);
+    for (const proof of content.proofs) {
+      await this.admitMeta(threadId, metaEnvelopeDigest(canonicalBytes(proof)), { ...proof });
+    }
+    await this.retryDeferredMeta(threadId);
   }
 
   /** Storage can be full or closed. Syncing goes on in memory. */
@@ -4643,6 +4809,13 @@ export class WebLiveSession implements BosunDataSource {
     return state.config.storageId === storageId ? state.config : null;
   }
 
+  private userS3Client(storageId: string): Pick<UserS3Client, "downloadBlob"> | undefined {
+    const config = this.resolveUserS3Config(storageId);
+    if (!config) return undefined;
+    return this.s3ClientFactory?.(config)
+      ?? new UserS3Client(config, { ...(this.fetchImpl ? { fetch: this.fetchImpl as typeof fetch } : {}) });
+  }
+
   async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
     const artKey = `${threadId}:${artifactId}`;
     const snap = this.threadsMap.get(threadId);
@@ -4680,18 +4853,13 @@ export class WebLiveSession implements BosunDataSource {
     const loadTask = (async () => {
       let plaintext: Uint8Array;
       if (data.storageId) {
-        const s3Config = this.resolveUserS3Config(data.storageId);
-        if (!s3Config) {
+        const s3Client = this.userS3Client(data.storageId);
+        if (!s3Client) {
           throw new ProtocolError(
             "unsupported",
             "该产物存储在个人对象存储中，当前账号未同步匹配的对象存储配置（或配置已移除）。",
           );
         }
-        const s3Client = this.s3ClientFactory
-          ? this.s3ClientFactory(s3Config)
-          : new UserS3Client(s3Config, {
-              ...(this.fetchImpl ? { fetch: this.fetchImpl as typeof fetch } : {}),
-            });
         try {
           plaintext = await s3Client.downloadBlob({
             size: data.bytes,

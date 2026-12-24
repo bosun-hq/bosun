@@ -188,6 +188,7 @@ fn drop_threads(
         d.verified_thread_headers.remove(thread);
         d.deferred_meta.remove(thread);
         d.record_titles.remove(thread);
+        d.snapshots.forget(thread);
         d.active_run_items.remove(thread);
     }
     let gone = &d.ended.deleted;

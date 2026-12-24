@@ -16,6 +16,8 @@ export type Step =
   | { steer: true }
   /** Ask the user about a command. The decision becomes `$decision`. */
   | { approve: string }
+  /** Read a file, whose SHA-256 becomes `$digest`. */
+  | { digest: string }
   /** Start a command that outlives this process unless its whole group is stopped. */
   | { background: true };
 
@@ -44,7 +46,9 @@ if (import.meta.main) {
     });
     const reply = await response.json() as any;
     const text = reply.result?.content?.[0]?.text;
-    const value = typeof text === "string" ? JSON.parse(text) : reply;
+    let value: unknown = typeof text === "string" ? text : reply;
+    // Some tools answer in plain words.
+    if (typeof text === "string") try { value = JSON.parse(text); } catch { /* keep the words */ }
     return { value: reply.result?.isError ? { error: value } : value, content: reply.result?.content ?? [] };
   };
 
@@ -111,7 +115,9 @@ if (import.meta.main) {
           result: { content } } } });
       } else if ("say" in step) say(fill(step.say) as string);
       else if ("hold" in step) await wait(() => existsSync(join(control, step.hold)));
-      else if ("sleep" in step) await Bun.sleep(step.sleep);
+      else if ("digest" in step) {
+        vars.digest = new Bun.CryptoHasher("sha256").update(readFileSync(fill(step.digest) as string)).digest("hex");
+      } else if ("sleep" in step) await Bun.sleep(step.sleep);
       else if ("steer" in step) {
         await wait(() => live.steers.length > 0);
         vars.steer = live.steers.shift();
