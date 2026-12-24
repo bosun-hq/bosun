@@ -1,6 +1,7 @@
 // The orchestration and cross-device scenarios, run against real Rust daemons. Build one first with
 // `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
+import { renameSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { commandDigest, parseAnyRetryAction, parseHandoffPreview, parseHandoffText, parseTaskHandoffNotice, parseTaskReassign, reassignAction,
@@ -213,6 +214,24 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(card(parent, fourth).data).toMatchObject({ state: "blocked" });
       source.release("second");
       for (const task of [second, third, fourth]) await settled(parent, task, "done");
+    }, 60_000);
+
+    test("a turn in a missing project folder fails with the reason, and the next one works again", async () => {
+      await start();
+      const listed = JSON.parse(source.cli("project", "list", "--json"));
+      const { path } = (listed.projects ?? listed)[0];
+      for (const runtime of ["codex", "claude"]) {
+        const thread = await source.createThread("full_access", { runtime });
+        renameSync(path, path + "-gone");
+        await source.send(thread, "too early");
+        const failed = await source.waitFor(thread, r => r.kind === "error", "error");
+        expect(failed.data).toMatchObject({ class: "runtime_unavailable", retryable: true });
+        expect(failed.data.message).toContain("请检查工作目录");
+        renameSync(path + "-gone", path);
+        await source.send(thread, "again");
+        // The runtime never saw the first message, so the second one brings it along.
+        await source.waitFor(thread, r => r.kind === "assistant_message" && /too early[^]*again$/.test(r.data.text as string), "answer");
+      }
     }, 60_000);
 
     test("a status wait takes the result, so no second message brings it", async () => {
