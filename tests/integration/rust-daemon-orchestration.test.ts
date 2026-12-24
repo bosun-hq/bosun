@@ -792,6 +792,38 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         { thread: far, role: "user", text: "the harbour is Trieste" }, { thread: far, role: "assistant", text: "ok: the harbour is Trieste" }]);
     }, 90_000);
 
+    test("children on both machines get the files that the user sent their parent", async () => {
+      await start({ target: trusting, files: true });
+      const files = t.files!;
+      const stored = await files.upload(new TextEncoder().encode("the notes"), { thread: parent });
+      const attachment = { id: "att_notes", name: "notes.txt", mime: "text/plain", ...stored };
+      const here = { target: source.device.device, project: await source.projectId() };
+      const wanted = { attachments: [{ name: "notes.txt" }] };
+      await source.send(parent, run(
+        { call: "spawn_task", args: job("nothing", { attachments: [{ name: "other.txt" }] }) },
+        { call: "spawn_tasks", args: { tasks: [job("far", wanted), { ...job("near", wanted), ...here }] } },
+        { say: "spawned" },
+      ), { attachments: [attachment] });
+      const { tasks } = await spawned(source, "spawn_tasks");
+      const [refusal] = answers(source, "spawn_task");
+      expect(refusal.error.error).toBe("invalid");
+      expect(JSON.stringify(refusal)).toContain("notes.txt");
+      expect(JSON.stringify(refusal)).not.toContain(stored.fileKey);
+      for (const { task, childThread } of tasks) {
+        const done = await settled(parent, task, "done", 30_000);
+        expect(done.data.contextSent).toMatchObject({ attachments: ["att_notes"] });
+        await source.follow(childThread);
+        const { data } = await source.waitFor(childThread, r => r.kind === "user_message", "first message");
+        const [copy] = data.attachments as (typeof attachment)[];
+        expect(copy).toMatchObject({ id: "att_notes", name: "notes.txt", mime: "text/plain", size: 9 });
+        // The user can open it in the child's thread too.
+        expect(new TextDecoder().decode(await files.download(copy!, { thread: childThread }))).toBe("the notes");
+      }
+      for (const [machine, text] of [[target, "far"], [source, "near"]] as const) {
+        expect(machine.events().find(e => e.event === "turn" && e.prompt!.startsWith(text))!.files).toEqual(["the notes"]);
+      }
+    }, 90_000);
+
     test("a child on another machine reads what its parent shows it", async () => {
       await start();
       const ref = await capture(source, parent);
@@ -800,6 +832,28 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await settled(parent, task, "done");
       expect(answers(target, "read_ref")).toMatchObject([{ text: "alpha", source: "snapshot" }]);
       expect(card(parent, task).data.contextSent).toMatchObject({ refs: [{ ref }] });
+    }, 90_000);
+
+    test("a follow-up shows a passage to children on both machines", async () => {
+      await start();
+      const ref = await capture(source, parent);
+      const here = { target: source.device.device, project: await source.projectId() };
+      const read = run({ call: "read_ref", args: { ref } }, { say: "read" });
+      await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [job(run({ hold: "go" })), { ...job(run({ hold: "go" })), ...here }] } }, { say: "spawned" }));
+      const { tasks } = await spawned(source, "spawn_tasks");
+      for (const { task } of tasks) await settled(parent, task, "running");
+      const follow = (task: string, refs: string[]) => ({ call: "send_to_task", args: { task, text: read, refs: refs.map(ref => ({ ref })) } });
+      await source.send(parent, run(follow(tasks[0].task, ["ref_unknown"]), follow(tasks[0].task, [ref]), follow(tasks[1].task, [ref]), { say: "sent" }));
+      await until(() => source.tools("send_to_task").length === 3, 15_000, "follow-ups");
+      const [unknown, ...sent] = answers(source, "send_to_task");
+      expect(unknown.error.error).toBe("invalid_ref");
+      expect(sent).toMatchObject([{ outcome: "queued" }, { outcome: "queued" }]);
+      for (const machine of [source, target]) {
+        machine.release("go");
+        await until(() => machine.tools("read_ref").length === 1, 15_000, "read_ref");
+        expect(answers(machine, "read_ref")).toMatchObject([{ text: "alpha" }]);
+        expect(machine.prompts().at(-1)).toContain(`open these shared references: ["${ref}"]`);
+      }
     }, 90_000);
   });
 });

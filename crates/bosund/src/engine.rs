@@ -1266,6 +1266,8 @@ pub(crate) struct IncomingTargetTask {
     #[serde(default)]
     pub(crate) context: Option<crate::project_context::ProjectContext>,
     #[serde(default)]
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    #[serde(default)]
     pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) text: String,
     pub(crate) child_key: ChildThreadKeyMaterial,
@@ -4516,7 +4518,7 @@ impl EngineTurnDispatcher {
             if !crate::thread_move::may_run(&self.shared, thread_id) {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
-            let payload: Value = match serde_json::from_str(&item.payload_json) {
+            let mut payload: Value = match serde_json::from_str(&item.payload_json) {
                 Ok(v) => v,
                 Err(err) => return DispatchOutcome::Failed(format!("invalid queue payload: {err}")),
             };
@@ -4550,6 +4552,7 @@ impl EngineTurnDispatcher {
             if results.withdraw_consumed() {
                 return DispatchOutcome::Delivered;
             }
+            crate::task_attachments::adopt(&self.shared, thread_id, &mut payload).await;
             let attachments: Vec<BlobReference> = payload
                 .get("attachments")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -10567,6 +10570,7 @@ fn build_discovery_inventory_with_extras(
         },
         "taskUserRetry": true,
         "pauseActions": true,
+        "taskRefCopies": true,
         "threadFork": true,
         "developmentPortPreviews": true,
         "prCheckoutRefusalDetails": true,
@@ -12302,6 +12306,7 @@ pub(crate) mod tests {
             "taskProfileChildren",
             "taskUserRetry",
             "pauseActions",
+            "taskRefCopies",
             "threadFork",
             "developmentPortPreviews",
             "prCheckoutRefusalDetails",
@@ -24200,6 +24205,7 @@ done
             base: None,
             profile: None,
             context: None,
+            attachments: Vec::new(),
             handoff: None,
             text: "remote work".into(),
             child_key: ChildThreadKeyMaterial {

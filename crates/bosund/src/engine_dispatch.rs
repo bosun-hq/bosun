@@ -3628,10 +3628,11 @@ fn launch_admitted_incoming_task(
     }
 
     let now_ms = Utc::now().timestamp_millis();
+    let item = gen_id("itm");
     let _ = shared.emit_thread_record(
         &entry.child_key.thread,
         &RecordBody {
-            item: gen_id("itm"),
+            item: item.clone(),
             kind: "user_message".to_owned(),
             run: None,
             ts: now_ms,
@@ -3641,6 +3642,7 @@ fn launch_admitted_incoming_task(
                 "origin": "agent",
                 "from": entry.parent_thread,
                 "refs": crate::task_refs::to_json(&entry.refs),
+                "attachments": entry.attachments,
             }),
             native: None,
         },
@@ -3687,6 +3689,7 @@ fn launch_admitted_incoming_task(
         "runtime": entry.runtime.as_str(),
         "refs": crate::task_refs::to_json(&entry.refs),
     });
+    crate::task_attachments::attach(&mut payload, &item, &entry.attachments, None);
     if let Some(ref m) = entry.model {
         payload["model"] = json!(m);
     }
@@ -3795,18 +3798,10 @@ fn handle_canonical_task_spawn(
     let Some(atts_val) = obj.get("attachments").and_then(Value::as_array) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    for a in atts_val {
-        let Some(ao) = a.as_object() else {
-            return session.send_rejected(shared, sender, cmd_id, "invalid");
-        };
-        if ao.get("id").and_then(Value::as_str).is_none_or(|s| !is_wire_task_id(s))
-            || !ao.get("name").is_some_and(Value::is_string)
-            || !ao.get("mime").is_some_and(Value::is_string)
-            || !ao.get("size").and_then(Value::as_i64).is_some_and(|n| n >= 0)
-        {
-            return session.send_rejected(shared, sender, cmd_id, "invalid");
-        }
-    }
+    let attachments = match crate::thread_ops::parse_attachment_metas(atts_val) {
+        Ok(attachments) => attachments,
+        Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    };
 
     let workspace = match obj.get("workspace") {
         None => None,
@@ -3963,6 +3958,7 @@ fn handle_canonical_task_spawn(
             base: base.clone(),
             profile: profile.clone(),
             context: context.clone(),
+            attachments: Vec::new(),
             handoff: None,
             text: text.to_owned(),
             child_key: child_key.clone(),
@@ -4079,6 +4075,7 @@ fn handle_canonical_task_spawn(
         base: base.clone(),
         profile: profile.clone(),
         context: context.clone(),
+        attachments,
         handoff,
         text: text.to_owned(),
         child_key: child_key.clone(),

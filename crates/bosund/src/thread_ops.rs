@@ -1139,7 +1139,7 @@ impl ParsedSend {
     }
 }
 
-fn parse_attachment_metas(items: &[Value]) -> Result<Vec<AttachmentMeta>, ThreadOpError> {
+pub(crate) fn parse_attachment_metas(items: &[Value]) -> Result<Vec<AttachmentMeta>, ThreadOpError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let obj = item.as_object().ok_or_else(|| {

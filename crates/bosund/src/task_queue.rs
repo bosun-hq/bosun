@@ -23,6 +23,7 @@ use crate::protocol::{
 };
 use crate::task_outcome::{self, Contract};
 use crate::task_mcp::{next_attempt_id, PreparedSpawnEntry};
+use crate::task_attachments;
 use crate::task_carry;
 use crate::task_refs;
 use crate::task_store;
@@ -381,15 +382,17 @@ fn send_local(
     }
     task_refs::share(shared, &e.child_thread, e.refs.iter().filter_map(|id| Some((id.clone(), shared.stored_ref(id)?))));
     // The child's first message, so an opened child thread shows what it was asked.
+    let item = crate::runtimes::new_interaction_id("itm");
     let _ = shared.emit_thread_record(
         &e.child_thread,
         &RecordBody {
-            item: crate::runtimes::new_interaction_id("itm"),
+            item: item.clone(),
             kind: "user_message".to_owned(),
             run: None,
             ts: Utc::now().timestamp_millis(),
             status: "completed".to_owned(),
-            data: json!({ "text": text, "origin": "agent", "from": d.parent_thread, "refs": task_refs::to_json(&e.refs) }),
+            data: json!({ "text": text, "origin": "agent", "from": d.parent_thread, "refs": task_refs::to_json(&e.refs),
+                "attachments": e.attachments }),
             native: None,
         },
     );
@@ -401,6 +404,7 @@ fn send_local(
         "depth": d.depth,
         "refs": task_refs::to_json(&e.refs),
     });
+    task_attachments::attach(&mut payload, &item, &e.attachments, e.attachments_of.as_deref());
     if let Some(ref model) = e.model {
         payload["model"] = json!(model);
     }
@@ -458,8 +462,8 @@ fn send_remote(
     wire.insert("runtime".into(), json!(e.runtime.as_str()));
     wire.insert("mode".into(), json!(permission_mode_wire_str(e.effective_mode)));
     wire.insert("text".into(), json!(text));
-    wire.insert("refs".into(), task_refs::to_wire(shared, &e.refs));
-    wire.insert("attachments".into(), json!([]));
+    wire.insert("refs".into(), task_refs::to_wire(shared, &e.target, &e.refs));
+    wire.insert("attachments".into(), json!(e.attachments));
     wire.insert(
         "childKey".into(),
         json!({
@@ -561,6 +565,8 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
             base: None,
             returns: None,
             refs: Vec::new(),
+            attachments: Vec::new(),
+            attachments_of: None,
             handoff: None,
             not_after_ms: None,
             raw_peers: Vec::new(),

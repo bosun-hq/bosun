@@ -43,7 +43,7 @@ use crate::protocol::{
 use crate::runtimes::{new_interaction_id, TaskMcpEndpointConfig};
 use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
-    profile_for_runtime,
+    profile_for_runtime, AttachmentMeta,
 };
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
 use crate::recall::{recall_tool_catalog, RECALL_TOOLS};
@@ -899,6 +899,12 @@ fn build_tool_catalog() -> Value {
     let object = |properties: Value, required: Value| {
         json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
     };
+    let refs_schema = json!({
+        "type": "array",
+        "maxItems": 32,
+        "items": object(json!({ "ref": id() }), json!(["ref"])),
+        "description": "References of this thread that the child may read.",
+    });
     let spawn_task_props = json!({
         "target": { "type": "string", "description": "Target machine device ID (from list_targets or orchestration prompt)." },
         "project": { "type": "string", "description": "Registered project ID on target machine." },
@@ -920,11 +926,22 @@ fn build_tool_catalog() -> Value {
                 Use type and properties to describe object fields. If the tool returns invalid_schema, correct the schema before retrying. \
                 Omit returns when no structured result is needed.",
         },
-        "refs": {
+        "refs": refs_schema,
+        "attachments": {
             "type": "array",
             "maxItems": 32,
-            "items": object(json!({ "ref": id() }), json!(["ref"])),
-            "description": "References of this thread that the child may read.",
+            "items": object(
+                json!({
+                    "id": id(),
+                    "name": { "type": "string" },
+                    "mime": { "type": "string" },
+                    "size": { "type": "integer" },
+                    "blob": id(),
+                    "fileKey": { "type": "string" },
+                }),
+                json!([]),
+            ),
+            "description": "Files the user sent in this thread that the child gets too, each named by id or name.",
         },
         "dependsOn": ids("Tasks that must be done before this one starts."),
         "include": { "type": "string", "enum": ["results"], "description": "Add the results of the dependencies to the text." },
@@ -1003,6 +1020,7 @@ fn build_tool_catalog() -> Value {
                         "description": "queue runs after the child's current turn; steer goes into the turn named by expectedRun.",
                     },
                     "expectedRun": { "type": "string", "description": "The child's run from task_status. Needed to steer." },
+                    "refs": refs_schema,
                 }),
                 json!(["task", "text"]),
             ),
@@ -1533,6 +1551,12 @@ pub(crate) struct PreparedSpawnEntry {
     /// Passages captured in the parent's thread that the child may read.
     #[serde(default)]
     pub(crate) refs: Vec<String>,
+    /// Files that the child gets with its first message.
+    #[serde(default)]
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    /// The thread they were sent in, while only machines with its key can read them.
+    #[serde(default)]
+    pub(crate) attachments_of: Option<String>,
     /// Context from the paused attempt before this one.
     #[serde(default)]
     pub(crate) handoff: Option<crate::task_carry::Handoff>,
@@ -2170,9 +2194,10 @@ async fn handle_spawn_batch(
                 return mcp_err("unsupported_target", Some("this runtime cannot return a structured result"));
             }
         }
-        if obj.get("attachments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
-            return mcp_err("unsupported", Some("attachments cannot be passed to a subtask; put the content or its path in text"));
-        }
+        let attachments = match crate::task_attachments::chosen(shared, &caller.thread_id, obj.get("attachments")) {
+            Ok(attachments) => attachments,
+            Err((code, message)) => return mcp_err(code, Some(&message)),
+        };
         let refs = match crate::task_refs::chosen(shared, &caller.thread_id, obj.get("refs")) {
             Ok(refs) => refs,
             Err(code) => return mcp_err(code, Some("refs must name references captured in this thread")),
@@ -2255,6 +2280,8 @@ async fn handle_spawn_batch(
             returns,
             refs,
             not_after_ms,
+            attachments,
+            attachments_of: Some(caller.thread_id.clone()),
             handoff: None,
             raw_peers,
             raw_deps,
@@ -2389,7 +2416,7 @@ async fn handle_spawn_batch(
     }
 
     let now = Utc::now().timestamp_micros();
-    let batch: Vec<Delegation> = prepared
+    let mut batch: Vec<Delegation> = prepared
         .into_iter()
         .enumerate()
         .map(|(i, entry)| Delegation {
@@ -2405,6 +2432,14 @@ async fn handle_spawn_batch(
             chain: task_queue::new_chain(),
         })
         .collect();
+    for d in &mut batch {
+        if let Err((code, message)) = crate::task_attachments::share(shared, d).await {
+            return mcp_err(code, Some(&message));
+        }
+    }
+    if turn_ended.borrow().is_some() {
+        return mcp_err("cancelled", Some("Parent turn ended before child dispatch"));
+    }
     if let Err((code, message)) = task_queue::stage(shared, &orch, &batch) {
         return mcp_err(code, Some(&message));
     }
@@ -2551,6 +2586,12 @@ async fn request_daemon_spawn_approval(
         }
         if let Some(ref ck) = e.client_key {
             obj.insert("clientKey".into(), json!(ck));
+        }
+        if !e.refs.is_empty() {
+            obj.insert("refs".into(), crate::task_refs::to_json(&e.refs));
+        }
+        if !e.attachments.is_empty() {
+            obj.insert("attachments".into(), e.attachments.iter().map(crate::task_attachments::shown).collect());
         }
         if !e.resolved_peers.is_empty() {
             obj.insert("peers".into(), json!(e.resolved_peers));
@@ -3080,9 +3121,10 @@ pub(crate) async fn start_attempt(
     shared: &EngineShared,
     orch: &Orchestrator,
     existing: &crate::orchestration::SubtaskRecord,
-    next: Delegation,
+    mut next: Delegation,
     reason: &str,
 ) -> Result<crate::orchestration::SubtaskRecord, (&'static str, String)> {
+    crate::task_attachments::share(shared, &mut next).await?;
     let live = orch.get_task(&existing.task_id);
     if live.as_ref().is_none_or(|t| t.attempt_id != existing.attempt_id) {
         return Err(("busy", "The task already has a newer attempt".to_owned()));

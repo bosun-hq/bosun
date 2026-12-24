@@ -1,15 +1,18 @@
 // Two real Rust daemons on one account, the real relay in this process, and a scripted Codex on each machine.
 import { Database } from "bun:sqlite";
-import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { BetterUploadBlobClient } from "@bosun/crypto";
 import { type DeviceIdentity, deviceSigner, exportDevice, revokeEntry, threadIdOf } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
+import { startLocalBlobStore } from "../../../scripts/local-blob-store.ts";
 
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
 export const hasRustDaemon = existsSync(RUST_BOSUND);
 
-export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number }
+export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number; files?: string[] }
 
 const alive = (pid: number) => {
   try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); } catch { return false; }
@@ -136,14 +139,25 @@ export class Machine {
   }
 }
 
-export async function twoMachines(config: { source?: Record<string, unknown>; target?: Record<string, unknown> } = {}) {
-  const fx = await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true });
+/** `files`: the account stores attachments. */
+export async function twoMachines(config: { source?: Record<string, unknown>; target?: Record<string, unknown>; files?: boolean } = {}) {
+  // The relay names its upload address before it listens, so its port is chosen here.
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const chosen = free.port!;
+  await free.stop(true);
+  const origin = `http://127.0.0.1:${chosen}`;
+  const blobDir = config.files ? mkdtempSync(join(tmpdir(), "bosun-rust-blobs-")) : undefined;
+  const files = blobDir ? startLocalBlobStore({ folder: blobDir, relayOrigin: origin, webOrigin: origin }) : undefined;
+  const fx = await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(files && { port: chosen, blobs: files.blobs }) });
   const port = () => fx.relay.port!;
   const peerClient = new TestClient(fx.client.keys, port, fx.peer, fx.client.list, true);
   const source = new Machine("source", fx.machine, fx.account, port, join(fx.dir, "source"), fx.client, config.source ?? {});
   const target = new Machine("target", fx.peer, fx.account, port, join(fx.dir, "target"), peerClient, config.target ?? {});
   return {
     fx, source, target,
+    /** The user's access to the stored files. */
+    files: files && new BetterUploadBlobClient({ origin, account: fx.account, device: fx.client.keys.device, sign: fx.client.keys.sign.seed,
+      allowInsecureLoopback: true }),
     /** The user removes a machine from the account. */
     async revoke(device: string) {
       await fx.client.publish(revokeEntry(fx.client.list, deviceSigner(fx.client.keys), device, 99));
@@ -159,6 +173,8 @@ export async function twoMachines(config: { source?: Record<string, unknown>; ta
           .flatMap(list => list.map(r => JSON.stringify(r.body))).join("\n"));
       }
       await fx.cleanup();
+      files?.stop();
+      if (blobDir) rmSync(blobDir, { recursive: true, force: true });
     },
   };
 }

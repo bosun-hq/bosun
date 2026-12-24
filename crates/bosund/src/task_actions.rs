@@ -47,6 +47,7 @@ fn base_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> O
     if !e.resolved_deps.is_empty()
         || e.handoff.is_some()
         || !e.refs.is_empty()
+        || !e.attachments.is_empty()
         || !e.resolved_peers.is_empty()
         || d.sent_text.as_ref().is_some_and(|sent| *sent != e.text)
     {
@@ -155,7 +156,8 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
     if text.len() > MAX_ENVELOPE_BYTES / 4 {
         return;
     }
-    card["contextSent"] = json!({ "text": text, "refs": crate::task_refs::to_json(&d.entry.refs), "attachments": [], "parentHistory": false });
+    let attachments: Vec<&str> = d.entry.attachments.iter().map(|meta| meta.id.as_str()).collect();
+    card["contextSent"] = json!({ "text": text, "refs": crate::task_refs::to_json(&d.entry.refs), "attachments": attachments, "parentHistory": false });
     if d.sent_text.is_none() {
         card["contextSent"]["unsent"] = json!(true);
     }

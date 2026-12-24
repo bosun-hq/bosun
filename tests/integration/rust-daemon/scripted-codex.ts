@@ -85,7 +85,8 @@ if (import.meta.main) {
       send({ method: "item/started", params: { threadId: thread, turnId: id, item: { ...item, text: "" } } });
       send({ method: "item/completed", params: { threadId: thread, turnId: id, item } });
     };
-    log({ event: "turn", thread, prompt, from });
+    const files = /^Read the attached local files as needed: (\[.*\])$/m.exec(prompt);
+    log({ event: "turn", thread, prompt, from, ...(files && { files: JSON.parse(files[1]!).map((path: string) => readFileSync(path, "utf8")) }) });
     // Context from an earlier attempt comes first and may quote its script.
     const script = work.split("\n").findLast(line => line.startsWith("RUN "));
     let steps: Step[] = [{ say: "ok: " + prompt }];

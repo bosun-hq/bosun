@@ -63,6 +63,8 @@ pub(crate) fn forget_tasks(shared: &EngineShared, orch: &Orchestrator, thread: &
         if let Some(mut entry) = incoming.filter(|entry| entry.child_key.thread == thread) {
             entry.child_key.secret = [0; 32];
             entry.text.clear();
+            entry.attachments.clear();
+            entry.handoff = None;
             entry.request_card_data = None;
             shared.put_incoming_task(entry);
         }
