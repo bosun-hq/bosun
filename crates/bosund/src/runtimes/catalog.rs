@@ -475,7 +475,15 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
         let account_obj =
             acc_res.get("account").and_then(Value::as_object).or((!needs_account).then_some(&no_account));
         let Some(account) = account_obj else {
-            probe.login = Some(LoginState::LoggedOut);
+            // Codex also names no account while the system keychain is locked or refuses it.
+            write_json_line(
+                &mut stdin,
+                &json!({ "id": 3, "method": "config/read", "params": { "includeLayers": false } }),
+            )
+            .await?;
+            let config = read_rpc_response(&mut lines, 3).await?;
+            let store = config["config"]["cli_auth_credentials_store"].as_str().unwrap_or("file");
+            probe.login = (store == "file").then_some(LoginState::LoggedOut);
             return Ok::<_, String>(probe);
         };
         let acc_type = account.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1370,5 +1378,34 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
             )
             .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_account_means_signed_out_only_with_the_sign_in_in_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (config, login) in [
+            (r#"{}"#, Some(LoginState::LoggedOut)),
+            (r#"{"cli_auth_credentials_store":"file"}"#, Some(LoginState::LoggedOut)),
+            // The keychain can be locked, so the person may well be signed in.
+            (r#"{"cli_auth_credentials_store":"keyring"}"#, None),
+            (r#"{"cli_auth_credentials_store":"auto"}"#, None),
+        ] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null,"requiresOpenaiAuth":true}}}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{config}}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_codex_live(&binary, 10).await.login, login, "{config}");
+        }
     }
 }
