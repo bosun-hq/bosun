@@ -1172,7 +1172,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
-      running: Boolean(detail?.isRunning),
+      // Nobody can tell whether a run on a machine that can't be reached goes on.
+      running: Boolean(detail?.isRunning) && !this.snapshot?.state.machines?.some(m => m.id === t.machineId && !m.online && !m.presenceUnknown),
       lastPreview: t.preview,
     };
   }

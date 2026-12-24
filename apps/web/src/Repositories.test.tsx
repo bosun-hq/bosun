@@ -148,6 +148,31 @@ describe("a project on several machines", () => {
   });
 });
 
+describe("a Thread started outside a project's page", () => {
+  const pick = (name: string) => {
+    click("new-thread-machine-btn");
+    fireEvent.click(within(screen.getByRole("dialog", { name: "选择机器" })).getByText(name));
+  };
+
+  it("starts in the project that was on screen and keeps it on a machine that has other repositories", () => {
+    render(<App initialSource={demo} />);
+    click(`project-row:${BOSUN}`);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent("bosun");
+    pick("gpu-box-01");
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent("bosun");
+    expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent("gpu-box-01 上还没有这个仓库");
+    expect(screen.getByTestId("new-thread-add-repository")).toHaveTextContent("克隆到这台机器");
+
+    // Another repository of that machine can still be chosen.
+    const other = demo.machines().find(m => m.id === GPU)!.projects[0]!;
+    click("new-thread-project-btn");
+    fireEvent.click(within(screen.getByRole("dialog", { name: "选择项目" })).getByText(other.name));
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent(other.name);
+    expect(screen.queryByTestId("new-thread-machine-note")).not.toBeInTheDocument();
+  });
+});
+
 describe("a machine that is offline", () => {
   it("says so on its Threads and in the chat, and keeps messages waiting", async () => {
     render(<App initialSource={demo} />);

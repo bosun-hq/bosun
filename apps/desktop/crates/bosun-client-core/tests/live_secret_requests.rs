@@ -686,6 +686,10 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Live Secret Thread".into()),
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
+            successor: None,
         }))
         .await
         .unwrap();

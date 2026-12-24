@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop } from "lucide-react";
 import {
   buildModelChoice,
+  buildProjectHomes,
   defaultMachine,
   isMachineOffline,
   lastMachineOf,
@@ -41,6 +42,7 @@ export function NewThreadScreen({
   source,
   project,
   home,
+  startIn,
   tabs,
   desktop = false,
   draft,
@@ -59,6 +61,8 @@ export function NewThreadScreen({
   project?: ProjectHome;
   /** Opens the new session as a Thread of this project. */
   home?: ProjectHome;
+  /** The project that is selected first. The user can pick another one. */
+  startIn?: ProjectHome;
   tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
@@ -72,8 +76,16 @@ export function NewThreadScreen({
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
 }) {
-  const members = useMemo(() => (project ?? home)?.members ?? [], [project, home]);
   const allMachines = source.machines();
+  const allThreads = source.threads();
+  const homes = useMemo(() => buildProjectHomes(allMachines, allThreads).list, [allMachines, allThreads]);
+  const [pickedKey, setPickedKey] = useState(startIn?.key);
+  // Follows the project over all machines, so that one without its repository can offer to clone it.
+  const picked = project || home ? undefined : homes.find(h => h.key === pickedKey);
+  const homeOf = (machineId: string | undefined, id: string | undefined) =>
+    homes.find(h => h.members.some(x => x.machineId === machineId && x.projectId === id));
+  const scope = project ?? home ?? picked;
+  const members = useMemo(() => scope?.members ?? [], [scope]);
   const machines = useMemo(
     () =>
       // A project without a directory runs anywhere.
@@ -85,7 +97,7 @@ export function NewThreadScreen({
           })),
     [allMachines, members],
   );
-  const chatId = (project ?? home)?.chat?.id;
+  const chatId = scope?.chat?.id;
   const lastUsed = useMemo(() => {
     const threads = source.threads();
     const own = new Set(
@@ -109,7 +121,7 @@ export function NewThreadScreen({
   }, [machines, members, lastUsed, selectedMachineId]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
-    project ? "main" : home && home.members.length === 0 ? "scratch" : "worktree",
+    project ? "main" : scope && scope.members.length === 0 ? "scratch" : "worktree",
   );
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
 
@@ -138,7 +150,9 @@ export function NewThreadScreen({
   const activeProject = activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0];
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
-  const inProject = Boolean(home?.chat && activeMachine?.supportsProjectContext);
+  const ownHome = home ?? (picked && picked.members.length === 0 ? picked : undefined)
+    ?? (workspaceMode === "scratch" || project ? undefined : picked ?? homeOf(activeMachine?.id, activeProject?.id));
+  const inProject = Boolean(ownHome?.chat && activeMachine?.supportsProjectContext);
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline);
@@ -170,7 +184,7 @@ export function NewThreadScreen({
       ...(effectiveChoice.fast !== undefined ? { fast: effectiveChoice.fast } : {}),
       permissionMode: effectivePermissionMode,
       ...(project ? { role: "project" as const, title: project.name } : {}),
-      ...(inProject ? { home: home!.chat!.id, title: threadTitle(text, attachments) } : {}),
+      ...(inProject ? { home: ownHome!.chat!.id, title: threadTitle(text, attachments) } : {}),
       text,
       attachments,
     }).catch((err: unknown) => {
@@ -183,9 +197,12 @@ export function NewThreadScreen({
 
   const desktopTitle = project
     ? `想在 ${project.name} 里推进什么？`
-    : home || (workspaceMode !== "scratch" && activeProject)
-      ? `要在 ${home?.name ?? activeProject!.name} 里做什么？`
+    : ownHome || (workspaceMode !== "scratch" && activeProject)
+      ? `要在 ${ownHome?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
+
+  const selectable = (home ? activeMachine : allMachines.find(m => m.id === activeMachine?.id))?.projects ?? [];
+  const projectName = activeProject?.name ?? (missingRepository ? scope?.name : undefined);
 
   const canAdd = Boolean(
     activeMachine?.online &&
@@ -244,6 +261,7 @@ export function NewThreadScreen({
           }))}
           onSelect={id => {
             setSelectedMachineId(id);
+            if (!scope && workspaceMode !== "scratch") setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
             const next = machines.find(m => m.id === id);
             setProjectId(next?.projects[0]?.id ?? "");
           }}
@@ -251,17 +269,20 @@ export function NewThreadScreen({
         />
       )}
 
-      {hasProjects && activeMachine && (
+      {activeMachine && selectable.length > 0 && (
         <ChoiceSheet
           open={projectSheetOpen}
           title="选择项目"
           selected={activeProject?.id ?? ""}
-          choices={activeMachine.projects.map(p => ({
+          choices={selectable.map(p => ({
             id: p.id,
             label: p.name,
             subtitle: p.path || p.branch,
           }))}
-          onSelect={id => setProjectId(id)}
+          onSelect={id => {
+            setProjectId(id);
+            if (!home) setPickedKey(homeOf(activeMachine.id, id)?.key);
+          }}
           onClose={() => setProjectSheetOpen(false)}
         />
       )}
@@ -362,9 +383,9 @@ export function NewThreadScreen({
                     <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                   </button>
 
-                  {project ? null : hasProjects ? (
+                  {project ? null : hasProjects || (missingRepository && !home) ? (
                     <>
-                      {workspaceMode !== "scratch" && activeProject && (
+                      {workspaceMode !== "scratch" && projectName && (
                         <button
                           type="button"
                           className="bosun-new-thread-pill"
@@ -372,7 +393,7 @@ export function NewThreadScreen({
                           onClick={() => setProjectSheetOpen(true)}
                         >
                           <Folder size={13} strokeWidth={1.8} />
-                          <span>{activeProject.name}</span>
+                          <span>{projectName}</span>
                           <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                         </button>
                       )}
@@ -530,8 +551,8 @@ export function NewThreadScreen({
                   <ChevronDown size={13} strokeWidth={1.8} />
                 </button>
 
-                {project ? null : hasProjects ? (
-                  workspaceMode !== "scratch" && activeProject && (
+                {project ? null : hasProjects || (missingRepository && !home) ? (
+                  workspaceMode !== "scratch" && projectName && (
                     <button
                       type="button"
                       className="trigger-pill"
@@ -540,7 +561,7 @@ export function NewThreadScreen({
                       onClick={() => setProjectSheetOpen(true)}
                     >
                       <Folder size={14} strokeWidth={1.8} />
-                      <span>{activeProject.name}</span>
+                      <span>{projectName}</span>
                       <ChevronDown size={13} strokeWidth={1.8} />
                     </button>
                   )
@@ -587,7 +608,7 @@ export function NewThreadScreen({
 
           {machineHint}
 
-          {!project && hasMachines && hasProjects && (
+          {!project && hasMachines && (hasProjects || (missingRepository && !home)) && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <span style={{ fontSize: 12.5, color: "var(--description)", fontWeight: 500 }}>工作区模式</span>
               <SegmentedControl
