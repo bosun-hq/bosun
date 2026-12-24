@@ -262,3 +262,4 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 - `packages/client-core/src/models/work-tasks.ts`：得出 Thread 的状态
 - `apps/web/src/screens/ProjectScreen.tsx`：项目主页
 - `crates/bosund/src/engine.rs`、`thread_ops.rs`、`task_mcp.rs`：记录、命令和 Agent 工具
+- [`docs/design/rust-daemon-parity.md`](rust-daemon-parity.md)：Rust 守护进程和 TypeScript 版的功能对照
