@@ -1263,12 +1263,15 @@ impl QueueStore {
 
     /// Crash recovery on startup: resets any `'delivering'` rows left by an unclean exit
     /// back to `'queued'`, and returns the distinct thread IDs that have pending queued items.
+    /// The run that such a message named is over, so its next turn gets a new one.
     pub fn recover_in_flight(&self) -> Result<(usize, Vec<String>), StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let reset = tx.execute(
-            "UPDATE message_queue SET status = 'queued', updated_at = ?1
+            "UPDATE message_queue SET status = 'queued', updated_at = ?1,
+               payload_json = CASE WHEN json_extract(payload_json, '$.run') IS NULL THEN payload_json
+                 ELSE json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run') END
              WHERE status = 'delivering'",
             params![ts],
         )?;

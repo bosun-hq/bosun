@@ -4180,7 +4180,7 @@ fn queue_native_decline_feedback(
 
 impl TurnDispatcher for EngineTurnDispatcher {
     fn is_held(&self, thread_id: &str) -> bool {
-        self.shared.limits.is_waiting(thread_id)
+        self.shared.limits.is_waiting(thread_id) || self.shared.fork_seed_unsettled(thread_id)
     }
 
     fn dispatch_turn<'a>(
@@ -4196,10 +4196,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 Ok(v) => v,
                 Err(err) => return DispatchOutcome::Failed(format!("invalid queue payload: {err}")),
             };
+            let run_id = payload["run"].as_str().map_or_else(|| gen_id("run"), str::to_owned);
             let expired = payload["notAfter"].as_i64().is_some_and(|n| n <= Utc::now().timestamp_millis());
             if payload["signedQueue"] == true {
-                let status = if expired { "cancelled" } else { "completed" };
-                if engine_dispatch::publish_message(&self.shared, thread_id, &payload, item.queue_seq, status, None).is_err() {
+                let (status, run) = if expired { ("cancelled", None) } else { ("completed", Some(run_id.as_str())) };
+                if engine_dispatch::publish_message(&self.shared, thread_id, &payload, item.queue_seq, status, run).is_err() {
                     return DispatchOutcome::RetryLater("queue record unavailable".into());
                 }
             }
@@ -4518,7 +4519,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         // The queued message is already visible. End it explicitly, without
                         // invoking the runtime or leaking a blob, path or provider response.
                         if thread_meta.is_some() {
-                            let run = gen_id("run");
+                            let run = run_id.clone();
                             let message = "无法读取附件，本次消息未发送给模型。请检查连接和附件权限后重新发送。";
                             let at = Utc::now().timestamp_millis();
                             let _ = self.shared.emit_thread_record(thread_id, &RecordBody {
@@ -4541,8 +4542,6 @@ impl TurnDispatcher for EngineTurnDispatcher {
             };
 
             let has_thread_key = thread_meta.is_some();
-            let run_id = payload["run"].as_str().map_or_else(|| gen_id("run"), str::to_owned);
-
             {
                 let mut threads = self.shared.threads.lock().unwrap();
                 if let Some(st) = threads.get_mut(thread_id) {
@@ -6337,10 +6336,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
             let res = adapter
                 .send_turn(
                     TurnRequest {
-                        prompt: match handoff.as_ref() {
+                        prompt: self.shared.seed_prompt(thread_id, payload["item"].as_str(), &run_id, match handoff.as_ref() {
                             Some(prefix) => format!("{prefix}\n{prompt}"),
                             None => prompt.clone(),
-                        },
+                        }),
                         model: model.clone(),
                     },
                     Some(ev_tx),
@@ -6360,6 +6359,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 .cancel_thread(thread_id, turn_cancel_reason);
             let (emitted_any_assistant, emitted_error, last_assistant_text) =
                 forwarder.await.unwrap_or((false, false, String::new()));
+            self.shared.seed_turn_ended(thread_id, &res);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
@@ -7666,6 +7666,7 @@ async fn run_in_process_engine(
                 "reconciled orphaned waiting/running records after daemon restart"
             );
         }
+        shared.seed_after_restart(&tid);
         resume_thread_tasks(&shared, &tid);
         wake_pending_queue(&shared, &tid);
     }
@@ -9033,6 +9034,7 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
         if route == DirectRouteTarget::Remote && (hydrated_new_thread || joined_account) {

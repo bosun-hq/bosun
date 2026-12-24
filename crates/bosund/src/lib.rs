@@ -45,6 +45,7 @@ pub mod task_mcp;
 pub mod task_store;
 pub mod terminal;
 mod thread_deletion;
+mod thread_fork;
 mod thread_grants;
 mod thread_limit;
 pub mod thread_ops;

@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { signActivityKey, type PushDelivery } from "@bosun/identity";
-import { b64u, type RecordBody } from "@bosun/protocol";
+import { b64u, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
 
@@ -85,6 +85,64 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(String(large.data.text).length).toBeGreaterThan(500_000);
     await daemon.send(client, thread, "next");
     await client.waitFor(thread, reply("ok: next"), "next reply", 15_000);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("a fork starts from the turns before its message, and never sends them twice unasked", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const source = await daemon.createThread(client);
+    for (const text of ["first question", "second question"]) {
+      const { run } = await daemon.send(client, source, text);
+      await client.waitFor(source, body => body.kind === "run" && body.item === run && body.status === "completed", text, 15_000);
+    }
+    const message = (text: string) => client.items(source).find(body => body.kind === "user_message" && body.data.text === text)!.item;
+    const fork = { op: "thread_fork", sourceThread: source, item: message("second question"), expectedRuntimeEpoch: 0, method: "context", mode: "full_access" };
+
+    const thread = await daemon.createThread(client, fork);
+    const header = await client.waitFor(thread, body => body.kind === "thread", "header", 5000);
+    const origin = parseForkedFrom(header.data.forkedFrom)!;
+    expect(origin).toMatchObject({ sourceThread: source, anchor: fork.item, seed: "excerpt" });
+    const card = await client.waitFor(thread, body => body.item === "itm_thread_forked", "card", 5000);
+    expect(matchesForkNotice(card.data, origin)).toBe(true);
+    expect(card.data).toMatchObject({ level: "info", workspace: "same", changesNotCopied: false });
+
+    // The first turn hangs without a word when the daemon dies.
+    const sent = await daemon.send(client, thread, "SILENT");
+    await until(() => daemon.prompts().length === 3, 10_000, "first turn");
+    expect(daemon.prompts()[2]).toContain("<bosun_fork_context>\n[\"User: first question\",\"Assistant: ok: first question\"]\n</bosun_fork_context>");
+    expect(daemon.prompts()[2]).not.toContain("second question");
+    await daemon.stop("SIGKILL");
+    daemon.start();
+    const open = await client.waitFor(thread, body => body.data.code === "fork_seed_uncertain", "question", 15_000);
+    expect(open.data.item).toBe(sent.item!);
+    await Bun.sleep(500);
+    expect(daemon.prompts()).toHaveLength(3);
+    const settle = { op: "thread_fork_seed_settle", thread, item: open.data.item, attempt: open.data.attempt, choice: "resend" };
+    expect(await client.call(settle, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted" });
+    expect(await client.call(settle, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected" });
+    await until(() => daemon.prompts().length === 4, 10_000, "the message again");
+    expect(daemon.prompts()[3]).toBe(daemon.prompts()[2]!);
+    expect(new Set(daemon.nativeThreads().slice(2)).size).toBe(2);
+
+    // Before the first message there is nothing to carry.
+    const blank = await daemon.createThread(client, { ...fork, item: message("first question") });
+    await daemon.send(client, blank, "hello");
+    await client.waitFor(blank, body => body.kind === "assistant_message" && body.status === "completed", "reply", 15_000);
+    expect(parseForkedFrom(client.items(blank)[0]!.data.forkedFrom)).toMatchObject({ seed: "none", through: null });
+    expect(daemon.prompts().at(-1)).toStartWith("This conversation was forked");
+    await daemon.send(client, blank, "more");
+    await client.waitFor(blank, reply("ok: more"), "second reply", 15_000);
+
+    // A fork of a thread in a worktree goes on in the project, from a reply, with its turn.
+    const worktree = await daemon.createThread(client, { workspace: "worktree" });
+    await daemon.send(client, worktree, "in a worktree");
+    const answer = await client.waitFor(worktree, reply("ok: in a worktree"), "reply", 15_000);
+    await client.waitFor(worktree, body => body.kind === "run" && body.status === "completed", "end", 5000);
+    const moved = await daemon.createThread(client, { ...fork, sourceThread: worktree, item: answer.item });
+    const told = await client.waitFor(moved, body => body.item === "itm_thread_forked", "card", 5000);
+    expect(told.data).toMatchObject({ seed: "excerpt", workspace: "checkout", changesNotCopied: false });
     expect(client.alerts).toEqual([]);
   }, 60_000);
 

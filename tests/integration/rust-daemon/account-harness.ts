@@ -133,14 +133,17 @@ export class Daemon {
     using db = new Database(join(this.home, "local-relay.db"));
     return db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM local_relay_devs WHERE account = ?").get(this.fx.client.list.account)!.n;
   }
-  prompts(): string[] {
-    return readFileSync(this.turnsLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).prompt);
+  private turns(): { thread: string; prompt: string }[] {
+    return readFileSync(this.turnsLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line));
   }
+  prompts() { return this.turns().map(turn => turn.prompt); }
+  nativeThreads() { return this.turns().map(turn => turn.thread); }
 
   async createThread(client: TestClient, extra: Json = {}): Promise<string> {
     const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
     const thread = threadIdOf({ account: client.list.account, writer: this.fx.machine.device, nonce });
-    const result = await client.call({ op: "thread_create", thread, nonce, project: this.projectId, runtime: "codex", mode: "full_access", ...extra },
+    const create = { op: "thread_create", project: this.projectId, runtime: "codex", mode: "full_access" };
+    const result = await client.call({ ...(extra.op ? {} : create), thread, nonce, ...extra },
       { resultTimeoutMs: 15_000 });
     if (result.outcome !== "accepted") throw new Error(`thread_create ${JSON.stringify(result)}`);
     await until(() => client.keyrings.has(thread), 5000, "thread key grant");

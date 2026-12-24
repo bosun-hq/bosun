@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use crate::account_store::ForkSeed;
 use crate::approvals::{
     build_answer_reply, build_approve_reply, build_mcp_reply, build_permission_reply,
     is_mcp_client_op, is_permission_client_op, parse_answer_command, parse_approve_command,
@@ -56,13 +57,14 @@ use crate::terminal::{
     verify_terminal_cwd, TerminalBinding, TerminalCwdResolution, TerminalCwdResolver,
     TerminalErrorCode, TERMINAL_POLICY_SET,
 };
+use crate::thread_fork;
 use crate::thread_ops::{
-    self, build_handoff_preview_accepted_reply, build_handoff_preview_rejected_reply,
+    build_handoff_preview_accepted_reply, build_handoff_preview_rejected_reply,
     build_runtime_switch_record, build_task_command_accepted_reply,
     build_task_command_rejected_reply, build_thread_delete_accepted_reply,
     build_thread_delete_rejected_reply, build_thread_genesis_record, is_client_task_cancellation,
     model_effort_wire_str, parse_model_effort, permission_mode_wire_str, profile_for_runtime,
-    ForkedFrom, HandoffBoundary, HandoffEntry, HandoffEntryKind, HandoffPreview,
+    HandoffBoundary, HandoffEntry, HandoffEntryKind, HandoffPreview,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
@@ -142,7 +144,7 @@ pub(crate) async fn dispatch_command(
         }
         "thread_fork" => handle_thread_fork(session, shared, sender, cmd_id, body).await,
         "thread_fork_seed_settle" => {
-            handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body)
+            handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body).await
         }
         "thread_delete" => {
             handle_thread_delete(session, shared, queue_engine, sender, cmd_id, body).await
@@ -861,9 +863,10 @@ async fn handle_send(
         return session.send_rejected(shared, sender, cmd_id, "limited");
     }
     let queued = limited
+        || shared.fork_seed_unsettled(thread)
         || parsed.delivery == SendDelivery::Queue
         || queue_engine.depth(thread).unwrap_or(0) > 0;
-    let payload = json!({
+    let mut payload = json!({
         "text": parsed.text, "item": item_id, "from": sender.device,
         "delivery": parsed.delivery.as_str(), "runtime": runtime.as_str(),
         "model": body.get("model").and_then(Value::as_str),
@@ -884,13 +887,18 @@ async fn handle_send(
         }
     }
 
+    if !queued {
+        let run = gen_id("run");
+        extra.insert("run".into(), json!(run));
+        payload["run"] = json!(run);
+    }
     // Do not wake the FIFO until the signed record and durable item agree. A pump
     // already running on this thread waits for the same lock before its next claim.
     let Ok(ack) = queue_engine.store().enqueue(thread, &payload.to_string(), QueueVia::User) else {
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     };
-    let status = if queued { "pending" } else { "completed" };
-    if publish_message(shared, thread, &payload, ack.queue_seq, status, None).is_err() {
+    let (status, run) = if queued { ("pending", None) } else { ("completed", payload["run"].as_str()) };
+    if publish_message(shared, thread, &payload, ack.queue_seq, status, run).is_err() {
         let _ = queue_engine.remove(thread, &ack.id);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
@@ -964,7 +972,7 @@ pub(crate) fn name_from_history(shared: &EngineShared, thread: &str) {
 /// deterministic message item ID, including after cold replay on another client.
 pub(crate) fn publish_message(
     shared: &EngineShared, thread: &str, payload: &Value, position: u64,
-    status: &str, steer_run: Option<&str>,
+    status: &str, run: Option<&str>,
 ) -> Result<(), &'static str> {
     let Some(item) = payload["item"].as_str() else { return Ok(()) };
     if let Some(title) = title_of(payload["text"].as_str().unwrap_or_default()) {
@@ -972,7 +980,7 @@ pub(crate) fn publish_message(
     }
     let mut data = json!({
         "text": payload["text"], "from": payload["from"], "origin": "user",
-        "delivery": if steer_run.is_some() { "steer" } else { payload["delivery"].as_str().unwrap_or("queue") },
+        "delivery": payload["delivery"].as_str().unwrap_or("queue"),
     });
     for field in ["attachments", "refs"] {
         if payload[field].as_array().is_some_and(|a| !a.is_empty()) {
@@ -987,11 +995,11 @@ pub(crate) fn publish_message(
         data["queue"] = json!({ "position": position });
     }
     if status == "waiting" {
-        data["dispatch"] = json!({ "state": "unknown", "run": steer_run, "at": ts });
+        data["dispatch"] = json!({ "state": "unknown", "run": run, "at": ts });
     }
     shared.emit_thread_record(thread, &RecordBody {
         item: item.to_owned(), kind: "user_message".to_owned(), status: status.to_owned(),
-        run: steer_run.map(str::to_owned), data, ts, native: None,
+        run: run.map(str::to_owned), data, ts, native: None,
     }).map(|_| ()).map_err(|_| "unavailable")
 }
 
@@ -1017,6 +1025,9 @@ async fn steer_message(
     if ["attachments", "refs"].iter().any(|k| payload[*k].as_array().is_some_and(|v| !v.is_empty())) {
         return Err("unsupported_content");
     }
+    let mut payload = payload.clone();
+    payload["delivery"] = json!("steer");
+    let payload = &payload;
     // A native injection must never be automatically replayed as a fresh prompt,
     // even if the process exits between persisting the intent and calling Codex.
     let (id, seq) = if let Some(row) = promote {
@@ -1525,6 +1536,9 @@ async fn handle_thread_runtime_switch(
     if parsed.runtime == current_runtime {
         return session.send_rejected(shared, sender, cmd_id, "same_runtime");
     }
+    if shared.fork_seed_unsettled(&parsed.thread) {
+        return session.send_rejected(shared, sender, cmd_id, "busy");
+    }
     // Only a switch that names the pause gives up the paused run.
     let paused = match &parsed.pause_id {
         Some(pause) => shared.waits_at(&parsed.thread, pause),
@@ -1639,27 +1653,54 @@ async fn handle_thread_fork(
         _ => return session.send_rejected(shared, sender, cmd_id, "bad_thread_id"),
     }
 
-    let source = {
-        let threads = shared.threads.lock().unwrap();
-        if threads.contains_key(&parsed.thread) {
-            return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+    let intent = thread_fork::intent(body);
+    let mut extra = Map::new();
+    extra.insert("item".into(), json!("itm_thread"));
+    extra.insert("thread".into(), json!(parsed.thread));
+    if thread_exists(shared, &parsed.thread) {
+        if shared.events.fork_intent(&parsed.thread).ok().flatten() == Some(intent) {
+            return session.send_accepted(shared, sender, cmd_id, "applied", extra);
         }
-        match threads.get(&parsed.source_thread).cloned() {
-            Some(st) => st,
-            None => return session.send_rejected(shared, sender, cmd_id, "unknown_thread"),
-        }
-    };
-    if source.runtime_epoch != parsed.expected_runtime_epoch {
-        return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+    }
+    if shared.events.is_retired(&parsed.thread).unwrap_or(true) {
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
     }
 
+    let Some(source) = shared.threads.lock().unwrap().get(&parsed.source_thread).cloned() else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    };
+    if let Err(reason) = thread_fork::admit(shared, &parsed, &source) {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
+    let Some(project) = source.project_id.as_deref().and_then(|id| shared.projects.resolve(id)) else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_project");
+    };
+    let checkout = PathBuf::from(&project.path);
+    let source_directory = source.workspace_root.clone().unwrap_or_else(|| source.cwd.clone());
+    let workspace = match &parsed.workspace {
+        WorkspaceSelection::Worktree { .. } => thread_fork::ForkWorkspace::Worktree,
+        _ if checkout == source_directory => thread_fork::ForkWorkspace::Same,
+        _ => thread_fork::ForkWorkspace::Checkout,
+    };
+    // Its clients know a local thread by the id of its copy in the account.
+    let source_id = match session.route {
+        DirectRouteTarget::Remote => shared.account_copy_of(&parsed.source_thread),
+        DirectRouteTarget::Local => None,
+    };
+    let source_id = source_id.unwrap_or_else(|| parsed.source_thread.clone());
+    let fork = match thread_fork::prepare(&shared.events, &parsed, source_id, workspace, &source_directory) {
+        Ok(fork) => fork,
+        Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+    };
+
     let (cwd, workspace_root, worktree_id, fork_ws_meta) =
-        match (&source.project_id, &parsed.workspace) {
-            (Some(pid), WorkspaceSelection::Worktree { base }) => {
+        match &parsed.workspace {
+            WorkspaceSelection::Worktree { base } => {
                 let mut req = json!({
                     "op": "workspace_action",
                     "action": "create",
-                    "project": pid,
+                    "project": project.id,
                     "thread": parsed.thread,
                 });
                 if let Some(b) = base {
@@ -1697,12 +1738,7 @@ async fn handle_thread_fork(
                     Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
                 }
             }
-            _ => (
-                source.cwd.clone(),
-                source.workspace_root.clone(),
-                source.worktree_id.clone(),
-                None,
-            ),
+            _ => (checkout, None, None, None),
         };
 
     let k1 = random_bytes::<32>();
@@ -1725,15 +1761,16 @@ async fn handle_thread_fork(
     session.send_thread_grants(shared, &grants);
 
     let now_ms = Utc::now().timestamp_millis();
-    let method_str = match parsed.method {
-        thread_ops::ForkMethod::Context => "context",
-        thread_ops::ForkMethod::Native => "native",
+    let mode = shared.permissions.set_thread_mode(&parsed.thread, parsed.mode);
+    let branch = match &fork_ws_meta {
+        Some((branch, _)) => Some(branch.clone()),
+        None => files::probe_git_branch_and_head(&cwd).0,
     };
-    let genesis = build_thread_genesis_record(&ThreadGenesisInput {
+    let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
         machine: shared.identity.device.clone(),
         runtime: source.runtime,
-        mode: parsed.mode,
+        mode,
         project: source
             .project_id
             .clone()
@@ -1747,16 +1784,19 @@ async fn handle_thread_fork(
         fast: source.fast,
         workspace: Some(parsed.workspace.clone()),
         title: None,
-        forked_from: Some(ForkedFrom {
-            source_thread: parsed.source_thread.clone(),
-            anchor: parsed.item.clone(),
-            through: None,
-            method: method_str.to_owned(),
-            seed: "pending".to_owned(),
-        }),
+        forked_from: Some(fork.lineage.clone()),
         parent: None,
         created_at: now_ms,
     });
+    if let Some(branch) = branch {
+        genesis.data["branch"] = json!(branch);
+    }
+
+    let seed = ForkSeed { text: fork.seed.clone(), attempt: None };
+    if let Err(err) = shared.events.put_fork(&parsed.thread, &intent, &seed) {
+        warn!(thread = %parsed.thread, error = %err, "failed to save the excerpt of a fork");
+        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+    }
 
     {
         let mut threads = shared.threads.lock().unwrap();
@@ -1768,7 +1808,7 @@ async fn handle_thread_fork(
                 workspace_root,
                 worktree_id,
                 runtime: source.runtime,
-                mode: parsed.mode,
+                mode,
                 model: source.model.clone(),
                 effort: source.effort.clone(),
                 fast: source.fast,
@@ -1797,6 +1837,7 @@ async fn handle_thread_fork(
         shared.threads.lock().unwrap().remove(&parsed.thread);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
+    shared.announce_fork(&parsed.thread, &fork);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -1823,13 +1864,10 @@ async fn handle_thread_fork(
         }
     }
 
-    let mut extra = Map::new();
-    extra.insert("item".into(), json!("itm_thread"));
-    extra.insert("thread".into(), json!(parsed.thread));
     session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
-fn handle_thread_fork_seed_settle(
+async fn handle_thread_fork_seed_settle(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -1842,6 +1880,9 @@ fn handle_thread_fork_seed_settle(
     };
     if !thread_exists(shared, &parsed.thread) {
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    }
+    if let Err(reason) = shared.choose_seed(&parsed).await {
+        return session.send_rejected(shared, sender, cmd_id, reason);
     }
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(parsed.thread));
@@ -1931,6 +1972,10 @@ async fn handle_session_restart(
     };
     if !thread_exists(shared, &parsed.thread) {
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    }
+
+    if shared.fork_seed_unsettled(&parsed.thread) {
+        return session.send_rejected(shared, sender, cmd_id, "busy");
     }
 
     let _ = shared

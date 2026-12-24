@@ -2,6 +2,7 @@
 //! way to the account, devices that hold thread keys, and deletions in progress.
 
 use rusqlite::{params, OptionalExtension, Row};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 use crate::files::StoredRefEntry;
@@ -38,6 +39,11 @@ CREATE TABLE IF NOT EXISTS thread_pauses (
   run       TEXT NOT NULL,
   state     TEXT NOT NULL
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS thread_forks (
+  thread_id TEXT PRIMARY KEY,
+  intent    TEXT NOT NULL,
+  seed      TEXT
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS thread_refs (
   ref_id    TEXT PRIMARY KEY,
   thread_id TEXT NOT NULL,
@@ -47,6 +53,23 @@ CREATE TABLE IF NOT EXISTS thread_refs (
 
 /// Recipients by `(thread, key id)`.
 pub(crate) type GrantedKeys = HashMap<(String, String), HashSet<String>>;
+
+/// What the first turn of a fork carries, until the runtime has it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ForkSeed {
+    pub(crate) text: String,
+    pub(crate) attempt: Option<SeedAttempt>,
+}
+
+/// The turn that carried a fork's excerpt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SeedAttempt {
+    pub(crate) id: String,
+    pub(crate) item: String,
+    pub(crate) run: String,
+    /// The turn is over and nothing shows whether the runtime got the excerpt.
+    pub(crate) uncertain: bool,
+}
 
 /// A deleted thread whose relay may still have it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -129,6 +152,46 @@ impl EventStore {
                 params![thread, run, serde_json::to_string(state)?],
             ),
         }
+    }
+
+    pub(crate) fn put_fork(&self, thread: &str, intent: &str, seed: &ForkSeed) -> Result<(), StoreError> {
+        self.change(
+            "INSERT OR REPLACE INTO thread_forks VALUES (?1, ?2, ?3)",
+            params![thread, intent, serde_json::to_string(seed)?],
+        )
+    }
+
+    pub(crate) fn fork_intent(&self, thread: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT intent FROM thread_forks WHERE thread_id = ?1")?;
+        Ok(stmt.query_row(params![thread], |r| r.get(0)).optional()?)
+    }
+
+    pub(crate) fn fork_seed(&self, thread: &str) -> Result<Option<ForkSeed>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached("SELECT seed FROM thread_forks WHERE thread_id = ?1")?;
+        let seed: Option<Option<String>> = stmt.query_row(params![thread], |r| r.get(0)).optional()?;
+        Ok(seed.flatten().map(|seed| serde_json::from_str(&seed)).transpose()?)
+    }
+
+    pub(crate) fn put_fork_seed(&self, thread: &str, seed: Option<&ForkSeed>) -> Result<(), StoreError> {
+        let seed = seed.map(serde_json::to_string).transpose()?;
+        self.change("UPDATE thread_forks SET seed = ?2 WHERE thread_id = ?1", params![thread, seed])
+    }
+
+    /// Whether the runtime answered in this run.
+    pub(crate) fn run_has_output(&self, thread: &str, run: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS (SELECT 1 FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json, '$.run') = ?2
+             AND json_extract(payload_json, '$.kind') NOT IN ('run', 'run_progress', 'user_message', 'error', 'notice'))",
+            params![thread, run],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub(crate) fn forget_native_session(&self, thread: &str) -> Result<(), StoreError> {
+        self.change("UPDATE threads SET native_session_id = NULL WHERE thread_id = ?1", params![thread])
     }
 
     pub(crate) fn put_reference(&self, id: &str, entry: &StoredRefEntry) -> Result<(), StoreError> {
@@ -298,6 +361,7 @@ impl EventStore {
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
             "DELETE FROM thread_refs WHERE thread_id = ?1",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",
+            "DELETE FROM thread_forks WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

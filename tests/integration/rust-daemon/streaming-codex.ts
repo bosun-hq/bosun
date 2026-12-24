@@ -1,5 +1,5 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
-// `WAIT` never ends, `ASK` wants a command approved,
+// `WAIT` never ends, `SILENT` never says anything, `ASK` wants a command approved,
 // `LIMIT` ends at the usage limit, `LARGE n` answers with n characters, and every other prompt is echoed.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -15,6 +15,7 @@ let turns = 0;
 let answered = () => {};
 
 async function turn(prompt: string, live: NonNullable<typeof active>) {
+  if (prompt.includes("SILENT")) return;
   if (prompt.includes("LIMIT")) {
     active = undefined;
     const error = { message: "You've hit your usage limit", codexErrorInfo: "usageLimitExceeded" };
