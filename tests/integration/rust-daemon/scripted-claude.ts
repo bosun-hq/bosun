@@ -1,0 +1,40 @@
+// A stand-in for Claude Code's stream-json mode. A prompt `ASK <command>` requests that command and reports the
+// decision, and `HOLD` never ends. Like a busy Claude, it does not leave when its input closes.
+import { appendFileSync } from "node:fs";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+
+const control = process.argv[2]!;
+if (process.argv.includes("--version")) {
+  console.log("2.1.0 (Claude Code)");
+  process.exit(0);
+}
+if (process.argv.includes("auth")) {
+  console.log(JSON.stringify({ loggedIn: true, authMethod: "claude.ai" }));
+  process.exit(0);
+}
+const log = (entry: object) => appendFileSync(join(control, "turns.jsonl"), JSON.stringify({ pid: process.pid, ...entry }) + "\n");
+const send = (message: object) => process.stdout.write(JSON.stringify(message) + "\n");
+const resume = process.argv.indexOf("--resume");
+const session_id = resume > 0 ? process.argv[resume + 1]! : crypto.randomUUID();
+const finish = (text: string) => {
+  send({ type: "assistant", message: { id: "msg_" + crypto.randomUUID(), role: "assistant", content: [{ type: "text", text }] }, session_id });
+  send({ type: "result", subtype: "success", is_error: false, result: text, session_id, usage: { input_tokens: 1, output_tokens: 1 } });
+};
+setInterval(() => {}, 1_000);
+for await (const line of createInterface({ input: process.stdin })) {
+  const message = JSON.parse(line);
+  if (message.type === "control_response") {
+    log({ event: "decision", decision: JSON.stringify(message.response) });
+    finish("decided");
+  } else if (message.type === "user") {
+    const content = message.message.content;
+    const prompt = typeof content === "string" ? content : content.map((block: any) => block.text ?? "").join("\n");
+    log({ event: "turn", prompt });
+    send({ type: "system", subtype: "init", session_id, model: "claude-test" });
+    if (prompt.startsWith("ASK ")) {
+      send({ type: "control_request", request_id: "req_" + crypto.randomUUID(),
+        request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: prompt.slice(4) }, tool_use_id: "toolu_1" } });
+    } else if (!prompt.startsWith("HOLD")) finish("ok: " + prompt);
+  }
+}

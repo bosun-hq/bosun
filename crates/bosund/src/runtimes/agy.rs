@@ -34,6 +34,7 @@ use crate::config::user_home;
 use crate::protocol::{
     LimitWindowKind, ModelEffort, PermissionMode, RuntimeId, RuntimeQuotaGroup, RuntimeQuotaWindow,
 };
+use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     build_unified_diff, format_attachment_prompt_suffix, is_native_secret_prompt,
@@ -1517,6 +1518,7 @@ async fn handle_acp_elicitation_request(
 }
 
 struct AcpProcess {
+    group: StdMutex<AgentGroupGuard>,
     child: Mutex<Child>,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>>,
@@ -1534,6 +1536,7 @@ impl AcpProcess {
         thread_id: String,
         fallback_mode: PermissionMode,
         hooks: Arc<StdMutex<AgyHooks>>,
+        group: &AgentGroup,
     ) -> Result<Self, AdapterError> {
         let extra_env = {
             let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
@@ -1550,10 +1553,12 @@ impl AcpProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        AgentGroup::prepare(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
+        let group = StdMutex::new(group.track(&child));
         let stdin = child
             .stdin
             .take()
@@ -1767,6 +1772,7 @@ impl AcpProcess {
         });
 
         Ok(Self {
+            group,
             child: Mutex::new(child),
             stdin,
             pending,
@@ -1863,7 +1869,7 @@ impl AcpProcess {
     async fn shutdown(&self) -> Result<(), AdapterError> {
         self.alive.store(false, Ordering::SeqCst);
         let mut child = self.child.lock().await;
-        let _ = child.start_kill();
+        self.group.lock().unwrap().finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         self.reader_task.abort();
         Ok(())
@@ -2121,6 +2127,7 @@ struct AgyAdapterState {
 /// interactive one-time approvals (`allow_once` / `cancelled`), `elicitation/create` form questions,
 /// tool call/diff events, and `model` / `thought_level` config options.
 pub struct AgyAcpAdapter {
+    group: AgentGroup,
     state: Mutex<AgyAdapterState>,
     hooks: Arc<StdMutex<AgyHooks>>,
 }
@@ -2128,6 +2135,7 @@ pub struct AgyAcpAdapter {
 impl AgyAcpAdapter {
     pub fn new() -> Self {
         Self {
+            group: AgentGroup::default(),
             state: Mutex::new(AgyAdapterState {
                 process: None,
                 session_id: None,
@@ -2223,6 +2231,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     config.thread_id.clone(),
                     effective_mode,
                     Arc::clone(&self.hooks),
+                    &self.group,
                 )
                 .await?,
             );
@@ -2556,6 +2565,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
 
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
+            self.group.stop().await;
             let proc = self.state.lock().await.process.take();
             if let Some(p) = proc {
                 p.shutdown().await?;

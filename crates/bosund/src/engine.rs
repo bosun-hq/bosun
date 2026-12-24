@@ -129,7 +129,10 @@ const WAL_CHECKPOINT_SECS: u64 = 300; // 5 minutes
 const IDLE_REAPER_SECS: u64 = 30;
 const AUTOMATION_TICK_SECS: u64 = 2;
 const MAX_WAKE_JOBS_PER_TICK: usize = 8;
-const SHUTDOWN_DRAIN_SECS: u64 = 5;
+const SHUTDOWN_DRAIN_SECS: u64 = 2;
+const TURN_STOP_SECS: u64 = 3;
+/// The process ends by then whatever still blocks it.
+const SHUTDOWN_LIMIT_SECS: u64 = 10;
 
 /// Result summary of one bounded daemon automation scheduler tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -246,13 +249,25 @@ impl RunningDaemon {
     /// Gracefully stops every subsystem, closes all PTYs, cancels pending interactions,
     /// removes own PID file, checkpoints all SQLite WAL stores, and releases `.daemon.lock`.
     pub async fn shutdown(mut self) {
-        // Cancel active interactions and stop runtime turns BEFORE tearing down the
-        // in-process relay channel so any final cancellation records flush cleanly into
-        // `local-relay.db` instead of leaving `eventlog.sqlite` ahead of the relay head.
-        let _ = self.interactions.cancel_all("daemon_shutdown");
-        self.shared.end_all_secret_sessions();
+        // Stop runtime turns BEFORE tearing down the relay channels, so that their final records
+        // still go out. The agents end first: a waiting approval dropped while its agent still
+        // runs would reach it as a refusal.
         self.queue_engine.shutdown();
-        self.supervisor.shutdown_all().await;
+        let stop_turns = async {
+            loop {
+                self.supervisor.shutdown_all().await;
+                let _ = self.interactions.cancel_all("daemon_shutdown");
+                self.shared.end_all_secret_sessions();
+                // A turn that was just starting may bring up another agent.
+                if self.queue_engine.is_idle() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(TURN_STOP_SECS), stop_turns).await.is_err() {
+            warn!("some turns did not stop in time");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let _ = self.shutdown_tx.send(true);
@@ -267,21 +282,20 @@ impl RunningDaemon {
         *self.shared.remote_relay_tx.lock().unwrap() = None;
         self.reaper_handle.abort();
 
-        let timeout = Duration::from_secs(SHUTDOWN_DRAIN_SECS);
-        if let Some(h) = self.direct_router_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.engine_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.local_relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.ipc_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
+        let handles = [
+            self.direct_router_handle.take(),
+            self.engine_handle.take(),
+            self.local_relay_handle.take(),
+            self.ipc_handle.take(),
+            self.relay_handle.take(),
+        ];
+        let drain = async {
+            for handle in handles.into_iter().flatten() {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(SHUTDOWN_DRAIN_SECS), drain).await.is_err() {
+            warn!("some daemon tasks did not stop in time");
         }
         if let Some(ref broker) = self.broker {
             broker.stop();
@@ -340,6 +354,10 @@ pub async fn run_daemon(
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     let rx = running.shutdown_rx.clone();
     wait_for_shutdown_signal(rx).await;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(SHUTDOWN_LIMIT_SECS));
+        std::process::exit(1);
+    });
     running.shutdown().await;
     Ok(())
 }
@@ -1417,6 +1435,10 @@ impl EngineShared {
 
     pub(crate) fn current_queue_engine(&self) -> Option<Arc<QueueEngine>> {
         self.queue_engine.lock().unwrap().clone()
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.current_queue_engine().is_some_and(|q| q.is_shutting_down())
     }
 
     pub(crate) fn current_task_mcp(&self) -> Option<Arc<crate::task_mcp::TaskMcpServer>> {
@@ -3952,6 +3974,11 @@ fn flush_unsettled_turn_state(
             }
         }
 
+        if shared.is_stopping() {
+            // `reconcile_orphaned_thread_items` closes them as expired by the restart.
+            pending_approvals.clear();
+            pending_questions.clear();
+        }
         for (request_id, (bind, details)) in pending_approvals.drain() {
             let resolution = ApprovalResolution {
                 request: request_id.clone(),
@@ -4589,6 +4616,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         mat.cleanup();
                     }
                     adapter.set_attachments(Vec::new());
+                    if self.shared.is_stopping() {
+                        self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
+                        return DispatchOutcome::RetryLater("daemon_shutdown".into());
+                    }
                     warn!(thread = %thread_id, runtime = %runtime, error = %err, "failed to start runtime");
                     if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
                         // Never handed off to the runtime: mark cancelled so UI honestly shows unconfirmed.
@@ -6241,17 +6272,16 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
             adapter.set_attachments(Vec::new());
 
-            // A subtask turn cut short by our own shutdown is not the subtask's failure. Keep it in
-            // the queue, so it runs again after the restart just as it does after a crash.
-            if task_id.is_some()
-                && self.shared.current_queue_engine().is_some_and(|q| q.is_shutting_down())
-                && !matches!(&res, Ok(turn) if !turn.interrupted)
+            // A turn cut short by our own shutdown did not fail. Keep it in the queue, so it runs
+            // again after the restart just as it does after a crash.
+            if self.shared.is_stopping() && !matches!(&res, Ok(turn) if !turn.interrupted)
             {
                 let native = res.ok().and_then(|turn| turn.native_session_id);
                 if native.is_some() {
                     let _ = self.shared.events.ensure_thread(thread_id, runtime, native.as_deref());
                 }
                 self.shared.supervisor.mark_turn_finished(thread_id, native).await;
+                self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
                 return DispatchOutcome::RetryLater("daemon_shutdown".into());
             }
 

@@ -24,6 +24,7 @@ use crate::approvals::{
 use crate::config::user_home;
 use crate::crypto::{b64u, hmac_sha256, random_bytes};
 use crate::protocol::{PermissionMode, RuntimeId};
+use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::catalog::parse_codex_rate_limits;
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
@@ -2090,6 +2091,7 @@ impl CodexRpc {
 }
 
 struct CodexProcess {
+    group: AgentGroupGuard,
     child: Child,
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
@@ -2107,6 +2109,7 @@ impl CodexProcess {
         thread_id: String,
         fallback_mode: PermissionMode,
         hooks: Arc<StdMutex<CodexHooks>>,
+        group: &AgentGroup,
     ) -> Result<Self, AdapterError> {
         let extra_env = {
             let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2123,10 +2126,12 @@ impl CodexProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        AgentGroup::prepare(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
+        let group = group.track(&child);
         let stdin = child
             .stdin
             .take()
@@ -2489,6 +2494,8 @@ impl CodexProcess {
             }
 
             reader_rpc.alive.store(false, Ordering::SeqCst);
+            // End the turn that was running.
+            *reader_turn.lock().await = None;
             let mut map = reader_rpc.pending.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(AdapterError::Protocol(
@@ -2499,6 +2506,7 @@ impl CodexProcess {
         });
 
         Ok(Self {
+            group,
             child,
             rpc,
             active_turn_tx,
@@ -2555,9 +2563,11 @@ impl CodexProcess {
 
     async fn shutdown(mut self) -> Result<(), AdapterError> {
         self.rpc.alive.store(false, Ordering::SeqCst);
-        let _ = self.child.start_kill();
+        self.group.finish();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
         self.reader_task.abort();
+        // A waiting approval holds this channel too, and the turn only ends when it closes.
+        *self.active_turn_tx.lock().await = None;
         Ok(())
     }
 }
@@ -2572,6 +2582,7 @@ struct CodexState {
 /// Official `codex app-server` JSON-RPC 2.0 adapter with idle release + `thread/resume`,
 /// interactive approvals/questions, live tool/diff/rate-limit/context usage, effort & fast tier.
 pub struct CodexAdapter {
+    group: AgentGroup,
     state: Mutex<CodexState>,
     hooks: Arc<StdMutex<CodexHooks>>,
 }
@@ -2579,6 +2590,7 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new() -> Self {
         Self {
+            group: AgentGroup::default(),
             state: Mutex::new(CodexState {
                 process: None,
                 thread_id: None,
@@ -2672,6 +2684,7 @@ impl RuntimeAdapter for CodexAdapter {
                 config.thread_id.clone(),
                 effective_mode,
                 Arc::clone(&self.hooks),
+                &self.group,
             )
             .await?;
             proc.initialize().await?;
@@ -2949,11 +2962,16 @@ impl RuntimeAdapter for CodexAdapter {
                     .map(str::to_owned);
                 (tid, bosun_tid, interrupt_flag)
             };
+            // From here on Codex keeps the conversation, so a restart can take it up again.
+            if let Some(ref outer) = events_tx {
+                let _ = outer.send(TurnEvent::SessionStarted { native_session_id: native_tid.clone() });
+            }
 
             let mut accumulated = String::new();
             let mut segment_had_deltas = false;
             let mut had_completed_segment = false;
             let mut turn_interrupted = false;
+            let mut ended = false;
             let mut failed_msg: Option<String> = None;
 
             while let Some(ev) = tap_rx.recv().await {
@@ -2981,6 +2999,7 @@ impl RuntimeAdapter for CodexAdapter {
                     TurnEvent::Completed { interrupted, .. } => {
                         turn_interrupted =
                             interrupted || proc_interrupt_flag.load(Ordering::SeqCst);
+                        ended = true;
                         break;
                     }
                     TurnEvent::Failed { message, .. } => {
@@ -2989,6 +3008,12 @@ impl RuntimeAdapter for CodexAdapter {
                         break;
                     }
                     _ => {}
+                }
+            }
+            if !ended && failed_msg.is_none() {
+                turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
+                if !turn_interrupted {
+                    failed_msg = Some("Codex stopped before the turn ended".to_owned());
                 }
             }
 
@@ -3092,6 +3117,7 @@ impl RuntimeAdapter for CodexAdapter {
 
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
+            self.group.stop().await;
             let proc = self.state.lock().await.process.take();
             if let Some(p) = proc {
                 p.shutdown().await?;
