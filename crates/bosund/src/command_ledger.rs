@@ -54,6 +54,12 @@ impl CommandLedger {
                received_at   INTEGER NOT NULL,
                PRIMARY KEY (sender, id)
              ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS command_progress (
+               sender   TEXT NOT NULL,
+               id       TEXT NOT NULL,
+               progress TEXT NOT NULL,
+               PRIMARY KEY (sender, id)
+             ) WITHOUT ROWID;
              CREATE INDEX IF NOT EXISTS command_ledger_result ON command_ledger (result_id);",
         )?;
         Ok(Self { conn: Mutex::new(conn) })
@@ -97,6 +103,25 @@ impl CommandLedger {
              WHERE sender = ?1 AND id = ?2 AND done = 0",
             params![sender, id, result_id, result],
         )?;
+        Ok(())
+    }
+
+    pub(crate) fn progress(&self, sender: &str, id: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let query = "SELECT progress FROM command_progress WHERE sender = ?1 AND id = ?2";
+        Ok(conn.query_row(query, params![sender, id], |r| r.get(0)).optional()?)
+    }
+
+    /// Notes how far a command is. The note is on disk before this returns, also if the power fails.
+    pub(crate) fn save_progress(&self, sender: &str, id: &str, progress: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute_batch("PRAGMA synchronous = FULL")?;
+        let saved = conn.execute(
+            "INSERT OR REPLACE INTO command_progress (sender, id, progress) VALUES (?1, ?2, ?3)",
+            params![sender, id, progress],
+        );
+        conn.execute_batch("PRAGMA synchronous = NORMAL")?;
+        saved?;
         Ok(())
     }
 
@@ -145,11 +170,12 @@ impl CommandLedger {
     }
 
     pub(crate) fn prune(&self, now: i64) {
-        let removed = self
-            .conn
-            .lock()
-            .unwrap()
-            .execute("DELETE FROM command_ledger WHERE received_at < ?1", params![now - RETENTION_MS]);
+        let conn = self.conn.lock().unwrap();
+        let removed = conn
+            .execute("DELETE FROM command_ledger WHERE received_at < ?1", params![now - RETENTION_MS])
+            .and_then(|_| {
+                conn.execute("DELETE FROM command_progress WHERE (sender, id) NOT IN (SELECT sender, id FROM command_ledger)", [])
+            });
         if let Err(err) = removed {
             warn!(error = %err, "failed to prune the command ledger");
         }
@@ -174,6 +200,9 @@ mod tests {
         };
         assert_eq!(admit(&ledger, "x"), Admission::New);
         assert_eq!(admit(&ledger, "x"), Admission::Interrupted);
+        assert_eq!(ledger.progress("dev_a", "cmd_1").unwrap(), None);
+        ledger.save_progress("dev_a", "cmd_1", "started").unwrap();
+        ledger.save_progress("dev_a", "cmd_1", "halfway").unwrap();
         ledger.save_result("dev_a", "cmd_1", "res_1", "sealed").unwrap();
         ledger.save_result("dev_a", "cmd_1", "res_1", "later").unwrap();
         drop(ledger);
@@ -190,7 +219,9 @@ mod tests {
 
         ledger.prune(10 + RETENTION_MS);
         assert_eq!(admit(&ledger, "x"), Admission::Done(Some("sealed".into())));
+        assert_eq!(ledger.progress("dev_a", "cmd_1").unwrap().as_deref(), Some("halfway"));
         ledger.prune(11 + RETENTION_MS);
         assert_eq!(admit(&ledger, "x"), Admission::New);
+        assert_eq!(ledger.progress("dev_a", "cmd_1").unwrap(), None);
     }
 }

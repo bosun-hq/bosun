@@ -1,6 +1,5 @@
 //! Applies what a `bosun` command changed on disk while the daemon runs: projects and terminal policy.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,7 +7,6 @@ use tokio::sync::{watch, Notify};
 
 use crate::engine::EngineShared;
 use crate::projects::ProjectRegistry;
-use crate::protocol::PermissionMode;
 use crate::terminal::TerminalManager;
 
 const POLL: Duration = Duration::from_millis(500);
@@ -76,20 +74,6 @@ impl EngineShared {
         // An unreadable queue counts as work.
         self.queue_store.depth(thread).map_or(true, |depth| depth > 0)
     }
-
-    /// Why the thread may not switch the branch of `root`. Agents there would see their files change.
-    pub(crate) fn checkout_refusal(&self, thread: Option<&str>, root: &Path) -> Option<&'static str> {
-        let Some(thread) = thread else { return Some("invalid") };
-        let threads = self.threads.lock().unwrap();
-        let mode = threads.get(thread)?.mode;
-        if self.permissions.effective_thread_mode(thread, mode) == PermissionMode::ReadOnly {
-            return Some("read_only_thread");
-        }
-        threads
-            .values()
-            .any(|state| state.active_run.is_some() && state.workspace_root.as_ref().unwrap_or(&state.cwd) == root)
-            .then_some("busy")
-    }
 }
 
 #[cfg(test)]
@@ -138,11 +122,7 @@ mod tests {
         assert!(!daemon.shared.project_busy(&project) && !daemon.shared.scratch_busy(thread));
         run(Some("run_1"));
         assert!(daemon.shared.project_busy(&project) && daemon.shared.scratch_busy(thread));
-        let root = std::path::PathBuf::from(daemon.projects.resolve(&project).unwrap().path);
-        assert_eq!(daemon.shared.checkout_refusal(Some(thread), &root), Some("busy"));
         run(None);
-        assert_eq!(daemon.shared.checkout_refusal(Some(thread), &root), None);
-        assert_eq!(daemon.shared.checkout_refusal(None, &root), Some("invalid"));
         daemon.queue_store.enqueue(thread, r#"{"text":"next"}"#, QueueVia::User).unwrap();
         assert!(daemon.shared.project_busy(&project) && daemon.shared.scratch_busy(thread));
         assert!(!daemon.shared.project_busy("prj_other"));

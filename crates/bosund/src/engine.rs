@@ -748,6 +748,7 @@ pub async fn start_daemon(
     });
     let queue_engine = QueueEngine::new(Arc::clone(&queue_store), dispatcher);
     *shared.queue_engine.lock().unwrap() = Some(Arc::clone(&queue_engine));
+    shared.clean_interrupted_fetches();
     match crate::task_mcp::TaskMcpServer::start(Arc::clone(&shared), shutdown_rx.clone()).await {
         Ok(srv) => {
             *shared.task_mcp.lock().unwrap() = Some(srv);
@@ -4515,6 +4516,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             && !self.shared.fork_seed_unsettled(thread_id)
             && crate::thread_move::may_run(&self.shared, thread_id)
             && !self.shared.worktree_is_gone(thread_id)
+            && !self.shared.is_checking_out(thread_id)
     }
 
     fn dispatch_turn<'a>(
@@ -4589,7 +4591,10 @@ impl EngineTurnDispatcher {
             if !self.shared.allows_thread_commands(thread_id) {
                 return DispatchOutcome::Failed("unknown_thread".into());
             }
-            if !crate::thread_move::may_run(&self.shared, thread_id) || self.shared.worktree_is_gone(thread_id) {
+            if !crate::thread_move::may_run(&self.shared, thread_id)
+                || self.shared.worktree_is_gone(thread_id)
+                || self.shared.is_checking_out(thread_id)
+            {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
             let mut payload: Value = match serde_json::from_str(&item.payload_json) {
@@ -4907,6 +4912,10 @@ impl EngineTurnDispatcher {
                     // A move that started while this turn was prepared waits for `active_run`.
                     if crate::thread_move::is_blocked(&self.shared, thread_id) {
                         return DispatchOutcome::RetryLater("thread_moving".into());
+                    }
+                    // A checkout holds the folder first and looks for runs afterwards.
+                    if self.shared.worktrees.checkouts.holds(st.workspace_root.as_ref().unwrap_or(&st.cwd)) {
+                        return DispatchOutcome::RetryLater("thread_held".into());
                     }
                     st.active_run = Some(run_id.clone());
                 }

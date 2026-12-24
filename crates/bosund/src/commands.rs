@@ -127,6 +127,18 @@ impl Commands {
         acknowledge(session, sender, id);
     }
 
+    /// What a command noted about its work, to go on after a crash.
+    pub(crate) fn progress(&self, sender: &str, id: &str) -> Option<String> {
+        self.ledger.progress(sender, id).unwrap_or_else(|err| {
+            error!(command = id, error = %err, "failed to read the progress of a command");
+            None
+        })
+    }
+
+    pub(crate) fn save_progress(&self, sender: &str, id: &str, progress: &str) -> Result<(), crate::store::StoreError> {
+        self.ledger.save_progress(sender, id, progress)
+    }
+
     pub(crate) fn maintain(&self) {
         self.ledger.prune(Utc::now().timestamp_millis());
         let _ = self.ledger.checkpoint_truncate();
@@ -339,7 +351,8 @@ async fn apply(
         match admission {
             Ok(Admission::New) => {}
             Ok(Admission::Done(result)) => {
-                if let Some(result) = result {
+                let repeat = op != "pr.checkout" || shared.may_repeat_checkout(&sender.device, id, body);
+                if let Some(result) = result.filter(|_| repeat) {
                     session.send_raw_envelope(shared, result);
                 }
                 return acknowledge(session, &sender.device, id);
@@ -388,7 +401,8 @@ fn settle_interrupted(
     let mut extra = Map::new();
     match op {
         // These recognize work they already did.
-        "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_spawn" | "task_ack" | "task_cancel" => return false,
+        "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_spawn" | "task_ack" | "task_cancel"
+            | "pr.checkout" => return false,
         op if is_secret_op(op) => return false,
         "send" => {
             let thread = body["thread"].as_str().unwrap_or_default();

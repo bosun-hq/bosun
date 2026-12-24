@@ -81,6 +81,7 @@ pub(crate) struct Worktrees {
     turn: Mutex<()>,
     removing: Mutex<HashMap<String, Option<String>>>,
     attaching: Mutex<Vec<String>>,
+    pub(crate) checkouts: crate::pr_checkout::Checkouts,
 }
 
 pub(crate) struct Attaching<'a>(&'a Worktrees, String);
@@ -145,7 +146,8 @@ impl Worktrees {
     fn attach(&self, home: &Path, id: &str) -> Result<Attaching<'_>, Refusal> {
         let removing = self.removing.lock().unwrap();
         if is_thread_id(id) {
-            if removing.contains_key(id) || load(home, id).removal.is_some() {
+            let checkout = self.checkouts.holds(&home.join("worktrees").join(id));
+            if checkout || removing.contains_key(id) || load(home, id).removal.is_some() {
                 return Err("busy");
             }
             change(home, id, |row| {
@@ -155,6 +157,11 @@ impl Worktrees {
         }
         self.attaching.lock().unwrap().push(id.to_owned());
         Ok(Attaching(self, id.to_owned()))
+    }
+
+    /// Whether the folder is a worktree on its way out.
+    pub(crate) fn is_removing(&self, dir: &Path) -> bool {
+        dir.file_name().and_then(|id| id.to_str()).is_some_and(|id| self.removing.lock().unwrap().contains_key(id))
     }
 
     fn removes(&self, project: &str) -> bool {
@@ -248,6 +255,7 @@ impl EngineShared {
         };
         let root = self.projects.resolve(project).and_then(|entry| fs::canonicalize(entry.path).ok());
         self.worktrees.removes(project)
+            || self.worktrees.checkouts.uses(project)
             || root.is_some_and(|root| files::makes_worktree(&root))
             || own.iter().any(|id| editor_open(&self.paths.home, id))
     }
@@ -430,6 +438,9 @@ impl EngineShared {
             return if matches!(policy, Policy::Discard(_)) { Err("stale") } else { Ok(()) };
         }
         let target = self.worktree_target(id).ok_or("unavailable")?;
+        if self.worktrees.checkouts.holds(&target.path) {
+            return Err("busy");
+        }
         let row = load(home, id);
         if fs::symlink_metadata(&target.path).is_err_and(|err| err.kind() == ErrorKind::NotFound) {
             // The daemon stopped between the removal and its record.
@@ -577,7 +588,8 @@ impl EngineShared {
         self.worktrees.removing.lock().unwrap().insert(id.to_owned(), project);
         let _removing = Removing(&self.worktrees, id);
         // From here on no turn starts and no thread attaches.
-        if self.worktree_in_use(id) || self.attached_threads(id).0 || editor_open(&self.paths.home, id) {
+        let checkout = self.worktrees.checkouts.holds(&target.path);
+        if checkout || self.worktree_in_use(id) || self.attached_threads(id).0 || editor_open(&self.paths.home, id) {
             return Err("busy");
         }
         let runtime = tokio::runtime::Handle::current();
