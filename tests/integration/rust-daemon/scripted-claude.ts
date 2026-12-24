@@ -31,7 +31,7 @@ for await (const line of createInterface({ input: process.stdin })) {
   } else if (message.type === "user") {
     const content = message.message.content;
     const prompt = typeof content === "string" ? content : content.map((block: any) => block.text ?? "").join("\n");
-    log({ event: "turn", prompt });
+    log({ event: "turn", prompt, ...(resume > 0 && { resume: session_id }) });
     send({ type: "system", subtype: "init", session_id, model: "claude-test" });
     if (prompt.startsWith("ASK ")) {
       send({ type: "control_request", request_id: "req_" + crypto.randomUUID(),

@@ -6,7 +6,7 @@ mod outcome;
 mod policy;
 mod subagents;
 #[cfg(unix)]
-mod terminal;
+pub(crate) mod terminal;
 mod turn;
 
 use serde_json::{json, Map, Value};
@@ -58,6 +58,7 @@ pub(crate) fn api_key() -> Option<String> {
 /// Scrubbed launch environment for `claude`, matching `apps/bosund/src/adapters/claude/launch.ts`.
 pub fn claude_launch_env() -> HashMap<String, String> {
     let mut env = scrubbed_base_env();
+    env.remove("CLAUDE_CODE_PROJECT_DIR_NAME");
     env.insert("CLAUDE_CODE_ENTRYPOINT".to_owned(), "bosun".to_owned());
     env.insert("DISABLE_TELEMETRY".to_owned(), "1".to_owned());
     env.insert("DISABLE_ERROR_REPORTING".to_owned(), "1".to_owned());
