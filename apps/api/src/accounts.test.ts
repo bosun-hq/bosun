@@ -456,3 +456,290 @@ test.skipIf(!testPostgresUrl)("BOSUN_API_BOOTSTRAP_EMAIL restricts initial admin
     await database.close();
   }
 });
+
+function ipRequests(relay: Pick<ReturnType<typeof startRelay>, "port">, clientIp: string) {
+  const base = webRequests(relay);
+  return (path: string, body?: unknown, extra: RequestInit = {}) =>
+    base(path, body, { ...extra, headers: { "x-test-client-ip": clientIp, ...extra.headers } });
+}
+
+test("OTP send enforces 60s per-mailbox cooldown without invalidating the original valid OTP", async () => {
+  const auth = testAccountAuth("open");
+  let now = 1_750_000_000_000;
+  let sendCount = 0;
+  const sentCodes: string[] = [];
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    now: () => now,
+    accountAuth: {
+      ...auth.options,
+      rateLimit: true,
+      async sendEmail({ email, otp }) {
+        sendCount += 1;
+        sentCodes.push(otp);
+        auth.sent.set(email, otp);
+      },
+    },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.1");
+    const email = "owner@example.test";
+
+    const first = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(first.status).toBe(200);
+    expect(sendCount).toBe(1);
+    const originalOtp = sentCodes[0]!;
+    expect(originalOtp).toMatch(/^\d{6}$/);
+
+    // Immediate resend within 60s returns 429 + Retry-After and does NOT invoke sendEmail or rotate OTP.
+    const blocked = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(blocked.status).toBe(429);
+    expect(blocked.headers.get("Cache-Control")).toBe("no-store");
+    const retryHeader = Number(blocked.headers.get("Retry-After"));
+    expect(retryHeader).toBe(60);
+    expect(await blocked.json()).toEqual({ error: "rate_limit", code: "OTP_COOLDOWN", retryAfter: 60 });
+    expect(sendCount).toBe(1);
+
+    // Partial elapsed time returns accurate remaining seconds.
+    now += 25_500;
+    const midCooldown = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(midCooldown.status).toBe(429);
+    expect(midCooldown.headers.get("Retry-After")).toBe("35");
+    expect(await midCooldown.json()).toEqual({ error: "rate_limit", code: "OTP_COOLDOWN", retryAfter: 35 });
+    expect(sendCount).toBe(1);
+
+    // Original OTP from send #1 MUST remain completely valid and verifiable with 200!
+    const verify = await request("/api/auth/sign-in/email-otp", { email, otp: originalOtp });
+    expect(verify.status).toBe(200);
+    expect(sessionCookie(verify)).toContain("better-auth.session_token=");
+
+    // After full 60s elapses, a new OTP send is permitted again.
+    now += 34_500;
+    const afterCooldown = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(afterCooldown.status).toBe(200);
+    expect(sendCount).toBe(2);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test("OTP cooldown treats normalized mailbox variants as the same mailbox", async () => {
+  const auth = testAccountAuth("open");
+  let now = 1_750_000_000_000;
+  let sendCount = 0;
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    now: () => now,
+    accountAuth: {
+      ...auth.options,
+      rateLimit: true,
+      async sendEmail({ email, otp }) {
+        sendCount += 1;
+        auth.sent.set(email, otp);
+      },
+    },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.2");
+
+    const first = await request("/api/auth/email-otp/send-verification-otp", {
+      email: "Admin@Example.com",
+      type: "sign-in",
+    });
+    expect(first.status).toBe(200);
+    expect(sendCount).toBe(1);
+
+    const padded = await request("/api/auth/email-otp/send-verification-otp", {
+      email: "  admin@example.com  ",
+      type: "sign-in",
+    });
+    expect(padded.status).toBe(429);
+    expect(padded.headers.get("Retry-After")).toBe("60");
+    expect(await padded.json()).toEqual({ error: "rate_limit", code: "OTP_COOLDOWN", retryAfter: 60 });
+    expect(sendCount).toBe(1);
+
+    const upper = await request("/api/auth/email-otp/send-verification-otp", {
+      email: "ADMIN@EXAMPLE.COM",
+      type: "sign-in",
+    });
+    expect(upper.status).toBe(429);
+    expect(upper.headers.get("Retry-After")).toBe("60");
+    expect(sendCount).toBe(1);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test("OTP send serializes concurrent requests atomically for the same mailbox", async () => {
+  const auth = testAccountAuth("open");
+  const now = 1_750_000_000_000;
+  let sendCount = 0;
+  let releaseSend!: () => void;
+  const gate = new Promise<void>(resolve => { releaseSend = resolve; });
+  let firstEntered!: () => void;
+  const entered = new Promise<void>(resolve => { firstEntered = resolve; });
+
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    now: () => now,
+    accountAuth: {
+      ...auth.options,
+      rateLimit: true,
+      async sendEmail({ email, otp }) {
+        sendCount += 1;
+        if (sendCount === 1) {
+          firstEntered();
+          await gate;
+        }
+        auth.sent.set(email, otp);
+      },
+    },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.3");
+    const email = "concurrent@example.test";
+
+    const req1 = request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    await Promise.race([
+      entered,
+      req1.then(r => { throw new Error(`req1 settled before entering sendEmail: ${r.status}`); }),
+    ]);
+    const req2 = request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    const req3 = request("/api/auth/email-otp/send-verification-otp", { email: "  CONCURRENT@example.test ", type: "sign-in" });
+    await Bun.sleep(15);
+    releaseSend();
+
+    const responses = await Promise.all([req1, req2, req3]);
+    expect(sendCount).toBe(1);
+    expect(responses.map(r => r.status).sort((a, b) => a - b)).toEqual([200, 429, 429]);
+    for (const r of responses) {
+      if (r.status === 429) {
+        const retryAfter = Number(r.headers.get("Retry-After"));
+        expect(retryAfter).toBeGreaterThanOrEqual(1);
+        expect(retryAfter).toBeLessThanOrEqual(60);
+        expect(await r.json()).toEqual({ error: "rate_limit", code: "OTP_COOLDOWN", retryAfter });
+      }
+    }
+  } finally {
+    releaseSend();
+    await relay.stop();
+  }
+});
+
+test("OTP cooldown applies identically to unknown/uninvited mailboxes without enumeration", async () => {
+  const auth = testAccountAuth("invite");
+  const now = 1_750_000_000_000;
+  let sendCount = 0;
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    now: () => now,
+    accountAuth: {
+      ...auth.options,
+      bootstrapEmail: "admin@example.test",
+      rateLimit: true,
+      async sendEmail({ email, otp }) {
+        sendCount += 1;
+        auth.sent.set(email, otp);
+      },
+    },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.4");
+    const unknown = "uninvited@example.test";
+
+    const first = await request("/api/auth/email-otp/send-verification-otp", { email: unknown, type: "sign-in" });
+    expect(first.status).toBe(200);
+    expect(sendCount).toBe(0);
+    expect(auth.sent.has(unknown)).toBe(false);
+
+    const second = await request("/api/auth/email-otp/send-verification-otp", { email: unknown, type: "sign-in" });
+    expect(second.status).toBe(429);
+    expect(second.headers.get("Retry-After")).toBe("60");
+    expect(await second.json()).toEqual({ error: "rate_limit", code: "OTP_COOLDOWN", retryAfter: 60 });
+    expect(sendCount).toBe(0);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test("OTP cooldown releases on transient mail delivery failure (503) so immediate retry succeeds", async () => {
+  const auth = testAccountAuth("open");
+  const now = 1_750_000_000_000;
+  let attempts = 0;
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    now: () => now,
+    accountAuth: {
+      ...auth.options,
+      rateLimit: true,
+      async sendEmail({ email, otp }) {
+        attempts += 1;
+        if (attempts === 1) {
+          throw new Error("SMTP transient failure");
+        }
+        auth.sent.set(email, otp);
+      },
+    },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.5");
+    const email = "retry@example.test";
+
+    const failed = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(failed.status).toBe(503);
+    expect(attempts).toBe(1);
+    expect(auth.sent.has(email)).toBe(false);
+
+    // Immediate retry must NOT be blocked by cooldown and must deliver the OTP.
+    const retried = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(retried.status).toBe(200);
+    expect(attempts).toBe(2);
+    const deliveredOtp = auth.sent.get(email);
+    expect(deliveredOtp).toMatch(/^\d{6}$/);
+
+    // Subsequent resend after the successful delivery IS blocked by the 60s cooldown.
+    const blockedAfterSuccess = await request("/api/auth/email-otp/send-verification-otp", { email, type: "sign-in" });
+    expect(blockedAfterSuccess.status).toBe(429);
+    expect(blockedAfterSuccess.headers.get("Retry-After")).toBe("60");
+
+    // And the delivered OTP verifies cleanly.
+    const verify = await request("/api/auth/sign-in/email-otp", { email, otp: deliveredOtp });
+    expect(verify.status).toBe(200);
+  } finally {
+    await relay.stop();
+  }
+});
+
+test("/v0/machine-sign-in/email/start returns Retry-After on 429", async () => {
+  const auth = testAccountAuth("open");
+  const relay = startRelay({
+    dbPath: ":memory:",
+    pairIpHeader: "x-test-client-ip",
+    accountAuth: { ...auth.options, rateLimit: true },
+  });
+  try {
+    await relay.ready;
+    const request = ipRequests(relay, "198.51.100.6");
+    const machine = createDevice("machine");
+    const body = { email: "machine@example.test", device: machine.device };
+
+    const first = await request("/v0/machine-sign-in/email/start", body);
+    expect(first.status).toBe(200);
+
+    const second = await request("/v0/machine-sign-in/email/start", body);
+    expect(second.status).toBe(429);
+    expect(second.headers.get("Retry-After")).toBe("60");
+  } finally {
+    await relay.stop();
+  }
+});

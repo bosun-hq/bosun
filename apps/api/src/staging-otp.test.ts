@@ -153,11 +153,12 @@ async function checkTesterClaims(databaseUrl?: string) {
   const claim = randomEmailOtp(fixedCode);
   let expiredCode = randomEmailOtp(fixedCode);
   while (expiredCode === claim) expiredCode = randomEmailOtp(fixedCode);
+  let clockMs = Date.now();
   const cfg = stagingOtpConfig([tester, expired, unprovisioned].join(","), fixedCode, JSON.stringify({
-    [tester]: { code: claim, expiresAt: Date.now() + 60_000 },
-    [expired]: { code: expiredCode, expiresAt: Date.now() - 1 },
+    [tester]: { code: claim, expiresAt: clockMs + 300_000 },
+    [expired]: { code: expiredCode, expiresAt: clockMs - 1 },
   }));
-  const options = { dbPath: ":memory:", hostname: "127.0.0.1", pairIpHeader: "x-fixture-ip",
+  const options = { dbPath: ":memory:", hostname: "127.0.0.1", pairIpHeader: "x-fixture-ip", now: () => clockMs,
     accountAuth: { ...accountAuth, rateLimit: true, stagingFixedOtp: true, testerOtp: cfg } };
   const relay = databaseUrl ? await startPostgresAccount(options, databaseUrl, () => {}) : startRelay(options);
   try {
@@ -205,10 +206,12 @@ async function checkTesterClaims(databaseUrl?: string) {
     const unproved = await request("/v0/accounts", genesis, unbound);
     expect(unproved.status).toBe(403);
     expect(await unproved.json()).toEqual({ error: "tester_claim_required" });
+    clockMs += 61_000;
     expect((await send(tester)).ok).toBe(true);
     expect(await (await signIn(tester, fixedCode)).json()).toEqual(invalid);
     const claimed = sessionCookie(await signIn(tester, claim));
     expect((await request("/v0/accounts", genesis, claimed)).status).toBe(201);
+    clockMs += 61_000;
     expect((await send(tester)).ok).toBe(true);
     const shared = sessionCookie(await signIn(tester, fixedCode));
     const staleClaim = await signIn(tester, claim);
@@ -363,7 +366,7 @@ test("mixed staging routes real OTPs and preserves fixture isolation, expiry, an
   } finally { await relay.stop(); }
 });
 
-test("OTP sends are limited per recipient and trusted peer IP", async () => {
+test("OTP sends are limited per recipient cooldown and trusted peer IP", async () => {
   const auth = testAccountAuth("open");
   const relay = startRelay({ dbPath: ":memory:", hostname: "127.0.0.1", pairIpHeader: "x-fixture-ip",
     accountAuth: { ...auth.options, stagingFixedOtp: true, rateLimit: true } });
@@ -371,11 +374,15 @@ test("OTP sends are limited per recipient and trusted peer IP", async () => {
     await relay.ready;
     const request = webRequests(relay);
     const send = (email: string, ip: string) => request(sendPath, { email, type: "sign-in" }, { headers: { "x-fixture-ip": ip } });
+    // Per-recipient 60s cooldown blocks immediate resend even from another IP and with different casing.
+    expect((await send("one@example.test", "192.0.2.1")).ok).toBeTrue();
+    const cooled = await send("ONE@example.test", "192.0.2.4");
+    expect(cooled.status).toBe(429);
+    expect(Number(cooled.headers.get("Retry-After"))).toBeGreaterThanOrEqual(1);
+    // Trusted peer IP limit still caps bursts across distinct recipients.
     for (let index = 0; index < 3; index++) {
-      expect((await send("one@example.test", `192.0.2.${1 + index}`)).ok).toBeTrue();
       expect((await send(`peer-${index}@example.test`, "192.0.2.10")).ok).toBeTrue();
     }
-    expect((await send("ONE@example.test", "192.0.2.4")).status).toBe(429);
     expect((await send("other@example.test", "192.0.2.10")).status).toBe(429);
     expect(auth.sent.has("other@example.test")).toBeFalse();
   } finally { await relay.stop(); }
@@ -391,9 +398,11 @@ test("a provider failure keeps the send response generic and hides provider deta
   try {
     await relay.ready;
     const response = await webRequests(relay)(sendPath, { email: "recipient@example.test", type: "sign-in" });
-    // Better Auth keeps the public send response the same when delivery fails.
-    expect(response.status).toBe(200);
+    // Delivery failure surfaces generic 503 (never locking cooldown) while hiding provider details & OTP.
+    expect(response.status).toBe(503);
     expect(failingSender).toHaveBeenCalledTimes(1);
-    expect((await response.text()).includes("synthetic-provider-detail")).toBeFalse();
+    const body = await response.text();
+    expect(body.includes("synthetic-provider-detail")).toBeFalse();
+    expect(body).not.toMatch(/\b\d{6}\b/);
   } finally { await relay.stop(); }
 });

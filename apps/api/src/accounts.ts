@@ -180,6 +180,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return registration === "open" || (registration === "invite" && await invite(email));
   };
   const otpRecipients = new RateWindow(3);
+  const otpSendFailures = new WeakSet<object>();
   const testerOtp = options.stagingFixedOtp ? options.testerOtp : undefined;
   const fixedCode = testerOtp?.code;
   if (testerOtp?.emails.size && (!fixedCode || !isPrivateStagingOtp(fixedCode))) throw new Error("Named testers require a private OTP");
@@ -279,6 +280,13 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         if (verify && fixtureOnly && !isBuiltInFixture(email)) throw invalidOtp();
       }),
       after: createAuthMiddleware(async ctx => {
+        if (otpSendFailures.has(ctx.context)) {
+          otpSendFailures.delete(ctx.context);
+          return Response.json(
+            { code: "EMAIL_DELIVERY_FAILED", message: "Email sign-in unavailable" },
+            { status: 503, headers: noStore },
+          );
+        }
         const login = "stagingTesterLogin" in ctx.context ? ctx.context.stagingTesterLogin as
           { email: string; ticket?: string; claimUntil?: number } | undefined : undefined;
         const session = ctx.context.newSession;
@@ -358,7 +366,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         async sendVerificationOTP({ email, otp, type }, ctx) {
           if ((type !== "sign-in" && type !== "change-email") || isFixtureEmail(email)) return;
           if (type === "sign-in" && fixtureOnly) return;
-          if (!options.sendEmail) throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" });
+          if (!options.sendEmail) {
+            if (ctx?.context) otpSendFailures.add(ctx.context);
+            throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" });
+          }
           if (type === "sign-in") {
             const user = await findUser(email);
             if (user ? (await webAccount(user.id))?.disabled : !(await signupAllowed(email))) {
@@ -369,7 +380,15 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
             }
           }
           try { await options.sendEmail({ email, otp }); }
-          catch { throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" }); }
+          catch {
+            if (type === "sign-in") {
+              await ctx?.context.internalAdapter
+                .deleteVerificationByIdentifier(`sign-in-otp-${email.toLowerCase()}`)
+                .catch(() => {});
+            }
+            if (ctx?.context) otpSendFailures.add(ctx.context);
+            throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" });
+          }
         },
       }),
       passkey({
@@ -520,8 +539,112 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
   const loginUsers = new MessageBudget({ perSecond: 30, burst: 60 }, { perSecond: 1, burst: 24 });
   const loginMail = new MessageBudget({ perSecond: 10, burst: 40 }, { perSecond: 1 / 60, burst: 1 });
   const loginActors = new InProcessActorHost();
+  const OTP_COOLDOWN_SECONDS = 60;
+  const OTP_COOLDOWN_MS = OTP_COOLDOWN_SECONDS * 1000;
+  const MAX_OTP_COOLDOWNS = 8_192;
+  const otpCooldownUntil = new Map<string, number>();
   let lastPruned = 0;
   const emailEnabled = (email: string) => isFixtureEmail(email) || !!options.sendEmail;
+
+  function pruneOtpCooldowns(nowAt: number) {
+    for (const [key, until] of otpCooldownUntil) {
+      if (until <= nowAt) otpCooldownUntil.delete(key);
+    }
+    while (otpCooldownUntil.size >= MAX_OTP_COOLDOWNS) {
+      const oldest = otpCooldownUntil.keys().next().value;
+      if (oldest === undefined) break;
+      otpCooldownUntil.delete(oldest);
+    }
+  }
+
+  const otpCooldownResponse = (retryAfter: number) => Response.json(
+    { error: "rate_limit", code: "OTP_COOLDOWN", retryAfter },
+    { status: 429, headers: { ...noStore, "Retry-After": String(retryAfter) } },
+  );
+
+  async function readBoundedBody(req: Request, limit: number): Promise<Uint8Array<ArrayBuffer> | "too_large" | null> {
+    if (!req.body) return null;
+    const bytes = new Uint8Array(new ArrayBuffer(limit));
+    const reader = req.body.getReader();
+    let size = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (size + value.length > bytes.length) {
+        await reader.cancel();
+        return "too_large";
+      }
+      bytes.set(value, size);
+      size += value.length;
+    }
+    return bytes.subarray(0, size);
+  }
+
+  async function handleEmailOtpSend(req: Request, headers: Headers): Promise<Response> {
+    const contentType = req.headers.get("Content-Type")?.split(";")[0]?.trim().toLowerCase();
+    if (contentType !== "application/json" || !req.body) {
+      return auth.handler(new Request(req, { headers }));
+    }
+    const rawBytes = await readBoundedBody(req, MAX_GENESIS);
+    if (rawBytes === "too_large") return reject("invalid", 413);
+    if (rawBytes === null) return auth.handler(new Request(req, { headers }));
+
+    const forward = () => auth.handler(new Request(req.url, { method: req.method, headers, body: rawBytes }));
+    let parsed: unknown;
+    try {
+      const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
+      parsed = JSON.parse(text);
+    } catch {
+      return forward();
+    }
+
+    const bodyObj = parsed && typeof parsed === "object" && !Array.isArray(parsed)
+      ? parsed as Record<string, unknown>
+      : null;
+    const rawEmail = typeof bodyObj?.email === "string" ? bodyObj.email : "";
+    const type = bodyObj?.type;
+    const normalizedEmail = rawEmail.trim().toLowerCase();
+    if (!normalizedEmail || (type !== "sign-in" && type !== "change-email")) {
+      return forward();
+    }
+
+    const cooldownKey = `${type}:${normalizedEmail}`;
+
+    return loginActors.run("otp-send:" + normalizedEmail, async () => {
+      const nowAt = services.now();
+      const existingUntil = otpCooldownUntil.get(cooldownKey);
+      if (existingUntil !== undefined) {
+        if (nowAt < existingUntil) {
+          const retryAfter = Math.min(
+            OTP_COOLDOWN_SECONDS,
+            Math.max(1, Math.ceil((existingUntil - nowAt) / 1000)),
+          );
+          return otpCooldownResponse(retryAfter);
+        }
+        otpCooldownUntil.delete(cooldownKey);
+      }
+
+      pruneOtpCooldowns(nowAt);
+      const reservedUntil = nowAt + OTP_COOLDOWN_MS;
+      otpCooldownUntil.set(cooldownKey, reservedUntil);
+
+      let response: Response;
+      try {
+        response = await forward();
+      } catch (error) {
+        if (otpCooldownUntil.get(cooldownKey) === reservedUntil) {
+          otpCooldownUntil.delete(cooldownKey);
+        }
+        throw error;
+      }
+      if (response.status >= 500 || response.status === 400 || response.status === 422 || !response.ok) {
+        if (otpCooldownUntil.get(cooldownKey) === reservedUntil) {
+          otpCooldownUntil.delete(cooldownKey);
+        }
+      }
+      return response;
+    });
+  }
 
   function charge(budget: MessageBudget, key: string | undefined): boolean {
     const at = performance.now();
@@ -1187,9 +1310,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (options.rateLimit !== false && !charge(loginMail, "machine:" + email)) return throttled(60);
       if (!owner || !existingAccount || existingAccount.disabled) return json({ ok: true });
       try {
-        await auth.api.sendVerificationOTP({ headers, body: { email, type: "sign-in" } });
+        const sendResp = await auth.api.sendVerificationOTP({ headers, body: { email, type: "sign-in" }, asResponse: true });
+        if (sendResp.status === 429) return throttled(60);
+        if (sendResp.status >= 500) return reject("unavailable", 503);
       } catch (error) {
-        if (error instanceof APIError && error.statusCode === 429) return reject("rate_limit", 429);
+        if (error instanceof APIError && error.statusCode === 429) return throttled(60);
         if (error instanceof APIError && error.statusCode === 503) return reject("unavailable", 503);
         // Do not disclose whether an email has an account.
       }
@@ -1277,6 +1402,9 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       const headers = new Headers(req.headers);
       headers.delete(CLIENT_IP_HEADER);
       if (clientIp) headers.set(CLIENT_IP_HEADER, clientIp);
+      if (options.rateLimit !== false && req.method === "POST" && path === "/api/auth/email-otp/send-verification-otp") {
+        return handleEmailOtpSend(req, headers);
+      }
       return auth.handler(new Request(req, { headers }));
     }
     if (path === RECOVERY_ROTATE_PATH) {

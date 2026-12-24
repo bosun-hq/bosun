@@ -95,6 +95,7 @@ export function applyCorsHeaders(
   if (origin !== null && allowedOrigins.has(origin)) {
     headers.set("Access-Control-Allow-Origin", origin);
     headers.set("Access-Control-Allow-Credentials", "true");
+    headers.set("Access-Control-Expose-Headers", "Retry-After");
   }
   return new Response(response.status === 204 || response.status === 304 ? null : response.body, {
     status: response.status,
