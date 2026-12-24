@@ -5,6 +5,8 @@
 pub const VERSION: &str = env!("BOSUN_VERSION");
 pub const BUILD_COMMIT: Option<&str> = option_env!("BOSUN_BUILD_COMMIT");
 
+mod account_copies;
+mod account_store;
 pub mod approvals;
 mod automation_dispatch;
 pub mod browser_share;
@@ -38,6 +40,8 @@ pub mod takeover;
 pub mod task_mcp;
 pub mod task_store;
 pub mod terminal;
+mod thread_deletion;
+mod thread_grants;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

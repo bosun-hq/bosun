@@ -575,6 +575,8 @@ pub async fn start_daemon(
         mcp: Arc::clone(&mcp),
         terminals: Arc::clone(&terminals),
         terminal_device_list,
+        account_list: Mutex::new(None),
+        account_copies: Default::default(),
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
         workspace_cleanup: Mutex::new(workspace_cleanup),
@@ -1335,6 +1337,9 @@ pub(crate) struct EngineShared {
     pub(crate) mcp: Arc<McpManager>,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) terminal_device_list: Arc<Mutex<DeviceList>>,
+    /// The complete device list of the attached account.
+    pub(crate) account_list: Mutex<Option<DeviceList>>,
+    pub(crate) account_copies: crate::account_copies::AccountCopies,
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
     pub(crate) workspace_cleanup: Mutex<WorkspaceCleanupConfig>,
@@ -2185,6 +2190,7 @@ impl EngineShared {
                 obj.insert("ckpt".into(), json!(c));
             }
         }
+        self.use_account_ids(route, &mut wire_body);
         let env = build_command(
             &self.identity,
             target_machine,
@@ -2655,13 +2661,15 @@ impl EngineShared {
         let next_seq = state.seq + 1;
         let epoch = state.epoch;
         let prev = state.last_hash;
+        let mut sent = body.clone();
+        self.use_account_ids(state.route, &mut sent.data);
 
         let (env, hash) = build_record(
             thread_id,
             epoch,
             next_seq,
             &prev,
-            body,
+            &sent,
             &state.key_id,
             &state.thread_key,
             &self.identity,
@@ -2693,6 +2701,7 @@ impl EngineShared {
             self.uplink_pump(thread_id);
         } else {
             self.send_raw_envelope_on(state.route, raw);
+            self.copy_record(thread_id, state, body);
         }
 
         Ok(env)
@@ -2716,6 +2725,9 @@ impl EngineShared {
             },
             extra,
         };
+        if state.route == DirectRouteTarget::Local {
+            self.copy_frame(thread_id, &body);
+        }
         let Ok(env) = build_frame(
             thread_id,
             &state.key_id,
@@ -2804,6 +2816,11 @@ pub(crate) fn provision_child_thread_for_subtask(
         .route_override
         .or_else(|| parent_meta.as_ref().map(|parent| parent.route))
         .unwrap_or_else(|| shared.active_route());
+    // The child's id names the account it was made for, which can differ from the parent's.
+    let child_route = match shared.account_list.lock().unwrap().as_ref() {
+        Some(list) if list.account() == input.account => DirectRouteTarget::Remote,
+        _ => child_route,
+    };
 
     let (project_id, cwd, workspace_root, worktree_id) =
         if !input.project.is_empty() && input.project != "prj_default" {
@@ -4399,7 +4416,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
             let materialized = if !attachments.is_empty() {
                 let backend_opt = self.shared.blob_backend.lock().unwrap().clone();
                 let result = if let Some(backend) = backend_opt {
-                    let route = self.shared.thread_route(thread_id);
+                    let copy = self.shared.account_copy_of(thread_id);
+                    let route = match copy {
+                        Some(_) => DirectRouteTarget::Remote,
+                        None => self.shared.thread_route(thread_id),
+                    };
                     let relay = self.shared.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
                     let (scoped, connected) = {
                         let status = relay.as_ref().map(|rx| rx.borrow());
@@ -4407,7 +4428,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             matches!(status.as_deref(), Some(RemoteRelayStatus::Connected { .. })))
                     };
                     let result = materialize_attachments_with_scope(
-                        &self.shared.paths.home, thread_id, &attachments, &backend, scoped,
+                        &self.shared.paths.home, copy.as_deref().unwrap_or(thread_id), &attachments, &backend, scoped,
                     ).await;
                     if result.is_err() {
                         warn!(?route, scoped, connected, "attachment dispatch scope at request time");
@@ -6795,6 +6816,7 @@ impl EngineSession {
         let extras = DiscoveryExtras::collect_for_session(shared, &secret, now_ms);
         let mut inventory =
             build_discovery_inventory_with_extras(&cfg, &runtimes, &projects, now_ms, &extras);
+        shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;
         let seal = |inv: &Value, seq: u64| -> Option<String> {
@@ -6866,6 +6888,7 @@ impl EngineSession {
         if let Ok(ckpt) = self.list.checkpoint() {
             body["ckpt"] = json!(ckpt);
         }
+        shared.use_account_ids(self.route, &mut body);
         if let Ok(env) = build_command(
             &shared.identity,
             &sender.device,
@@ -6965,10 +6988,13 @@ pub(crate) async fn resync_diverged_eventlog_to_relay_async(
         let cfg = shared.config.lock().unwrap();
         cfg.relay.is_some() || cfg.live_relay.is_some()
     };
-    if !broker.is_local_mode()
-        || remote_configured
-        || shared.remote_relay_tx.lock().unwrap().is_some()
-        || shared.direct_bridge.is_remote_connected()
+    // The relay of another account cannot have records of this one.
+    let own_account = shared.session_account.lock().unwrap().as_deref().is_none_or(|a| a == account);
+    if own_account
+        && (!broker.is_local_mode()
+            || remote_configured
+            || shared.remote_relay_tx.lock().unwrap().is_some()
+            || shared.direct_bridge.is_remote_connected())
     {
         return ResyncOutcome::Refused {
             reason: "remote_eligible",
@@ -7565,6 +7591,8 @@ async fn run_in_process_engine(
         shared.refresh_worktrees_bytes_async();
     }
 
+    shared.grant_thread_clients(&session);
+    shared.continue_deletions(DirectRouteTarget::Local);
     commands::resend_results(&shared, DirectRouteTarget::Local);
     // 6. Process any mailbox commands buffered during initial local sync.
     for cmd_val in buffered_cmds {
@@ -7668,6 +7696,8 @@ async fn run_in_process_engine(
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
                 shared.uplink_pause();
+                shared.detach_account_copies();
+                *shared.account_list.lock().unwrap() = None;
                 *shared.remote_relay_url.lock().unwrap() = None;
                 *shared.remote_live_relay_url.lock().unwrap() = None;
                 if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
@@ -7845,6 +7875,8 @@ async fn run_in_process_engine(
                                     // Device presence alone does not imply a usable
                                     // writer. Hold both mailbox and live commands
                                     // until the final grant page has been applied.
+                                    shared.attach_account_copies(rs, &session.account);
+                                    shared.grant_thread_clients(rs);
                                     // Unconfirmed grants go first: they hold keys of threads whose
                                     // records are still waiting here.
                                     for raw in shared.pending_grants() {
@@ -7857,6 +7889,7 @@ async fn run_in_process_engine(
                                         shared.send_raw_envelope_on(DirectRouteTarget::Remote, raw);
                                     }
                                     shared.uplink_resume();
+                                    shared.continue_deletions(DirectRouteTarget::Remote);
                                     commands::resend_results(&shared, DirectRouteTarget::Remote);
                                     if !std::mem::replace(&mut resent_task_outcomes, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
@@ -7926,6 +7959,9 @@ async fn run_in_process_engine(
                                     DirectRouteTarget::Remote,
                                 )
                                 .await;
+                                if msg_type == "dev" && remote_sync.can_dispatch() {
+                                    shared.grant_thread_clients(rs);
+                                }
                                 if msg_type == "dev" && remote_sync.devs_done {
                                     let _ = broker
                                         .store_account_device_list(&rs.account, rs.list.entries());
@@ -7960,6 +7996,9 @@ async fn run_in_process_engine(
                     DirectRouteTarget::Local,
                 )
                 .await;
+                if val["t"] == "dev" {
+                    shared.grant_thread_clients(&session);
+                }
                 if !published_initial && !had_key && session.active_account_key().is_some() {
                     published_initial = session.publish_discovery(&shared, true).await;
                 }
@@ -8576,6 +8615,10 @@ fn apply_opened_grant(
     if opened.scope == account {
         account_keys.insert(opened.key, opened.secret);
     } else if is_thread_id(&opened.scope) {
+        if shared.events.is_retired(&opened.scope).unwrap_or(false) {
+            return;
+        }
+        let nonce = opened.authority.map(|authority| authority.tnonce);
         let mut backfill_workspace: Option<(String, String, String)> = None;
         let mut hydrated_new_thread = false;
         let mut joined_account = false;
@@ -8585,6 +8628,7 @@ fn apply_opened_grant(
                 joined_account = route == DirectRouteTarget::Remote
                     && existing.route != route
                     && existing.active_run.is_none();
+                existing.nonce = existing.nonce.take().or(nonce);
                 existing.key_id = opened.key;
                 existing.thread_key = opened.secret;
                 existing.route = route;
@@ -8804,7 +8848,7 @@ fn apply_opened_grant(
                         profile,
                         task_id,
                         parent_thread,
-                        nonce: None,
+                        nonce,
                         runtime_epoch,
                         last_header,
                         active_run: None,
@@ -9652,7 +9696,11 @@ async fn handle_inbound_message(
         "cmd" => {
             commands::receive(session, shared, queue_engine, msg).await;
         }
-        "queued" | "error" => commands::on_mailbox_answer(shared, source, msg),
+        "thread_delete_state" => shared.on_deletion_answer(msg),
+        "queued" | "error" => {
+            shared.on_deletion_answer(msg);
+            commands::on_mailbox_answer(shared, source, msg);
+        }
         "device_direct" => {
             engine_dispatch::handle_device_direct_message(session, shared, msg, source).await;
         }

@@ -61,11 +61,14 @@ impl EngineShared {
     /// Keeps thread key grants for the account route until the relay confirms them: without its grant
     /// a thread's records are refused, and its key would be lost on a restart.
     pub(crate) fn keep_thread_grants(&self, route: DirectRouteTarget, grants: &[Value]) {
-        if route != DirectRouteTarget::Remote {
-            return;
-        }
         for grant in grants {
             let text = |key: &str| grant[key].as_str().unwrap_or_default();
+            if let Err(err) = self.events.put_granted_key(text("scope"), text("to")) {
+                error!(thread = text("scope"), error = %err, "failed to save who has a thread key");
+            }
+            if route != DirectRouteTarget::Remote {
+                continue;
+            }
             if let Err(err) =
                 self.events.put_pending_grant(text("scope"), text("key"), text("to"), &grant.to_string())
             {
@@ -207,6 +210,7 @@ impl EngineShared {
                 self.uplink_settle_one(thread);
                 self.uplink_confirm(thread, at);
                 self.uplink_pump(thread);
+                self.continue_deletion(thread);
             }
             (Some("rejected"), Some(thread)) => {
                 let Some(at) = position(msg) else {
@@ -219,6 +223,7 @@ impl EngineShared {
                 if let (Some(scope), Some(key), Some(to)) = (text("scope"), text("key"), text("to")) {
                     if kind == "rejected" {
                         warn!(thread = scope, code = ?text("code"), "relay refused a thread grant");
+                        let _ = self.events.remove_granted_key(scope, to);
                     }
                     if let Err(err) = self.events.remove_pending_grant(scope, key, to) {
                         error!(thread = scope, error = %err, "failed to forget thread grant");
@@ -390,7 +395,8 @@ impl EngineShared {
                         continue;
                     }
                 }
-                let body: RecordBody = serde_json::from_str(&record.payload_json)?;
+                let mut body: RecordBody = serde_json::from_str(&record.payload_json)?;
+                self.use_account_ids(DirectRouteTarget::Remote, &mut body.data);
                 let Ok((envelope, hash)) = build_record(
                     thread,
                     record.epoch,

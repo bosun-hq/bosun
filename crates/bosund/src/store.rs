@@ -116,7 +116,7 @@ pub(crate) struct OutboxRecord {
 }
 
 pub struct EventStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl EventStore {
@@ -170,6 +170,7 @@ impl EventStore {
                UNIQUE (scope, key_id, recipient)
              );",
         )?;
+        conn.execute_batch(crate::account_store::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })

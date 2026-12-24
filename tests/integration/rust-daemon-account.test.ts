@@ -4,6 +4,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import type { RecordBody } from "@bosun/protocol";
+import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
 
 let daemon: Daemon;
@@ -49,8 +50,61 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     await local.waitFor(thread, reply("ok: before"), "local reply", 15_000);
 
     await daemon.pair();
-  }, 60_000);
+    const copy = await accountCopy(client, thread);
+    await client.waitFor(copy, reply("ok: before"), "earlier reply", 15_000);
+    expect(shape(client, copy)).toEqual(shape(local, thread));
+    expect(client.items(copy)[0]!.data).toEqual(local.items(thread)[0]!.data);
+
+    // From the account to the machine, and from the machine to the account.
+    const sent = await daemon.send(client, copy, "from the account");
+    expect(sent.thread).toBe(copy);
+    await client.waitFor(copy, reply("ok: from the account"), "account reply", 15_000);
+    await local.waitFor(thread, reply("ok: from the account"), "account reply on the machine", 15_000);
+    await daemon.send(local, thread, "from the machine");
+    await client.waitFor(copy, reply("ok: from the machine"), "machine reply in the account", 15_000);
+    expect(client.frames.get(copy)!.length).toBeGreaterThan(0);
+    expect(daemon.prompts()).toHaveLength(3);
+
+    for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+      await daemon.stop(signal);
+      daemon.start();
+      await daemon.send(client, copy, signal);
+      await client.waitFor(copy, reply(`ok: ${signal}`), "reply after a restart", 20_000);
+    }
+    local.disconnect();
+    await local.connect();
+    await local.waitFor(thread, reply("ok: SIGKILL"), "everything on the machine", 15_000);
+    await until(() => client.bodies(copy).length === local.bodies(thread).length, 5000, "the same records");
+    expect(shape(client, copy)).toEqual(shape(local, thread));
+
+    // A thread made on the machine later is in the account as well.
+    const later = await daemon.createThread(local, { title: "Later work" });
+    await accountCopy(client, later, copy);
+
+    const deleted = await client.call({ op: "thread_delete", thread: copy, expiresAt: Date.now() + 60_000 });
+    expect(deleted).toMatchObject({ outcome: "accepted", thread: copy });
+    await until(() => relayDb(daemon, db => db.query("SELECT 1 FROM thread_deletion_journal WHERE thread = ?").get(copy)) !== null, 5000, "deletion in the account");
+    await daemon.stop();
+    daemon.start();
+    expect(await client.call({ op: "send", thread: copy, text: "gone", delivery: "new" }, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected" });
+    expect(client.alerts).toEqual([]);
+  }, 120_000);
 });
+
+/** The account's copy of a thread that was made on the machine. */
+async function accountCopy(client: TestClient, local: string, ...known: string[]): Promise<string> {
+  let copy: string | undefined;
+  await until(() => {
+    copy = [...client.keyrings.keys()].find(id => id.startsWith("thr_") && id !== local && !known.includes(id));
+    return copy !== undefined;
+  }, 15_000, "key of the copy");
+  client.sub(copy!);
+  await client.waitFor(copy!, body => body.kind === "thread", "header of the copy", 15_000);
+  return copy!;
+}
+
+const shape = (client: TestClient, thread: string) =>
+  client.bodies(thread).map(body => [body.item, body.kind, body.status]);
 
 /** Commands to the machine that it has not acknowledged. */
 function unacknowledged(d: Daemon): number {

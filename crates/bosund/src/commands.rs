@@ -179,9 +179,10 @@ pub(crate) async fn receive(
         let body = open_command::<Value>(&cmd, &sender.sign, &shared.identity).ok()?;
         Some((sender, body))
     });
-    let Some((sender, body)) = opened else {
+    let Some((sender, mut body)) = opened else {
         return acknowledge(session, &cmd.from, &cmd.id);
     };
+    shared.use_original_ids(session.route, &mut body);
     let op = body["op"].as_str().unwrap_or_default().to_owned();
 
     let refused = match check_list(session, &op, &body) {

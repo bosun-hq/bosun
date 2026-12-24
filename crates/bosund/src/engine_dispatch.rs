@@ -38,7 +38,7 @@ use crate::files::{
 };
 use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_key_id, is_project_id, is_thread_id, DeviceInfo,
-    ListCheckpoint, ThreadDeletionHead,
+    ListCheckpoint,
 };
 use crate::orchestration::{OrchestrationError, PeerDispatch};
 use crate::protocol::{
@@ -328,12 +328,13 @@ struct EngineTerminalCwdResolver {
 
 impl TerminalCwdResolver for EngineTerminalCwdResolver {
     fn resolve(&self, binding: &TerminalBinding, _verify_header: bool) -> TerminalCwdResolution {
-        if !self.shared.allows_thread_commands(&binding.thread) {
+        let thread = self.shared.original_thread(&binding.thread);
+        if !self.shared.allows_thread_commands(&thread) {
             return TerminalCwdResolution::Error(TerminalErrorCode::UnknownProject);
         }
         let candidate = {
             let threads = self.shared.threads.lock().unwrap();
-            threads.get(&binding.thread).and_then(|st| {
+            threads.get(&thread).and_then(|st| {
                 if st.project_id.as_deref() == Some(binding.project.as_str()) {
                     Some(st.workspace_root.clone().unwrap_or_else(|| st.cwd.clone()))
                 } else {
@@ -1800,63 +1801,46 @@ async fn handle_thread_delete(
     if let Err(err) = parsed.check_deadline(now_ms) {
         return send_del_rejected(session, err.code());
     }
-    if shared.terminals.has_thread(&parsed.thread) {
+    if !shared.threads.lock().unwrap().contains_key(&parsed.thread) {
+        return send_del_rejected(session, "unknown_thread");
+    }
+    if session.route == DirectRouteTarget::Remote && !shared.account_deletes_threads() {
+        return send_del_rejected(session, "unavailable");
+    }
+    let threads = match shared.threads_to_delete(&parsed.thread) {
+        Ok(threads) => threads,
+        Err(reason) => return send_del_rejected(session, reason),
+    };
+    let has_terminal = |thread: &String| {
+        shared.terminals.has_thread(thread)
+            || shared.account_copy_of(thread).is_some_and(|copy| shared.terminals.has_thread(&copy))
+    };
+    if threads.iter().any(has_terminal) {
         return send_del_rejected(session, "busy");
     }
 
-    let state_opt = shared.threads.lock().unwrap().get(&parsed.thread).cloned();
-    let head_opt = shared.events.head(&parsed.thread).ok().flatten();
-    if state_opt.is_none() && head_opt.is_none() {
-        return send_del_rejected(session, "unknown_thread");
+    let mut reply = build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref());
+    if let Ok(reply) = &mut reply {
+        // Afterwards the thread has no copy to name.
+        shared.use_account_ids(session.route, reply);
     }
-
-    // Stop runtime adapter, cancel interactions, clear pending queue, cancel active wakes, expire session rules.
-    let _ = shared
-        .interactions
-        .cancel_thread(&parsed.thread, "thread_deleted");
-    shared.end_secret_session(&parsed.thread, "thread_deleted");
-    let _ = shared
-        .wake_store
-        .cancel_jobs_for_thread(&parsed.thread, now_ms);
-    if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
-        let _ = adapter.shutdown().await;
-    }
-    let _ = queue_engine.clear(&parsed.thread);
-    shared.permissions.expire_session(&parsed.thread);
-    shared.mcp.expire_session(&parsed.thread, None);
-    shared.context_usages.lock().unwrap().remove(&parsed.thread);
-    let removed_state = shared.threads.lock().unwrap().remove(&parsed.thread);
-
-    // Emit signed `thread_deleted` relay marker whenever we have tnonce + head.
-    let tnonce = removed_state.as_ref().and_then(|s| s.nonce.clone());
-    let head = removed_state
-        .as_ref()
-        .filter(|s| s.seq >= 1)
-        .map(|s| ThreadDeletionHead {
-            epoch: s.epoch,
-            seq: s.seq,
-            hash: b64u(&s.last_hash),
-        })
-        .or_else(|| {
-            head_opt.filter(|h| h.seq >= 1).map(|h| ThreadDeletionHead {
-                epoch: h.epoch,
-                seq: h.seq,
-                hash: h.record_hash,
-            })
-        });
-    if let (Some(tnonce), Some(head)) = (tnonce, head) {
-        if let Ok(marker) =
-            parsed.build_signed_marker(&session.list, &shared.identity, &tnonce, head)
-        {
-            if let Ok(raw) = serde_json::to_string(&marker) {
-                session.send_raw_envelope(shared, raw);
-            }
+    for thread in &threads {
+        let _ = shared.interactions.cancel_thread(thread, "thread_deleted");
+        shared.end_secret_session(thread, "thread_deleted");
+        let _ = shared.wake_store.cancel_jobs_for_thread(thread, now_ms);
+        if let Some((adapter, _)) = shared.supervisor.get_adapter(thread).await {
+            let _ = adapter.shutdown().await;
+        }
+        let _ = queue_engine.clear(thread);
+        shared.permissions.expire_session(thread);
+        shared.mcp.expire_session(thread, None);
+        shared.context_usages.lock().unwrap().remove(thread);
+        if let Err(reason) = shared.retire_thread(thread) {
+            return send_del_rejected(session, reason);
         }
     }
 
-    if let Ok(reply) =
-        build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
-    {
+    if let Ok(reply) = reply {
         session.send_command_result_value(shared, sender, cmd_id, &reply);
     }
 }
@@ -2417,6 +2401,7 @@ fn handle_file_command(
         }
         for mut frame in prepared.frames {
             frame.body["ckpt"] = json!(ckpt);
+            shared.use_account_ids(session.route, &mut frame.body);
             let Ok(env) = build_command(
                 &shared.identity,
                 &sender.device,

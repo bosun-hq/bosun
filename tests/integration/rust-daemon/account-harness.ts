@@ -91,7 +91,7 @@ export class Daemon {
   }
 
   static async create({ paired = true } = {}): Promise<Daemon> {
-    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true }));
+    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true }));
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({
