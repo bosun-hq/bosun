@@ -42,6 +42,9 @@ pub(crate) const RESULT_CONSUMED: &str = "result_consumed";
 /// How a child's last turn ended while a message for it still waited, keyed by child thread.
 pub(crate) const DEFERRED_END: &str = "deferred_end";
 
+/// What another machine said last about a project's Threads there, keyed by main chat and machine.
+pub(crate) const PROJECT_THREADS: &str = "project_threads";
+
 pub struct TaskStore {
     conn: Mutex<Connection>,
 }

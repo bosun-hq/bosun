@@ -9,7 +9,7 @@
 //! Id and key of a copy follow from the machine's own key, so the same thread always has the same copy.
 
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use tracing::{error, warn};
 
@@ -21,6 +21,7 @@ use crate::engine::{EngineSession, EngineShared, ThreadRuntimeState};
 use crate::account_store::GrantedKeys;
 use crate::identity_ext::{commit_thread_key, CommittedKey, DeviceList};
 use crate::thread_grants::{is_exposed, rotation_record, ThreadKey};
+use crate::snapshots::Position;
 use crate::protocol::{FrameBody, FrameCounter, RecordBody};
 use crate::thread_ops::BlobReference;
 use crate::upgrade::DirectRouteTarget;
@@ -32,6 +33,8 @@ struct Copy {
     id: String,
     nonce: String,
     epoch: u64,
+    /// Epochs that a snapshot opened.
+    snapshots: BTreeSet<u64>,
     seq: u64,
     last_hash: [u8; 32],
     /// Last record of the original that the copy has.
@@ -42,8 +45,11 @@ struct Copy {
 }
 
 impl Copy {
-    /// A copy gets a new key for every new epoch.
-    fn key(&self, shared: &EngineShared, account: &str, original: &str, epoch: u64) -> ThreadKey {
+    /// A copy gets a new key for every new epoch, unless a snapshot opened it.
+    fn key(&self, shared: &EngineShared, account: &str, original: &str, mut epoch: u64) -> ThreadKey {
+        while self.snapshots.contains(&epoch) {
+            epoch -= 1;
+        }
         let id = format!("k{}", epoch + 1);
         let secret = derived(shared, b"bosun/account-copy-key/v0", &format!("{account}:{original}:{id}"));
         ThreadKey { id, secret }
@@ -112,7 +118,7 @@ fn is_copied(state: &ThreadRuntimeState) -> bool {
 impl EngineShared {
     /// Gives the account of `session` its copies. Runs at the start of every session with the account
     /// relay, before the uplink: the keys of new copies wait among the unconfirmed grants.
-    pub(crate) fn attach_account_copies(self: &Arc<Self>, session: &EngineSession, local_account: &str) {
+    pub(crate) fn attach_account_copies(&self, session: &EngineSession, local_account: &str) {
         if session.account == local_account || session.list.head().is_none() {
             return;
         }
@@ -123,18 +129,22 @@ impl EngineShared {
         for thread in &local {
             engine_dispatch::name_from_history(self, thread);
         }
-        let originals: Vec<String> = {
-            let threads = self.threads.lock().unwrap();
-            let mut attached = self.account_copies.attached.lock().unwrap();
-            if attached.as_ref().is_none_or(|a| a.account != session.account) {
-                *attached = Some(Attached { account: session.account.clone(), ..Attached::default() });
-            }
-            let attached = attached.as_mut().unwrap();
-            for (id, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
-                self.add_account_copy(attached, id);
-            }
-            attached.copies.keys().cloned().collect()
-        };
+        let threads = self.threads.lock().unwrap();
+        let mut attached = self.account_copies.attached.lock().unwrap();
+        if attached.as_ref().is_none_or(|a| a.account != session.account) {
+            *attached = Some(Attached { account: session.account.clone(), ..Attached::default() });
+        }
+        let attached = attached.as_mut().unwrap();
+        for (id, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
+            self.add_account_copy(attached, id);
+        }
+    }
+
+    /// Copies what was written since the last session. The copies have their current keys by now.
+    pub(crate) fn continue_account_copies(self: &Arc<Self>) {
+        let attached = self.account_copies.attached.lock().unwrap();
+        let originals: Vec<String> = attached.iter().flat_map(|attached| attached.copies.keys().cloned()).collect();
+        drop(attached);
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             for original in originals {
@@ -160,9 +170,9 @@ impl EngineShared {
         };
         let stored = self.events.put_account_copy(&id, original).and_then(|()| {
             let copied = self.events.content_position(original, self.events.content_count(&id)?)?;
-            Ok((self.events.head(&id)?, copied.unwrap_or_default()))
+            Ok((self.events.head(&id)?, copied.unwrap_or_default(), self.events.copy_snapshots(&id)?))
         });
-        let (head, copied) = match stored {
+        let (head, copied, snapshots) = match stored {
             Ok(stored) => stored,
             Err(err) => return error!(thread = original, error = %err, "failed to open an account copy"),
         };
@@ -170,7 +180,7 @@ impl EngineShared {
             (head.epoch, head.seq, from_b64u_fixed::<32>(&head.record_hash).unwrap_or_default())
         });
         attached.originals.insert(id.clone(), original.to_owned());
-        let copy = Copy { id, nonce, epoch, seq, last_hash, copied, live: false, frames: 0 };
+        let copy = Copy { id, nonce, epoch, snapshots, seq, last_hash, copied, live: false, frames: 0 };
         attached.copies.insert(original.to_owned(), copy);
     }
 
@@ -377,6 +387,54 @@ impl EngineShared {
         attached.iter().flat_map(|attached| attached.originals.keys().cloned()).collect()
     }
 
+    pub(crate) fn is_account_copy(&self, thread: &str) -> bool {
+        let attached = self.account_copies.attached.lock().unwrap();
+        attached.as_ref().is_some_and(|attached| attached.originals.contains_key(thread))
+    }
+
+    pub(crate) fn account_copy_position(&self, copy: &str, hash: &str) -> Option<Position> {
+        let attached = self.account_copies.attached.lock().unwrap();
+        let attached = attached.as_ref()?;
+        let original = attached.originals.get(copy)?;
+        let copy = attached.copies.get(original)?;
+        let keys = committed_keys(&attached.account, original, copy, self);
+        Some(Position {
+            epoch: copy.epoch,
+            seq: copy.seq,
+            hash: hash.to_owned(),
+            key: copy.key(self, &attached.account, original, copy.epoch),
+            keys: keys.into_iter().map(|key| (key.key, (key.from_epoch, key.secret))).collect(),
+        })
+    }
+
+    pub(crate) fn append_snapshot_to_copy(&self, id: &str, at: &Position, opener: &RecordBody) -> Result<bool, String> {
+        let threads = self.threads.lock().unwrap();
+        let mut attached = self.account_copies.attached.lock().unwrap();
+        let Some(Attached { account, copies, originals }) = attached.as_mut() else { return Ok(false) };
+        let Some(original) = originals.get(id) else { return Ok(false) };
+        let (Some(copy), Some(state)) = (copies.get_mut(original), threads.get(original)) else { return Ok(false) };
+        let key = copy.key(self, account, original, copy.epoch);
+        if !at.is_at(copy.epoch, copy.seq, &key) || b64u(&copy.last_hash) != at.hash {
+            return Ok(false);
+        }
+        let epoch = copy.epoch + 1;
+        let text = |err: crate::store::StoreError| err.to_string();
+        // Known before the record is there: its key follows from this.
+        self.events.put_copy_snapshot(&copy.id, epoch).map_err(text)?;
+        let (envelope, hash) =
+            build_record(&copy.id, epoch, 1, &copy.last_hash, opener, &key.id, &key.secret, &self.identity, None)
+                .map_err(|err| err.to_string())?;
+        let envelope = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
+        let payload = serde_json::to_string(opener).map_err(|err| err.to_string())?;
+        self.events
+            .append_record_with_envelope(&copy.id, state.runtime, epoch, 1, &b64u(&hash), &payload, Some(&envelope))
+            .map_err(text)?;
+        copy.snapshots.insert(epoch);
+        (copy.epoch, copy.seq, copy.last_hash) = (epoch, 1, hash);
+        self.uplink_pump(&copy.id);
+        Ok(true)
+    }
+
     pub(crate) fn account_copy_keys(&self) -> Vec<CommittedKey> {
         let attached = self.account_copies.attached.lock().unwrap();
         let Some(attached) = &*attached else {
@@ -401,6 +459,12 @@ impl EngineShared {
             if !is_exposed(granted, &copy.id, &old.id, list) {
                 continue;
             }
+            // A snapshot that was about to open this epoch did not get to it.
+            if let Err(err) = self.events.remove_copy_snapshot(&copy.id, copy.epoch + 1) {
+                error!(thread = %original, error = %err, "failed to rotate the key of an account copy");
+                continue;
+            }
+            copy.snapshots.remove(&(copy.epoch + 1));
             let key = copy.key(self, account, original, copy.epoch + 1);
             let items = self.events.item_count(&copy.id).unwrap_or(0);
             let opener = rotation_record(copy.epoch, copy.seq, &copy.last_hash, items);
@@ -473,7 +537,7 @@ impl EngineShared {
 
 /// All keys of a copy, the current one last.
 fn committed_keys(account: &str, original: &str, copy: &Copy, shared: &EngineShared) -> Vec<CommittedKey> {
-    let keys = (0..=copy.epoch).map(|epoch| {
+    let keys = (0..=copy.epoch).filter(|epoch| !copy.snapshots.contains(epoch)).map(|epoch| {
         let key = copy.key(shared, account, original, epoch);
         commit_thread_key(account, &copy.id, &copy.nonce, &key.id, key.secret, epoch, &shared.identity)
     });

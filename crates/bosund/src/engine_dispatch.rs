@@ -111,6 +111,8 @@ pub(crate) async fn dispatch_command(
             | "task_peer_send"
             | "peer_message"
             | "task_ack"
+            | "read_ref"
+            | "project_threads"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -132,6 +134,9 @@ pub(crate) async fn dispatch_command(
     if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
         return thread_move::reject(session, shared, sender, cmd_id, reason, to);
     }
+    if let Some(reason) = crate::native_import::refusal(shared, op, body) {
+        return send_op_rejection(session, shared, sender, cmd_id, op, reason);
+    }
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
@@ -151,6 +156,9 @@ pub(crate) async fn dispatch_command(
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
         }
         "thread_fork" => handle_thread_fork(session, shared, sender, cmd_id, body).await,
+        "thread_continue_import" => {
+            crate::native_import::handle_continue(session, shared, sender, cmd_id, body).await
+        }
         "thread_fork_seed_settle" => {
             handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body).await
         }
@@ -203,6 +211,13 @@ pub(crate) async fn dispatch_command(
         "scratch_remove" => handle_scratch_remove(session, shared, sender, cmd_id, body),
         op if is_file_op(op) => handle_file_command(session, shared, sender, cmd_id, body),
         "read_ref" => handle_read_ref(session, shared, sender, cmd_id, body),
+        "project_threads" => match crate::project_context::threads_for(shared, sender, body) {
+            Ok(threads) => {
+                let extra = Map::from_iter([("threads".to_owned(), threads)]);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -429,6 +444,9 @@ async fn handle_thread_create(
     };
     if !admit_thread_create(session, shared, sender, cmd_id, &parsed) {
         return;
+    }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
     }
     match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.model, parsed.effort) = (settings.model, settings.effort),
@@ -1681,6 +1699,9 @@ async fn handle_thread_runtime_switch(
     if let Err(err) = parsed.validate_profile_and_effort(current_mode) {
         return session.send_rejected(shared, sender, cmd_id, err.code());
     }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
 
     match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.effort, parsed.model) = (settings.effort_str(), settings.model),
@@ -1807,6 +1828,9 @@ async fn handle_thread_fork(
     };
     if let Err(reason) = thread_fork::admit(shared, &parsed, &source) {
         return session.send_rejected(shared, sender, cmd_id, reason);
+    }
+    if shared.cannot_run(source.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
     }
     let Some(project) = source.project_id.as_deref().and_then(|id| shared.projects.resolve(id)) else {
         return session.send_rejected(shared, sender, cmd_id, "unknown_project");
@@ -2724,7 +2748,7 @@ fn handle_read_ref(
     cmd_id: &str,
     body: &Value,
 ) {
-    let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| shared.stored_ref(ref_id));
+    let res = crate::task_refs::answer(shared, sender, body);
     match res {
         Ok(reference) => {
             let mut extra = Map::new();

@@ -1,12 +1,36 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
 // `WAIT` never ends, `SILENT` never says anything, `ASK` wants a command approved,
 // `LIMIT` ends at the usage limit, `LARGE n` answers with n characters, and every other prompt is echoed.
-import { appendFileSync } from "node:fs";
+// A file `version` in the Codex home sets the version it claims to be.
+import { appendFileSync, existsSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 
+const home = realpathSync(process.env.CODEX_HOME ?? join(process.env.HOME!, ".codex"));
+const version = existsSync(join(home, "version")) ? readFileSync(join(home, "version"), "utf8").trim() : "0.177.0";
 if (process.argv.includes("--version")) {
-  console.log("codex-cli 0.177.0");
+  console.log(`codex-cli ${version}`);
   process.exit(0);
+}
+
+/** A session file as `thread/read` shows it. */
+function saved(id: string) {
+  const name = readdirSync(join(home, "sessions"), { recursive: true }).map(String).find(name => name.endsWith(`${id}.jsonl`))!;
+  const path = join(home, "sessions", name);
+  const head = JSON.parse(readFileSync(path, "utf8").split("\n", 1)[0]!).payload;
+  return { id, path, cwd: head.cwd, cliVersion: version, status: { type: "notLoaded" }, ephemeral: false,
+    forkedFromId: head.forked_from_id ?? null, attachedToThreadId: null };
+}
+
+/** A new session file that refers to the lines of `source`. */
+function branch(source: ReturnType<typeof saved>) {
+  const id = crypto.randomUUID();
+  const lines = readFileSync(source.path, "utf8");
+  const ordinal = lines.split("\n").length - 1;
+  const payload = { id, cwd: source.cwd, originator: "Bosun", history_mode: "paginated", forked_from_id: source.id,
+    history_base: { thread_id: source.id, end_ordinal_exclusive: ordinal, end_byte_offset: Buffer.byteLength(lines) } };
+  writeFileSync(source.path.replace(source.id, id), JSON.stringify({ timestamp: new Date().toISOString(), ordinal, type: "session_meta", payload }) + "\n");
+  return saved(id);
 }
 const send = (message: object) => process.stdout.write(JSON.stringify(message) + "\n");
 let thread = "";
@@ -33,6 +57,11 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
     text += piece;
     send({ method: "item/agentMessage/delta", params: { ...at, itemId: item.id, delta: piece } });
     await Bun.sleep(gap);
+  }
+  const context = /CONTEXT (\d+)/.exec(prompt);
+  if (context) {
+    const last = { inputTokens: Number(context[1]), cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, totalTokens: Number(context[1]) + 1 };
+    send({ method: "thread/tokenUsage/updated", params: { ...at, tokenUsage: { last, total: last, modelContextWindow: 1000 } } });
   }
   if (prompt.includes("ASK")) {
     send({ id: 900, method: "item/commandExecution/requestApproval", params: { ...at, itemId: "cmd_1", command: "make deploy", cwd: process.cwd() } });
@@ -67,6 +96,12 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "account/rateLimits/read":
       reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
       break;
+    case "initialize": reply({ userAgent: `Bosun/${version} (test)`, codexHome: home }); break;
+    case "thread/read": reply({ thread: saved(params.threadId) }); break;
+    case "thread/goal/get": reply({ goal: null }); break;
+    case "thread/fork": reply({ thread: branch(saved(params.threadId)), model: params.model, modelProvider: params.modelProvider, cwd: params.cwd,
+      approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer, activePermissionProfile: { id: params.permissions, extends: null },
+      sandbox: { type: "readOnly", networkAccess: false }, runtimeWorkspaceRoots: [params.cwd] }); break;
     case "config/read": reply({ config: {} }); break;
     case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "Test", isDefault: true,
       defaultReasoningEffort: "low", supportedReasoningEfforts: ["low", "high"].map(reasoningEffort => ({ reasoningEffort, description: "" })) }] }); break;

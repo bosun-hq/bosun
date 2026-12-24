@@ -42,7 +42,7 @@ pub(crate) async fn ask(
     command: &str,
     body: &Value,
 ) -> Result<Value, Refusal> {
-    let answer = crate::peer_commands::expect_answer(shared, command);
+    let answer = crate::peer_commands::expect_answer(shared, machine, command);
     shared.send_peer_command_on(route, machine, command, body, shared.checkpoint())?;
     match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
         Ok(Ok(result)) => Ok(result),

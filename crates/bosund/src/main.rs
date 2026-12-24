@@ -127,7 +127,7 @@ enum Commands {
         #[arg(long, group = "invitation")]
         sign_in: bool,
         /// Invitation locator. Other programs and the shell history can see it.
-        #[arg(long, group = "invitation", value_name = "LOCATOR")]
+        #[arg(long, group = "invitation", value_name = "LOCATOR", allow_hyphen_values = true)]
         invite: Option<String>,
         /// Read the invitation from standard input, without echo on a terminal.
         #[arg(long, group = "invitation")]

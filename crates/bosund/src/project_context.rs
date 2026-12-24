@@ -3,20 +3,30 @@
 //! The project's main chat holds it as one record. The main chat and its Threads get it before their
 //! agent's input, on the first turn of a native session and again once it changed. A Thread whose main
 //! chat is on another machine keeps the copy it was created with.
+use std::time::Duration;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use tracing::warn;
+use tracing::{error, warn};
 
+use crate::crypto::DeviceRole;
 use crate::identity_ext::DeviceInfo;
 use crate::engine::{gen_id, EngineSession, EngineShared, ThreadRuntimeState};
 use crate::protocol::{RecordBody, RuntimeId};
+use crate::task_outcome::cut_utf8;
+use crate::task_store;
+use crate::thread_move::{self, Move, MoveState};
 use crate::thread_ops::{ThreadOpError, PROJECT_CHAT_ROLE};
 
 const CONTEXT_ITEM: &str = "itm_context";
 const RESULT_ITEM: &str = "itm_result";
 /// Limit of the context and of a Thread's conclusion, as JSON.
 const MAX_BYTES: usize = 64 * 1024;
+/// Limits of what one machine tells another about its Threads.
+const MAX_ANSWERED: usize = 100;
+const MAX_ANSWERED_SUMMARY: usize = 4 * 1024;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REV: u64 = (1 << 53) - 2;
 
 pub(crate) const PROJECT_TOOLS: [&str; 3] = ["finish_thread", "record_decision", "list_threads"];
@@ -419,7 +429,7 @@ pub(crate) fn tool_catalog(shared: &EngineShared, thread: &str) -> Vec<Value> {
     });
     let list = json!({
         "name": "list_threads",
-        "description": "List this project's Threads with their state and last conclusion. An entry with a task can be continued with send_to_task or retry_task. Threads that the user opened on another machine are missing.",
+        "description": "List this project's Threads with their state and last conclusion. An entry with a task can be continued with send_to_task or retry_task. `incomplete` names the machines that did not answer: their entries are the last known ones, or missing.",
         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
     });
     match place(shared, thread) {
@@ -431,7 +441,7 @@ pub(crate) fn tool_catalog(shared: &EngineShared, thread: &str) -> Vec<Value> {
 
 type ToolError = (&'static str, &'static str);
 
-pub(crate) fn call_tool(
+pub(crate) async fn call_tool(
     shared: &EngineShared,
     thread: &str,
     run: &str,
@@ -447,7 +457,16 @@ pub(crate) fn call_tool(
             let rev = record_decision(shared, thread, &place, text)?;
             Ok(json!({ "ok": true, "rev": rev }))
         }
-        ("list_threads", Place::MainChat) => Ok(json!({ "threads": list_threads(shared, thread) })),
+        ("list_threads", Place::MainChat) => {
+            let mut threads = list_threads(shared, thread);
+            let (elsewhere, silent) = threads_elsewhere(shared, thread).await;
+            threads.extend(elsewhere);
+            let mut reply = json!({ "threads": threads });
+            if !silent.is_empty() {
+                reply["incomplete"] = json!(silent);
+            }
+            Ok(reply)
+        }
         ("list_threads", _) => Err(("unsupported", "Only the project's main chat can list its Threads")),
         _ => Err(("unknown_tool", "Unknown tool")),
     }
@@ -523,6 +542,69 @@ fn record_decision(shared: &EngineShared, thread: &str, place: &Place, text: &st
     }
 }
 
+/// `project_threads`: tells the machine of a main chat about its project's Threads on this one.
+pub(crate) fn threads_for(shared: &EngineShared, sender: &DeviceInfo, body: &Value) -> Result<Value, &'static str> {
+    let chat = body["chat"].as_str().filter(|_| sender.role == DeviceRole::Machine).ok_or("invalid")?;
+    let mut threads = list_threads(shared, chat);
+    // The main chat's machine knows its tasks itself.
+    threads.retain(|entry| {
+        let threads = shared.threads.lock().unwrap();
+        entry["id"].as_str().and_then(|id| threads.get(id)).is_some_and(|state| state.parent_thread.is_none())
+    });
+    let mut threads = threads.split_off(threads.len().saturating_sub(MAX_ANSWERED));
+    for entry in &mut threads {
+        let short = entry["summary"].as_str().map(|summary| cut_utf8(summary, MAX_ANSWERED_SUMMARY).to_owned());
+        if let Some(short) = short {
+            entry["summary"] = json!(short);
+        }
+    }
+    Ok(json!(threads))
+}
+
+/// The project's Threads that the user opened on other machines, and the machines that did not
+/// answer. What those said last is kept.
+async fn threads_elsewhere(shared: &EngineShared, chat: &str) -> (Vec<Value>, Vec<String>) {
+    let route = shared.thread_route(chat);
+    let machines: Vec<String> = {
+        let list = shared.terminal_device_list.lock().unwrap();
+        list.active_devices(Some(DeviceRole::Machine))
+            .into_iter()
+            .filter(|device| device.device != shared.identity.device)
+            .map(|device| device.device.clone())
+            .collect()
+    };
+    let answers = futures_util::future::join_all(machines.iter().map(|machine| async move {
+        let command = format!("cmd_project_threads_{}", crate::service::uuid_v4());
+        let request = json!({ "op": "project_threads", "chat": chat });
+        let answer = crate::peer_commands::expect_answer(shared, machine, &command);
+        shared.send_peer_command_on(route, machine, &command, &request, shared.checkpoint()).ok()?;
+        let answer = tokio::time::timeout(ANSWER_TIMEOUT, answer).await.ok()?.ok()?;
+        answer["threads"].as_array().filter(|_| answer["outcome"] == "accepted").cloned()
+    }))
+    .await;
+    let (mut threads, mut silent) = (Vec::new(), Vec::new());
+    for (machine, answer) in machines.into_iter().zip(answers) {
+        let known = format!("{chat}/{machine}");
+        let listed = match answer {
+            Some(listed) => {
+                if let Err(err) = shared.task_store.put(task_store::PROJECT_THREADS, &known, &listed) {
+                    error!(%machine, error = %err, "failed to keep the Threads of another machine");
+                }
+                listed
+            }
+            None => {
+                silent.push(machine.clone());
+                shared.task_store.get(task_store::PROJECT_THREADS, &known).ok().flatten().unwrap_or_default()
+            }
+        };
+        threads.extend(listed.into_iter().map(|mut entry| {
+            entry["machine"] = json!(machine);
+            entry
+        }));
+    }
+    (threads, silent)
+}
+
 fn list_threads(shared: &EngineShared, chat: &str) -> Vec<Value> {
     let orch = shared.current_orchestrator();
     let mut tasks: Vec<_> = orch
@@ -541,6 +623,10 @@ fn list_threads(shared: &EngineShared, chat: &str) -> Vec<Value> {
             (header["createdAt"].as_i64().unwrap_or(0), id.clone(), header["title"].clone(), state.active_run.is_some())
         })
         .collect();
+    // One that moved goes on under another id on the machine it moved to.
+    threads.retain(|(_, id, ..)| {
+        !matches!(thread_move::current(shared, id), Ok(Some(Move { state: MoveState::Moved, .. })))
+    });
     threads.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     let mut list = Vec::new();
     for (_, id, title, running) in threads {

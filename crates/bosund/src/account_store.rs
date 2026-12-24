@@ -3,9 +3,12 @@
 
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use crate::files::StoredRefEntry;
+use crate::protocol::RuntimeId;
 use crate::store::{EventStore, StoreError, StoredRecord};
 use crate::thread_ops::LimitState;
 use crate::upgrade::DirectRouteTarget;
@@ -14,6 +17,11 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS account_copies (
   copy_id  TEXT PRIMARY KEY,
   original TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS copy_snapshots (
+  copy_id TEXT NOT NULL,
+  epoch   INTEGER NOT NULL,
+  PRIMARY KEY (copy_id, epoch)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS unsent_blobs (
   thread_id TEXT NOT NULL,
@@ -49,7 +57,44 @@ CREATE TABLE IF NOT EXISTS thread_refs (
   thread_id TEXT NOT NULL,
   record    TEXT NOT NULL,
   root      TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_history_consent (
+  account TEXT NOT NULL,
+  device  TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  PRIMARY KEY (account, device)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_imports (
+  account TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  session TEXT NOT NULL,
+  import  TEXT NOT NULL,
+  PRIMARY KEY (account, runtime, session)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_continuations (
+  thread_id TEXT PRIMARY KEY,
+  state     TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS context_usages (
+  thread_id TEXT PRIMARY KEY,
+  usage     TEXT NOT NULL
 ) WITHOUT ROWID;";
+
+/// A conversation from outside Bosun that this machine published as a read-only thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NativeImport {
+    pub(crate) runtime: RuntimeId,
+    pub(crate) session: String,
+    pub(crate) thread: String,
+    /// Lines of its file that are published, and what they contained.
+    pub(crate) through: usize,
+    pub(crate) digest: String,
+    pub(crate) records: usize,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) project: Option<String>,
+    /// The proposed project it is listed under, until the person adds one.
+    pub(crate) candidate: Option<String>,
+}
 
 /// Recipients by `(thread, key id)`.
 pub(crate) type GrantedKeys = HashMap<(String, String), HashSet<String>>;
@@ -121,6 +166,29 @@ impl EventStore {
         )?)
     }
 
+    /// Epochs of a copy that a snapshot opened. They keep the key of the epoch before.
+    pub(crate) fn copy_snapshots(&self, copy: &str) -> Result<BTreeSet<u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT epoch FROM copy_snapshots WHERE copy_id = ?1")?;
+        let rows = stmt.query_map(params![copy], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn put_copy_snapshot(&self, copy: &str, epoch: u64) -> Result<(), StoreError> {
+        self.change("INSERT OR IGNORE INTO copy_snapshots VALUES (?1, ?2)", params![copy, epoch as i64])
+    }
+
+    pub(crate) fn remove_copy_snapshot(&self, copy: &str, epoch: u64) -> Result<(), StoreError> {
+        self.change("DELETE FROM copy_snapshots WHERE copy_id = ?1 AND epoch = ?2", params![copy, epoch as i64])
+    }
+
+    /// When the first record of an epoch was written.
+    pub(crate) fn opened_at(&self, thread: &str, epoch: u64) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT appended_at FROM records WHERE thread_id = ?1 AND epoch = ?2 AND seq = 1";
+        Ok(conn.query_row(sql, params![thread, epoch as i64], |r| r.get(0)).optional()?)
+    }
+
     pub(crate) fn put_unsent_blobs(&self, thread: &str, blobs: &[String]) -> Result<(), StoreError> {
         for blob in blobs {
             self.change("INSERT OR IGNORE INTO unsent_blobs VALUES (?1, ?2)", params![thread, blob])?;
@@ -179,6 +247,62 @@ impl EventStore {
         self.change("UPDATE thread_forks SET seed = ?2 WHERE thread_id = ?1", params![thread, seed])
     }
 
+    pub(crate) fn allows_native_history(&self, account: &str, device: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT enabled FROM native_history_consent WHERE account = ?1 AND device = ?2";
+        Ok(conn.query_row(sql, params![account, device], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    pub(crate) fn allow_native_history(&self, account: &str, device: &str, enabled: bool) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO native_history_consent VALUES (?1, ?2, ?3)", params![account, device, enabled])
+    }
+
+    pub(crate) fn native_imports(&self, account: &str) -> Result<Vec<NativeImport>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT import FROM native_imports WHERE account = ?1")?;
+        let rows = stmt.query_map(params![account], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub(crate) fn put_native_import(&self, account: &str, import: &NativeImport) -> Result<(), StoreError> {
+        self.change(
+            "INSERT OR REPLACE INTO native_imports VALUES (?1, ?2, ?3, ?4)",
+            params![account, import.runtime.as_str(), import.session, serde_json::to_string(import)?],
+        )
+    }
+
+    /// The Codex session that the first turn of this thread branches off, as JSON.
+    pub(crate) fn native_continuation(&self, thread: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT state FROM native_continuations WHERE thread_id = ?1";
+        Ok(conn.query_row(sql, params![thread], |r| r.get(0)).optional()?)
+    }
+
+    pub(crate) fn put_native_continuation(&self, thread: &str, state: &str) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO native_continuations VALUES (?1, ?2)", params![thread, state])
+    }
+
+    pub(crate) fn context_usages(&self) -> Result<HashMap<String, Value>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT thread_id, usage FROM context_usages")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| row.map(|(thread, usage)| (thread, serde_json::from_str(&usage).unwrap_or_default())))
+            .collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    pub(crate) fn put_context_usage(&self, thread: &str, usage: &Value) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO context_usages VALUES (?1, ?2)", params![thread, usage.to_string()])
+    }
+
+    /// Native sessions that this machine's threads run in.
+    pub(crate) fn own_native_sessions(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT native_session_id FROM threads WHERE native_session_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether the runtime answered in this run.
     pub(crate) fn run_has_output(&self, thread: &str, run: &str) -> Result<bool, StoreError> {
         Ok(self.conn.lock().unwrap().query_row(
@@ -190,7 +314,7 @@ impl EventStore {
         )?)
     }
 
-    /// The files of a thread's artifacts that the account server keeps.
+    /// The files of a thread's artifacts and of its last snapshot that the account server keeps.
     pub(crate) fn artifact_blobs(&self, thread: &str) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -200,7 +324,16 @@ impl EventStore {
         )?;
         let rows = stmt.query_map(params![thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let latest: HashMap<String, Option<String>> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(latest.into_values().flatten().collect())
+        let mut parts = conn.prepare(
+            "SELECT json_extract(part.value, '$.blob') FROM
+               (SELECT payload_json FROM records WHERE thread_id = ?1 AND epoch > 0 AND seq = 1
+                AND json_extract(payload_json, '$.data.state.carry') IS NULL ORDER BY epoch DESC LIMIT 1) AS opener,
+               json_each(json_array(json_extract(payload_json, '$.data.state.parts'),
+                 json_extract(payload_json, '$.data.meta.parts'))) AS list, json_each(list.value) AS part
+             WHERE json_extract(part.value, '$.storageId') IS NULL",
+        )?;
+        let parts = parts.query_map(params![thread], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(latest.into_values().flatten().chain(parts).collect())
     }
 
     pub(crate) fn latest_run(&self, thread: &str) -> Result<Option<String>, StoreError> {
@@ -410,10 +543,13 @@ impl EventStore {
             "DELETE FROM uplink_grants WHERE scope = ?1",
             "DELETE FROM granted_keys WHERE scope = ?1",
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
+            "DELETE FROM copy_snapshots WHERE copy_id = ?1",
             // With the passages that its parent shared with it.
             "DELETE FROM thread_refs WHERE thread_id = ?1 OR substr(ref_id, 1, length(?1) + 1) = ?1 || '/'",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",
             "DELETE FROM thread_forks WHERE thread_id = ?1",
+            "DELETE FROM native_continuations WHERE thread_id = ?1",
+            "DELETE FROM context_usages WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

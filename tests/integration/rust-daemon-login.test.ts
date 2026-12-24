@@ -21,17 +21,26 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund login", () => {
   let phone: VerifiedEnrollment;
   const running = new Set<Bun.Subprocess>();
 
+  const env = () => ({ PATH: process.env.PATH ?? "", HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") });
+
   /** Runs `bosund login` in a terminal and types an answer to each prompt that it shows. */
   function login(args: string[], answers: [RegExp, () => string][], cols = 120) {
     let screen = "";
     const left = [...answers];
+    /** Under load Bun can lose what it writes to a terminal, and then the terminal does not echo it. */
+    const type = (term: Bun.Terminal, answer: string) => {
+      if (term.closed) return;
+      const before = screen;
+      term.write(`${answer}\r`);
+      setTimeout(() => { if (screen === before) type(term, answer); }, 1_000);
+    };
     const proc = Bun.spawn([BOSUND, "login", "--relay", `ws://127.0.0.1:${relay.port}/ws`, ...args], {
-      env: { PATH: process.env.PATH ?? "", HOME: dir, BOSUN_HOME: join(dir, "bosun"), XDG_RUNTIME_DIR: join(dir, "run") },
+      env: env(),
       terminal: {
         cols, rows: 60,
         data(term, bytes) {
           screen += new TextDecoder().decode(bytes);
-          while (left[0]?.[0].test(screen)) term.write(`${left.shift()![1]()}\r`);
+          while (left[0]?.[0].test(screen)) type(term, left.shift()![1]());
         },
       },
     });
@@ -105,6 +114,12 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund login", () => {
     expect(screen).toContain(`${approval.sas.slice(0, 3)} ${approval.sas.slice(3)}`);
     expect(screen).toContain(`已连接到账号 ${phone.accountLabel}`);
     expect(code).toBe(0);
+
+    // A daemon that starts now tells the account at once what it can do.
+    const published = () => [...relay.store.db.query("SELECT author FROM discovery").all()];
+    expect(published()).toHaveLength(0);
+    running.add(Bun.spawn([BOSUND, "daemon"], { env: env(), stdin: "ignore", stdout: "ignore", stderr: "ignore" }));
+    await waitUntil(() => published().length === 1, 10_000, "inventory");
   }, 40_000);
 
   test("signs in with a code in the browser", async () => {
