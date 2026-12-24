@@ -132,6 +132,9 @@ pub struct MachineView {
     pub supports_project_folders: bool,
     #[serde(default)]
     pub supports_project_clone: bool,
+    /// The daemon hands threads over to other machines, and takes them over.
+    #[serde(default)]
+    pub supports_thread_move: bool,
     /// Directories its agents used lately that are not registered, as the daemon sent them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub discovered: Option<serde_json::Value>,
@@ -211,6 +214,42 @@ pub struct ThreadProjectView {
     /// Its machine reported work in its directory that is not pushed anywhere.
     #[serde(default)]
     pub local_changes: bool,
+    /// The thread on another machine that this one says it carries on. It proves nothing by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
+    /// What this thread's machine last recorded about moving it.
+    #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
+    pub move_record: Option<ThreadMoveView>,
+    /// The thread that a client signed as the one that carries on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moved_to: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadMoveView {
+    pub state: ThreadMoveState,
+    pub to: String,
+    pub at: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMoveState {
+    Moving,
+    Moved,
+    Cancelled,
+}
+
+impl ThreadProjectView {
+    /// Whether the thread takes nothing new because it is moving or was moved.
+    pub fn is_handed_over(&self) -> bool {
+        self.moved_to.is_some()
+            || self
+                .move_record
+                .as_ref()
+                .is_some_and(|m| m.state != ThreadMoveState::Cancelled)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -591,6 +630,9 @@ pub enum TimelineItemView {
         tone: NoticeTone,
         text: String,
         ts_ms: i64,
+        /// The record behind it. A notice with a code has no text of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
     },
     ThreadResult {
         id: String,
@@ -938,6 +980,20 @@ pub struct WakeJobView {
     pub recent_runs: Vec<WakeRunView>,
 }
 
+/// A task another machine asks a machine of this account to run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingTaskView {
+    pub thread_id: String,
+    /// The machine that would run it, and the verified writer of the record.
+    pub machine_id: String,
+    /// The newest `task_request` record, as the machine wrote it.
+    pub record: serde_json::Value,
+    /// The whole task, when this device has the approval that lists it. The record holds only its beginning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
+}
+
 /// Top-level immutable snapshot of the Bosun Desktop client state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -954,6 +1010,8 @@ pub struct AppState {
     pub selected_thread_id: Option<String>,
     pub active_thread: Option<ThreadDetailView>,
     pub subtasks: Vec<SubtaskView>,
+    #[serde(default)]
+    pub incoming_tasks: Vec<IncomingTaskView>,
     #[serde(default)]
     pub wake_jobs: Vec<WakeJobView>,
     pub usage: UsageSnapshotView,

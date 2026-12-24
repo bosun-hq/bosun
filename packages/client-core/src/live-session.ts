@@ -1,4 +1,4 @@
-import { sealBox, sha256 } from "@bosun/crypto";
+import { canonicalBytes, sealBox, sha256 } from "@bosun/crypto";
 import {
   BlobIntegrityError,
   BlobNetworkError,
@@ -53,6 +53,8 @@ import {
   genesisHash,
   HlcClock,
   META_FUTURE_MS,
+  THREAD_MOVED_KIND,
+  type ThreadMoveCommand,
   mergeMeta,
   metaEnvelopeDigest,
   parseArtifactRecord,
@@ -136,6 +138,7 @@ import type {
   RuntimeId,
   RuntimeLabel,
   SecretDelivery,
+  SecretItem,
   SubtaskItem,
   SubtaskPhase,
   SubtaskState,
@@ -151,7 +154,29 @@ import type {
   CloneProjectInput,
   WaitingMessage,
 } from "./types.ts";
+import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, type MachineNameOf } from "./models/daemon-text.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  isIncomingTasksHeader,
+  readIncomingTask,
+  spawnTexts,
+  taskDecideCommand,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
+import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
+import {
+  MOVE_COMMAND_TIMEOUT_MS,
+  threadMovedError,
+  ThreadMover,
+  type MoveJob,
+  type MoveThreadInput,
+  type MoveThreadResult,
+  type ThreadMoveStatus,
+} from "./thread-mover.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
 
@@ -168,6 +193,10 @@ export interface WebLiveSessionOptions {
   commandAckTimeoutMs?: number;
   /** Timeout waiting for relay `push_registered` acknowledgment (ms). Defaults to 5000. */
   pushAckTimeoutMs?: number;
+  /** Timeout waiting for each step of a move, which can upload a whole workspace (ms). Defaults to 5 minutes. */
+  moveAckTimeoutMs?: number;
+  /** How soon a move that was left halfway is looked at again (ms). Defaults to 1000. */
+  moveRecoveryDelayMs?: number;
   /** Optional BYOS S3 client factory override (used by isolated tests without network access). */
   s3ClientFactory?: (config: UserS3StorageConfig) => Pick<UserS3Client, "downloadBlob">;
   /** When true, restore fails if persisted device keys are absent instead of generating new ones. */
@@ -179,6 +208,7 @@ const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
+const SETTING_THREAD_MOVES = "thread_moves.v0";
 const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
 const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
@@ -483,6 +513,7 @@ function recordBodyToTimelineItem(
   const ts = typeof body.ts === "number" ? body.ts : Date.now();
   const runtimeLabel: RuntimeLabel = ctx?.runtimeLabel ?? "Claude Code";
   const projectPath = ctx?.projectPath || undefined;
+  const nameOf: MachineNameOf = id => ctx?.machinesMap?.get(id)?.name;
   switch (body.kind) {
     case "user_message":
       return {
@@ -587,7 +618,7 @@ function recordBodyToTimelineItem(
         cwd: approvalCwd(data),
         command: formatApprovalCommand(data, diffs),
         ...(isCompleteCommandApproval(data) ? { commandComplete: true as const } : {}),
-        reason: typeof data.reason === "string" ? data.reason : "",
+        reason: typeof data.reason === "string" ? daemonText(data.reason, nameOf) : "",
         state,
         ...(onceOnly ? { onceOnly: true } : {}),
         ...(diffs.length > 0 ? { diffs } : {}),
@@ -721,17 +752,17 @@ function recordBodyToTimelineItem(
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
         state: taskState,
         ...(phase ? { phase } : {}),
-        ...(currentAction ? { currentAction } : {}),
+        ...(currentAction ? { currentAction: daemonText(currentAction, nameOf) } : {}),
         ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
-        ...(errorDetail ? { errorDetail } : {}),
+        ...(errorDetail ? { errorDetail: daemonReason(errorDetail, nameOf) } : {}),
         ...(resultSummary ? { resultSummary } : {}),
         ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
         ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
         ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
-        summary: firstText(resultSummary, data.summary, data.text) ?? "",
+        summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
       };
@@ -742,16 +773,25 @@ function recordBodyToTimelineItem(
         ? "waiting"
         : rawStatus === "completed"
           ? "saved"
-          : rawStatus === "deleted"
+          : rawStatus === "deleted" || (rawStatus === "cancelled" && data.reason === "deleted")
             ? "deleted"
             : "declined";
+      const resolution = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : {};
+      const deliveredMode = resolution.delivery;
       return {
         kind: "secret",
         id: body.item,
+        ...(typeof data.request === "string" ? { requestId: data.request } : {}),
+        ...(typeof data.bind === "string" ? { bindDigest: data.bind } : {}),
         machine: machineName,
         runtime: runtimeLabel,
         label: typeof data.label === "string" ? data.label : typeof data.env === "string" ? data.env : "SECRET",
-        reason: typeof data.reason === "string" ? data.reason : typeof data.description === "string" ? data.description : "",
+        // A cancelled record carries its cancellation code in `reason`, not why the agent asked.
+        reason: typeof data.reason === "string" && rawStatus !== "cancelled"
+          ? data.reason
+          : typeof data.description === "string" ? data.description : "",
         ...(typeof data.url === "string" ? { url: data.url } : {}),
         consumer: data.consumer && typeof data.consumer === "object"
           ? { kind: "http", host: String((data.consumer as Record<string, unknown>).host ?? machineName) }
@@ -759,8 +799,13 @@ function recordBodyToTimelineItem(
         login: data.login && typeof data.login === "object"
           ? { runtime: String((data.login as Record<string, unknown>).runtime ?? "") }
           : null,
-        ttlHours: typeof data.ttlHours === "number" ? data.ttlHours : 2,
+        ttlHours: typeof data.ttlSec === "number" && data.ttlSec > 0
+          ? Math.max(0.01, Math.round(data.ttlSec / 36) / 100)
+          : 2,
         state: st,
+        ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
+          ? { deliveredMode }
+          : {}),
         ts,
       };
     }
@@ -815,8 +860,7 @@ function recordBodyToTimelineItem(
         kind: "notice",
         id: body.item,
         tone: body.kind === "error" ? "danger" : "info",
-        title: typeof data.title === "string" ? data.title : body.kind === "error" ? "运行异常" : "提示",
-        body: typeof data.body === "string" ? data.body : typeof data.message === "string" ? data.message : "",
+        ...noticeText(body.kind, data, nameOf),
         ts,
       };
     default:
@@ -830,7 +874,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "parentThreadId">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "parentThreadId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -838,9 +882,11 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
   const nested = header.parent && typeof header.parent === "object" ? (header.parent as Record<string, unknown>).thread : undefined;
   const parentThreadId = other(header.parentThread) ?? other(nested);
   const homeThreadId = other(header.home);
+  const continues = other(header.continues);
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
+    ...(continues ? { continues } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
   };
@@ -900,6 +946,12 @@ export class WebLiveSession implements BosunDataSource {
   private lastDiscsAfter: string | null = null;
   private metaResumeSupported = false;
   private hlcClock: HlcClock | null = null;
+  /** The threads in which machines keep the tasks sent to them, with the newest record of each request. */
+  private readonly incomingRecords = new Map<ThreadId, Map<string, RecordBody>>();
+  /** The full texts of dispatched subtasks, by the machine that sent them and the attempt. */
+  private readonly spawnedTexts = new Map<string, string>();
+  /** Approval reasons that name a machine this session does not know yet. */
+  private readonly unnamedReasons: { threadId: ThreadId; itemId: string; raw: string }[] = [];
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
   private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
   private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
@@ -957,6 +1009,7 @@ export class WebLiveSession implements BosunDataSource {
   private blobs: ThreadBlobTransfers;
   private readonly commandAckTimeoutMs: number;
   private readonly pushAckTimeoutMs: number;
+  private readonly mover: ThreadMover;
   private readonly pendingCommands = new Map<
     string,
     {
@@ -1017,6 +1070,33 @@ export class WebLiveSession implements BosunDataSource {
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
     this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
     this.requireExistingKeys = options.requireExistingKeys ?? false;
+    const moveAckTimeoutMs = options.moveAckTimeoutMs ?? MOVE_COMMAND_TIMEOUT_MS;
+    this.mover = new ThreadMover({
+      accountId: () => this.accountId,
+      connected: () => this.state === "connected" && this.devsSynced,
+      allThreads: () => [...this.threadsMap.values()].map(snap => snap.summary),
+      snapshot: id => this.threadsMap.get(id),
+      machine: id => this.machinesMap.get(id),
+      isDeleted: id => this.deletedThreads.has(id),
+      moveCommand: async (machineId, body) => {
+        const command = body.phase === "commit" ? this.moveCommit(body.thread) : body;
+        return (await this.signDispatchAndAwaitAck(machineId, command, body.thread, { ackTimeoutMs: moveAckTimeoutMs })).result.move;
+      },
+      createSuccessor: async input => void (await this.createThread(input, moveAckTimeoutMs)),
+      setMeta: (id, change) => {
+        if (!this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+        return this.applyAndPublishMeta(id, { ...change, hlc: this.hlcClock.tick() } as MetaUpdate);
+      },
+      loadJobs: async () => {
+        const saved = await this.localStore.getSetting(this.accountId, SETTING_THREAD_MOVES);
+        return Array.isArray(saved) ? (saved as MoveJob[]) : [];
+      },
+      saveJobs: jobs => this.saveSetting(SETTING_THREAD_MOVES, jobs),
+      changed: threadId => {
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+      },
+    }, options.moveRecoveryDelayMs);
     this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
     this.blobs = new ThreadBlobTransfers(
       this.socketUrl,
@@ -1126,6 +1206,7 @@ export class WebLiveSession implements BosunDataSource {
 
   close(): void {
     this.closed = true;
+    this.mover.close();
     this.settlePendingPush(false);
     this.rejectPendingCommands("会话已关闭");
     if (this.deferredMetaTimer) {
@@ -1187,8 +1268,9 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   threads(): ThreadSummary[] {
-    return [...this.threadsMap.values()]
-      .map(snap => snap.summary)
+    return this.mover
+      .chains()
+      .heads.filter(t => !this.incomingRecords.has(t.id))
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
@@ -1197,13 +1279,42 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
-    return this.threadsMap.get(threadId);
+    return this.incomingRecords.has(threadId) ? undefined : this.threadsMap.get(threadId);
+  }
+
+  private readonly machineNameOf = (machineId: string): string | undefined => this.machinesMap.get(machineId)?.name;
+
+  incomingTasks(): IncomingTask[] {
+    const out: IncomingTask[] = [];
+    const machines = this.machines();
+    for (const [threadId, records] of this.incomingRecords) {
+      const location = this.threadsMap.get(threadId)?.summary.location;
+      if (!location || location.machineRemoved) continue;
+      for (const body of records.values()) {
+        const fullText = this.spawnedTexts.get(`${String(body.data.source)}:${String(body.data.attempt)}`);
+        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf, fullText });
+        if (task?.state === "pending") out.push(task);
+      }
+    }
+    return out.sort((a, b) => b.ts - a.ts);
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.state === "connected");
+    const body = this.incomingRecords.get(task.threadId)!.get(task.requestId)!;
+    // Not kept for a retry: the user decides about the request as it is now.
+    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember), undefined, {
+      persistOutbox: false,
+    });
+    return result.rememberSkipped === true ? { rememberSkipped: true } : {};
   }
 
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = [];
+    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
     for (const snap of this.threadsMap.values()) {
-      if (snap.summary.location.machineRemoved) continue;
+      // Nobody waits for an answer in a thread that is moving or was moved.
+      if (snap.summary.location.machineRemoved || isThreadHandedOver(snap.summary)) continue;
       for (const item of snap.items) {
         if (item.kind === "approval" && item.state === "pending") {
           out.push({
@@ -1378,6 +1489,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private emit(event: DataEvent): void {
+    if (event.type === "threads" || event.type === "machines" || event.type === "connection") this.mover.scheduleRecovery();
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1651,7 +1763,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(msg.id);
         if (refused) {
           clearTimeout(refused.timer);
-          refused.reject(new ProtocolError(code, `发送失败，中继未接收：${code}`));
+          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : `没有发出去，中继没有接收（${code}）。请重试。`));
         }
         await this.localStore.acknowledge(msg.id);
         return;
@@ -2013,6 +2125,18 @@ export class WebLiveSession implements BosunDataSource {
     await this.saveWaiting(message.threadId);
   }
 
+  /** The old machine certainly did not run it, so it goes to the thread that carries on. */
+  private async forwardWaitingMessage(id: string, to: ThreadId): Promise<void> {
+    const message = this.waiting.find(w => w.id === id);
+    // Files were sealed for the old thread and are not kept here.
+    if (!message || message.files > 0 || !this.threadsMap.has(to)) return this.settleWaitingMessage(id, true);
+    await this.settleWaitingMessage(id, false);
+    void this.sendMessage(to, message.text).catch(async () => {
+      this.waiting.push({ ...message, threadId: to, failed: true });
+      await this.saveWaiting(to);
+    });
+  }
+
   private async saveWaiting(threadId: ThreadId): Promise<void> {
     this.emit({ type: "thread", threadId });
     await this.saveSetting(SETTING_WAITING_MESSAGES, this.waiting);
@@ -2157,7 +2281,7 @@ export class WebLiveSession implements BosunDataSource {
       for (const state of [
         this.threadsMap, this.threadHeads, this.threadStreams, this.threadRuns, this.threadLatestPos,
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
-        this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
+        this.incomingRecords, this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
         this.removedWriterReads, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
       ]) state.delete(id);
       for (const [key, material] of this.openedKeyMaterials) {
@@ -2283,6 +2407,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
+        ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -2298,8 +2423,12 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private renameMachineInThreads(machineId: MachineId, previous: string, next: string): void {
+    this.nameReasons();
     let changed = false;
     for (const [threadId, snap] of this.threadsMap) {
+      for (const item of snap.items) {
+        if (item.kind === "subtask" && item.machineId === machineId && item.machine === previous) item.machine = next;
+      }
       if (snap.summary.location.machineId !== machineId) continue;
       snap.summary.location.machineName = next;
       for (const item of snap.items) {
@@ -2929,6 +3058,13 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  /** Sends the newest choice with its clock, so that the old machine picks the same one as every client. */
+  private moveCommit(thread: ThreadId): ThreadMoveCommand {
+    const movedTo = this.threadMetaStates.get(thread)?.movedTo;
+    if (typeof movedTo?.value !== "string") throw new ProtocolError("invalid", "没有找到接续它的线程。");
+    return { op: "thread_move", thread, to: movedTo.value, phase: "commit", hlc: movedTo.hlc };
+  }
+
   private applyMetaStateToSummary(threadId: ThreadId, snap: ThreadSnapshot): void {
     const ms = this.threadMetaStates.get(threadId);
     if (ms) {
@@ -2942,6 +3078,9 @@ export class WebLiveSession implements BosunDataSource {
     const metaTitle = ms?.title?.value;
     const title = typeof metaTitle === "string" && metaTitle.trim() ? metaTitle : this.recordTitles.get(threadId);
     if (title) snap.summary.title = title;
+    const movedTo = ms?.movedTo?.value;
+    if (typeof movedTo === "string") snap.summary.movedTo = movedTo;
+    else delete snap.summary.movedTo;
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
     if (latestIn) {
@@ -3225,7 +3364,9 @@ export class WebLiveSession implements BosunDataSource {
     if (body.op === "command_result" && typeof body.replyTo === "string") {
       const waiter = this.pendingCommands.get(body.replyTo);
       await this.localStore.acknowledge(body.replyTo);
-      await this.settleWaitingMessage(body.replyTo, body.outcome !== "accepted");
+      const moved = body.outcome === "rejected" ? threadMovedError(body) : undefined;
+      if (moved) await this.forwardWaitingMessage(body.replyTo, moved.to);
+      else await this.settleWaitingMessage(body.replyTo, body.outcome !== "accepted");
       if (!waiter) return;
       this.pendingCommands.delete(body.replyTo);
       clearTimeout(waiter.timer);
@@ -3237,7 +3378,7 @@ export class WebLiveSession implements BosunDataSource {
         waiter.reject(deliveryUnknown());
       } else {
         const reason = typeof body.reason === "string" && body.reason ? body.reason : "rejected";
-        waiter.reject(new ProtocolError(reason, `命令被拒绝：${reason}`));
+        waiter.reject(threadMovedError(body) ?? new ProtocolError(reason, rejectionText(reason)));
       }
     }
   }
@@ -3366,6 +3507,13 @@ export class WebLiveSession implements BosunDataSource {
     const threadId = snap.summary.id;
     this.recordPositionSeen(threadId, pos, body);
     snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
+      const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
+      this.incomingRecords.set(threadId, records);
+      if (body.kind === "task_request" && this.admitItemPosition(threadId, body.item, pos, first)) records.set(body.item, body);
+    }
+    for (const { attempt, text } of spawnTexts(body)) this.spawnedTexts.set(`${writerId}:${attempt}`, text);
+    if (body.kind === "task_request") return;
     if (body.kind === "thread") {
       const shown = this.headerPositions.get(threadId);
       if (shown && compareReadPosition(pos, shown) < 0) return;
@@ -3377,6 +3525,9 @@ export class WebLiveSession implements BosunDataSource {
       const context = readProjectContext(body.data);
       // A replay must not put an older version back.
       if (context && context.rev >= (snap.summary.projectContext?.rev ?? 0)) snap.summary.projectContext = context;
+    } else if (body.kind === THREAD_MOVED_KIND) {
+      const move = readThreadMove(body.data, body.ts);
+      if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
     } else {
       this.projectItem(snap, body, pos, first, writerId);
     }
@@ -3469,6 +3620,27 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  private noteUnnamedReason(threadId: ThreadId, itemId: string, raw: unknown): void {
+    if (typeof raw !== "string") return;
+    let unnamed = false;
+    daemonText(raw, id => {
+      const name = this.machineNameOf(id);
+      unnamed ||= name === undefined;
+      return name;
+    });
+    if (unnamed) this.unnamedReasons.push({ threadId, itemId, raw });
+  }
+
+  /** Machines can arrive after the records that name them. */
+  private nameReasons(): void {
+    for (const { threadId, itemId, raw } of this.unnamedReasons.splice(0)) {
+      const item = this.threadsMap.get(threadId)?.items.find(i => i.id === itemId);
+      if (item?.kind !== "approval") continue;
+      item.reason = daemonText(raw, this.machineNameOf);
+      this.noteUnnamedReason(threadId, itemId, raw);
+    }
+  }
+
   private projectItem(
     snap: ThreadSnapshot,
     body: RecordBody,
@@ -3506,6 +3678,7 @@ export class WebLiveSession implements BosunDataSource {
         if (shown) this.placeItem(snap, shown);
         return;
       }
+      if (mapped.kind === "approval") this.noteUnnamedReason(threadId, mapped.id, body.data.reason);
       const runState = this.runStateOf(threadId);
       if (mapped.kind === "assistant") {
         if (body.status === "running") {
@@ -3829,7 +4002,7 @@ export class WebLiveSession implements BosunDataSource {
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+      throw new ProtocolError("offline", rejectionText("offline"));
     }
     const persistOutbox = options?.persistOutbox !== false;
     const id = randomCommandId();
@@ -3848,7 +4021,7 @@ export class WebLiveSession implements BosunDataSource {
           if (persistOutbox) void this.localStore.acknowledge(id);
           reject(persistOutbox
             ? deliveryUnknown()
-            : new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
+            : new ProtocolError("timeout", rejectionText("timeout")));
         }
       }, options?.ackTimeoutMs ?? this.commandAckTimeoutMs);
       const message = body.op === "send" && threadId && typeof body.text === "string"
@@ -3879,7 +4052,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(id);
       }
       if (persistOutbox) await this.localStore.acknowledge(id);
-      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+      throw new ProtocolError("offline", rejectionText("offline"));
     }
     try {
       const result = await ackPromise;
@@ -3928,38 +4101,41 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const target = this.writerOf(threadId);
-    await this.signDispatchAndAwaitAck(target, {
-      op: "send",
-      thread: threadId,
-      delivery: "new",
-      text,
-      ...await this.uploadAttachments(threadId, attachments),
-    }, threadId);
+    await this.mover.deliver(threadId, async target => {
+      await this.signDispatchAndAwaitAck(this.writerOf(target), {
+        op: "send",
+        thread: target,
+        delivery: "new",
+        text,
+        ...await this.uploadAttachments(target, attachments),
+      }, target);
+    });
   }
 
   async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const target = this.writerOf(threadId);
-    const expectedRun = this.activeRunOf(threadId);
-    await this.signDispatchAndAwaitAck(target, {
-      op: "send",
-      thread: threadId,
-      delivery: "steer",
-      expectedRun,
-      text,
-      ...await this.uploadAttachments(threadId, attachments),
-    }, threadId);
+    await this.mover.deliver(threadId, async (target, moved) => {
+      // The run this was meant for ended with the move.
+      const delivery = moved ? { delivery: "new" } : { delivery: "steer", expectedRun: this.activeRunOf(target) };
+      await this.signDispatchAndAwaitAck(this.writerOf(target), {
+        op: "send",
+        thread: target,
+        ...delivery,
+        text,
+        ...await this.uploadAttachments(target, attachments),
+      }, target);
+    });
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const target = this.writerOf(threadId);
-    await this.signDispatchAndAwaitAck(target, {
-      op: "send",
-      thread: threadId,
-      delivery: "queue",
-      text,
-      ...await this.uploadAttachments(threadId, attachments),
-    }, threadId);
+    await this.mover.deliver(threadId, async target => {
+      await this.signDispatchAndAwaitAck(this.writerOf(target), {
+        op: "send",
+        thread: target,
+        delivery: "queue",
+        text,
+        ...await this.uploadAttachments(target, attachments),
+      }, target);
+    });
   }
 
   async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
@@ -4109,26 +4285,37 @@ export class WebLiveSession implements BosunDataSource {
     this.emit({ type: "threads" });
   }
 
+  /** What every answer to a secret request must repeat; the machine rejects one without it. */
+  private secretAnswer(threadId: ThreadId, itemId: string) {
+    const item = this.threadsMap.get(threadId)?.items.find((i): i is SecretItem =>
+      i.kind === "secret" && (i.id === itemId || i.requestId === itemId),
+    );
+    if (!item?.requestId || !item.bindDigest) {
+      throw new ProtocolError("unknown_request", "未找到待处理的密钥请求");
+    }
+    return { thread: threadId, item: item.id, request: item.requestId, bind: item.bindDigest, origin: "user" };
+  }
+
   async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
+    const answer = this.secretAnswer(threadId, itemId);
     const target = this.writerOf(threadId);
     const recipient = this.list.requireActive(target, "machine");
-    const plaintext = new TextEncoder().encode(value);
+    // Sealed together with the request and its binding, so the value cannot be moved to another request.
+    const plaintext = canonicalBytes({ request: answer.request, bind: answer.bind, value });
     try {
       const sealed = sealBox(recipient.box, plaintext);
-      await this.signDispatchAndAwaitAck(target, {
-        op: "secret_provide",
-        thread: threadId,
-        item: itemId,
-        delivery,
-        sealed: b64u(sealed),
-      }, threadId);
+      await this.signDispatchAndAwaitAck(target, { op: "secret_provide", ...answer, delivery, sealed: b64u(sealed) }, threadId);
     } finally {
       plaintext.fill(0);
     }
   }
 
   async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
-    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "secret_decline", thread: threadId, item: itemId }, threadId);
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(threadId),
+      { op: "secret_decline", ...this.secretAnswer(threadId, itemId) },
+      threadId,
+    );
   }
 
   async replyToSubtask(subtaskId: string, text: string): Promise<void> {
@@ -4179,19 +4366,16 @@ export class WebLiveSession implements BosunDataSource {
     }, task.parentThreadId);
   }
 
-  async createThread(input: CreateThreadInput): Promise<ThreadId> {
-    const descriptor = newThread(this.accountId, input.machineId);
+  async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
+    const descriptor = input.id ?? newThread(this.accountId, input.machineId);
     const isProfileRuntime = input.runtimeId === "agy";
     const mode: PermissionMode = isProfileRuntime
       ? "approval_required"
       : (input.permissionMode ?? "auto_edit");
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
     // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
-    const home = input.home ? this.threadsMap.get(input.home)?.summary : undefined;
-    const remoteContext =
-      home?.projectContext && home.location.machineId !== input.machineId
-        ? { goal: home.projectContext.goal, rules: home.projectContext.rules, decisions: home.projectContext.decisions }
-        : undefined;
+    const home = input.home ? this.mover.chains().heads.find(t => t.id === input.home) : undefined;
+    const context = input.context ?? (home?.location.machineId !== input.machineId ? home?.projectContext : undefined);
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -4206,9 +4390,12 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.role ? { role: input.role } : {}),
       ...(input.home ? { home: input.home } : {}),
       ...((input.role || input.home) && input.title ? { title: input.title } : {}),
-      ...(remoteContext ? { context: remoteContext } : {}),
+      ...(context ? { context: { goal: context.goal, rules: context.rules, decisions: context.decisions } } : {}),
+      ...(input.continues ? { continues: input.continues } : {}),
     };
-    await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread);
+    await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
+      ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
+    });
 
     const machine = this.machinesMap.get(input.machineId);
     const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
@@ -4218,6 +4405,8 @@ export class WebLiveSession implements BosunDataSource {
           id: descriptor.thread,
           ...(input.role ? { role: input.role } : {}),
           ...(input.home ? { homeThreadId: input.home } : {}),
+          ...(input.continues ? { continues: input.continues.thread } : {}),
+          ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
           title: input.title || titleFromMessage(input.text) || "新会话",
           location: {
             machineId: input.machineId,
@@ -4250,6 +4439,22 @@ export class WebLiveSession implements BosunDataSource {
       await this.sendMessage(descriptor.thread, input.text, input.attachments);
     }
     return descriptor.thread;
+  }
+
+  moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
+    return this.mover.move(threadId, input);
+  }
+
+  threadMove(threadId: ThreadId): ThreadMoveStatus | undefined {
+    return this.mover.status(threadId);
+  }
+
+  finishMove(threadId: ThreadId): Promise<MoveThreadResult> {
+    return this.mover.finish(threadId);
+  }
+
+  cancelMove(threadId: ThreadId): Promise<void> {
+    return this.mover.cancel(threadId);
   }
 
   /** Directory commands name what the user sees right now, so they are never sent again after a reconnect. */

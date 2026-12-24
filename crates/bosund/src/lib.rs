@@ -60,6 +60,7 @@ mod task_watch;
 mod thread_removal;
 pub mod terminal;
 pub mod terminal_access;
+mod thread_move;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

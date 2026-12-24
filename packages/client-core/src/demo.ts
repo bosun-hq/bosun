@@ -2,6 +2,13 @@ import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, ProtocolError, type FolderNavigation, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   BrowserShareSessionRecord,
@@ -54,6 +61,15 @@ import type {
 } from "./types.ts";
 import type { ProjectContext } from "./models/project-context.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
+import { isThreadHandedOver } from "./models/thread-chain.ts";
+import {
+  ThreadMover,
+  type MoveJob,
+  type MoveThreadInput,
+  type MoveThreadResult,
+  type ThreadMoveCommand,
+  type ThreadMoveStatus,
+} from "./thread-mover.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -163,6 +179,7 @@ export class DemoDataSource implements BosunDataSource {
   private readonly waiting = new Map<ThreadId, WaitingMessage[]>();
   private threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private extraSubtasks: SubtaskItem[] = [];
+  private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
   private wakeJobsList: WakeJobRecord[] = [];
@@ -176,6 +193,82 @@ export class DemoDataSource implements BosunDataSource {
   private streamTimers: ReturnType<typeof setTimeout>[] = [];
   /** Audit log of individual Ed25519 approval signatures issued during this session. */
   readonly signedApprovalLog: { threadId: ThreadId; itemId: string; decision: ApprovalDecision; sig: string }[] = [];
+
+  private moveJobs: readonly MoveJob[] = [];
+  private readonly mover = new ThreadMover({
+    accountId: () => this.accountId,
+    connected: () => true,
+    allThreads: () => [...this.threadsMap.values()].map(s => s.summary),
+    snapshot: id => this.threadsMap.get(id),
+    machine: id => this.machinesList.find(m => m.id === id),
+    isDeleted: () => false,
+    moveCommand: (_machineId, body) => this.answerMove(body),
+    createSuccessor: async input => {
+      await this.pretendToWork();
+      await this.createThread(input);
+    },
+    setMeta: async (id, { field, value }) => {
+      Object.assign(this.getThreadOrThrow(id).summary, { [field]: value });
+    },
+    loadJobs: async () => this.moveJobs,
+    saveJobs: async jobs => void (this.moveJobs = jobs),
+    changed: threadId => {
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    },
+  });
+
+  private pretendToWork(): Promise<void> {
+    return new Promise(resolve => this.streamTimers.push(setTimeout(resolve, 500)));
+  }
+
+  /** Answers as the machine of the thread would. */
+  private async answerMove({ thread, to, phase }: ThreadMoveCommand): Promise<unknown> {
+    const snap = this.getThreadOrThrow(thread);
+    const jobs = this.wakeJobsList.filter(j => j.threadId === thread && j.state === "scheduled");
+    const queued = snap.queued.length;
+    if (!this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online) {
+      throw new ProtocolError("delivery_unknown", "机器尚未确认");
+    }
+    const open = this.subtasks().some(s =>
+      s.parentThreadId === thread && !["done", "failed", "cancelled"].includes(s.state));
+    if (phase === "prepare" && open) throw new ProtocolError("open_subtasks", "命令被拒绝：open_subtasks");
+    snap.summary.move = {
+      state: phase === "prepare" ? "moving" : phase === "commit" ? "moved" : "cancelled",
+      to,
+      at: this.now(),
+    };
+    if (phase === "commit") {
+      snap.queued = [];
+      this.wakeJobsList = this.wakeJobsList.filter(j => !jobs.includes(j));
+    }
+    if (phase !== "prepare") return undefined;
+    snap.summary.running = false;
+    for (const item of snap.items) {
+      if (item.kind === "approval" && item.state === "pending") item.state = "cancelled";
+      if (item.kind === "assistant") item.streaming = false;
+    }
+    this.recomputeSummary(snap);
+    this.emit({ type: "threads" });
+    await this.pretendToWork();
+    return { to, skipped: [".env.local", "apps/push/apns.p8"], schedules: jobs.length, queued };
+  }
+
+  moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
+    return this.mover.move(threadId, input);
+  }
+
+  threadMove(threadId: ThreadId): ThreadMoveStatus | undefined {
+    return this.mover.status(threadId);
+  }
+
+  finishMove(threadId: ThreadId): Promise<MoveThreadResult> {
+    return this.mover.finish(threadId);
+  }
+
+  cancelMove(threadId: ThreadId): Promise<void> {
+    return this.mover.cancel(threadId);
+  }
 
   constructor(now = () => Date.now()) {
     this.now = now;
@@ -197,6 +290,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
+        supportsThreadMove: true,
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -286,6 +380,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
+        supportsThreadMove: true,
         projects: [
           { id: "prj_inference", name: "inference-engine", path: "/srv/ml/inference-engine", branch: "fix/kv-cache", dirty: true },
         ],
@@ -341,6 +436,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsProjectContext: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
+        supportsThreadMove: true,
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
@@ -1698,8 +1794,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   threads(): ThreadSummary[] {
-    return [...this.threadsMap.values()]
-      .map(s => s.summary)
+    return this.mover.chains().heads
       .sort(
         (a, b) =>
           Number(Boolean(a.parentThreadId)) - Number(Boolean(b.parentThreadId)) ||
@@ -1718,9 +1813,29 @@ export function deriveWebPushCekAndNonce(
     };
   }
 
+  incomingTasks(): IncomingTask[] {
+    return this.incomingTasksList.map(t => (t.expiresAt <= this.now() ? { ...t, state: "expired" as const } : t)).filter(t => t.state === "pending");
+  }
+
+  /** Another machine asks to run a task here. */
+  offerIncomingTask(task: IncomingTask): void {
+    this.incomingTasksList = [...this.incomingTasksList, task];
+    this.emit({ type: "threads" });
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.connection() === "connected");
+    const state = decision === "accept" ? "accepted" : "declined";
+    this.incomingTasksList = this.incomingTasksList.map(t => (t.id === id ? { ...t, state } : t));
+    this.emit({ type: "threads" });
+    return {};
+  }
+
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = [];
+    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
     for (const snap of this.threadsMap.values()) {
+      if (isThreadHandedOver(snap.summary)) continue;
       for (const item of snap.items) {
         if (item.kind === "approval" && item.state === "pending") {
           out.push({
@@ -1980,6 +2095,10 @@ export function deriveWebPushCekAndNonce(
   readonly sendsFiles = true;
 
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.mover.deliver(threadId, target => this.receive(target, text, attachments));
+  }
+
+  private async receive(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
     if (this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online === false) {
@@ -2435,7 +2554,7 @@ export function deriveWebPushCekAndNonce(
     const project = machine.projects.find(p => p.id === input.projectId);
     const meta = runtimeMeta(input.runtimeId);
     const ts = this.now();
-    const id = `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
     const effectiveMode: PermissionMode = input.runtimeId === "agy"
@@ -2447,6 +2566,8 @@ export function deriveWebPushCekAndNonce(
         id,
         ...(input.role ? { role: input.role } : {}),
         ...(input.home ? { homeThreadId: input.home } : {}),
+        ...(input.continues ? { continues: input.continues.thread } : {}),
+        ...(input.context ? { context: input.context } : {}),
         createdAt: ts,
         title,
         location: {

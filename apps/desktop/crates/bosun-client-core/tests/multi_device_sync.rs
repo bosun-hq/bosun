@@ -12,7 +12,8 @@ use bosun_client_core::bosun_protocol::{
 };
 use bosun_client_core::{
     ActionOutcome, ClientAction, ClientEngine, ConnectionState, DirectoryAction, EngineError,
-    LiveEngineConfig, MemoryCredentialStore, TimelineItemView, build_signed_command,
+    LiveEngineConfig, MemoryCredentialStore, ThreadMovePhase, ThreadMoveState, TimelineItemView,
+    build_signed_command,
     open_signed_command,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -928,4 +929,195 @@ async fn a_sent_message_shows_once() {
     wait_until(|| !h.items(&engine).is_empty()).await;
     settle().await;
     assert_eq!(h.items(&engine), ["itm_from_machine"]);
+}
+
+#[tokio::test]
+async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
+    let mut h = Harness::new().await;
+    let text = "改".repeat(500);
+    let request = |extra: Value| {
+        let mut data = json!({
+            "request": "req_1", "source": h.machine.device, "task": "tsk_1", "attempt": "tsk_1.a1",
+            "spawnDigest": "A".repeat(43), "project": "prj_1", "runtime": "codex", "mode": "auto",
+            "textPreview": "改".repeat(341), "expiresAt": now_ms() + 60_000, "policyRevision": 1,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        data
+    };
+    let pending = request(json!({}));
+    let settled = request(json!({ "decision": "accept", "decidedBy": h.laptop.device, "at": 1 }));
+    h.append(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({
+            "machine": h.machine.device, "runtime": "bosun", "mode": "read_only",
+            "project": { "id": "incoming_tasks", "path": "" }, "purpose": "incoming_tasks",
+        }),
+    );
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| engine.all_thread_details().contains_key(&h.thread)).await;
+    h.publish("req_1", "task_request", "pending", pending);
+    wait_until(|| engine.state().incoming_tasks.len() == 1).await;
+    let state = engine.state();
+    assert!(state.threads.is_empty(), "{:?}", state.threads);
+    assert_eq!(state.selected_thread_id, None);
+    assert_eq!(state.incoming_tasks[0].machine_id, h.machine.device);
+    assert_eq!(state.incoming_tasks[0].full_text, None);
+
+    // The approval on the source machine lists the whole task. In this harness one machine is both.
+    h.publish(
+        "itm_apr",
+        "approval_request",
+        "completed",
+        json!({ "request": "apr_1", "action": { "input": { "tasks": [{ "attempt": "tsk_1.a1", "text": text }] } } }),
+    );
+    wait_until(|| engine.state().incoming_tasks[0].full_text.as_deref() == Some(text.as_str())).await;
+
+    h.relay.lock().unwrap().reply = json!({ "rememberSkipped": true });
+    let thread = h.thread.clone();
+    let decide = |accept: bool| ClientAction::DecideIncomingTask {
+        thread_id: thread.clone(),
+        request_id: "req_1".into(),
+        accept,
+        remember: true,
+    };
+    let outcome = engine.dispatch(decide(true)).await.unwrap();
+    assert!(matches!(outcome, ActionOutcome::IncomingTaskDecided { remember_skipped: true }));
+    let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+    let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+    let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+    body.as_object_mut().unwrap().remove("ckpt");
+    assert_eq!(
+        body,
+        json!({
+            "op": "task_decide", "task": "tsk_1", "attempt": "tsk_1.a1", "request": "req_1",
+            "spawnDigest": "A".repeat(43), "decision": "accept", "remember": true,
+        })
+    );
+
+    h.publish("req_1", "task_request", "completed", settled);
+    wait_until(|| engine.state().incoming_tasks[0].record["status"] == "completed").await;
+    let again = engine.dispatch(decide(false)).await;
+    assert!(matches!(again, Err(EngineError::CommandRejected(reason)) if reason == "stale_task"));
+
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let cached = h.open().state();
+    assert!(cached.threads.is_empty(), "{:?}", cached.threads);
+    assert_eq!(cached.incoming_tasks.len(), 1);
+    assert_eq!(cached.incoming_tasks[0].record["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_move_between_machines_reads_the_same_after_a_restart() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    let next = thread_id_of(&h.account, &h.laptop.device, &b64u(&random_bytes::<16>())).unwrap();
+    let project = |engine: &ClientEngine| engine.state().threads[0].project.clone();
+    let act = async |action: ClientAction, reply: Value| {
+        h.relay.lock().unwrap().reply = reply;
+        let result = engine.dispatch(action).await;
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        body.as_object_mut().unwrap().remove("ckpt");
+        (result, body)
+    };
+    let step = |phase: ThreadMovePhase| ClientAction::MoveThread {
+        thread_id: h.thread.clone(),
+        to: next.clone(),
+        phase,
+    };
+
+    let answer = json!({ "to": next, "skipped": [".env"], "schedules": 1, "queued": 0 });
+    let (prepared, mut body) = act(step(ThreadMovePhase::Prepare), json!({ "move": answer })).await;
+    assert!(matches!(prepared, Ok(ActionOutcome::ThreadMove(got)) if got == answer));
+    let expires = body.as_object_mut().unwrap().remove("expiresAt").unwrap();
+    assert!((200_000..=300_000).contains(&(expires.as_i64().unwrap() - now_ms())));
+    assert_eq!(
+        body,
+        json!({ "op": "thread_move", "thread": h.thread, "phase": "prepare", "to": next })
+    );
+
+    // A refusal names the thread that carries on, so the caller knows where to send instead.
+    let send = ClientAction::SendMessage {
+        thread_id: h.thread.clone(),
+        text: "继续".into(),
+        attachments: vec![],
+    };
+    let refusal = json!({ "outcome": "rejected", "reason": "closed", "to": next });
+    let (refused, _) = act(send, refusal).await;
+    assert!(
+        matches!(refused, Err(EngineError::ThreadMoved { ref code, ref to }) if code == "closed" && *to == next)
+    );
+    engine
+        .dispatch(ClientAction::SetThreadMovedTo {
+            thread_id: h.thread.clone(),
+            to: next.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .dispatch(ClientAction::SetThreadTitle {
+            thread_id: h.thread.clone(),
+            title: "新名称".into(),
+        })
+        .await
+        .unwrap();
+    let (_, body) = act(step(ThreadMovePhase::Commit), json!({})).await;
+    assert_eq!(body["hlc"]["dev"], h.desktop.device);
+    assert!(body["hlc"]["wall"].as_u64().unwrap() > 0);
+    assert_eq!((&body["phase"], &body["to"]), (&json!("commit"), &json!(next)));
+    assert_eq!(project(&engine).moved_to.as_ref(), Some(&next));
+    assert_eq!(h.title(&engine), "新名称");
+
+    for state in ["moving", "moved"] {
+        h.publish("itm_moved", "thread_moved", "completed", json!({ "state": state, "to": next }));
+    }
+    let moved = |engine: &ClientEngine| {
+        project(engine)
+            .move_record
+            .is_some_and(|m| m.state == ThreadMoveState::Moved && m.to == next && m.at > 0)
+    };
+    wait_until(|| moved(&engine)).await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let restarted = h.open();
+    assert!(moved(&restarted));
+    assert_eq!(project(&restarted).moved_to.as_ref(), Some(&next));
+}
+
+#[tokio::test]
+async fn a_name_for_the_next_thread_from_another_device_is_kept() {
+    let mut h = Harness::new().await;
+    let old = format!("thr_{}", "a".repeat(22));
+    h.publish(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({ "title": "记录标题", "runtime": "claude", "mode": "auto_edit", "continues": old }),
+    );
+    let engine = h.connect().await;
+    let thread = h.thread.clone();
+    wait_until(|| engine.state().threads[0].project.continues.is_some()).await;
+    settle().await;
+    h.meta("movedTo", json!("thr_next"));
+    wait_until(|| {
+        let state = engine.state();
+        let summary = state.threads.iter().find(|t| t.id == thread).unwrap();
+        summary.project.moved_to.as_deref() == Some("thr_next")
+    })
+    .await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let project = h.open().state().threads[0].project.clone();
+    assert_eq!(project.continues, Some(old));
+    assert_eq!(project.moved_to.as_deref(), Some("thr_next"));
 }

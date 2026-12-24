@@ -1770,7 +1770,7 @@ fn parse_git_worktrees_porcelain(dir: &Path) -> Result<Vec<ParsedGitWorktree>, &
     Ok(entries)
 }
 
-fn probe_worktree_dirty(dir: &Path) -> Option<bool> {
+pub(crate) fn probe_worktree_dirty(dir: &Path) -> Option<bool> {
     let out = run_git_raw(
         dir,
         &["status", "--porcelain=v2", "--untracked-files=normal"],
@@ -2309,6 +2309,16 @@ pub fn apply_workspace_action(
     body: &Value,
     projects: &ProjectRegistry,
 ) -> Result<Value, &'static str> {
+    apply_workspace_action_unless(body, projects, |_, _| None)
+}
+
+/// Like [`apply_workspace_action`]. `keep(worktree, discard)` names the reason why a worktree must
+/// not be removed. A bulk cleanup skips such a worktree.
+pub(crate) fn apply_workspace_action_unless(
+    body: &Value,
+    projects: &ProjectRegistry,
+    keep: impl Fn(&str, bool) -> Option<&'static str>,
+) -> Result<Value, &'static str> {
     let map = body.as_object().ok_or("invalid")?;
     let op = map.get("op").and_then(Value::as_str).unwrap_or("workspace_action");
     let bosun_home = projects
@@ -2340,6 +2350,9 @@ pub fn apply_workspace_action(
                     cfg.save(&bosun_home)?;
                 }
                 WorkspaceCommand::CleanNow { workspace } => {
+                    if let Some(reason) = keep(&workspace, false) {
+                        return Err(reason);
+                    }
                     if cfg.pinned.contains(&workspace) {
                         return Err("busy");
                     }
@@ -2359,6 +2372,9 @@ pub fn apply_workspace_action(
                     }
                 }
                 WorkspaceCommand::Discard { workspace, .. } => {
+                    if let Some(reason) = keep(&workspace, true) {
+                        return Err(reason);
+                    }
                     cfg.pinned.remove(&workspace);
                     let wt_dir = bosun_home.join("worktrees").join(&workspace);
                     if let Some(proj) = find_project_for_worktree(&wt_dir, projects) {
@@ -2375,7 +2391,10 @@ pub fn apply_workspace_action(
                             let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                                 continue;
                             };
-                            if cfg.pinned.contains(&name) || !is_worktree_id(&name) {
+                            if cfg.pinned.contains(&name)
+                                || !is_worktree_id(&name)
+                                || keep(&name, false).is_some()
+                            {
                                 continue;
                             }
                             let wt_path = entry.path();
@@ -2566,6 +2585,24 @@ pub fn probe_git_branch_and_head(dir: &Path) -> (Option<String>, Option<String>)
         .map(|s| s.trim().to_owned())
         .filter(|s| is_workspace_commit(s));
     (branch, head)
+}
+
+/// The number of commits `git rev-list` selects.
+pub(crate) fn count_commits(dir: &Path, revisions: &[&str]) -> Option<u64> {
+    let args = [&["rev-list", "--count"], revisions].concat();
+    run_git_text(dir, &args, GIT_STATUS_TIMEOUT)?.trim().parse().ok()
+}
+
+/// Removes a worktree that belongs to no thread, with its branch, whatever state it is in.
+pub(crate) fn discard_worktree(project_root: &Path, wt_path: &Path, branch: &str) {
+    let Some(path) = wt_path.to_str() else { return };
+    for args in [
+        &["worktree", "remove", "--force", "--force", "--", path][..],
+        &["worktree", "prune"],
+        &["branch", "-D", "--", branch],
+    ] {
+        let _ = run_git_raw(project_root, args, GIT_READ_TIMEOUT, 4096);
+    }
 }
 
 fn find_project_for_worktree(wt_path: &Path, projects: &ProjectRegistry) -> Option<PathBuf> {

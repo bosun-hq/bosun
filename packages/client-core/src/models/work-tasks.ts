@@ -16,6 +16,7 @@ import type {
   ThreadSummary,
   WaitingKind,
 } from "../types.ts";
+import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
 
@@ -65,6 +66,8 @@ export interface WorkTask {
   updatedAt: number;
   /** Set when the task was dispatched by another session. */
   subtask?: SubtaskItem;
+  /** Set while a task from another machine waits to be accepted. It has no session yet. */
+  incoming?: IncomingTask;
 }
 
 export interface WorkTaskInput {
@@ -72,6 +75,7 @@ export interface WorkTaskInput {
   subtasks: readonly SubtaskItem[];
   machines: readonly Machine[];
   attentionItems: readonly AttentionItem[];
+  incomingTasks?: readonly IncomingTask[];
   plans?: readonly PlanLifecycleRecord[];
   childDecisions?: readonly ChildDecisionRecord[];
   deliveryWatches?: readonly DeliveryWatchRecord[];
@@ -133,6 +137,7 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
 
 /** Reads everything `buildWorkTasks` needs from a data source. Sources without automation leave those parts out. */
 export function workTaskInput(source: BosunDataSource): WorkTaskInput {
+  const incomingTasks = source.incomingTasks?.();
   const plans = source.planLifecycles?.();
   const childDecisions = source.childDecisions?.();
   const deliveryWatches = source.deliveryWatches?.();
@@ -142,6 +147,7 @@ export function workTaskInput(source: BosunDataSource): WorkTaskInput {
     subtasks: source.subtasks(),
     machines: source.machines(),
     attentionItems: source.attentionItems(),
+    ...(incomingTasks?.length ? { incomingTasks } : {}),
     ...(plans ? { plans } : {}),
     ...(childDecisions ? { childDecisions } : {}),
     ...(deliveryWatches ? { deliveryWatches } : {}),
@@ -152,14 +158,16 @@ export function workTaskInput(source: BosunDataSource): WorkTaskInput {
 /** Turns sessions and dispatched subtasks into one list of tasks, most recently updated first in each state. */
 export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   const projects = buildProjectIndex(input.machines);
-  const threadById = new Map(input.threads.map(t => [t.id, t]));
+  // Subtasks of a thread that moved belong to the one that carries on.
+  const threadById = new Map(input.threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
   const subtaskByChild = new Map(input.subtasks.flatMap(s => (s.childThreadId ? [[s.childThreadId, s] as const] : [])));
 
   const attentionByThread = new Map<ThreadId, WorkTaskRequest[]>();
   const subtaskIds = new Set(input.subtasks.map(s => s.id));
   for (const item of input.attentionItems) {
     // A waiting subtask has its own row, which also holds the way to answer it.
-    if (subtaskIds.has(item.itemId)) continue;
+    // So does a task another machine sent.
+    if (subtaskIds.has(item.itemId) || item.kind === "task_request") continue;
     push(attentionByThread, item.threadId, {
       id: item.id,
       label: REQUEST_LABEL[item.kind],
@@ -203,6 +211,10 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     plans: input.plans ?? [],
     watches: [...newestWatch.values()].map(w => (w.subtaskId && !subtaskIds.has(w.subtaskId) ? withoutSubtask(w) : w)),
   });
+  const chainIds = (thread: ThreadSummary) => [...(thread.earlier ?? []).map(t => t.id), thread.id];
+  const pullRequestsOf = (thread: ThreadSummary) => [
+    ...new Map(chainIds(thread).flatMap(id => pullRequests.get(id) ?? []).map(pr => [pr.url, pr])).values(),
+  ];
   for (const watch of newestWatch.values()) {
     const label = WATCH_LABEL[watch.kind];
     if (watch.state === "watching" || watch.state === "rate_limited") push(waitsByThread, watch.threadId, `等 ${label}`);
@@ -234,6 +246,24 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
 
   const tasks: WorkTask[] = [];
 
+  for (const incoming of input.incomingTasks ?? []) {
+    if (incoming.state !== "pending") continue;
+    tasks.push({
+      id: incoming.id,
+      project: projects.resolve(incoming.location),
+      title: incomingTaskTitle(incoming),
+      status: "needs_you",
+      requests: [],
+      pullRequests: [],
+      threadId: incoming.threadId,
+      machineId: incoming.targetId,
+      machineName: incoming.targetName,
+      runtime: incoming.location.runtime,
+      updatedAt: incoming.ts,
+      incoming,
+    });
+  }
+
   const openSubtasksByParent = new Map<ThreadId, number>();
   for (const subtask of input.subtasks) {
     const parent = threadById.get(subtask.parentThreadId);
@@ -248,12 +278,13 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const requests = waiting || inChild.length > 0 ? inChild : decisionsBySubtask.get(subtask.id) ?? [];
     const status = parent?.archived ? "done" : requests.length > 0 ? "needs_you" : own;
     if (status === "needs_you" || status === "running") {
-      openSubtasksByParent.set(subtask.parentThreadId, (openSubtasksByParent.get(subtask.parentThreadId) ?? 0) + 1);
+      const owner = parent?.id ?? subtask.parentThreadId;
+      openSubtasksByParent.set(owner, (openSubtasksByParent.get(owner) ?? 0) + 1);
     }
     const note = SUBTASK_NOTE[subtask.state];
     const latest = (subtask.state === "failed" ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
     const ownPullRequests = new Map(
-      [...(child ? pullRequests.get(child.id) ?? [] : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
+      [...(child ? pullRequestsOf(child) : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
     );
     tasks.push({
       id: subtask.id,
@@ -266,7 +297,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       requests: status === "done" ? [] : requests,
       pullRequests: [...ownPullRequests.values()],
       ...(latest ? { latest } : {}),
-      threadId: subtask.childThreadId ?? subtask.parentThreadId,
+      threadId: child?.id ?? subtask.childThreadId ?? parent?.id ?? subtask.parentThreadId,
       parentTitle: parent?.title ?? subtask.parentThreadTitle,
       ...(subtask.machineId ? { machineId: subtask.machineId } : {}),
       machineName: subtask.machine,
@@ -277,7 +308,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   }
 
   for (const thread of input.threads) {
-    if (subtaskByChild.has(thread.id)) continue;
+    if (chainIds(thread).some(id => subtaskByChild.has(id))) continue;
     const running = thread.running || thread.badge === "running";
     const requests = [...(attentionByThread.get(thread.id) ?? []), ...(recordsByThread.get(thread.id) ?? [])];
     // A main chat hands out work and is not work itself, so it only shows up when it asks for something.
@@ -317,7 +348,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       status,
       ...(note ? { note } : {}),
       requests: status === "done" ? [] : requests,
-      pullRequests: pullRequests.get(thread.id) ?? [],
+      pullRequests: pullRequestsOf(thread),
       ...(latest ? { latest } : {}),
       threadId: thread.id,
       ...(parentTitle ? { parentTitle } : {}),

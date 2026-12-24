@@ -1,8 +1,8 @@
 // Runs Bosun on this computer only: the relay, the web app and the Rust daemon. Everything it stores is in .dev/.
-import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BLOB_UPLOAD_PATH } from "../apps/api/src/blobs.ts";
 import { startRelay } from "../apps/api/src/server.ts";
+import { startLocalBlobStore } from "./local-blob-store.ts";
 
 const repo = join(import.meta.dir, "..");
 const data = join(repo, ".dev");
@@ -46,36 +46,14 @@ chmodSync(bosun, 0o755);
 const secretFile = join(data, "auth-secret");
 if (!existsSync(secretFile)) writeFileSync(secretFile, crypto.randomUUID() + crypto.randomUUID(), { mode: 0o600 });
 
-// Encrypted attachments are files in .dev/blobs instead of objects in S3. The names are hashes, so no key can leave the folder.
-const blobs = join(data, "blobs");
-mkdirSync(blobs, { recursive: true, mode: 0o700 });
-const blobName = (key: string) => new Bun.CryptoHasher("sha256").update(key).digest("hex");
-const blobServer = Bun.serve({
-  hostname: "127.0.0.1",
-  port: 0,
-  async fetch(request) {
-    const name = new URL(request.url).pathname.slice(1);
-    const file = Bun.file(join(blobs, name));
-    if (request.method !== "GET" || !/^[0-9a-f]{64}$/.test(name) || !await file.exists()) return new Response(null, { status: 404 });
-    return new Response(file, { headers: { "Access-Control-Allow-Origin": webOrigin } });
-  },
-});
+const blobStore = startLocalBlobStore({ folder: join(data, "blobs"), relayOrigin, webOrigin });
 
 const relay = startRelay({
   hostname: "127.0.0.1",
   port: relayPort,
   dbPath: join(data, "relay.sqlite"),
   origin: relayOrigin.replace("http", "ws"),
-  blobs: {
-    uploadUrl: relayOrigin + BLOB_UPLOAD_PATH,
-    allowInsecureUploadUrl: true,
-    objects: {
-      async put(key, bytes) { await Bun.write(join(blobs, blobName(key)), bytes); },
-      async copy(source, destination) { await Bun.write(join(blobs, blobName(destination)), Bun.file(join(blobs, blobName(source)))); },
-      async delete(key) { rmSync(join(blobs, blobName(key)), { force: true }); },
-      download: key => `http://127.0.0.1:${blobServer.port}/${blobName(key)}`,
-    },
-  },
+  blobs: blobStore.blobs,
   accountAuth: {
     origin: relayOrigin,
     secret: readFileSync(secretFile, "utf8"),
@@ -117,7 +95,7 @@ async function stop(code: number) {
   daemon.kill();
   await Promise.all([web.exited, daemon.exited]);
   await relay.stop();
-  await blobServer.stop(true);
+  await blobStore.stop();
   process.exit(code);
 }
 process.on("SIGINT", () => void stop(0));

@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
+    CreateThreadRequest, SuccessorRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
 };
@@ -617,6 +617,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             effort: None,
             role: None,
             home: None,
+            successor: None,
         }))
         .await
         .unwrap();
@@ -805,6 +806,11 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             effort: None,
             role: None,
             home: None,
+            successor: Some(SuccessorRequest {
+                nonce: "A".repeat(22),
+                continues: json!({ "thread": "thr_old", "history": "User:\nhi" }),
+                context: None,
+            }),
         }))
         .await
         .unwrap();
@@ -873,6 +879,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         .expect("agy thread_create command");
     assert_eq!(agy_cmd["mode"], "approval_required");
     assert_eq!(agy_cmd["profile"], "agy_native_default");
+    // The ID was chosen before, because the old machine had to name it.
+    assert_eq!(agy_cmd["nonce"], "A".repeat(22));
+    assert_eq!(agy_cmd["continues"], json!({ "thread": "thr_old", "history": "User:\nhi" }));
     let approved_cmd = ops
         .iter()
         .find(|v| v["op"] == "approve" && v["request"] == "pln_ok_1")

@@ -16,8 +16,8 @@ use std::time::Duration;
 use bosun_client_core::{
     QuestionReply,
     ActionOutcome, ApprovalDecision, ApprovalStatus, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, TimelineItemView,
-    build_signed_command, open_signed_command,
+    CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, QuestionReply,
+    TimelineItemView, build_signed_command, open_signed_command,
 };
 use bosun_crypto::{b64u, ed25519_verify, from_b64u_fixed, genesis_hash, random_bytes};
 use bosun_protocol::{
@@ -426,6 +426,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             effort: None,
             role: None,
             home: None,
+            successor: None,
         }))
         .await
         .unwrap();

@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use bosun_crypto::{
     BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
-    is_blob_id, random_bytes, recovery_code_of, seal_blob, sha256,
+    blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
+    sha256,
 };
+use bosun_protocol::ArtifactKind;
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
@@ -32,12 +34,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::account_http::{
     AccountHttpClient, AccountHttpError, AccountSession, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
-    OAuthProvider, default_service_endpoints, normalize_service_endpoints,
-    oauth_state_from_poll_secret,
+    BlobDownloadError, OAuthProvider, default_service_endpoints, download_presigned_blob,
+    normalize_service_endpoints, oauth_state_from_poll_secret,
 };
 use crate::artifact_host::{
-    ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
-    validate_browser_url,
+    ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
+    clear_cache_dir, open_in_system_browser, validate_browser_url, write_cache_file,
+};
+use crate::live_records::{
+    ActiveArtifact, ArtifactRecord, MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_SITE_ARCHIVE_BYTES,
+    parse_artifact_record, validate_blob_download_url,
 };
 use crate::credentials::{
     CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
@@ -46,6 +52,7 @@ use crate::credentials::{
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
+use crate::live_records::parse_secret_request;
 use crate::local_store::{
     FrameAcceptStatus as StoreFrameAcceptStatus, LocalStore, LocalStoreError, LogPosition,
     ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
@@ -63,15 +70,16 @@ use crate::relay::{
     open_signed_command, provision_staged_first_device_ws, recover_joined_device_ws,
     verify_device_on_relay_ws,
 };
+use crate::secret_answer::seal_secret_answer;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    SecretRequestStatus,
-    SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
-    ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
-    WakeJobView, visible_runtimes,
+    SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
+    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 mod ended_threads;
@@ -94,6 +102,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
+    #[error("Command rejected by daemon: {code}")]
+    ThreadMoved { code: String, to: String },
     /// The command may have run, so callers must not present it as failed or send it again on their own.
     #[error("机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。")]
     DeliveryUnknown,
@@ -123,6 +134,11 @@ pub enum EngineError {
     /// `rejected`, `timeout` or `transfer`.
     #[error("Attachment upload failed ({code}): {message}")]
     AttachmentUpload { code: String, message: String },
+    /// An artifact's content could not be fetched and verified. `code` is machine-readable:
+    /// `not_found`, `not_synced`, `unsupported`, `too_large`, `offline`, `storage_unavailable`,
+    /// `integrity`, `timeout` or `transfer`.
+    #[error("Artifact unavailable ({code}): {message}")]
+    ArtifactLoad { code: String, message: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -146,6 +162,22 @@ pub struct CreateThreadRequest {
     /// The main chat of the project that the thread belongs to.
     #[serde(default)]
     pub home: Option<String>,
+    /// Set when the thread carries on one from another machine.
+    #[serde(default)]
+    pub successor: Option<SuccessorRequest>,
+}
+
+/// What a new thread needs to carry on one from another machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuccessorRequest {
+    /// Chosen before the old machine was asked, because it has to name the new thread.
+    pub nonce: String,
+    /// `{thread, history, package?}`, sent as it is.
+    pub continues: Value,
+    /// The project context for a main chat.
+    #[serde(default)]
+    pub context: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -237,6 +269,21 @@ pub enum ClientAction {
         machine_id: String,
         action: DirectoryAction,
     },
+    /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
+    MoveThread {
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        thread_id: String,
+        title: String,
+    },
+    /// Names the thread that carries this one on.
+    SetThreadMovedTo {
+        thread_id: String,
+        to: String,
+    },
     DecideApproval {
         thread_id: String,
         request_id: String,
@@ -281,8 +328,11 @@ pub enum ClientAction {
         thread_id: String,
         request_id: String,
         value: Zeroizing<String>,
+        /// How the machine should hand the value to the runtime. `None` picks the least exposing
+        /// delivery the request offers (`use`, then `runtime_login`, then `file`).
+        delivery: Option<SecretDelivery>,
     },
-    /// Refuses a requested secret (`secret_decline`).
+    /// Tells the machine the user will not provide the requested secret (`secret_decline`).
     DeclineSecret {
         thread_id: String,
         request_id: String,
@@ -301,6 +351,14 @@ pub enum ClientAction {
         thread_id: String,
         subtask_id: String,
     },
+    /// Accepts or declines a task another machine sent (`task_decide`). With `remember` the target treats every
+    /// later task of that machine the same way.
+    DecideIncomingTask {
+        thread_id: String,
+        request_id: String,
+        accept: bool,
+        remember: bool,
+    },
     RetrySubtask {
         thread_id: String,
         subtask_id: String,
@@ -310,6 +368,11 @@ pub enum ClientAction {
         artifact_id: String,
         /// When `true`, launches the OS system browser at the loopback `shell_url`.
         open_browser: bool,
+    },
+    /// Fetches, verifies and returns an artifact's content for an inline preview.
+    LoadArtifactPreview {
+        thread_id: String,
+        artifact_id: String,
     },
     SetRuntimeEnabled {
         machine_id: String,
@@ -412,12 +475,14 @@ impl std::fmt::Debug for ClientAction {
             Self::SubmitSecret {
                 thread_id,
                 request_id,
+                delivery,
                 ..
             } => f
                 .debug_struct("SubmitSecret")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .field("value", &"<redacted>")
+                .field("delivery", delivery)
                 .finish(),
             Self::SelectThread { thread_id } => f
                 .debug_struct("SelectThread")
@@ -488,6 +553,25 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .finish(),
             Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => f
+                .debug_struct("MoveThread")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .field("phase", phase)
+                .finish(),
+            Self::SetThreadTitle { thread_id, .. } => f
+                .debug_struct("SetThreadTitle")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::SetThreadMovedTo { thread_id, to } => f
+                .debug_struct("SetThreadMovedTo")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .finish(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
@@ -587,6 +671,17 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("subtask_id", subtask_id)
                 .finish(),
+            Self::DecideIncomingTask {
+                request_id,
+                accept,
+                remember,
+                ..
+            } => f
+                .debug_struct("DecideIncomingTask")
+                .field("request_id", request_id)
+                .field("accept", accept)
+                .field("remember", remember)
+                .finish(),
             Self::RetrySubtask {
                 thread_id,
                 subtask_id,
@@ -604,6 +699,14 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("artifact_id", artifact_id)
                 .field("open_browser", open_browser)
+                .finish(),
+            Self::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => f
+                .debug_struct("LoadArtifactPreview")
+                .field("thread_id", thread_id)
+                .field("artifact_id", artifact_id)
                 .finish(),
             Self::SetRuntimeEnabled {
                 machine_id,
@@ -770,6 +873,16 @@ pub enum DirectoryAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMovePhase {
+    Prepare,
+    Commit,
+    Cancel,
+}
+
+/// Packing and uploading a large workspace takes minutes.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Folder commands must reach the machine within a minute. This leaves room for a clock that is off.
 const DIRECTORY_COMMAND_TTL_MS: i64 = 30_000;
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -784,9 +897,21 @@ pub enum ActionOutcome {
     /// One page of folders, as the machine sent it.
     Folders(Value),
     ProjectRegistered { project_id: String },
+    /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
+    ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
+    /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
+    IncomingTaskDecided { remember_skipped: bool },
     ArtifactOpened(ArtifactSessionInfo),
+    /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
+    /// for `markdown` / `text`.
+    ArtifactPreview {
+        artifact_id: String,
+        version: u64,
+        html: Option<String>,
+        text: Option<String>,
+    },
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
     SignedIn {
@@ -900,6 +1025,291 @@ fn attachment_error(code: &str, message: impl Into<String>) -> EngineError {
         code: code.to_owned(),
         message: message.into(),
     }
+}
+
+fn artifact_error(code: &str, message: impl Into<String>) -> EngineError {
+    EngineError::ArtifactLoad {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Why one request/reply exchange with the relay's blob storage produced no usable answer. The
+/// caller decides how to present it: an upload and a download word the same failure differently.
+#[derive(Debug)]
+enum BlobExchangeError {
+    /// The local device was revoked from the account.
+    Revoked(String),
+    /// Not connected to the account relay (a local daemon socket has no object storage).
+    Offline,
+    /// The relay connection went away during the exchange.
+    Closed,
+    /// Too many exchanges are already waiting for an answer.
+    Busy,
+    Timeout,
+    /// The relay answered `rejected` with this code.
+    Rejected(String),
+    /// The relay answered with a frame this operation does not expect.
+    Unexpected,
+}
+
+impl BlobExchangeError {
+    fn into_attachment_error(self, op: &str) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => attachment_error(
+                "offline",
+                "attachments need a connection to the account relay",
+            ),
+            Self::Closed => attachment_error("offline", "the relay connection closed"),
+            Self::Busy => attachment_error("transfer", "too many uploads in progress"),
+            Self::Timeout => attachment_error("timeout", format!("no answer to {op}")),
+            Self::Rejected(code) => match code.as_str() {
+                "quota" => attachment_error("quota", "attachment storage for this account is full"),
+                "storage_unavailable" | "unsupported" | "disabled" => attachment_error(
+                    "storage_unavailable",
+                    "this server has no attachment storage",
+                ),
+                other => attachment_error("rejected", format!("{op} was refused ({other})")),
+            },
+            Self::Unexpected => attachment_error("rejected", format!("unexpected reply to {op}")),
+        }
+    }
+
+    fn into_artifact_error(self) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => artifact_error(
+                "offline",
+                "artifacts need a connection to the account relay",
+            ),
+            Self::Closed => artifact_error("offline", "the relay connection closed"),
+            Self::Busy => artifact_error("transfer", "too many transfers in progress"),
+            Self::Timeout => artifact_error("timeout", "the relay did not answer"),
+            Self::Rejected(code) => match code.as_str() {
+                "not_found" | "thread_deleted" => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                "storage_unavailable" | "unsupported" | "disabled" => artifact_error(
+                    "storage_unavailable",
+                    "this server has no artifact storage",
+                ),
+                other => artifact_error("transfer", format!("the download was refused ({other})")),
+            },
+            Self::Unexpected => artifact_error("transfer", "unexpected reply from the relay"),
+        }
+    }
+}
+
+/// Verified plaintext of one artifact version, kept in memory for previews.
+#[derive(Clone)]
+struct LoadedArtifact {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// A loopback preview session serving one verified Live artifact version.
+#[derive(Clone)]
+struct LiveArtifactSession {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    info: ArtifactSessionInfo,
+}
+
+/// Verified artifact contents kept in memory at once; the oldest is dropped first.
+const MAX_CACHED_ARTIFACTS: usize = 6;
+/// Memory the cached contents may take together. The newest entry always stays, so one large
+/// site archive is still served from memory when it is opened right after being previewed.
+const MAX_CACHED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+/// A change of the verified version during a download restarts it at most this many times.
+const MAX_ARTIFACT_LOAD_ATTEMPTS: usize = 3;
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A minimal page showing a `markdown` / `text` artifact as plain text. The content is escaped:
+/// nothing in it is ever interpreted as markup.
+fn text_artifact_page(title: &str, text: &str) -> Vec<u8> {
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>{}</title>\
+         <style>body{{margin:24px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;\
+         font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}}</style></head>\
+         <body><pre>{}</pre></body></html>\n",
+        escape_html_text(title),
+        escape_html_text(text),
+    )
+    .into_bytes()
+}
+
+/// Drops the cached content and preview sessions of one artifact (new version or deletion). The
+/// sessions are stopped by `ClientEngine::stop_retired_artifact_sessions`.
+fn forget_artifact_content(d: &mut EngineData, thread_id: &str, artifact_id: &str) {
+    d.live_artifact_content
+        .retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+    let mut kept = Vec::with_capacity(d.live_artifact_sessions.len());
+    for session in d.live_artifact_sessions.drain(..) {
+        if session.thread_id == thread_id && session.artifact == artifact_id {
+            d.retired_artifact_sessions.push(session.info.id);
+        } else {
+            kept.push(session);
+        }
+    }
+    d.live_artifact_sessions = kept;
+}
+
+/// Latest verified metadata of a Live artifact, or why there is nothing to load.
+fn verified_artifact_in(
+    d: &EngineData,
+    thread_id: &str,
+    artifact_id: &str,
+) -> Result<ActiveArtifact, EngineError> {
+    if let Some(meta) = d
+        .verified_artifacts
+        .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+    {
+        return Ok(meta.clone());
+    }
+    let deleted = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id: aid, deleted: true, .. }
+                    if aid == artifact_id
+            )
+        })
+    });
+    Err(if deleted {
+        artifact_error("not_found", "the artifact was deleted")
+    } else {
+        artifact_error(
+            "not_synced",
+            "this client has no verified record of the artifact yet",
+        )
+    })
+}
+
+/// Forgets every Live artifact (sign-out, leaving Live mode); open sessions are retired.
+fn clear_live_artifacts(d: &mut EngineData) {
+    d.verified_artifacts.clear();
+    d.live_artifact_content.clear();
+    let retired = d.live_artifact_sessions.drain(..).map(|s| s.info.id);
+    d.retired_artifact_sessions.extend(retired);
+}
+
+/// Whether a validated `artifact` record may replace what its card shows. Versions only move
+/// forward: an older record, or an active record at the version that was already deleted, does
+/// not (the same rule as the web client).
+fn artifact_record_applies(d: &EngineData, thread_id: &str, record: &ArtifactRecord) -> bool {
+    let incoming_active = matches!(record, ArtifactRecord::Active(_));
+    let superseded = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id, version: shown, deleted, .. }
+                    if artifact_id == record.artifact()
+                        && (record.version() < *shown
+                            || (record.version() == *shown && *deleted && incoming_active))
+            )
+        })
+    });
+    !superseded
+}
+
+/// An `artifact` record the projection refuses: invalid, or behind what its card shows. Such a
+/// record must not replace the stored record of its item either, or the next cold start would
+/// replay it in place of the one the card was built from.
+fn is_refused_artifact_record(d: &EngineData, thread_id: &str, body: &Value) -> bool {
+    body.get("kind").and_then(Value::as_str) == Some("artifact")
+        && parse_artifact_record(body)
+            .is_none_or(|record| !artifact_record_applies(d, thread_id, &record))
+}
+
+/// Projects one validated `artifact` record onto its card.
+fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRecord) {
+    if !artifact_record_applies(d, thread_id, &record) {
+        return;
+    }
+    let artifact_id = record.artifact().to_owned();
+    let version = record.version();
+    let key = (thread_id.to_owned(), artifact_id.clone());
+    let Some(detail) = d.thread_details.get_mut(thread_id) else {
+        return;
+    };
+    let slot = detail.timeline.iter().position(|it| {
+        matches!(it, TimelineItemView::ArtifactCard { artifact_id: aid, .. } if aid == &artifact_id)
+    });
+    let kept_preview_url = match slot.map(|i| &detail.timeline[i]) {
+        Some(TimelineItemView::ArtifactCard { preview_url, .. }) => preview_url.clone(),
+        _ => None,
+    };
+    // The same record delivered again (reconnect, replay) keeps what was already loaded.
+    let unchanged = match &record {
+        ArtifactRecord::Active(active) => d.verified_artifacts.get(&key) == Some(active),
+        ArtifactRecord::Deleted { .. } => false,
+    };
+    let view = match &record {
+        ArtifactRecord::Active(active) => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: active.title.clone(),
+            artifact_kind: active.kind,
+            entry: active.entry.clone(),
+            byte_len: active.bytes,
+            preview_url: kept_preview_url.filter(|_| unchanged),
+            version,
+            deleted: false,
+            ts_ms: active.updated_at,
+        },
+        ArtifactRecord::Deleted {
+            title,
+            kind,
+            updated_at,
+            ..
+        } => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: title.clone(),
+            artifact_kind: *kind,
+            entry: None,
+            byte_len: 0,
+            preview_url: None,
+            version,
+            deleted: true,
+            ts_ms: *updated_at,
+        },
+    };
+    match slot.or_else(|| detail.timeline.iter().position(|it| it.id() == artifact_id)) {
+        Some(index) => detail.timeline[index] = view,
+        None => detail.timeline.push(view),
+    }
+    if unchanged {
+        return;
+    }
+    match record {
+        ArtifactRecord::Active(active) => {
+            d.verified_artifacts.insert(key, active);
+        }
+        ArtifactRecord::Deleted { .. } => {
+            d.verified_artifacts.remove(&key);
+        }
+    }
+    forget_artifact_content(d, thread_id, &artifact_id);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1053,6 +1463,7 @@ struct PendingCommand {
 
 enum CommandFailure {
     Rejected(String),
+    Moved { code: String, to: String },
     Unknown,
 }
 
@@ -1232,6 +1643,14 @@ struct EngineData {
     state: AppState,
     thread_details: HashMap<String, ThreadDetailView>,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
+    /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
+    verified_artifacts: HashMap<(String, String), ActiveArtifact>,
+    /// Downloaded and verified artifact plaintext, oldest first (at most `MAX_CACHED_ARTIFACTS`).
+    live_artifact_content: Vec<LoadedArtifact>,
+    /// Loopback sessions serving the current version of Live artifacts, oldest first.
+    live_artifact_sessions: Vec<LiveArtifactSession>,
+    /// Sessions whose artifact was replaced or deleted and that still have to be stopped.
+    retired_artifact_sessions: Vec<u32>,
     /// Local device identity used for Ed25519 signing (approval receipts, relay auth, commands).
     identity: DeviceIdentity,
     /// Verified append-only Bosun device list for the active account (§11.2).
@@ -1301,10 +1720,14 @@ struct EngineData {
     /// Latest verified `"thread"` header state per thread (writer, runtime, runtimeEpoch, imported).
     /// Cross-runtime switches (`thread_runtime_switch`) require a verified header and its exact epoch.
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
+    /// Wire identifiers of verified `secret_request` records keyed by `(thread_id, request_id)`.
+    secret_wire: HashMap<(String, String), SecretWire>,
     /// Metadata envelopes waiting for a key, a device entry or the clock, per thread.
     deferred_meta: HashMap<String, Vec<DeferredMeta>>,
     /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
     record_titles: HashMap<String, String>,
+    /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
+    spawned_texts: HashMap<(String, String), String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
@@ -1352,6 +1775,40 @@ struct EngineData {
     active_stream_tasks: HashMap<String, JoinHandle<()>>,
 }
 
+/// Wire identifiers of a verified `secret_request` record: an answer must repeat the daemon's
+/// request id and binding, and may only name a delivery the request offered.
+#[derive(Debug, Clone)]
+struct SecretWire {
+    item_id: String,
+    bind: String,
+    /// The request declares a consumer, so `use` delivery is offered.
+    offers_use: bool,
+    /// The request declares a runtime login, so `runtime_login` delivery is offered.
+    offers_login: bool,
+}
+
+impl SecretWire {
+    fn offers(&self, delivery: SecretDelivery) -> bool {
+        match delivery {
+            SecretDelivery::Use => self.offers_use,
+            SecretDelivery::RuntimeLogin => self.offers_login,
+            SecretDelivery::File => true,
+        }
+    }
+
+    /// The least exposing delivery this request offers: `use` keeps the value inside the daemon,
+    /// `runtime_login` hands it to the runtime once, `file` leaves it readable on disk.
+    fn least_exposing_delivery(&self) -> SecretDelivery {
+        if self.offers_use {
+            SecretDelivery::Use
+        } else if self.offers_login {
+            SecretDelivery::RuntimeLogin
+        } else {
+            SecretDelivery::File
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VerifiedThreadHeader {
     writer_id: String,
@@ -1394,6 +1851,10 @@ impl ClientEngine {
                 state: world.state,
                 thread_details: world.thread_details,
                 artifact_blobs: world.artifact_blobs,
+                verified_artifacts: HashMap::new(),
+                live_artifact_content: Vec::new(),
+                live_artifact_sessions: Vec::new(),
+                retired_artifact_sessions: Vec::new(),
                 identity,
                 device_list: None,
                 keyring: None,
@@ -1428,9 +1889,11 @@ impl ClientEngine {
                 machine_sign_pks: HashMap::new(),
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
+                secret_wire: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
-            deferred_meta: HashMap::new(),
-            record_titles: HashMap::new(),
+                deferred_meta: HashMap::new(),
+                record_titles: HashMap::new(),
+                spawned_texts: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
                 ended: Default::default(),
@@ -1724,6 +2187,7 @@ impl ClientEngine {
             selected_thread_id: None,
             active_thread: None,
             subtasks: vec![],
+            incoming_tasks: vec![],
             wake_jobs: vec![],
             usage: UsageSnapshotView {
                 window_label: "Last 14 days".into(),
@@ -1761,6 +2225,10 @@ impl ClientEngine {
             state,
             thread_details: HashMap::new(),
             artifact_blobs: HashMap::new(),
+            verified_artifacts: HashMap::new(),
+            live_artifact_content: Vec::new(),
+            live_artifact_sessions: Vec::new(),
+            retired_artifact_sessions: Vec::new(),
             identity,
             device_list: initial_device_list,
             keyring: initial_keyring,
@@ -1795,9 +2263,11 @@ impl ClientEngine {
             machine_sign_pks: HashMap::new(),
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
+            secret_wire: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
+            spawned_texts: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
             ended: Default::default(),
@@ -2924,6 +3394,7 @@ impl ClientEngine {
                         tone: NoticeTone::Info,
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
+                        data: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -2969,13 +3440,15 @@ impl ClientEngine {
                         .send_live_command_and_await_ack(&machine_id, &payload)
                         .await?;
                     item_id = ack.get("item").and_then(Value::as_str).map(str::to_owned);
-                    if item_id.is_none() {
-                        // Without the daemon's ID this entry could never be edited or removed.
-                        // The verified record will show it.
-                        return Ok(ActionOutcome::Ok);
-                    }
                 }
-                let id = item_id.unwrap_or_else(|| format!("qmsg_{}", Uuid::new_v4().simple()));
+                let id = match item_id {
+                    Some(id) => id,
+                    // Live without the daemon's item id: a locally minted bubble could never be
+                    // edited or cancelled (`queue_edit` needs that id) and would never clear, so
+                    // wait for the daemon's verified record instead.
+                    None if mode == EngineMode::Live => return Ok(ActionOutcome::Ok),
+                    None => format!("qmsg_{}", Uuid::new_v4().simple()),
+                };
                 let ts = now_ms();
                 self.mutate(|d| {
                     let detail = d
@@ -3132,8 +3605,9 @@ impl ClientEngine {
                     detail.timeline.push(TimelineItemView::Notice {
                         id: format!("itm_int_{}", Uuid::new_v4().simple()),
                         tone: NoticeTone::Warning,
-                        text: "Run interrupted by user".into(),
+                        text: "你停止了这次运行".into(),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -3225,7 +3699,10 @@ impl ClientEngine {
                 };
 
                 let thread_id = if engine_mode == EngineMode::Live {
-                    let nonce = b64u(&bosun_crypto::random_bytes::<16>());
+                    let nonce = match &req.successor {
+                        Some(successor) => successor.nonce.clone(),
+                        None => b64u(&bosun_crypto::random_bytes::<16>()),
+                    };
                     let tid = bosun_crypto::thread_id_of(&account_id, &req.machine_id, &nonce)
                         .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
                     let mut body = Map::new();
@@ -3279,8 +3756,21 @@ impl ClientEngine {
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
                     }
-                    self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
-                        .await?;
+                    let mut timeout = COMMAND_ACK_TIMEOUT;
+                    if let Some(successor) = &req.successor {
+                        timeout = MOVE_TIMEOUT;
+                        body.insert("continues".into(), successor.continues.clone());
+                        if let Some(context) = &successor.context {
+                            body.insert("context".into(), context.clone());
+                        }
+                    }
+                    self.send_live_command_within(
+                        &req.machine_id,
+                        &Value::Object(body),
+                        true,
+                        timeout,
+                    )
+                    .await?;
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -3362,6 +3852,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            continues: req.successor.as_ref().and_then(|successor| {
+                                let old = successor.continues.get("thread")?;
+                                old.as_str().map(str::to_owned)
+                            }),
                             ..ThreadProjectView::default()
                         },
                     };
@@ -3460,6 +3954,59 @@ impl ClientEngine {
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
+            }
+
+            ClientAction::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => {
+                let (machine_id, moved_to) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode != EngineMode::Live {
+                        return Err(EngineError::CommandRejected("unsupported".into()));
+                    }
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let meta = d.thread_meta_states.get(&thread_id);
+                    (
+                        detail.summary.machine_id.clone(),
+                        meta.and_then(|ms| ms.fields.get("movedTo")).cloned(),
+                    )
+                };
+                let mut payload = json!({
+                    "op": "thread_move",
+                    "thread": thread_id,
+                    "phase": phase,
+                    "to": to,
+                });
+                if phase == ThreadMovePhase::Prepare {
+                    payload["expiresAt"] = json!(now_ms() + MOVE_TIMEOUT.as_millis() as i64);
+                }
+                if phase == ThreadMovePhase::Commit {
+                    // The newest choice with its clock, so that the old machine picks the same one
+                    // as every client.
+                    let (to, hlc) =
+                        moved_to.ok_or_else(|| EngineError::CommandRejected("invalid".into()))?;
+                    payload["to"] = to;
+                    payload["hlc"] = json!(hlc);
+                }
+                let (_, body) = self
+                    .send_live_command_within(&machine_id, &payload, true, MOVE_TIMEOUT)
+                    .await?;
+                Ok(ActionOutcome::ThreadMove(
+                    body.get("move").cloned().unwrap_or(Value::Null),
+                ))
+            }
+
+            ClientAction::SetThreadTitle { thread_id, title } => {
+                self.set_thread_meta(&thread_id, "title", json!(title)).await
+            }
+
+            ClientAction::SetThreadMovedTo { thread_id, to } => {
+                self.set_thread_meta(&thread_id, "movedTo", json!(to)).await
             }
 
             ClientAction::Directory { machine_id, action } => {
@@ -4113,14 +4660,102 @@ impl ClientEngine {
                 thread_id,
                 request_id,
                 mut value,
+                delivery,
             } => {
                 if value.trim().is_empty() {
                     return Err(EngineError::InvalidInput(
                         "Secret value cannot be empty".into(),
                     ));
                 }
-                // Seal secret payload immediately (in live mode, sealed box to target machine;
-                // in demo mode, compute transient sealed digest only), then zeroize plaintext!
+                // Live: the value goes only to the machine that asked, sealed to its box key
+                // (wire shape: `apps/bosund/src/secrets` `applyAuthorized` / `secretValue`).
+                let live_target = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode == EngineMode::Live {
+                        let detail = d
+                            .thread_details
+                            .get(&thread_id)
+                            .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                        let wire = d
+                            .secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned()
+                            .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                        let machine_id = detail.summary.machine_id.clone();
+                        let box_pk = active_machine_box_key(&d, &machine_id)?;
+                        Some((machine_id, box_pk, wire))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((machine_id, box_pk, wire)) = live_target {
+                    let delivery = match delivery {
+                        // Refused here, with nothing sent: the machine would reject it anyway
+                        // (`delivery_not_offered`), and the choice is never replaced silently.
+                        Some(chosen) if !wire.offers(chosen) => {
+                            return Err(EngineError::InvalidInput(format!(
+                                "delivery_not_offered: this secret request does not offer '{}' delivery",
+                                chosen.as_wire()
+                            )));
+                        }
+                        Some(chosen) => chosen,
+                        None => wire.least_exposing_delivery(),
+                    };
+                    let sealed =
+                        seal_secret_answer(&box_pk, &request_id, &wire.bind, value.as_str());
+                    // The plaintext is gone before anything is awaited; only the sealed box
+                    // leaves this scope.
+                    value.zeroize();
+                    drop(value);
+                    let sealed = sealed.map_err(|_| {
+                        EngineError::Relay(RelayError::Crypto(
+                            "could not seal the secret to the target machine's box key".into(),
+                        ))
+                    })?;
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("secret_provide"));
+                    body.insert("thread".into(), json!(thread_id));
+                    body.insert("item".into(), json!(wire.item_id));
+                    body.insert("request".into(), json!(request_id));
+                    body.insert("bind".into(), json!(wire.bind));
+                    body.insert("sealed".into(), json!(sealed));
+                    body.insert("delivery".into(), json!(delivery.as_wire()));
+                    body.insert("origin".into(), json!("user"));
+                    // Never written to the local outbox: a sealed secret must not sit on disk
+                    // waiting to be replayed.
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &Value::Object(body),
+                        false,
+                    )
+                    .await?;
+                    // The machine accepted. Its own `completed` record follows and replaces the
+                    // card; until then show what it confirmed. A rejection or timeout returned
+                    // above and left the card pending.
+                    return self.mutate(|d| {
+                        if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                            for item in &mut detail.timeline {
+                                if let TimelineItemView::SecretRequest {
+                                    request_id: rid,
+                                    status,
+                                    delivered_mode,
+                                    ..
+                                } = item
+                                    && rid == &request_id
+                                    && *status == SecretRequestStatus::Pending
+                                {
+                                    *status = SecretRequestStatus::Submitted;
+                                    *delivered_mode = Some(delivery);
+                                    break;
+                                }
+                            }
+                        }
+                        recompute_attention(&mut d.state, &d.thread_details);
+                        sync_selected_if_matches(d, &thread_id);
+                        Ok(ActionOutcome::Ok)
+                    });
+                }
+                // Demo: nothing is sent anywhere; seal to a throwaway key and zeroize.
                 let secret_byte_len = value.len();
                 let ephemeral_pk =
                     bosun_crypto::x25519_public_key(&bosun_crypto::random_bytes::<32>());
@@ -4162,6 +4797,7 @@ impl ClientEngine {
                             "Sealed {env_name_label} ({secret_byte_len} bytes) and zeroized local memory"
                         ),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4173,49 +4809,83 @@ impl ClientEngine {
                 thread_id,
                 request_id,
             } => {
-                let (mode, machine_id, item_id) = {
-                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let detail = guard
+                let (engine_mode, machine_id, wire, projected_item) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let item_id = detail.timeline.iter().find_map(|item| match item {
-                        TimelineItemView::SecretRequest { id, request_id: rid, .. }
-                            if rid == &request_id || id == &request_id =>
-                        {
-                            Some(id.clone())
-                        }
-                        _ => None,
-                    });
-                    let item_id = match item_id {
-                        Some(id) => id,
-                        // Let the daemon judge a request this client has not projected.
-                        None if guard.mode == EngineMode::Live => request_id,
-                        None => return Err(EngineError::RequestNotFound(request_id)),
-                    };
-                    (guard.mode, detail.summary.machine_id.clone(), item_id)
-                };
-                if mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &machine_id,
-                        &json!({
-                            "op": "secret_decline",
-                            "thread": thread_id,
-                            "item": item_id,
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        d.secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned(),
+                        detail.timeline.iter().find_map(|item| match item {
+                            TimelineItemView::SecretRequest { id, request_id: rid, .. }
+                                if rid == &request_id || id == &request_id =>
+                            {
+                                Some(id.clone())
+                            }
+                            _ => None,
                         }),
                     )
-                    .await?;
+                };
+                if engine_mode == EngineMode::Live {
+                    // The agent keeps waiting until the machine hears the refusal, so the card
+                    // only changes once the machine accepted it.
+                    let body = match wire {
+                        // The machine accepts a refusal only when it repeats the request id and
+                        // binding of the verified `secret_request` record.
+                        Some(wire) => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": wire.item_id,
+                            "request": request_id,
+                            "bind": wire.bind,
+                            "origin": "user",
+                        }),
+                        // Let the machine judge a request this client has no verified record of;
+                        // its refusal is returned to the caller.
+                        None => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": projected_item.unwrap_or_else(|| request_id.clone()),
+                        }),
+                    };
+                    self.send_live_command_and_await_ack(&machine_id, &body)
+                        .await?;
                 }
                 self.mutate(|d| {
-                    if let Some(detail) = d.thread_details.get_mut(&thread_id) {
-                        for item in &mut detail.timeline {
-                            if let TimelineItemView::SecretRequest { id, status, .. } = item
-                                && *id == item_id
-                                && *status == SecretRequestStatus::Pending
-                            {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let mut found = false;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::SecretRequest {
+                            id,
+                            request_id: rid,
+                            status,
+                            ..
+                        } = item
+                            && (rid == &request_id || id == &request_id)
+                        {
+                            found = true;
+                            // In Live mode the machine's own record may already have replaced
+                            // the card; never overwrite a status it published.
+                            if *status == SecretRequestStatus::Pending {
                                 *status = SecretRequestStatus::Cancelled;
+                            } else if engine_mode == EngineMode::Demo {
+                                return Err(EngineError::CommandRejected(
+                                    "already_resolved".into(),
+                                ));
                             }
+                            break;
                         }
+                    }
+                    if !found && engine_mode == EngineMode::Demo {
+                        return Err(EngineError::RequestNotFound(request_id));
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4291,7 +4961,7 @@ impl ClientEngine {
                         .find(|s| s.id == subtask_id && s.thread_id == thread_id)
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Running;
-                    sub.latest_output = format!("User replied: {text}");
+                    sub.latest_output = format!("你的回复：{text}");
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4304,7 +4974,7 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Running;
-                                *summary = format!("Continuing with reply: {text}");
+                                *summary = format!("收到回复，继续执行：{text}");
                             }
                         }
                     }
@@ -4359,9 +5029,9 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Cancelled;
                     sub.phase = "cancelled".into();
-                    sub.current_action = "Cancelled by user".into();
+                    sub.current_action = "已由你取消".into();
                     sub.can_retry = true;
-                    sub.latest_output = "Cancelled by user".into();
+                    sub.latest_output = "已由你取消".into();
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4374,13 +5044,56 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Cancelled;
-                                *summary = "Cancelled".into();
+                                *summary = "已取消".into();
                             }
                         }
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DecideIncomingTask {
+                thread_id,
+                request_id,
+                accept,
+                remember,
+            } => {
+                let (machine_id, payload) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let task = d
+                        .state
+                        .incoming_tasks
+                        .iter()
+                        .find(|t| t.thread_id == thread_id && t.record["item"] == request_id.as_str())
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    if task.record["status"] != "pending" {
+                        return Err(EngineError::CommandRejected("stale_task".into()));
+                    }
+                    let data = &task.record["data"];
+                    let mut payload = json!({
+                        "op": "task_decide",
+                        "task": data["task"],
+                        "attempt": data["attempt"],
+                        "request": data["request"],
+                        "spawnDigest": data["spawnDigest"],
+                        "decision": if accept { "accept" } else { "decline" },
+                    });
+                    // The target never remembers a decision about a task with its own permission profile.
+                    if let Some(profile) = data.get("profile") {
+                        payload["profile"] = profile.clone();
+                    } else if remember {
+                        payload["remember"] = json!(true);
+                    }
+                    (task.machine_id.clone(), payload)
+                };
+                // Not kept for a retry: the user decides about the request as it is now.
+                let (_, result) = self
+                    .send_live_command_and_await_ack_opts(&machine_id, &payload, false)
+                    .await?;
+                Ok(ActionOutcome::IncomingTaskDecided {
+                    remember_skipped: result.get("rememberSkipped") == Some(&json!(true)),
                 })
             }
 
@@ -4450,12 +5163,12 @@ impl ClientEngine {
                     sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
-                    sub.current_action = format!("Retrying attempt #{}", sub.attempt);
+                    sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
                     sub.blocking_reason = None;
                     sub.error_detail = None;
                     sub.can_retry = false;
                     sub.latest_output =
-                        format!("Retrying attempt #{} on {}", sub.attempt, sub.machine_name);
+                        format!("正在“{}”上进行第 {} 次尝试", sub.machine_name, sub.attempt);
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4483,25 +5196,35 @@ impl ClientEngine {
                 artifact_id,
                 open_browser,
             } => {
-                let (title, html_bytes, color_scheme) = {
+                let demo = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
-                        return Err(EngineError::ArtifactNotFound(artifact_id));
-                    };
-                    let scheme = match guard.state.theme_mode {
-                        ThemeMode::Dark => "dark",
-                        _ => "light",
-                    };
-                    (title.clone(), bytes.clone(), scheme.to_owned())
+                    if guard.mode == EngineMode::Demo {
+                        let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let scheme = match guard.state.theme_mode {
+                            ThemeMode::Dark => "dark",
+                            _ => "light",
+                        };
+                        Some((title.clone(), bytes.clone(), scheme.to_owned()))
+                    } else {
+                        None
+                    }
                 };
 
-                let session = self.inner.artifact_host.start_inline_html(
-                    artifact_id.clone(),
-                    Some(title),
-                    &html_bytes,
-                    None,
-                    Some(color_scheme),
-                )?;
+                let session = match demo {
+                    Some((title, html_bytes, color_scheme)) => {
+                        self.inner.artifact_host.start_inline_html(
+                            artifact_id.clone(),
+                            Some(title),
+                            &html_bytes,
+                            None,
+                            Some(color_scheme),
+                        )?
+                    }
+                    // Live: only content that matched the signed record is ever served.
+                    None => self.open_live_artifact(&thread_id, &artifact_id).await?,
+                };
 
                 if open_browser {
                     open_in_system_browser(&session.shell_url)?;
@@ -4527,6 +5250,73 @@ impl ClientEngine {
                 })?;
 
                 Ok(ActionOutcome::ArtifactOpened(session))
+            }
+
+            ClientAction::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => {
+                let unsupported = || {
+                    artifact_error(
+                        "unsupported",
+                        "this kind of artifact has no inline preview; open it in the browser",
+                    )
+                };
+                let inline = |kind: ArtifactKind| {
+                    matches!(
+                        kind,
+                        ArtifactKind::Html | ArtifactKind::Markdown | ArtifactKind::Text
+                    )
+                };
+                // Demo artifacts are answered from the built-in blobs; Live ones only after the
+                // kind is known to be previewable, so a site archive is never downloaded for this.
+                let demo = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.mode == EngineMode::Demo {
+                        let Some((_, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let shown = guard.thread_details.get(&thread_id).and_then(|detail| {
+                            detail.timeline.iter().find_map(|it| match it {
+                                TimelineItemView::ArtifactCard {
+                                    artifact_id: aid,
+                                    artifact_kind,
+                                    version,
+                                    ..
+                                } if aid == &artifact_id => Some((*artifact_kind, *version)),
+                                _ => None,
+                            })
+                        });
+                        let (kind, version) = shown.unwrap_or((ArtifactKind::Html, 1));
+                        Some((kind, version, Arc::new(bytes.clone())))
+                    } else if !inline(verified_artifact_in(&guard, &thread_id, &artifact_id)?.kind)
+                    {
+                        return Err(unsupported());
+                    } else {
+                        None
+                    }
+                };
+                let (kind, version, bytes) = match demo {
+                    Some(found) => found,
+                    None => {
+                        let (meta, bytes) =
+                            self.load_live_artifact(&thread_id, &artifact_id).await?;
+                        (meta.kind, meta.version, bytes)
+                    }
+                };
+                // Lossy, like the web client: an artifact with a stray byte still previews.
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                let (html, text) = match kind {
+                    ArtifactKind::Html => (Some(content), None),
+                    ArtifactKind::Markdown | ArtifactKind::Text => (None, Some(content)),
+                    _ => return Err(unsupported()),
+                };
+                Ok(ActionOutcome::ArtifactPreview {
+                    artifact_id,
+                    version,
+                    html,
+                    text,
+                })
             }
 
             ClientAction::SetRuntimeEnabled {
@@ -5077,8 +5867,10 @@ impl ClientEngine {
                 d.state = world.state;
                 d.thread_details = world.thread_details;
                 d.artifact_blobs = world.artifact_blobs;
+                clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)
-            }),
+            })
+            .inspect(|_| self.stop_retired_artifact_sessions()),
 
             ClientAction::DismissToast { toast_id } => self.mutate(|d| {
                 d.state.toasts.retain(|t| t.id != toast_id);
@@ -5889,6 +6681,7 @@ impl ClientEngine {
             d.machine_sign_pks.clear();
             d.machine_box_pks.clear();
             d.verified_thread_headers.clear();
+            d.secret_wire.clear();
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
@@ -5916,6 +6709,7 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.thread_details.clear();
             d.artifact_blobs.clear();
+            clear_live_artifacts(d);
             let _ = power::set_keep_awake(false);
             d.state.auth_state = AuthState::SignedOut;
             d.state.connection_state = ConnectionState::Disconnected;
@@ -5927,10 +6721,17 @@ impl ClientEngine {
             d.state.selected_thread_id = None;
             d.state.active_thread = None;
             d.state.subtasks.clear();
+            d.state.incoming_tasks.clear();
+            d.spawned_texts.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
         })?;
+        // Verified artifact content of the departing account is no longer served or kept.
+        self.stop_retired_artifact_sessions();
+        if let Some(acc) = previous_account.as_deref() {
+            clear_cache_dir(Some(acc));
+        }
 
         // 2. Delete active device keys & staged enrollment while preserving the separate
         // `RecoverySync` slot for direct re-login. Propagate errors so logout never silently
@@ -6624,6 +7425,7 @@ impl ClientEngine {
         Ok(())
     }
 
+    /// Provides a requested secret with the least exposing delivery the request offers.
     pub async fn submit_secret(
         &self,
         thread_id: impl Into<String>,
@@ -6634,6 +7436,20 @@ impl ClientEngine {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
             value,
+            delivery: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decline_secret(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::DeclineSecret {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
         })
         .await?;
         Ok(())
@@ -6807,7 +7623,8 @@ impl ClientEngine {
                 &["blob_put_ticket", "blob_exists"],
                 BLOB_EXCHANGE_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|e| e.into_attachment_error("blob_put"))?;
         if ticket_reply.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
             return Err(attachment_error("rejected", "blob reservation answered for another object"));
         }
@@ -6860,7 +7677,8 @@ impl ClientEngine {
                 &["blob_committed"],
                 BLOB_COMMIT_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|e| e.into_attachment_error("blob_commit"))?;
         if committed.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
             return Err(attachment_error("rejected", "blob commit answered for another object"));
         }
@@ -6868,7 +7686,8 @@ impl ClientEngine {
     }
 
     /// One request/reply exchange with the account relay's blob storage. The reply is matched by
-    /// a fresh `blob:<uuid>` id; a `rejected` reply becomes an `AttachmentUpload` error.
+    /// a fresh `blob:<uuid>` id. The failure is neutral: an upload turns it into an
+    /// `AttachmentUpload` error, an artifact download into an `ArtifactLoad` error.
     async fn blob_exchange(
         &self,
         op: &str,
@@ -6876,29 +7695,26 @@ impl ClientEngine {
         body: Value,
         expected: &[&str],
         timeout: Duration,
-    ) -> Result<Value, EngineError> {
+    ) -> Result<Value, BlobExchangeError> {
         let id = format!("{BLOB_EXCHANGE_ID_PREFIX}{}", Uuid::new_v4());
         let (tx, rx) = oneshot::channel::<Value>();
         let (relay_handle, scoped) = {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             if guard.local_device_revoked {
-                return Err(EngineError::DeviceRevoked(guard.identity.device.clone()));
+                return Err(BlobExchangeError::Revoked(guard.identity.device.clone()));
             }
             // The local daemon socket has no object storage behind it.
             if guard.state.connection_state != ConnectionState::Connected
                 || guard.local_direct_account_id.is_some()
             {
-                return Err(attachment_error(
-                    "offline",
-                    "attachments need a connection to the account relay",
-                ));
+                return Err(BlobExchangeError::Offline);
             }
             let relay_handle = guard
                 .relay_handle
                 .clone()
-                .ok_or_else(|| attachment_error("offline", "not connected to the account relay"))?;
+                .ok_or(BlobExchangeError::Offline)?;
             if guard.pending_blob_exchanges.len() >= MAX_PENDING_BLOB_EXCHANGES {
-                return Err(attachment_error("transfer", "too many uploads in progress"));
+                return Err(BlobExchangeError::Busy);
             }
             guard.pending_blob_exchanges.insert(id.clone(), tx);
             (relay_handle, guard.relay_thread_delete)
@@ -6920,35 +7736,328 @@ impl ClientEngine {
         }
         if relay_handle.send(RelayOutbound::Raw(frame)).await.is_err() {
             forget(&id);
-            return Err(attachment_error("offline", "the relay connection closed"));
+            return Err(BlobExchangeError::Closed);
         }
 
         let reply = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => {
-                return Err(attachment_error("offline", "the relay connection closed"));
-            }
+            Ok(Err(_)) => return Err(BlobExchangeError::Closed),
             Err(_) => {
                 forget(&id);
-                return Err(attachment_error("timeout", format!("no answer to {op}")));
+                return Err(BlobExchangeError::Timeout);
             }
         };
         let kind = reply.get("t").and_then(Value::as_str).unwrap_or_default();
         if kind == "rejected" {
             let code = reply.get("code").and_then(Value::as_str).unwrap_or("rejected");
-            return Err(match code {
-                "quota" => attachment_error("quota", "attachment storage for this account is full"),
-                "storage_unavailable" | "unsupported" | "disabled" => attachment_error(
-                    "storage_unavailable",
-                    "this server has no attachment storage",
-                ),
-                other => attachment_error("rejected", format!("{op} was refused ({other})")),
-            });
+            return Err(BlobExchangeError::Rejected(code.to_owned()));
         }
         if !expected.contains(&kind) {
-            return Err(attachment_error("rejected", format!("unexpected reply to {op}")));
+            return Err(BlobExchangeError::Unexpected);
         }
         Ok(reply)
+    }
+
+    /// Stops the loopback sessions of artifacts that were replaced, deleted or signed out of.
+    fn stop_retired_artifact_sessions(&self) {
+        let retired = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.retired_artifact_sessions)
+        };
+        for id in retired {
+            self.inner.artifact_host.stop(id);
+        }
+    }
+
+    /// Returns the verified plaintext of a Live artifact at its currently verified version,
+    /// downloading it through the account relay unless it is already in memory. Content is only
+    /// ever returned or cached after its ciphertext, length and plaintext hash all matched the
+    /// signed record; if the record moves on while a download is in flight, that download is
+    /// discarded and the new version is fetched instead.
+    async fn load_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<(ActiveArtifact, Arc<Vec<u8>>), EngineError> {
+        let key = (thread_id.to_owned(), artifact_id.to_owned());
+        for _ in 0..MAX_ARTIFACT_LOAD_ATTEMPTS {
+            let (meta, cached) = {
+                let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+                let cached = guard
+                    .live_artifact_content
+                    .iter()
+                    .find(|c| {
+                        c.thread_id == thread_id
+                            && c.artifact == artifact_id
+                            && c.version == meta.version
+                    })
+                    .map(|c| Arc::clone(&c.bytes));
+                (meta, cached)
+            };
+            if let Some(bytes) = cached {
+                return Ok((meta, bytes));
+            }
+            let bytes = Arc::new(self.download_artifact(thread_id, &meta).await?);
+
+            let still_current = {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let still_current = guard.verified_artifacts.get(&key) == Some(&meta);
+                if still_current {
+                    let cache = &mut guard.live_artifact_content;
+                    cache.retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+                    cache.push(LoadedArtifact {
+                        thread_id: thread_id.to_owned(),
+                        artifact: artifact_id.to_owned(),
+                        version: meta.version,
+                        bytes: Arc::clone(&bytes),
+                    });
+                    while cache.len() > MAX_CACHED_ARTIFACTS
+                        || (cache.len() > 1
+                            && cache.iter().map(|c| c.bytes.len()).sum::<usize>()
+                                > MAX_CACHED_ARTIFACT_BYTES)
+                    {
+                        cache.remove(0);
+                    }
+                }
+                still_current
+            };
+            if still_current {
+                return Ok((meta, bytes));
+            }
+        }
+        Err(artifact_error(
+            "transfer",
+            "the artifact kept changing while it was loading",
+        ))
+    }
+
+    /// Fetches one artifact version from the account relay's object storage and authenticates
+    /// it against the signed record: `blob_get` yields a short-lived presigned link, the object
+    /// behind it must be exactly the announced ciphertext, every chunk must open with the file
+    /// key, and the plaintext must have the recorded length and SHA-256.
+    async fn download_artifact(
+        &self,
+        thread_id: &str,
+        meta: &ActiveArtifact,
+    ) -> Result<Vec<u8>, EngineError> {
+        // The user's own object storage needs credentials this client does not hold.
+        if meta.storage_id.is_some() {
+            return Err(artifact_error(
+                "unsupported",
+                "the artifact is kept in the account's own object storage, which this client cannot read",
+            ));
+        }
+        let limit = if meta.kind == ArtifactKind::Site {
+            MAX_ARTIFACT_SITE_ARCHIVE_BYTES
+        } else {
+            MAX_ARTIFACT_FILE_BYTES
+        };
+        let too_large = || artifact_error("too_large", "the artifact exceeds the size limit");
+        let size = usize::try_from(meta.bytes)
+            .ok()
+            .filter(|_| meta.bytes <= limit)
+            .ok_or_else(too_large)?;
+        let ciphertext_len = blob_ciphertext_bytes(size).map_err(|_| too_large())?;
+
+        let reply = self
+            .blob_exchange(
+                "blob_get",
+                thread_id,
+                json!({ "blob": meta.blob }),
+                &["blob_get_url"],
+                BLOB_EXCHANGE_TIMEOUT,
+            )
+            .await
+            .map_err(BlobExchangeError::into_artifact_error)?;
+        if reply.get("blob").and_then(Value::as_str) != Some(meta.blob.as_str()) {
+            return Err(artifact_error("transfer", "the relay answered for another object"));
+        }
+        let expires_at = reply.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+        if expires_at <= now_ms().max(0) as u64 {
+            return Err(artifact_error("transfer", "the download link already expired"));
+        }
+        // The link is a bearer capability on a host the relay chose: it is checked before use and
+        // never logged or repeated in an error. Plain HTTP is only followed to loopback, and only
+        // when the account service itself is a loopback development server.
+        let insecure_loopback = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            normalize_service_endpoints(&guard.state.settings.relay_url)
+                .is_ok_and(|(http_origin, _)| http_origin.starts_with("http://"))
+        };
+        let url = reply
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|raw| validate_blob_download_url(raw, insecure_loopback).ok())
+            .ok_or_else(|| {
+                artifact_error("transfer", "the relay returned an unusable download link")
+            })?;
+
+        let ciphertext = download_presigned_blob(url, ciphertext_len)
+            .await
+            .map_err(|e| match e {
+                BlobDownloadError::NotFound => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                BlobDownloadError::Integrity => {
+                    artifact_error("integrity", "the stored object has an unexpected size")
+                }
+                BlobDownloadError::Transfer => artifact_error("transfer", "the download failed"),
+            })?;
+        let reference = BlobReference {
+            blob: meta.blob.clone(),
+            file_key: meta.file_key.clone(),
+            size,
+            storage_id: None,
+        };
+        let plaintext = open_blob(&reference, &ciphertext, false).map_err(|_| {
+            artifact_error("integrity", "the stored object failed authentication")
+        })?;
+        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
+            return Err(artifact_error(
+                "integrity",
+                "the content does not match the signed record",
+            ));
+        }
+        Ok(plaintext)
+    }
+
+    /// Serves the current verified version of a Live artifact from a loopback session: `html`
+    /// as is, a `site` archive through the tar host, `markdown` / `text` as an escaped plain-text
+    /// page. Opening the same version again reuses its session.
+    async fn open_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<ArtifactSessionInfo, EngineError> {
+        self.stop_retired_artifact_sessions();
+        let host = &self.inner.artifact_host;
+        let (reusable, color_scheme, account) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+            // A session someone stopped through `artifact_host()` is no longer worth keeping.
+            guard
+                .live_artifact_sessions
+                .retain(|s| host.is_active(s.info.id));
+            let reusable = guard
+                .live_artifact_sessions
+                .iter()
+                .find(|s| {
+                    s.thread_id == thread_id
+                        && s.artifact == artifact_id
+                        && s.version == meta.version
+                })
+                .map(|s| s.info.clone());
+            let scheme = match guard.state.theme_mode {
+                ThemeMode::Dark => "dark",
+                _ => "light",
+            };
+            (reusable, scheme.to_owned(), active_account_id(&guard))
+        };
+        if let Some(info) = reusable {
+            let _ = host.update_theme(info.id, String::new(), &color_scheme);
+            return Ok(info);
+        }
+
+        let (meta, bytes) = self.load_live_artifact(thread_id, artifact_id).await?;
+        let start = || -> Result<ArtifactSessionInfo, EngineError> {
+            match meta.kind {
+                ArtifactKind::Html => Ok(host.start_inline_html(
+                    artifact_id,
+                    Some(meta.title.clone()),
+                    &bytes,
+                    None,
+                    Some(color_scheme.clone()),
+                )?),
+                ArtifactKind::Site => {
+                    // The tar host reads from a file: an owner-only one that exists only for
+                    // as long as this session serves it.
+                    let file_path = write_cache_file(
+                        if account.is_empty() { "live" } else { account.as_str() },
+                        artifact_id,
+                        u32::try_from(meta.version).unwrap_or(u32::MAX),
+                        &meta.sha256,
+                        &bytes,
+                    )
+                    .map_err(ArtifactHostError::Io)?;
+                    Ok(host.start_owned_file(ArtifactStartOptions {
+                        file_path,
+                        kind: ArtifactHostKind::Site,
+                        entry: meta.entry.clone(),
+                        artifact_id: artifact_id.to_owned(),
+                        title: Some(meta.title.clone()),
+                        theme_css: None,
+                        color_scheme: Some(color_scheme.clone()),
+                        storage_seed_json: None,
+                    })?)
+                }
+                ArtifactKind::Markdown | ArtifactKind::Text => {
+                    let page = text_artifact_page(&meta.title, &String::from_utf8_lossy(&bytes));
+                    if page.len() as u64 > MAX_ARTIFACT_FILE_BYTES {
+                        return Err(artifact_error(
+                            "too_large",
+                            "the text is too large to show as a page",
+                        ));
+                    }
+                    Ok(host.start_inline_html(
+                        artifact_id,
+                        Some(meta.title.clone()),
+                        &page,
+                        None,
+                        Some(color_scheme.clone()),
+                    )?)
+                }
+                _ => Err(artifact_error(
+                    "unsupported",
+                    "this kind of artifact cannot be opened here",
+                )),
+            }
+        };
+        let info = match start() {
+            // Every slot is taken: give up the oldest Live session and try once more.
+            Err(EngineError::ArtifactHost(ArtifactHostError::TooManySessions)) => {
+                let oldest = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    (!guard.live_artifact_sessions.is_empty())
+                        .then(|| guard.live_artifact_sessions.remove(0).info.id)
+                };
+                match oldest {
+                    Some(id) => {
+                        host.stop(id);
+                        start()?
+                    }
+                    None => return Err(ArtifactHostError::TooManySessions.into()),
+                }
+            }
+            other => other?,
+        };
+
+        // The record may have moved on while the content was being prepared: a session is only
+        // kept for the version that is still the verified one.
+        let current = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let current = guard
+                .verified_artifacts
+                .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+                == Some(&meta);
+            if current {
+                guard.live_artifact_sessions.push(LiveArtifactSession {
+                    thread_id: thread_id.to_owned(),
+                    artifact: artifact_id.to_owned(),
+                    version: meta.version,
+                    info: info.clone(),
+                });
+            }
+            current
+        };
+        if !current {
+            host.stop(info.id);
+            return Err(artifact_error(
+                "transfer",
+                "the artifact changed while it was being opened",
+            ));
+        }
+        Ok(info)
     }
 
     async fn send_live_command_and_await_ack(
@@ -6958,6 +8067,43 @@ impl ClientEngine {
     ) -> Result<(String, Value), EngineError> {
         self.send_live_command_and_await_ack_opts(target_machine_id, payload, true)
             .await
+    }
+
+    async fn set_thread_meta(
+        &self,
+        thread_id: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<ActionOutcome, EngineError> {
+        let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        self.mutate(|d| {
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            if d.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+            }
+            if !d.thread_details.contains_key(thread_id) {
+                return Err(EngineError::ThreadNotFound(thread_id.to_owned()));
+            }
+            apply_and_queue_local_meta_update(
+                d,
+                &self.inner.store,
+                thread_id,
+                field,
+                value,
+                &mut outbound,
+            );
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, thread_id);
+            Ok(())
+        })?;
+        for (relay, action) in outbound {
+            if let OutboundSyncAction::PublishMetaRaw { raw_json } = action {
+                let _ = relay.submit_meta_raw(raw_json).await;
+            }
+        }
+        Ok(ActionOutcome::Ok)
     }
 
     /// Never kept for a later retry: it acts on what the user sees right now.
@@ -7057,14 +8203,7 @@ impl ClientEngine {
                 .relay_handle
                 .clone()
                 .ok_or(EngineError::Relay(RelayError::Closed))?;
-            let box_pk = match guard.device_list.as_ref().filter(|l| l.head().is_some()) {
-                Some(list) => list
-                    .require_active(target_machine_id, Some(DeviceRole::Machine))
-                    .ok()
-                    .map(|info| info.box_pub),
-                None => guard.machine_box_pks.get(target_machine_id).copied(),
-            }
-            .ok_or_else(|| EngineError::MachineNotFound(target_machine_id.to_owned()))?;
+            let box_pk = active_machine_box_key(&guard, target_machine_id)?;
             let checkpoint = guard
                 .device_list
                 .as_ref()
@@ -7132,6 +8271,7 @@ impl ClientEngine {
                 cleanup_failed(&cmd_id);
                 Err(match failure {
                     CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
                     CommandFailure::Unknown => EngineError::DeliveryUnknown,
                 })
             }
@@ -7653,12 +8793,7 @@ impl ClientEngine {
                                         _ if registered => Ok(body),
                                         Some("accepted") => Ok(body),
                                         Some("indeterminate") => Err(CommandFailure::Unknown),
-                                        _ => Err(CommandFailure::Rejected(
-                                            body.get("reason")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("rejected")
-                                                .to_owned(),
-                                        )),
+                                        _ => Err(rejection(&body)),
                                     };
                                     let _ = pending.waiter.send(result);
                                 }
@@ -7876,6 +9011,7 @@ impl ClientEngine {
                 let _ = engine.reconcile_local_machine().await;
             });
         }
+        self.stop_retired_artifact_sessions();
     }
 }
 
@@ -8531,6 +9667,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
+        supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
@@ -8774,6 +9911,7 @@ fn apply_opened_record(
             })
             .or_insert(pos);
     }
+    let refused_artifact = is_refused_artifact_record(d, &env.thread, &body_val);
     apply_verified_record_body(d, &env.thread, &env.author, &body_val);
     recompute_thread_unread_from_meta(d, &env.thread);
 
@@ -8782,7 +9920,9 @@ fn apply_opened_record(
         && let Some(store) = store_guard.as_mut()
     {
         let mut proj = ProjectionBatch::default();
-        if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
+        let listed = d.state.threads.iter().find(|t| t.id == env.thread);
+        let kept = d.thread_details.get(&env.thread).map(|t| &t.summary);
+        if let Some(summary) = listed.or(kept) {
             proj.threads.push(stored_thread_from_summary(summary));
         }
         proj.cursors.push(StoredCursor {
@@ -8802,20 +9942,23 @@ fn apply_opened_record(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        proj.records.push(StoredRecord {
-            thread_id: env.thread.clone(),
-            position: LogPosition {
-                epoch: env.epoch as i64,
-                seq: env.seq as i64,
-            },
-            first_epoch: None,
-            first_seq: None,
-            item_id: body.item.clone(),
-            item: body_val,
-            searchable,
-            seed: false,
-            seed_order: None,
-        });
+        // The chain position always advances. A refused artifact record is not stored.
+        if !refused_artifact {
+            proj.records.push(StoredRecord {
+                thread_id: env.thread.clone(),
+                position: LogPosition {
+                    epoch: env.epoch as i64,
+                    seq: env.seq as i64,
+                },
+                first_epoch: None,
+                first_seq: None,
+                item_id: body.item.clone(),
+                item: body_val,
+                searchable,
+                seed: false,
+                seed_order: None,
+            });
+        }
         let _ = store.apply_projection(proj);
     }
 }
@@ -8863,6 +10006,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
             "createdAt": summary.project.created_at_ms,
+            "continues": summary.project.continues,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -9259,6 +10403,11 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+fn moved_to_of(ms: &MetaState) -> Option<String> {
+    let (value, _) = ms.fields.get("movedTo")?;
+    value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
+}
+
 fn apply_verified_meta_update(
     d: &mut EngineData,
     store_mutex: &Mutex<Option<LocalStore>>,
@@ -9299,6 +10448,11 @@ fn apply_verified_meta_update(
             if let Some(ws) = work_status_opt {
                 detail.summary.work_status = ws;
             }
+        }
+        if let Some(to) = moved_to_of(&ms) {
+            update_thread_summary(d, thread_id, |summary| {
+                summary.project.moved_to = Some(to.clone());
+            });
         }
         if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
             if let Some(p) = pinned_opt {
@@ -10012,6 +11166,11 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(to) = moved_to_of(&ms) {
+                update_thread_summary(d, &tid, |summary| {
+                    summary.project.moved_to = Some(to.clone());
+                });
+            }
             if let Some(detail) = d.thread_details.get_mut(&tid) {
                 detail.summary.pinned = pinned;
                 detail.summary.archived = archived;
@@ -10055,6 +11214,21 @@ fn restore_verified_state_from_store(
     Ok(())
 }
 
+fn rejection(result: &Value) -> CommandFailure {
+    let code = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("rejected")
+        .to_owned();
+    match result.get("to").and_then(Value::as_str) {
+        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
+            code,
+            to: to.to_owned(),
+        },
+        _ => CommandFailure::Rejected(code),
+    }
+}
+
 fn update_thread_summary(
     d: &mut EngineData,
     thread_id: &str,
@@ -10080,14 +11254,95 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     };
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
+    let continues = other_thread("/continues");
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
+    project.continues = continues.or(project.continues.take());
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
     if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
         project.created_at_ms = Some(created);
+    }
+}
+
+/// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
+/// must be an active device with the machine role) or, before a list exists, from the verified
+/// local-direct key map. Commands and secrets for a machine are only ever sealed to this key.
+fn active_machine_box_key(d: &EngineData, machine_id: &str) -> Result<[u8; 32], EngineError> {
+    match d.device_list.as_ref().filter(|l| l.head().is_some()) {
+        Some(list) => list
+            .require_active(machine_id, Some(DeviceRole::Machine))
+            .ok()
+            .map(|info| info.box_pub),
+        None => d.machine_box_pks.get(machine_id).copied(),
+    }
+    .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))
+}
+
+/// A machine keeps the tasks other machines send it in a thread of its own. It is no conversation, so it stays out
+/// of the thread list. Its details stay, for syncing.
+fn is_incoming_tasks_record(kind: &str, data: &Value) -> bool {
+    kind == "task_request"
+        || (kind == "thread" && data.get("purpose").and_then(Value::as_str) == Some("incoming_tasks"))
+}
+
+fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
+    d.state.threads.retain(|t| t.id != thread_id);
+    if d.state.selected_thread_id.as_deref() == Some(thread_id) {
+        sync_active_thread(d, None);
+    }
+}
+
+/// Keeps the newest record of one request. The clients read it, so they check it in one place.
+fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
+    let full_text = body
+        .pointer("/data/attempt")
+        .and_then(Value::as_str)
+        .zip(body.pointer("/data/source").and_then(Value::as_str))
+        .and_then(|(attempt, source)| d.spawned_texts.get(&(source.to_owned(), attempt.to_owned())))
+        .cloned();
+    let view = IncomingTaskView {
+        thread_id: thread_id.to_owned(),
+        machine_id: machine_id.to_owned(),
+        record: body.clone(),
+        full_text,
+    };
+    let slot = d
+        .state
+        .incoming_tasks
+        .iter_mut()
+        .find(|t| t.thread_id == thread_id && t.record["item"] == body["item"]);
+    match slot {
+        Some(slot) => *slot = view,
+        None => d.state.incoming_tasks.push(view),
+    }
+}
+
+/// Remembers the whole text of each subtask a spawn approval lists. The target of a task gets only its beginning.
+fn remember_spawned_texts(d: &mut EngineData, writer_id: &str, data: &Value) {
+    let Some(input) = data.pointer("/action/input") else {
+        return;
+    };
+    let entries = match input.get("tasks").and_then(Value::as_array) {
+        Some(tasks) => tasks.iter().collect(),
+        None => vec![input],
+    };
+    for entry in entries {
+        let (Some(attempt), Some(text)) = (
+            entry.get("attempt").and_then(Value::as_str),
+            entry.get("text").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        for task in &mut d.state.incoming_tasks {
+            if task.record["data"]["source"] == writer_id && task.record["data"]["attempt"] == attempt {
+                task.full_text = Some(text.to_owned());
+            }
+        }
+        d.spawned_texts
+            .insert((writer_id.to_owned(), attempt.to_owned()), text.to_owned());
     }
 }
 
@@ -10164,7 +11419,10 @@ fn apply_verified_record_body(
             updated_at_ms: ts,
             project: ThreadProjectView::default(),
         };
-        d.state.threads.insert(0, summary.clone());
+        let listed = !is_incoming_tasks_record(kind, &data);
+        if listed {
+            d.state.threads.insert(0, summary.clone());
+        }
         d.thread_details.insert(
             thread_id.to_owned(),
             ThreadDetailView {
@@ -10179,9 +11437,12 @@ fn apply_verified_record_body(
                 changed_files: vec![],
             },
         );
-        if d.state.selected_thread_id.is_none() {
+        if listed && d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
+    }
+    if is_incoming_tasks_record(kind, &data) {
+        hide_incoming_tasks_thread(d, thread_id);
     }
 
     if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
@@ -10189,10 +11450,25 @@ fn apply_verified_record_body(
     }
 
     match kind {
+        "task_request" => upsert_incoming_task(d, thread_id, writer_id, body),
         "project_context" => {
             if data.get("rev").and_then(Value::as_u64).is_some() {
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
+                });
+            }
+        }
+        "thread_moved" => {
+            let state = data
+                .get("state")
+                .and_then(|state| serde_json::from_value::<ThreadMoveState>(state.clone()).ok());
+            if let (Some(state), Some(to)) = (state, data.get("to").and_then(Value::as_str)) {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.move_record = Some(ThreadMoveView {
+                        state,
+                        to: to.to_owned(),
+                        at: ts,
+                    });
                 });
             }
         }
@@ -10773,6 +12049,7 @@ fn apply_verified_record_body(
             }
         }
         "approval_request" => {
+            remember_spawned_texts(d, writer_id, &data);
             let request_id = data
                 .get("request")
                 .and_then(Value::as_str)
@@ -11004,6 +12281,52 @@ fn apply_verified_record_body(
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
+                }
+            }
+        }
+        "secret_request" => {
+            // A record without the request id or binding an answer needs gets no card: it could
+            // only ever be shown, never answered.
+            if let Some(rec) = parse_secret_request(body) {
+                d.secret_wire.insert(
+                    (thread_id.to_owned(), rec.request.clone()),
+                    SecretWire {
+                        item_id: rec.item.clone(),
+                        bind: rec.bind.clone(),
+                        offers_use: rec.consumer_host.is_some(),
+                        offers_login: rec.login_runtime.is_some(),
+                    },
+                );
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    let slot = detail.timeline.iter_mut().find(|it| {
+                        it.id() == rec.item
+                            || matches!(it, TimelineItemView::SecretRequest { request_id: rid, .. } if rid == &rec.request)
+                    });
+                    // A cancelled record replaces `reason` with its cancellation code, so the
+                    // card keeps the description it already showed.
+                    let description = rec.reason.unwrap_or_else(|| match slot.as_deref() {
+                        Some(TimelineItemView::SecretRequest { description, .. }) => {
+                            description.clone()
+                        }
+                        _ => String::new(),
+                    });
+                    let view = TimelineItemView::SecretRequest {
+                        id: rec.item,
+                        request_id: rec.request,
+                        env_name: rec.label,
+                        description,
+                        status: rec.status,
+                        url: rec.url,
+                        consumer_host: rec.consumer_host,
+                        login_runtime: rec.login_runtime,
+                        ttl_secs: rec.ttl_secs,
+                        delivered_mode: rec.delivered_mode,
+                        ts_ms: ts,
+                    };
+                    match slot {
+                        Some(slot) => *slot = view,
+                        None => detail.timeline.push(view),
+                    }
                 }
             }
         }
@@ -11269,6 +12592,12 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "artifact" => {
+            // Machine-authored metadata is validated once; a rejected record leaves no card.
+            if let Some(record) = parse_artifact_record(body) {
+                apply_artifact_record(d, thread_id, record);
+            }
+        }
         "notice" | "error" => {
             if kind == "error" {
                 d.active_run_items.remove(thread_id);
@@ -11285,6 +12614,7 @@ fn apply_verified_record_body(
             let text = data
                 .get("body")
                 .or_else(|| data.get("message"))
+                .or_else(|| data.get("text"))
                 .or_else(|| data.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -11298,6 +12628,7 @@ fn apply_verified_record_body(
                 },
                 text,
                 ts_ms: ts,
+                data: Some(data),
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {

@@ -197,6 +197,7 @@ export function TaskList({
   const connectAction = hasMachines ? onOpenMachineSettings : (onOpenConnectMachine ?? onOpenMachineSettings);
 
   const projectOf = (task: WorkTask) =>
+    (task.incoming ? homes?.ofLocation(task.incoming.location) : undefined) ??
     homes?.ofThread(task.subtask?.parentThreadId ?? task.threadId) ?? task.project;
   // Tasks arrive with the ones that need the user first, so projects do too.
   const projects = new Map<string, { key: string; name: string; needsYou: number }>();

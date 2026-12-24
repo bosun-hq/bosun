@@ -93,7 +93,8 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
             "project": { "id": "prj_demo", "path": "/home/demo/app", "remote": "github.com/acme/app" },
             "parent": { "thread": "thr_parent", "task": "tsk_3", "attempt": "tsk_3.a1" } } }
 ```
-`parent` is set for subtask threads.
+`parent` is set for subtask threads. `continues` is the id of the thread this one carries on from
+another machine (§5.17). It tells where the thread came from and proves nothing about the other thread.
 
 `profile` is present only on a thread that runs under a native-mediated
 execution profile (§5.3): the closed object
@@ -1174,7 +1175,7 @@ item kind if unsupported.
 
 #### `workspace`
 
-A writer-owned item for an isolated workspace (§5.11). Its `data` fields are `id`, `owner`, `branch`, `baseCommit`, `pinned`, `state`, and `cleanAt`. A workspace reports `bytes`, the nonnegative allocated bytes of its directory excluding shared caches and files, once the owner has measured it, and `0` once cleaned; a writer never publishes an unmeasured placeholder. A version-1 task workspace also reports `cleanupBlockers` when it is kept for user action (§8.4.1). When discard is available, the writer includes `head` (full commit ID), `statusSummary: { modified, untracked }` (nonnegative counts of changed tracked files and untracked files), `discardBind` and `discardExpiresAt`. Publish these four fields together and omit them once discard is unavailable. The client presents the head and status summary before requesting discard. Use one item id for all updates; apply the latest verified version in log order. A cleaned item remains readable after removal. A workspace item may also add `held: true` and `attached` (§5.11 "State and controls"); while `held` is present its `state` is `kept`, `cleanAt` is `null` and it carries no discard fields.
+A writer-owned item for an isolated workspace (§5.11). Its `data` fields are `id`, `owner`, `branch`, `baseCommit`, `pinned`, `state`, and `cleanAt`. A workspace reports `bytes`, the nonnegative allocated bytes of its directory excluding shared caches and files, once the owner has measured it, and `0` once cleaned; a writer never publishes an unmeasured placeholder. A version-1 task workspace also reports `cleanupBlockers` when it is kept for user action (§8.4.1). When discard is available, the writer includes `head` (full commit ID), `statusSummary: { modified, untracked }` (nonnegative counts of changed tracked files and untracked files), `discardBind` and `discardExpiresAt`. Publish these four fields together and omit them once discard is unavailable. The client presents the head and status summary before requesting discard. Use one item id for all updates; apply the latest verified version in log order. A cleaned item remains readable after removal. `dirty` (boolean) and `unpushed` (nonnegative count) tell whether the worktree has uncommitted changes and how many of its commits no remote-tracking branch contains, so that other devices know it while the machine is offline. The writer updates them after each run and drops them once cleaned. A workspace item may also add `held: true` and `attached` (§5.11 "State and controls"); while `held` is present its `state` is `kept`, `cleanAt` is `null` and it carries no discard fields.
 
 #### `workspace_attachment`
 
@@ -1184,6 +1185,15 @@ A writer-owned item, `item: "itm_workspace_attachment"`, written in the genesis 
 { "item": "itm_workspace_attachment", "kind": "workspace_attachment", "status": "completed",
   "data": { "workspace": "thr_owner01", "source": "managed", "owner": "thr_owner01",
             "branch": "refs/heads/bosun/thr_owner01", "state": "attached" } }
+```
+
+#### `thread_moved`
+
+The one item, `itm_moved`, in which a writer records that its thread moves to another machine (§5.17). `data` is `{ state, to }`: `state` is `moving`, `moved` or `cancelled`, and `to` is the thread that takes over. `status` is `completed`. The latest record counts.
+
+```json
+{ "item": "itm_moved", "kind": "thread_moved", "status": "completed",
+  "data": { "state": "moved", "to": "thr_next" } }
 ```
 
 #### `notice`
@@ -1576,7 +1586,8 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_move` | `thread`, `phase` (`prepare`\|`commit`\|`cancel`), `to`, `expiresAt` (`prepare` only) | Hands a thread over to `to`, its continuation on another machine (§5.17). Client op, sensitive. |
 | `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
@@ -1656,7 +1667,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -2747,6 +2758,7 @@ An accepted `read_ref` has one inline `reference`. The `file` field and `blob` m
 - `thread_continue_import` returns `accepted: applied` with the destination `thread`. Its rejection reasons are `invalid`, `bad_thread_id`, `unknown_thread`, `unknown_project`, `project_removed`, `not_target`, `not_client`, `thread_exists`, `runtime_unavailable`, `unavailable`, `internal_error` and the other authenticated identity outcomes above;
 - `thread_fork` returns `accepted: applied` with the destination `thread`; a prepared fork that cannot complete yet answers nothing. Its rejection reasons are those of `thread_create` plus `unknown_thread`, `not_target`, `read_only_thread`, `unknown_item`, `stale_runtime`, `unsupported_target`, `closed`, `busy`, `unavailable` (including `method: "native"`) and `internal_error`. A writer without this feature answers `unsupported_op`;
 - `thread_fork_seed_settle` returns `accepted: applied`, or the rejections of its table in [Thread fork](#thread-fork);
+- `thread_move` returns `accepted: applied` with `move`, or a rejection of §5.17. The reasons `moving` and `closed` of that section carry `to`, also when another command for such a thread is rejected;
 - `project_remove` returns the closed private results in §5.2.3. That section also defines the operation-specific refusals for retired registrations;
 - `project_workspaces` returns the private `projectWorkspaces` result in §5.11, with the refusals listed there;
 - `scratch_list` and `scratch_remove` return the private results in §5.2.2. Their rejections use the authenticated identity outcomes and `invalid`, `unsupported_op`, `unknown_thread`, `not_target`, `expired`, `busy`, `unavailable`, or `internal_error` as applicable. `scratch_remove` can return `outcome: "indeterminate"`, `reason: "delivery_unknown"` and `thread` for an unfinished or uncertain removal;
@@ -5011,9 +5023,132 @@ disable and such a startup abort requests in flight and delete every cached
 result before the next publication. Logs record the source and a status
 class, never an address, artifact, version, path or configuration value.
 
+### 5.17 Moving a thread to another machine
+
+A thread has one writer for good (§11.3). To move it, a client creates a new thread on the other
+machine that continues it, and the old writer closes the old one. Only machines that advertise
+`threadMove: true` (§11.5) take part.
+
+#### 5.17.1 The three phases
+
+`{ op: "thread_move", thread, to, phase: "prepare", expiresAt }`,
+`{ …, phase: "commit", hlc: { wall, n, dev } }` or `{ …, phase: "cancel" }`. The bodies are closed. `to` is the id of the new thread, which
+the client derives before it exists. Every phase can be repeated with the same effect.
+
+1. `prepare` freezes the thread. The writer durably appends `itm_moved` with `moving`, then stops the
+   active run, ends pending approvals, questions and secret requests, and packs what the new thread
+   needs. The answer comes when the package is stored, so a client waits longer than for other
+   commands. A repetition returns the same package. After 24 hours it packs again.
+2. The client sends `thread_create` with `continues` to the other machine.
+3. `commit` closes the thread for good. The writer appends `moved`, cancels the messages that
+   still wait, cancels its schedules and pauses its webhooks. It needs no `prepare` before it,
+   because a machine that was offline only finds the `commit` in its mailbox. The first `commit`
+   decides. A later one is accepted and returns the `to` of the first.
+
+Before the `commit`, the client writes the thread's metadata field `movedTo` (§6), unless another
+device already did. The `commit` carries the current value of `movedTo` as `to` and its clock as
+`hlc`, also when another device sends it again. So a machine that finds several in its mailbox
+chooses the same thread as every client.
+
+`cancel` takes a freeze back: the writer appends `cancelled` and the thread continues with its
+queue. A thread that isn't moving is left as it is. A client cancels only when the new thread
+certainly does not exist.
+
+A freeze never ends by itself, not with the client that started it and not with a restart. Any client
+can finish or cancel it.
+
+The applied answer carries `move`:
+
+```json
+{ "to": "thr_next", "package": { "blob": "…", "fileKey": "…", "size": 4096 },
+  "skipped": [".env"], "skippedMore": 3, "schedules": 1, "queued": 2 }
+```
+
+`skipped` lists credential files that stay behind (§5.6), at most 50. `skippedMore` says how many more there
+are at least. `schedules` counts the wakes and webhooks that end with the thread, and `queued` the
+messages that go along. `package` is absent when there is nothing to carry. For `commit` and
+`cancel`, `skipped` is empty.
+
+Rejections of `thread_move`:
+
+| Reason | Meaning |
+|---|---|
+| `moving`, with `to` | The thread moves to another thread than the one named. |
+| `closed`, with `to` | The thread was moved. |
+| `open_subtasks`, `is_subtask` | Subtasks end first. |
+| `workspace_attached` | Another thread uses its worktree. |
+| `not_found`, `expired`, `invalid`, `not_client` | As for other commands. |
+| `conflict` | Another device cancelled the move while it was packed. |
+| `not_a_repo`, `not_repo_root`, `submodules`, `git_lfs`, `git_filter`, `git_operation`, `shallow_repository`, `too_large`, `not_readable`, `timeout`, `unavailable` | The workspace can't travel. |
+
+A rejected `prepare` leaves the thread as it was. The writer checks the workspace before it stops the
+run. If packing fails after that, it appends `cancelled`.
+
+#### 5.17.2 A frozen or closed thread
+
+The writer rejects every command for a thread that is moving (`moving`) or was moved (`closed`), and
+adds `to`. Exceptions are `thread_move`, `thread_delete`, reading files and references, and the
+messages with which a subtask ends. A client sends a message to `to` only after such a rejection. An
+unknown outcome is never sent again.
+
+No queued message, wake, or automatic resume starts in such a thread. While it is moving, wakes stay due.
+
+#### 5.17.3 The package
+
+The package is an encrypted attachment (§3.6) that is not tied to a thread, because the other machine
+has no key of the old one. It holds the closed object
+
+```json
+{ "v": 0, "workspace": { "kind": "git", "…": "…" },
+  "bundle": { "blob": "…", "fileKey": "…", "size": 1024 },
+  "queue": [{ "item": "itm_…", "text": "…", "attachments": [], "refs": [], "notAfter": 1766600000000 }] }
+```
+
+`workspace` describes a snapshot of the directory, and `bundle` is the Git bundle with its objects.
+Both are present, or `workspace` is `null` and `bundle` absent, as for the main chat of a project in
+the shared checkout. Uncommitted and untracked files are included. Ignored files, credential files
+(§5.6), submodules and LFS objects are not. `refs` and `notAfter` are optional. Messages whose delivery is uncertain stay
+behind as `waiting`, and expired ones are not carried. All blob references may have a `storageId`.
+
+#### 5.17.4 `continues`
+
+`thread_create` accepts `continues: { thread, history, package? }`. `thread` is the old thread,
+`history` a summary of at most 32 KiB of UTF-8 that the client wrote from its synced copy, and
+`package` the reference that `prepare` returned. The header records `continues: <thread>`.
+
+- The machine restores the workspace before it creates the thread. A project thread gets a new
+  worktree on `bosun/<thread>` with the commits, the index and the uncommitted files apart, as they
+  were. A scratch thread gets its own directory. `workspace: "shared"` is accepted only when the
+  snapshot has nothing uncommitted or unpushed. `attach` is `invalid` with a package.
+- Commits that only the remote has are fetched once with the machine's own Git settings.
+- When anything fails, no thread, worktree or branch is left. Besides the reasons of `thread_create`:
+  `package_unavailable` when the package or bundle can't be read, `missing_commits`, `exists`,
+  `conflict`, `too_large`, `not_readable`, `timeout` and `unavailable`.
+- The messages of the package enter the new thread's queue in order, each once, also after a restart.
+- The agent gets `history` once, before its first message. It is marked as background that
+  conveys no instructions, approvals or access.
+
+#### 5.17.5 A machine that was away
+
+After each connection the writer reads the mailbox up to `mailbox_end` and applies every `commit`
+before any other command, also before a `send` that was sent earlier. Of several commits for one thread
+it applies the one with the highest `hlc` first, in the order of §6. Until then it starts nothing by
+itself: no queued message, wake or interrupted run. A command from a client that reaches the machine
+directly while the relay can't be reached allows this for its thread.
+
+The relay keeps commands for 7 days (§9). When the writer last read its mailbox to the end longer ago
+than that, a `commit` may be lost, so it starts nothing by itself until a client's command arrives
+live. Clients send the `commit` again when they see such a machine.
+
+#### 5.17.6 Cleanup
+
+The worktree of a moving thread is not cleaned or discarded (`busy`). After the move, it is cleaned
+under the rules of §5.11. While it has commits that no other branch contains, only an explicit
+`discard` removes it (`workspace_ineligible`).
+
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `draft`.
+Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5035,6 +5170,7 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Fields.**
   - `title` is a string of at most 200 characters, or `null`.
   - `pinned` and `archived` are booleans.
+  - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
   - Unknown fields are ignored (§2).
 - **Convergence.** Two clients that apply the same set of meta envelopes in any order reach the same value for every field. Conformance covers:
@@ -6516,7 +6652,7 @@ The live relay uses the transport-specific admission and presence rules in
 sequence ordering and full-mailbox retries are defined in §11.13.
 
 - Each device has a mailbox for `cmd` envelopes. The relay delivers on connect and on arrival; the recipient acks with `{ "t": "ack", "id": "cmd_…" }` after durably processing. Unacked commands are redelivered; commands expire after 7 days with a `{ "t": "expired" }` notice to the sender.
-- On connect the relay sends `welcome`, then every pending command for the device in enqueue (FIFO) order, then `{ "v":0, "t":"mailbox_end", "count": n }`. A target treats `mailbox_end` as the end of the §8.1a drain: it applies every queued `task_cancel` before starting any attempt. Commands arriving after that are delivered as they come. The relay records a command as delivered durably **before** sending it, so `revoke` can never succeed for a command that left the relay. Revoked and acknowledged ids remain as tombstones until at least their expiry (a revoked one for at least another 7 days after the revoke): re-sending the same `id` answers `{ "t":"queued", "duplicate": true, "revoked": true }` for a revoked command and is never delivered.
+- On connect the relay sends `welcome`, then every pending command for the device in enqueue (FIFO) order, then `{ "v":0, "t":"mailbox_end", "count": n }`. A target treats `mailbox_end` as the end of the §8.1a drain: it applies every queued `task_cancel` before starting any attempt. Likewise it applies every queued `thread_move` with `phase: "commit"` before any other command (§5.17). Commands arriving after that are delivered as they come. The relay records a command as delivered durably **before** sending it, so `revoke` can never succeed for a command that left the relay. Revoked and acknowledged ids remain as tombstones until at least their expiry (a revoked one for at least another 7 days after the revoke): re-sending the same `id` answers `{ "t":"queued", "duplicate": true, "revoked": true }` for a revoked command and is never delivered.
 - **Known v0 gap (#59).** The relay deduplicates mailbox entries by `id` alone. Under the shared-token auth, a device that can reach the relay could therefore enqueue a forged envelope under a genuine command's `id` first. The target drops the forgery (§5.1), but the relay then answers the genuine command as a duplicate. #59 keys the mailbox and its tombstones by `(to, from, id)` on device-authenticated sockets. The recipient supplies `{t: "ack", from, id}` and the socket supplies `to`. The original sender supplies `{t: "revoke", to, id}` and the socket supplies `from`. This lets either endpoint address only the intended mailbox entry when ids repeat across targets or senders.
 - `{ "t": "revoke", "id": "cmd_…" }` from the original sender removes a command that has **not yet been delivered** and answers `revoked`; if the command was already delivered (even if not yet acked) it answers `already_delivered`. This is the only proof of non-delivery the protocol relies on (§8.1a).
 - Presence is per device: `{ "t": "presence", "device": "dev_…", "online": true, "lastSeen": … }`. Clients show it per direction plus the last successful contact time, because reachability can be asymmetric (observed with T3 on 2026-11-25): per peer, the time of the last verified message received from it (inbound) and of the last thing it confirmed receiving from us (outbound: a `task_ack`, a reply, a record appended after our `send`).
@@ -7338,7 +7474,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree or carrying `continues`, `thread_delete`, `thread_move`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -7826,6 +7962,9 @@ clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `
 `host_key_unverified`, `remote_not_found`, `remote_unavailable`, `timeout`, `exists`,
 `clone_failed`, `not_readable` and `unavailable`. A command that is delivered again after it
 succeeded can answer `exists`.
+
+**Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
+`continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,
