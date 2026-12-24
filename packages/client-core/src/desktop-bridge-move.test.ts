@@ -8,7 +8,7 @@ let bridge: DesktopBridgeDataSource;
 afterEach(() => bridge.close());
 
 /** The desktop app's side: it keeps threads, and answers actions with a new snapshot. */
-function open(options: { online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined } = {}) {
+function open(options: { online?: boolean; refuse?: (action: Record<string, any>) => { code: string; to?: string } | undefined; sendTakes?: Promise<unknown> } = {}) {
   const actions: Record<string, any>[] = [];
   const runtimes = [{ id: "claude", displayName: "Claude Code", installed: true, enabled: true, loggedIn: true, healthy: true, models: [] }];
   const machine = (id: string, online: boolean) =>
@@ -53,6 +53,7 @@ function open(options: { online?: boolean; refuse?: (action: Record<string, any>
         const parsed = JSON.parse(init.body);
         const action = parsed.action ?? parsed;
         actions.push(action);
+        if (action.kind === "sendMessage") await options.sendTakes;
         const refusal = options.refuse?.(action);
         return Response.json(refusal ? { ok: false, error: refusal.code, ...refusal } : { ok: true, outcome: act(action), snapshot: snapshot() });
       }) as never,
@@ -133,4 +134,20 @@ test("a thread list is read once for each snapshot, however many rows ask", asyn
   threads[0]!.title = "新名称";
   await bridge.markThreadRead!(OLD);
   expect(bridge.threads().find(t => t.id === OLD)!.title).toBe("新名称");
+});
+
+test("a message to a machine that is known to be offline shows as waiting without the time limit of an answer", async () => {
+  let end = (_: unknown) => {};
+  let refusal: { code: string } | undefined = { code: "delivery_unknown" };
+  open({ online: false, sendTakes: new Promise(resolve => (end = resolve)), refuse: a => (a.kind === "sendMessage" ? refusal : undefined) });
+  await bridge.sendMessage(OLD, "晚点看");
+  expect(bridge.waitingMessages(OLD)).toMatchObject([{ text: "晚点看" }]);
+  end(null);
+  await Bun.sleep(20);
+  expect(bridge.waitingMessages(OLD)).toMatchObject([{ text: "晚点看" }]);
+  expect(bridge.waitingMessages(OLD)[0]!.failed).toBeUndefined();
+  // This device refuses at once, so nothing waits.
+  refusal = { code: "device_revoked" };
+  await expect(bridge.sendMessage(OLD, "再来")).rejects.toMatchObject({ code: "device_revoked" });
+  expect(bridge.waitingMessages(OLD)).toHaveLength(1);
 });

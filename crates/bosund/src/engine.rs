@@ -1263,6 +1263,8 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) workspace: Option<String>,
     pub(crate) base: Option<String>,
     pub(crate) profile: Option<String>,
+    #[serde(default)]
+    pub(crate) context: Option<crate::project_context::ProjectContext>,
     pub(crate) text: String,
     pub(crate) child_key: ChildThreadKeyMaterial,
     pub(crate) spawn_digest: String,
@@ -5142,7 +5144,14 @@ impl EngineTurnDispatcher {
             results.join_waiting();
             let results = Arc::new(results);
             let stream_results = Arc::clone(&results);
+            let native_session = adapter.native_session_id().await;
+            let mut project_context = crate::project_context::for_turn(
+                &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
+            );
+            let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+            let stream_compacted = Arc::clone(&compacted);
             let stream_shared = Arc::clone(&self.shared);
             let stream_tid = thread_id.to_owned();
             let stream_run = run_id.clone();
@@ -6167,6 +6176,7 @@ impl EngineTurnDispatcher {
                             }
                         }
                         TurnEvent::CompactionCompleted => {
+                            stream_compacted.store(true, std::sync::atomic::Ordering::SeqCst);
                             if !has_thread_key {
                                 continue;
                             }
@@ -6784,10 +6794,10 @@ impl EngineTurnDispatcher {
                 && self.shared.events.get_thread(thread_id).is_ok_and(|row| row.is_some_and(|row| row.native_session_id.is_some()));
             let (header, prompt) =
                 if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
-            let turn_request = |context: Option<&String>| TurnRequest {
+            let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), context, header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -6799,7 +6809,7 @@ impl EngineTurnDispatcher {
                 Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
             } else {
                 adapter
-                    .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
                     .await
             };
             // The provider refused before the turn ran, so sending it again can't repeat work.
@@ -6809,6 +6819,9 @@ impl EngineTurnDispatcher {
                 if handoff.is_none() {
                     handoff = recovered_context();
                 }
+                // The new session has none of the project's context.
+                project_context =
+                    crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);
                 res = match adapter.start_or_resume(session_config(None)).await {
                     Ok(_) => {
                         emit_session_restarted(&self.shared, thread_id, &run_id, reason);
@@ -6818,7 +6831,7 @@ impl EngineTurnDispatcher {
                             );
                         }
                         adapter
-                            .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
                             .await
                     }
                     Err(err) => Err(err),
@@ -6859,6 +6872,15 @@ impl EngineTurnDispatcher {
                 results.release();
                 return DispatchOutcome::RetryLater("daemon_shutdown".into());
             }
+
+            crate::project_context::after_turn(
+                &self.shared,
+                thread_id,
+                project_context.as_ref(),
+                res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref()),
+                res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error,
+                compacted.load(std::sync::atomic::Ordering::SeqCst),
+            );
 
             match res {
                 Ok(turn) => {
@@ -10558,6 +10580,7 @@ fn build_discovery_inventory_with_extras(
         "workspaceAttach": true,
         "scratchThreads": true,
         "projectChat": true,
+        "projectContext": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -11140,6 +11163,10 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+#[path = "project_context_tests.rs"]
+mod project_context_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     #[cfg(unix)]
     mod s3_deletes;
@@ -11276,7 +11303,7 @@ pub(crate) mod tests {
         ]
     }
 
-    async fn start_test_daemon(tmp: &Path) -> RunningDaemon {
+    pub(super) async fn start_test_daemon(tmp: &Path) -> RunningDaemon {
         let paths = BosunPaths::new(tmp.join("home"));
         let opts = DaemonRunOptions {
             local_socket_dir_override: Some(tmp.join("run")),
@@ -12293,6 +12320,7 @@ pub(crate) mod tests {
             "workspaceAttach",
             "scratchThreads",
             "projectChat",
+            "projectContext",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -16617,7 +16645,7 @@ done
         (status, body)
     }
 
-    async fn post_task_mcp(port: u16, auth_header: &str, payload: &Value) -> (u16, Value) {
+    pub(super) async fn post_task_mcp(port: u16, auth_header: &str, payload: &Value) -> (u16, Value) {
         let body = serde_json::to_string(payload).unwrap();
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -19959,10 +19987,23 @@ done
                 "project": parent_proj.id,
                 "runtime": "codex",
                 "mode": "approval_required",
+                "role": "project",
+                "title": "cleanup-demo",
             }),
         );
         let create_reply = wait_client_reply(&parent_id, "cmd_xm_create_parent").await;
         assert_eq!(create_reply["outcome"], "accepted", "create={create_reply}");
+        send_signed_cmd(
+            &client,
+            &parent_id,
+            "cmd_xm_context",
+            json!({
+                "op": "project_context_set", "thread": parent_tid, "rev": 0,
+                "goal": "XM-GOAL", "rules": "", "decisions": [],
+            }),
+        );
+        let context_reply = wait_client_reply(&parent_id, "cmd_xm_context").await;
+        assert_eq!(context_reply["rev"], 1, "context={context_reply}");
 
         // 6. Start active parent turn on loopback `TaskMcpServer` and spawn remote `hostname` task.
         let mcp = parent_daemon
@@ -20301,6 +20342,12 @@ done
         assert!(child_records.iter().any(|record| record.kind == "assistant_message"
             && record.data["text"] == "demo-Mac-mini.local"),
             "client must receive the Mini child's transcript, not only the parent receipt");
+        // The project's context went along with the task: before the agent's input, not as its text.
+        assert!(target_seen_prompts.lock().unwrap()[0].contains("XM-GOAL"));
+        assert!(child_records.iter().any(|record| record.kind == "project_context"
+            && record.data["goal"] == "XM-GOAL"));
+        assert!(!child_records.iter().any(|record| record.kind == "user_message"
+            && record.data["text"].as_str().unwrap().contains("XM-GOAL")));
 
         // Verify settled `task_request` card on target and parent task card + receipt on parent.
         let inbox_recs_after1 = read_decrypted_thread_records(&inbox_tid, &target_id);
@@ -24179,6 +24226,7 @@ done
             workspace: None,
             base: None,
             profile: None,
+            context: None,
             text: "remote work".into(),
             child_key: ChildThreadKeyMaterial {
                 thread: "thr_in".into(), nonce: "n".into(), key_id: "k1".into(), secret: [7; 32],

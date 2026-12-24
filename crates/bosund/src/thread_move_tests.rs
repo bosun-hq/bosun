@@ -1143,3 +1143,19 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     daemon.shutdown().await;
     server.abort();
 }
+
+#[test]
+fn only_a_threads_own_commits_count_as_its_work() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    git(dir, &["init", "-q"]);
+    put(dir, "file", "one\n");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "first"]);
+    let base = git(dir, &["rev-parse", "HEAD"]);
+    assert_eq!(workspace_work(dir, Some(&base)), Some((false, 0)));
+    put(dir, "file", "two\n");
+    assert_eq!(workspace_work(dir, Some(&base)), Some((true, 0)));
+    git(dir, &["commit", "-qam", "second"]);
+    assert_eq!(workspace_work(dir, Some(&base)), Some((false, 1)));
+}

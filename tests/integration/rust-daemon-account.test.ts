@@ -367,7 +367,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon after a device was removed from the
       await client.waitFor(thread, reply("ok: again"), "reply after a restart", 15_000);
       expect(client.items(thread).filter(body => body.kind === "snapshot")).toHaveLength(1);
       const added = await daemon.addClient();
-      await until(() => added.keyrings.has(thread), 5000, "keys for a new device");
+      await until(() => added.keyrings.get(thread)?.has("k1") === true && added.keyrings.get(thread)!.has("k2"), 5000, "keys for a new device");
       added.sub(thread);
       await added.waitFor(thread, reply("ok: again"), "the whole history", 5000);
       expect(added.bodies(thread)).toEqual(client.bodies(thread));

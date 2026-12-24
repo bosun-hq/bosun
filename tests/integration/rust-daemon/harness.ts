@@ -9,7 +9,7 @@ import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/t
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
 export const hasRustDaemon = existsSync(RUST_BOSUND);
 
-export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; decision?: string; child?: number }
+export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number }
 
 const alive = (pid: number) => {
   try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); } catch { return false; }

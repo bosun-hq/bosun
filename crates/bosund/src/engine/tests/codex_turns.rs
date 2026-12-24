@@ -343,7 +343,7 @@ async fn a_turn_records_its_usage_files_questions_and_subagents() {
           item completed '{"type":"fileChange","id":"f","status":"completed","changes":[{"path":"a","kind":{"type":"add"},"diff":"x"}]}'
           item completed '{"type":"collabAgentToolCall","id":"c","tool":"spawnAgent","status":"completed","senderThreadId":"native","receiverThreadIds":["kid"],"prompt":"Look"}'
           printf '{"method":"item/completed","params":{"threadId":"kid","turnId":"k","item":{"type":"agentMessage","id":"km","text":"KID"}}}\n'
-          item completed '{"type":"agentMessage","id":"m","text":"Done","questions":[{"title":"Next?","options":["Yes"]}]}'
+          item completed '{"type":"agentMessage","id":"m","text":"Done","questions":[{"title":"Next?","options":["Yes"]},{"title":"When?"}]}'
           note thread/compacted '"x":1'
           note thread/tokenUsage/updated '"tokenUsage":{"total":{"inputTokens":9,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":1},"last":{"inputTokens":9,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":1},"modelContextWindow":100}'
           finish completed;;"#).await;
@@ -355,6 +355,10 @@ async fn a_turn_records_its_usage_files_questions_and_subagents() {
     assert_eq!(files.iter().map(|r| r.data["changes"].as_array().unwrap().len()).collect::<Vec<_>>(), [0, 1, 1]);
     let question = f.of_kind("question").pop().unwrap();
     assert_eq!((question.status.as_str(), &question.data["delivery"]), ("completed", &json!("follow_up")));
+    // One message answers both, so they are one card.
+    let asked = question.data["questions"].as_array().unwrap();
+    assert_eq!(asked.iter().map(|q| &q["prompt"]).collect::<Vec<_>>(), ["Next?", "When?"]);
+    assert_ne!(asked[0]["id"], asked[1]["id"]);
     let cards = f.of_kind("subagent");
     assert_eq!(cards.last().unwrap().data["result"], "KID");
     assert!(cards.iter().all(|c| c.item == "codex:child:kid" && c.data["title"] == "Look"));

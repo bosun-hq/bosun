@@ -258,6 +258,9 @@ describe("a live main chat", () => {
         answer.md += "，还有";
       });
       expect(list.scrollTop).toBe(100);
+      fireEvent.click(screen.getByTestId("to-newest"));
+      expect(list.scrollTop).toBe(1600);
+      expect(screen.queryByTestId("to-newest")).not.toBeInTheDocument();
     } finally {
       scrollHeight.mockRestore();
     }

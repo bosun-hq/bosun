@@ -83,6 +83,7 @@ use crate::state::{
 };
 
 mod ended_threads;
+mod follow_ups;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -4208,7 +4209,7 @@ impl ClientEngine {
                         return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
                     let follow_up = follow_up
-                        .then(|| answers.as_ref().map(|answers| follow_up_reply(questions, answers)));
+                        .then(|| answers.as_ref().map(|answers| follow_ups::reply(questions, answers)));
                     (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers, follow_up)
                 };
                 // Nothing waits for this one. The answer is an ordinary message.
@@ -12264,7 +12265,7 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
-                settle_follow_ups(&mut detail.timeline);
+                follow_ups::settle(&mut detail.timeline);
             }
         }
         "secret_request" => {
@@ -12362,7 +12363,7 @@ fn apply_verified_record_body(
                     } else {
                         detail.timeline.push(view);
                     }
-                    settle_follow_ups(&mut detail.timeline);
+                    follow_ups::settle(&mut detail.timeline);
                     detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                     detail.summary.preview = text.chars().take(90).collect();
                 }
@@ -12678,42 +12679,6 @@ fn format_reset_in_label(reset_at_ms: i64, now: i64) -> String {
         format!("{days}d {rem_hours}h 后重置")
     } else {
         format!("{days}d 后重置")
-    }
-}
-
-/// The message that answers a follow-up question, as in `followUpReply` of the TypeScript client.
-fn follow_up_reply(questions: &[Value], answers: &BTreeMap<String, QuestionAnswer>) -> String {
-    let replies: Vec<(&str, String)> = questions
-        .iter()
-        .filter_map(|q| {
-            let answer = answers.get(q.get("id")?.as_str()?)?;
-            let other = answer.other.as_deref().map(str::trim).filter(|s| !s.is_empty());
-            let reply = answer.selected.iter().map(String::as_str).chain(other).collect::<Vec<_>>();
-            (!reply.is_empty()).then(|| (q["prompt"].as_str().unwrap_or_default(), reply.join("，")))
-        })
-        .collect();
-    match (questions.len(), replies.as_slice()) {
-        (1, [(_, reply)]) => reply.clone(),
-        _ => replies.iter().map(|(prompt, reply)| format!("{prompt}\n{reply}")).collect::<Vec<_>>().join("\n\n"),
-    }
-}
-
-/// A follow-up question is open until the person's next message. The outcome of a subtask is no such message.
-fn settle_follow_ups(timeline: &mut [TimelineItemView]) {
-    let mut replied = false;
-    for item in timeline.iter_mut().rev() {
-        match item {
-            TimelineItemView::UserMessage { id, .. } => {
-                replied |= !id.starts_with("itm_task_result_");
-            }
-            TimelineItemView::QuestionCard {
-                follow_up: true,
-                skipped: false,
-                answered,
-                ..
-            } => *answered = replied,
-            _ => {}
-        }
     }
 }
 

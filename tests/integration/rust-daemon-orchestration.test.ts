@@ -390,6 +390,18 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     };
     const job = (text: string, extra: Record<string, unknown> = {}) => ({ target: machine, project, runtime: "codex", text, ...extra });
 
+    test("the target shows all of a long task before its user decides", async () => {
+      await start({});
+      const text = "很长的任务，".repeat(100) + "最后一步";
+      await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
+      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
+      await source.decide(parent, ask);
+      const { attempt } = await spawned(source);
+      const { data } = await target.incoming(attempt);
+      expect(data.text).toBe(text);
+      expect(text.startsWith(data.textPreview as string) && data.textPreview !== text).toBe(true);
+    }, 60_000);
+
     test("both users are asked, and the child runs on the other machine", async () => {
       await start({});
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));

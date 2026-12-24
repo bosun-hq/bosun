@@ -488,6 +488,19 @@ fn send_remote(
         wire.insert("returns".into(), schema.clone());
     }
 
+    // An older daemon does not know the field.
+    let knows_context = shared
+        .peer_inventories
+        .lock()
+        .unwrap()
+        .get(&e.target)
+        .is_some_and(|peer| peer.inventory["projectContext"] == true);
+    if let Some(context) =
+        crate::project_context::for_remote_task(shared, &d.parent_thread).filter(|_| knows_context)
+    {
+        wire.insert("context".into(), json!(context));
+    }
+
     // One command id per attempt: a target that already has the spawn ignores a repeat.
     let cmd_id = format!("cmd_task_spawn_{}", e.attempt_id);
     let record = orch

@@ -135,7 +135,7 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
             "thread_create" | "thread_fork" | "thread_fork_seed_settle" | "thread_delete" | "thread_settings"
                 | "thread_runtime_switch" | "send" | "queue_edit" | "approve" | "answer" | "interrupt"
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
-                | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move"
+                | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move" | "project_context_set"
         );
     let keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
     (in_lane && !keys.is_empty()).then_some(keys)

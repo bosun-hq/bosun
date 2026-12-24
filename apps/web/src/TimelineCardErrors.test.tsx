@@ -72,6 +72,30 @@ describe("Refused card actions", () => {
     ]);
   });
 
+  it("sends a follow-up question's option with one click, or a written answer", () => {
+    const question: QuestionItem = {
+      kind: "question",
+      id: "q_follow",
+      machine: "Workstation",
+      runtime: "Codex",
+      followUp: true,
+      questions: [{ id: "c", header: "", prompt: "用哪种颜色？", multiSelect: false, allowOther: true, options: [{ label: "蓝" }] }],
+      state: "waiting",
+      ts: 1,
+    };
+    const onAnswer = vi.fn().mockResolvedValue(undefined);
+    const { rerender } = render(<QuestionCard item={question} onAnswer={onAnswer} />);
+    expect(screen.getByText("用哪种颜色？")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "跳过" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "提交回答" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "蓝" }));
+    expect(onAnswer).toHaveBeenLastCalledWith("q_follow", { c: { selected: ["蓝"], other: null } });
+    rerender(<QuestionCard key="again" item={question} onAnswer={onAnswer} />);
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "绿" } });
+    fireEvent.click(screen.getByRole("button", { name: "提交回答" }));
+    expect(onAnswer).toHaveBeenLastCalledWith("q_follow", { c: { selected: [], other: "绿" } });
+  });
+
   it("shows why declining a secret was refused", async () => {
     render(
       <SecretCard

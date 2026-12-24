@@ -47,6 +47,7 @@ use crate::thread_ops::{
 };
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
 use crate::recall::{recall_tool_catalog, RECALL_TOOLS};
+use crate::project_context::{self, PROJECT_TOOLS};
 use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 use crate::task_schema::ResultSchema;
 use crate::task_queue::{self, AttemptChange, Delegation};
@@ -75,7 +76,11 @@ pub const PROJECT_CHAT_GUIDANCE: &str = "\
 This is the project's main chat, where the user follows the whole project.\n\
 Hand each separate piece of work to a subtask with spawn_task or spawn_tasks, and tell the user in one line what you handed over.\n\
 Answer short questions directly.\n\
-When a subtask finishes, post its result here in a few sentences.\n";
+When a subtask finishes, post its result here in a few sentences.\n\
+Each subtask is a Thread of this project. A Thread is one goal and ends with finish_thread.\n\
+Before you hand work over, call list_threads. For the same goal, continue the existing Thread: use send_to_task while it runs and retry_task with the new text once it has ended. If the entry has no task, the user opened it, so ask the user to continue there. For a new goal, open a new Thread.\n\
+Say in that line which Thread you continued or opened.\n\
+Use record_decision for a decision that every later Thread has to know.\n";
 
 pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "list_targets",
@@ -102,7 +107,7 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
 const RESULT_TOOL: &str = "submit_task_result";
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
-    BOSUN_TASK_TOOLS.contains(&name) || name == RESULT_TOOL
+    BOSUN_TASK_TOOLS.contains(&name) || PROJECT_TOOLS.contains(&name) || name == RESULT_TOOL
 }
 
 pub fn is_bosun_readonly_tool(name: &str) -> bool {
@@ -115,6 +120,8 @@ pub fn is_bosun_readonly_tool(name: &str) -> bool {
         | "request_secret" | "secret_fetch"
         | "bosun_thread_read" | "bosun_search" | "bosun_thread_list"
     )
+    // These only write Bosun's own records, and a repeated call changes nothing.
+    || PROJECT_TOOLS.contains(&name)
 }
 
 #[derive(Debug, Clone)]
@@ -257,7 +264,7 @@ impl TaskMcpServer {
             guidance: if project_chat {
                 format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}")
             } else {
-                ORCHESTRATION_GUIDANCE.to_owned()
+                format!("{ORCHESTRATION_GUIDANCE}{}", project_context::thread_guidance(&self.shared, thread_id))
             },
             is_child,
         }
@@ -859,6 +866,9 @@ pub(crate) fn mcp_err(code: &str, message: Option<&str>) -> Value {
 /// The tools as this thread sees them: a child that owes a structured result can submit it.
 fn thread_tool_catalog(server: &TaskMcpServer, thread_id: &str) -> Value {
     let mut catalog = build_tool_catalog();
+    if let Value::Array(ref mut tools) = catalog {
+        tools.extend(project_context::tool_catalog(&server.shared, thread_id));
+    }
     let contract = server
         .refresh_slot(thread_id)
         .and_then(|slot| slot.active_turn)
@@ -1172,6 +1182,13 @@ async fn execute_bosun_tool(
             };
             (reply, None)
         }
+        _ if PROJECT_TOOLS.contains(&tool_name) => (
+            match project_context::call_tool(&server.shared, thread_id, &caller.run_id, tool_name, &args) {
+                Ok(reply) => mcp_ok(reply),
+                Err((code, message)) => mcp_err(code, Some(message)),
+            },
+            None,
+        ),
         _ => (mcp_err("unknown_tool", None), None),
     };
 
