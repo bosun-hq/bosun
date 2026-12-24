@@ -118,7 +118,7 @@ fn is_copied(state: &ThreadRuntimeState) -> bool {
 impl EngineShared {
     /// Gives the account of `session` its copies. Runs at the start of every session with the account
     /// relay, before the uplink: the keys of new copies wait among the unconfirmed grants.
-    pub(crate) fn attach_account_copies(self: &Arc<Self>, session: &EngineSession, local_account: &str) {
+    pub(crate) fn attach_account_copies(&self, session: &EngineSession, local_account: &str) {
         if session.account == local_account || session.list.head().is_none() {
             return;
         }
@@ -129,18 +129,22 @@ impl EngineShared {
         for thread in &local {
             engine_dispatch::name_from_history(self, thread);
         }
-        let originals: Vec<String> = {
-            let threads = self.threads.lock().unwrap();
-            let mut attached = self.account_copies.attached.lock().unwrap();
-            if attached.as_ref().is_none_or(|a| a.account != session.account) {
-                *attached = Some(Attached { account: session.account.clone(), ..Attached::default() });
-            }
-            let attached = attached.as_mut().unwrap();
-            for (id, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
-                self.add_account_copy(attached, id);
-            }
-            attached.copies.keys().cloned().collect()
-        };
+        let threads = self.threads.lock().unwrap();
+        let mut attached = self.account_copies.attached.lock().unwrap();
+        if attached.as_ref().is_none_or(|a| a.account != session.account) {
+            *attached = Some(Attached { account: session.account.clone(), ..Attached::default() });
+        }
+        let attached = attached.as_mut().unwrap();
+        for (id, _) in threads.iter().filter(|(_, state)| is_copied(state)) {
+            self.add_account_copy(attached, id);
+        }
+    }
+
+    /// Copies what was written since the last session. The copies have their current keys by now.
+    pub(crate) fn continue_account_copies(self: &Arc<Self>) {
+        let attached = self.account_copies.attached.lock().unwrap();
+        let originals: Vec<String> = attached.iter().flat_map(|attached| attached.copies.keys().cloned()).collect();
+        drop(attached);
         let shared = Arc::clone(self);
         tokio::task::spawn_blocking(move || {
             for original in originals {

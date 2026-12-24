@@ -686,6 +686,40 @@ describe.skipIf(!hasRustDaemon)("Rust daemon after a device was removed from the
       expect([...client.alerts, ...added.alerts]).toEqual([]);
     }, 60_000);
   }
+
+  for (const kind of ["thread of the account", "copy of a local thread"] as const) {
+    test(`a daemon that was off writes nothing more to a ${kind} with the old key`, async () => {
+      const copied = kind === "copy of a local thread";
+      daemon = await Daemon.create({ paired: !copied });
+      const { client } = daemon.fx;
+      daemon.start();
+      const local = copied ? await daemon.openLocal() : undefined;
+      const original = await daemon.createThread(local ?? client);
+      if (copied) await daemon.pair();
+      const thread = copied ? await accountCopy(client, original) : original;
+      const removed = await daemon.addClient();
+      await until(() => removed.keyrings.has(thread), 5000, "key for the second device");
+      await daemon.send(client, thread, "shared");
+      await client.waitFor(thread, reply("ok: shared"), "first reply", 15_000);
+      await daemon.send(client, thread, "WAIT");
+      await until(() => daemon.prompts().length === 2, 10_000, "turn");
+      const run = () => client.items(thread).findLast(body => body.kind === "run")!;
+      await until(() => run().status === "running", 5000, "run");
+      await daemon.stop("SIGKILL");
+      const withOldKey = () => events(daemon, db => db.query<{ n: number }, [string]>(
+        "SELECT count(*) AS n FROM records WHERE thread_id = ? AND epoch = 0").get(thread)!.n);
+      const before = withOldKey();
+      await daemon.removeClient(removed);
+
+      daemon.start();
+      await until(() => run().status !== "running", 15_000, "end of the run");
+      expect(withOldKey()).toBe(before);
+      await daemon.send(client, thread, "later");
+      await client.waitFor(thread, reply("ok: later"), "reply", 15_000);
+      expect(client.items(thread).filter(body => body.kind === "snapshot")).toHaveLength(1);
+      expect(client.alerts).toEqual([]);
+    }, 60_000);
+  }
 });
 
 /** The account's copy of a thread that was made on the machine. */

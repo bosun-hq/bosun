@@ -8225,6 +8225,7 @@ async fn run_in_process_engine(
                 *shared.remote_relay_tx.lock().unwrap() = None;
                 shared.uplink_pause();
                 shared.detach_account_copies();
+                shared.thread_keys.forget_loading();
                 *shared.account_list.lock().unwrap() = None;
                 *shared.remote_relay_url.lock().unwrap() = None;
                 *shared.remote_live_relay_url.lock().unwrap() = None;
@@ -8356,6 +8357,7 @@ async fn run_in_process_engine(
                         match msg_type {
                             "welcome" => {
                                 shared.uplink_pause();
+                                shared.thread_keys.start_loading();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
                                 remote_sync = RemoteSyncState::default();
                                 crate::thread_move::mailbox_pending(&shared, &rs.account);
@@ -8386,6 +8388,9 @@ async fn run_in_process_engine(
                                     // Stays out of sync: nothing is sent or run until the relay has the list again.
                                 } else {
                                     remote_sync.devs_done = true;
+                                    if shared.thread_keys.has_loaded() {
+                                        shared.sync_thread_keys(rs);
+                                    }
                                     let _ = broker.store_account_device_list(&rs.account, rs.list.entries());
                                     rs.sync_orchestrator_peers(&shared);
                                     shared.direct_lan.update_device_list(&rs.list);
@@ -8413,6 +8418,10 @@ async fn run_in_process_engine(
                                     // until the final grant page has been applied.
                                     shared.attach_account_copies(rs, &session.account);
                                     shared.sync_thread_keys(rs);
+                                    shared.continue_account_copies();
+                                    for thread in shared.thread_keys.finish_loading() {
+                                        settle_opened_thread(&shared, &thread);
+                                    }
                                     // Unconfirmed grants go first: they hold keys of threads whose
                                     // records are still waiting here.
                                     for raw in shared.pending_grants() {
@@ -9420,8 +9429,13 @@ fn apply_opened_grant(
                 );
             }
         }
-        let relay_aligned = if route == DirectRouteTarget::Local
-            && hydrated_new_thread
+        if route == DirectRouteTarget::Remote {
+            if (hydrated_new_thread || joined_account) && !shared.thread_keys.defer(&opened.scope) {
+                settle_opened_thread(shared, &opened.scope);
+            }
+            return;
+        }
+        let relay_aligned = if hydrated_new_thread
             && shared.relay_tx.lock().unwrap().is_some()
         {
             match shared.local_broker.lock().unwrap().clone() {
@@ -9443,8 +9457,7 @@ fn apply_opened_grant(
                 None => true,
             }
         } else {
-            // The uplink sends an account thread's records in order whenever the relay can take them.
-            route == DirectRouteTarget::Remote
+            false
         };
         if let Some((tid, branch, base_commit)) = backfill_workspace {
             if relay_aligned {
@@ -9470,7 +9483,7 @@ fn apply_opened_grant(
                 }
             }
         }
-        if (hydrated_new_thread || joined_account) && relay_aligned {
+        if relay_aligned {
             let reconciled =
                 shared.reconcile_orphaned_thread_items(&opened.scope, "daemon_restarted", true);
             if reconciled > 0 {
@@ -9483,17 +9496,26 @@ fn apply_opened_grant(
             shared.seed_after_restart(&opened.scope);
             resume_thread_tasks(shared, &opened.scope);
         }
-        if route == DirectRouteTarget::Remote && (hydrated_new_thread || joined_account) {
-            shared.uplink_start_thread(&opened.scope);
-        }
         // While the local session is still starting, `run_in_process_engine` first replays records the
         // local relay missed. A turn writing at the same time would break the thread's record chain.
-        if hydrated_new_thread
-            && (route == DirectRouteTarget::Remote || shared.relay_tx.lock().unwrap().is_some())
-        {
+        if hydrated_new_thread && shared.relay_tx.lock().unwrap().is_some() {
             wake_pending_queue(shared, &opened.scope);
         }
     }
+}
+
+/// Catches an account thread up after the daemon or the account started: what was running has ended,
+/// and what waited goes on. The uplink sends its records in order whenever the relay can take them.
+fn settle_opened_thread(shared: &EngineShared, thread: &str) {
+    backfill_missing_workspace_record(shared, thread);
+    let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
+    if reconciled > 0 {
+        info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");
+    }
+    shared.seed_after_restart(thread);
+    resume_thread_tasks(shared, thread);
+    shared.uplink_start_thread(thread);
+    wake_pending_queue(shared, thread);
 }
 
 pub(crate) fn wake_pending_queue(shared: &EngineShared, thread_id: &str) {
@@ -24309,7 +24331,7 @@ done
 
     impl StrictRelay {
         fn head(&self) -> Value {
-            self.log.last().map_or(Value::Null, |(rec, hash)| json!({ "epoch": 0, "seq": rec["seq"], "hash": hash }))
+            self.log.last().map_or(Value::Null, |(rec, hash)| json!({ "epoch": rec["epoch"], "seq": rec["seq"], "hash": hash }))
         }
 
         fn receive(&mut self, raw: &str) -> Option<Value> {
@@ -24323,7 +24345,9 @@ done
                     let env: RecordEnvelope = serde_json::from_value(msg.clone()).unwrap();
                     let at = |t: &str| json!({ "v": 0, "t": t, "thread": env.thread, "epoch": env.epoch, "seq": env.seq });
                     let prev = self.log.last().map_or(b64u(&genesis_hash()), |(_, hash)| hash.clone());
-                    if env.seq == self.log.len() as u64 + 1 && env.prev == prev {
+                    let last = self.log.last().map_or((0, 0), |(rec, _)| (rec["epoch"].as_u64().unwrap(), rec["seq"].as_u64().unwrap()));
+                    let follows = [(last.0, last.1 + 1), (last.0 + 1, 1)].contains(&(env.epoch, env.seq));
+                    if follows && env.prev == prev {
                         let sig = from_b64u_fixed::<64>(&env.sig).unwrap();
                         let hash = crate::crypto::record_hash(
                             &env.header(),
@@ -24358,7 +24382,7 @@ done
         fn assert_holds(&self, daemon: &RunningDaemon, thread: &str) {
             let local: Vec<String> = daemon
                 .events
-                .read_records(thread, 0, 0, 1000)
+                .records_after(thread, (0, 0), 1000)
                 .unwrap()
                 .into_iter()
                 .map(|r| r.record_hash)
@@ -24449,12 +24473,30 @@ done
         assert_eq!(relay.log.len(), 51);
         relay.assert_holds(&daemon, &thread);
 
+        // So are those from before a new key. They keep the old one.
+        daemon.shared.uplink_pause();
+        daemon.shared.emit_thread_record(&thread, &note(46)).unwrap();
+        daemon.shared.emit_thread_record(&thread, &note(47)).unwrap();
+        {
+            let mut threads = daemon.shared.threads.lock().unwrap();
+            let key = crate::thread_grants::ThreadKey { id: "k2".into(), secret: [7; 32] };
+            daemon.shared.start_epoch(&thread, threads.get_mut(&thread).unwrap(), key).unwrap();
+        }
+        daemon.shared.emit_thread_record(&thread, &note(48)).unwrap();
+        daemon.events.clear_outbox(&thread).unwrap();
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 55);
+        relay.assert_holds(&daemon, &thread);
+        let keys: Vec<_> = relay.log[50..].iter().map(|(rec, _)| rec["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["k1", "k1", "k1", "k2", "k2"]);
+
         // A relay with a different history gets nothing more.
         relay.log.last_mut().unwrap().1 = b64u(&[9u8; 32]);
         daemon.shared.emit_thread_record(&thread, &note(50)).unwrap();
         daemon.shared.emit_thread_record(&thread, &note(51)).unwrap();
         relay.settle(&daemon.shared, &mut wire);
-        assert_eq!(relay.log.len(), 51);
+        assert_eq!(relay.log.len(), 55);
         assert_eq!(daemon.events.outbox_after(&thread, (0, 0), 10).unwrap().len(), 2);
         daemon.shutdown().await;
     }
