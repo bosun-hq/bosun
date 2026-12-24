@@ -490,6 +490,8 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
 }
 
 /// Writes verified plaintext artifact bytes into an owner-only (`0600`) private cache file.
+/// Every call gets its own file: the session serving it removes the file when it stops, which must
+/// not take away the file another session of the same content is about to open.
 pub fn write_cache_file(
     account: &str,
     artifact_id: &str,
@@ -508,8 +510,9 @@ pub fn write_cache_file(
     let dir = root.join(acc);
     ensure_private_dir(&dir)?;
 
-    let file_path = dir.join(format!("{art}-v{version}-{sha}.bin"));
-    let tmp_path = dir.join(format!("{art}-v{version}-{}.tmp", random_hex_128()));
+    let unique = random_hex_128();
+    let file_path = dir.join(format!("{art}-v{version}-{sha}-{unique}.bin"));
+    let tmp_path = dir.join(format!("{art}-v{version}-{unique}.tmp"));
 
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);

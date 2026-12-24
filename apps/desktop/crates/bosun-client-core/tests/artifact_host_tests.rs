@@ -172,3 +172,21 @@ fn browser_url_validation_allows_only_loopback_127_and_https() {
         );
     }
 }
+
+#[test]
+fn an_artifact_can_be_opened_while_another_page_of_it_closes() {
+    let html = b"<!doctype html><html><head></head><body>Shared</body></html>";
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                let host = ArtifactHost::new();
+                for _ in 0..50 {
+                    let page = host
+                        .start_inline_html("art_shared", None, html, None, None)
+                        .expect("closing another page must not remove this page's file");
+                    host.stop(page.id);
+                }
+            });
+        }
+    });
+}
