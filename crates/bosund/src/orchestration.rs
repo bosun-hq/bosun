@@ -33,6 +33,8 @@ use crate::protocol::{
     TaskSpawnRequest, TaskState,
 };
 use crate::queue::{QueueEngine, QueueError};
+use crate::store::StoreError;
+use crate::task_store::{TaskStore, PLAN, TASK};
 
 /// Maximum Unicode scalar characters retained in `TaskRecord::now`.
 pub const MAX_NOW_CHARS: usize = 200;
@@ -68,6 +70,8 @@ pub enum OrchestrationError {
     Queue(#[from] QueueError),
     #[error("crypto error: {0}")]
     Crypto(#[from] CryptoError),
+    #[error("task store error: {0}")]
+    Store(#[from] StoreError),
 }
 
 // ---------------------------------------------------------------------------
@@ -402,11 +406,26 @@ pub struct SubtaskRecord {
 /// Alias for `SubtaskRecord` used throughout Manager <-> Helper coordination.
 pub type TaskRecord = SubtaskRecord;
 
-#[derive(Debug, Clone)]
-struct TaskMeta {
-    project: String,
-    title: String,
-    prompt: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct TaskMeta {
+    pub(crate) project: String,
+    pub(crate) title: String,
+    pub(crate) prompt: String,
+}
+
+/// Everything the orchestrator keeps about one task, as stored in `tasks.sqlite`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct StoredTask {
+    pub(crate) record: SubtaskRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) meta: Option<TaskMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) not_after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prior_phase: Option<TaskPhase>,
+    #[serde(default)]
+    pub(crate) questions: Vec<BlockingQuestion>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -765,6 +784,7 @@ pub struct Orchestrator {
     plans: Mutex<HashMap<String, SharedPlan>>,
     seq: AtomicU64,
     queue: Option<Arc<QueueEngine>>,
+    store: Option<Arc<TaskStore>>,
 }
 
 impl Orchestrator {
@@ -789,7 +809,124 @@ impl Orchestrator {
             plans: Mutex::new(HashMap::new()),
             seq: AtomicU64::new(1),
             queue,
+            store: None,
         }
+    }
+
+    /// Attaches the durable store and restores everything it holds. Later changes are saved even if
+    /// restoring fails.
+    pub fn attach_store(&mut self, store: Arc<TaskStore>) -> Result<(), OrchestrationError> {
+        self.store = Some(Arc::clone(&store));
+        {
+            let tasks = self.tasks.get_mut().unwrap();
+            let meta = self.task_meta.get_mut().unwrap();
+            let not_after = self.task_not_after.get_mut().unwrap();
+            let prior = self.prior_phases.get_mut().unwrap();
+            let questions = self.questions.get_mut().unwrap();
+            for (id, stored) in store.load::<StoredTask>(TASK)? {
+                if let Some(m) = stored.meta {
+                    meta.insert(id.clone(), m);
+                }
+                if let Some(exp) = stored.not_after {
+                    not_after.insert(id.clone(), exp);
+                }
+                if let Some(phase) = stored.prior_phase {
+                    prior.insert(id.clone(), phase);
+                }
+                questions.extend(stored.questions.into_iter().map(|q| (q.id.clone(), q)));
+                tasks.insert(id, stored.record);
+            }
+        }
+        self.plans.get_mut().unwrap().extend(store.load::<SharedPlan>(PLAN)?);
+        Ok(())
+    }
+
+    /// Writes the current state of `task_id`. It snapshots under the `tasks` lock, so concurrent
+    /// writers of one task always leave the newest state on disk.
+    fn persist_task(&self, task_id: &str) -> Result<(), OrchestrationError> {
+        let Some(ref store) = self.store else {
+            return Ok(());
+        };
+        let tasks = self.tasks.lock().unwrap();
+        let Some(record) = tasks.get(task_id).cloned() else {
+            return Ok(());
+        };
+        let stored = StoredTask {
+            record,
+            meta: self.task_meta.lock().unwrap().get(task_id).cloned(),
+            not_after: self.task_not_after.lock().unwrap().get(task_id).copied(),
+            prior_phase: self.prior_phases.lock().unwrap().get(task_id).copied(),
+            questions: self
+                .questions
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|q| q.task_id == task_id)
+                .cloned()
+                .collect(),
+        };
+        store.put(TASK, task_id, &stored)?;
+        Ok(())
+    }
+
+    /// Saves a change that is already visible in memory. The task keeps running on a write error,
+    /// and its next change saves the whole state again.
+    fn save_task(&self, task_id: &str) {
+        if let Err(err) = self.persist_task(task_id) {
+            tracing::error!(task = %task_id, error = %err, "failed to persist task state");
+        }
+    }
+
+    /// A new task that cannot be saved is refused, because a restart would silently drop it.
+    fn persist_new_task(&self, task_id: &str) -> Result<(), OrchestrationError> {
+        self.persist_task(task_id).inspect_err(|_| {
+            self.tasks.lock().unwrap().remove(task_id);
+            self.task_meta.lock().unwrap().remove(task_id);
+            self.task_not_after.lock().unwrap().remove(task_id);
+        })
+    }
+
+    /// Settles tasks of this machine whose turn did not survive a daemon restart.
+    ///
+    /// The queue keeps an interrupted turn and runs it again, so a task with pending work stays
+    /// live. Without any, an admitted task never started (`NotStarted`) and a running one waits for
+    /// a follow-up or retry (`Stalled`). Returns the changed tasks.
+    pub(crate) fn settle_after_restart(&self, has_pending_turn: impl Fn(&str) -> bool) -> Vec<TaskRecord> {
+        let ts = Utc::now().timestamp_millis();
+        let mut changed = Vec::new();
+        for rec in self.tasks.lock().unwrap().values_mut() {
+            if rec.target_machine != self.local_identity.device {
+                continue;
+            }
+            let next = match (rec.state, has_pending_turn(&rec.child_thread)) {
+                (TaskState::WaitingApproval, true) => TaskState::Running,
+                (TaskState::Accepted, false) => TaskState::NotStarted,
+                (TaskState::Running | TaskState::WaitingApproval, false) => TaskState::Stalled,
+                _ => continue,
+            };
+            rec.state = next;
+            match next {
+                TaskState::NotStarted => {
+                    rec.phase = TaskPhase::Failed;
+                    rec.reason = Some("daemon_restarted".to_owned());
+                    rec.now = Some("Bosun restarted before the task started".to_owned());
+                }
+                TaskState::Stalled => {
+                    rec.now = Some("Interrupted by a Bosun restart".to_owned());
+                }
+                _ if rec.phase == TaskPhase::Blocked => {
+                    let prior = self.prior_phases.lock().unwrap().remove(&rec.task_id);
+                    rec.phase = prior.filter(|p| p.is_active()).unwrap_or(TaskPhase::Building);
+                }
+                _ => {}
+            }
+            rec.updated_at = ts;
+            changed.push(rec.clone());
+        }
+        for rec in &changed {
+            self.save_task(&rec.task_id);
+        }
+        changed
     }
 
     fn next_seq(&self) -> u64 {
@@ -956,6 +1093,7 @@ impl Orchestrator {
                 prompt: req.prompt,
             },
         );
+        self.persist_new_task(&record.task_id)?;
         Ok(record)
     }
 
@@ -1007,6 +1145,7 @@ impl Orchestrator {
                 prompt: req.prompt,
             },
         );
+        self.persist_new_task(&record.task_id)?;
         Ok(record)
     }
 
@@ -1107,7 +1246,10 @@ impl Orchestrator {
         }
         rec.updated_at = Utc::now().timestamp_millis();
         let transitioned_to_ended = !was_ended && rec.state.is_ended();
-        Ok((rec.clone(), changed || transitioned_to_ended))
+        let updated = rec.clone();
+        drop(map);
+        self.save_task(task_id);
+        Ok((updated, changed || transitioned_to_ended))
     }
 
     /// Evaluates spawn admission policy for `req` without mutating orchestrator state.
@@ -1257,6 +1399,7 @@ impl Orchestrator {
                 prompt: req.prompt.clone(),
             },
         );
+        self.persist_new_task(&record.task_id)?;
 
         // If auto-accepted on this machine and queue is attached, enqueue initial prompt immediately!
         if state == TaskState::Accepted && req.target_machine == self.local_identity.device {
@@ -1312,6 +1455,7 @@ impl Orchestrator {
             let is_local = rec.target_machine == self.local_identity.device;
             (rec.clone(), is_local)
         };
+        self.save_task(task_id);
         if should_clear_queue {
             if let Some(ref queue) = self.queue {
                 let _ = queue.clear(&record.child_thread)?;
@@ -1359,6 +1503,7 @@ impl Orchestrator {
                 .map(|m| m.prompt.clone());
             (rec.clone(), saved_prompt)
         };
+        self.save_task(task_id);
         if record.target_machine == self.local_identity.device {
             if let Some(ref queue) = self.queue {
                 let mut payload = json!({
@@ -1456,7 +1601,11 @@ impl Orchestrator {
         for q in open_qs {
             questions.insert(q.id.clone(), q);
         }
-        tasks.insert(record.task_id.clone(), record);
+        let task_id = record.task_id.clone();
+        tasks.insert(task_id.clone(), record);
+        drop(questions);
+        drop(tasks);
+        self.save_task(&task_id);
     }
 
     pub fn transition_task(
@@ -1510,7 +1659,10 @@ impl Orchestrator {
             _ => {}
         }
         rec.updated_at = Utc::now().timestamp_millis();
-        Ok(rec.clone())
+        let updated = rec.clone();
+        drop(map);
+        self.save_task(task_id);
+        Ok(updated)
     }
 
     pub fn task_project(&self, task_id: &str) -> Option<String> {
@@ -1583,7 +1735,10 @@ impl Orchestrator {
         }
 
         rec.updated_at = ts;
-        Ok(rec.clone())
+        let updated = rec.clone();
+        drop(map);
+        self.save_task(task_id);
+        Ok(updated)
     }
 
     /// Raises a blocking question on a Helper task: marks `phase = TaskPhase::Blocked`, updates
@@ -1653,7 +1808,10 @@ impl Orchestrator {
             .unwrap()
             .insert(question.id.clone(), question.clone());
 
-        Ok((rec.clone(), question))
+        let updated = rec.clone();
+        drop(map);
+        self.save_task(task_id);
+        Ok((updated, question))
     }
 
     /// Resolves a Helper's blocking question by Lead or human: marks the question answered,
@@ -1744,6 +1902,7 @@ impl Orchestrator {
             (rec.clone(), answered_q)
         };
 
+        self.save_task(task_id);
         // Enqueue wakeup outside all locks so queue I/O never stalls orchestrator state.
         if let Some(ref queue) = self.queue {
             let wakeup_text = format!(
@@ -1849,7 +2008,12 @@ impl Orchestrator {
             rec.now = normalize_now(&format!("Resumed after answer from {responder}"));
         }
         rec.updated_at = ts;
-        Ok((rec.clone(), answered_q))
+        let updated = rec.clone();
+        drop(questions);
+        drop(prior);
+        drop(map);
+        self.save_task(task_id);
+        Ok((updated, answered_q))
     }
 
     /// Aggregates all currently unanswered blocking questions across active tasks,
@@ -1919,6 +2083,7 @@ impl Orchestrator {
             (rec.clone(), is_local)
         };
 
+        self.save_task(task_id);
         if should_clear_queue {
             if let Some(ref queue) = self.queue {
                 let _ = queue.clear(&record.child_thread)?;
@@ -1965,6 +2130,7 @@ impl Orchestrator {
             rec.clone()
         };
 
+        self.save_task(task_id);
         if let (Some(queue), Some(text)) = (&self.queue, clean_prompt) {
             let _ = queue.enqueue(
                 &record.child_thread,
@@ -2124,6 +2290,7 @@ impl Orchestrator {
             (rec.clone(), saved_prompt)
         };
 
+        self.save_task(task_id);
         if record.state == TaskState::Accepted
             && record.target_machine == self.local_identity.device
         {
@@ -2151,6 +2318,7 @@ impl Orchestrator {
     /// Records an inbound sibling `PeerMessage` into bounded `peer_history` (last 64 messages)
     /// for the addressed task (and the sender task if also tracked locally).
     pub fn record_inbound_peer_message(&self, msg: PeerMessage) {
+        let (to_task, from_task) = (msg.to_task.clone(), msg.from_task.clone());
         let mut map = self.tasks.lock().unwrap();
         if let Some(to_rec) = map.get_mut(&msg.to_task) {
             append_bounded_peer_message(&mut to_rec.peer_history, msg.clone());
@@ -2160,6 +2328,11 @@ impl Orchestrator {
             if let Some(from_rec) = map.get_mut(&msg.from_task) {
                 append_bounded_peer_message(&mut from_rec.peer_history, msg);
             }
+        }
+        drop(map);
+        self.save_task(&to_task);
+        if from_task != to_task {
+            self.save_task(&from_task);
         }
     }
 
@@ -2246,6 +2419,9 @@ impl Orchestrator {
             updated_at: ts,
             updated_by: author,
         };
+        if let Some(ref store) = self.store {
+            store.put(PLAN, parent, &plan)?;
+        }
         plans.insert(parent.to_owned(), plan.clone());
         Ok(plan)
     }

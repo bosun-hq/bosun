@@ -268,6 +268,10 @@ impl QueueEngine {
         }
     }
 
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutdown.load(Ordering::SeqCst)
+    }
+
     fn pump(&self, thread_id: &str) -> Arc<ThreadPump> {
         self.pumps.lock().unwrap().entry(thread_id.to_owned())
             .or_insert_with(|| Arc::new(ThreadPump::new()))

@@ -2098,7 +2098,8 @@ pub fn make_upgrade_account_handler(ctx: Arc<UpgradeContext>) -> UpgradeAccountH
 // ---------------------------------------------------------------------------
 
 /// Transport target for `device_direct` routing and failover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DirectRouteTarget {
     Local,
     Remote,
