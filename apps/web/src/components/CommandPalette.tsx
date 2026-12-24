@@ -313,6 +313,7 @@ export interface CommandPaletteProps {
   isMobile?: boolean;
   onClose: () => void;
   onSelectThread: (threadId: ThreadId, itemId?: string) => void;
+  onSelectArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onNewThread: () => void;
   onNextAttention?: () => void;
   onOpenMachines?: () => void;
@@ -348,6 +349,7 @@ export function CommandPalette({
   isMobile = false,
   onClose,
   onSelectThread,
+  onSelectArtifact,
   onNewThread,
   onNextAttention,
   onOpenMachines,
@@ -1151,12 +1153,13 @@ export function CommandPalette({
       } else if (entry.kind === "message") {
         onSelectThread(entry.hit.threadId, entry.hit.itemId);
       } else if (entry.kind === "artifact") {
-        onSelectThread(entry.hit.threadId, entry.hit.itemId);
+        if (onSelectArtifact) onSelectArtifact(entry.hit.threadId, entry.hit.itemId);
+        else onSelectThread(entry.hit.threadId, entry.hit.itemId);
       } else {
         runCommand(entry.command.id);
       }
     },
-    [closePalette, onSelectThread, runCommand],
+    [closePalette, onSelectThread, onSelectArtifact, runCommand],
   );
 
   const scrollKeyIntoView = (key: string | null) => {
@@ -1404,7 +1407,7 @@ export function CommandPalette({
             </span>
           </div>
           <div className="bosun-palette__inline-foot">
-            <span className="bosun-palette__inline-hint">↵ 打开所在会话</span>
+            <span className="bosun-palette__inline-hint">↵ 预览产物</span>
             <button
               type="button"
               data-testid="palette-preview-open"
@@ -1414,7 +1417,7 @@ export function CommandPalette({
                 activateEntry(entry);
               }}
             >
-              <span>打开所在会话</span>
+              <span>预览产物</span>
               <ArrowUpRight size={13} strokeWidth={2} />
             </button>
           </div>

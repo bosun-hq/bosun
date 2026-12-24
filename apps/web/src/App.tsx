@@ -14,6 +14,7 @@ import {
   WebAccountClient,
   WebDeviceKeys,
   WebRecoverySyncStore,
+  type ArtifactItem,
   type BosunDataSource,
   type DeviceKeyStore,
   type MachineId,
@@ -36,8 +37,10 @@ import {
   DetailsPopover,
   TerminalDock,
   type DesktopRoute,
+  type RightSplitArtifactTab,
   type RightSplitChildTab,
 } from "./components/DesktopChrome.tsx";
+import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
 import {
   DesktopSettingsPage,
   type DesktopSettingsSection,
@@ -186,6 +189,7 @@ function BosunShell({
   }, [isDesktop]);
   const {
     theme,
+    resolvedTheme,
     setTheme,
     notifyShowContentForAccount,
     isThreadMuted,
@@ -267,16 +271,43 @@ function BosunShell({
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [rightSplitByParent, setRightSplitByParent] = useState<
-    Record<ThreadId, { open: boolean; activeTab: string; childTabs: RightSplitChildTab[] }>
+    Record<
+      ThreadId,
+      {
+        open: boolean;
+        activeTab: string;
+        childTabs: RightSplitChildTab[];
+        artifactTabs: RightSplitArtifactTab[];
+      }
+    >
   >({});
   const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
   const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
   const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
+  const [mobileArtifact, setMobileArtifact] = useState<{ threadId: ThreadId; artifactId: string } | null>(null);
+  const [artifactLoadByKey, setArtifactLoadByKey] = useState<
+    Record<string, { loading: boolean; error: string | null }>
+  >({});
+  const artifactLoadSeqRef = useRef(0);
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [history, setHistory] = useState<ThreadId[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
+
+  // Sync auth state when a caller/test swaps `initialSource` (e.g., account switch).
+  useEffect(() => {
+    if (!initialSource) return;
+    if (initialSignedIn === false) {
+      setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
+      return;
+    }
+    setAuth(prev =>
+      prev.status === "authenticated" && prev.source === initialSource && prev.nativeLocal === initialNativeLocal
+        ? prev
+        : { status: "authenticated", source: initialSource, nativeLocal: initialNativeLocal },
+    );
+  }, [initialSource, initialSignedIn, initialNativeLocal]);
 
   // Boot validation: packaged Mac desktop bridge OR strictly validated standalone Web session restore.
   useEffect(() => {
@@ -376,6 +407,9 @@ function BosunShell({
     setRightSplitByParent({});
     setSubtaskNotice(null);
     setMobileReturnParentId(null);
+    setMobileArtifact(null);
+    artifactLoadSeqRef.current += 1;
+    setArtifactLoadByKey({});
     setFindOpen(false);
     setCreatingThread(false);
     setNewThreadDraft("");
@@ -396,6 +430,9 @@ function BosunShell({
       setRightSplitByParent({});
       setSubtaskNotice(null);
       setMobileReturnParentId(null);
+      setMobileArtifact(null);
+      artifactLoadSeqRef.current += 1;
+      setArtifactLoadByKey({});
       setInAppBanners([]);
       seenAttentionIdsRef.current = null;
     }
@@ -656,7 +693,7 @@ function BosunShell({
         if (targetId) {
           e.preventDefault();
           setRightSplitByParent(prev => {
-            const cur = prev[targetId] ?? { open: false, activeTab: "files", childTabs: [] };
+            const cur = prev[targetId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
             return { ...prev, [targetId]: { ...cur, open: !cur.open } };
           });
         }
@@ -679,6 +716,33 @@ function BosunShell({
           setRightSplitByParent(prev => {
             const cur = prev[targetId];
             if (!cur?.open) return prev;
+            if (cur.activeTab.startsWith("artifact:")) {
+              const aid = cur.activeTab.slice(9);
+              const remainingArtifacts = cur.artifactTabs.filter(a => a.artifactId !== aid);
+              if (remainingArtifacts.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `artifact:${remainingArtifacts[remainingArtifacts.length - 1]!.artifactId}`,
+                    artifactTabs: remainingArtifacts,
+                  },
+                };
+              }
+              if (cur.childTabs.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `child:${cur.childTabs[cur.childTabs.length - 1]!.threadId}`,
+                    artifactTabs: [],
+                  },
+                };
+              }
+              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] } };
+            }
             if (cur.activeTab.startsWith("child:")) {
               const cid = cur.activeTab.slice(6);
               const remaining = cur.childTabs.filter(c => c.threadId !== cid);
@@ -693,7 +757,18 @@ function BosunShell({
                   },
                 };
               }
-              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [] } };
+              if (cur.artifactTabs.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `artifact:${cur.artifactTabs[cur.artifactTabs.length - 1]!.artifactId}`,
+                    childTabs: [],
+                  },
+                };
+              }
+              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] } };
             }
             return { ...prev, [targetId]: { ...cur, open: false } };
           });
@@ -824,6 +899,9 @@ function BosunShell({
     setFocusItemId(itemId ?? null);
     setSubtaskNotice(null);
     setMobileReturnParentId(null);
+    setMobileArtifact(null);
+    artifactLoadSeqRef.current += 1;
+    setArtifactLoadByKey({});
     setFindOpen(false);
     workspace.assignThreadToFocusedPane(threadId, itemId ?? null);
     if (pushHistory) {
@@ -841,7 +919,7 @@ function BosunShell({
   const toggleRightSplitFor = (parentId: ThreadId | null) => {
     if (!parentId) return;
     setRightSplitByParent(prev => {
-      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [] };
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
       return { ...prev, [parentId]: { ...cur, open: !cur.open } };
     });
   };
@@ -849,7 +927,7 @@ function BosunShell({
   const setRightSplitOpenFor = (parentId: ThreadId | null, open: boolean) => {
     if (!parentId) return;
     setRightSplitByParent(prev => {
-      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [] };
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
       return { ...prev, [parentId]: { ...cur, open } };
     });
   };
@@ -857,7 +935,7 @@ function BosunShell({
   const setRightSplitTabFor = (parentId: ThreadId | null, activeTab: string) => {
     if (!parentId) return;
     setRightSplitByParent(prev => {
-      const cur = prev[parentId] ?? { open: true, activeTab: "files", childTabs: [] };
+      const cur = prev[parentId] ?? { open: true, activeTab: "files", childTabs: [], artifactTabs: [] };
       return { ...prev, [parentId]: { ...cur, open: true, activeTab } };
     });
   };
@@ -878,11 +956,133 @@ function BosunShell({
           [parentId]: { ...cur, open: true, activeTab: `child:${nextChild.threadId}`, childTabs: remaining },
         };
       }
+      if (cur.artifactTabs.length > 0) {
+        const nextArt = cur.artifactTabs[cur.artifactTabs.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `artifact:${nextArt.artifactId}`, childTabs: [] },
+        };
+      }
       return {
         ...prev,
-        [parentId]: { open: false, activeTab: "files", childTabs: [] },
+        [parentId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] },
       };
     });
+  };
+
+  const closeRightArtifactTabFor = (parentId: ThreadId, artifactId: string) => {
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId];
+      if (!cur) return prev;
+      const remaining = cur.artifactTabs.filter(a => a.artifactId !== artifactId);
+      const closingActive = cur.activeTab === `artifact:${artifactId}`;
+      if (!closingActive) {
+        return { ...prev, [parentId]: { ...cur, artifactTabs: remaining } };
+      }
+      if (remaining.length > 0) {
+        const nextArt = remaining[remaining.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `artifact:${nextArt.artifactId}`, artifactTabs: remaining },
+        };
+      }
+      if (cur.childTabs.length > 0) {
+        const nextChild = cur.childTabs[cur.childTabs.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `child:${nextChild.threadId}`, artifactTabs: [] },
+        };
+      }
+      return {
+        ...prev,
+        [parentId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] },
+      };
+    });
+  };
+
+  const triggerArtifactPreviewLoad = (targetThreadId: ThreadId, artifactId: string) => {
+    if (!source.loadArtifactPreview) return;
+    const snap = source.thread(targetThreadId);
+    const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (!art || art.state !== "active" || art.previewHtml || art.previewText) return;
+    const key = `${targetThreadId}:${artifactId}`;
+    const generation = artifactLoadSeqRef.current;
+    setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: true, error: null } }));
+    void source
+      .loadArtifactPreview(targetThreadId, artifactId)
+      .then(() => {
+        if (artifactLoadSeqRef.current !== generation) return;
+        setArtifactLoadByKey(prev => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      })
+      .catch(err => {
+        if (artifactLoadSeqRef.current !== generation) return;
+        const message = err instanceof Error && err.message ? err.message : "无法加载产物内容，请稍后重试。";
+        setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: false, error: message } }));
+      });
+  };
+
+  const openArtifactPreview = (targetThreadId: ThreadId, artifactId: string) => {
+    const snap = source.thread(targetThreadId);
+    const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (art?.state === "deleted") return;
+    triggerArtifactPreviewLoad(targetThreadId, artifactId);
+
+    if (isDesktop) {
+      const allThreads = source.threads();
+      const topThreads = allThreads.filter(t => !t.parentThreadId);
+      const fallbackId = topThreads.find(t => !t.archived)?.id ?? topThreads[0]?.id ?? allThreads[0]?.id ?? null;
+      const currentLeftThreadId = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+      // If the artifact belongs to a child thread already open in the current parent's right split,
+      // host its tab on that parent without disturbing the left parent conversation!
+      const hostOnCurrentParent =
+        currentLeftThreadId &&
+        currentLeftThreadId !== targetThreadId &&
+        Boolean(rightSplitByParent[currentLeftThreadId]?.childTabs.some(c => c.threadId === targetThreadId));
+      const ownerId = hostOnCurrentParent ? currentLeftThreadId : targetThreadId;
+
+      if (!hostOnCurrentParent) {
+        const alreadyViewingTarget =
+          tab === "threads" && !creatingThread && currentLeftThreadId === targetThreadId;
+        if (!alreadyViewingTarget) {
+          openThread(targetThreadId, artifactId);
+        }
+      }
+      setRightSplitByParent(prev => {
+        const cur = prev[ownerId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+        const entry: RightSplitArtifactTab = {
+          artifactId,
+          threadId: targetThreadId,
+          title: art?.title ?? "产物",
+          artifactKind: art?.artifactKind ?? "html",
+        };
+        const exists = cur.artifactTabs.some(a => a.artifactId === artifactId);
+        const nextArtifactTabs = exists
+          ? cur.artifactTabs.map(a => (a.artifactId === artifactId ? entry : a))
+          : [...cur.artifactTabs, entry];
+        return {
+          ...prev,
+          [ownerId]: {
+            ...cur,
+            open: true,
+            activeTab: `artifact:${artifactId}`,
+            artifactTabs: nextArtifactTabs,
+          },
+        };
+      });
+      setRightChildFocusSeq(v => v + 1);
+      return;
+    }
+
+    // Mobile (`< 900px`): single-view artifact preview with clean Back/Close to the owning thread.
+    setTab("threads");
+    setCreatingThread(false);
+    setActiveThreadId(targetThreadId);
+    setFindOpen(false);
+    setMobileArtifact({ threadId: targetThreadId, artifactId });
   };
 
   const openSubtaskSplit = (parentThreadId: ThreadId, subtask: SubtaskItem) => {
@@ -906,7 +1106,7 @@ function BosunShell({
         openThread(parentThreadId);
       }
       setRightSplitByParent(prev => {
-        const cur = prev[parentThreadId] ?? { open: false, activeTab: "files", childTabs: [] };
+        const cur = prev[parentThreadId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
         const exists = cur.childTabs.some(c => c.threadId === childThreadId);
         const nextTabs = exists
           ? cur.childTabs.map(c =>
@@ -926,6 +1126,7 @@ function BosunShell({
         return {
           ...prev,
           [parentThreadId]: {
+            ...cur,
             open: true,
             activeTab: `child:${childThreadId}`,
             childTabs: nextTabs,
@@ -940,6 +1141,7 @@ function BosunShell({
     // Mobile (`< 900px`): single-view navigation to child while remembering exact parent to return to!
     setTab("threads");
     setCreatingThread(false);
+    setMobileArtifact(null);
     setMobileReturnParentId(parentThreadId);
     setActiveThreadId(childThreadId);
     setFocusItemId(null);
@@ -978,6 +1180,7 @@ function BosunShell({
     setDesktopSettings(null);
     setPaletteOpen(false);
     setFindOpen(false);
+    setMobileArtifact(null);
     setTab("threads");
     setCreatingThread(true);
     if (!isDesktop) {
@@ -1069,6 +1272,10 @@ function BosunShell({
     const activeRightChildId =
       splitOpen && activeRightSplit?.activeTab.startsWith("child:")
         ? activeRightSplit.activeTab.slice(6)
+        : null;
+    const activeRightArtifactId =
+      splitOpen && activeRightSplit?.activeTab.startsWith("artifact:")
+        ? activeRightSplit.activeTab.slice(9)
         : null;
     const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
     const activeThreadSummary = activeSnapshot?.summary ?? null;
@@ -1325,6 +1532,7 @@ function BosunShell({
                   desktop
                   findOpen={findOpen}
                   activeRightChildId={activeRightChildId}
+                  activeRightArtifactId={activeRightArtifactId}
                   draft={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).text}
                   onDraftChange={next => workspace.setPaneDraftText(focusedPane.id, effectiveThreadId, next)}
                   attachments={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).attachments}
@@ -1333,6 +1541,7 @@ function BosunShell({
                   onBack={() => setActiveThreadId(null)}
                   onOpenThread={id => openThread(id)}
                   onOpenSubtask={openSubtaskSplit}
+                  onOpenArtifact={openArtifactPreview}
                   onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
@@ -1366,6 +1575,7 @@ function BosunShell({
                             desktop
                             findOpen={findOpen && paneFocused}
                             activeRightChildId={paneFocused ? activeRightChildId : null}
+                            activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
                             draft={workspace.getPaneDraft(pane.id, paneThreadId).text}
                             onDraftChange={next => workspace.setPaneDraftText(pane.id, paneThreadId, next)}
                             attachments={workspace.getPaneDraft(pane.id, paneThreadId).attachments}
@@ -1381,6 +1591,7 @@ function BosunShell({
                             onBack={() => workspace.removePane(pane.id)}
                             onOpenThread={id => workspace.assignThreadToPane(pane.id, id)}
                             onOpenSubtask={openSubtaskSplit}
+                            onOpenArtifact={openArtifactPreview}
                             onNewThread={openNewThread}
                             onToggleTerminal={() => setTerminalOpen(v => !v)}
                             onOpenMachineSettings={openMachineSettings}
@@ -1444,17 +1655,47 @@ function BosunShell({
               )}
             </main>
 
-            {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, AND linked child conversations) */}
+            {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, HTML previews, AND linked child conversations) */}
             {desktopRoute === "threads" && splitOpen && activeSnapshot && (
               <DesktopSplitPane
                 snapshot={activeSnapshot}
                 subtasks={activeThreadSubtasks}
                 activeTab={activeRightSplit?.activeTab ?? "files"}
-                onActiveTabChange={nextTab => setRightSplitTabFor(activeSnapshot.summary.id, nextTab)}
+                onActiveTabChange={nextTab => {
+                  setRightSplitTabFor(activeSnapshot.summary.id, nextTab);
+                  if (nextTab.startsWith("artifact:")) {
+                    const aid = nextTab.slice(9);
+                    const artTab = activeRightSplit?.artifactTabs.find(a => a.artifactId === aid);
+                    if (artTab && !artifactLoadByKey[`${artTab.threadId}:${artTab.artifactId}`]) {
+                      triggerArtifactPreviewLoad(artTab.threadId, artTab.artifactId);
+                    }
+                  }
+                }}
                 childTabs={activeRightSplit?.childTabs ?? []}
+                artifactTabs={activeRightSplit?.artifactTabs ?? []}
+                theme={resolvedTheme}
                 revealSeq={rightChildFocusSeq}
                 onCloseChildTab={childId => closeRightChildTabFor(activeSnapshot.summary.id, childId)}
+                onCloseArtifactTab={artifactId => closeRightArtifactTabFor(activeSnapshot.summary.id, artifactId)}
                 onOpenSubtask={openSubtaskSplit}
+                onOpenArtifact={openArtifactPreview}
+                resolveArtifact={artTab => {
+                  const allowedThread =
+                    artTab.threadId === activeSnapshot.summary.id ||
+                    (activeRightSplit?.childTabs ?? []).some(c => c.threadId === artTab.threadId);
+                  if (!allowedThread) return undefined;
+                  const ownerSnap =
+                    artTab.threadId === activeSnapshot.summary.id
+                      ? activeSnapshot
+                      : source.thread(artTab.threadId);
+                  return ownerSnap?.items.find(
+                    (i): i is ArtifactItem => i.kind === "artifact" && i.id === artTab.artifactId,
+                  );
+                }}
+                artifactLoadState={(tid, aid) => artifactLoadByKey[`${tid}:${aid}`] ?? { loading: false, error: null }}
+                {...(source.loadArtifactPreview
+                  ? { onRetryArtifactLoad: (tid, aid) => triggerArtifactPreviewLoad(tid, aid) }
+                  : {})}
                 renderChildPane={child => (
                   <ThreadScreen
                     key={`right-split:${child.threadId}`}
@@ -1464,6 +1705,7 @@ function BosunShell({
                     desktop
                     secondary
                     focusSeq={rightChildFocusSeq}
+                    activeRightArtifactId={activeRightArtifactId}
                     draft={workspace.getPaneDraft("right-split", child.threadId).text}
                     onDraftChange={next => workspace.setPaneDraftText("right-split", child.threadId, next)}
                     attachments={workspace.getPaneDraft("right-split", child.threadId).attachments}
@@ -1471,14 +1713,15 @@ function BosunShell({
                     onBack={() => closeRightChildTabFor(activeSnapshot.summary.id, child.threadId)}
                     onOpenThread={id => openThread(id)}
                     onOpenSubtask={openSubtaskSplit}
+                    onOpenArtifact={openArtifactPreview}
                     onOpenMachineSettings={openMachineSettings}
                   />
                 )}
                 onClose={() => setRightSplitOpenFor(activeSnapshot.summary.id, false)}
                 {...(source.openArtifactExternal
                   ? {
-                      onOpenArtifactExternal: (artifactId: string) =>
-                        void source.openArtifactExternal!(activeSnapshot.summary.id, artifactId),
+                      onOpenArtifactExternal: (targetThreadId: ThreadId, artifactId: string) =>
+                        source.openArtifactExternal!(targetThreadId, artifactId),
                     }
                   : {})}
               />
@@ -1517,6 +1760,7 @@ function BosunShell({
           )}
           onClose={() => setPaletteOpen(false)}
           onSelectThread={(id, itemId) => openThread(id, itemId)}
+          onSelectArtifact={openArtifactPreview}
           onNewThread={openNewThread}
           onNextAttention={() => {
             const next = source.attentionItems()[0];
@@ -1552,9 +1796,14 @@ function BosunShell({
   ];
 
   const mobileInDetail =
-    (tab === "threads" && (activeThreadId !== null || creatingThread)) ||
+    (tab === "threads" && (activeThreadId !== null || creatingThread || mobileArtifact !== null)) ||
     (tab === "settings" && settingsSubpage.kind !== "root");
   const showMobileDock = !mobileInDetail && !paletteOpen && !mobileKeyboardOpen;
+  const mobileArtifactItem = mobileArtifact
+    ? source
+        .thread(mobileArtifact.threadId)
+        ?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === mobileArtifact.artifactId)
+    : undefined;
 
   return (
     <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
@@ -1589,7 +1838,32 @@ function BosunShell({
               </div>
             )}
 
-            {!creatingThread && activeThreadId && (
+            {!creatingThread && mobileArtifact && (
+              <div className="shell-detail-pane" data-testid="mobile-artifact-screen">
+                <ArtifactPreviewPane
+                  item={mobileArtifactItem}
+                  theme={resolvedTheme}
+                  mobile
+                  loading={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.loading ?? false}
+                  loadError={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.error ?? null}
+                  {...(source.loadArtifactPreview
+                    ? {
+                        onRetryLoad: () =>
+                          triggerArtifactPreviewLoad(mobileArtifact.threadId, mobileArtifact.artifactId),
+                      }
+                    : {})}
+                  onClose={() => setMobileArtifact(null)}
+                  {...(source.openArtifactExternal && mobileArtifactItem?.state === "active"
+                    ? {
+                        onOpenExternal: (artifactId: string) =>
+                          source.openArtifactExternal!(mobileArtifact.threadId, artifactId),
+                      }
+                    : {})}
+                />
+              </div>
+            )}
+
+            {!creatingThread && !mobileArtifact && activeThreadId && (
               <div className="shell-detail-pane">
                 {subtaskNotice && (
                   <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
@@ -1678,6 +1952,7 @@ function BosunShell({
                   }}
                   onOpenThread={id => openThread(id)}
                   onOpenSubtask={openSubtaskSplit}
+                  onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
                 />
               </div>
@@ -1737,6 +2012,7 @@ function BosunShell({
           activeId={tab}
           onSelect={nextTab => {
             setTab(nextTab);
+            setMobileArtifact(null);
             if (nextTab === "threads") {
               setCreatingThread(false);
               setActiveThreadId(null);
@@ -1765,6 +2041,7 @@ function BosunShell({
         isMobile
         onClose={() => setPaletteOpen(false)}
         onSelectThread={(id, itemId) => openThread(id, itemId)}
+        onSelectArtifact={openArtifactPreview}
         onNewThread={openNewThread}
         onNextAttention={() => {
           const next = source.attentionItems()[0];

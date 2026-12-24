@@ -3175,6 +3175,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(withArtifact.items.some(i => i.kind === "artifact")).toBe(true);
     const subtasks = demo.subtasks().filter(s => s.parentThreadId === "thr_web_push");
     let closed = 0;
+    let previewedArtifact = "";
     let openedArtifact = "";
 
     const { rerender, unmount } = render(
@@ -3184,8 +3185,11 @@ describe("Bosun Mobile Web PWA", () => {
         onClose={() => {
           closed += 1;
         }}
-        onOpenArtifactExternal={id => {
-          openedArtifact = id;
+        onOpenArtifact={(tid, aid) => {
+          previewedArtifact = `${tid}:${aid}`;
+        }}
+        onOpenArtifactExternal={(tid, aid) => {
+          openedArtifact = `${tid}:${aid}`;
         }}
       />,
     );
@@ -3209,9 +3213,12 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("split-pane-tab:artifacts")).toHaveAttribute("aria-selected", "true");
     expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-active-id", "artifacts");
 
-    // Artifact preview action still works
-    fireEvent.click(screen.getByRole("button", { name: "在系统浏览器预览" }));
-    expect(openedArtifact).not.toBe("");
+    // Default row click opens right-pane preview; explicit external button opens system browser
+    fireEvent.click(screen.getByTestId("split-artifact-open:itm_art_1"));
+    expect(previewedArtifact).toBe("thr_web_push:itm_art_1");
+    expect(openedArtifact).toBe("");
+    fireEvent.click(screen.getByTestId("split-artifact-external:itm_art_1"));
+    expect(openedArtifact).toBe("thr_web_push:itm_art_1");
 
     // When artifacts vanish on snapshot update while `"artifacts"` is active, selection falls back cleanly to `"files"`!
     const withoutArtifacts = {

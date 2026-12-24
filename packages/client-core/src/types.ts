@@ -426,7 +426,7 @@ export interface ArtifactItem {
   kind: "artifact";
   id: string;
   title: string;
-  artifactKind: "html" | "site" | "markdown" | "image";
+  artifactKind: "html" | "site" | "markdown" | "text" | "image";
   version: number;
   bytes: number;
   mime: string;
@@ -646,6 +646,7 @@ export interface BosunDataSource {
   cancelSubtask(subtaskId: string): Promise<void>;
   retrySubtask?(subtaskId: string): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
+  loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   createThread(input: CreateThreadInput): Promise<ThreadId>;
   setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;

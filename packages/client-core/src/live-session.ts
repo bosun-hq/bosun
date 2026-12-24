@@ -34,9 +34,11 @@ import {
   META_FUTURE_MS,
   mergeMeta,
   metaEnvelopeDigest,
+  parseArtifactRecord,
   parseMetaStreamCursor,
   ProtocolError,
   relayAuthResponse,
+  type ArtifactRecordData,
   type CommandEnvelope,
   type MetaState,
   type MetaStreamCursor,
@@ -71,6 +73,7 @@ import type {
   ApprovalDecision,
   ApprovalItem,
   ApprovalReceipt,
+  ArtifactItem,
   AttentionItem,
   BosunDataSource,
   ConnectionState,
@@ -521,6 +524,47 @@ function recordBodyToTimelineItem(
         ts,
       };
     }
+    case "artifact": {
+      let parsed: ReturnType<typeof parseArtifactRecord>;
+      try {
+        parsed = parseArtifactRecord(body);
+      } catch {
+        return null;
+      }
+      const d = parsed.data;
+      const mime =
+        d.artifactKind === "html"
+          ? "text/html"
+          : d.artifactKind === "site"
+            ? "application/zip"
+            : d.artifactKind === "markdown"
+              ? "text/markdown"
+              : "text/plain";
+      if (d.state === "deleted") {
+        return {
+          kind: "artifact",
+          id: body.item,
+          title: d.title,
+          artifactKind: d.artifactKind,
+          version: d.version,
+          bytes: 0,
+          mime,
+          state: "deleted",
+          ts: d.updatedAt,
+        };
+      }
+      return {
+        kind: "artifact",
+        id: body.item,
+        title: d.title,
+        artifactKind: d.artifactKind,
+        version: d.version,
+        bytes: d.bytes,
+        mime,
+        state: "active",
+        ts: d.updatedAt,
+      };
+    }
     case "notice":
     case "error":
       return {
@@ -569,6 +613,12 @@ export class WebLiveSession implements BosunDataSource {
   private readonly activeSponsorControllers = new Set<AbortController>();
   private readonly machinesMap = new Map<MachineId, Machine>();
   private readonly threadsMap = new Map<ThreadId, ThreadSnapshot>();
+  private readonly verifiedArtifacts = new Map<
+    string,
+    { threadId: ThreadId; data: Extract<ArtifactRecordData, { state: "active" }> }
+  >();
+  private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
+  private threadDeleteSupported = false;
   private readonly verifiedThreadHeaders = new Map<
     ThreadId,
     { writer: MachineId; runtimeId: RuntimeId; runtimeEpoch: number; imported: boolean }
@@ -660,7 +710,7 @@ export class WebLiveSession implements BosunDataSource {
     this.blobs = new ThreadBlobTransfers(
       this.socketUrl,
       message => this.sendWire(message),
-      () => false,
+      () => this.threadDeleteSupported,
       options.fetchImpl as typeof fetch | undefined,
       options.allowInsecureLoopback ? { allowInsecureLoopback: true } : undefined,
     );
@@ -789,6 +839,9 @@ export class WebLiveSession implements BosunDataSource {
       this.emit({ type: "device_joins" });
     }
     this.clearAllAutomationCaches();
+    this.verifiedArtifacts.clear();
+    this.artifactPreviewLoads.clear();
+    this.threadDeleteSupported = false;
     this.onlineDevices.clear();
     this.hasPresenceRoster = false;
     for (const mat of this.openedKeyMaterials.values()) {
@@ -1313,6 +1366,7 @@ export class WebLiveSession implements BosunDataSource {
       this.lastGrantsAfter = null;
       this.lastDiscsAfter = null;
       this.pushWebSupported = msg.pushWeb === true;
+      this.threadDeleteSupported = msg.threadDelete === true;
       this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
         ? msg.webPushPublicKey
         : undefined;
@@ -2328,6 +2382,32 @@ export class WebLiveSession implements BosunDataSource {
                 streamState.reasoning = null;
               }
             }
+          } else if (mapped.kind === "artifact") {
+            const artKey = `${threadId}:${mapped.id}`;
+            const existing = snap.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === mapped.id);
+            if (
+              existing &&
+              (mapped.version < existing.version ||
+                (mapped.version === existing.version && existing.state === "deleted" && mapped.state !== "deleted"))
+            ) {
+              // Preserve monotonic artifact version/deletion state.
+              Object.assign(mapped, existing);
+            } else if (mapped.state === "deleted") {
+              this.verifiedArtifacts.delete(artKey);
+            } else {
+              try {
+                const parsedArt = parseArtifactRecord(opened.body);
+                if (parsedArt.data.state === "active") {
+                  this.verifiedArtifacts.set(artKey, { threadId, data: parsedArt.data });
+                }
+              } catch {
+                // Ignore unparseable artifact metadata.
+              }
+              if (existing && existing.state === "active" && existing.version === mapped.version) {
+                if (existing.previewHtml !== undefined) mapped.previewHtml = existing.previewHtml;
+                if (existing.previewText !== undefined) mapped.previewText = existing.previewText;
+              }
+            }
           } else if (mapped.kind === "notice" && opened.body.kind === "error") {
             snap.summary.running = false;
             streamState.assistant = null;
@@ -2898,6 +2978,73 @@ export class WebLiveSession implements BosunDataSource {
       op: "workspace_cleanup_settings",
       after,
     });
+  }
+
+  async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
+    const artKey = `${threadId}:${artifactId}`;
+    const snap = this.threadsMap.get(threadId);
+    const current = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (!snap || !current || current.state !== "active") {
+      throw new ProtocolError("not_found", "未找到可预览的产物");
+    }
+    if (current.previewHtml !== undefined || current.previewText !== undefined) {
+      return;
+    }
+    const verified = this.verifiedArtifacts.get(artKey);
+    if (!verified || verified.threadId !== threadId) {
+      throw new ProtocolError("unavailable", "该产物的正文尚未同步到此客户端，暂无法在此预览");
+    }
+    const data = verified.data;
+    if (data.artifactKind === "site") {
+      throw new ProtocolError("unsupported", "当前 Web 端暂不支持直接展开多文件站点压缩包产物");
+    }
+    if (data.storageId) {
+      throw new ProtocolError("unsupported", "该产物存储在自定义对象存储中，当前 Web 端暂不支持直接拉取");
+    }
+    const MAX_INLINE_PREVIEW_BYTES = 2 * 1024 * 1024;
+    if (data.bytes > MAX_INLINE_PREVIEW_BYTES) {
+      throw new ProtocolError("too_large", "产物超过 2 MB，暂不支持在 Web 端内联预览");
+    }
+    if (this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继，恢复连接后可加载产物");
+    }
+    const inFlight = this.artifactPreviewLoads.get(artKey);
+    if (inFlight) return inFlight;
+
+    const loadTask = (async () => {
+      const plaintext = await this.blobs.download(threadId, {
+        size: data.bytes,
+        blob: data.blob,
+        fileKey: data.fileKey,
+      });
+      if (b64u(sha256(plaintext)) !== data.sha256) {
+        throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+      }
+      if (this.closed) return;
+      const latestSnap = this.threadsMap.get(threadId);
+      const latestItem = latestSnap?.items.find(
+        (i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId,
+      );
+      if (!latestItem || latestItem.state !== "active" || latestItem.version !== data.version) {
+        return;
+      }
+      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
+      if (data.artifactKind === "html") {
+        latestItem.previewHtml = decoded;
+      } else {
+        latestItem.previewText = decoded;
+      }
+      this.emit({ type: "thread", threadId });
+    })();
+
+    this.artifactPreviewLoads.set(artKey, loadTask);
+    try {
+      await loadTask;
+    } finally {
+      if (this.artifactPreviewLoads.get(artKey) === loadTask) {
+        this.artifactPreviewLoads.delete(artKey);
+      }
+    }
   }
 
   async refreshUsage(machineId?: MachineId): Promise<void> {

@@ -61,6 +61,7 @@ export function ThreadScreen({
   canClosePane = false,
   availableThreads,
   activeRightChildId,
+  activeRightArtifactId,
   parentBreadcrumb,
   onFocusPane,
   onClosePane,
@@ -69,6 +70,7 @@ export function ThreadScreen({
   onBack,
   onOpenThread,
   onOpenSubtask,
+  onOpenArtifact,
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
@@ -90,6 +92,7 @@ export function ThreadScreen({
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
   activeRightChildId?: ThreadId | null;
+  activeRightArtifactId?: string | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
   onClosePane?: () => void;
@@ -98,6 +101,7 @@ export function ThreadScreen({
   onBack: () => void;
   onOpenThread?: (threadId: ThreadId) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
@@ -569,6 +573,10 @@ export function ThreadScreen({
                   <ArtifactCard
                     key={item.id}
                     item={item}
+                    isOpen={Boolean(activeRightArtifactId && activeRightArtifactId === item.id)}
+                    {...(onOpenArtifact
+                      ? { onOpenPreview: (artifactId: string) => onOpenArtifact(threadId, artifactId) }
+                      : {})}
                     {...(source.openArtifactExternal
                       ? { onOpenExternal: (artifactId: string) => source.openArtifactExternal!(threadId, artifactId) }
                       : {})}

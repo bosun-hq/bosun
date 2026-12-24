@@ -1,7 +1,28 @@
 import { describe, expect, test } from "bun:test";
-import { createAccount, createDevice, DeviceList, genesisEntry, joinRequest } from "@bosun/identity";
-import { b64u, FRAME_BOOT_LIMIT, FRAME_FRESHNESS_MS, fromB64u, relayAuthDigest } from "@bosun/protocol";
-import { ed25519Verify } from "@bosun/crypto";
+import {
+  addEntry,
+  buildGrant,
+  commitThreadKey,
+  createAccount,
+  createDevice,
+  DeviceList,
+  deviceSigner,
+  genesisEntry,
+  joinRequest,
+  newKey,
+  newThread,
+} from "@bosun/identity";
+import {
+  b64u,
+  buildRecord,
+  FRAME_BOOT_LIMIT,
+  FRAME_FRESHNESS_MS,
+  fromB64u,
+  genesisHash,
+  ProtocolError,
+  relayAuthDigest,
+} from "@bosun/protocol";
+import { ed25519Verify, sealBlob, sha256 } from "@bosun/crypto";
 import {
   batchGroups,
   batchKey,
@@ -1210,5 +1231,301 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect(byMachine.capabilities?.notes?.[0]).toContain("所有机器");
 
     bridge.close();
+  });
+
+  test("WebLiveSession projects verified artifact records, decrypts & SHA-256-verifies HTML blobs on demand, rejects tampered blobs, and reports site/storageId limitations honestly", async () => {
+    const { keys } = createAccount();
+    const clientDev = createDevice("client");
+    const machineDev = createDevice("machine");
+    const genesis = genesisEntry(keys, joinRequest(clientDev, keys.account), Date.now());
+    const list = DeviceList.verify([genesis], { account: keys.account });
+    const addMach = addEntry(list, deviceSigner(clientDev), joinRequest(machineDev, keys.account), Date.now());
+    list.append(addMach);
+
+    const thr = newThread(keys.account, machineDev.device);
+    const thrKeyMat = newKey(thr.thread);
+    const thrCommit = commitThreadKey(thrKeyMat, thr, machineDev);
+    const grantForClient = buildGrant(thrCommit, { id: clientDev.device, box: clientDev.box.publicKey }, machineDev, list);
+
+    const htmlBytes = new TextEncoder().encode("<h1>Verified Live Report</h1><table><tr><th>A</th></tr><tr><td>1</td></tr></table>");
+    const htmlSealed = sealBlob(htmlBytes);
+    const htmlSha = b64u(sha256(htmlBytes));
+
+    const tamperedBytes = new TextEncoder().encode("<h1>Tampered</h1>");
+    const tamperedSealed = sealBlob(tamperedBytes);
+    const wrongExpectedSha = b64u(sha256(new TextEncoder().encode("<h1>Expected</h1>")));
+
+    const blobCiphertexts = new Map<string, Uint8Array>([
+      [htmlSealed.reference.blob, htmlSealed.ciphertext],
+      [tamperedSealed.reference.blob, tamperedSealed.ciphertext],
+    ]);
+
+    const writer = { deviceId: machineDev.device, signingSeed: machineDev.sign.seed };
+    const threadKey = { id: thrKeyMat.key, key: thrKeyMat.secret };
+    const now = Date.now();
+
+    const recHtml = buildRecord({
+      thread: thr.thread,
+      epoch: 0,
+      seq: 1,
+      prev: genesisHash(),
+      threadKey,
+      writer,
+      body: {
+        item: "art_live_html_0001",
+        kind: "artifact",
+        status: "completed",
+        ts: now,
+        data: {
+          artifact: "art_live_html_0001",
+          version: 1,
+          state: "active",
+          title: "live-report.html",
+          artifactKind: "html",
+          bytes: htmlSealed.reference.size,
+          sha256: htmlSha,
+          blob: htmlSealed.reference.blob,
+          fileKey: htmlSealed.reference.fileKey,
+          replies: false,
+          updatedAt: now,
+        },
+      },
+    });
+    const recTampered = buildRecord({
+      thread: thr.thread,
+      epoch: 0,
+      seq: 2,
+      prev: recHtml.hash,
+      threadKey,
+      writer,
+      body: {
+        item: "art_live_tampered_2",
+        kind: "artifact",
+        status: "completed",
+        ts: now + 1,
+        data: {
+          artifact: "art_live_tampered_2",
+          version: 1,
+          state: "active",
+          title: "tampered.html",
+          artifactKind: "html",
+          bytes: tamperedSealed.reference.size,
+          sha256: wrongExpectedSha,
+          blob: tamperedSealed.reference.blob,
+          fileKey: tamperedSealed.reference.fileKey,
+          replies: false,
+          updatedAt: now + 1,
+        },
+      },
+    });
+    const recSite = buildRecord({
+      thread: thr.thread,
+      epoch: 0,
+      seq: 3,
+      prev: recTampered.hash,
+      threadKey,
+      writer,
+      body: {
+        item: "art_live_site_0003",
+        kind: "artifact",
+        status: "completed",
+        ts: now + 2,
+        data: {
+          artifact: "art_live_site_0003",
+          version: 1,
+          state: "active",
+          title: "site-bundle.zip",
+          artifactKind: "site",
+          entry: "index.html",
+          files: 3,
+          bytes: 1024,
+          sha256: htmlSha,
+          blob: htmlSealed.reference.blob,
+          fileKey: htmlSealed.reference.fileKey,
+          replies: false,
+          updatedAt: now + 2,
+        },
+      },
+    });
+    const recByos = buildRecord({
+      thread: thr.thread,
+      epoch: 0,
+      seq: 4,
+      prev: recSite.hash,
+      threadKey,
+      writer,
+      body: {
+        item: "art_live_byos_0004",
+        kind: "artifact",
+        status: "completed",
+        ts: now + 3,
+        data: {
+          artifact: "art_live_byos_0004",
+          version: 1,
+          state: "active",
+          title: "s3-report.html",
+          artifactKind: "html",
+          bytes: htmlSealed.reference.size,
+          sha256: htmlSha,
+          blob: htmlSealed.reference.blob,
+          fileKey: htmlSealed.reference.fileKey,
+          storageId: "s3_custom_bucket_01",
+          replies: false,
+          updatedAt: now + 3,
+        },
+      },
+    });
+
+    const keyStore = new MemoryDeviceKeyStore();
+    await saveDeviceKeys(keyStore, clientDev);
+    const localStore = new MemoryLocalStore();
+    const emitRef: { send: ((payload: object) => void) | null } = { send: null };
+
+    class MockArtifactSocket {
+      readyState: number = WebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: ((e: { code: number; reason: string }) => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        emitRef.send = payload => this.onmessage?.({ data: JSON.stringify(payload) });
+        queueMicrotask(() => {
+          this.onopen?.();
+        });
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as Record<string, unknown>;
+        if (msg.t === "hello") {
+          emitRef.send?.({
+            v: 0,
+            t: "challenge",
+            nonce: b64u(new Uint8Array(32).fill(5)),
+            relay: "ws://127.0.0.1:49999",
+            at: Date.now(),
+          });
+        } else if (msg.t === "auth") {
+          emitRef.send?.({ v: 0, t: "welcome", threadDelete: false, online: [clientDev.device, machineDev.device] });
+        } else if (msg.t === "devs") {
+          emitRef.send?.(genesis);
+          emitRef.send?.(addMach);
+          emitRef.send?.({ v: 0, t: "devs_end", more: false });
+        } else if (msg.t === "grants") {
+          emitRef.send?.(grantForClient);
+          emitRef.send?.({ v: 0, t: "grants_end", more: false });
+        } else if (msg.t === "discs") {
+          emitRef.send?.({ v: 0, t: "discs_end", more: false });
+        } else if (msg.t === "sub" && msg.thread === thr.thread) {
+          emitRef.send?.(recHtml.envelope);
+          emitRef.send?.(recTampered.envelope);
+          emitRef.send?.(recSite.envelope);
+          emitRef.send?.(recByos.envelope);
+          emitRef.send?.({ v: 0, t: "sub_end", thread: thr.thread, more: false });
+        } else if (msg.t === "blob_get" && typeof msg.id === "string" && typeof msg.blob === "string") {
+          emitRef.send?.({
+            v: 0,
+            t: "blob_get_url",
+            id: msg.id,
+            blob: msg.blob,
+            url: `http://127.0.0.1:49999/blobs/${msg.blob}`,
+            expiresAt: Date.now() + 60_000,
+          });
+        }
+      }
+      close() {
+        this.readyState = WebSocket.CLOSED;
+      }
+    }
+
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:49999/ws",
+      accountId: keys.account,
+      keyStore,
+      localStore,
+      allowInsecureLoopback: true,
+      openSocket: () => new MockArtifactSocket() as unknown as WebSocket,
+      fetchImpl: async input => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const blobId = urlStr.split("/").pop() ?? "";
+        const bytes = blobCiphertexts.get(blobId);
+        if (!bytes) return new Response("not found", { status: 404 });
+        return new Response(new Uint8Array(bytes), {
+          status: 200,
+          headers: { "Content-Length": String(bytes.byteLength) },
+        });
+      },
+    });
+
+    await session.start();
+    const deadline = Date.now() + 2_000;
+    while ((session.thread(thr.thread)?.items.length ?? 0) < 4 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    const items = session.thread(thr.thread)?.items ?? [];
+    expect(items.filter(i => i.kind === "artifact")).toHaveLength(4);
+
+    // 1. Valid encrypted HTML blob decrypts, passes SHA-256 check, and populates previewHtml
+    await session.loadArtifactPreview(thr.thread, "art_live_html_0001");
+    const loadedHtml = session.thread(thr.thread)?.items.find(i => i.id === "art_live_html_0001");
+    expect(loadedHtml?.kind === "artifact" ? loadedHtml.previewHtml : "").toContain("Verified Live Report");
+
+    // 2. Tampered ciphertext fails SHA-256 integrity verification and NEVER populates previewHtml
+    const integrityErr = await session
+      .loadArtifactPreview(thr.thread, "art_live_tampered_2")
+      .then(() => null, e => e);
+    expect(integrityErr).toBeInstanceOf(ProtocolError);
+    expect((integrityErr as ProtocolError).code).toBe("integrity");
+    const tamperedItem = session.thread(thr.thread)?.items.find(i => i.id === "art_live_tampered_2");
+    expect(tamperedItem?.kind === "artifact" ? tamperedItem.previewHtml : undefined).toBeUndefined();
+
+    // 3. Site archive and custom S3 storage report honest unsupported errors instead of fake content
+    const siteErr = await session.loadArtifactPreview(thr.thread, "art_live_site_0003").then(() => null, e => e);
+    expect(siteErr).toBeInstanceOf(ProtocolError);
+    expect((siteErr as ProtocolError).code).toBe("unsupported");
+
+    const byosErr = await session.loadArtifactPreview(thr.thread, "art_live_byos_0004").then(() => null, e => e);
+    expect(byosErr).toBeInstanceOf(ProtocolError);
+    expect((byosErr as ProtocolError).code).toBe("unsupported");
+
+    // 4. Deletion record transitions state to deleted and prevents stale replay resurrection
+    const recDel = buildRecord({
+      thread: thr.thread,
+      epoch: 0,
+      seq: 5,
+      prev: recByos.hash,
+      threadKey,
+      writer,
+      body: {
+        item: "art_live_html_0001",
+        kind: "artifact",
+        status: "cancelled",
+        ts: now + 10,
+        data: {
+          artifact: "art_live_html_0001",
+          version: 1,
+          state: "deleted",
+          title: "live-report.html",
+          artifactKind: "html",
+          deletedBy: machineDev.device,
+          updatedAt: now + 10,
+        },
+      },
+    });
+    emitRef.send?.(recDel.envelope);
+    const delDeadline = Date.now() + 1_000;
+    while (
+      session.thread(thr.thread)?.items.find(i => i.id === "art_live_html_0001")?.kind === "artifact" &&
+      (session.thread(thr.thread)?.items.find(i => i.id === "art_live_html_0001") as { state: string }).state !== "deleted" &&
+      Date.now() < delDeadline
+    ) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+    const deletedItem = session.thread(thr.thread)?.items.find(i => i.id === "art_live_html_0001");
+    expect(deletedItem?.kind === "artifact" && deletedItem.state).toBe("deleted");
+    const postDelErr = await session.loadArtifactPreview(thr.thread, "art_live_html_0001").then(() => null, e => e);
+    expect(postDelErr).toBeInstanceOf(ProtocolError);
+    expect((postDelErr as ProtocolError).code).toBe("not_found");
+
+    session.close();
   });
 });

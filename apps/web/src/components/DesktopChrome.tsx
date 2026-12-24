@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Columns2,
   Copy,
+  ExternalLink,
   FileCode2,
   Filter,
   Folder,
@@ -45,6 +46,7 @@ import {
   PERMISSION_MODE_META,
   runtimeShort,
   statusReadings,
+  type ArtifactItem,
   type AttentionItem,
   type BosunDataSource,
   type Machine,
@@ -60,6 +62,7 @@ import {
   type UnifiedFileDiff,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
+import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
 import { SearchInput } from "./FormControls.tsx";
 import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
@@ -1883,15 +1886,29 @@ export interface RightSplitChildTab {
   runtime: RuntimeLabel;
 }
 
+export interface RightSplitArtifactTab {
+  artifactId: string;
+  threadId: ThreadId;
+  title: string;
+  artifactKind: ArtifactItem["artifactKind"];
+}
+
 export function DesktopSplitPane({
   snapshot,
   subtasks,
   activeTab: controlledTab,
   onActiveTabChange,
   childTabs = [],
+  artifactTabs = [],
+  theme = "light",
   revealSeq,
   onCloseChildTab,
+  onCloseArtifactTab,
   onOpenSubtask,
+  onOpenArtifact,
+  resolveArtifact,
+  artifactLoadState,
+  onRetryArtifactLoad,
   renderChildPane,
   onClose,
   onOpenArtifactExternal,
@@ -1901,12 +1918,19 @@ export function DesktopSplitPane({
   activeTab?: string;
   onActiveTabChange?: (tabId: string) => void;
   childTabs?: readonly RightSplitChildTab[];
+  artifactTabs?: readonly RightSplitArtifactTab[];
+  theme?: "light" | "dark";
   revealSeq?: number;
   onCloseChildTab?: (childThreadId: ThreadId) => void;
+  onCloseArtifactTab?: (artifactId: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
+  resolveArtifact?: (tab: RightSplitArtifactTab) => ArtifactItem | undefined;
+  artifactLoadState?: (threadId: ThreadId, artifactId: string) => { loading: boolean; error: string | null };
+  onRetryArtifactLoad?: (threadId: ThreadId, artifactId: string) => void;
   renderChildPane?: (child: RightSplitChildTab) => React.ReactNode;
   onClose: () => void;
-  onOpenArtifactExternal?: (artifactId: string) => void;
+  onOpenArtifactExternal?: (threadId: ThreadId, artifactId: string) => Promise<void> | void;
 }) {
   const [uncontrolledTab, setUncontrolledTab] = useState<string>("files");
   const [expanded, setExpanded] = useState(false);
@@ -1940,8 +1964,8 @@ export function DesktopSplitPane({
     return out;
   }, [snapshot]);
 
-  const artifacts = useMemo(
-    () => snapshot.items.filter(i => i.kind === "artifact"),
+  const artifacts = useMemo<ArtifactItem[]>(
+    () => snapshot.items.filter((i): i is ArtifactItem => i.kind === "artifact"),
     [snapshot.items],
   );
 
@@ -1979,8 +2003,17 @@ export function DesktopSplitPane({
         testId: `split-pane-tab:child:${child.threadId}`,
       });
     }
+    for (const art of artifactTabs) {
+      const shortTitle = art.title.length > 14 ? `${art.title.slice(0, 14)}…` : art.title;
+      items.push({
+        id: `artifact:${art.artifactId}`,
+        label: shortTitle,
+        leading: <ArtifactKindGlyph kind={art.artifactKind} size={12} />,
+        testId: `split-pane-tab:artifact:${art.artifactId}`,
+      });
+    }
     return items;
-  }, [diffs.length, subtasks.length, artifacts.length, childTabs]);
+  }, [diffs.length, subtasks.length, artifacts.length, childTabs, artifactTabs]);
 
   const activeChild = useMemo(() => {
     if (!activeTab.startsWith("child:")) return null;
@@ -1988,11 +2021,18 @@ export function DesktopSplitPane({
     return childTabs.find(c => c.threadId === targetId) ?? null;
   }, [activeTab, childTabs]);
 
+  const activeArtifactTab = useMemo(() => {
+    if (!activeTab.startsWith("artifact:")) return null;
+    const targetId = activeTab.slice(9);
+    return artifactTabs.find(a => a.artifactId === targetId) ?? null;
+  }, [activeTab, artifactTabs]);
+
   const effectiveTab = useMemo(() => {
     if (activeTab === "artifacts" && artifacts.length === 0) return "files";
     if (activeTab.startsWith("child:") && !activeChild) return "files";
+    if (activeTab.startsWith("artifact:") && !activeArtifactTab) return "files";
     return activeTab;
-  }, [activeTab, artifacts.length, activeChild]);
+  }, [activeTab, artifacts.length, activeChild, activeArtifactTab]);
 
   useEffect(() => {
     if (effectiveTab !== activeTab) {
@@ -2001,10 +2041,18 @@ export function DesktopSplitPane({
   }, [effectiveTab, activeTab]);
 
   const showingChild = Boolean(activeChild && effectiveTab === `child:${activeChild.threadId}`);
+  const showingArtifact = Boolean(activeArtifactTab && effectiveTab === `artifact:${activeArtifactTab.artifactId}`);
+
+  const resolvedActiveArtifact = useMemo(() => {
+    if (!activeArtifactTab) return undefined;
+    if (resolveArtifact) return resolveArtifact(activeArtifactTab);
+    if (activeArtifactTab.threadId !== snapshot.summary.id) return undefined;
+    return artifacts.find(a => a.id === activeArtifactTab.artifactId);
+  }, [activeArtifactTab, resolveArtifact, snapshot.summary.id, artifacts]);
 
   return (
     <section
-      className={`bosun-split-pane${showingChild ? " bosun-split-pane--child" : ""}${expanded ? " bosun-split-pane--wide" : ""}`}
+      className={`bosun-split-pane${showingChild ? " bosun-split-pane--child" : ""}${showingArtifact ? " bosun-split-pane--artifact" : ""}${expanded ? " bosun-split-pane--wide" : ""}`}
       data-testid="desktop-split-pane"
     >
       <div className="bosun-split-pane__head">
@@ -2064,6 +2112,35 @@ export function DesktopSplitPane({
           <div className="bosun-split-pane__child-thread">
             {renderChildPane ? renderChildPane(activeChild) : null}
           </div>
+        </div>
+      ) : showingArtifact && activeArtifactTab ? (
+        <div
+          className="bosun-split-pane__artifact-host"
+          data-testid="artifact-right-pane"
+          data-artifact-thread={activeArtifactTab.threadId}
+        >
+          <ArtifactPreviewPane
+            item={resolvedActiveArtifact}
+            fallbackTitle={activeArtifactTab.title}
+            theme={theme}
+            loading={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).loading ?? false}
+            loadError={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).error ?? null}
+            {...(onRetryArtifactLoad
+              ? {
+                  onRetryLoad: () =>
+                    onRetryArtifactLoad(activeArtifactTab.threadId, activeArtifactTab.artifactId),
+                }
+              : {})}
+            onClose={() =>
+              onCloseArtifactTab ? onCloseArtifactTab(activeArtifactTab.artifactId) : onClose()
+            }
+            {...(onOpenArtifactExternal && resolvedActiveArtifact?.state === "active"
+              ? {
+                  onOpenExternal: () =>
+                    onOpenArtifactExternal(activeArtifactTab.threadId, activeArtifactTab.artifactId),
+                }
+              : {})}
+          />
         </div>
       ) : (
         <div className="bosun-split-pane__body">
@@ -2136,33 +2213,65 @@ export function DesktopSplitPane({
           )}
 
           {effectiveTab === "artifacts" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              {artifacts.map(art => (
-                <div
-                  key={art.id}
-                  style={{
-                    padding: "10px 12px",
-                    borderRadius: 12,
-                    border: "1px solid var(--hairline)",
-                    background: "var(--bg)",
-                  }}
-                >
-                  <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>{art.title}</div>
-                  <div className="tabular" style={{ fontSize: 11.5, color: "var(--description)", marginTop: 2 }}>
-                    {art.mime} · {formatBytes(art.bytes)}
-                  </div>
-                  {onOpenArtifactExternal && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {artifacts.map(art => {
+                if (art.state === "deleted") {
+                  return (
+                    <div
+                      key={art.id}
+                      data-testid={`split-artifact-deleted:${art.id}`}
+                      className="bosun-split-artifact-row bosun-split-artifact-row--deleted"
+                    >
+                      <span className="bosun-split-artifact-row__glyph">
+                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
+                      </span>
+                      <div className="bosun-split-artifact-row__info">
+                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
+                        <div className="bosun-split-artifact-row__meta">已删除</div>
+                      </div>
+                    </div>
+                  );
+                }
+                const isOpenArtifact = artifactTabs.some(t => t.artifactId === art.id);
+                return (
+                  <div
+                    key={art.id}
+                    className={`bosun-split-artifact-row${isOpenArtifact ? " bosun-split-artifact-row--open" : ""}`}
+                  >
                     <button
                       type="button"
-                      className="btn btn--secondary btn--sm"
-                      style={{ marginTop: 8 }}
-                      onClick={() => onOpenArtifactExternal(art.id)}
+                      data-testid={`split-artifact-open:${art.id}`}
+                      className="bosun-split-artifact-row__main"
+                      onClick={() => onOpenArtifact?.(snapshot.summary.id, art.id)}
                     >
-                      在系统浏览器预览
+                      <span className="bosun-split-artifact-row__glyph">
+                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
+                      </span>
+                      <div className="bosun-split-artifact-row__info">
+                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
+                        <div className="tabular bosun-split-artifact-row__meta">
+                          v{art.version} · {formatBytes(art.bytes)} · {art.artifactKind.toUpperCase()}
+                        </div>
+                      </div>
+                      <span className="bosun-split-artifact-row__status">
+                        {isOpenArtifact ? "已在右侧打开" : "预览"}
+                      </span>
                     </button>
-                  )}
-                </div>
-              ))}
+                    {onOpenArtifactExternal && (
+                      <button
+                        type="button"
+                        data-testid={`split-artifact-external:${art.id}`}
+                        className="bosun-chrome-icon-btn"
+                        aria-label={`在系统浏览器打开 ${art.title}`}
+                        title="在系统浏览器打开"
+                        onClick={() => void onOpenArtifactExternal(snapshot.summary.id, art.id)}
+                      >
+                        <ExternalLink size={13} strokeWidth={1.8} />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </div>

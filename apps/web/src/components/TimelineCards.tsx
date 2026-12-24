@@ -42,7 +42,7 @@ import {
   type ToolRunItem,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
-import { BottomSheet, RuntimeDot, StatusDot } from "./Primitives.tsx";
+import { RuntimeDot, StatusDot } from "./Primitives.tsx";
 
 export function ReasoningRow({ item }: { item: ReasoningItem }) {
   const [open, setOpen] = useState(false);
@@ -1879,147 +1879,108 @@ export function SubtaskOrchestrationGroup({
 
 export function ArtifactCard({
   item,
+  isOpen = false,
+  onOpenPreview,
   onOpenExternal,
 }: {
   item: ArtifactItem;
+  isOpen?: boolean;
+  onOpenPreview?: (artifactId: string) => void;
   onOpenExternal?: (artifactId: string) => Promise<void>;
 }) {
-  const [previewOpen, setPreviewOpen] = useState(false);
   const [openingExternal, setOpeningExternal] = useState(false);
 
-  const openInNewTab = () => {
-    const content = item.previewHtml ?? item.previewText ?? "";
-    if (!content) return;
-    const blob = new Blob([content], { type: item.mime || "text/html" });
-    const url = URL.createObjectURL(blob);
-    window.open(url, "_blank", "noopener,noreferrer");
-  };
+  if (item.state === "deleted") {
+    return (
+      <div
+        className="bosun-artifact-card bosun-artifact-card--deleted"
+        data-testid={`artifact-card-deleted:${item.id}`}
+      >
+        <div className="bosun-artifact-card__icon bosun-artifact-card__icon--deleted">
+          <FileText size={16} strokeWidth={1.8} />
+        </div>
+        <div className="bosun-artifact-card__info">
+          <div className="truncate bosun-artifact-card__title bosun-artifact-card__title--deleted">
+            {item.title}
+          </div>
+          <div className="tabular bosun-artifact-card__meta">已删除</div>
+        </div>
+      </div>
+    );
+  }
+
+  const canPreview = Boolean(onOpenPreview);
 
   return (
-    <>
-      <div
-        className="surface-card"
-        data-testid={`artifact-card:${item.id}`}
-        style={{
-          padding: "12px 14px",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 12,
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0, flex: 1 }}>
-          <div
-            style={{
-              width: 36,
-              height: 36,
-              borderRadius: 10,
-              background: "var(--fill-weak)",
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              color: "var(--subtitle)",
-              flexShrink: 0,
-            }}
-          >
-            <FileText size={18} strokeWidth={1.8} />
-          </div>
-          <div style={{ minWidth: 0 }}>
-            <div className="truncate" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>
-              {item.title}
-            </div>
-            <div className="tabular" style={{ fontSize: 12, color: "var(--description)" }}>
-              v{item.version} · {formatBytes(item.bytes)} · {item.artifactKind.toUpperCase()}
-            </div>
-          </div>
+    <div
+      className={`surface-card bosun-artifact-card${isOpen ? " bosun-artifact-card--open" : ""}${canPreview ? " bosun-artifact-card--interactive" : ""}`}
+      data-testid={`artifact-card:${item.id}`}
+      data-artifact-open={isOpen ? "true" : "false"}
+      role={canPreview ? "button" : undefined}
+      tabIndex={canPreview ? 0 : undefined}
+      aria-label={canPreview ? `预览产物 ${item.title}` : item.title}
+      onClick={canPreview ? () => onOpenPreview?.(item.id) : undefined}
+      onKeyDown={
+        canPreview
+          ? e => {
+              if (e.target !== e.currentTarget) return;
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                onOpenPreview?.(item.id);
+              }
+            }
+          : undefined
+      }
+    >
+      <div className="bosun-artifact-card__lead">
+        <div className="bosun-artifact-card__icon">
+          <FileText size={17} strokeWidth={1.8} />
         </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {onOpenExternal && (
-            <button
-              type="button"
-              className="btn btn--primary btn--sm"
-              data-testid={`artifact-open-browser:${item.id}`}
-              disabled={openingExternal}
-              onClick={async () => {
-                setOpeningExternal(true);
-                try {
-                  await onOpenExternal(item.id);
-                } finally {
-                  setOpeningExternal(false);
-                }
-              }}
-            >
-              <ExternalLink size={14} strokeWidth={1.8} />
-              <span>系统浏览器打开</span>
-            </button>
-          )}
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            onClick={() => setPreviewOpen(true)}
-          >
-            预览
-          </button>
+        <div className="bosun-artifact-card__info">
+          <div className="truncate bosun-artifact-card__title">{item.title}</div>
+          <div className="tabular bosun-artifact-card__meta">
+            v{item.version} · {formatBytes(item.bytes)} · {item.artifactKind.toUpperCase()}
+          </div>
         </div>
       </div>
 
-      <BottomSheet
-        open={previewOpen}
-        title={item.title}
-        onClose={() => setPreviewOpen(false)}
-        testId="artifact-preview-modal"
-      >
-        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <span style={{ fontSize: 12, color: "var(--description)" }}>
-            沙箱隔离预览（禁用脚本与同源访问）
-          </span>
+      <div className="bosun-artifact-card__actions">
+        {onOpenExternal && (
           <button
             type="button"
             className="btn btn--ghost btn--sm"
-            onClick={() => {
-              if (onOpenExternal) {
-                void onOpenExternal(item.id);
-              } else {
-                openInNewTab();
+            data-testid={`artifact-open-browser:${item.id}`}
+            disabled={openingExternal}
+            aria-label="在系统浏览器打开"
+            onClick={async e => {
+              e.stopPropagation();
+              setOpeningExternal(true);
+              try {
+                await onOpenExternal(item.id);
+              } finally {
+                setOpeningExternal(false);
               }
             }}
           >
-            <ExternalLink size={14} strokeWidth={1.8} />
-            <span>{onOpenExternal ? "系统浏览器打开" : "新标签打开"}</span>
+            <ExternalLink size={13} strokeWidth={1.8} />
+            <span>浏览器打开</span>
           </button>
-        </div>
-        {item.previewHtml ? (
-          <iframe
-            title={item.title}
-            sandbox=""
-            srcDoc={item.previewHtml}
-            style={{
-              width: "100%",
-              height: 360,
-              border: "1px solid var(--hairline)",
-              borderRadius: 12,
-              background: "var(--surface)",
-            }}
-          />
-        ) : (
-          <pre
-            className="mono"
-            style={{
-              margin: 0,
-              padding: 12,
-              borderRadius: 12,
-              background: "var(--bg-medium)",
-              whiteSpace: "pre-wrap",
-              fontSize: 12.5,
+        )}
+        {canPreview && (
+          <button
+            type="button"
+            className={`btn btn--sm ${isOpen ? "btn--primary" : "btn--secondary"}`}
+            data-testid={`artifact-preview-btn:${item.id}`}
+            onClick={e => {
+              e.stopPropagation();
+              onOpenPreview?.(item.id);
             }}
           >
-            {item.previewText ?? "暂无预览内容"}
-          </pre>
+            {isOpen ? "已打开" : "预览"}
+          </button>
         )}
-      </BottomSheet>
-    </>
+      </div>
+    </div>
   );
 }
 
