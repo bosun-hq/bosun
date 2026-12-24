@@ -9416,7 +9416,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
     let platform = inventory
         .get("os")
         .and_then(Value::as_str)
-        .unwrap_or("macOS")
+        .unwrap_or("Linux")
         .to_owned();
     let last_seen_ms = inventory
         .get("at")

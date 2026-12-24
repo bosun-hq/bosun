@@ -1860,6 +1860,12 @@ export class WebLiveSession implements BosunDataSource {
         }
       }
       this.emit({ type: "devices" });
+      for (const [threadId, snap] of this.threadsMap) {
+        if (snap.summary.location.machineId === msg.device && this.syncThreadStatus(threadId, snap)) this.emit({ type: "thread", threadId });
+      }
+      this.emit({ type: "threads" });
+      // Messages on their way to it now wait in its mailbox.
+      if (!online) for (const id of [...this.pendingCommands.keys()]) await this.parkMessage(id);
       return;
     }
 
@@ -2391,7 +2397,7 @@ export class WebLiveSession implements BosunDataSource {
       const machine: Machine = {
         id: opened.envelope.author,
         name: inv.name || "未命名机器",
-        os: "macOS",
+        os: inv.os ?? "Linux",
         online: this.hasPresenceRoster ? this.onlineDevices.has(opened.envelope.author) : true,
         lastSeen: formatRelativeTime(inv.at),
         lastSeenAt: inv.at,
@@ -3014,6 +3020,9 @@ export class WebLiveSession implements BosunDataSource {
     if (this.state !== "connected" || !this.socket) return false;
     const rs = this.threadRuns.get(threadId);
     if (!rs) return false;
+    // A run on a machine that can't be reached may have ended. Nobody can tell, so it does not count as running.
+    const writer = this.threadsMap.get(threadId)?.summary.location.machineId;
+    if (writer && this.hasPresenceRoster && !this.onlineDevices.has(writer)) return false;
     if (rs.latestRunId !== null) {
       return isActiveRunStatus(rs.runs.get(rs.latestRunId)?.status);
     }

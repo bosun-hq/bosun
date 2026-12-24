@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bosun_client_core::{
-    QuestionReply,
     ActionOutcome, ApprovalDecision, ApprovalStatus, ClientAction, ClientEngine, ConnectionState,
     CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, QuestionReply,
     TimelineItemView, build_signed_command, open_signed_command,

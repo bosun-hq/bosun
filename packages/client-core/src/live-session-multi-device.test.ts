@@ -504,6 +504,23 @@ describe("what a device shows after a restart", () => {
     await until(() => session.thread(h.thread)?.summary.localChanges === false);
   });
 
+  test("a machine that goes away stops counting as running, and a message on its way starts to wait", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.publish({ item: "run_1", kind: "run", run: "run_1", status: "running", data: {} });
+    const session = await h.connect(h.phone, new MemoryLocalStore());
+    await until(() => session.thread(h.thread)?.summary.running === true);
+    h.onCommand((envelope, socket) => socket.push({ v: 0, t: "queued", id: envelope.id }));
+    const sent = session.sendMessage(h.thread, "还在吗");
+    await settle();
+    h.broadcast({ v: 0, t: "presence", device: h.machine.device, online: false });
+    await sent;
+    expect(session.waitingMessages(h.thread).map(w => w.text)).toEqual(["还在吗"]);
+    expect(session.thread(h.thread)?.summary).toMatchObject({ running: false, badge: null });
+    h.broadcast({ v: 0, t: "presence", device: h.machine.device, online: true });
+    await until(() => session.thread(h.thread)?.summary.running === true);
+  });
+
   test("a message for an offline machine waits, also over a restart, until the machine answers", async () => {
     const h = await createAccountHarness();
     h.header();

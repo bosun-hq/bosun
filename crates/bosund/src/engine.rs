@@ -10071,6 +10071,7 @@ fn build_discovery_inventory_with_extras(
 
     let mut inv = json!({
         "name": cfg.machine_name,
+        "os": if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
         "at": now_ms,
         "runtimes": runtime_rows,
         "projects": projects,

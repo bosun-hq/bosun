@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   formatBytes,
+  isMachineOffline,
   formatClock,
   type ApprovalDecision,
   type ApprovalItem,
@@ -537,6 +538,7 @@ export function ThreadScreen({
                   <article key={item.id} className="assistant-block">
                     <MarkdownBody markdown={item.md} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
+                      {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
                       {item.streaming && summary.running && (
                         <span
                           data-testid={`assistant-streaming:${item.id}`}

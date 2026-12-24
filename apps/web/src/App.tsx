@@ -274,6 +274,7 @@ function BosunShell({
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
   const [creatingThread, setCreatingThread] = useState(false);
+  const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
   const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
@@ -955,6 +956,7 @@ function BosunShell({
   const source = auth.source;
 
   const homes = buildProjectHomes(source.machines(), source.threads());
+  const newThreadProject = newThreadProjectKey ? homes.byKey.get(newThreadProjectKey) : undefined;
 
   const draftProps = (draftKey: string) => {
     const change = (next: (cur: ProjectDraft) => ProjectDraft) =>
@@ -1437,6 +1439,9 @@ function BosunShell({
   };
 
   const openNewThread = () => {
+    // The project on screen is the most likely one for the next Thread.
+    const shownThreadId = isDesktop ? (workspace.focusedPane.threadId ?? activeThreadId) : activeThreadId;
+    if (!creatingThread) setNewThreadProjectKey(emptyProjectKey ?? (shownThreadId ? homes.ofThread(shownThreadId)?.key : undefined));
     setDesktopSettings(null);
     setPaletteOpen(false);
     setFindOpen(false);
@@ -1814,7 +1819,9 @@ function BosunShell({
 
               {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject)) && (
                 <NewThreadScreen
+                  key={newThreadProjectKey}
                   source={source}
+                  {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   desktop
                   draft={newThreadDraft}
                   onDraftChange={setNewThreadDraft}
@@ -1915,7 +1922,9 @@ function BosunShell({
                           ))
                         ) : (
                           <NewThreadScreen
+                            key={newThreadProjectKey}
                             source={source}
+                            {...(newThreadProject ? { startIn: newThreadProject } : {})}
                             desktop
                             draft={newThreadDraft}
                             onDraftChange={setNewThreadDraft}
@@ -2160,7 +2169,9 @@ function BosunShell({
             {creatingThread && (
               <div className="shell-detail-pane">
                 <NewThreadScreen
+                  key={newThreadProjectKey}
                   source={source}
+                  {...(newThreadProject ? { startIn: newThreadProject } : {})}
                   draft={newThreadDraft}
                   onDraftChange={setNewThreadDraft}
                   attachments={newThreadAttachments}
