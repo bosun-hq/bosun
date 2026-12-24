@@ -417,6 +417,7 @@ impl Turn {
                 status: "completed".to_owned(),
                 data,
                 native: Some(json!({ "provider": "claude", "thread": self.session })),
+                images: Vec::new(),
             });
         }
         if !clean && !interrupted {

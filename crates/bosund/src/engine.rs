@@ -3850,6 +3850,13 @@ async fn seal_extracted_images_meta(
         .collect()
 }
 
+async fn attach_images(shared: &EngineShared, thread_id: &str, images: &[ExtractedImage], data: &mut Value) {
+    let sealed = seal_extracted_images_meta(shared, thread_id, images).await;
+    if !sealed.is_empty() {
+        data["attachments"] = json!(sealed);
+    }
+}
+
 async fn prepare_tool_completion_images(
     shared: &EngineShared,
     thread_id: &str,
@@ -3860,7 +3867,8 @@ async fn prepare_tool_completion_images(
     output: Value,
     ok: bool,
 ) -> (Value, Vec<AttachmentMeta>) {
-    let (mut images, mut sanitized) = extract_tool_images(&output, Some(name));
+    let hint = orig_input.and_then(crate::runtimes::claude::image_name).unwrap_or(name);
+    let (mut images, mut sanitized) = extract_tool_images(&output, Some(hint));
     if ok && images.is_empty() && name == "imageGeneration" {
         if let Some(raw_path) = output
             .get("outputPath")
@@ -3892,7 +3900,13 @@ async fn prepare_tool_completion_images(
             }
         }
     }
-    let sealed = if ok && !images.is_empty() {
+    if let Some(blocks) = sanitized.as_array().filter(|_| !images.is_empty()) {
+        // Claude's blocks. The images are attached, so what is left is text.
+        if let Some(text) = blocks.iter().map(|b| b["text"].as_str()).collect::<Option<Vec<_>>>() {
+            sanitized = json!(text.join("\n"));
+        }
+    }
+    let sealed = if !images.is_empty() {
         seal_extracted_images_meta(shared, thread_id, &images).await
     } else {
         Vec::new()
@@ -5811,6 +5825,9 @@ impl EngineTurnDispatcher {
                                             data.insert("outputTruncated".into(), json!(false));
                                         }
                                     }
+                                    let mut data = Value::Object(data);
+                                    let images = extract_tool_images(&output["images"], None).0;
+                                    attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                     let _ = stream_shared.emit_thread_record(
                                         &stream_tid,
                                         &RecordBody {
@@ -5819,7 +5836,7 @@ impl EngineTurnDispatcher {
                                             run: Some(stream_run.clone()),
                                             ts: now_ts,
                                             status: terminal_status.to_owned(),
-                                            data: Value::Object(data),
+                                            data,
                                             native: native_ref,
                                         },
                                     );
@@ -6137,8 +6154,9 @@ impl EngineTurnDispatcher {
                                 checklist = Some(plan);
                             }
                         }
-                        TurnEvent::Item { item, kind, status, data, native } => {
+                        TurnEvent::Item { item, kind, status, mut data, native, images } => {
                             if has_thread_key {
+                                attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
                                     &RecordBody {
@@ -11226,6 +11244,10 @@ pub(crate) mod tests {
     #[cfg(unix)]
     mod s3_deletes;
     mod usage_limits;
+    #[cfg(unix)]
+    mod scripted;
+    #[cfg(unix)]
+    mod claude_turns;
     mod codex_turns;
 
     use super::*;

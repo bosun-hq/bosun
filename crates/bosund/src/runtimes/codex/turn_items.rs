@@ -235,6 +235,7 @@ impl Subagents {
             status: status.to_owned(),
             data: Value::Object(data),
             native: Some(native),
+            images: Vec::new(),
         }
     }
 }
@@ -315,6 +316,7 @@ impl UsageMeter {
             status: "completed".to_owned(),
             data: usage,
             native: Some(json!({ "provider": "codex", "thread": own, "turn": turn })),
+            images: Vec::new(),
         })
     }
 }
@@ -345,6 +347,7 @@ pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) 
             data: json!({ "request": request, "questions": questions, "answer": null,
                 "runtimeGen": runtime_gen, "delivery": "follow_up", "bind": bind }),
             native: Some(native(own, params, item)),
+            images: Vec::new(),
         })
     }).collect()
 }
