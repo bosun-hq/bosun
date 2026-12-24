@@ -1,5 +1,5 @@
 import { Database, type SQLQueryBindings } from "bun:sqlite";
-import { createPostgres, migratePostgres } from "./postgres.ts";
+import { createPostgres, migratePostgres, parsePostgresPoolMax, parsePostgresPoolMode } from "./postgres.ts";
 import { STORE_FORMAT } from "./store.ts";
 import { restoredDeletionRows, restoredPurgeObjects, sqlitePurgeCharges } from "./thread-deletion-restore.ts";
 import { envSetting, readSecretSetting } from "./config-env.ts";
@@ -153,7 +153,23 @@ async function run() {
     }
     const url = await readSecretSetting("BOSUN_API_DATABASE_URL_FILE", "BOSUN_ACCOUNT_DATABASE_URL_FILE");
     if (!url) throw new ImportError("Set BOSUN_API_DATABASE_URL_FILE (or BOSUN_ACCOUNT_DATABASE_URL_FILE) to the mounted target connection secret.");
-    const client = createPostgres(url);
+    let poolMode;
+    let max;
+    try {
+      poolMode = parsePostgresPoolMode(
+        envSetting(Bun.env, "BOSUN_API_PG_POOL_MODE", "BOSUN_ACCOUNT_PG_POOL_MODE"),
+      );
+      max = Math.max(
+        2,
+        parsePostgresPoolMax(
+          envSetting(Bun.env, "BOSUN_API_PG_POOL_MAX", "BOSUN_ACCOUNT_PG_POOL_MAX"),
+          poolMode,
+        ),
+      );
+    } catch (error) {
+      throw new ImportError(error instanceof Error ? error.message : "Invalid PostgreSQL pool configuration.");
+    }
+    const client = createPostgres(url, { poolMode, max });
     try {
       const imported = await client.begin(async tx => {
         const [ownership] = await tx<{ acquired: boolean }[]>`

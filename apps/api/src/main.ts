@@ -4,6 +4,7 @@ import { isRelayLoopback } from "@bosun/protocol";
 import { envSetting, readSecretSetting } from "./config-env.ts";
 import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
+import { parsePostgresPoolMax, parsePostgresPoolMode } from "./postgres.ts";
 import { loadPushServiceFromEnv } from "./push/service.ts";
 import { startRelay, type RelayOptions } from "./server.ts";
 import { StoreIncompatibleError } from "./store.ts";
@@ -37,6 +38,13 @@ if (!dev && (!origin || !secret || !databaseUrl)) {
 if (registration !== "closed" && registration !== "invite" && registration !== "open") {
   throw new Error("BOSUN_API_REGISTRATION must be closed, invite or open");
 }
+const pgPoolMode = parsePostgresPoolMode(
+  envSetting(Bun.env, "BOSUN_API_PG_POOL_MODE", "BOSUN_ACCOUNT_PG_POOL_MODE"),
+);
+const pgPoolMax = parsePostgresPoolMax(
+  envSetting(Bun.env, "BOSUN_API_PG_POOL_MAX", "BOSUN_ACCOUNT_PG_POOL_MAX"),
+  pgPoolMode,
+);
 const clientId = stagingFixedOtp
   ? undefined
   : envSetting(Bun.env, "BOSUN_API_GITHUB_CLIENT_ID", "BOSUN_ACCOUNT_GITHUB_CLIENT_ID");
@@ -183,7 +191,7 @@ try {
     relay = await startPostgresAccount(options, databaseUrl, () => {
       console.error(JSON.stringify({ ev: "postgres_account_lease_lost" }));
       process.exit(1);
-    }, restore);
+    }, restore, { poolMode: pgPoolMode, poolMax: pgPoolMax });
   } else {
     relay = startRelay(options);
   }
