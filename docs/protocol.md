@@ -5131,7 +5131,8 @@ behind as `waiting`, and expired ones are not carried. All blob references may h
 #### 5.17.5 A machine that was away
 
 After each connection the writer reads the mailbox up to `mailbox_end` and applies every `commit`
-before any other command, also before a `send` that was sent earlier. Until then it starts nothing by
+before any other command, also before a `send` that was sent earlier. Of several commits for one thread
+it applies the one with the highest `hlc` first, in the order of §6. Until then it starts nothing by
 itself: no queued message, wake or interrupted run. A command from a client that reaches the machine
 directly while the relay can't be reached allows this for its thread.
 
@@ -5147,7 +5148,7 @@ under the rules of §5.11. While it has commits that no other branch contains, o
 
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `draft`.
+Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5169,6 +5170,7 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
 - **Fields.**
   - `title` is a string of at most 200 characters, or `null`.
   - `pinned` and `archived` are booleans.
+  - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
   - Unknown fields are ignored (§2).
 - **Convergence.** Two clients that apply the same set of meta envelopes in any order reach the same value for every field. Conformance covers:
