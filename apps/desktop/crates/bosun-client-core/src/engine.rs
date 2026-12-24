@@ -12627,6 +12627,8 @@ fn apply_verified_record_body(
                 apply_artifact_record(d, thread_id, record);
             }
         }
+        // The status of the branch's pull request is not a message.
+        "notice" if item_id == "itm_pr_snapshot" => {}
         "notice" | "error" => {
             // While the runtime retries, the run goes on.
             let failed = kind == "error" && data["willRetry"] != true;

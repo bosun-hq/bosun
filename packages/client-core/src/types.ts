@@ -1,4 +1,5 @@
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
+import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type {
@@ -169,6 +170,8 @@ export interface ThreadSummary {
   createdAt?: number;
   /** On a main chat: what every Thread of the project starts from. */
   projectContext?: ProjectContext;
+  /** The pull request of the branch this thread works on. */
+  pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
   result?: ThreadResult;
   title: string;

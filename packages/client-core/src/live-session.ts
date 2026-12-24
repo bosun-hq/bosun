@@ -172,6 +172,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
@@ -638,7 +639,10 @@ function recordBodyToTimelineItem(
         cwd: approvalCwd(data),
         command: formatApprovalCommand(data, diffs),
         ...(isCompleteCommandApproval(data) ? { commandComplete: true as const } : {}),
-        reason: typeof data.reason === "string" ? daemonText(data.reason, nameOf) : "",
+        // A cancelled record carries its cancellation code in `reason`, not why the agent asked.
+        reason: state === "cancelled"
+          ? data.reason === "daemon_restarted" ? "Bosun 在那台机器上重启了，这个请求已失效。" : ""
+          : typeof data.reason === "string" ? daemonText(data.reason, nameOf) : "",
         state,
         ...(onceOnly ? { onceOnly: true } : {}),
         ...(diffs.length > 0 ? { diffs } : {}),
@@ -3658,6 +3662,11 @@ export class WebLiveSession implements BosunDataSource {
     } else if (body.kind === THREAD_MOVED_KIND) {
       const move = readThreadMove(body.data, body.ts);
       if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
+    } else if (body.item === PULL_REQUEST_ITEM && body.kind === "notice") {
+      if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
+      const pullRequest = readPullRequest((body.data ?? {}) as Record<string, unknown>);
+      if (pullRequest) snap.summary.pullRequest = pullRequest;
+      else delete snap.summary.pullRequest;
     } else {
       this.projectItem(snap, body, pos, first, writerId);
     }

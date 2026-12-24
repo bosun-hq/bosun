@@ -36,6 +36,7 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
+import { ThreadPullRequest } from "../components/TaskRow.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
@@ -458,6 +459,8 @@ export function ThreadScreen({
       )}
 
       {tabs}
+
+      {summary.pullRequest && <ThreadPullRequest pr={summary.pullRequest} />}
 
       {!desktop && parentBreadcrumb && (
         <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">

@@ -21,6 +21,35 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
 
+function PullRequestLink({ pr }: { pr: WorkTaskPullRequest }) {
+  return (
+    <a
+      href={pr.url}
+      target="_blank"
+      rel="noreferrer"
+      data-testid={`task-pr:${pr.number}`}
+      className="bosun-pr-row"
+      title={`${pr.repo} #${pr.number}`}
+    >
+      <span className={`bosun-pr-row__icon${pr.state ? ` bosun-pr-row__icon--${pr.state}` : ""}`}>
+        {pr.state === "merged" ? <GitMerge size={14} strokeWidth={2} /> : <GitPullRequest size={14} strokeWidth={2} />}
+      </span>
+      <span className="tabular bosun-pr-row__number">#{pr.number}</span>
+      {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
+    </a>
+  );
+}
+
+/** The pull request of a thread's branch, under the thread's header. */
+export function ThreadPullRequest({ pr }: { pr: WorkTaskPullRequest }) {
+  return (
+    <div className="bosun-thread-pr" data-testid="thread-pr">
+      <PullRequestLink pr={pr} />
+      {pr.title && <span className="truncate">{pr.title}</span>}
+    </div>
+  );
+}
+
 function PullRequestRow({ pr, rowsBelow, active }: { pr: WorkTaskPullRequest; rowsBelow: number; active: boolean }) {
   return (
     <>
@@ -29,20 +58,7 @@ function PullRequestRow({ pr, rowsBelow, active }: { pr: WorkTaskPullRequest; ro
         style={{ "--rows-below": rowsBelow } as React.CSSProperties}
         aria-hidden="true"
       />
-      <a
-        href={pr.url}
-        target="_blank"
-        rel="noreferrer"
-        data-testid={`task-pr:${pr.number}`}
-        className="bosun-pr-row"
-        title={`${pr.repo} #${pr.number}`}
-      >
-        <span className={`bosun-pr-row__icon${pr.state ? ` bosun-pr-row__icon--${pr.state}` : ""}`}>
-          {pr.state === "merged" ? <GitMerge size={14} strokeWidth={2} /> : <GitPullRequest size={14} strokeWidth={2} />}
-        </span>
-        <span className="tabular bosun-pr-row__number">#{pr.number}</span>
-        {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
-      </a>
+      <PullRequestLink pr={pr} />
     </>
   );
 }

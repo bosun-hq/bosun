@@ -8249,6 +8249,22 @@ button.settings-row:hover {
   text-decoration: none;
 }
 
+.bosun-thread-pr {
+  --pr-row: 32px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-pr .bosun-pr-row {
+  flex-shrink: 0;
+}
+
 .bosun-pr-row:hover .bosun-pr-row__number {
   text-decoration: underline;
 }

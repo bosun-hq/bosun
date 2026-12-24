@@ -7,6 +7,7 @@ export interface WorkTaskPullRequest {
   repo: string;
   number: number;
   url: string;
+  title?: string;
   /** Absent when nothing has reported on the pull request yet. */
   state?: PullRequestState;
 }
@@ -27,9 +28,32 @@ function parseUrl(text: string | undefined): WorkTaskPullRequest | null {
   return match ? { repo: match[1]!, number: Number(match[2]), url: match[0] } : null;
 }
 
-/** Pull requests this session opened itself. Ones it only mentions are not its own, so they are left out. */
+/** The record in which a thread's machine keeps the pull request of its branch. */
+export const PULL_REQUEST_ITEM = "itm_pr_snapshot";
+
+const FAILED_CHECK = /^(ACTION_REQUIRED|CANCELLED|ERROR|FAILURE|STALE|STARTUP_FAILURE|TIMED_OUT)$/;
+const PASSED_CHECK = /^(SUCCESS|NEUTRAL|SKIPPED)$/;
+
+/** Undefined when the branch has no pull request. */
+export function readPullRequest(data: Record<string, unknown>): WorkTaskPullRequest | undefined {
+  const { url, title, state, checks } = (data.snapshot ?? {}) as Record<string, unknown>;
+  const pr = typeof url === "string" ? parseUrl(url) : null;
+  if (!pr) return undefined;
+  const results = Array.isArray(checks) ? checks.map(check => String(check?.state)) : [];
+  const shown: PullRequestState | undefined =
+    state === "MERGED" ? "merged"
+    : state === "CLOSED" ? "closed"
+    : results.length === 0 ? undefined
+    : results.some(result => FAILED_CHECK.test(result)) ? "checks_failed"
+    : results.every(result => PASSED_CHECK.test(result)) ? "checks_passed"
+    : "checks_running";
+  return { ...pr, ...(typeof title === "string" && title ? { title } : {}), ...(shown ? { state: shown } : {}) };
+}
+
+/** Pull requests of this session: its branch's, and those it opened itself. Ones it only mentions are left out. */
 export function pullRequestsOpenedIn(snapshot: ThreadSnapshot): WorkTaskPullRequest[] {
   const found = new Map<string, WorkTaskPullRequest>();
+  const own = snapshot.summary.pullRequest;
   for (const item of snapshot.items) {
     if (item.kind !== "tool_run") continue;
     for (const step of item.steps) {
@@ -37,6 +61,11 @@ export function pullRequestsOpenedIn(snapshot: ThreadSnapshot): WorkTaskPullRequ
       const pr = parseUrl(step.output);
       if (pr) found.set(pr.url, pr);
     }
+  }
+  // The machine reads this one from GitHub, so it also has a state.
+  if (own) {
+    for (const url of found.keys()) if (url.toLowerCase() === own.url.toLowerCase()) found.delete(url);
+    found.set(own.url, own);
   }
   return [...found.values()];
 }
