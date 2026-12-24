@@ -6,6 +6,8 @@
 //! - Joiner (`run_pair_joiner_ws`): fresh Mac requests approval from an online Web/client sponsor.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::path::Path;
 use std::time::Duration;
 
 use bosun_crypto::{
@@ -20,11 +22,15 @@ use bosun_protocol::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
 use crate::account_http::AccountHttpClient;
+#[cfg(unix)]
+use crate::editor;
 use crate::relay::{
     RelayError, append_dev_entry_ws, connect_raw_auth_ws, fetch_all_devs_ws, fetch_all_grants_ws,
     send_grant_ws,
@@ -893,4 +899,369 @@ pub async fn run_pair_joiner_ws(
     .await;
     let _ = dev_ws.close(None).await;
     verified_entries
+}
+
+/// Verified result of sponsoring a same-host local Bosun daemon over `pair.sock`.
+#[derive(Debug, Clone)]
+pub struct LocalMachinePairOutcome {
+    pub machine_device_id: String,
+    pub machine_name: String,
+    pub machine_platform: String,
+    pub updated_entries: Vec<Value>,
+}
+
+#[cfg(unix)]
+async fn write_local_pair_json(
+    write_half: &mut tokio::net::unix::OwnedWriteHalf,
+    socket_path: &Path,
+    uid: u32,
+    inode: (u64, u64),
+    msg: &Value,
+) -> Result<(), RelayError> {
+    editor::verify_local_relay_inode(socket_path, uid, inode)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let bytes = canonical_bytes(msg).map_err(|e| RelayError::Crypto(e.to_string()))?;
+    if bytes.len() > PAIR_MAX_BYTES || bytes.contains(&b'\n') {
+        return Err(RelayError::Protocol("pair_limit".into()));
+    }
+    write_half
+        .write_all(&bytes)
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    write_half
+        .write_all(b"\n")
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    write_half
+        .flush()
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))
+}
+
+#[cfg(unix)]
+async fn read_local_pair_json(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    timeout: Duration,
+) -> Result<Value, RelayError> {
+    let mut line = String::new();
+    let n = tokio::time::timeout(timeout, reader.read_line(&mut line))
+        .await
+        .map_err(|_| RelayError::Transport("Timed out waiting for local pairing message".into()))?
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    if n == 0 {
+        return Err(RelayError::Transport("Local pairing socket closed".into()));
+    }
+    if line.len() > PAIR_MAX_BYTES + 1 {
+        return Err(RelayError::Protocol("pair_limit".into()));
+    }
+    let val: Value =
+        serde_json::from_str(line.trim_end_matches('\n')).map_err(|e| RelayError::Protocol(e.to_string()))?;
+    if val.get("t").and_then(Value::as_str) == Some("pair_abort") {
+        let reason = val
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or("aborted");
+        return Err(RelayError::Protocol(reason.to_owned()));
+    }
+    Ok(val)
+}
+
+/// Enrolls THIS host's unpaired local Bosun daemon (`bosun daemon`) for the signed-in account over
+/// the kernel-verified same-UID `0600` Unix socket `pair.sock` (`mode: { kind: "local" }`).
+///
+/// Security invariants:
+/// - Strictly same-host Unix domain socket (`0600`, same UID, pinned inode); NEVER accepts or
+///   auto-authorizes remote machines.
+/// - Refuses revoked machine identities and key mismatches (`revoked` / `duplicate_device`).
+/// - Grants ONLY committed account keys (`scope == account_id`), never unrelated thread keys.
+#[cfg(unix)]
+pub async fn run_local_machine_pair_sponsor(
+    pair_sock_path: &Path,
+    ws_url: &str,
+    account_id: &str,
+    sponsor_device: &DeviceIdentity,
+    trusted_list: DeviceList,
+    timeout: Duration,
+) -> Result<LocalMachinePairOutcome, RelayError> {
+    if !is_account_id(account_id) {
+        return Err(RelayError::Protocol("invalid_account".into()));
+    }
+    let _ = relay_origin_of(ws_url)?;
+
+    let (std_stream, inode, uid) = editor::connect_verified_unix_stream(pair_sock_path)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let unix_stream = tokio::net::UnixStream::from_std(std_stream)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let (read_half, mut write_half) = unix_stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // Fetch authoritative up-to-date DeviceList before offering checkpoint to the local daemon.
+    let mut dev_ws = connect_raw_auth_ws(
+        ws_url,
+        account_id,
+        &sponsor_device.device,
+        &sponsor_device.sign_seed,
+        RelayAuthMode::Device,
+        timeout,
+    )
+    .await?;
+
+    let flow: Result<LocalMachinePairOutcome, RelayError> = async {
+        let initial_ckpt = trusted_list.checkpoint().ok();
+        let remote_entries = fetch_all_devs_ws(&mut dev_ws, account_id, timeout).await?;
+        let mut current = DeviceList::verify(account_id, &remote_entries, initial_ckpt.as_ref())
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        current
+            .require_open()
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        current
+            .require_active(&sponsor_device.device, Some(DeviceRole::Client))
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+        let offer_ckpt = current
+            .checkpoint()
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        write_local_pair_json(
+            &mut write_half,
+            pair_sock_path,
+            uid,
+            inode,
+            &json!({
+                "t": "pair_offer",
+                "account": account_id,
+                "ckpt": {
+                    "account": offer_ckpt.account,
+                    "seq": offer_ckpt.seq,
+                    "hash": offer_ckpt.hash,
+                },
+                "relay": ws_url,
+            }),
+        )
+        .await?;
+
+        let req_val = read_local_pair_json(&mut reader, timeout).await?;
+        if req_val.get("t").and_then(Value::as_str) != Some("join_request")
+            || req_val.get("account").and_then(Value::as_str) != Some(account_id)
+            || req_val.get("role").and_then(Value::as_str) != Some("machine")
+        {
+            let _ = write_local_pair_json(
+                &mut write_half,
+                pair_sock_path,
+                uid,
+                inode,
+                &json!({ "t": "pair_abort", "reason": "wrong_role" }),
+            )
+            .await;
+            return Err(RelayError::Protocol("wrong_role".into()));
+        }
+
+        let machine_device = req_val
+            .get("device")
+            .and_then(Value::as_str)
+            .filter(|id| is_device_id(id))
+            .ok_or_else(|| RelayError::Protocol("invalid_device".into()))?
+            .to_owned();
+        let machine_name = req_val
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_display_name(s))
+            .unwrap_or("This Mac")
+            .to_owned();
+        let machine_platform = req_val
+            .get("platform")
+            .and_then(Value::as_str)
+            .filter(|s| is_safe_display_name(s))
+            .unwrap_or("darwin")
+            .to_owned();
+
+        let jr = JoinRequest {
+            device: machine_device.clone(),
+            role: DeviceRole::Machine,
+            sign: req_val
+                .get("sign")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            box_key: req_val
+                .get("box")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            proof: req_val
+                .get("proof")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        };
+        if let Err(err) = verify_join_request(account_id, &jr) {
+            let _ = write_local_pair_json(
+                &mut write_half,
+                pair_sock_path,
+                uid,
+                inode,
+                &json!({ "t": "pair_abort", "reason": "bad_proof" }),
+            )
+            .await;
+            return Err(RelayError::Crypto(err.to_string()));
+        }
+        let joiner_sign: [u8; 32] = from_b64u_fixed::<32>(&jr.sign)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        let joiner_box: [u8; 32] = from_b64u_fixed::<32>(&jr.box_key)
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        if x25519_shared_secret(&[1u8; 32], &joiner_box).is_err() {
+            let _ = write_local_pair_json(
+                &mut write_half,
+                pair_sock_path,
+                uid,
+                inode,
+                &json!({ "t": "pair_abort", "reason": "bad_box_key" }),
+            )
+            .await;
+            return Err(RelayError::Protocol("bad_box_key".into()));
+        }
+
+        // Publish signed `add` entry for the local machine (refusing revoked or conflicting devices).
+        for attempt in 0..4 {
+            if attempt > 0 {
+                let ckpt = current
+                    .checkpoint()
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                let refreshed = fetch_all_devs_ws(&mut dev_ws, account_id, timeout).await?;
+                current = DeviceList::verify(account_id, &refreshed, Some(&ckpt))
+                    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            }
+            current
+                .require_open()
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            current
+                .require_active(&sponsor_device.device, Some(DeviceRole::Client))
+                .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+            if let Some(existing) = current.get(&jr.device) {
+                if existing.revoked_seq.is_some() {
+                    let _ = write_local_pair_json(
+                        &mut write_half,
+                        pair_sock_path,
+                        uid,
+                        inode,
+                        &json!({ "t": "pair_abort", "reason": "revoked" }),
+                    )
+                    .await;
+                    return Err(RelayError::Protocol("revoked".into()));
+                }
+                if existing.role != DeviceRole::Machine
+                    || existing.sign != joiner_sign
+                    || existing.box_pub != joiner_box
+                {
+                    let _ = write_local_pair_json(
+                        &mut write_half,
+                        pair_sock_path,
+                        uid,
+                        inode,
+                        &json!({ "t": "pair_abort", "reason": "duplicate_device" }),
+                    )
+                    .await;
+                    return Err(RelayError::Protocol("duplicate_device".into()));
+                }
+                break;
+            }
+
+            let add = build_add_entry(
+                &current,
+                &sponsor_device.device,
+                &sponsor_device.sign_seed,
+                &jr,
+                chrono::Utc::now().timestamp_millis().max(0) as u64,
+            )
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+            match append_dev_entry_ws(&mut dev_ws, account_id, &add, timeout).await {
+                Ok(()) => {
+                    current
+                        .append(&add)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                    break;
+                }
+                Err(RelayError::Protocol(code)) if code == "seq_conflict" && attempt < 3 => {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        // Open sponsor's committed account keys (`scope == account_id` ONLY for machine role) and grant to local machine.
+        let raw_grants =
+            fetch_all_grants_ws(&mut dev_ws, account_id, &sponsor_device.device, timeout).await?;
+        let mut account_keys: BTreeMap<String, CommittedKey> = BTreeMap::new();
+        for raw_g in &raw_grants {
+            if let Ok(opened) = open_grant(raw_g, &current, sponsor_device)
+                && opened.scope == account_id
+            {
+                account_keys.entry(opened.key.clone()).or_insert(CommittedKey {
+                    account: opened.account.clone(),
+                    scope: opened.scope.clone(),
+                    key: opened.key.clone(),
+                    secret: opened.secret,
+                    from_epoch: opened.from_epoch,
+                    commit: opened.commit.clone(),
+                    authority: opened.authority.clone(),
+                });
+            }
+        }
+        let mut required_keys: Vec<String> = Vec::new();
+        for entry in current.entries() {
+            if entry.get("op").and_then(Value::as_str) == Some("key")
+                && let Some(key_id) = entry.get("key").and_then(Value::as_str)
+            {
+                if !account_keys.contains_key(key_id) {
+                    return Err(RelayError::Crypto(
+                        "missing_key: sponsor does not hold committed account key".into(),
+                    ));
+                }
+                required_keys.push(key_id.to_owned());
+            }
+        }
+        for key_id in &required_keys {
+            if let Some(mat) = account_keys.get(key_id) {
+                let grant_env =
+                    build_grant(mat, &jr.device, &joiner_box, sponsor_device, &current)
+                        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+                send_grant_ws(&mut dev_ws, &grant_env, timeout).await?;
+            }
+        }
+
+        let done_ckpt = current
+            .checkpoint()
+            .map_err(|e| RelayError::Crypto(e.to_string()))?;
+        write_local_pair_json(
+            &mut write_half,
+            pair_sock_path,
+            uid,
+            inode,
+            &json!({
+                "t": "pair_done",
+                "account": account_id,
+                "ckpt": {
+                    "account": done_ckpt.account,
+                    "seq": done_ckpt.seq,
+                    "hash": done_ckpt.hash,
+                },
+            }),
+        )
+        .await?;
+
+        Ok(LocalMachinePairOutcome {
+            machine_device_id: machine_device,
+            machine_name,
+            machine_platform,
+            updated_entries: current.entries().to_vec(),
+        })
+    }
+    .await;
+
+    let _ = dev_ws.close(None).await;
+    let _ = write_half.shutdown().await;
+    flow
 }

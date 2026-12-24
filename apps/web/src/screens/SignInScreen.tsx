@@ -1,27 +1,40 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
   ChevronDown,
   ChevronRight,
   KeyRound,
+  Loader2,
   Lock,
-  Mail,
+  Moon,
+  Pause,
+  Play,
   RefreshCw,
-  Server,
   Smartphone,
+  Sun,
   X,
 } from "lucide-react";
 import {
+  AccountHttpError,
+  clearActivePendingOtp,
+  clearAllPendingOtp,
   createAccountLocalStore,
+  createPendingOtpRecord,
   DEFAULT_RELAY_URL,
   DesktopBridgeDataSource,
   IndexedDbLocalStore,
   loadDeviceKeys,
+  loadPendingOtp,
+  normalizePendingOtpRelayUrl,
   prepareAccountLocalStore,
   recoverySyncSlotFor,
+  remainingCooldownSeconds,
   saveDeviceKeys,
+  savePendingOtp,
   savePersistedWebSession,
+  subscribePendingOtpCrossTab,
+  updatePendingOtpCooldown,
   validateRelayUrl,
   WebAccountClient,
   WebDeviceKeys,
@@ -31,12 +44,14 @@ import {
   type DesktopPairingStarted,
   type DeviceKeyStore,
   type FetchLike,
+  type PendingOtpRecord,
   type RecoverySyncKeyStore,
   type SecondaryPairingHandle,
   type WebLocalStore,
 } from "@bosun/client-core";
 import { ProtocolError } from "@bosun/protocol";
 import { BosunMark } from "../components/Primitives.tsx";
+import { SignInWorkflowGraphic } from "../components/SignInWorkflowGraphic.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 
 export interface WebAuthServices {
@@ -86,6 +101,20 @@ const STALE_RECOVERY_CODES = new Set([
   "recovery_upgrade_required",
 ]);
 
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function sanitizeOtpInput(raw: string): string {
+  return raw.normalize("NFKC").replace(/\D+/g, "").slice(0, 6);
+}
+
+function readReducedMotionPreference(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
 export function SignInScreen({
   notice,
   canRetryRestore,
@@ -110,15 +139,30 @@ export function SignInScreen({
   /** ONLY provided when an already-validated packaged Mac native local bridge opened sign-in. Never set on standalone Web. */
   onReturnToNativeLocal?: () => void;
 }) {
-  const { relayUrl, setRelayUrl } = usePreferences();
+  const { relayUrl, setRelayUrl, resolvedTheme, setTheme } = usePreferences();
   const initialServerUrl = desktopBridge?.relayUrl || relayUrl || DEFAULT_RELAY_URL;
   const allowLoopback = authServices?.allowInsecureLoopback ?? (Boolean(desktopBridge) || isLoopbackBrowserOrigin());
 
-  const [urlInput, setUrlInput] = useState(initialServerUrl);
+  // Restore any active non-expired pending OTP metadata synchronously on mount (never stores OTP digits).
+  const initialPendingRef = useRef<PendingOtpRecord | null | undefined>(undefined);
+  if (initialPendingRef.current === undefined) {
+    initialPendingRef.current = !desktopBridge ? loadPendingOtp() : null;
+  }
+  const initialPending = initialPendingRef.current;
+
+  const [urlInput, setUrlInput] = useState(() =>
+    initialPending && normalizePendingOtpRelayUrl(initialServerUrl) !== initialPending.relayUrl
+      ? initialPending.relayUrl
+      : initialServerUrl,
+  );
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [email, setEmail] = useState("");
+  const [email, setEmail] = useState(() => initialPending?.email ?? "");
   const [otp, setOtp] = useState("");
-  const [step, setStep] = useState<"email" | "otp" | "existing-account">("email");
+  const [step, setStep] = useState<"email" | "otp" | "existing-account">(() =>
+    initialPending ? "otp" : "email",
+  );
+  const [pendingOtp, setPendingOtp] = useState<PendingOtpRecord | null>(() => initialPending);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const [existingCtx, setExistingCtx] = useState<ExistingAccountContext | null>(null);
   const [passphrase, setPassphrase] = useState("");
   const [manualRecoveryOpen, setManualRecoveryOpen] = useState(false);
@@ -129,10 +173,96 @@ export function SignInScreen({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [workflowPaused, setWorkflowPaused] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState<boolean>(() => readReducedMotionPreference());
 
+  const emailInputRef = useRef<HTMLInputElement | null>(null);
+  const otpInputRef = useRef<HTMLInputElement | null>(null);
+  const prevStepRef = useRef<"email" | "otp" | "existing-account">(step);
   const keyStoreRef = useRef<DeviceKeyStore | null>(null);
   const recoverySyncRef = useRef<RecoverySyncKeyStore | null>(null);
   const authStoreRef = useRef<WebLocalStore | null>(null);
+
+  const resendCooldownSec = pendingOtp ? remainingCooldownSeconds(pendingOtp, nowMs) : 0;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const onChange = (event: MediaQueryListEvent) => setReducedMotion(event.matches);
+    setReducedMotion(mq.matches);
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", onChange);
+      return () => mq.removeEventListener("change", onChange);
+    }
+    return undefined;
+  }, []);
+
+  // Auto-focus OTP input when entering OTP step, and return focus cleanly to email on back navigation.
+  useEffect(() => {
+    const prevStep = prevStepRef.current;
+    prevStepRef.current = step;
+    if (step === "otp") {
+      otpInputRef.current?.focus({ preventScroll: true });
+    } else if (step === "email" && prevStep !== "email") {
+      emailInputRef.current?.focus({ preventScroll: true });
+    }
+  }, [step]);
+
+  // Timestamp-driven 1s cooldown ticker + immediate wall-clock snap on visibility/focus resume.
+  useEffect(() => {
+    if (step !== "otp" || !pendingOtp) return;
+    const syncClock = () => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (!desktopBridge) {
+        const fresh = loadPendingOtp({ email: pendingOtp.email, relayUrl: pendingOtp.relayUrl, now: currentNow });
+        if (fresh && fresh.cooldownUntilMs !== pendingOtp.cooldownUntilMs) {
+          setPendingOtp(fresh);
+        }
+      }
+    };
+    syncClock();
+    const onVisibility = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        syncClock();
+      }
+    };
+    window.addEventListener("focus", syncClock);
+    document.addEventListener("visibilitychange", onVisibility);
+    const id =
+      remainingCooldownSeconds(pendingOtp, Date.now()) > 0
+        ? window.setInterval(() => setNowMs(Date.now()), 1000)
+        : null;
+    return () => {
+      window.removeEventListener("focus", syncClock);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (id !== null) window.clearInterval(id);
+    };
+  }, [step, pendingOtp, desktopBridge]);
+
+  // Cross-tab synchronization for resend cooldown & completed login clears.
+  useEffect(() => {
+    if (desktopBridge || step !== "otp" || !pendingOtp) return;
+    return subscribePendingOtpCrossTab(
+      next => {
+        setNowMs(Date.now());
+        if (next) {
+          setPendingOtp(next);
+        }
+      },
+      { email: pendingOtp.email, relayUrl: pendingOtp.relayUrl },
+    );
+  }, [desktopBridge, step, pendingOtp?.email, pendingOtp?.relayUrl]);
+
+  const resumablePendingForInput = useMemo(() => {
+    void nowMs;
+    if (desktopBridge || step !== "email") return null;
+    const trimmed = email.trim();
+    if (!trimmed) return null;
+    const normalizedRelay = normalizePendingOtpRelayUrl(urlInput);
+    if (!normalizedRelay) return null;
+    return loadPendingOtp({ email: trimmed, relayUrl: normalizedRelay });
+  }, [desktopBridge, step, email, urlInput, nowMs]);
 
   const getKeyStore = (): DeviceKeyStore => {
     if (authServices?.keyStore) return authServices.keyStore;
@@ -247,6 +377,8 @@ export function SignInScreen({
         },
         allowLoopback,
       );
+      clearAllPendingOtp();
+      setPendingOtp(null);
       onAuthenticated(session, {
         relayUrl: params.socketUrl,
         accountId: params.accountId,
@@ -275,6 +407,76 @@ export function SignInScreen({
     e.preventDefault();
     const trimmedEmail = email.trim();
     if (!trimmedEmail) return;
+    if (!EMAIL_PATTERN.test(trimmedEmail)) {
+      setErrorMsg("请输入有效的邮箱地址");
+      emailInputRef.current?.focus({ preventScroll: true });
+      return;
+    }
+    const validated = validatedServerOrError();
+    if (!validated) return;
+
+    // If this mailbox already has an active cooldown in local metadata, jump directly back to the OTP
+    // step with the exact remaining countdown instead of triggering a redundant send / 429.
+    if (!desktopBridge) {
+      const existing = loadPendingOtp({ email: trimmedEmail, relayUrl: validated.socketUrl });
+      if (existing && remainingCooldownSeconds(existing) > 0) {
+        savePendingOtp(existing);
+        setPendingOtp(existing);
+        setNowMs(Date.now());
+        setStep("otp");
+        setOtp("");
+        setStatusMsg(null);
+        setErrorMsg(null);
+        return;
+      }
+    }
+
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      if (desktopBridge) {
+        await desktopBridge.sendDesktopEmailOtp(validated.httpOrigin, trimmedEmail);
+      } else {
+        const client = new WebAccountClient({
+          relayUrl: validated.socketUrl,
+          allowInsecureLoopback: allowLoopback,
+          ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+          ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
+        });
+        await client.sendEmailOtp(trimmedEmail);
+      }
+      const nextRec = createPendingOtpRecord({ email: trimmedEmail, relayUrl: validated.socketUrl });
+      if (!desktopBridge) savePendingOtp(nextRec);
+      setPendingOtp(nextRec);
+      setNowMs(Date.now());
+      setStep("otp");
+      setOtp("");
+    } catch (err) {
+      if (err instanceof AccountHttpError && err.status === 429) {
+        const waitSec = err.retryAfterSeconds ?? 60;
+        const cooled = createPendingOtpRecord({
+          email: trimmedEmail,
+          relayUrl: validated.socketUrl,
+          cooldownSeconds: waitSec,
+        });
+        if (!desktopBridge) savePendingOtp(cooled);
+        setPendingOtp(cooled);
+        setNowMs(Date.now());
+        setStep("otp");
+        setOtp("");
+        setErrorMsg(`验证码已发送，请 ${waitSec} 秒后再重新发送。`);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "验证码发送失败，请检查网络或服务地址设置。");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResendOtp = async () => {
+    const trimmedEmail = email.trim();
+    if (!trimmedEmail || busy || resendCooldownSec > 0) return;
     const validated = validatedServerOrError();
     if (!validated) return;
     setBusy(true);
@@ -292,41 +494,43 @@ export function SignInScreen({
         });
         await client.sendEmailOtp(trimmedEmail);
       }
-      setStep("otp");
-      setOtp("");
-      setStatusMsg(`已向 ${trimmedEmail} 发送 6 位验证码。`);
+      const nextRec = createPendingOtpRecord({ email: trimmedEmail, relayUrl: validated.socketUrl });
+      if (!desktopBridge) savePendingOtp(nextRec);
+      setPendingOtp(nextRec);
+      setNowMs(Date.now());
+      setStatusMsg("已重新发送验证码，请查收最新邮件。");
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "验证码发送失败，请检查网络或服务地址设置。");
+      if (err instanceof AccountHttpError && err.status === 429) {
+        const waitSec = err.retryAfterSeconds ?? 60;
+        const updated = pendingOtp
+          ? updatePendingOtpCooldown(pendingOtp, waitSec)
+          : createPendingOtpRecord({
+              email: trimmedEmail,
+              relayUrl: validated.socketUrl,
+              cooldownSeconds: waitSec,
+            });
+        if (!desktopBridge) savePendingOtp(updated);
+        setPendingOtp(updated);
+        setNowMs(Date.now());
+        setErrorMsg(`操作过于频繁，请 ${waitSec} 秒后再重新发送。`);
+      } else {
+        // Delivery/network failure: do NOT lock out resend; keep button actionable with inline error.
+        setErrorMsg(err instanceof Error ? err.message : "重新发送失败，请稍后重试。");
+      }
     } finally {
       setBusy(false);
     }
   };
 
-  const handleResendOtp = async () => {
-    const trimmedEmail = email.trim();
-    if (!trimmedEmail || busy) return;
-    const validated = validatedServerOrError();
-    if (!validated) return;
-    setBusy(true);
+  const handleResumeExistingPending = () => {
+    if (!resumablePendingForInput) return;
+    savePendingOtp(resumablePendingForInput);
+    setPendingOtp(resumablePendingForInput);
+    setNowMs(Date.now());
+    setOtp("");
     setErrorMsg(null);
-    try {
-      if (desktopBridge) {
-        await desktopBridge.sendDesktopEmailOtp(validated.httpOrigin, trimmedEmail);
-      } else {
-        const client = new WebAccountClient({
-          relayUrl: validated.socketUrl,
-          allowInsecureLoopback: allowLoopback,
-          ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
-          ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
-        });
-        await client.sendEmailOtp(trimmedEmail);
-      }
-      setStatusMsg(`已重新发送验证码至 ${trimmedEmail}。`);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "重新发送失败，请稍后重试。");
-    } finally {
-      setBusy(false);
-    }
+    setStatusMsg(null);
+    setStep("otp");
   };
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
@@ -347,6 +551,8 @@ export function SignInScreen({
         const outcome = await desktopBridge.signInDesktopEmailOtp(validated.httpOrigin, trimmedEmail, trimmedOtp);
         setOtp("");
         if (outcome.kind === "signedIn") {
+          clearAllPendingOtp();
+          setPendingOtp(null);
           onDesktopAuthenticated?.(desktopBridge);
           return;
         }
@@ -704,6 +910,9 @@ export function SignInScreen({
     if (desktopPairing && desktopBridge) {
       void desktopBridge.cancelDesktopPairing().catch(() => {});
     }
+    if (!desktopBridge) {
+      clearActivePendingOtp();
+    }
     setDesktopPairing(null);
     setExistingCtx(null);
     setOtp("");
@@ -716,502 +925,547 @@ export function SignInScreen({
   };
 
   const customServerActive = !isDefaultServerUrl(urlInput);
+  const headingText =
+    step === "otp" ? "输入验证码" : step === "existing-account" ? "授权此设备" : "登录 Bosun";
+  const emailSendLabel = busy
+    ? "发送中…"
+    : resumablePendingForInput && remainingCooldownSeconds(resumablePendingForInput, nowMs) > 0
+      ? "继续验证"
+      : "发送验证码";
+  const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
+  const themeToggleLabel = resolvedTheme === "dark" ? "切换浅色模式" : "切换深色模式";
+  const pauseToggleLabel = workflowPaused ? "继续动画" : "暂停动画";
 
   return (
-    <div
-      data-testid="signin-screen"
-      style={{
-        minHeight: "100%",
-        width: "100%",
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "center",
-        padding: "calc(24px + var(--safe-top)) 18px calc(24px + var(--safe-bottom))",
-        background: "var(--bg)",
-      }}
-    >
-      <div style={{ width: "100%", maxWidth: 400, display: "flex", flexDirection: "column", gap: 18 }}>
-        <div style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 10, textAlign: "center" }}>
-          <BosunMark size={38} />
-          <div>
-            <h1 style={{ margin: 0, fontSize: 22, fontWeight: 600, color: "var(--title)" }}>
-              登录 Bosun
-            </h1>
-            <p style={{ margin: "4px 0 0", fontSize: 13.5, color: "var(--description)" }}>
-              输入邮箱，通过验证码登录
-            </p>
+    <div data-testid="signin-screen" className="bosun-signin">
+      <div className="bosun-signin__shell">
+        <header className="bosun-signin__header">
+          <div className="bosun-signin__wordmark">
+            <BosunMark size={26} />
+            <span>Bosun</span>
           </div>
-        </div>
-
-        {notice && (
-          <div
-            role="status"
-            data-testid="signin-notice"
-            style={{
-              padding: "10px 12px",
-              borderRadius: 12,
-              border: "1px solid var(--warning-border)",
-              background: "var(--warning-bg)",
-              color: "var(--warning-fg)",
-              fontSize: 12.5,
-              lineHeight: 1.5,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 10,
-            }}
-          >
-            <span style={{ flex: 1, minWidth: 0 }}>{notice}</span>
-            {canRetryRestore && onRetryRestore && (
-              <button
-                type="button"
-                data-testid="retry-restore-btn"
-                className="btn btn--secondary btn--sm"
-                style={{ flexShrink: 0 }}
-                disabled={busy}
-                onClick={onRetryRestore}
-              >
-                <RefreshCw size={13} strokeWidth={1.8} />
-                <span>重试连接</span>
-              </button>
-            )}
-          </div>
-        )}
-
-        <div className="surface-card" style={{ padding: 20, display: "flex", flexDirection: "column", gap: 14 }}>
-          {step === "email" && (
-            <form onSubmit={handleSendOtp} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--subtitle)" }}>邮箱地址</span>
-                <input
-                  type="email"
-                  required
-                  autoComplete="email"
-                  className="field"
-                  data-testid="signin-email-input"
-                  placeholder="you@example.com"
-                  value={email}
-                  onChange={e => setEmail(e.target.value)}
-                />
-              </label>
-
-              <button
-                type="submit"
-                className="btn btn--primary"
-                data-testid="signin-send-otp-btn"
-                disabled={busy || !email.trim()}
-              >
-                <Mail size={16} strokeWidth={1.8} />
-                <span>{busy ? "发送中…" : "继续"}</span>
-              </button>
-            </form>
-          )}
-
-          {step === "otp" && (
-            <form onSubmit={handleVerifyOtp} style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              <div
-                style={{
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  padding: "8px 10px",
-                  borderRadius: 10,
-                  background: "var(--bg-medium)",
-                  border: "1px solid var(--hairline)",
-                  fontSize: 12.5,
-                  color: "var(--subtitle)",
-                }}
-              >
-                <span className="mono" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                  {email.trim()}
-                </span>
-                <button
-                  type="button"
-                  data-testid="signin-change-email-btn"
-                  style={{
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--link, var(--accent))",
-                    fontSize: 12,
-                    cursor: "pointer",
-                    flexShrink: 0,
-                    padding: 0,
-                  }}
-                  disabled={busy}
-                  onClick={resetToEmailStep}
-                >
-                  更换邮箱
-                </button>
-              </div>
-
-              <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--subtitle)" }}>6 位邮箱验证码</span>
-                <input
-                  type="text"
-                  inputMode="numeric"
-                  autoComplete="one-time-code"
-                  className="field mono tabular"
-                  data-testid="signin-otp-input"
-                  placeholder="000000"
-                  value={otp}
-                  onChange={e => setOtp(e.target.value)}
-                />
-              </label>
-
-              <div style={{ display: "flex", gap: 8 }}>
-                <button
-                  type="submit"
-                  className="btn btn--primary"
-                  data-testid="signin-verify-otp-btn"
-                  style={{ flex: 1 }}
-                  disabled={busy || !otp.trim()}
-                >
-                  {busy ? "正在登录…" : "验证并登录"}
-                </button>
-                <button
-                  type="button"
-                  className="btn btn--secondary"
-                  data-testid="signin-resend-otp-btn"
-                  disabled={busy}
-                  onClick={() => void handleResendOtp()}
-                >
-                  重发
-                </button>
-              </div>
-            </form>
-          )}
-
-          {step === "existing-account" && existingCtx && (
-            <div data-testid="signin-existing-account" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                <div style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>
-                  授权此设备访问已有账号
-                </div>
-                <div style={{ fontSize: 12.5, color: "var(--description)", lineHeight: 1.5 }}>
-                  账号 <span className="mono">{existingCtx.email}</span> 已在其他设备启用端到端加密。本设备未找到本地同步密钥，请选择一种方式验证并保留原有数据。
-                </div>
-              </div>
-
-              {!desktopBridge && existingCtx.hasPassphraseVault && (
-                <form
-                  onSubmit={handleUnlockPassphrase}
-                  data-testid="signin-passphrase-form"
-                  style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                >
-                  <label style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--subtitle)" }}>恢复口令</span>
-                    <input
-                      type="password"
-                      autoComplete="current-password"
-                      className="field"
-                      data-testid="signin-passphrase-input"
-                      placeholder="输入你设置的恢复口令"
-                      value={passphrase}
-                      onChange={e => setPassphrase(e.target.value)}
-                    />
-                  </label>
-                  <button
-                    type="submit"
-                    className="btn btn--primary"
-                    data-testid="signin-passphrase-submit-btn"
-                    disabled={busy || !passphrase.trim()}
-                  >
-                    <Lock size={15} strokeWidth={1.8} />
-                    <span>{busy ? "解锁中…" : "使用口令解锁并登录"}</span>
-                  </button>
-                </form>
+          <div className="bosun-signin__header-actions">
+            <button
+              type="button"
+              data-testid="signin-theme-toggle"
+              className="btn--icon bosun-signin__icon-btn"
+              title={themeToggleLabel}
+              aria-label={themeToggleLabel}
+              onClick={() => setTheme(nextTheme)}
+            >
+              {resolvedTheme === "dark" ? (
+                <Sun size={18} strokeWidth={1.8} aria-hidden="true" />
+              ) : (
+                <Moon size={18} strokeWidth={1.8} aria-hidden="true" />
               )}
+            </button>
+          </div>
+        </header>
 
-              {existingCtx.sponsorReachable || existingCtx.sponsorOnline ? (
-                <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                  {desktopPairing ? (
-                    <>
-                      <div
-                        data-testid="signin-pair-sas"
-                        style={{
-                          padding: 14,
-                          borderRadius: 12,
-                          background: "var(--info-bg)",
-                          border: "1px solid var(--info-border)",
-                          textAlign: "center",
-                        }}
-                      >
-                        <div style={{ fontSize: 12, color: "var(--info-fg)" }}>6 位确认码</div>
-                        <div
-                          className="mono tabular"
-                          style={{
-                            fontSize: 28,
-                            fontWeight: 600,
-                            letterSpacing: "0.18em",
-                            color: "var(--title)",
-                            marginTop: 4,
-                          }}
-                        >
-                          {desktopPairing.sas}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        className="btn btn--secondary"
-                        data-testid="signin-pair-cancel-btn"
-                        disabled={busy}
-                        onClick={() => void handleCancelDesktopPairing()}
-                      >
-                        <X size={15} strokeWidth={1.8} />
-                        <span>取消等待</span>
-                      </button>
-                    </>
-                  ) : pairingHandle ? (
-                    <>
-                      <div
-                        data-testid="signin-pair-sas"
-                        style={{
-                          padding: 14,
-                          borderRadius: 12,
-                          background: "var(--info-bg)",
-                          border: "1px solid var(--info-border)",
-                          textAlign: "center",
-                        }}
-                      >
-                        <div style={{ fontSize: 12, color: "var(--info-fg)" }}>6 位确认码</div>
-                        <div
-                          className="mono tabular"
-                          style={{
-                            fontSize: 28,
-                            fontWeight: 600,
-                            letterSpacing: "0.18em",
-                            color: "var(--title)",
-                            marginTop: 4,
-                          }}
-                        >
-                          {pairingHandle.sas}
-                        </div>
-                      </div>
-                      {pairingHandle.autoCompleting ? (
-                        <button
-                          type="button"
-                          className="btn btn--secondary"
-                          data-testid="signin-pair-cancel-btn"
-                          disabled={busy}
-                          onClick={() => void handleConfirmPairing(false)}
-                        >
-                          <X size={15} strokeWidth={1.8} />
-                          <span>取消等待</span>
-                        </button>
-                      ) : (
-                        <div style={{ display: "flex", gap: 8 }}>
-                          <button
-                            type="button"
-                            className="btn btn--primary"
-                            data-testid="signin-pair-confirm-btn"
-                            style={{ flex: 1 }}
-                            disabled={busy}
-                            onClick={() => void handleConfirmPairing(true)}
-                          >
-                            <Check size={15} strokeWidth={2} />
-                            <span>{busy ? "正在加入…" : "确认码一致，完成授权"}</span>
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn--secondary"
-                            data-testid="signin-pair-cancel-btn"
-                            disabled={busy}
-                            onClick={() => void handleConfirmPairing(false)}
-                          >
-                            <X size={15} strokeWidth={1.8} />
-                            <span>取消</span>
-                          </button>
-                        </div>
-                      )}
-                    </>
-                  ) : (
+        <main className="bosun-signin__main" data-testid="signin-main" data-layout="workflow-left">
+          <div className="bosun-signin__panel" data-testid="signin-form-panel">
+            <section className="bosun-signin__col">
+              <div className="bosun-signin__heading-group">
+                <h1 className="bosun-signin__title">{headingText}</h1>
+                {step === "email" && (
+                  <p className="bosun-signin__subtitle">
+                    在手机或其他电脑上继续会话、审批命令。
+                    <br />
+                    代码和工作树留在本机。
+                  </p>
+                )}
+                {step === "otp" && (
+                  <p className="bosun-signin__recipient">
+                    <span>已发送至</span>
+                    <bdi className="bosun-signin__recipient-email mono" data-testid="signin-otp-email">
+                      {email.trim()}
+                    </bdi>
                     <button
                       type="button"
-                      className="btn btn--primary"
-                      data-testid="signin-pair-start-btn"
+                      data-testid="signin-change-email-btn"
+                      className="bosun-signin__change-btn"
                       disabled={busy}
-                      onClick={() => void handleStartPairing()}
+                      onClick={resetToEmailStep}
                     >
-                      <Smartphone size={15} strokeWidth={1.8} />
-                      <span>{busy ? "正在联系已登录设备…" : "向已登录设备请求批准"}</span>
+                      更换邮箱
                     </button>
-                  )}
-                </div>
-              ) : (
-                <div
-                  data-testid="signin-no-online-sponsor"
-                  style={{
-                    padding: "10px 12px",
-                    borderRadius: 10,
-                    background: "var(--bg-medium)",
-                    border: "1px solid var(--hairline)",
-                    fontSize: 12.5,
-                    lineHeight: 1.5,
-                    color: "var(--description)",
-                  }}
-                >
-                  未检测到其他在线的已登录设备。请打开已登录的设备保持在线后重新验证邮箱，或使用下方恢复密钥导入。
-                </div>
-              )}
-
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <button
-                  type="button"
-                  data-testid="signin-manual-recovery-toggle"
-                  onClick={() => setManualRecoveryOpen(v => !v)}
-                  style={{
-                    display: "inline-flex",
-                    alignItems: "center",
-                    gap: 6,
-                    border: "none",
-                    background: "transparent",
-                    color: "var(--subtitle)",
-                    fontSize: 12.5,
-                    cursor: "pointer",
-                    padding: 0,
-                  }}
-                >
-                  {manualRecoveryOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <KeyRound size={13} strokeWidth={1.8} />
-                  <span>使用已有恢复密钥导入</span>
-                </button>
-
-                {manualRecoveryOpen && (
-                  <form
-                    onSubmit={handleManualRecovery}
-                    data-testid="signin-manual-recovery-form"
-                    style={{ display: "flex", flexDirection: "column", gap: 10 }}
-                  >
-                    <input
-                      type="password"
-                      autoComplete="off"
-                      className="field mono"
-                      data-testid="signin-manual-recovery-input"
-                      placeholder="输入此账号的恢复密钥"
-                      value={manualRecoveryCode}
-                      onChange={e => setManualRecoveryCode(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn--primary"
-                      data-testid="signin-manual-recovery-btn"
-                      disabled={busy || !manualRecoveryCode.trim()}
-                    >
-                      {busy ? "正在恢复…" : "验证密钥并登录"}
-                    </button>
-                  </form>
+                  </p>
+                )}
+                {step === "existing-account" && existingCtx && (
+                  <p className="bosun-signin__recipient">
+                    <span>账号</span>
+                    <bdi className="bosun-signin__recipient-email mono">{existingCtx.email}</bdi>
+                  </p>
                 )}
               </div>
 
-              <button
-                type="button"
-                className="btn btn--secondary btn--sm"
-                data-testid="signin-back-to-email-btn"
-                disabled={busy}
-                onClick={resetToEmailStep}
-              >
-                <ArrowLeft size={14} strokeWidth={1.8} />
-                <span>返回重新输入邮箱</span>
-              </button>
-            </div>
-          )}
-
-          {/* Collapsible Advanced custom server configuration (tucked out of default flow, always usable). */}
-          <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10, display: "flex", flexDirection: "column", gap: 8 }}>
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <button
-                type="button"
-                data-testid="signin-advanced-toggle"
-                aria-expanded={advancedOpen}
-                onClick={() => setAdvancedOpen(v => !v)}
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  border: "none",
-                  background: "transparent",
-                  color: "var(--description)",
-                  fontSize: 12,
-                  cursor: "pointer",
-                  padding: 0,
-                }}
-              >
-                {advancedOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                <Server size={12.5} strokeWidth={1.8} />
-                <span>高级设置</span>
-              </button>
-              {customServerActive && (
-                <span
-                  data-testid="signin-custom-server-badge"
-                  className="mono"
-                  style={{
-                    fontSize: 11,
-                    color: "var(--subtitle)",
-                    background: "var(--bg-medium)",
-                    border: "1px solid var(--hairline)",
-                    borderRadius: 999,
-                    padding: "2px 8px",
-                    maxWidth: 210,
-                    overflow: "hidden",
-                    textOverflow: "ellipsis",
-                    whiteSpace: "nowrap",
-                  }}
-                >
-                  {urlInput.trim()}
-                </span>
-              )}
-            </div>
-
-            {advancedOpen && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-                  <span style={{ fontSize: 12, fontWeight: 500, color: "var(--subtitle)" }}>
-                    自定义服务器地址
-                  </span>
-                  <input
-                    type="text"
-                    className="field mono"
-                    data-testid="relay-url-input"
-                    value={urlInput}
-                    onChange={e => setUrlInput(e.target.value)}
-                    placeholder="https://relay.bosun.sh"
-                  />
-                </label>
-                <div
-                  data-testid="signin-advanced-privacy-note"
-                  style={{ fontSize: 11.5, color: "var(--description)", lineHeight: 1.5 }}
-                >
-                  对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。可在登录后于设置中查看完整说明。
+              {notice && (
+                <div role="status" data-testid="signin-notice" className="bosun-signin__notice">
+                  <span className="bosun-signin__notice-text">{notice}</span>
+                  {canRetryRestore && onRetryRestore && (
+                    <button
+                      type="button"
+                      data-testid="retry-restore-btn"
+                      className="btn btn--secondary btn--sm bosun-signin__notice-btn"
+                      disabled={busy}
+                      onClick={onRetryRestore}
+                    >
+                      <RefreshCw size={14} strokeWidth={1.8} aria-hidden="true" />
+                      <span>重试连接</span>
+                    </button>
+                  )}
                 </div>
+              )}
+
+              {step === "email" && (
+                <form noValidate onSubmit={handleSendOtp} className="bosun-signin__form">
+                  <div className="bosun-signin__field">
+                    <label className="bosun-signin__label" htmlFor="signin-email-input">
+                      邮箱地址
+                    </label>
+                    <input
+                      ref={emailInputRef}
+                      id="signin-email-input"
+                      type="email"
+                      required
+                      autoComplete="email"
+                      inputMode="email"
+                      aria-invalid={Boolean(errorMsg)}
+                      aria-describedby={errorMsg ? "signin-inline-error" : undefined}
+                      className="field bosun-signin__input"
+                      data-testid="signin-email-input"
+                      placeholder="you@example.com"
+                      value={email}
+                      onChange={e => {
+                        setEmail(e.target.value);
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                    />
+                  </div>
+
+                  {errorMsg && (
+                    <p
+                      id="signin-inline-error"
+                      role="alert"
+                      data-testid="signin-error"
+                      className="bosun-signin__error"
+                    >
+                      {errorMsg}
+                    </p>
+                  )}
+                  {statusMsg && (
+                    <p role="status" data-testid="signin-status" className="bosun-signin__status">
+                      {statusMsg}
+                    </p>
+                  )}
+
+                  <button
+                    type="submit"
+                    className="btn btn--primary bosun-signin__submit"
+                    data-testid="signin-send-otp-btn"
+                    aria-busy={busy || undefined}
+                    disabled={busy || !email.trim()}
+                  >
+                    {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
+                    <span>{emailSendLabel}</span>
+                  </button>
+
+                  {resumablePendingForInput && (
+                    <div className="bosun-signin__otp-footer">
+                      <button
+                        type="button"
+                        className="bosun-signin__resume-btn"
+                        data-testid="signin-resume-otp-btn"
+                        disabled={busy}
+                        onClick={handleResumeExistingPending}
+                      >
+                        已有未过期验证码，直接输入
+                      </button>
+                    </div>
+                  )}
+                </form>
+              )}
+
+              {step === "otp" && (
+                <form noValidate onSubmit={handleVerifyOtp} className="bosun-signin__form">
+                  <div className="bosun-signin__field">
+                    <label className="bosun-signin__label" htmlFor="signin-otp-input">
+                      6 位验证码
+                    </label>
+                    <input
+                      id="signin-otp-input"
+                      ref={otpInputRef}
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      maxLength={6}
+                      autoComplete="one-time-code"
+                      autoCapitalize="off"
+                      autoCorrect="off"
+                      spellCheck={false}
+                      aria-invalid={Boolean(errorMsg)}
+                      aria-describedby={errorMsg ? "signin-inline-error" : "signin-otp-hint"}
+                      className="field mono tabular bosun-signin__input bosun-signin__otp-input"
+                      data-testid="signin-otp-input"
+                      value={otp}
+                      onChange={e => {
+                        setOtp(sanitizeOtpInput(e.target.value));
+                        if (errorMsg) setErrorMsg(null);
+                      }}
+                      onPaste={e => {
+                        const pasted = e.clipboardData?.getData("text") ?? "";
+                        const digits = sanitizeOtpInput(pasted);
+                        if (digits) {
+                          e.preventDefault();
+                          setOtp(digits);
+                          if (errorMsg) setErrorMsg(null);
+                        }
+                      }}
+                    />
+                    {errorMsg && (
+                      <p
+                        id="signin-inline-error"
+                        role="alert"
+                        data-testid="signin-error"
+                        className="bosun-signin__error"
+                      >
+                        {errorMsg}
+                      </p>
+                    )}
+                    {statusMsg && (
+                      <p role="status" data-testid="signin-status" className="bosun-signin__status">
+                        {statusMsg}
+                      </p>
+                    )}
+                  </div>
+
+                  <button
+                    type="submit"
+                    className="btn btn--primary bosun-signin__submit"
+                    data-testid="signin-verify-otp-btn"
+                    aria-busy={busy || undefined}
+                    disabled={busy || otp.length !== 6}
+                  >
+                    {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
+                    <span>{busy ? "验证中…" : "验证并登录"}</span>
+                  </button>
+
+                  <div className="bosun-signin__otp-footer">
+                    <button
+                      type="button"
+                      className="bosun-signin__resend-btn tabular"
+                      data-testid="signin-resend-otp-btn"
+                      disabled={busy || resendCooldownSec > 0}
+                      onClick={() => void handleResendOtp()}
+                    >
+                      {resendCooldownSec > 0 ? `${resendCooldownSec} 秒后重发` : "重新发送"}
+                    </button>
+                    <span id="signin-otp-hint" className="bosun-signin__otp-hint">
+                      未收到邮件可检查垃圾箱
+                    </span>
+                  </div>
+                </form>
+              )}
+
+              {step === "existing-account" && existingCtx && (
+                <div data-testid="signin-existing-account" className="bosun-signin__existing">
+                  <p className="bosun-signin__existing-desc">
+                    此账号已在其他设备启用端到端加密。本设备未找到本地同步密钥，请选择一种方式验证并保留原有数据。
+                  </p>
+
+                  {!desktopBridge && existingCtx.hasPassphraseVault && (
+                    <form
+                      onSubmit={handleUnlockPassphrase}
+                      data-testid="signin-passphrase-form"
+                      className="bosun-signin__form"
+                    >
+                      <div className="bosun-signin__field">
+                        <label className="bosun-signin__label" htmlFor="signin-passphrase-input">
+                          恢复口令
+                        </label>
+                        <input
+                          id="signin-passphrase-input"
+                          type="password"
+                          autoComplete="current-password"
+                          className="field bosun-signin__input"
+                          data-testid="signin-passphrase-input"
+                          placeholder="输入你设置的恢复口令"
+                          value={passphrase}
+                          onChange={e => setPassphrase(e.target.value)}
+                        />
+                      </div>
+                      <button
+                        type="submit"
+                        className="btn btn--primary bosun-signin__submit"
+                        data-testid="signin-passphrase-submit-btn"
+                        aria-busy={busy || undefined}
+                        disabled={busy || !passphrase.trim()}
+                      >
+                        {busy ? (
+                          <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
+                        ) : (
+                          <Lock size={15} strokeWidth={1.8} aria-hidden="true" />
+                        )}
+                        <span>{busy ? "解锁中…" : "使用口令解锁并登录"}</span>
+                      </button>
+                    </form>
+                  )}
+
+                  {existingCtx.sponsorReachable || existingCtx.sponsorOnline ? (
+                    <div className="bosun-signin__stack">
+                      {desktopPairing ? (
+                        <>
+                          <div data-testid="signin-pair-sas" className="bosun-signin__sas-panel">
+                            <div className="bosun-signin__sas-label">6 位确认码</div>
+                            <div className="bosun-signin__sas-code mono tabular">{desktopPairing.sas}</div>
+                          </div>
+                          <button
+                            type="button"
+                            className="btn btn--secondary bosun-signin__secondary-btn"
+                            data-testid="signin-pair-cancel-btn"
+                            disabled={busy}
+                            onClick={() => void handleCancelDesktopPairing()}
+                          >
+                            <X size={15} strokeWidth={1.8} aria-hidden="true" />
+                            <span>取消等待</span>
+                          </button>
+                        </>
+                      ) : pairingHandle ? (
+                        <>
+                          <div data-testid="signin-pair-sas" className="bosun-signin__sas-panel">
+                            <div className="bosun-signin__sas-label">6 位确认码</div>
+                            <div className="bosun-signin__sas-code mono tabular">{pairingHandle.sas}</div>
+                          </div>
+                          {pairingHandle.autoCompleting ? (
+                            <button
+                              type="button"
+                              className="btn btn--secondary bosun-signin__secondary-btn"
+                              data-testid="signin-pair-cancel-btn"
+                              disabled={busy}
+                              onClick={() => void handleConfirmPairing(false)}
+                            >
+                              <X size={15} strokeWidth={1.8} aria-hidden="true" />
+                              <span>取消等待</span>
+                            </button>
+                          ) : (
+                            <div className="bosun-signin__action-row">
+                              <button
+                                type="button"
+                                className="btn btn--primary bosun-signin__submit bosun-signin__action-grow"
+                                data-testid="signin-pair-confirm-btn"
+                                aria-busy={busy || undefined}
+                                disabled={busy}
+                                onClick={() => void handleConfirmPairing(true)}
+                              >
+                                {busy ? (
+                                  <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
+                                ) : (
+                                  <Check size={15} strokeWidth={1.8} aria-hidden="true" />
+                                )}
+                                <span>{busy ? "正在加入…" : "确认码一致，完成授权"}</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="btn btn--secondary bosun-signin__secondary-btn"
+                                data-testid="signin-pair-cancel-btn"
+                                disabled={busy}
+                                onClick={() => void handleConfirmPairing(false)}
+                              >
+                                <X size={15} strokeWidth={1.8} aria-hidden="true" />
+                                <span>取消</span>
+                              </button>
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          className="btn btn--primary bosun-signin__submit"
+                          data-testid="signin-pair-start-btn"
+                          aria-busy={busy || undefined}
+                          disabled={busy}
+                          onClick={() => void handleStartPairing()}
+                        >
+                          {busy ? (
+                            <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />
+                          ) : (
+                            <Smartphone size={15} strokeWidth={1.8} aria-hidden="true" />
+                          )}
+                          <span>{busy ? "正在联系已登录设备…" : "向已登录设备请求批准"}</span>
+                        </button>
+                      )}
+                    </div>
+                  ) : (
+                    <div data-testid="signin-no-online-sponsor" className="bosun-signin__panel-note">
+                      未检测到其他在线的已登录设备。请打开已登录的设备保持在线后重新验证邮箱，或使用下方恢复密钥导入。
+                    </div>
+                  )}
+
+                  <div className="bosun-signin__stack">
+                    <button
+                      type="button"
+                      data-testid="signin-manual-recovery-toggle"
+                      aria-expanded={manualRecoveryOpen}
+                      className="bosun-signin__disclosure"
+                      onClick={() => setManualRecoveryOpen(v => !v)}
+                    >
+                      {manualRecoveryOpen ? (
+                        <ChevronDown size={14} strokeWidth={1.8} aria-hidden="true" />
+                      ) : (
+                        <ChevronRight size={14} strokeWidth={1.8} aria-hidden="true" />
+                      )}
+                      <KeyRound size={14} strokeWidth={1.8} aria-hidden="true" />
+                      <span>使用已有恢复密钥导入</span>
+                    </button>
+
+                    {manualRecoveryOpen && (
+                      <form
+                        onSubmit={handleManualRecovery}
+                        data-testid="signin-manual-recovery-form"
+                        className="bosun-signin__form"
+                      >
+                        <input
+                          type="password"
+                          autoComplete="off"
+                          aria-label="恢复密钥"
+                          className="field mono bosun-signin__input"
+                          data-testid="signin-manual-recovery-input"
+                          placeholder="输入此账号的恢复密钥"
+                          value={manualRecoveryCode}
+                          onChange={e => setManualRecoveryCode(e.target.value)}
+                        />
+                        <button
+                          type="submit"
+                          className="btn btn--primary bosun-signin__submit"
+                          data-testid="signin-manual-recovery-btn"
+                          aria-busy={busy || undefined}
+                          disabled={busy || !manualRecoveryCode.trim()}
+                        >
+                          {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
+                          <span>{busy ? "正在恢复…" : "验证密钥并登录"}</span>
+                        </button>
+                      </form>
+                    )}
+                  </div>
+
+                  {statusMsg && (
+                    <p role="status" data-testid="signin-status" className="bosun-signin__status">
+                      {statusMsg}
+                    </p>
+                  )}
+                  {errorMsg && (
+                    <p
+                      id="signin-inline-error"
+                      role="alert"
+                      data-testid="signin-error"
+                      className="bosun-signin__error"
+                    >
+                      {errorMsg}
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn--secondary btn--sm bosun-signin__secondary-btn"
+                    data-testid="signin-back-to-email-btn"
+                    disabled={busy}
+                    onClick={resetToEmailStep}
+                  >
+                    <ArrowLeft size={14} strokeWidth={1.8} aria-hidden="true" />
+                    <span>返回重新输入邮箱</span>
+                  </button>
+                </div>
+              )}
+
+              {/* Compact collapsed Advanced controls; custom server URL renders ONLY when expanded. */}
+              <div className="bosun-signin__meta">
+                <button
+                  type="button"
+                  data-testid="signin-advanced-toggle"
+                  aria-expanded={advancedOpen}
+                  className="bosun-signin__advanced-toggle"
+                  onClick={() => setAdvancedOpen(v => !v)}
+                >
+                  {advancedOpen ? (
+                    <ChevronDown size={13} strokeWidth={1.8} aria-hidden="true" />
+                  ) : (
+                    <ChevronRight size={13} strokeWidth={1.8} aria-hidden="true" />
+                  )}
+                  <span>高级设置</span>
+                </button>
+
+                {advancedOpen && (
+                  <div className="bosun-signin__advanced-panel">
+                    <div className="bosun-signin__field">
+                      <div className="bosun-signin__field-head">
+                        <label className="bosun-signin__label" htmlFor="signin-relay-url-input">
+                          自定义服务器地址
+                        </label>
+                        {customServerActive && (
+                          <button
+                            type="button"
+                            className="bosun-signin__reset-server"
+                            onClick={() => setUrlInput(DEFAULT_RELAY_URL)}
+                          >
+                            恢复默认
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="signin-relay-url-input"
+                        type="text"
+                        className="field mono bosun-signin__input"
+                        data-testid="relay-url-input"
+                        value={urlInput}
+                        onChange={e => setUrlInput(e.target.value)}
+                        placeholder="https://relay.bosun.sh"
+                      />
+                    </div>
+                    <p data-testid="signin-advanced-privacy-note" className="bosun-signin__privacy-note">
+                      对话内容与操作审批仅在已授权设备间加密传输，中继服务器无法读取明文。可在登录后于设置中查看完整说明。
+                    </p>
+                  </div>
+                )}
+
+                {onReturnToNativeLocal && (
+                  <button
+                    type="button"
+                    className="btn btn--secondary bosun-signin__secondary-btn bosun-signin__native-return"
+                    data-testid="return-native-local-btn"
+                    onClick={onReturnToNativeLocal}
+                  >
+                    <ArrowLeft size={15} strokeWidth={1.8} aria-hidden="true" />
+                    <span>返回本机桌面工作区</span>
+                  </button>
+                )}
               </div>
-            )}
+            </section>
           </div>
 
-          {statusMsg && (
-            <div data-testid="signin-status" style={{ fontSize: 12.5, color: "var(--info-fg)" }}>
-              {statusMsg}
-            </div>
-          )}
-          {errorMsg && (
-            <div role="alert" data-testid="signin-error" style={{ fontSize: 12.5, color: "var(--danger)" }}>
-              {errorMsg}
-            </div>
-          )}
-        </div>
+          <aside className="bosun-signin__visual" data-testid="signin-workflow-visual">
+            <SignInWorkflowGraphic paused={workflowPaused} reducedMotion={reducedMotion} />
+          </aside>
+        </main>
 
-        {onReturnToNativeLocal && (
-          <button
-            type="button"
-            className="btn btn--secondary"
-            data-testid="return-native-local-btn"
-            onClick={onReturnToNativeLocal}
-          >
-            <ArrowLeft size={15} strokeWidth={1.8} />
-            <span>返回本机桌面工作区</span>
-          </button>
-        )}
+        <footer className="bosun-signin__bottom">
+          {!reducedMotion && (
+            <button
+              type="button"
+              data-testid="signin-workflow-pause"
+              className="btn--icon bosun-signin__icon-btn bosun-signin__pause-btn"
+              aria-pressed={workflowPaused}
+              aria-label={pauseToggleLabel}
+              title={pauseToggleLabel}
+              onClick={() => setWorkflowPaused(v => !v)}
+            >
+              {workflowPaused ? (
+                <Play size={18} strokeWidth={1.8} aria-hidden="true" />
+              ) : (
+                <Pause size={18} strokeWidth={1.8} aria-hidden="true" />
+              )}
+            </button>
+          )}
+        </footer>
       </div>
     </div>
   );

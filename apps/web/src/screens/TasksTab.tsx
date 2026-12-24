@@ -162,6 +162,7 @@ export function TasksTab({
   onOpenThread,
   onOpenSubtask,
   onOpenMachineSettings,
+  onOpenConnectMachine,
 }: {
   source: BosunDataSource;
   desktop?: boolean;
@@ -169,6 +170,7 @@ export function TasksTab({
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
+  onOpenConnectMachine?: () => void;
 }) {
   const subtasks = source.subtasks();
   const machines = source.machines();
@@ -309,6 +311,7 @@ export function TasksTab({
             onOpenThread={onOpenThread}
             {...(onOpenSubtask ? { onOpenSubtask } : {})}
             {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+            {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
           />
         ) : taskView !== "list" ? (
           <div className="bosun-task-board" data-testid="task-board">
@@ -385,13 +388,13 @@ export function TasksTab({
                           ? "当前没有在线且已登记项目的机器，暂无法发起编排。"
                           : "还没有跨机器任务。"}
                     </div>
-                    {!canOrchestrate && !offline && onOpenMachineSettings && (
+                    {!canOrchestrate && !offline && (!hasMachines ? (onOpenConnectMachine ?? onOpenMachineSettings) : onOpenMachineSettings) && (
                       <button
                         type="button"
                         data-testid="tasks-connect-machine-btn"
                         className="btn btn--secondary btn--sm"
                         style={{ marginTop: 12, minHeight: 32, padding: "0 14px" }}
-                        onClick={onOpenMachineSettings}
+                        onClick={!hasMachines ? (onOpenConnectMachine ?? onOpenMachineSettings) : onOpenMachineSettings}
                       >
                         {!hasMachines ? "连接机器" : "查看机器设置"}
                       </button>
@@ -549,11 +552,11 @@ export function TasksTab({
                     ? "当前没有跨线程派发的子任务。"
                     : "当前筛选条件下没有匹配的子任务。"
               }
-              {...(!hasMachines && onOpenMachineSettings
+              {...(!hasMachines && (onOpenConnectMachine || onOpenMachineSettings)
                 ? {
                     actionLabel: "连接机器",
                     actionTestId: "tasks-connect-machine-btn",
-                    onAction: onOpenMachineSettings,
+                    onAction: onOpenConnectMachine ?? onOpenMachineSettings,
                   }
                 : {})}
             />

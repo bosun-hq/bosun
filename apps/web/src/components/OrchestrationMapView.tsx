@@ -674,6 +674,7 @@ export function OrchestrationMapView({
   onOpenThread,
   onOpenSubtask,
   onOpenMachineSettings,
+  onOpenConnectMachine,
 }: {
   source: BosunDataSource;
   view: TaskBoardViewMode;
@@ -684,6 +685,7 @@ export function OrchestrationMapView({
   onOpenThread: (threadId: ThreadId) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
+  onOpenConnectMachine?: () => void;
 }) {
   const machines = source.machines();
   const threads = source.threads();
@@ -870,13 +872,13 @@ export function OrchestrationMapView({
                 ? "当前没有在线且已登记项目的机器，暂无法发起编排。"
                 : "还没有跨机器任务。派发后会显示在这里。"}
           </div>
-          {!canOrchestrate && !offline && onOpenMachineSettings && (
+          {!canOrchestrate && !offline && (machines.length === 0 ? (onOpenConnectMachine ?? onOpenMachineSettings) : onOpenMachineSettings) && (
             <button
               type="button"
               data-testid="tasks-connect-machine-btn"
               className="btn btn--secondary btn--sm"
               style={{ marginTop: 12, minHeight: 32, padding: "0 14px" }}
-              onClick={onOpenMachineSettings}
+              onClick={machines.length === 0 ? (onOpenConnectMachine ?? onOpenMachineSettings) : onOpenMachineSettings}
             >
               {machines.length === 0 ? "连接机器" : "查看机器设置"}
             </button>

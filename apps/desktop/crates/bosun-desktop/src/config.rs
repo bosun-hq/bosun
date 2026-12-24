@@ -489,6 +489,7 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
         email: config.email.clone(),
         device_identity: None,
         dev_token: None,
+        ..LiveEngineConfig::default()
     };
 
     let engine = ClientEngine::new_live(live_cfg)?;
@@ -676,12 +677,23 @@ mod tests {
         assert!(st.threads.is_empty(), "fresh launch must not load fixture threads");
         assert!(st.machines.is_empty(), "fresh launch must not load fixture machines");
         assert!(!should_auto_connect, "unsigned fresh launch must not auto-connect");
-        assert_eq!(st.settings.relay_url, "wss://relay.bosun.sh/ws");
-        assert_eq!(st.settings.account_url, "https://relay.bosun.sh");
+        let (expected_account_url, expected_relay_url) =
+            bosun_client_core::default_service_endpoints();
+        assert_eq!(st.settings.account_url, expected_account_url);
+        assert_eq!(st.settings.relay_url, expected_relay_url);
         assert!(
             !st.settings.relay_url.contains("bosun.dev"),
             "fresh launch must not depend on expired dev host"
         );
+        let (fallback_http, fallback_ws) =
+            bosun_client_core::resolve_default_service_endpoints(None).expect("fallback endpoints");
+        assert_eq!(fallback_http, "https://relay.bosun.sh");
+        assert_eq!(fallback_ws, "wss://relay.bosun.sh/ws");
+        let (custom_http, custom_ws) =
+            bosun_client_core::resolve_default_service_endpoints(Some("https://beta.example.test"))
+                .expect("custom beta endpoints");
+        assert_eq!(custom_http, "https://beta.example.test");
+        assert_eq!(custom_ws, "wss://beta.example.test/ws");
     }
 
     #[test]

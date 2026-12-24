@@ -12,6 +12,31 @@ import {
 
 export const WEB_AUTH_SESSION_KEY = "web.auth.session.v1";
 export const WEB_STORE_OWNER_ACCOUNT_KEY = "web.store.owner_account.v1";
+export const WEB_SESSION_HINT_KEY = "bosun.web.hasSessionHint.v1";
+
+/**
+ * Synchronous non-secret boolean hint indicating whether this browser previously completed a
+ * standalone Web sign-in. Used ONLY to choose the layout-matched boot skeleton shape
+ * (workspace vs sign-in card) before IndexedDB + relay validation finishes; never grants access.
+ */
+export function hasPersistedSessionHint(): boolean {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return false;
+    return window.localStorage.getItem(WEB_SESSION_HINT_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function setPersistedSessionHint(active: boolean): void {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (active) window.localStorage.setItem(WEB_SESSION_HINT_KEY, "1");
+    else window.localStorage.removeItem(WEB_SESSION_HINT_KEY);
+  } catch {
+    // Restricted storage environment: ignore hint updates cleanly.
+  }
+}
 
 export interface PersistedWebSession {
   v: 1;
@@ -96,6 +121,7 @@ export async function savePersistedWebSession(
     savedAt: session.savedAt ?? Date.now(),
   };
   await authStore.setSetting(null, WEB_AUTH_SESSION_KEY, record);
+  setPersistedSessionHint(true);
   return record;
 }
 
@@ -121,6 +147,7 @@ export async function loadPersistedWebSession(
 
 /** Clears ONLY the persisted session pointer without touching cached history, outbox, or device keys. */
 export async function clearPersistedSessionPointer(authStore: WebLocalStore): Promise<void> {
+  setPersistedSessionHint(false);
   await authStore.setSetting(null, WEB_AUTH_SESSION_KEY, null).catch(() => {});
 }
 
@@ -134,6 +161,7 @@ export async function clearPersistedWebSession(
   keyStore: DeviceKeyStore,
   dataStore?: WebLocalStore,
 ): Promise<void> {
+  setPersistedSessionHint(false);
   const errors: unknown[] = [];
   try {
     await authStore.setSetting(null, WEB_AUTH_SESSION_KEY, null);

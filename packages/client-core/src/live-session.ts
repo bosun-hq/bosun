@@ -30,9 +30,12 @@ import {
   readUsageSummary,
   RUNTIME_IDS,
   runPairSponsor,
+  waitForPair,
   WebSocketRendezvous,
   type CommittedKey,
   type DeviceIdentity,
+  type PairRequest,
+  type RendezvousLink,
 } from "@bosun/identity";
 import {
   b64u,
@@ -66,6 +69,12 @@ import {
   MAX_WEB_SINGLE_ARTIFACT_BYTES,
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
+import { machineInviteCommand } from "./machine-onboarding.ts";
+import {
+  collectAuthoritativeFileDiffs,
+  formatApprovalCommand,
+  parseRecordFileChanges,
+} from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { runtimeMeta } from "./models/runtime-visibility.ts";
 import type { WebLocalStore } from "./indexeddb-local-store.ts";
@@ -100,6 +109,9 @@ import type {
   DeviceRosterItem,
   Machine,
   MachineId,
+  MachineInviteCandidate,
+  MachineInviteHandle,
+  MachineInviteSasPrompt,
   ModelChoice,
   PendingAttachment,
   PendingDeviceJoin,
@@ -114,10 +126,12 @@ import type {
   SubtaskItem,
   SubtaskPhase,
   SubtaskState,
+  ThreadBadge,
   ThreadId,
   ThreadSnapshot,
   ThreadSummary,
   TimelineItem,
+  ToolStep,
   UsageRange,
   UsageSnapshot,
   WebPushRegistrationPayload,
@@ -162,6 +176,33 @@ interface ThreadStreamState {
   assistant: StreamItemState | null;
   reasoning: StreamItemState | null;
   finalizedItems: Set<string>;
+}
+
+interface ThreadRunEntry {
+  status: string;
+  pos: ReadPosition;
+}
+
+interface ThreadRunState {
+  runs: Map<string, ThreadRunEntry>;
+  latestRunId: string | null;
+  latestRunPos: ReadPosition | null;
+  /** Fallback for streams that emit assistant frames/records without `kind: "run"` records. */
+  untrackedStreaming: boolean;
+}
+
+function isActiveRunStatus(status: string | undefined): boolean {
+  return status === "running" || status === "pending" || status === "waiting";
+}
+
+function isTerminalRunStatus(status: string | undefined): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "cancelled" ||
+    status === "declined"
+  );
 }
 
 interface ActiveMetaSub {
@@ -304,11 +345,13 @@ function recordBodyToTimelineItem(
     threadTitle?: string;
     runtimeLabel?: RuntimeLabel;
     machinesMap?: Map<MachineId, Machine>;
+    projectPath?: string;
   },
 ): TimelineItem | null {
   const data = (body.data ?? {}) as Record<string, unknown>;
   const ts = typeof body.ts === "number" ? body.ts : Date.now();
   const runtimeLabel: RuntimeLabel = ctx?.runtimeLabel ?? "Claude Code";
+  const projectPath = ctx?.projectPath || undefined;
   switch (body.kind) {
     case "user_message":
       return {
@@ -336,6 +379,39 @@ function recordBodyToTimelineItem(
         durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
         ts,
       };
+    case "file_change": {
+      const diffs = parseRecordFileChanges(data.changes, { ...(projectPath ? { projectPath } : {}) });
+      if (diffs.length === 0) return null;
+      const stepStatus: ToolStep["status"] =
+        body.status === "completed"
+          ? "ok"
+          : body.status === "running" || body.status === "pending" || body.status === "waiting"
+            ? "running"
+            : body.status === "interrupted" || body.status === "cancelled"
+              ? "interrupted"
+              : "failed";
+      const verbOf = (kind: "add" | "update" | "delete") =>
+        kind === "add" ? "新建" : kind === "delete" ? "删除" : "编辑";
+      const steps: ToolStep[] = diffs.map((diff, idx) => ({
+        id: `${body.item}:${idx}`,
+        kind: "edit",
+        status: stepStatus,
+        title: `${verbOf(diff.kind)} ${diff.path}`,
+        code: diff.path,
+        duration: "",
+        diff,
+      }));
+      const summary = diffs.length === 1
+        ? `${verbOf(diffs[0]!.kind)} ${diffs[0]!.path}`
+        : `变更 ${diffs.length} 个文件`;
+      return {
+        kind: "tool_run",
+        id: body.item,
+        summary,
+        steps,
+        ts,
+      };
+    }
     case "approval_request": {
       const state = body.status === "waiting"
         ? "pending"
@@ -344,17 +420,47 @@ function recordBodyToTimelineItem(
           : body.status === "cancelled"
             ? "cancelled"
             : "declined";
+      const approvalType: ApprovalItem["type"] =
+        data.type === "file_change" || data.type === "network" || data.type === "tool" ? data.type : "command";
+      const diffs = parseRecordFileChanges(data.changes ?? data.diffs, { ...(projectPath ? { projectPath } : {}) });
+      const rawHosts = Array.isArray(data.hosts)
+        ? (data.hosts as unknown[]).filter((h): h is string => typeof h === "string" && h.length > 0)
+        : undefined;
+      const rawScope = Array.isArray(data.scope)
+        ? (data.scope as unknown[]).filter((s): s is string => typeof s === "string")
+        : undefined;
+      const onceOnly = rawScope !== undefined && rawScope.length > 0 && !rawScope.includes("session")
+        ? true
+        : undefined;
+      const resObj = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : undefined;
+      const rawDecision = resObj?.decision;
+      const receipt: ApprovalReceipt | undefined =
+        resObj &&
+        (rawDecision === "approve_once" || rawDecision === "approve_session" || rawDecision === "decline")
+          ? {
+              decision: rawDecision,
+              by: typeof resObj.by === "string" ? resObj.by : machineName,
+              at: typeof resObj.at === "number" ? resObj.at : ts,
+              signaturePreview: typeof data.bind === "string" ? data.bind.slice(0, 12) : "",
+            }
+          : undefined;
       return {
         kind: "approval",
         id: body.item,
         requestId: typeof data.request === "string" ? data.request : body.item,
         bindDigest: typeof data.bind === "string" ? data.bind : "",
-        type: data.type === "file_change" || data.type === "network" || data.type === "tool" ? data.type : "command",
+        type: approvalType,
         who: machineName,
         cwd: typeof data.cwd === "string" ? data.cwd : "",
-        command: typeof data.command === "string" ? data.command : typeof data.title === "string" ? data.title : "待审批操作",
+        command: formatApprovalCommand(data, diffs),
         reason: typeof data.reason === "string" ? data.reason : "",
         state,
+        ...(onceOnly ? { onceOnly: true } : {}),
+        ...(diffs.length > 0 ? { diffs } : {}),
+        ...(rawHosts && rawHosts.length > 0 ? { hosts: rawHosts } : {}),
+        ...(receipt ? { receipt } : {}),
         ts,
       };
     }
@@ -661,6 +767,7 @@ export class WebLiveSession implements BosunDataSource {
   private metaResumeSupported = false;
   private hlcClock: HlcClock | null = null;
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
+  private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
   private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
   private readonly threadLatestIncomingPos = new Map<ThreadId, ReadPosition>();
   private readonly threadMetaStates = new Map<ThreadId, MetaState>();
@@ -876,6 +983,11 @@ export class WebLiveSession implements BosunDataSource {
       mat.secret.fill(0);
     }
     this.openedKeyMaterials.clear();
+    for (const [tid, snap] of this.threadsMap.entries()) {
+      const rs = this.threadRuns.get(tid);
+      if (rs) rs.untrackedStreaming = false;
+      this.syncThreadStatus(tid, snap);
+    }
     this.setState("offline");
   }
 
@@ -1168,29 +1280,45 @@ export class WebLiveSession implements BosunDataSource {
       }
       const items: TimelineItem[] = [];
       let restoredRuntimeEpoch: number | undefined;
+      let restoredProjectPath = "";
       for (const rec of state.records) {
         const body = rec.item as RecordBody;
-        if (body.kind === "thread" && body.status === "completed") {
+        const pos = { epoch: rec.epoch, seq: rec.seq };
+        if (body.kind === "thread") {
           const d = (body.data ?? {}) as Record<string, unknown>;
-          const epoch =
-            typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
-              ? d.runtimeEpoch
-              : 0;
-          const rtId = typeof d.runtime === "string" ? normalizeLiveRuntimeId(d.runtime) : undefined;
-          const headerMachine = typeof d.machine === "string" ? d.machine : row.machineId;
-          if (rtId && headerMachine === row.machineId) {
-            restoredRuntimeEpoch = epoch;
-            this.verifiedThreadHeaders.set(row.id, {
-              writer: row.machineId,
-              runtimeId: rtId,
-              runtimeEpoch: epoch,
-              imported: Object.hasOwn(d, "importedFrom"),
-            });
+          if (d.project && typeof d.project === "object" && typeof (d.project as Record<string, unknown>).path === "string") {
+            restoredProjectPath = (d.project as Record<string, unknown>).path as string;
+          }
+          if (body.status === "completed") {
+            const epoch =
+              typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
+                ? d.runtimeEpoch
+                : 0;
+            const rtId = typeof d.runtime === "string" ? normalizeLiveRuntimeId(d.runtime) : undefined;
+            const headerMachine = typeof d.machine === "string" ? d.machine : row.machineId;
+            if (rtId && headerMachine === row.machineId) {
+              restoredRuntimeEpoch = epoch;
+              this.verifiedThreadHeaders.set(row.id, {
+                writer: row.machineId,
+                runtimeId: rtId,
+                runtimeEpoch: epoch,
+                imported: Object.hasOwn(d, "importedFrom"),
+              });
+            }
+          }
+        } else if (body.kind === "run") {
+          this.observeRunRecord(row.id, body.item, body.status, pos);
+        } else {
+          const mapped = recordBodyToTimelineItem(body, row.machineId, {
+            threadId: row.id,
+            ...(restoredProjectPath ? { projectPath: restoredProjectPath } : {}),
+          });
+          if (mapped) {
+            const existingIdx = items.findIndex(item => item.id === mapped.id);
+            if (existingIdx >= 0) items[existingIdx] = mapped;
+            else items.push(mapped);
           }
         }
-        const mapped = recordBodyToTimelineItem(body, row.machineId);
-        if (mapped) items.push(mapped);
-        const pos = { epoch: rec.epoch, seq: rec.seq };
         this.recordPositionSeen(row.id, pos, body);
       }
       if (state.cursor) {
@@ -1215,7 +1343,7 @@ export class WebLiveSession implements BosunDataSource {
             runtime: runtimeMeta(restoredRtId).label,
             project: row.projectId ?? "项目",
             ...(row.projectId ? { projectId: row.projectId } : {}),
-            path: "",
+            path: restoredProjectPath,
             branch: "main",
             workspaceMode: "worktree",
             model: "",
@@ -1234,7 +1362,10 @@ export class WebLiveSession implements BosunDataSource {
         items,
         queued: [],
       };
+      this.recomputeThreadWaiting(snap);
+      this.recomputeThreadFiles(snap);
       this.applyMetaStateToSummary(row.id, snap);
+      this.syncThreadStatus(row.id, snap);
       this.threadsMap.set(row.id, snap);
     }
     if (headers.length) this.emit({ type: "threads" });
@@ -1268,10 +1399,12 @@ export class WebLiveSession implements BosunDataSource {
       this.lastGrantsAfter = null;
       this.lastDiscsAfter = null;
       // Clear transient streaming buffers & spinners on disconnect so reconnect never leaves ghosts.
+      // Preserve durable run lifecycle records in `threadRuns` so reconnect catch-up restores authoritative state.
       for (const [tid, snap] of this.threadsMap.entries()) {
         let changed = false;
-        if (snap.summary.running) {
-          snap.summary.running = false;
+        const rs = this.threadRuns.get(tid);
+        if (rs) rs.untrackedStreaming = false;
+        if (this.syncThreadStatus(tid, snap)) {
           changed = true;
         }
         for (const item of snap.items) {
@@ -1587,6 +1720,17 @@ export class WebLiveSession implements BosunDataSource {
 
     if (type === "rec" && typeof msg.thread === "string") {
       await this.handleRecord(msg.thread, msg);
+      return;
+    }
+
+    if (type === "sub_end" && typeof msg.thread === "string") {
+      if (msg.more !== true) {
+        const snap = this.threadsMap.get(msg.thread);
+        if (snap && this.syncThreadStatus(msg.thread, snap)) {
+          this.emit({ type: "thread", threadId: msg.thread });
+          this.emit({ type: "threads" });
+        }
+      }
       return;
     }
 
@@ -1907,6 +2051,322 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  /**
+   * Requests fresh device list + machine discovery snapshots from the relay so newly paired
+   * or reconnected machines reflect their live online/runtime status immediately.
+   */
+  async refreshMachines(): Promise<void> {
+    if (this.closed || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      throw new ProtocolError("disconnected", "未连接中继，暂无法刷新机器列表");
+    }
+    const after = this.list.head?.seq ?? 0;
+    this.lastDevsAfter = after;
+    this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+    this.lastDiscsAfter = "";
+    this.sendWire({ v: 0, t: "discs", account: this.accountId });
+  }
+
+  /**
+   * Restores the original `origin/main` `sponsor_invite` machine pairing flow:
+   * opens a single-use 5-minute rendezvous room (`locator = b64u(rv)`), returns the direct
+   * `bosun join --invite <locator> --relay '<origin>'` command, burns/revokes the room on
+   * `close()` or regeneration, and enforces E2EE CPace + 6-digit SAS + explicit machine
+   * fingerprint approval before appending the machine to `DeviceList` and granting account keys.
+   */
+  async inviteMachine(signal?: AbortSignal): Promise<MachineInviteHandle> {
+    if (this.closed || !this.device) {
+      throw new ProtocolError("disconnected", "当前未登录有效客户端设备，无法生成机器配对邀请");
+    }
+    const sponsorDevice = this.device;
+    this.list.requireOpen();
+    this.list.requireActive(sponsorDevice.device, "client");
+
+    const lifetime = new AbortController();
+    this.activeSponsorControllers.add(lifetime);
+    const deadline = Date.now() + PAIR_TTL_MS;
+    const active = signal
+      ? AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(PAIR_TTL_MS)])
+      : AbortSignal.any([lifetime.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
+
+    const rendezvous = new WebSocketRendezvous(this.socketUrl, this.openSocket);
+    let rv: Uint8Array;
+    let locator: string;
+    let link: RendezvousLink;
+    try {
+      for (;;) {
+        active.throwIfAborted();
+        rv = crypto.getRandomValues(new Uint8Array(16));
+        locator = b64u(rv);
+        try {
+          link = await rendezvous.open(locator, active);
+          break;
+        } catch (err) {
+          if (!(err instanceof ProtocolError) || err.code !== "rv_busy") throw err;
+        }
+      }
+    } catch (err) {
+      this.activeSponsorControllers.delete(lifetime);
+      lifetime.abort();
+      throw err;
+    }
+
+    const expiresAt = Math.min(deadline, link.expiresAt);
+    const command = machineInviteCommand(locator, this.socketUrl);
+    const relayOrigin = new URL(this.socketUrl).origin;
+    if (!command) {
+      this.activeSponsorControllers.delete(lifetime);
+      lifetime.abort();
+      link.close();
+      throw new ProtocolError("invalid_relay", "当前服务器地址格式不支持生成机器配对命令");
+    }
+
+    let closed = false;
+    let completed = false;
+    let comparisonStarted = false;
+    const cleanupResources = () => {
+      this.activeSponsorControllers.delete(lifetime);
+      link.close();
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      cleanupResources();
+      if (!completed) {
+        lifetime.abort();
+      }
+    };
+
+    const makePrompt = <T,>() => {
+      let resolveReady!: (value: T) => void;
+      let resolveDecision!: (value: boolean) => void;
+      const ready = new Promise<T>(res => {
+        resolveReady = res;
+      });
+      const decision = new Promise<boolean>(res => {
+        resolveDecision = res;
+      });
+      let decided = false;
+      return {
+        ready,
+        ask(value: T, abortSig: AbortSignal): Promise<boolean> {
+          abortSig.throwIfAborted();
+          resolveReady(value);
+          return waitForPair(decision, abortSig);
+        },
+        decide(ok: boolean): void {
+          if (decided) throw new ProtocolError("invalid", "配对确认已提交");
+          decided = true;
+          resolveDecision(ok);
+        },
+      };
+    };
+
+    const receivePrompt = <T,>(ready: Promise<T>, done: Promise<unknown>, abortSig: AbortSignal): Promise<T> =>
+      waitForPair(
+        Promise.race([
+          ready,
+          done.then(() => {
+            throw new ProtocolError("failed", "机器配对意外提前结束");
+          }),
+        ]),
+        abortSig,
+      );
+
+    return {
+      locator,
+      command,
+      relayOrigin,
+      expiresAt,
+      close,
+      compare: async (abort?: AbortSignal): Promise<MachineInviteSasPrompt> => {
+        const waiting = abort ? AbortSignal.any([abort, active]) : active;
+        waiting.throwIfAborted();
+        if (comparisonStarted) {
+          throw new ProtocolError("invalid", "该机器邀请已进入验证阶段");
+        }
+        comparisonStarted = true;
+
+        const comparison = makePrompt<string>();
+        const request = makePrompt<PairRequest>();
+        const acctClient = new WebAccountClient({
+          relayUrl: this.socketUrl,
+          allowInsecureLoopback: this.allowInsecureLoopback,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          openSocket: this.openSocket,
+        });
+        let provSocket: Awaited<ReturnType<WebAccountClient["openDeviceProvisioningSocket"]>> | null = null;
+        const freshKeyMaterials: CommittedKey[] = [];
+        const getProvSocket = async (abortSig: AbortSignal) => {
+          if (!provSocket) {
+            provSocket = await acctClient.openDeviceProvisioningSocket(this.accountId, sponsorDevice, abortSig);
+          }
+          return provSocket;
+        };
+        const closeProvSocket = () => {
+          provSocket?.close();
+          provSocket = null;
+        };
+
+        const done = (async () => {
+          try {
+            await link.waitForPeer(waiting);
+            const workingList = this.list.clone();
+            const sock = await getProvSocket(waiting);
+            const { entries: latestEntries } = await sock.devices();
+            for (const entry of latestEntries) {
+              try {
+                workingList.appendFromRelay(entry);
+              } catch {
+                // Ignore already-applied entries.
+              }
+            }
+            const rawGrants = await sock.grants();
+            for (const rawGrant of rawGrants) {
+              try {
+                const mat = openGrant(rawGrant, { list: workingList, reader: sponsorDevice });
+                this.rememberOpenedKey(mat);
+                freshKeyMaterials.push(mat);
+              } catch {
+                // Ignore unrelated or unverified grants.
+              }
+            }
+
+            await runPairSponsor({
+              mode: { kind: "sponsor_invite", relay: this.socketUrl, rv, expiresAt },
+              link,
+              signal: waiting,
+              list: workingList,
+              device: sponsorDevice,
+              claimInvitation: id => {
+                if (this.claimedSponsorInvitations.has(id)) return false;
+                this.claimedSponsorInvitations.add(id);
+                return true;
+              },
+              keys: () => [...this.openedKeyMaterials.values()],
+              fetchList: async (_acc, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                const { entries } = await s.devices();
+                return entries;
+              },
+              append: async (entry, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                await s.append(entry);
+              },
+              grant: async (envelope, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                await s.grant(envelope);
+              },
+              compareSas: (digits, abortSig) => comparison.ask(digits, abortSig),
+              confirm: (incoming, abortSig) => {
+                if (incoming.role !== "machine") {
+                  throw new ProtocolError("wrong_role", "此配对邀请仅允许加入机器设备");
+                }
+                return request.ask(incoming, abortSig);
+              },
+              persistList: () => {
+                for (const entry of workingList.entries) {
+                  try {
+                    this.list.appendFromRelay(entry);
+                  } catch {
+                    // Already present.
+                  }
+                }
+                void this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+                this.emit({ type: "devices" });
+              },
+            });
+          } catch (err) {
+            if (Date.now() >= expiresAt) {
+              throw new ProtocolError("expired", "配对邀请已过期，请重新生成");
+            }
+            throw err;
+          } finally {
+            completed = true;
+            for (const m of freshKeyMaterials) m.secret.fill(0);
+            closeProvSocket();
+            cleanupResources();
+          }
+        })();
+        // Prevent unhandled rejection if caller closes before awaiting `done`.
+        done.catch(() => {});
+
+        try {
+          const sas = await receivePrompt(comparison.ready, done, waiting);
+          if (!/^\d{6}$/.test(sas)) {
+            throw new ProtocolError("failed", "配对验证码格式无效");
+          }
+          return {
+            sas,
+            expiresAt,
+            close,
+            confirm: async (matches: boolean, decisionSignal?: AbortSignal): Promise<MachineInviteCandidate | null> => {
+              const stepSig = decisionSignal ? AbortSignal.any([decisionSignal, active]) : active;
+              stepSig.throwIfAborted();
+              const onAbort = () => close();
+              stepSig.addEventListener("abort", onAbort, { once: true });
+              try {
+                comparison.decide(matches);
+                if (!matches) {
+                  try {
+                    await waitForPair(done, stepSig);
+                  } catch (err) {
+                    if (!(err instanceof ProtocolError) || err.code !== "declined") throw err;
+                  }
+                  return null;
+                }
+                const machine = await receivePrompt(request.ready, done, stepSig);
+                return {
+                  device: machine.device,
+                  name: machine.name,
+                  platform: machine.platform,
+                  role: "machine",
+                  expiresAt,
+                  close,
+                  confirm: async (confirmSig?: AbortSignal) => {
+                    const finalSig = confirmSig ? AbortSignal.any([confirmSig, active]) : active;
+                    finalSig.throwIfAborted();
+                    const cancelFinal = () => close();
+                    finalSig.addEventListener("abort", cancelFinal, { once: true });
+                    try {
+                      request.decide(true);
+                      await waitForPair(done, finalSig);
+                      // Refresh devices + discoveries on the live relay so the paired machine shows online promptly.
+                      void this.refreshMachines().catch(() => {});
+                      return { device: machine.device, name: machine.name, platform: machine.platform };
+                    } finally {
+                      finalSig.removeEventListener("abort", cancelFinal);
+                    }
+                  },
+                  decline: async (declineSig?: AbortSignal) => {
+                    const finalSig = declineSig ? AbortSignal.any([declineSig, active]) : active;
+                    finalSig.throwIfAborted();
+                    const cancelFinal = () => close();
+                    finalSig.addEventListener("abort", cancelFinal, { once: true });
+                    try {
+                      request.decide(false);
+                      try {
+                        await waitForPair(done, finalSig);
+                      } catch (err) {
+                        if (!(err instanceof ProtocolError) || err.code !== "declined") throw err;
+                      }
+                    } finally {
+                      finalSig.removeEventListener("abort", cancelFinal);
+                    }
+                  },
+                };
+              } finally {
+                stepSig.removeEventListener("abort", onAbort);
+              }
+            },
+          };
+        } catch (err) {
+          close();
+          throw err;
+        }
+      },
+    };
+  }
+
   async followThread(threadId: ThreadId): Promise<void> {
     this.followedThreads.add(threadId);
     const state = await this.localStore.threadState(threadId);
@@ -1940,6 +2400,11 @@ export class WebLiveSession implements BosunDataSource {
     } else {
       this.sendWire({ v: 0, t: "sub", thread: threadId, epoch, after, meta: true });
     }
+    const existingSnap = this.threadsMap.get(threadId);
+    if (existingSnap && this.syncThreadStatus(threadId, existingSnap)) {
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    }
   }
 
   private streamStateOf(threadId: ThreadId): ThreadStreamState {
@@ -1949,6 +2414,63 @@ export class WebLiveSession implements BosunDataSource {
       this.threadStreams.set(threadId, st);
     }
     return st;
+  }
+
+  private runStateOf(threadId: ThreadId): ThreadRunState {
+    let rs = this.threadRuns.get(threadId);
+    if (!rs) {
+      rs = { runs: new Map(), latestRunId: null, latestRunPos: null, untrackedStreaming: false };
+      this.threadRuns.set(threadId, rs);
+    }
+    return rs;
+  }
+
+  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition): void {
+    const rs = this.runStateOf(threadId);
+    const prev = rs.runs.get(runId);
+    if (!prev || compareReadPosition(pos, prev.pos) >= 0) {
+      rs.runs.set(runId, { status, pos });
+    }
+    if (!rs.latestRunPos || compareReadPosition(pos, rs.latestRunPos) >= 0) {
+      rs.latestRunId = runId;
+      rs.latestRunPos = pos;
+    }
+    rs.untrackedStreaming = false;
+  }
+
+  private computeThreadRunning(threadId: ThreadId): boolean {
+    if (this.state !== "connected" || !this.socket) return false;
+    const rs = this.threadRuns.get(threadId);
+    if (!rs) return false;
+    if (rs.latestRunId !== null) {
+      return isActiveRunStatus(rs.runs.get(rs.latestRunId)?.status);
+    }
+    return rs.untrackedStreaming;
+  }
+
+  private syncThreadStatus(threadId: ThreadId, snap: ThreadSnapshot): boolean {
+    const nextRunning = this.computeThreadRunning(threadId);
+    const nextBadge: ThreadBadge = snap.summary.waiting.length > 0
+      ? "waiting_approval"
+      : nextRunning
+        ? "running"
+        : snap.summary.unread > 0
+          ? "new_result"
+          : null;
+    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge;
+    snap.summary.running = nextRunning;
+    snap.summary.badge = nextBadge;
+    return changed;
+  }
+
+  private recomputeThreadFiles(snap: ThreadSnapshot): void {
+    const { fileDiffs, changedFiles } = collectAuthoritativeFileDiffs(snap.items, {
+      ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
+    });
+    if (fileDiffs.length > 0) snap.fileDiffs = fileDiffs;
+    else delete snap.fileDiffs;
+    if (changedFiles.length > 0) snap.changedFiles = changedFiles;
+    else delete snap.changedFiles;
   }
 
   private recordPositionSeen(threadId: ThreadId, pos: ReadPosition, body: { kind?: unknown; status?: unknown }): void {
@@ -2352,26 +2874,23 @@ export class WebLiveSession implements BosunDataSource {
           if (typeof pObj.path === "string") snap.summary.location.path = pObj.path;
         }
         snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+        this.recomputeThreadFiles(snap);
       } else if (opened.body.kind === "run") {
-        const terminal =
-          opened.body.status === "completed" ||
-          opened.body.status === "failed" ||
-          opened.body.status === "interrupted" ||
-          opened.body.status === "cancelled";
-        if (terminal) {
-          snap.summary.running = false;
+        this.observeRunRecord(threadId, opened.body.item, opened.body.status, pos);
+        if (isTerminalRunStatus(opened.body.status)) {
+          if (streamState.assistant) streamState.finalizedItems.add(streamState.assistant.itemId);
+          if (streamState.reasoning) streamState.finalizedItems.add(streamState.reasoning.itemId);
           streamState.assistant = null;
           streamState.reasoning = null;
           for (const item of snap.items) {
             if (item.kind === "assistant" && item.streaming) {
+              streamState.finalizedItems.add(item.id);
               item.streaming = false;
               if (opened.body.status === "interrupted" || opened.body.status === "cancelled") {
                 item.interrupted = true;
               }
             }
           }
-        } else if (opened.body.status === "running") {
-          snap.summary.running = true;
         }
         snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
       } else {
@@ -2380,17 +2899,22 @@ export class WebLiveSession implements BosunDataSource {
           threadTitle: snap.summary.title,
           runtimeLabel: snap.summary.location.runtime,
           machinesMap: this.machinesMap,
+          ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
         });
         if (mapped) {
+          const runState = this.runStateOf(threadId);
           if (mapped.kind === "assistant") {
             if (opened.body.status === "running") {
               const existing = snap.items.find(i => i.kind === "assistant" && i.id === mapped.id);
               if (existing && existing.kind === "assistant" && !mapped.md && existing.md) {
                 mapped.md = existing.md;
               }
-              snap.summary.running = true;
+              if (runState.latestRunId === null) {
+                runState.untrackedStreaming = true;
+              }
             } else {
               // Authoritative final record replaces live stream cleanly without duplication or leftover spinner.
+              // Never clear summary.running here when an authoritative daemon run is still active (e.g. mid-run commentary).
               streamState.finalizedItems.add(mapped.id);
               const buffered = streamState.assistant?.itemId === mapped.id
                 ? assembleStreamItem(streamState.assistant)
@@ -2408,7 +2932,9 @@ export class WebLiveSession implements BosunDataSource {
               if (streamState.reasoning) {
                 streamState.reasoning = null;
               }
-              snap.summary.running = false;
+              if (runState.latestRunId === null) {
+                runState.untrackedStreaming = false;
+              }
             }
           } else if (mapped.kind === "reasoning") {
             if (opened.body.status !== "running") {
@@ -2444,13 +2970,17 @@ export class WebLiveSession implements BosunDataSource {
               }
             }
           } else if (mapped.kind === "notice" && opened.body.kind === "error") {
-            snap.summary.running = false;
-            streamState.assistant = null;
-            streamState.reasoning = null;
-            for (const item of snap.items) {
-              if (item.kind === "assistant" && item.streaming) {
-                item.streaming = false;
-                item.interrupted = true;
+            const errData = (opened.body.data ?? {}) as Record<string, unknown>;
+            const willRetry = errData.willRetry === true || errData.retryable === true;
+            if (!willRetry && runState.latestRunId === null) {
+              runState.untrackedStreaming = false;
+              streamState.assistant = null;
+              streamState.reasoning = null;
+              for (const item of snap.items) {
+                if (item.kind === "assistant" && item.streaming) {
+                  item.streaming = false;
+                  item.interrupted = true;
+                }
               }
             }
           }
@@ -2460,9 +2990,11 @@ export class WebLiveSession implements BosunDataSource {
           snap.summary.messageCount = snap.items.length;
           snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
           this.recomputeThreadWaiting(snap);
+          this.recomputeThreadFiles(snap);
         }
       }
       this.applyMetaStateToSummary(threadId, snap);
+      this.syncThreadStatus(threadId, snap);
       await this.persistThreadFlags(threadId, snap);
       this.emit({ type: "thread", threadId });
       this.emit({ type: "threads" });
@@ -2536,7 +3068,9 @@ export class WebLiveSession implements BosunDataSource {
             ts: at,
           });
         }
-        snap.summary.running = true;
+        const runState = this.runStateOf(threadId);
+        if (runState.latestRunId === null) runState.untrackedStreaming = true;
+        this.syncThreadStatus(threadId, snap);
         this.emit({ type: "thread", threadId });
         this.emit({ type: "threads" });
         return;
@@ -2567,7 +3101,9 @@ export class WebLiveSession implements BosunDataSource {
           ts: at,
         });
       }
-      snap.summary.running = true;
+      const runState = this.runStateOf(threadId);
+      if (runState.latestRunId === null) runState.untrackedStreaming = true;
+      this.syncThreadStatus(threadId, snap);
       snap.summary.updatedAt = Math.max(snap.summary.updatedAt, at);
       this.emit({ type: "thread", threadId });
       this.emit({ type: "threads" });

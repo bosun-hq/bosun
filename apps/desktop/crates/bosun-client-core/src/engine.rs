@@ -30,7 +30,9 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::account_http::{AccountHttpClient, AccountHttpError, normalize_service_endpoints};
+use crate::account_http::{
+    AccountHttpClient, AccountHttpError, default_service_endpoints, normalize_service_endpoints,
+};
 use crate::artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
 };
@@ -46,6 +48,8 @@ use crate::local_store::{
     ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
     StoredThread,
 };
+#[cfg(unix)]
+use crate::pairing::run_local_machine_pair_sponsor;
 use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
 use crate::power;
 #[cfg(unix)]
@@ -57,12 +61,13 @@ use crate::relay::{
     verify_device_on_relay_ws,
 };
 use crate::state::{
-    AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
-    PendingDeviceJoinView, PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView,
-    QuestionOption, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
-    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageSnapshotView, WakeJobView, visible_runtimes,
+    AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
+    MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
+    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretRequestStatus,
+    SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
+    ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
+    WakeJobView, visible_runtimes,
 };
 
 #[derive(Debug, Error)]
@@ -321,6 +326,10 @@ pub enum ClientAction {
     },
     SignOut,
     StartLocalDaemon,
+    /// Reconciles this host's local Bosun daemon against the signed-in account:
+    /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
+    /// or auto-provisions & enrolls a fresh Mac via the bundled standalone TS CLI over `pair.sock`.
+    ReconcileLocalMachine,
     SwitchToDemo,
     DismissToast {
         toast_id: String,
@@ -587,6 +596,7 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
             Self::SignOut => f.write_str("SignOut"),
             Self::StartLocalDaemon => f.write_str("StartLocalDaemon"),
+            Self::ReconcileLocalMachine => f.write_str("ReconcileLocalMachine"),
             Self::SwitchToDemo => f.write_str("SwitchToDemo"),
             Self::DismissToast { toast_id } => f
                 .debug_struct("DismissToast")
@@ -594,6 +604,31 @@ impl std::fmt::Debug for ClientAction {
                 .finish(),
         }
     }
+}
+
+/// Outcome of reconciling this host's local Bosun machine daemon against the signed-in account.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LocalMachineReconcileOutcome {
+    /// Detected an already-paired local daemon for this exact `(account_id, relay_origin)` and active `device_id`; reused with zero duplicates.
+    ReusedExisting { device_id: String },
+    /// Started bundled standalone TS CLI daemon on a clean Mac and enrolled it over verified same-UID `pair.sock`.
+    AutoEnrolled { device_id: String },
+    /// Local daemon is bound to a different account or service; refused takeover and preserved existing identity.
+    RefusedForeignAccount {
+        existing_account: Option<String>,
+        existing_relay: Option<String>,
+    },
+    /// Local daemon's machine device ID is revoked in this account's verified `DeviceList`; refused reuse/takeover.
+    RefusedRevoked { device_id: String },
+    /// Local daemon is running in native local-only mode; preserved without overwriting local state.
+    PreservedLocalOnly { device_id: Option<String> },
+    /// No valid standalone TypeScript Bosun CLI (`bosun`) was found to auto-start.
+    CliUnavailable,
+    /// Not currently signed into a cloud account with a verified active device list.
+    NotSignedIn,
+    /// Skipped (e.g. demo mode, disabled, or another reconciliation already running).
+    Skipped,
 }
 
 /// Structured result returned by `ClientEngine::dispatch`.
@@ -624,6 +659,7 @@ pub enum ActionOutcome {
         expires_at_ms: u64,
         auto_completing: bool,
     },
+    LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
     WakeDeleted {
@@ -642,19 +678,33 @@ pub struct LiveEngineConfig {
     pub email: Option<String>,
     pub device_identity: Option<DeviceIdentity>,
     pub dev_token: Option<String>,
+    /// Automatically detect/reuse an existing CLI-paired Mac daemon or provision the bundled
+    /// standalone TS CLI daemon on clean first run after cloud sign-in (macOS production default).
+    pub local_machine_auto_provision: bool,
+    /// Optional isolated `$BOSUN_HOME` override for local daemon inspection/provisioning (tests).
+    pub local_daemon_home: Option<PathBuf>,
+    /// Optional isolated socket directory (`local-relay.sock`, `pair.sock`) override (tests).
+    pub local_socket_dir: Option<PathBuf>,
+    /// Optional explicit standalone TS CLI binary/script path override (tests).
+    pub bundled_cli_bin: Option<PathBuf>,
 }
 
 impl Default for LiveEngineConfig {
     fn default() -> Self {
+        let (account_url, relay_url) = default_service_endpoints();
         Self {
             data_dir: None,
             credentials: Arc::new(MemoryCredentialStore::new()),
-            relay_url: "wss://relay.bosun.sh/ws".into(),
-            account_url: "https://relay.bosun.sh".into(),
+            relay_url,
+            account_url,
             account_id: None,
             email: None,
             device_identity: None,
             dev_token: None,
+            local_machine_auto_provision: cfg!(target_os = "macos") && !cfg!(test),
+            local_daemon_home: None,
+            local_socket_dir: None,
+            bundled_cli_bin: None,
         }
     }
 }
@@ -878,6 +928,19 @@ struct EngineData {
     local_direct_account_id: Option<String>,
     /// Verified local daemon device ID while connected directly to local `bosund` (`LocalOnly`).
     local_direct_daemon_device: Option<String>,
+    /// Verified local Mac machine device ID reconciled for the active cloud account.
+    local_machine_device_id: Option<String>,
+    /// Whether signed-in sessions automatically reconcile/auto-provision the local Mac daemon.
+    local_machine_auto_provision: bool,
+    local_daemon_home: Option<PathBuf>,
+    local_socket_dir: Option<PathBuf>,
+    bundled_cli_bin: Option<PathBuf>,
+    /// `(account_id, relay_url)` last reconciled on this session to prevent redundant probes.
+    local_machine_reconciled_key: Option<(String, String)>,
+    local_machine_reconcile_in_flight: bool,
+    /// Authoritative running `run` item ID per thread so intermediate completed assistant
+    /// commentary never clears `is_running` before the run reaches a terminal state.
+    active_run_items: HashMap<String, String>,
     /// Authoritative Wake/Cron jobs grouped by owning machine ID.
     wake_jobs_by_machine: HashMap<String, Vec<WakeJobView>>,
     /// Authoritative mapping `job_id -> machine_id` so mutations never guess a machine.
@@ -970,6 +1033,14 @@ impl ClientEngine {
                 seen_join_announcements: HashSet::new(),
                 local_direct_account_id: None,
                 local_direct_daemon_device: None,
+                local_machine_device_id: None,
+                local_machine_auto_provision: false,
+                local_daemon_home: None,
+                local_socket_dir: None,
+                bundled_cli_bin: None,
+                local_machine_reconciled_key: None,
+                local_machine_reconcile_in_flight: false,
+                active_run_items: HashMap::new(),
                 wake_jobs_by_machine: HashMap::new(),
                 wake_owner_machine: HashMap::new(),
                 wake_mutation_gen: HashMap::new(),
@@ -1197,6 +1268,10 @@ impl ClientEngine {
         }
 
         let discovery = editor::discover_editors();
+        let local_status = editor::inspect_local_daemon(
+            config.local_socket_dir.as_deref(),
+            config.local_daemon_home.as_deref(),
+        );
         let installed_editors: Vec<_> = discovery
             .programs
             .installed()
@@ -1204,6 +1279,12 @@ impl ClientEngine {
             .map(|(id, _)| id)
             .collect();
         let preferred_editor = installed_editors.first().copied();
+
+        // Only enter `LocalOnly` when a local daemon is explicitly running in local-only mode
+        // (`local_mode == true && !paired`). A Mac already paired via CLI (`paired == true`) or a
+        // clean first run starts at `SignedOut` so the user signs in cleanly and reuses/enrolls.
+        let can_enter_local_only =
+            local_status.running && local_status.local_mode && !local_status.paired;
 
         let auth_state = match (effective_account_id.clone(), effective_email.clone()) {
             (Some(account_id), Some(email)) => AuthState::SignedIn {
@@ -1216,14 +1297,14 @@ impl ClientEngine {
                 device_id: identity.device.clone(),
                 email: "signed-in@bosun.sh".into(),
             },
-            _ if discovery.daemon_running => AuthState::LocalOnly,
+            _ if can_enter_local_only => AuthState::LocalOnly,
             _ => AuthState::SignedOut,
         };
 
         let state = AppState {
             auth_state,
             connection_state: ConnectionState::Disconnected,
-            onboarding_completed: effective_account_id.is_some() || discovery.daemon_running,
+            onboarding_completed: effective_account_id.is_some() || can_enter_local_only,
             theme_mode: ThemeMode::System,
             usage_chart_style: UsageChartStyle::Swimlanes,
             machines: vec![],
@@ -1249,7 +1330,7 @@ impl ClientEngine {
                 keep_awake_when_running: true,
                 preferred_editor,
                 installed_editors,
-                local_daemon_running: discovery.daemon_running,
+                local_daemon_running: local_status.running || discovery.daemon_running,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
@@ -1309,6 +1390,14 @@ impl ClientEngine {
             seen_join_announcements: HashSet::new(),
             local_direct_account_id: None,
             local_direct_daemon_device: None,
+            local_machine_device_id: None,
+            local_machine_auto_provision: config.local_machine_auto_provision,
+            local_daemon_home: config.local_daemon_home,
+            local_socket_dir: config.local_socket_dir,
+            bundled_cli_bin: config.bundled_cli_bin,
+            local_machine_reconciled_key: None,
+            local_machine_reconcile_in_flight: false,
+            active_run_items: HashMap::new(),
             wake_jobs_by_machine: HashMap::new(),
             wake_owner_machine: HashMap::new(),
             wake_mutation_gen: HashMap::new(),
@@ -1946,6 +2035,7 @@ impl ClientEngine {
                         }
                     }
                     d.thread_streams.remove(&thread_id);
+                    d.active_run_items.remove(&thread_id);
                     detail.timeline.push(TimelineItemView::Notice {
                         id: format!("itm_int_{}", Uuid::new_v4().simple()),
                         tone: NoticeTone::Warning,
@@ -2440,6 +2530,7 @@ impl ClientEngine {
                         .get_mut(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
                     let mut found = false;
+                    let mut transitioned_from_pending = false;
                     for item in &mut detail.timeline {
                         if let TimelineItemView::PlanReview {
                             id,
@@ -2455,11 +2546,20 @@ impl ClientEngine {
                         } = item
                             && (rid == &request_id || id == &request_id)
                         {
+                            found = true;
                             if *status != PlanReviewStatus::Pending {
+                                if engine_mode == EngineMode::Live {
+                                    // The daemon already accepted our command and streamed the
+                                    // authoritative resolved `plan_review` record before this
+                                    // post-ACK continuation acquired the state lock; keep the
+                                    // daemon's verified record intact without false error.
+                                    break;
+                                }
                                 return Err(EngineError::CommandRejected(
                                     "already_resolved".into(),
                                 ));
                             }
+                            transitioned_from_pending = true;
                             if let Some(clean) = cleaned_steps.as_ref() {
                                 *plan_steps = clean.clone();
                                 *markdown = clean
@@ -2488,15 +2588,16 @@ impl ClientEngine {
                                 }
                             }
                             *fb = feedback.clone();
-                            found = true;
                             break;
                         }
                     }
                     if !found {
                         return Err(EngineError::RequestNotFound(request_id));
                     }
-                    // NEVER mutate thread permission_mode on decline/rejection — ONLY on accepted Approve!
-                    if decision == PlanDecision::Approve
+                    // NEVER mutate thread permission_mode on decline/rejection — ONLY on accepted Approve
+                    // (and never overwrite an authoritative mode already applied by the streamed record).
+                    if transitioned_from_pending
+                        && decision == PlanDecision::Approve
                         && let Some(applied_mode) = chosen_mode_opt
                     {
                         detail.summary.permission_mode = applied_mode;
@@ -3874,6 +3975,11 @@ impl ClientEngine {
                 })
             }
 
+            ClientAction::ReconcileLocalMachine => {
+                let outcome = self.reconcile_local_machine().await?;
+                Ok(ActionOutcome::LocalMachineReconciled(outcome))
+            }
+
             ClientAction::SwitchToDemo => self.mutate(|d| {
                 for (_, h) in d.active_stream_tasks.drain() {
                     h.abort();
@@ -3885,6 +3991,10 @@ impl ClientEngine {
                 d.mode = EngineMode::Demo;
                 d.local_direct_account_id = None;
                 d.local_direct_daemon_device = None;
+                d.local_machine_device_id = None;
+                d.local_machine_reconciled_key = None;
+                d.local_machine_reconcile_in_flight = false;
+                d.active_run_items.clear();
                 d.wake_jobs_by_machine.clear();
                 d.wake_owner_machine.clear();
                 d.wake_mutation_gen.clear();
@@ -3939,6 +4049,7 @@ impl ClientEngine {
                 d.thread_record_heads.clear();
                 d.thread_latest_incoming_pos.clear();
                 d.thread_streams.clear();
+                d.active_run_items.clear();
                 d.thread_meta_states.clear();
                 d.thread_meta_cursors.clear();
                 d.thread_meta_subs.clear();
@@ -4571,6 +4682,10 @@ impl ClientEngine {
             d.mode = EngineMode::Live;
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
+            d.local_machine_device_id = None;
+            d.local_machine_reconciled_key = None;
+            d.local_machine_reconcile_in_flight = false;
+            d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
             d.wake_mutation_gen.clear();
@@ -4693,6 +4808,10 @@ impl ClientEngine {
             d.seen_join_announcements.clear();
             d.local_direct_account_id = None;
             d.local_direct_daemon_device = None;
+            d.local_machine_device_id = None;
+            d.local_machine_reconciled_key = None;
+            d.local_machine_reconcile_in_flight = false;
+            d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
             d.wake_mutation_gen.clear();
@@ -4751,6 +4870,327 @@ impl ClientEngine {
             }
         }
         Ok(())
+    }
+
+    /// Reconciles this host's local Bosun daemon against the signed-in account:
+    /// - Reuses an already CLI-paired Mac daemon matching `(account_id, relay_origin)` and active
+    ///   `device_id` with zero duplicates or identity overwrite (starting it if stopped on disk).
+    /// - Refuses takeover without mutation when bound to a different account/relay or revoked.
+    /// - Preserves native local-only daemons without overwriting local state.
+    /// - On a clean fresh Mac, starts the bundled standalone TypeScript CLI daemon and enrolls it
+    ///   over the verified same-UID `0600` Unix socket `pair.sock` (never remote machines).
+    pub async fn reconcile_local_machine(
+        &self,
+    ) -> Result<LocalMachineReconcileOutcome, EngineError> {
+        #[cfg(not(unix))]
+        {
+            return Ok(LocalMachineReconcileOutcome::Skipped);
+        }
+
+        #[cfg(unix)]
+        {
+            let ctx = {
+                let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                if d.mode != EngineMode::Live || d.local_device_revoked {
+                    return Ok(LocalMachineReconcileOutcome::Skipped);
+                }
+                let AuthState::SignedIn { account_id, .. } = &d.state.auth_state else {
+                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
+                };
+                let account_id = account_id.clone();
+                let Some(list) = d.device_list.as_ref().filter(|l| l.head().is_some()).cloned()
+                else {
+                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
+                };
+                if list
+                    .require_active(&d.identity.device, Some(DeviceRole::Client))
+                    .is_err()
+                {
+                    return Ok(LocalMachineReconcileOutcome::NotSignedIn);
+                }
+                if d.local_machine_reconcile_in_flight {
+                    return Ok(LocalMachineReconcileOutcome::Skipped);
+                }
+                d.local_machine_reconcile_in_flight = true;
+                (
+                    account_id,
+                    d.state.settings.relay_url.clone(),
+                    d.identity.clone(),
+                    list,
+                    d.local_socket_dir.clone(),
+                    d.local_daemon_home.clone(),
+                    d.bundled_cli_bin.clone(),
+                    d.relay_handle.clone(),
+                )
+            };
+
+            struct InFlightGuard(ClientEngine);
+            impl Drop for InFlightGuard {
+                fn drop(&mut self) {
+                    if let Ok(mut d) = self.0.inner.data.lock() {
+                        d.local_machine_reconcile_in_flight = false;
+                    }
+                }
+            }
+            let _guard = InFlightGuard(self.clone());
+
+            let (
+                account_id,
+                ws_url,
+                sponsor_device,
+                trusted_list,
+                socket_dir_override,
+                daemon_home_override,
+                cli_override,
+                relay_handle_opt,
+            ) = ctx;
+
+            let inspect_now = || {
+                editor::inspect_local_daemon(
+                    socket_dir_override.as_deref(),
+                    daemon_home_override.as_deref(),
+                )
+            };
+            let mut status = inspect_now();
+
+            // Helper: classify an already-initialized local daemon strictly by verified account,
+            // relay origin, and signed DeviceList membership (NEVER by display name!).
+            let classify_existing = |st: &editor::LocalDaemonStatus,
+                                     list: &DeviceList|
+             -> Option<LocalMachineReconcileOutcome> {
+                if st.paired {
+                    let same_account = st.account_id.as_deref() == Some(account_id.as_str());
+                    let same_relay = st
+                        .paired_relay
+                        .as_deref()
+                        .is_some_and(|r| relay_origins_match(r, &ws_url));
+                    if !same_account || !same_relay {
+                        return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
+                            existing_account: st.account_id.clone(),
+                            existing_relay: st.paired_relay.clone(),
+                        });
+                    }
+                    let Some(dev_id) = st.device_id.as_ref() else {
+                        return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
+                            existing_account: st.account_id.clone(),
+                            existing_relay: st.paired_relay.clone(),
+                        });
+                    };
+                    if let Some(info) = list.get(dev_id) {
+                        if info.revoked_seq.is_some() {
+                            return Some(LocalMachineReconcileOutcome::RefusedRevoked {
+                                device_id: dev_id.clone(),
+                            });
+                        }
+                        if info.role == DeviceRole::Machine {
+                            return Some(LocalMachineReconcileOutcome::ReusedExisting {
+                                device_id: dev_id.clone(),
+                            });
+                        }
+                    }
+                    return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
+                        existing_account: st.account_id.clone(),
+                        existing_relay: st.paired_relay.clone(),
+                    });
+                }
+                if st.local_mode {
+                    return Some(LocalMachineReconcileOutcome::PreservedLocalOnly {
+                        device_id: st.device_id.clone(),
+                    });
+                }
+                if let Some(ref existing_acc) = st.account_id
+                    && existing_acc != &account_id
+                {
+                    return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
+                        existing_account: Some(existing_acc.clone()),
+                        existing_relay: st.paired_relay.clone(),
+                    });
+                }
+                None
+            };
+
+            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
+                match &existing_outcome {
+                    LocalMachineReconcileOutcome::ReusedExisting { device_id } => {
+                        if !status.running
+                            && let Some(cli) =
+                                editor::locate_bundled_bosun_cli(cli_override.as_deref())
+                        {
+                            let _ = editor::start_bundled_bosun_daemon(
+                                &cli,
+                                daemon_home_override.as_deref(),
+                                socket_dir_override.as_deref(),
+                            );
+                        }
+                        let _ = self.mutate(|d| {
+                            d.local_machine_device_id = Some(device_id.clone());
+                            d.local_machine_reconciled_key =
+                                Some((account_id.clone(), ws_url.clone()));
+                            d.state.settings.local_daemon_running = true;
+                            for m in &mut d.state.machines {
+                                if m.id == *device_id {
+                                    m.is_local = true;
+                                }
+                            }
+                            Ok(())
+                        });
+                        if let Some(rh) = relay_handle_opt {
+                            let _ = rh.subscribe_discovery_after(account_id, None).await;
+                        }
+                    }
+                    LocalMachineReconcileOutcome::RefusedForeignAccount { .. } => {
+                        let _ = self.mutate(|d| {
+                            d.local_machine_reconciled_key =
+                                Some((account_id.clone(), ws_url.clone()));
+                            push_toast(
+                                &mut d.state,
+                                NoticeTone::Warning,
+                                "本机运行服务已绑定至其他账号或服务".into(),
+                                Some("已保留原有本机配置，未覆盖或重新配对。".into()),
+                            );
+                            Ok(())
+                        });
+                    }
+                    LocalMachineReconcileOutcome::RefusedRevoked { device_id } => {
+                        let _ = self.mutate(|d| {
+                            d.local_machine_reconciled_key =
+                                Some((account_id.clone(), ws_url.clone()));
+                            push_toast(
+                                &mut d.state,
+                                NoticeTone::Warning,
+                                "本机运行服务已被撤权".into(),
+                                Some(format!(
+                                    "设备 {device_id} 已被移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。"
+                                )),
+                            );
+                            Ok(())
+                        });
+                    }
+                    LocalMachineReconcileOutcome::PreservedLocalOnly { .. } => {
+                        let _ = self.mutate(|d| {
+                            d.local_machine_reconciled_key =
+                                Some((account_id.clone(), ws_url.clone()));
+                            Ok(())
+                        });
+                    }
+                    _ => {}
+                }
+                return Ok(existing_outcome);
+            }
+
+            // Clean fresh Mac (unpaired, not local-only): ensure bundled standalone TS CLI daemon
+            // is running and exposes `pair.sock`, then re-inspect BEFORE pairing.
+            let Some(sock_dir) = editor::resolve_local_socket_dir(socket_dir_override.as_deref())
+            else {
+                return Ok(LocalMachineReconcileOutcome::CliUnavailable);
+            };
+            let pair_sock = sock_dir.join("pair.sock");
+
+            if !status.running || !pair_sock.exists() {
+                if !status.running {
+                    let Some(cli) = editor::locate_bundled_bosun_cli(cli_override.as_deref())
+                    else {
+                        return Ok(LocalMachineReconcileOutcome::CliUnavailable);
+                    };
+                    let _ = editor::start_bundled_bosun_daemon(
+                        &cli,
+                        daemon_home_override.as_deref(),
+                        socket_dir_override.as_deref(),
+                    )?;
+                }
+
+                // Wait (bounded 8s) for `pair.sock` or `local-relay.sock` to appear.
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+                while tokio::time::Instant::now() < deadline {
+                    if pair_sock.exists() {
+                        break;
+                    }
+                    status = inspect_now();
+                    if status.paired || status.local_mode {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                }
+            }
+
+            // Mandatory re-check BEFORE opening `pair.sock` (guards against a stopped daemon on disk
+            // that turned out to be already paired to this or another account).
+            status = inspect_now();
+            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
+                if let LocalMachineReconcileOutcome::ReusedExisting { ref device_id } =
+                    existing_outcome
+                {
+                    let _ = self.mutate(|d| {
+                        d.local_machine_device_id = Some(device_id.clone());
+                        d.local_machine_reconciled_key =
+                            Some((account_id.clone(), ws_url.clone()));
+                        d.state.settings.local_daemon_running = true;
+                        for m in &mut d.state.machines {
+                            if m.id == *device_id {
+                                m.is_local = true;
+                            }
+                        }
+                        Ok(())
+                    });
+                }
+                return Ok(existing_outcome);
+            }
+
+            if !pair_sock.exists() {
+                return Ok(LocalMachineReconcileOutcome::CliUnavailable);
+            }
+
+            let pair_res = run_local_machine_pair_sponsor(
+                &pair_sock,
+                &ws_url,
+                &account_id,
+                &sponsor_device,
+                trusted_list,
+                Duration::from_secs(15),
+            )
+            .await;
+
+            match pair_res {
+                Ok(outcome) => {
+                    let machine_id = outcome.machine_device_id.clone();
+                    let _ = self.mutate(|d| {
+                        apply_verified_dev_entries(d, outcome.updated_entries, &self.inner.store);
+                        d.local_machine_device_id = Some(machine_id.clone());
+                        d.local_machine_reconciled_key =
+                            Some((account_id.clone(), ws_url.clone()));
+                        d.state.settings.local_daemon_running = true;
+                        for m in &mut d.state.machines {
+                            if m.id == machine_id {
+                                m.is_local = true;
+                            }
+                        }
+                        Ok(())
+                    });
+                    if let Some(rh) = relay_handle_opt {
+                        let _ = rh.subscribe_discovery_after(account_id, None).await;
+                    }
+                    Ok(LocalMachineReconcileOutcome::AutoEnrolled {
+                        device_id: machine_id,
+                    })
+                }
+                Err(RelayError::Protocol(code)) if code == "revoked" => {
+                    let dev = status.device_id.unwrap_or_default();
+                    let _ = self.mutate(|d| {
+                        d.local_machine_reconciled_key =
+                            Some((account_id.clone(), ws_url.clone()));
+                        push_toast(
+                            &mut d.state,
+                            NoticeTone::Warning,
+                            "本机运行服务已被撤权".into(),
+                            Some("该设备已被账号移除，未自动接管。".into()),
+                        );
+                        Ok(())
+                    });
+                    Ok(LocalMachineReconcileOutcome::RefusedRevoked { device_id: dev })
+                }
+                Err(err) => Err(EngineError::Relay(err)),
+            }
+        }
     }
 
     pub async fn select_thread(&self, thread_id: Option<String>) -> Result<(), EngineError> {
@@ -5227,6 +5667,7 @@ impl ClientEngine {
     fn handle_relay_event(&self, event: RelayEvent) {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
+        let mut trigger_local_reconcile = false;
         let _ = self.mutate(|d| {
             match event {
                 RelayEvent::Connecting { attempt } => {
@@ -5386,6 +5827,16 @@ impl ClientEngine {
                             if let Some(kr) = d.keyring.as_ref() {
                                 let known = kr.known_threads();
                                 queue_thread_subscriptions(d, known, &mut outbound);
+                            }
+                            if d.local_machine_auto_provision
+                                && !d.local_device_revoked
+                                && !d.local_machine_reconcile_in_flight
+                                && let AuthState::SignedIn { ref account_id, .. } = d.state.auth_state
+                            {
+                                let key = (account_id.clone(), d.state.settings.relay_url.clone());
+                                if d.local_machine_reconciled_key.as_ref() != Some(&key) {
+                                    trigger_local_reconcile = true;
+                                }
                             }
                         }
                     }
@@ -5783,6 +6234,12 @@ impl ClientEngine {
             let engine = self.clone();
             tokio::spawn(async move {
                 let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
+            });
+        }
+        if trigger_local_reconcile {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                let _ = engine.reconcile_local_machine().await;
             });
         }
     }
@@ -6400,7 +6857,8 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         .values()
         .filter(|t| t.summary.machine_id == machine_id && t.is_running)
         .count() as u32;
-    let is_local = d.local_direct_daemon_device.as_deref() == Some(machine_id);
+    let is_local = d.local_direct_daemon_device.as_deref() == Some(machine_id)
+        || d.local_machine_device_id.as_deref() == Some(machine_id);
     let machine_usage = inventory.get("usage").cloned();
     let machine_view = MachineView {
         id: machine_id.to_owned(),
@@ -8401,6 +8859,8 @@ fn apply_verified_record_body(
                 }
                 _ => ApprovalStatus::Denied,
             };
+            let changes = extract_file_change_entries(&data);
+            let combined_diff = combine_file_change_diffs(&changes, data.get("diff").and_then(Value::as_str));
             let view = TimelineItemView::ApprovalRequest {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
@@ -8418,12 +8878,15 @@ fn apply_verified_record_body(
                     .to_owned(),
                 command: data
                     .get("command")
+                    .or_else(|| data.get("path"))
                     .and_then(Value::as_str)
                     .map(str::to_owned),
                 reason: data
                     .get("reason")
                     .and_then(Value::as_str)
                     .map(str::to_owned),
+                diff: combined_diff,
+                changes,
                 status: ap_status,
                 decision_id: data
                     .pointer("/resolution/by")
@@ -8440,6 +8903,92 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
+            }
+        }
+        "file_change" => {
+            let changes = extract_file_change_entries(&data);
+            let is_failed = matches!(
+                status,
+                "failed" | "declined" | "cancelled" | "interrupted" | "error"
+            );
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                let base_id = if item_id.is_empty() {
+                    format!("itm_fc_{ts}")
+                } else {
+                    item_id.clone()
+                };
+                let prefix = format!("{base_id}::fc::");
+                if is_failed {
+                    detail.timeline.retain(|it| {
+                        let existing_id = it.id();
+                        existing_id != base_id && !existing_id.starts_with(&prefix)
+                    });
+                } else if !changes.is_empty() {
+                    let next_ids: HashSet<String> = changes
+                        .iter()
+                        .map(|ch| {
+                            if changes.len() == 1 {
+                                base_id.clone()
+                            } else {
+                                format!("{prefix}{}", ch.path)
+                            }
+                        })
+                        .collect();
+                    // Remove any stale sub-entries from an earlier version of this same `file_change` item.
+                    detail.timeline.retain(|it| {
+                        let existing_id = it.id();
+                        if existing_id == base_id || existing_id.starts_with(&prefix) {
+                            next_ids.contains(existing_id)
+                        } else {
+                            true
+                        }
+                    });
+
+                    for ch in changes {
+                        let entry_id = if next_ids.len() == 1 {
+                            base_id.clone()
+                        } else {
+                            format!("{prefix}{}", ch.path)
+                        };
+                        let action_label = match ch.kind.as_deref() {
+                            Some("create" | "add") => "创建",
+                            Some("delete" | "remove") => "删除",
+                            _ => "修改",
+                        };
+                        let view = TimelineItemView::FileEdit {
+                            id: entry_id.clone(),
+                            path: ch.path.clone(),
+                            change_kind: ch.kind.clone(),
+                            summary: format!("{action_label} {}", ch.path),
+                            diff: ch.diff,
+                            additions: ch.additions,
+                            deletions: ch.deletions,
+                            ts_ms: ts,
+                        };
+                        if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == entry_id) {
+                            *slot = view;
+                        } else {
+                            detail.timeline.push(view);
+                        }
+                    }
+                }
+
+                // Rebuild deduplicated `changed_files` from authoritative timeline `FileEdit` items.
+                let mut seen_paths = HashSet::new();
+                let mut next_changed = Vec::new();
+                for it in &detail.timeline {
+                    if let TimelineItemView::FileEdit { path, .. } = it
+                        && !path.is_empty()
+                        && seen_paths.insert(path.clone())
+                    {
+                        next_changed.push(path.clone());
+                    }
+                }
+                detail.changed_files = next_changed;
+                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.updated_at_ms = sum.updated_at_ms.max(ts);
             }
         }
         "question" => {
@@ -8583,8 +9132,12 @@ fn apply_verified_record_body(
                         detail.streaming_text = Some(effective_markdown.clone());
                     }
                 } else {
-                    detail.is_running = false;
                     detail.streaming_text = None;
+                    // Only clear `is_running` when no authoritative `run` record is still active;
+                    // completed intermediate commentary messages MUST NOT end a live run early.
+                    if !d.active_run_items.contains_key(thread_id) {
+                        detail.is_running = false;
+                    }
                 }
                 detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                 if !effective_markdown.is_empty() {
@@ -8664,7 +9217,17 @@ fn apply_verified_record_body(
         "run" => {
             let running = status == "running";
             let interrupted = matches!(status, "interrupted" | "cancelled");
-            if !running {
+            if running {
+                d.active_run_items.insert(
+                    thread_id.to_owned(),
+                    if item_id.is_empty() {
+                        "run".to_owned()
+                    } else {
+                        item_id.clone()
+                    },
+                );
+            } else {
+                d.active_run_items.remove(thread_id);
                 if let Some(stream) = d.thread_streams.get_mut(thread_id) {
                     if let Some(buf) = stream.assistant.take() {
                         stream.finalized_items.insert(buf.item_id);
@@ -8702,6 +9265,7 @@ fn apply_verified_record_body(
         }
         "notice" | "error" => {
             if kind == "error" {
+                d.active_run_items.remove(thread_id);
                 if let Some(stream) = d.thread_streams.get_mut(thread_id) {
                     stream.assistant = None;
                     stream.reasoning = None;
@@ -9008,4 +9572,157 @@ fn push_toast(state: &mut AppState, tone: NoticeTone, title: String, detail: Opt
 
 fn now_ms() -> i64 {
     Utc::now().timestamp_millis()
+}
+
+#[cfg(unix)]
+fn relay_origins_match(a: &str, b: &str) -> bool {
+    match (
+        normalize_service_endpoints(a),
+        normalize_service_endpoints(b),
+    ) {
+        (Ok((ha, _)), Ok((hb, _))) => ha.eq_ignore_ascii_case(&hb),
+        _ => false,
+    }
+}
+
+const MAX_FILE_DIFF_BYTES: usize = 128 * 1024;
+
+fn bound_diff_text(raw: &str) -> String {
+    if raw.len() <= MAX_FILE_DIFF_BYTES {
+        return raw.to_owned();
+    }
+    let mut end = MAX_FILE_DIFF_BYTES;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = raw[..end].to_owned();
+    out.push_str("\n… [diff truncated]");
+    out
+}
+
+fn count_diff_stats(diff: &str) -> (u32, u32) {
+    let mut add = 0u32;
+    let mut del = 0u32;
+    for line in diff.lines() {
+        if line.starts_with("+++") || line.starts_with("---") || line.starts_with("@@") {
+            continue;
+        }
+        if line.starts_with('+') {
+            add = add.saturating_add(1);
+        } else if line.starts_with('-') {
+            del = del.saturating_add(1);
+        }
+    }
+    (add, del)
+}
+
+fn extract_file_change_entries(data: &Value) -> Vec<FileChangeEntryView> {
+    let mut out = Vec::new();
+    let mut seen_idx: HashMap<String, usize> = HashMap::new();
+    if let Some(arr) = data.get("changes").and_then(Value::as_array) {
+        for item in arr {
+            let Some(path) = item
+                .get("path")
+                .or_else(|| item.get("file"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+            else {
+                continue;
+            };
+            let kind = item
+                .get("kind")
+                .or_else(|| item.get("type"))
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let raw_diff = item
+                .get("diff")
+                .or_else(|| item.get("patch"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let diff = bound_diff_text(raw_diff);
+            let (counted_add, counted_del) = count_diff_stats(&diff);
+            let additions = item
+                .get("additions")
+                .or_else(|| item.get("added"))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
+                .unwrap_or(counted_add);
+            let deletions = item
+                .get("deletions")
+                .or_else(|| item.get("removed"))
+                .and_then(Value::as_u64)
+                .map(|n| n.min(u64::from(u32::MAX)) as u32)
+                .unwrap_or(counted_del);
+            let entry = FileChangeEntryView {
+                path: path.to_owned(),
+                kind,
+                diff,
+                additions,
+                deletions,
+            };
+            if let Some(&idx) = seen_idx.get(path) {
+                out[idx] = entry;
+            } else {
+                seen_idx.insert(path.to_owned(), out.len());
+                out.push(entry);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(path) = data
+            .get("path")
+            .or_else(|| data.get("file"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+    {
+        let raw_diff = data
+            .get("diff")
+            .or_else(|| data.get("patch"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let diff = bound_diff_text(raw_diff);
+        let (counted_add, counted_del) = count_diff_stats(&diff);
+        let kind = data
+            .get("actionKind")
+            .or_else(|| data.get("kind"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        out.push(FileChangeEntryView {
+            path: path.to_owned(),
+            kind,
+            diff,
+            additions: counted_add,
+            deletions: counted_del,
+        });
+    }
+    out
+}
+
+fn combine_file_change_diffs(
+    changes: &[FileChangeEntryView],
+    top_level_diff: Option<&str>,
+) -> Option<String> {
+    if let Some(raw) = top_level_diff.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(bound_diff_text(raw));
+    }
+    let parts: Vec<String> = changes
+        .iter()
+        .filter(|c| !c.diff.trim().is_empty())
+        .map(|c| {
+            if changes.len() > 1 {
+                format!("--- {}\n+++ {}\n{}", c.path, c.path, c.diff)
+            } else {
+                c.diff.clone()
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(bound_diff_text(&parts.join("\n")))
+    }
 }

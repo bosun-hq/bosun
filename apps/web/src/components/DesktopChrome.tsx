@@ -30,6 +30,7 @@ import {
   PanelRight,
   Pin,
   PinOff,
+  Plus,
   Search,
   Server,
   Settings,
@@ -552,7 +553,7 @@ export function DesktopSidebar({
   onSelectThread: (threadId: ThreadId, focusItemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onNavigate: (route: DesktopRoute) => void;
-  onOpenMachineSettings: (machineId: string) => void;
+  onOpenMachineSettings: (machineId?: string) => void;
   onOpenProjectsSettings?: () => void;
   /** Provided ONLY in validated Mac native local-only mode (`apps/client/src/ui/Sidebar.tsx:919-931`). */
   onSignIn?: () => void;
@@ -1407,7 +1408,7 @@ export function DesktopSidebar({
             title={`机器与设备（${onlineMachines}/${machines.length} 在线）`}
             onClick={() => {
               if (machines[0]) onOpenMachineSettings(machines[0].id);
-              else onNavigate("settings");
+              else onOpenMachineSettings();
             }}
           >
             <Monitor size={14} strokeWidth={1.8} />
@@ -1697,7 +1698,7 @@ export function DetailsPopover({
   machine: Machine | null;
   subtasks: readonly SubtaskItem[];
   onClose: () => void;
-  onOpenMachineSettings: (machineId: string) => void;
+  onOpenMachineSettings: (machineId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { summary } = snapshot;
@@ -1942,27 +1943,38 @@ export function DesktopSplitPane({
   };
 
   const diffs = useMemo<UnifiedFileDiff[]>(() => {
-    const out: UnifiedFileDiff[] = [...(snapshot.fileDiffs ?? [])];
-    const seen = new Set(out.map(d => d.path));
-    for (const item of snapshot.items) {
-      if (item.kind === "approval" && item.diffs) {
-        for (const d of item.diffs) {
-          if (!seen.has(d.path)) {
-            seen.add(d.path);
-            out.push(d);
+    const byPath = new Map<string, UnifiedFileDiff>();
+    for (const d of snapshot.fileDiffs ?? []) {
+      if (!d.path) continue;
+      byPath.delete(d.path);
+      byPath.set(d.path, d);
+    }
+    if (byPath.size === 0) {
+      for (const item of snapshot.items) {
+        if (item.kind === "tool_run") {
+          for (const step of item.steps) {
+            if (!step.diff?.path || step.status === "failed" || step.status === "interrupted") continue;
+            byPath.delete(step.diff.path);
+            byPath.set(step.diff.path, step.diff);
           }
-        }
-      } else if (item.kind === "tool_run") {
-        for (const step of item.steps) {
-          if (step.diff && !seen.has(step.diff.path)) {
-            seen.add(step.diff.path);
-            out.push(step.diff);
+        } else if (item.kind === "approval" && item.state === "pending" && item.diffs) {
+          for (const d of item.diffs) {
+            if (!d.path) continue;
+            byPath.delete(d.path);
+            byPath.set(d.path, d);
           }
         }
       }
     }
-    return out;
-  }, [snapshot]);
+    return [...byPath.values()];
+  }, [snapshot, snapshot.fileDiffs, snapshot.changedFiles, snapshot.items]);
+
+  const extraChangedFiles = useMemo(() => {
+    const diffPaths = new Set(diffs.map(d => d.path));
+    return (snapshot.changedFiles ?? []).filter(p => p && !diffPaths.has(p));
+  }, [diffs, snapshot.changedFiles]);
+
+  const totalChangedCount = diffs.length + extraChangedFiles.length;
 
   const artifacts = useMemo<ArtifactItem[]>(
     () => snapshot.items.filter((i): i is ArtifactItem => i.kind === "artifact"),
@@ -1975,7 +1987,7 @@ export function DesktopSplitPane({
         id: "files",
         label: "文件与 Diff",
         leading: <FileCode2 size={12} strokeWidth={1.8} aria-hidden="true" />,
-        ...(diffs.length > 0 ? { count: diffs.length } : {}),
+        ...(totalChangedCount > 0 ? { count: totalChangedCount } : {}),
         testId: "split-pane-tab:files",
       },
       {
@@ -2013,7 +2025,7 @@ export function DesktopSplitPane({
       });
     }
     return items;
-  }, [diffs.length, subtasks.length, artifacts.length, childTabs, artifactTabs]);
+  }, [totalChangedCount, subtasks.length, artifacts.length, childTabs, artifactTabs]);
 
   const activeChild = useMemo(() => {
     if (!activeTab.startsWith("child:")) return null;
@@ -2145,19 +2157,25 @@ export function DesktopSplitPane({
       ) : (
         <div className="bosun-split-pane__body">
           {effectiveTab === "files" && (
-            diffs.length > 0 ? (
+            totalChangedCount > 0 ? (
               <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
                 {diffs.map(d => (
                   <DiffView key={d.path} diff={d} />
                 ))}
-              </div>
-            ) : (snapshot.changedFiles?.length ?? 0) > 0 ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                {snapshot.changedFiles!.map(path => (
-                  <div key={path} className="mono" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}>
-                    {path}
+                {extraChangedFiles.length > 0 && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {extraChangedFiles.map(path => (
+                      <div
+                        key={path}
+                        data-testid={`split-changed-file:${path}`}
+                        className="mono"
+                        style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}
+                      >
+                        {path}
+                      </div>
+                    ))}
                   </div>
-                ))}
+                )}
               </div>
             ) : (
               <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
@@ -2289,6 +2307,7 @@ export function DesktopStatusBar({
   onOpenUsage,
   onOpenTasks,
   onOpenMachineSettings,
+  onOpenConnectMachine,
   onOpenThread,
   fallbackAccounts,
   now: nowProvider,
@@ -2298,7 +2317,8 @@ export function DesktopStatusBar({
   onJumpToAttention: (item: AttentionItem) => void;
   onOpenUsage: () => void;
   onOpenTasks: () => void;
-  onOpenMachineSettings: (machineId: string) => void;
+  onOpenMachineSettings: (machineId?: string) => void;
+  onOpenConnectMachine?: () => void;
   onOpenThread?: (threadId: ThreadId) => void;
   fallbackAccounts?: readonly StatusAccount[];
   now?: () => number;
@@ -2687,6 +2707,21 @@ export function DesktopStatusBar({
                   <span style={{ fontSize: 11, color: "var(--description)" }}>{m.online ? "在线" : m.lastSeen}</span>
                 </button>
               ))}
+              {onOpenConnectMachine && (
+                <button
+                  type="button"
+                  data-testid="status-connect-machine-btn"
+                  className="bosun-popover-item"
+                  style={{ marginTop: machines.length > 0 ? 4 : 0 }}
+                  onClick={() => {
+                    navigateAway();
+                    onOpenConnectMachine();
+                  }}
+                >
+                  <Plus size={13} strokeWidth={1.8} />
+                  <span>{machines.length === 0 ? "连接机器" : "连接新机器"}</span>
+                </button>
+              )}
             </div>
           </div>
         )}

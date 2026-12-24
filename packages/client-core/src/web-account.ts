@@ -308,6 +308,45 @@ export function detectWebPushEnvironment(
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
+const MAX_RETRY_AFTER_SECONDS = 86_400;
+
+function parseRetryAfterHeader(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number.parseInt(trimmed, 10);
+    if (Number.isFinite(secs)) {
+      return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, secs));
+    }
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const diffSecs = Math.ceil((dateMs - Date.now()) / 1000);
+    return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, diffSecs));
+  }
+  return undefined;
+}
+
+function parseRetryAfterNumber(raw: unknown): number | undefined {
+  if (typeof raw !== "number" || !Number.isFinite(raw) || raw < 0) return undefined;
+  return Math.min(MAX_RETRY_AFTER_SECONDS, Math.max(1, Math.ceil(raw)));
+}
+
+export class AccountHttpError extends ProtocolError {
+  readonly status: number;
+  readonly retryAfterSeconds?: number;
+
+  constructor(code: string, message: string, status: number, retryAfterSeconds?: number) {
+    super(code, message);
+    this.name = "AccountHttpError";
+    this.status = status;
+    if (retryAfterSeconds !== undefined) {
+      this.retryAfterSeconds = retryAfterSeconds;
+    }
+  }
+}
+
 export interface WebAccountClientOptions {
   relayUrl: string;
   allowInsecureLoopback?: boolean;
@@ -345,15 +384,27 @@ export class WebAccountClient {
     });
     if (!response.ok) {
       let message = `请求失败 (${response.status})`;
+      let retryAfterSeconds = parseRetryAfterHeader(
+        response.headers?.get?.("Retry-After") ?? response.headers?.get?.("X-Retry-After") ?? null,
+      );
       try {
-        const err = await response.json() as { message?: string; error?: string; code?: string };
+        const err = await response.json() as {
+          message?: string;
+          error?: string;
+          code?: string;
+          retryAfter?: unknown;
+        };
         if (typeof err.message === "string" && err.message) message = err.message;
         else if (typeof err.error === "string" && err.error) message = err.error;
         else if (typeof err.code === "string" && err.code) message = err.code;
+        if (retryAfterSeconds === undefined) {
+          retryAfterSeconds = parseRetryAfterNumber(err.retryAfter);
+        }
       } catch {
         // Ignore non-JSON error responses.
       }
-      throw new ProtocolError("http_error", message);
+      const code = response.status === 429 ? "rate_limit" : "http_error";
+      throw new AccountHttpError(code, message, response.status, retryAfterSeconds);
     }
     if (response.status === 204 || response.status === 205) {
       return undefined as T;

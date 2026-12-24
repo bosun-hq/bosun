@@ -9,10 +9,68 @@ export interface ResolvedBosunApiOrigin {
   host: string;
 }
 
+export interface ResolvedBosunCliRelease {
+  releaseUrl: string;
+  version: string;
+}
+
 const DEFAULT_RELAY_WSS_MARKER = 'export const DEFAULT_RELAY_URL = "wss://relay.bosun.sh";';
 const SIGNIN_HTTPS_MARKER = 'trimmed === "https://relay.bosun.sh"';
 const SIGNIN_HOST_MARKER = 'trimmed === "relay.bosun.sh"';
 const SIGNIN_PLACEHOLDER_MARKER = 'placeholder="https://relay.bosun.sh"';
+const CLI_RELEASE_MARKER = "export const BOSUN_CLI_RELEASE: MachineCliReleaseConfig | null = null;";
+const CLI_RELEASE_HOST = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$/i;
+const CLI_RELEASE_SEGMENT = /^[A-Za-z0-9._~+-]+$/;
+const CLI_RELEASE_VERSION = /^[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?$/;
+
+export function resolveBosunCliRelease(
+  rawUrl: string | undefined,
+  rawVersion: string | undefined,
+): ResolvedBosunCliRelease | null {
+  if (rawUrl === undefined) return null;
+  if (/[\u0000-\u001f\u007f]/.test(rawUrl)) {
+    throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: must not contain control characters");
+  }
+  const trimmed = rawUrl.trim();
+  if (trimmed === "") return null;
+  if (/[\u0000-\u0020\u007f\\@?#"'`$&;|<>()]/.test(trimmed)) {
+    throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: contains disallowed URL or shell characters");
+  }
+  if (!/^https:\/\//i.test(trimmed)) {
+    throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: must be an https:// release directory URL");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: malformed URL");
+  }
+  if (
+    parsed.protocol !== "https:" ||
+    parsed.username ||
+    parsed.password ||
+    parsed.search !== "" ||
+    parsed.hash !== "" ||
+    !parsed.hostname ||
+    !CLI_RELEASE_HOST.test(parsed.hostname)
+  ) {
+    throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: must be a credential-free https:// release directory");
+  }
+  const normalizedPath = parsed.pathname.endsWith("/") ? parsed.pathname : `${parsed.pathname}/`;
+  for (const segment of normalizedPath.split("/").filter(Boolean)) {
+    if (segment === "." || segment === ".." || !CLI_RELEASE_SEGMENT.test(segment)) {
+      throw new Error("Invalid VITE_BOSUN_CLI_RELEASE_URL: invalid path segment");
+    }
+  }
+  const version = (rawVersion ?? "0.1.4").trim() || "0.1.4";
+  if (!CLI_RELEASE_VERSION.test(version)) {
+    throw new Error("Invalid VITE_BOSUN_CLI_VERSION: expected semver (e.g. 0.1.4 or 0.1.4-beta.1)");
+  }
+  return {
+    releaseUrl: `${parsed.origin}${normalizedPath}`,
+    version,
+  };
+}
 
 export function resolveBosunApiOrigin(raw: string | undefined): ResolvedBosunApiOrigin | null {
   if (raw === undefined) return null;
@@ -139,6 +197,39 @@ function bosunApiOriginPlugin(apiOrigin: ResolvedBosunApiOrigin, verifyOnBuildEn
   };
 }
 
+function bosunCliReleasePlugin(release: ResolvedBosunCliRelease, verifyOnBuildEnd: boolean): Plugin {
+  let transformedOnboarding = false;
+  return {
+    name: "bosun-cli-release",
+    enforce: "pre",
+    transform(code, id) {
+      const cleanId = (id.split("?", 1)[0] ?? id).replaceAll("\\", "/");
+      if (
+        cleanId.endsWith("/packages/client-core/src/machine-onboarding.ts") ||
+        cleanId.endsWith("/@bosun/client-core/src/machine-onboarding.ts")
+      ) {
+        transformedOnboarding = true;
+        return {
+          code: replaceRequiredMarker(
+            code,
+            CLI_RELEASE_MARKER,
+            `export const BOSUN_CLI_RELEASE: MachineCliReleaseConfig | null = ${JSON.stringify(release)};`,
+            "packages/client-core/src/machine-onboarding.ts",
+          ),
+          map: null,
+        };
+      }
+      return null;
+    },
+    buildEnd(error) {
+      if (error || !verifyOnBuildEnd) return;
+      if (!transformedOnboarding) {
+        throw new Error("Failed to apply VITE_BOSUN_CLI_RELEASE_URL during build");
+      }
+    },
+  };
+}
+
 const configDir = fileURLToPath(new URL(".", import.meta.url));
 
 export default defineConfig(({ command, mode }) => {
@@ -148,10 +239,23 @@ export default defineConfig(({ command, mode }) => {
       ? process.env.VITE_BOSUN_API_ORIGIN
       : env.VITE_BOSUN_API_ORIGIN;
   const apiOrigin = resolveBosunApiOrigin(rawApiOrigin);
+  const rawCliReleaseUrl =
+    process.env.VITE_BOSUN_CLI_RELEASE_URL !== undefined
+      ? process.env.VITE_BOSUN_CLI_RELEASE_URL
+      : env.VITE_BOSUN_CLI_RELEASE_URL;
+  const rawCliVersion =
+    process.env.VITE_BOSUN_CLI_VERSION !== undefined
+      ? process.env.VITE_BOSUN_CLI_VERSION
+      : env.VITE_BOSUN_CLI_VERSION;
+  const cliRelease = resolveBosunCliRelease(rawCliReleaseUrl, rawCliVersion);
 
   return {
-    plugins: [...(apiOrigin ? [bosunApiOriginPlugin(apiOrigin, command === "build")] : []), react()],
-    ...(apiOrigin ? { optimizeDeps: { exclude: ["@bosun/client-core"] } } : {}),
+    plugins: [
+      ...(apiOrigin ? [bosunApiOriginPlugin(apiOrigin, command === "build")] : []),
+      ...(cliRelease ? [bosunCliReleasePlugin(cliRelease, command === "build")] : []),
+      react(),
+    ],
+    ...(apiOrigin || cliRelease ? { optimizeDeps: { exclude: ["@bosun/client-core"] } } : {}),
     server: {
       host: "127.0.0.1",
       port: 5173,

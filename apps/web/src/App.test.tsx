@@ -1497,24 +1497,23 @@ describe("Bosun Mobile Web PWA", () => {
     expect(zeroInput.value).toBe("需要执行任务");
     expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
 
-    // Single concise Connect machine action opens verified in-place guide (`bosun join` / `bosun status`) and preserves draft + attachment
+    // Single concise Connect machine action opens real onboarding dialog and preserves draft + attachment
     const machineBtn = screen.getByTestId("new-thread-machine-btn");
     expect(machineBtn).toHaveTextContent("连接机器");
     fireEvent.click(machineBtn);
     const guide = screen.getByTestId("connect-machine-guide");
     expect(guide).toHaveTextContent("bosun join");
-    expect(guide).toHaveTextContent("bosun status");
     expect(guide.textContent).not.toContain("bosund 并登录");
     fireEvent.click(screen.getByTestId("connect-machine-guide-close"));
     expect(screen.queryByTestId("connect-machine-guide")).not.toBeInTheDocument();
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("需要执行任务");
     expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
 
-    // Navigating from guide to Settings -> Machines and closing Settings ALSO preserves BOTH draft text AND attachments in memory
+    // Navigating from onboarding dialog to Settings -> Machines and closing Settings ALSO preserves BOTH draft text AND attachments in memory
     fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
     fireEvent.click(screen.getByTestId("connect-machine-open-settings"));
     expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-machines-empty-guide")).toHaveTextContent("bosun join");
+    expect(screen.getByTestId("settings-connect-machine-btn")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("chat-settings-close"));
     expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
     expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("需要执行任务");
@@ -2413,8 +2412,9 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("task-map-orchestrate")).toBeDisabled();
     expect(screen.getByTestId("task-map-empty")).toHaveTextContent("还没有已连接的机器");
     fireEvent.click(screen.getByTestId("tasks-connect-machine-btn"));
-    expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
-    expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
+    expect(screen.getByTestId("connect-machine-guide")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("connect-machine-guide")).not.toBeInTheDocument();
     unmountZeroTasks();
     zBase.close();
   });
@@ -3340,6 +3340,145 @@ describe("Bosun Mobile Web PWA", () => {
     } finally {
       document.documentElement.removeAttribute("data-theme");
       setDesktopViewport();
+      base.close();
+    }
+  });
+
+  it("prefers local machine (isLocal) as default with subtle 本机 label, guides absent/logged-out provider CLIs, and keeps streaming + changed-files UI aligned with authoritative run state", async () => {
+    setDesktopViewport();
+    const base = new DemoDataSource();
+    const [origFirst, origSecond] = base.machines();
+    // Place remote machine FIRST and local machine SECOND to prove isLocal wins default selection!
+    const remoteFirst = { ...origSecond!, isLocal: false };
+    const localSecond = {
+      ...origFirst!,
+      isLocal: true,
+      runtimes: [
+        {
+          id: "codex" as const,
+          installed: true,
+          login: "logged_out" as const,
+          healthy: true,
+          version: "0.179.0",
+          limits: [],
+          models: [],
+        },
+      ],
+    };
+    const refreshCalls: string[] = [];
+    let refreshShouldFail = false;
+    const listeners = new Set<(ev: import("@bosun/client-core").DataEvent) => void>();
+    const targetThreadId = base.threads()[0]!.id;
+    const liveSnap = base.thread(targetThreadId)!;
+    expect(liveSnap).toBeDefined();
+    let currentRunning = true;
+    const customThread: import("@bosun/client-core").ThreadSnapshot = {
+      ...liveSnap,
+      summary: { ...liveSnap.summary, running: true, waiting: [] },
+      changedFiles: ["src/a.ts", "assets/logo.bin"],
+      fileDiffs: [
+        {
+          path: "src/a.ts",
+          kind: "update",
+          added: 1,
+          removed: 1,
+          lines: [
+            { type: "hunk", text: "@@ -1 +1 @@" },
+            { type: "del", oldLine: 1, text: "export const v = 1;" },
+            { type: "add", newLine: 1, text: "export const v = 2;" },
+          ],
+        },
+      ],
+      items: [
+        {
+          kind: "assistant",
+          id: "msg_commentary_done",
+          md: "正在检查工作区差异…",
+          streaming: false,
+          ts: Date.now(),
+        },
+      ],
+    };
+
+    const source: BosunDataSource = Object.assign(Object.create(base) as BosunDataSource, {
+      machines: () => [remoteFirst, localSecond],
+      threads: () =>
+        base.threads().map(t =>
+          t.id === targetThreadId ? { ...customThread.summary, running: currentRunning } : t,
+        ),
+      thread: (id: string) =>
+        id === targetThreadId
+          ? {
+              ...customThread,
+              summary: { ...customThread.summary, running: currentRunning },
+            }
+          : base.thread(id),
+      subscribe: (fn: (ev: import("@bosun/client-core").DataEvent) => void) => {
+        listeners.add(fn);
+        const unsub = base.subscribe(fn);
+        return () => {
+          listeners.delete(fn);
+          unsub();
+        };
+      },
+      refreshRuntimes: async (machineId: string) => {
+        refreshCalls.push(machineId);
+        if (refreshShouldFail) throw new Error("offline");
+      },
+    });
+
+    const { unmount } = render(<App initialSource={source} />);
+    try {
+      // 1. Thread running indicator follows authoritative summary.running even when latest commentary is complete!
+      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在运行…");
+
+      // Open right split pane: Files & Diff tab count includes BOTH fileDiffs (src/a.ts) AND extra changedFiles (assets/logo.bin) without duplicates!
+      fireEvent.click(screen.getByTestId("toggle-split"));
+      expect(screen.getByTestId("split-pane-tab:files")).toHaveTextContent("2");
+      expect(screen.getByTestId("split-changed-file:assets/logo.bin")).toHaveTextContent("assets/logo.bin");
+
+      // Authoritative run completion clears the live running indicator immediately!
+      act(() => {
+        currentRunning = false;
+        for (const fn of listeners) fn({ type: "thread", threadId: targetThreadId });
+      });
+      expect(screen.queryByTestId("thread-running-indicator")).not.toBeInTheDocument();
+
+      // 2. NewThread defaults to localSecond (isLocal: true) even though remoteFirst is machines[0], with subtle 本机 tag!
+      fireEvent.click(screen.getByTestId("new-thread-btn"));
+      const machineBtn = screen.getByTestId("new-thread-machine-btn");
+      expect(machineBtn).toHaveTextContent(localSecond.name);
+      expect(screen.getByTestId("new-thread-local-machine-tag")).toHaveTextContent("本机");
+
+      // 3. Settings defaults to local machine, shows subtle 本机 tag, and Runtimes guides logged-out & absent providers!
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      fireEvent.click(screen.getByTestId("settings-nav:machines"));
+      expect(screen.getByTestId("settings-local-machine-tag")).toHaveTextContent("本机");
+      expect(screen.getByTestId(`settings-machine-local:${localSecond.id}`)).toHaveTextContent("本机");
+
+      fireEvent.click(screen.getByTestId("settings-nav:runtimes"));
+      // Logged-out Codex shows exact login command copy action
+      expect(screen.getByTestId("settings-runtime-row:codex")).toHaveTextContent("未登录");
+      expect(screen.getByTestId("runtime-copy-signin:codex")).toHaveTextContent("codex login");
+      // Absent Claude & Antigravity show actionable install command / official docs
+      expect(screen.getByTestId("settings-runtime-missing:claude")).toHaveTextContent("Claude Code");
+      expect(screen.getByTestId("runtime-copy-install:claude")).toBeInTheDocument();
+      expect(screen.getByTestId("settings-runtime-missing:agy")).toHaveTextContent("Antigravity");
+      expect(screen.getByTestId("runtime-docs:agy")).toHaveAttribute(
+        "href",
+        "https://antigravity.google/docs/cli/install",
+      );
+
+      // Refresh Runtimes calls source.refreshRuntimes(localSecond.id) and reports errors honestly
+      fireEvent.click(screen.getByTestId("settings-refresh-runtimes"));
+      await waitFor(() => expect(refreshCalls).toEqual([localSecond.id]));
+      refreshShouldFail = true;
+      fireEvent.click(screen.getByTestId("settings-refresh-runtimes"));
+      await waitFor(() =>
+        expect(screen.getByTestId("settings-refresh-runtimes-error")).toBeInTheDocument(),
+      );
+    } finally {
+      unmount();
       base.close();
     }
   });

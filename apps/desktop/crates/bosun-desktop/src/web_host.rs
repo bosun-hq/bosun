@@ -727,6 +727,7 @@ enum DesktopBridgeAction {
         #[serde(rename = "machineId")]
         machine_id: String,
     },
+    ReconcileLocalMachine,
     SignOut,
 }
 
@@ -1106,6 +1107,7 @@ async fn handle_bridge_action(
         DesktopBridgeAction::RefreshRuntimes { machine_id } => {
             ClientAction::RefreshRuntimes { machine_id }
         }
+        DesktopBridgeAction::ReconcileLocalMachine => ClientAction::ReconcileLocalMachine,
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
     };
 
@@ -1181,6 +1183,10 @@ async fn handle_bridge_action(
                     "kind": "wakeDeleted",
                     "jobId": job_id,
                     "deleted": deleted,
+                }),
+                ActionOutcome::LocalMachineReconciled(res) => json!({
+                    "kind": "localMachineReconciled",
+                    "result": res,
                 }),
                 ActionOutcome::RelayConnecting => json!({ "kind": "relayConnecting" }),
             };
@@ -1953,7 +1959,7 @@ mod tests {
                 ),
             )
             .await;
-            assert_eq!(st, 200);
+            assert_eq!(st, 200, "reviewPlan failed: {resp_body}");
             let resp: Value = serde_json::from_str(&resp_body).unwrap();
             assert_eq!(resp["ok"], true);
 

@@ -1,11 +1,14 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
 import {
+  clearAllPendingOtp,
   clearPersistedSessionPointer,
   clearPersistedWebSession,
   DesktopBridgeDataSource,
   getDesktopBridgeConfig,
+  hasPersistedSessionHint,
   IndexedDbLocalStore,
+  loadPendingOtp,
   recordTrackedSelfDevice,
   resolveAuthorizedSubtaskChild,
   restoreValidatedWebSession,
@@ -41,13 +44,15 @@ import {
   type RightSplitChildTab,
 } from "./components/DesktopChrome.tsx";
 import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
+import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
 import {
   DesktopSettingsPage,
   type DesktopSettingsSection,
 } from "./components/DesktopSettingsPage.tsx";
 import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
-import { BosunMark, MobileDockNav } from "./components/Primitives.tsx";
+import { MobileDockNav } from "./components/Primitives.tsx";
+import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
 import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
 import { SettingsTab, type SettingsSubpage } from "./screens/SettingsTab.tsx";
 import {
@@ -229,6 +234,10 @@ function BosunShell({
     initialSource && initialNativeLocal ? initialSource : null,
   );
   const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const authEpochRef = useRef(0);
+  const bootWithPendingOtpRef = useRef<boolean>(
+    !initialSource && !getDesktopBridgeConfig() && Boolean(loadPendingOtp()),
+  );
 
   const [auth, setAuth] = useState<AuthGateState>(() => {
     if (initialSource) {
@@ -237,7 +246,12 @@ function BosunShell({
       }
       return { status: "authenticated", source: initialSource, nativeLocal: initialNativeLocal };
     }
-    // Standalone browser Web & packaged desktop bridge BOTH start in `checking` so there is ZERO workspace flash.
+    // Keep active pending OTP visible immediately on reload without covering it with a fullscreen check.
+    if (bootWithPendingOtpRef.current) {
+      return { status: "unauthenticated", notice: null, canRetryRestore: false };
+    }
+    // Standalone browser Web & packaged desktop bridge BOTH start in `checking` (layout-matched skeleton)
+    // so there is ZERO unauthorized workspace flash.
     return { status: "checking" };
   });
 
@@ -292,6 +306,7 @@ function BosunShell({
   const artifactLoadSeqRef = useRef(0);
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [connectMachineOpen, setConnectMachineOpen] = useState(false);
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [history, setHistory] = useState<ThreadId[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
@@ -314,7 +329,11 @@ function BosunShell({
   useEffect(() => {
     if (initialSource) return;
     let cancelled = false;
-    setAuth({ status: "checking" });
+    const myEpoch = ++authEpochRef.current;
+    const keepPendingOtpVisible = restoreAttempt === 0 && bootWithPendingOtpRef.current;
+    if (!keepPendingOtpVisible) {
+      setAuth({ status: "checking" });
+    }
 
     const runBootAuth = async () => {
       // 1. Packaged Mac native desktop bridge ONLY when present AND validated live against loopback `/api/desktop/state`.
@@ -324,7 +343,7 @@ function BosunShell({
           const snapshot = await validateDesktopBridgeConfig(bridgeCfg, {
             ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
           });
-          if (cancelled) return;
+          if (cancelled || authEpochRef.current !== myEpoch) return;
           const ds = new DesktopBridgeDataSource(bridgeCfg, snapshot, {
             ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
           });
@@ -341,7 +360,7 @@ function BosunShell({
           setAuth({ status: "authenticated", source: ds, nativeLocal: isLocalOnly });
           return;
         } catch {
-          if (cancelled) return;
+          if (cancelled || authEpochRef.current !== myEpoch) return;
           desktopBridgeRef.current = null;
           nativeBridgeSourceRef.current = null;
           setAuth({
@@ -364,18 +383,19 @@ function BosunShell({
         ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
         ...(authServices?.authTimeoutMs ? { authTimeoutMs: authServices.authTimeoutMs } : {}),
       });
-      if (cancelled) {
+      if (cancelled || authEpochRef.current !== myEpoch) {
         if (restored.ok) restored.session.close();
         return;
       }
       if (restored.ok) {
+        clearAllPendingOtp();
         setAuth({
           status: "authenticated",
           source: restored.session,
           nativeLocal: false,
           dataStore: restored.dataStore,
         });
-      } else {
+      } else if (!keepPendingOtpVisible) {
         setAuth({
           status: "unauthenticated",
           notice: restored.message ?? null,
@@ -403,6 +423,7 @@ function BosunShell({
   const resetTransientUi = useCallback(() => {
     setDesktopSettings(null);
     setPaletteOpen(false);
+    setConnectMachineOpen(false);
     setDetailsOpen(false);
     setTerminalOpen(false);
     setRightSplitByParent({});
@@ -428,6 +449,7 @@ function BosunShell({
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
+      setConnectMachineOpen(false);
       workspace.clearDrafts();
       setRightSplitByParent({});
       setSubtaskNotice(null);
@@ -513,6 +535,7 @@ function BosunShell({
   // Explicit Sign-Out: closes live session immediately, clears persisted session + device keys +
   // signed-out account store, and NEVER silently retains an active workspace on cleanup failure.
   const handleSignOut = useCallback(async () => {
+    authEpochRef.current += 1;
     const current = auth.status === "authenticated" ? auth : null;
     resetTransientUi();
     setActiveThreadId(null);
@@ -816,27 +839,23 @@ function BosunShell({
       : 0;
   }, [activeSource, tick]);
 
-  // ---- AUTH GATE 1: Session / Bridge Checking (ZERO workspace flash) ----
+  // ---- AUTH GATE 1: Delayed Layout-Matched Session Skeleton (ZERO workspace flash) ----
   if (auth.status === "checking") {
+    const skeletonVariant =
+      hasPersistedSessionHint() || Boolean(getDesktopBridgeConfig()) ? "workspace" : "auth";
     return (
-      <div
-        data-testid="auth-checking"
-        style={{
-          minHeight: "100%",
-          width: "100%",
-          display: "flex",
-          flexDirection: "column",
-          alignItems: "center",
-          justifyContent: "center",
-          gap: 12,
-          background: "var(--bg)",
-          color: "var(--description)",
-          fontSize: 13.5,
+      <SessionCheckSkeleton
+        variant={skeletonVariant}
+        desktop={isDesktop}
+        onRetry={() => {
+          bootWithPendingOtpRef.current = false;
+          setRestoreAttempt(v => v + 1);
         }}
-      >
-        <BosunMark size={34} />
-        <span>正在验证会话…</span>
-      </div>
+        onOpenSignIn={() => {
+          authEpochRef.current += 1;
+          setAuth({ status: "unauthenticated", notice: null, canRetryRestore: true });
+        }}
+      />
     );
   }
 
@@ -850,7 +869,10 @@ function BosunShell({
         canRetryRestore={auth.canRetryRestore}
         {...(auth.canRetryRestore && !initialSource
           ? {
-              onRetryRestore: () => setRestoreAttempt(v => v + 1),
+              onRetryRestore: () => {
+                bootWithPendingOtpRef.current = false;
+                setRestoreAttempt(v => v + 1);
+              },
             }
           : {})}
         {...(authServices ? { authServices } : {})}
@@ -858,6 +880,8 @@ function BosunShell({
           ? {
               desktopBridge: activeDesktopBridge,
               onDesktopAuthenticated: bridge => {
+                authEpochRef.current += 1;
+                clearAllPendingOtp();
                 desktopBridgeRef.current = bridge;
                 nativeBridgeSourceRef.current = null;
                 setAuth({
@@ -869,6 +893,8 @@ function BosunShell({
             }
           : {})}
         onAuthenticated={(session, meta) => {
+          authEpochRef.current += 1;
+          clearAllPendingOtp();
           nativeBridgeSourceRef.current = null;
           setAuth({
             status: "authenticated",
@@ -880,6 +906,7 @@ function BosunShell({
         {...(validatedNativeBridge
           ? {
               onReturnToNativeLocal: () => {
+                authEpochRef.current += 1;
                 setAuth({
                   status: "authenticated",
                   source: validatedNativeBridge,
@@ -1178,6 +1205,11 @@ function BosunShell({
     setSettingsSubpage(machineId ? { kind: "machine", machineId } : { kind: "root" });
   };
 
+  const openConnectMachine = () => {
+    setPaletteOpen(false);
+    setConnectMachineOpen(true);
+  };
+
   const openNewThread = () => {
     setDesktopSettings(null);
     setPaletteOpen(false);
@@ -1243,6 +1275,18 @@ function BosunShell({
     />
   );
 
+  const connectMachineDialog = (
+    <ConnectMachineDialog
+      open={connectMachineOpen}
+      desktop={isDesktop}
+      source={source}
+      onClose={() => setConnectMachineOpen(false)}
+      {...(!desktopSettings && !(tab === "settings" && !isDesktop)
+        ? { onOpenSettings: () => openMachineSettings() }
+        : {})}
+    />
+  );
+
   if (isDesktop) {
     if (desktopSettings) {
       return (
@@ -1260,8 +1304,10 @@ function BosunShell({
               setTab("usage");
             }}
             onSwitchToSignIn={() => void handleSignOut()}
+            onOpenConnectMachine={openConnectMachine}
             {...(pushEnvOverride ? { pushEnvOverride } : {})}
           />
+          {connectMachineDialog}
           {notificationBannersOverlay}
           {deviceApprovalDialog}
         </div>
@@ -1531,6 +1577,7 @@ function BosunShell({
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
                   onOpenMachineSettings={openMachineSettings}
+                  onOpenConnectMachine={openConnectMachine}
                 />
               )}
 
@@ -1622,6 +1669,7 @@ function BosunShell({
                             onBack={() => workspace.removePane(pane.id)}
                             onCreated={id => workspace.assignThreadToPane(pane.id, id)}
                             onOpenMachineSettings={openMachineSettings}
+                            onOpenConnectMachine={openConnectMachine}
                           />
                         )}
                       </div>
@@ -1638,6 +1686,7 @@ function BosunShell({
                   onOpenThread={id => openThread(id)}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}
+                  onOpenConnectMachine={openConnectMachine}
                 />
               )}
 
@@ -1755,6 +1804,7 @@ function BosunShell({
             }}
             onOpenTasks={() => navigateDesktop("tasks")}
             onOpenMachineSettings={openMachineSettings}
+            onOpenConnectMachine={openConnectMachine}
             onOpenThread={id => openThread(id)}
           />
         </div>
@@ -1797,6 +1847,7 @@ function BosunShell({
           onSetTheme={setTheme}
           onNavigate={navigateDesktop}
         />
+        {connectMachineDialog}
         {notificationBannersOverlay}
         {deviceApprovalDialog}
       </div>
@@ -1850,6 +1901,7 @@ function BosunShell({
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
                   onOpenMachineSettings={openMachineSettings}
+                  onOpenConnectMachine={openConnectMachine}
                 />
               </div>
             )}
@@ -1999,6 +2051,7 @@ function BosunShell({
               onOpenThread={id => openThread(id)}
               onOpenSubtask={openSubtaskSplit}
               onOpenMachineSettings={() => openMachineSettings()}
+              onOpenConnectMachine={openConnectMachine}
             />
           </div>
         )}
@@ -2018,6 +2071,7 @@ function BosunShell({
               activeThreadId={activeThreadId}
               onNavigate={setSettingsSubpage}
               onSwitchToSignIn={() => void handleSignOut()}
+              onOpenConnectMachine={openConnectMachine}
               {...(pushEnvOverride ? { pushEnvOverride } : {})}
             />
           </div>
@@ -2092,6 +2146,7 @@ function BosunShell({
           setTab(route);
         }}
       />
+      {connectMachineDialog}
       {notificationBannersOverlay}
       {deviceApprovalDialog}
     </div>

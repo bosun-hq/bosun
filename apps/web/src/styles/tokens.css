@@ -31,6 +31,7 @@
   --focus-ink: #1d1d1c;
   --composer-focus-border: rgba(29, 79, 143, 0.56);
   --composer-focus-ring: rgba(29, 79, 143, 0.14);
+  --skeleton-sheen: rgba(255, 255, 255, 0.58);
   --surface: #ffffff;
   --surface-medium: #ffffff;
   --segment-shadow: #0000000f;
@@ -148,6 +149,7 @@
   --focus-ink: #faf7f7;
   --composer-focus-border: rgba(111, 177, 255, 0.58);
   --composer-focus-ring: rgba(111, 177, 255, 0.18);
+  --skeleton-sheen: rgba(255, 255, 255, 0.07);
   --surface: #242321;
   --surface-medium: #2b2a29;
   --segment-shadow: #0000000f;

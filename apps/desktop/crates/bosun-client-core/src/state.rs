@@ -293,6 +293,17 @@ pub struct QueuedMessageView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileChangeEntryView {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    pub diff: String,
+    pub additions: u32,
+    pub deletions: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TimelineItemView {
     UserMessage {
@@ -331,6 +342,8 @@ pub enum TimelineItemView {
     FileEdit {
         id: String,
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        change_kind: Option<String>,
         summary: String,
         diff: String,
         additions: u32,
@@ -346,6 +359,10 @@ pub enum TimelineItemView {
         title: String,
         command: Option<String>,
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        changes: Vec<FileChangeEntryView>,
         status: ApprovalStatus,
         decision_id: Option<String>,
         ts_ms: i64,

@@ -6,6 +6,7 @@ import {
   Laptop,
   LogOut,
   Palette,
+  Plus,
   RefreshCw,
   Server,
   Share,
@@ -100,6 +101,7 @@ export function MachineScreen({
         <div style={{ minWidth: 0 }}>
           <h1 className="top-header__title truncate">{machine.name}</h1>
           <div className="top-header__sub">
+            {machine.isLocal ? "本机 · " : ""}
             {machine.os} · {machine.online ? "在线" : "离线"} · {machine.lastSeen}
           </div>
         </div>
@@ -234,6 +236,7 @@ export function SettingsTab({
   activeThreadId = null,
   onNavigate,
   onSwitchToSignIn,
+  onOpenConnectMachine,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
@@ -242,6 +245,7 @@ export function SettingsTab({
   activeThreadId?: ThreadId | null;
   onNavigate: (next: SettingsSubpage) => void;
   onSwitchToSignIn: () => void;
+  onOpenConnectMachine?: () => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
 }) {
   const {
@@ -768,15 +772,27 @@ export function SettingsTab({
               {machines.length === 0 ? (
                 <div
                   data-testid="settings-machines-empty-guide"
-                  style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 4 }}
+                  style={{ padding: "14px", display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 10 }}
                 >
-                  <div style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>还没有连接机器</div>
+                  <div style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>还没有已连接的机器</div>
                   <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--description)" }}>
-                    已登录的客户端不会自动成为执行任务的机器。请在目标机器上安装守护进程与 CLI，运行 <code className="mono">bosun join</code> 并批准配对；配对后可用 <code className="mono">bosun status</code> 查看状态与运行时。
+                    生成单次有效的安装与配对命令，在目标 Linux 或 macOS 机器终端运行并完成验证码核对即可加入。
                   </div>
+                  {onOpenConnectMachine && (
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      data-testid="settings-connect-machine-btn"
+                      onClick={onOpenConnectMachine}
+                    >
+                      <Plus size={14} strokeWidth={2} />
+                      <span>连接机器</span>
+                    </button>
+                  )}
                 </div>
               ) : (
-                machines.map(machine => {
+                <>
+                {machines.map(machine => {
                   const readyCount = visibleMachineRuntimes(machine).length;
                   return (
                     <button
@@ -803,7 +819,25 @@ export function SettingsTab({
                           {machine.os === "macOS" ? <Laptop size={17} strokeWidth={1.8} /> : <Server size={17} strokeWidth={1.8} />}
                         </div>
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--title)" }}>{machine.name}</div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                            <span style={{ fontSize: 15, fontWeight: 600, color: "var(--title)" }}>{machine.name}</span>
+                            {machine.isLocal && (
+                              <span
+                                data-testid={`settings-machine-local:${machine.id}`}
+                                style={{
+                                  fontSize: 11,
+                                  lineHeight: "16px",
+                                  padding: "0 5px",
+                                  borderRadius: 999,
+                                  background: "var(--fill-weak)",
+                                  color: "var(--description)",
+                                  flexShrink: 0,
+                                }}
+                              >
+                                本机
+                              </span>
+                            )}
+                          </div>
                           <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}>
                             <StatusDot tone={machine.online ? "success" : "neutral"} />
                             <span>{machine.online ? "在线" : "离线"}</span>
@@ -815,7 +849,22 @@ export function SettingsTab({
                       <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                     </button>
                   );
-                })
+                })}
+                {onOpenConnectMachine && (
+                  <button
+                    type="button"
+                    className="settings-row"
+                    data-testid="settings-connect-machine-btn"
+                    onClick={onOpenConnectMachine}
+                  >
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 10, color: "var(--title)", fontWeight: 500 }}>
+                      <Plus size={16} strokeWidth={1.8} style={{ color: "var(--description)" }} />
+                      <span>连接新机器</span>
+                    </span>
+                    <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
+                  </button>
+                )}
+                </>
               )}
             </div>
           </section>

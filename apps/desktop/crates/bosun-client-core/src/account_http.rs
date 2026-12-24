@@ -62,6 +62,30 @@ pub struct AccountProfile {
     pub has_passphrase_vault: bool,
 }
 
+pub const FALLBACK_SERVICE_ORIGIN: &str = "https://relay.bosun.sh";
+
+/// Resolves default `(http_origin, ws_url)` from an optional build-time override (validated via
+/// `normalize_service_endpoints`), falling back to `FALLBACK_SERVICE_ORIGIN` only when unset.
+pub fn resolve_default_service_endpoints(
+    override_raw: Option<&str>,
+) -> Result<(String, String), AccountHttpError> {
+    match override_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_service_endpoints(raw),
+        None => normalize_service_endpoints(FALLBACK_SERVICE_ORIGIN),
+    }
+}
+
+/// Returns compile-time configured default `(http_origin, ws_url)` from `BOSUN_DEFAULT_API_ORIGIN`
+/// (or `BOSUN_DEFAULT_ACCOUNT_URL` / `BOSUN_DEFAULT_RELAY_URL`), falling back to `relay.bosun.sh`
+/// only when no build-time endpoint was configured.
+pub fn default_service_endpoints() -> (String, String) {
+    let compile_override = option_env!("BOSUN_DEFAULT_API_ORIGIN")
+        .or(option_env!("BOSUN_DEFAULT_ACCOUNT_URL"))
+        .or(option_env!("BOSUN_DEFAULT_RELAY_URL"));
+    resolve_default_service_endpoints(compile_override)
+        .expect("build-time default Bosun service origin must be a valid URL")
+}
+
 /// Normalizes a user-specified Bosun service URL (`https://...`, `wss://...`, loopback `http://`/`ws://`,
 /// or bare host) into a canonical `(http_origin, ws_url)` pair.
 pub fn normalize_service_endpoints(raw: &str) -> Result<(String, String), AccountHttpError> {

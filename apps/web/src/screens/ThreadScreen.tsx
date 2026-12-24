@@ -489,8 +489,11 @@ export function ThreadScreen({
                   <article key={item.id} className="assistant-block">
                     <MarkdownBody markdown={item.md} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
-                      {item.streaming && (
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--info-fg)" }}>
+                      {item.streaming && summary.running && (
+                        <span
+                          data-testid={`assistant-streaming:${item.id}`}
+                          style={{ display: "inline-flex", alignItems: "center", gap: 5, color: "var(--info-fg)" }}
+                        >
                           <StatusDot tone="info" pulse />
                           <span>正在生成</span>
                         </span>
@@ -592,6 +595,25 @@ export function ThreadScreen({
                 return null;
             }
           })}
+
+          {summary.running &&
+            summary.waiting.length === 0 &&
+            !items.some(i => i.kind === "assistant" && i.streaming) && (
+              <div
+                data-testid="thread-running-indicator"
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 6,
+                  fontSize: 12,
+                  color: "var(--description)",
+                  padding: "4px 2px",
+                }}
+              >
+                <StatusDot tone="info" pulse />
+                <span>正在运行…</span>
+              </div>
+            )}
 
           {/* Queued messages render as right-aligned dashed bubbles at the end of the timeline (`apps/client/src/ui/QueuedBubbles.tsx`) */}
           <QueuedBubbles

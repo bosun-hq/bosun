@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop, X } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop } from "lucide-react";
 import {
   buildModelChoice,
   runtimeCatalogs,
@@ -11,7 +11,7 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { MobileComposer } from "../components/MobileComposer.tsx";
-import { BottomSheet, SegmentedControl } from "../components/Primitives.tsx";
+import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 
 const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
@@ -36,6 +36,7 @@ export function NewThreadScreen({
   onBack,
   onCreated,
   onOpenMachineSettings,
+  onOpenConnectMachine,
 }: {
   source: BosunDataSource;
   desktop?: boolean;
@@ -47,13 +48,22 @@ export function NewThreadScreen({
   onBack: () => void;
   onCreated: (threadId: ThreadId) => void;
   onOpenMachineSettings: (machineId?: string) => void;
+  onOpenConnectMachine?: () => void;
 }) {
   const machines = source.machines();
-  const [machineId, setMachineId] = useState<string>(machines[0]?.id ?? "");
-  const activeMachine = useMemo(
-    () => machines.find(m => m.id === machineId) ?? machines[0] ?? null,
-    [machines, machineId],
-  );
+  const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
+  const activeMachine = useMemo(() => {
+    if (selectedMachineId) {
+      const explicit = machines.find(m => m.id === selectedMachineId);
+      if (explicit) return explicit;
+    }
+    return (
+      machines.find(m => m.isLocal && m.online) ??
+      machines.find(m => m.isLocal) ??
+      machines[0] ??
+      null
+    );
+  }, [machines, selectedMachineId]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("worktree");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
@@ -69,7 +79,6 @@ export function NewThreadScreen({
 
   const [machineSheetOpen, setMachineSheetOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
-  const [connectGuideOpen, setConnectGuideOpen] = useState(false);
 
   const connection = source.connection();
   const hasMachines = machines.length > 0 && activeMachine !== null;
@@ -84,22 +93,6 @@ export function NewThreadScreen({
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
   const canStart = Boolean(activeMachine && effectiveChoice && hasTarget);
-
-  useEffect(() => {
-    if (hasMachines && connectGuideOpen) setConnectGuideOpen(false);
-  }, [hasMachines, connectGuideOpen]);
-
-  useEffect(() => {
-    if (!desktop || !connectGuideOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.stopPropagation();
-        setConnectGuideOpen(false);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [desktop, connectGuideOpen]);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
   const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
@@ -135,43 +128,13 @@ export function NewThreadScreen({
       ? `要在 ${activeProject.name} 里做什么？`
       : "想做什么？";
 
-  const guideBody = (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-      <p style={{ margin: 0, fontSize: 13, lineHeight: 1.6, color: "var(--description)" }}>
-        已登录的客户端不会自动成为执行任务的机器；每台运行 Agent 的 Mac 或 Linux 机器需要单独配对加入。
-      </p>
-      <ol className="bosun-connect-guide__steps">
-        <li>在目标机器上安装并登录支持的编码运行时，再安装 Bosun 守护进程与 CLI。</li>
-        <li>
-          在目标机器终端运行 <code className="mono">bosun join</code>，并在客户端批准这台机器加入账号。
-        </li>
-        <li>
-          配对后可在目标机器运行 <code className="mono">bosun status</code> 查看守护进程和检测到的运行时。
-        </li>
-      </ol>
-      <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, paddingTop: 2 }}>
-        <button
-          type="button"
-          className="btn btn--ghost btn--sm"
-          data-testid="connect-machine-open-settings"
-          onClick={() => {
-            setConnectGuideOpen(false);
-            onOpenMachineSettings();
-          }}
-        >
-          查看机器设置
-        </button>
-        <button
-          type="button"
-          className="btn btn--primary btn--sm"
-          data-testid="connect-machine-guide-close"
-          onClick={() => setConnectGuideOpen(false)}
-        >
-          知道了
-        </button>
-      </div>
-    </div>
-  );
+  const handleOpenConnectMachine = () => {
+    if (onOpenConnectMachine) {
+      onOpenConnectMachine();
+    } else {
+      onOpenMachineSettings();
+    }
+  };
 
   const sheets = (
     <>
@@ -183,10 +146,10 @@ export function NewThreadScreen({
           choices={machines.map(m => ({
             id: m.id,
             label: m.name,
-            subtitle: `${m.os} · ${m.online ? "在线" : "离线"}`,
+            subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.online ? "在线" : "离线"}`,
           }))}
           onSelect={id => {
-            setMachineId(id);
+            setSelectedMachineId(id);
             const next = machines.find(m => m.id === id);
             setProjectId(next?.projects[0]?.id ?? "");
           }}
@@ -207,43 +170,6 @@ export function NewThreadScreen({
           onSelect={id => setProjectId(id)}
           onClose={() => setProjectSheetOpen(false)}
         />
-      )}
-
-      {!hasMachines && desktop && connectGuideOpen && (
-        <div className="bosun-dialog-backdrop" onClick={() => setConnectGuideOpen(false)}>
-          <div
-            role="dialog"
-            aria-modal="true"
-            aria-label="连接机器"
-            data-testid="connect-machine-guide"
-            className="bosun-dialog"
-            onClick={e => e.stopPropagation()}
-          >
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <h3 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>连接机器</h3>
-              <button
-                type="button"
-                className="bosun-icon-btn"
-                aria-label="关闭"
-                onClick={() => setConnectGuideOpen(false)}
-              >
-                <X size={15} strokeWidth={1.8} />
-              </button>
-            </div>
-            {guideBody}
-          </div>
-        </div>
-      )}
-
-      {!hasMachines && !desktop && (
-        <BottomSheet
-          open={connectGuideOpen}
-          title="连接机器"
-          onClose={() => setConnectGuideOpen(false)}
-          testId="connect-machine-guide"
-        >
-          {guideBody}
-        </BottomSheet>
       )}
     </>
   );
@@ -299,6 +225,22 @@ export function NewThreadScreen({
                     />
                     <Laptop size={13} strokeWidth={1.8} />
                     <span>{activeMachine.name}</span>
+                    {activeMachine.isLocal && (
+                      <span
+                        data-testid="new-thread-local-machine-tag"
+                        style={{
+                          fontSize: 11,
+                          lineHeight: "16px",
+                          padding: "0 5px",
+                          borderRadius: 999,
+                          background: "var(--fill-weak)",
+                          color: "var(--description)",
+                          flexShrink: 0,
+                        }}
+                      >
+                        本机
+                      </span>
+                    )}
                     <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                   </button>
 
@@ -361,8 +303,7 @@ export function NewThreadScreen({
                   type="button"
                   className="bosun-new-thread-pill"
                   data-testid="new-thread-machine-btn"
-                  aria-expanded={connectGuideOpen}
-                  onClick={() => setConnectGuideOpen(true)}
+                  onClick={handleOpenConnectMachine}
                 >
                   <span
                     className={`status-dot${connection === "connecting" || connection === "reconnecting" ? " status-dot--pulse" : ""}`}
@@ -447,6 +388,22 @@ export function NewThreadScreen({
                   />
                   <Laptop size={14} strokeWidth={1.8} />
                   <span>{activeMachine.name}</span>
+                  {activeMachine.isLocal && (
+                    <span
+                      data-testid="new-thread-local-machine-tag"
+                      style={{
+                        fontSize: 11,
+                        lineHeight: "16px",
+                        padding: "0 5px",
+                        borderRadius: 999,
+                        background: "var(--fill-weak)",
+                        color: "var(--description)",
+                        flexShrink: 0,
+                      }}
+                    >
+                      本机
+                    </span>
+                  )}
                   <ChevronDown size={13} strokeWidth={1.8} />
                 </button>
 
@@ -485,8 +442,7 @@ export function NewThreadScreen({
                 className="trigger-pill"
                 style={{ minHeight: 40, padding: "0 12px" }}
                 data-testid="new-thread-machine-btn"
-                aria-expanded={connectGuideOpen}
-                onClick={() => setConnectGuideOpen(true)}
+                onClick={handleOpenConnectMachine}
               >
                 <span
                   className={`status-dot${connection === "connecting" || connection === "reconnecting" ? " status-dot--pulse" : ""}`}

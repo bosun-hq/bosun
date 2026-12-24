@@ -9,6 +9,13 @@ import {
 import { ProtocolError } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
+import {
+  collectAuthoritativeFileDiffs,
+  formatApprovalCommand,
+  normalizeDiffPath,
+  parseRecordFileChanges,
+  parseSingleFileChange,
+} from "./models/diff-parser.ts";
 import type { FetchLike } from "./web-account.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
@@ -21,7 +28,6 @@ import type {
   CreateThreadInput,
   DataEvent,
   DeviceRosterItem,
-  DiffLine,
   Machine,
   MachineId,
   ModelChoice,
@@ -770,6 +776,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         id: m.id,
         name: m.name,
         os: m.platform.toLowerCase().includes("mac") ? "macOS" : "Linux",
+        isLocal: Boolean(m.isLocal),
         online: m.online,
         ...(m.presenceUnknown ? { presenceUnknown: true } : {}),
         lastSeen: m.online ? "刚刚" : formatClock(m.lastSeenMs),
@@ -886,6 +893,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       (this.snapshot?.state.subtasks ?? []).find(
         sub => sub.childThreadId === t.id && sub.threadId && sub.threadId !== t.id,
       )?.threadId;
+    const projectPath = t.projectId
+      ? ((this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId && p.machineId === t.machineId)?.path ??
+          (this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId)?.path ??
+          "")
+      : "";
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
@@ -897,7 +909,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         runtime: rtInfo.label,
         project: t.projectName ?? "工作区",
         ...(t.projectId ? { projectId: t.projectId } : {}),
-        path: "",
+        path: projectPath,
         branch: t.branch ?? "main",
         workspaceMode: normalizeWorkspaceMode(t.workspaceMode),
         model: t.model,
@@ -977,11 +989,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const detail = this.snapshot.threadDetails?.[threadId];
     if (!detail) return undefined;
     const summary = this.mapThreadSummary(detail.summary, detail);
+    const projectPath = summary.location.path || undefined;
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
     const previews = this.snapshot.artifactPreviews ?? {};
 
     const items: TimelineItem[] = [];
-    const fileDiffs: UnifiedFileDiff[] = [];
     for (const raw of detail.timeline) {
       const kind = String(raw.kind ?? "");
       const id = String(raw.id ?? "");
@@ -1038,69 +1050,98 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ],
         });
       } else if (kind === "file_edit") {
-        const filePath = String(raw.path ?? "");
-        const diffText = String(raw.diff ?? "");
-        const lines: DiffLine[] = diffText
-          .split("\n")
-          .filter((l, idx, arr) => idx < arr.length - 1 || l.length > 0)
-          .map(line => {
-            if (line.startsWith("@@")) return { type: "hunk" as const, text: line };
-            if (line.startsWith("+") && !line.startsWith("+++")) return { type: "add" as const, text: line.slice(1) };
-            if (line.startsWith("-") && !line.startsWith("---")) return { type: "del" as const, text: line.slice(1) };
-            return { type: "context" as const, text: line.startsWith(" ") ? line.slice(1) : line };
-          });
-        const diffObj: UnifiedFileDiff = {
-          path: filePath,
-          kind: "update",
-          added: Number(raw.additions ?? lines.filter(l => l.type === "add").length),
-          removed: Number(raw.deletions ?? lines.filter(l => l.type === "del").length),
-          lines,
-        };
-        if (filePath) fileDiffs.push(diffObj);
-        items.push({
-          kind: "tool_run",
-          id,
-          summary: String(raw.summary ?? `编辑 ${filePath}`),
-          ts,
-          steps: [
-            {
-              id: `${id}_edit`,
-              kind: "edit",
-              status: "ok",
-              title: String(raw.summary ?? `编辑 ${filePath}`),
-              code: filePath,
+        const rawList = Array.isArray(raw.changes)
+          ? raw.changes
+          : Array.isArray(raw.diffs)
+            ? raw.diffs
+            : null;
+        const parsedDiffs = rawList
+          ? parseRecordFileChanges(rawList, { ...(projectPath ? { projectPath } : {}) })
+          : (() => {
+              const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
+              return single ? [single] : [];
+            })();
+        const statusRaw = String(raw.status ?? "completed").toLowerCase();
+        const stepStatus = statusRaw === "failed" || statusRaw === "declined" || statusRaw === "error"
+          ? "failed" as const
+          : statusRaw === "interrupted" || statusRaw === "cancelled"
+            ? "interrupted" as const
+            : statusRaw === "running" || statusRaw === "pending"
+              ? "running" as const
+              : "ok" as const;
+        if (parsedDiffs.length > 0) {
+          const verbOf = (k: UnifiedFileDiff["kind"]) =>
+            k === "add" ? "新建" : k === "delete" ? "删除" : "编辑";
+          const defaultSummary = parsedDiffs.length === 1
+            ? `${verbOf(parsedDiffs[0]!.kind)} ${parsedDiffs[0]!.path}`
+            : `变更 ${parsedDiffs.length} 个文件`;
+          items.push({
+            kind: "tool_run",
+            id,
+            summary: typeof raw.summary === "string" && raw.summary ? raw.summary : defaultSummary,
+            ts,
+            steps: parsedDiffs.map((diffObj, idx) => ({
+              id: parsedDiffs.length === 1 ? `${id}_edit` : `${id}_edit_${idx}`,
+              kind: "edit" as const,
+              status: stepStatus,
+              title: parsedDiffs.length === 1 && typeof raw.summary === "string" && raw.summary
+                ? raw.summary
+                : `${verbOf(diffObj.kind)} ${diffObj.path}`,
+              code: diffObj.path,
               duration: "0.2s",
               diff: diffObj,
-            },
-          ],
-        });
+            })),
+          });
+        }
       } else if (kind === "approval_request") {
         const stRaw = String(raw.status ?? "pending");
         const state: ApprovalItem["state"] =
-          stRaw === "approved_once" || stRaw === "approved_session"
+          stRaw === "approved_once" || stRaw === "approved_session" || stRaw === "approved" || stRaw === "completed"
             ? "approved"
-            : stRaw === "denied"
+            : stRaw === "denied" || stRaw === "declined"
               ? "declined"
-              : "pending";
+              : stRaw === "cancelled"
+                ? "cancelled"
+                : "pending";
         const requestId = String(raw.request_id ?? raw.requestId ?? id);
         const decisionId = typeof (raw.decision_id ?? raw.decisionId) === "string"
           ? String(raw.decision_id ?? raw.decisionId)
           : undefined;
+        const rawDiffList = raw.diffs ?? raw.changes;
+        let approvalDiffs = parseRecordFileChanges(rawDiffList, { ...(projectPath ? { projectPath } : {}) });
+        if (approvalDiffs.length === 0 && typeof raw.diff === "string" && typeof raw.path === "string") {
+          const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
+          if (single) approvalDiffs = [single];
+        }
+        const rawType = String(raw.type ?? raw.tool ?? "").toLowerCase();
+        const approvalType: ApprovalItem["type"] =
+          rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
+            ? "file_change"
+            : rawType === "network"
+              ? "network"
+              : rawType === "tool"
+                ? "tool"
+                : "command";
         items.push({
           kind: "approval",
           id: requestId,
           requestId,
-          bindDigest: requestId,
-          type: String(raw.tool ?? "").includes("file") ? "file_change" : "command",
+          bindDigest: String(raw.bind ?? requestId),
+          type: approvalType,
           who: `${summary.location.runtime} · ${summary.location.machineName}`,
-          cwd: summary.location.project,
-          command: String(raw.command ?? raw.title ?? ""),
+          cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : summary.location.project,
+          command: formatApprovalCommand(raw, approvalDiffs),
           reason: String(raw.reason ?? raw.title ?? ""),
           state,
+          ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {
                 receipt: {
-                  decision: stRaw === "denied" ? "decline" : stRaw === "approved_session" ? "approve_session" : "approve_once",
+                  decision: stRaw === "denied" || stRaw === "declined"
+                    ? "decline"
+                    : stRaw === "approved_session"
+                      ? "approve_session"
+                      : "approve_once",
                   by: "Bosun Desktop",
                   at: ts,
                   signaturePreview: decisionId.slice(0, 12),
@@ -1294,6 +1335,31 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       });
     }
 
+    const { fileDiffs, changedFiles: derivedChangedFiles } = collectAuthoritativeFileDiffs(items, {
+      ...(projectPath ? { projectPath } : {}),
+    });
+    const mergedChangedFiles = (() => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const path of derivedChangedFiles) {
+        if (path && !seen.has(path)) {
+          seen.add(path);
+          out.push(path);
+        }
+      }
+      if (Array.isArray(detail.changedFiles)) {
+        for (const rawPath of detail.changedFiles) {
+          if (typeof rawPath !== "string") continue;
+          const norm = normalizeDiffPath(rawPath, projectPath);
+          if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
+          }
+        }
+      }
+      return out;
+    })();
+
     return {
       summary,
       items,
@@ -1304,7 +1370,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       })),
       ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
       ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
-      ...(Array.isArray(detail.changedFiles) ? { changedFiles: detail.changedFiles } : {}),
+      ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
     };
   }

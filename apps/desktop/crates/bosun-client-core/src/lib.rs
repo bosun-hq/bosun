@@ -19,7 +19,8 @@ pub mod state;
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    LoginMethodsResponse, PasskeyInfo, normalize_service_endpoints,
+    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, PasskeyInfo, default_service_endpoints,
+    normalize_service_endpoints, resolve_default_service_endpoints,
 };
 pub use artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
@@ -31,14 +32,17 @@ pub use credentials::{
     default_data_directory, load_recovery_sync, load_self_devices, save_recovery_sync,
     set_self_devices,
 };
+#[cfg(unix)]
+pub use editor::resolve_local_socket_dir;
 pub use editor::{
-    EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalOpenRequest,
-    PickedProjectDirectory, discover_editors, open_in_editor, open_via_local_daemon,
-    probe_local_daemon, start_local_daemon_service,
+    EditorDiscovery, EditorError, EditorId, EditorPrograms, LocalDaemonInfo, LocalDaemonStatus,
+    LocalOpenRequest, PickedProjectDirectory, discover_editors, inspect_local_daemon,
+    locate_bundled_bosun_cli, open_in_editor, open_via_local_daemon, probe_local_daemon,
+    start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,
-    ScheduleWakeInput,
+    LocalMachineReconcileOutcome, ScheduleWakeInput,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
@@ -48,6 +52,7 @@ pub use local_store::{
     LocalStore, LocalStoreError, LogPosition, OutboxEntry, ProjectionBatch, SearchResultRow,
     StoredRecord, StoredThread, TimelineCursor, TimelineRow,
 };
+pub use pairing::LocalMachinePairOutcome;
 pub use power::{KeepAwakeGuard, PowerError, set_keep_awake};
 pub use private_ws::{
     PrivateWsConnection, PrivateWsError, PrivateWsEvent, parse_pin, validate_private_destination,
@@ -64,13 +69,13 @@ pub use relay::{
 };
 pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
-    ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
-    PendingDeviceJoinView, PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView,
-    QuestionOption, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
-    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
-    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind, WakeJobView, WakeRunView,
-    visible_runtimes,
+    ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
+    PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
+    PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, QuotaBarView,
+    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
+    WakeJobView, WakeRunView, visible_runtimes,
 };
 
 // Re-export protocol & crypto crates so `bosun-desktop` can use common enums directly.

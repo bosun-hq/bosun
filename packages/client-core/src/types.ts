@@ -65,6 +65,8 @@ export interface Machine {
   id: MachineId;
   name: string;
   os: "macOS" | "Linux";
+  /** True when this machine is the verified local Bosun daemon running on the current host. */
+  isLocal?: boolean;
   online: boolean;
   presenceUnknown?: boolean;
   lastSeen: string;
@@ -580,6 +582,33 @@ export interface PendingDeviceJoin {
   expiresAt: number;
 }
 
+export interface MachineInviteCandidate {
+  readonly device: string;
+  readonly name: string;
+  readonly platform: string;
+  readonly role: "machine";
+  readonly expiresAt: number;
+  confirm(signal?: AbortSignal): Promise<{ device: string; name: string; platform: string }>;
+  decline(signal?: AbortSignal): Promise<void>;
+  close(): void;
+}
+
+export interface MachineInviteSasPrompt {
+  readonly sas: string;
+  readonly expiresAt: number;
+  confirm(matches: boolean, signal?: AbortSignal): Promise<MachineInviteCandidate | null>;
+  close(): void;
+}
+
+export interface MachineInviteHandle {
+  readonly locator: string;
+  readonly command: string;
+  readonly relayOrigin: string;
+  readonly expiresAt: number;
+  compare(signal?: AbortSignal): Promise<MachineInviteSasPrompt>;
+  close(): void;
+}
+
 export interface CreateThreadInput {
   machineId: MachineId;
   projectId?: string;
@@ -620,6 +649,8 @@ export interface BosunDataSource {
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
+  inviteMachine?(signal?: AbortSignal): Promise<MachineInviteHandle>;
+  refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
   sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
