@@ -93,6 +93,8 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
     if (!running) daemon();
     await waitUntil(online, 10_000, "machine online");
     expect(session.machines().map(({ id }) => id)).toEqual([machine.device]);
+    // Only the inventory of the daemon tells which programs it can run.
+    await waitUntil(() => session.machines()[0]!.runtimes.length > 0, 5_000, "inventory");
 
     const again = terminal(["join", "--if-needed"], []);
     expect(await again.proc.exited).toBe(0);
