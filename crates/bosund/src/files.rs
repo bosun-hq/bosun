@@ -2721,6 +2721,23 @@ pub fn list_scratch_directories_with_state(
     serde_json::to_value(rows).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
+const REMOVING: &str = ".removing";
+
+/// Deletes scratch folders whose removal has begun. What cannot be deleted now is tried again at the next start.
+pub(crate) fn purge_removed_scratch(bosun_home: &Path) {
+    let scratch_root = bosun_home.join("scratch");
+    if !fs::symlink_metadata(&scratch_root).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    for entry in fs::read_dir(&scratch_root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.strip_suffix(REMOVING).is_some_and(is_thread_id)) else { continue };
+        if let Err(error) = remove_dir_no_follow(&scratch_root, name) {
+            tracing::warn!(%error, "could not delete a removed scratch folder");
+        }
+    }
+}
+
 /// Safely removes `<bosun_home>/scratch/<thread_id>` without following any symlinks at the root
 /// or inside the scratch tree, returning `{ outcome: "accepted", disposition: "applied", thread }`.
 pub fn remove_scratch_directory(
@@ -2748,7 +2765,10 @@ pub fn remove_scratch_directory(
         return Err("unavailable");
     }
 
-    remove_dir_no_follow(&scratch_root, thread_id)?;
+    // Under another name first: a crash or an error half way must not leave half of the files to the thread.
+    purge_removed_scratch(bosun_home);
+    fs::rename(&target, scratch_root.join(format!("{thread_id}{REMOVING}"))).map_err(|_| "unavailable")?;
+    purge_removed_scratch(bosun_home);
     Ok(json!({
         "outcome": "accepted",
         "disposition": "applied",
@@ -3099,7 +3119,10 @@ fn resolve_contained_parts(
     if !root.is_absolute() || root.to_string_lossy().contains('\0') {
         return Err("denied");
     }
-    let canonical_root = fs::canonicalize(root).map_err(|_| "unavailable")?;
+    let canonical_root = fs::canonicalize(root).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => "not_found",
+        _ => "unavailable",
+    })?;
     if !canonical_root.is_dir() {
         return Err("unavailable");
     }
@@ -5172,6 +5195,13 @@ mod tests {
             remove_scratch_directory(&bosun_home, &thread_id),
             Err("unknown_thread")
         );
+
+        // A removal that a crash ended is finished later, and clients do not see it.
+        let left = scratch_root.join(format!("{thread_id}.removing"));
+        fs::create_dir_all(left.join("nested")).unwrap();
+        assert_eq!(list_scratch_directories(&bosun_home), json!([]));
+        purge_removed_scratch(&bosun_home);
+        assert!(!left.exists() && scratch_root.join("not-a-thread").exists());
     }
 
     #[test]

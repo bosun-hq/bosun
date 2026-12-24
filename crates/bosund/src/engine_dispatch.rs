@@ -2831,6 +2831,27 @@ async fn handle_pr_or_github_command(
         Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
     };
 
+    if prs::is_github_preview_op(op) {
+        let thread = thread_opt.unwrap_or_default();
+        let read = shared.github_previews.read(&sender.device, &thread, &cwd, body).await;
+        // The thread may have gone elsewhere meanwhile.
+        let read = read.and_then(|preview| match resolve_target_root(shared, body) {
+            Ok((root, _)) if root == cwd => Ok(preview),
+            _ => Err("not_found".into()),
+        });
+        return match read {
+            Ok(preview) => {
+                let extra = Map::from_iter([("thread".into(), json!(thread)), ("githubPreview".into(), preview)]);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(failure) => {
+                let mut map = Map::from_iter([("outcome".into(), json!("rejected")), ("reason".into(), json!(failure.code))]);
+                map.extend(failure.retry_at.map(|at| ("retryAt".to_owned(), json!(at))));
+                session.send_command_result(shared, sender, cmd_id, map);
+            }
+        };
+    }
+
     let res = match op {
         "pr.read" | "pr.detail" => prs::handle_pr_read(body, &cwd).await,
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
@@ -2844,7 +2865,6 @@ async fn handle_pr_or_github_command(
             Some(code) => Err(code),
             None => prs::handle_pr_checkout(body, &cwd).await,
         },
-        "github.preview" | "github.previewPage" => prs::handle_github_preview(body, &cwd).await,
         _ => Err("unsupported_op"),
     };
 
@@ -2876,17 +2896,7 @@ async fn handle_pr_or_github_command(
             }
             session.send_command_result(shared, sender, cmd_id, map);
         }
-        Err(reason) => {
-            if prs::is_github_preview_op(op) && reason == "rate_limited" {
-                let mut map = Map::new();
-                map.insert("outcome".into(), json!("rejected"));
-                map.insert("reason".into(), json!(reason));
-                map.insert("retryAt".into(), json!(Utc::now().timestamp_millis() + 60_000));
-                session.send_command_result(shared, sender, cmd_id, map);
-            } else {
-                session.send_rejected(shared, sender, cmd_id, reason);
-            }
-        }
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
     }
 }
 

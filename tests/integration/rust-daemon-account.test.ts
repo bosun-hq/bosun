@@ -5,7 +5,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildPortMessage, openPortMessage, signActivityKey, type PushDelivery } from "@bosun/identity";
-import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
+import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, parseGitHubPreviewReply, type GitHubPage, type GitHubPreviewOp,
+  type GitHubPreviewRequest, type RecordBody } from "@bosun/protocol";
 import { LiveDevelopmentPorts } from "../../apps/client/src/data/live-development-ports.ts";
 import type { VerifiedServerSnapshot } from "../../apps/client/src/data/server-discovery.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
@@ -262,6 +263,56 @@ esac
     show({});
     expect(await client.call(await target(), { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted" });
     expect(readFileSync(`${pr}.merges`, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("a client pages through a linked issue on GitHub", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    const mode = join(daemon.dir, "mode");
+    const at = "2026-11-27T00:00:00Z";
+    const issue = { number: 10, title: "Fixture", body: "text", state: "OPEN", author: { login: "someone" }, createdAt: at, updatedAt: at };
+    const comments = (count: number) => JSON.stringify(Array.from({ length: count }, (_, index) =>
+      ({ node_id: `c${count}-${index}`, body: "comment", user: { login: "someone" }, created_at: at })));
+    writeFileSync(mode, "ok");
+    writeFileSync(join(daemon.dir, "bin/gh"), `#!/bin/sh
+mode=$(cat ${mode})
+[ "$1" = auth ] && { [ $mode = out ] && exit 1; [ $mode = other ] && echo other || echo token; exit 0; }
+[ $mode = limited ] && { printf 'HTTP/2 429 Too Many\\nRetry-After: 90\\n\\n{}'; exit 1; }
+printf 'HTTP/2 200 OK\\n\\n'
+case "$*" in
+  *"-- graphql") echo '${JSON.stringify({ data: { repository: { nameWithOwner: "Fixture/Repo", issue } } })}' ;;
+  *"comments?per_page=25&page=1") echo '${comments(25)}' ;;
+  *"comments?per_page=25&page=2") echo '${comments(2)}' ;;
+  *) echo '[]' ;;
+esac
+`, { mode: 0o755 });
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const ask = async (op: GitHubPreviewOp, more: object = {}) => {
+      const body = { op, kind: "issue", repo: "fixture/repo", number: 10, thread, expiresAt: Date.now() + 60_000, ...more };
+      const { id } = await client.call(body as GitHubPreviewRequest, { resultTimeoutMs: 15_000 });
+      const reply = client.replies.get(id)![0]!.body;
+      return { reason: reply.reason, ...parseGitHubPreviewReply(reply, op) };
+    };
+    const { snapshot } = (await ask("github.preview")).githubPreview!;
+    const page = (cursor: string | null, more: object = {}) => ask("github.previewPage", { section: "comments", snapshot, cursor, ...more });
+    const first = (await page(null)).githubPreview as GitHubPage;
+    expect(first.items).toHaveLength(25);
+    const second = (await page(first.next)).githubPreview as GitHubPage;
+    expect(second).toMatchObject({ next: null, truncated: false, fetchedAt: first.fetchedAt });
+    expect(second.items).toHaveLength(2);
+    expect((await page("r3")).reason).toBe("stale");
+    expect((await page(null, { number: 11 })).reason).toBe("stale");
+    // Another account signed in on this computer.
+    writeFileSync(mode, "other");
+    expect((await page(null)).reason).toBe("stale");
+    writeFileSync(mode, "out");
+    expect((await ask("github.preview")).reason).toBe("gh_not_logged_in");
+    writeFileSync(mode, "limited");
+    const limited = await ask("github.preview");
+    expect(limited.reason).toBe("rate_limited");
+    expect(limited.retryAt!).toBeGreaterThan(Date.now() + 60_000);
     expect(client.alerts).toEqual([]);
   }, 60_000);
 

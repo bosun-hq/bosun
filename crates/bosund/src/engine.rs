@@ -643,6 +643,7 @@ pub async fn start_daemon(
         remote_live_relay_url: Mutex::new(None),
         direct_bridge: Arc::clone(&direct_bridge),
         ports: Default::default(),
+        github_previews: Default::default(),
         direct_lan: Arc::clone(&direct_lan),
         usage_import_status: Mutex::new(UsageImportStatus::Idle),
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -705,6 +706,8 @@ pub async fn start_daemon(
         });
     }
 
+    crate::files::purge_removed_scratch(&shared.paths.home);
+    crate::memory_watch::start(shutdown_rx.clone());
     crate::ports::start(&shared, development_token.is_some(), shutdown_rx.clone());
 
     // Forward outbound `device_direct` frames routed by `DeviceDirectBridge` onto live sockets.
@@ -1513,6 +1516,7 @@ pub(crate) struct EngineShared {
     pub(crate) remote_live_relay_url: Mutex<Option<String>>,
     pub(crate) direct_bridge: Arc<DeviceDirectBridge>,
     pub(crate) ports: std::sync::OnceLock<SharedPorts>,
+    pub(crate) github_previews: crate::github_preview::Previews,
     pub(crate) direct_lan: Arc<DirectLanManager>,
     pub(crate) usage_import_status: Mutex<UsageImportStatus>,
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
