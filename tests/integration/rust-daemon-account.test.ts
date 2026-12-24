@@ -45,7 +45,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     const { client } = daemon.fx;
     daemon.start();
     const local = await daemon.openLocal();
-    const thread = await daemon.createThread(local, { title: "Early work" });
+    const thread = await daemon.createThread(local, { workspace: "shared" });
     await daemon.send(local, thread, "before");
     await local.waitFor(thread, reply("ok: before"), "local reply", 15_000);
 
@@ -54,6 +54,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     await client.waitFor(copy, reply("ok: before"), "earlier reply", 15_000);
     expect(shape(client, copy)).toEqual(shape(local, thread));
     expect(client.items(copy)[0]!.data).toEqual(local.items(thread)[0]!.data);
+    expect(client.items(copy)[0]!.data).toMatchObject({ title: "before", branch: "main", project: { id: daemon.projectId, path: daemon.project } });
 
     // From the account to the machine, and from the machine to the account.
     const sent = await daemon.send(client, copy, "from the account");
@@ -78,7 +79,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(shape(client, copy)).toEqual(shape(local, thread));
 
     // A thread made on the machine later is in the account as well.
-    const later = await daemon.createThread(local, { title: "Later work" });
+    const later = await daemon.createThread(local, { workspace: "shared" });
     await accountCopy(client, later, copy);
 
     const deleted = await client.call({ op: "thread_delete", thread: copy, expiresAt: Date.now() + 60_000 });

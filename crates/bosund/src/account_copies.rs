@@ -16,6 +16,7 @@ use tracing::{error, warn};
 use crate::crypto::{
     b64u, build_frame, build_record, from_b64u_fixed, genesis_hash, hkdf_sha256, thread_id_of,
 };
+use crate::engine_dispatch;
 use crate::engine::{EngineSession, EngineShared, ThreadRuntimeState};
 use crate::identity_ext::{commit_thread_key, CommittedKey};
 use crate::protocol::{FrameBody, FrameCounter, RecordBody};
@@ -88,6 +89,13 @@ impl EngineShared {
     pub(crate) fn attach_account_copies(self: &Arc<Self>, session: &EngineSession, local_account: &str) {
         if session.account == local_account || session.list.head().is_none() {
             return;
+        }
+        let local: Vec<String> = {
+            let threads = self.threads.lock().unwrap();
+            threads.iter().filter(|(_, state)| is_copied(state)).map(|(id, _)| id.clone()).collect()
+        };
+        for thread in &local {
+            engine_dispatch::name_from_history(self, thread);
         }
         let originals: Vec<String> = {
             let threads = self.threads.lock().unwrap();

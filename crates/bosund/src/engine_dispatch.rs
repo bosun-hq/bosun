@@ -906,6 +906,55 @@ fn reject_queue(
     }
 }
 
+/// The title a client gives a thread it creates: the start of the first message.
+fn title_of(text: &str) -> Option<String> {
+    let mut units = 0;
+    let title: String = text
+        .trim()
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 48
+        })
+        .collect();
+    (!title.is_empty()).then_some(title)
+}
+
+/// Puts a title in the header of a thread that has none. Only the client that created the thread knows
+/// one otherwise; the others would show its id.
+pub(crate) fn name_thread(shared: &EngineShared, thread: &str, title: String) {
+    {
+        let mut threads = shared.threads.lock().unwrap();
+        let Some(header) = threads.get_mut(thread).and_then(|state| state.last_header.as_mut()) else {
+            return;
+        };
+        let named = header.data["title"].as_str().is_some_and(|title| !title.trim().is_empty());
+        if named || header.data["purpose"] == "incoming_tasks" || !header.data.is_object() {
+            return;
+        }
+        header.data["title"] = json!(title);
+    }
+    emit_thread_header_update(shared, thread);
+}
+
+/// Names a thread from before titles were part of the header.
+pub(crate) fn name_from_history(shared: &EngineShared, thread: &str) {
+    let untitled = shared.threads.lock().unwrap().get(thread).is_some_and(|state| {
+        state.last_header.as_ref().is_some_and(|header| header.data["title"].as_str().is_none())
+    });
+    if !untitled {
+        return;
+    }
+    let records = shared.events.read_records(thread, 0, 0, 64).unwrap_or_default();
+    let first = records.iter().find_map(|record| {
+        let body: RecordBody = serde_json::from_str(&record.payload_json).ok()?;
+        (body.kind == "user_message").then(|| title_of(body.data["text"].as_str()?)).flatten()
+    });
+    if let Some(title) = first {
+        name_thread(shared, thread, title);
+    }
+}
+
 /// Queue row IDs are private to SQLite. All revisions on the wire share the
 /// deterministic message item ID, including after cold replay on another client.
 pub(crate) fn publish_message(
@@ -913,6 +962,9 @@ pub(crate) fn publish_message(
     status: &str, steer_run: Option<&str>,
 ) -> Result<(), &'static str> {
     let Some(item) = payload["item"].as_str() else { return Ok(()) };
+    if let Some(title) = title_of(payload["text"].as_str().unwrap_or_default()) {
+        name_thread(shared, thread, title);
+    }
     let mut data = json!({
         "text": payload["text"], "from": payload["from"], "origin": "user",
         "delivery": if steer_run.is_some() { "steer" } else { payload["delivery"].as_str().unwrap_or("queue") },
