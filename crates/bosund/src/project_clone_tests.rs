@@ -76,7 +76,7 @@ impl World {
             &self.home,
             &self.state,
             &self.projects,
-            ssh.as_os_str(),
+            &SshCommand { command: ssh.into(), variant: None },
             timeout,
         )
         .await
@@ -341,4 +341,50 @@ async fn never_replaces_a_folder_that_appeared_meanwhile() {
     assert_eq!(fs::read_to_string(app.join("file")).unwrap(), "mine\n");
     assert_eq!(w.code_entries(), ["app"]);
     assert!(w.projects.list().is_empty());
+}
+
+#[test]
+fn uses_the_ssh_settings_of_the_person() {
+    // The variables of the test run would win.
+    if ["GIT_SSH_COMMAND", "GIT_SSH", "GIT_SSH_VARIANT"].iter().any(|name| std::env::var_os(name).is_some()) {
+        return;
+    }
+    let w = World::new();
+    let git = |args: &[&str]| assert!(git_command(&w.home).args(args).status().unwrap().success());
+    let sees = || {
+        let mut cmd = Command::new("true");
+        SshCommand::of(&w.home).apply(&mut cmd);
+        let env = |name: &str| {
+            let value = cmd.get_envs().find(|(key, _)| *key == name).unwrap().1.unwrap();
+            value.to_str().unwrap().to_owned()
+        };
+        (env("GIT_SSH_COMMAND"), env("GIT_SSH_VARIANT"))
+    };
+    git(&["init", "-q"]);
+    git(&["config", "core.sshCommand", "ssh -i ~/.ssh/work"]);
+    let (command, variant) = sees();
+    assert!(command.starts_with("ssh -i ~/.ssh/work -o BatchMode=yes"), "{command}");
+    assert_eq!(variant, "ssh");
+    git(&["config", "ssh.variant", "plink"]);
+    assert_eq!(sees(), ("ssh -i ~/.ssh/work".to_owned(), "plink".to_owned()));
+}
+
+#[test]
+fn removes_the_clones_that_a_crash_interrupted() {
+    let w = World::new();
+    let code = w.home.join("code");
+    let partial = Partial::note(&w.state, &code).unwrap();
+    let dir = partial.dir.clone();
+    fs::create_dir_all(dir.join("checkout")).unwrap();
+    std::mem::forget(partial);
+    // A note can only name a clone of its own.
+    let mine = code.join("mine");
+    fs::create_dir(&mine).unwrap();
+    fs::write(w.state.join("clones/other"), mine.as_os_str().as_bytes()).unwrap();
+    let found = interrupted(&w.state);
+    assert_eq!(found.len(), 1);
+    assert!(dir.exists());
+    drop(found);
+    assert!(!dir.exists() && mine.exists());
+    assert!(interrupted(&w.state).is_empty());
 }

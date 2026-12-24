@@ -292,13 +292,16 @@ fn kill_group(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+pub(crate) const TEMP_PREFIX: &str = "bosun-bundle-";
+
 /// A private directory that is removed again.
 struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> Result<Self, Reason> {
-        let base = fs::canonicalize(std::env::temp_dir()).map_err(|_| "unavailable")?;
-        let path = base.join(format!("bosun-bundle-{}", uuid_v4()));
+    /// Next to the bundle, whose owner also removes what a crash left there.
+    fn beside(bundle: &Path) -> Result<Self, Reason> {
+        let base = bundle.parent().and_then(|dir| fs::canonicalize(dir).ok()).ok_or("unavailable")?;
+        let path = base.join(format!("{TEMP_PREFIX}{}", uuid_v4()));
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -384,7 +387,7 @@ pub fn snapshot(
     bundle: &Path,
 ) -> Result<WorkspaceSnapshot, Reason> {
     let root = fs::canonicalize(root).map_err(|_| "not_readable")?;
-    let temp = TempDir::new()?;
+    let temp = TempDir::beside(bundle)?;
     let store = temp.0.join("store.git");
     let index = temp.0.join("index");
 
@@ -449,7 +452,7 @@ pub fn snapshot(
 
     let mut skipped = BTreeSet::new();
     check_supported(&git)?;
-    show_hidden_changes(&git)?;
+    show_hidden_changes(&git, &root)?;
     forget_staged_credentials(&git, head.as_deref())?;
     let index_tree = git.line(&["write-tree"], "git_operation")?;
     add_working_files(&git, &root, &mut skipped)?;
@@ -585,22 +588,28 @@ fn split_once(bytes: &[u8], at: u8) -> Option<(&[u8], &[u8])> {
     Some((&bytes[..i], &bytes[i + 1..]))
 }
 
-/// Git doesn't report edits of files marked assume-unchanged. The private index drops the mark.
-fn show_hidden_changes(git: &Git) -> Result<(), Reason> {
+/// Git doesn't report edits of files marked assume-unchanged or skip-worktree. The private index
+/// drops the marks. A skipped file that isn't on disk is left out by a sparse checkout, not deleted.
+fn show_hidden_changes(git: &Git, root: &Path) -> Result<(), Reason> {
     let listed = git.read(&["ls-files", "-z", "-v"], None, "not_readable")?;
-    let hidden = join_nul(
-        split_nul(&listed)
-            .filter(|entry| entry[0].is_ascii_lowercase())
-            .filter_map(|entry| entry.get(2..)),
-    );
-    if hidden.is_empty() {
-        return Ok(());
+    let marked = |hidden: &dyn Fn(u8, &[u8]) -> bool| {
+        join_nul(
+            split_nul(&listed)
+                .filter_map(|entry| Some((entry[0], entry.get(2..)?)))
+                .filter(|(tag, path)| hidden(*tag, path))
+                .map(|(_, path)| path),
+        )
+    };
+    let unchanged = marked(&|tag, _| tag.is_ascii_lowercase());
+    let skipped = marked(&|tag, path| {
+        tag.eq_ignore_ascii_case(&b's')
+            && fs::symlink_metadata(root.join(OsStr::from_bytes(path))).is_ok()
+    });
+    for (paths, option) in [(unchanged, "--no-assume-unchanged"), (skipped, "--no-skip-worktree")] {
+        if !paths.is_empty() {
+            git.read(&["update-index", option, "-z", "--stdin"], Some(paths), "not_readable")?;
+        }
     }
-    git.read(
-        &["update-index", "--no-assume-unchanged", "-z", "--stdin"],
-        Some(hidden),
-        "not_readable",
-    )?;
     Ok(())
 }
 
@@ -919,7 +928,7 @@ pub fn restore(
     }
     let bundle = fs::canonicalize(bundle).map_err(|_| "unavailable")?;
 
-    let temp = TempDir::new()?;
+    let temp = TempDir::beside(&bundle)?;
     let store = temp.0.join("store.git");
     init_store(&temp.0, &store, if width == 64 { "sha256" } else { "sha1" })?;
     if snapshot.kind == WorkspaceKind::Git {

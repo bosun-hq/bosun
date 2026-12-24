@@ -779,6 +779,8 @@ pub struct ParsedThreadCreate {
     pub project_chat: bool,
     /// The thread on another machine that this one takes over.
     pub continues: Option<Continues>,
+    /// When the person's device gives up on a creation with `continues`, in milliseconds.
+    pub expires_at: Option<i64>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -845,7 +847,7 @@ impl ParsedThreadCreate {
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
-                "ckpt", "profile", "role", "continues",
+                "ckpt", "profile", "role", "continues", "expiresAt",
             ];
             if project_chat {
                 allowed.push("title");
@@ -922,6 +924,16 @@ impl ParsedThreadCreate {
             None => None,
             Some(value) => Some(parse_continues(value, &thread)?),
         };
+        // Creating it after the device cancelled the move would leave two threads.
+        let expires_at = match (&continues, map.get("expiresAt")) {
+            (None, None) => None,
+            (Some(_), Some(at)) => Some(
+                at.as_i64()
+                    .filter(|at| *at >= 0)
+                    .ok_or_else(|| ThreadOpError::invalid("expiresAt must be a time"))?,
+            ),
+            _ => return Err(ThreadOpError::invalid("expiresAt belongs to continues")),
+        };
 
         Ok(Self {
             thread,
@@ -937,7 +949,13 @@ impl ParsedThreadCreate {
             title,
             project_chat,
             continues,
+            expires_at,
         })
+    }
+
+    /// Whether the device that asked for it has given up meanwhile.
+    pub(crate) fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp_millis())
     }
 
     /// Profile enforcement matching `apps/bosund/src/bosund.ts:admitCreateProfile` (§5.3).

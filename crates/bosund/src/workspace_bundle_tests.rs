@@ -452,6 +452,22 @@ fn finds_edits_that_git_was_told_to_hide() {
 }
 
 #[test]
+fn finds_edits_of_skipped_files_and_keeps_the_ones_a_sparse_checkout_left_out() {
+    let w = World::new();
+    git(&w.source, &["update-index", "--skip-worktree", "edit", "keep"]);
+    git(&w.source, &["update-index", "--assume-unchanged", "edit"]);
+    fs::remove_file(w.source.join("keep")).unwrap();
+    assert!(!w.snap().unwrap().dirty);
+    put(&w.source, "edit", "hidden edit\n");
+    let committed = git(&w.source, &["show", "HEAD:keep"]);
+    let (snap, dest) = w.carry();
+    assert!(snap.dirty);
+    assert_eq!(text(&dest, "edit"), "hidden edit\n");
+    assert_eq!(text(&dest, "keep").trim_end(), committed.trim_end());
+    assert_eq!(status(&dest), [" M edit"]);
+}
+
+#[test]
 fn keeps_unusual_names_and_line_endings() {
     let w = World::new();
     let names = ["new\nline", "tab\tand \"quote\"", "-dash", "ünï", ":(top)x"];

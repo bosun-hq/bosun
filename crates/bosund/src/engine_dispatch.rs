@@ -484,6 +484,14 @@ pub(crate) fn admit_thread_create(
             return reject("thread_exists");
         }
     }
+    if parsed.continues.is_some() {
+        if !matches!(shared.events.get_thread(&parsed.thread), Ok(None)) {
+            return reject("unavailable");
+        }
+        if parsed.expired() {
+            return reject("expired");
+        }
+    }
     true
 }
 
@@ -504,7 +512,10 @@ pub(crate) async fn finish_thread_create(
         }
     }
     let thread = parsed.thread.clone();
-    match create_thread(session, shared, parsed, carried) {
+    // Restoring the workspace can take longer than the person's device waits.
+    let created =
+        if parsed.expired() { Err("expired") } else { create_thread(session, shared, parsed, carried) };
+    match created {
         Ok(()) => {
             if continues {
                 thread_move::start_queue(shared, &thread).await;
@@ -1016,6 +1027,11 @@ pub(crate) fn publish_message(
         "text": payload["text"], "from": payload["from"], "origin": "user",
         "delivery": if steer_run.is_some() { "steer" } else { payload["delivery"].as_str().unwrap_or("queue") },
     });
+    // A message of the agent's own that came with a moved thread (protocol §5.17).
+    if payload["origin"] == "agent" {
+        data["origin"] = json!("agent");
+        data.as_object_mut().map(|data| data.remove("from"));
+    }
     for field in ["attachments", "refs"] {
         if payload[field].as_array().is_some_and(|a| !a.is_empty()) {
             data[field] = payload[field].clone();
