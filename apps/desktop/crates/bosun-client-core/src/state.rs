@@ -591,6 +591,9 @@ pub enum TimelineItemView {
         tone: NoticeTone,
         text: String,
         ts_ms: i64,
+        /// The record behind it. A notice with a code has no text of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<serde_json::Value>,
     },
     ThreadResult {
         id: String,
@@ -938,6 +941,20 @@ pub struct WakeJobView {
     pub recent_runs: Vec<WakeRunView>,
 }
 
+/// A task another machine asks a machine of this account to run.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IncomingTaskView {
+    pub thread_id: String,
+    /// The machine that would run it, and the verified writer of the record.
+    pub machine_id: String,
+    /// The newest `task_request` record, as the machine wrote it.
+    pub record: serde_json::Value,
+    /// The whole task, when this device has the approval that lists it. The record holds only its beginning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full_text: Option<String>,
+}
+
 /// Top-level immutable snapshot of the Bosun Desktop client state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -954,6 +971,8 @@ pub struct AppState {
     pub selected_thread_id: Option<String>,
     pub active_thread: Option<ThreadDetailView>,
     pub subtasks: Vec<SubtaskView>,
+    #[serde(default)]
+    pub incoming_tasks: Vec<IncomingTaskView>,
     #[serde(default)]
     pub wake_jobs: Vec<WakeJobView>,
     pub usage: UsageSnapshotView,

@@ -65,7 +65,7 @@ use crate::relay::{
 };
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     SecretRequestStatus,
@@ -300,6 +300,14 @@ pub enum ClientAction {
     CancelSubtask {
         thread_id: String,
         subtask_id: String,
+    },
+    /// Accepts or declines a task another machine sent (`task_decide`). With `remember` the target treats every
+    /// later task of that machine the same way.
+    DecideIncomingTask {
+        thread_id: String,
+        request_id: String,
+        accept: bool,
+        remember: bool,
     },
     RetrySubtask {
         thread_id: String,
@@ -587,6 +595,17 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("subtask_id", subtask_id)
                 .finish(),
+            Self::DecideIncomingTask {
+                request_id,
+                accept,
+                remember,
+                ..
+            } => f
+                .debug_struct("DecideIncomingTask")
+                .field("request_id", request_id)
+                .field("accept", accept)
+                .field("remember", remember)
+                .finish(),
             Self::RetrySubtask {
                 thread_id,
                 subtask_id,
@@ -786,6 +805,8 @@ pub enum ActionOutcome {
     ProjectRegistered { project_id: String },
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
+    /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
+    IncomingTaskDecided { remember_skipped: bool },
     ArtifactOpened(ArtifactSessionInfo),
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
@@ -1305,6 +1326,8 @@ struct EngineData {
     deferred_meta: HashMap<String, Vec<DeferredMeta>>,
     /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
     record_titles: HashMap<String, String>,
+    /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
+    spawned_texts: HashMap<(String, String), String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
@@ -1431,6 +1454,7 @@ impl ClientEngine {
                 pending_cmd_acks: HashMap::new(),
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
+            spawned_texts: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
                 ended: Default::default(),
@@ -1724,6 +1748,7 @@ impl ClientEngine {
             selected_thread_id: None,
             active_thread: None,
             subtasks: vec![],
+            incoming_tasks: vec![],
             wake_jobs: vec![],
             usage: UsageSnapshotView {
                 window_label: "Last 14 days".into(),
@@ -1798,6 +1823,7 @@ impl ClientEngine {
             pending_cmd_acks: HashMap::new(),
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
+            spawned_texts: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
             ended: Default::default(),
@@ -2924,6 +2950,7 @@ impl ClientEngine {
                         tone: NoticeTone::Info,
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
+                        data: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -3132,8 +3159,9 @@ impl ClientEngine {
                     detail.timeline.push(TimelineItemView::Notice {
                         id: format!("itm_int_{}", Uuid::new_v4().simple()),
                         tone: NoticeTone::Warning,
-                        text: "Run interrupted by user".into(),
+                        text: "你停止了这次运行".into(),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4162,6 +4190,7 @@ impl ClientEngine {
                             "Sealed {env_name_label} ({secret_byte_len} bytes) and zeroized local memory"
                         ),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4291,7 +4320,7 @@ impl ClientEngine {
                         .find(|s| s.id == subtask_id && s.thread_id == thread_id)
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Running;
-                    sub.latest_output = format!("User replied: {text}");
+                    sub.latest_output = format!("你的回复：{text}");
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4304,7 +4333,7 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Running;
-                                *summary = format!("Continuing with reply: {text}");
+                                *summary = format!("收到回复，继续执行：{text}");
                             }
                         }
                     }
@@ -4359,9 +4388,9 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Cancelled;
                     sub.phase = "cancelled".into();
-                    sub.current_action = "Cancelled by user".into();
+                    sub.current_action = "已由你取消".into();
                     sub.can_retry = true;
-                    sub.latest_output = "Cancelled by user".into();
+                    sub.latest_output = "已由你取消".into();
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4374,13 +4403,56 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Cancelled;
-                                *summary = "Cancelled".into();
+                                *summary = "已取消".into();
                             }
                         }
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DecideIncomingTask {
+                thread_id,
+                request_id,
+                accept,
+                remember,
+            } => {
+                let (machine_id, payload) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let task = d
+                        .state
+                        .incoming_tasks
+                        .iter()
+                        .find(|t| t.thread_id == thread_id && t.record["item"] == request_id.as_str())
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    if task.record["status"] != "pending" {
+                        return Err(EngineError::CommandRejected("stale_task".into()));
+                    }
+                    let data = &task.record["data"];
+                    let mut payload = json!({
+                        "op": "task_decide",
+                        "task": data["task"],
+                        "attempt": data["attempt"],
+                        "request": data["request"],
+                        "spawnDigest": data["spawnDigest"],
+                        "decision": if accept { "accept" } else { "decline" },
+                    });
+                    // The target never remembers a decision about a task with its own permission profile.
+                    if let Some(profile) = data.get("profile") {
+                        payload["profile"] = profile.clone();
+                    } else if remember {
+                        payload["remember"] = json!(true);
+                    }
+                    (task.machine_id.clone(), payload)
+                };
+                // Not kept for a retry: the user decides about the request as it is now.
+                let (_, result) = self
+                    .send_live_command_and_await_ack_opts(&machine_id, &payload, false)
+                    .await?;
+                Ok(ActionOutcome::IncomingTaskDecided {
+                    remember_skipped: result.get("rememberSkipped") == Some(&json!(true)),
                 })
             }
 
@@ -4450,12 +4522,12 @@ impl ClientEngine {
                     sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
-                    sub.current_action = format!("Retrying attempt #{}", sub.attempt);
+                    sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
                     sub.blocking_reason = None;
                     sub.error_detail = None;
                     sub.can_retry = false;
                     sub.latest_output =
-                        format!("Retrying attempt #{} on {}", sub.attempt, sub.machine_name);
+                        format!("正在“{}”上进行第 {} 次尝试", sub.machine_name, sub.attempt);
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -5927,6 +5999,8 @@ impl ClientEngine {
             d.state.selected_thread_id = None;
             d.state.active_thread = None;
             d.state.subtasks.clear();
+            d.state.incoming_tasks.clear();
+            d.spawned_texts.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
@@ -8782,7 +8856,9 @@ fn apply_opened_record(
         && let Some(store) = store_guard.as_mut()
     {
         let mut proj = ProjectionBatch::default();
-        if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
+        let listed = d.state.threads.iter().find(|t| t.id == env.thread);
+        let kept = d.thread_details.get(&env.thread).map(|t| &t.summary);
+        if let Some(summary) = listed.or(kept) {
             proj.threads.push(stored_thread_from_summary(summary));
         }
         proj.cursors.push(StoredCursor {
@@ -10091,6 +10167,71 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     }
 }
 
+/// A machine keeps the tasks other machines send it in a thread of its own. It is no conversation, so it stays out
+/// of the thread list. Its details stay, for syncing.
+fn is_incoming_tasks_record(kind: &str, data: &Value) -> bool {
+    kind == "task_request"
+        || (kind == "thread" && data.get("purpose").and_then(Value::as_str) == Some("incoming_tasks"))
+}
+
+fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
+    d.state.threads.retain(|t| t.id != thread_id);
+    if d.state.selected_thread_id.as_deref() == Some(thread_id) {
+        sync_active_thread(d, None);
+    }
+}
+
+/// Keeps the newest record of one request. The clients read it, so they check it in one place.
+fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
+    let full_text = body
+        .pointer("/data/attempt")
+        .and_then(Value::as_str)
+        .zip(body.pointer("/data/source").and_then(Value::as_str))
+        .and_then(|(attempt, source)| d.spawned_texts.get(&(source.to_owned(), attempt.to_owned())))
+        .cloned();
+    let view = IncomingTaskView {
+        thread_id: thread_id.to_owned(),
+        machine_id: machine_id.to_owned(),
+        record: body.clone(),
+        full_text,
+    };
+    let slot = d
+        .state
+        .incoming_tasks
+        .iter_mut()
+        .find(|t| t.thread_id == thread_id && t.record["item"] == body["item"]);
+    match slot {
+        Some(slot) => *slot = view,
+        None => d.state.incoming_tasks.push(view),
+    }
+}
+
+/// Remembers the whole text of each subtask a spawn approval lists. The target of a task gets only its beginning.
+fn remember_spawned_texts(d: &mut EngineData, writer_id: &str, data: &Value) {
+    let Some(input) = data.pointer("/action/input") else {
+        return;
+    };
+    let entries = match input.get("tasks").and_then(Value::as_array) {
+        Some(tasks) => tasks.iter().collect(),
+        None => vec![input],
+    };
+    for entry in entries {
+        let (Some(attempt), Some(text)) = (
+            entry.get("attempt").and_then(Value::as_str),
+            entry.get("text").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        for task in &mut d.state.incoming_tasks {
+            if task.record["data"]["source"] == writer_id && task.record["data"]["attempt"] == attempt {
+                task.full_text = Some(text.to_owned());
+            }
+        }
+        d.spawned_texts
+            .insert((writer_id.to_owned(), attempt.to_owned()), text.to_owned());
+    }
+}
+
 fn apply_verified_record_body(
     d: &mut EngineData,
     thread_id: &str,
@@ -10164,7 +10305,10 @@ fn apply_verified_record_body(
             updated_at_ms: ts,
             project: ThreadProjectView::default(),
         };
-        d.state.threads.insert(0, summary.clone());
+        let listed = !is_incoming_tasks_record(kind, &data);
+        if listed {
+            d.state.threads.insert(0, summary.clone());
+        }
         d.thread_details.insert(
             thread_id.to_owned(),
             ThreadDetailView {
@@ -10179,9 +10323,12 @@ fn apply_verified_record_body(
                 changed_files: vec![],
             },
         );
-        if d.state.selected_thread_id.is_none() {
+        if listed && d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
+    }
+    if is_incoming_tasks_record(kind, &data) {
+        hide_incoming_tasks_thread(d, thread_id);
     }
 
     if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
@@ -10189,6 +10336,7 @@ fn apply_verified_record_body(
     }
 
     match kind {
+        "task_request" => upsert_incoming_task(d, thread_id, writer_id, body),
         "project_context" => {
             if data.get("rev").and_then(Value::as_u64).is_some() {
                 update_thread_summary(d, thread_id, |summary| {
@@ -10773,6 +10921,7 @@ fn apply_verified_record_body(
             }
         }
         "approval_request" => {
+            remember_spawned_texts(d, writer_id, &data);
             let request_id = data
                 .get("request")
                 .and_then(Value::as_str)
@@ -11285,6 +11434,7 @@ fn apply_verified_record_body(
             let text = data
                 .get("body")
                 .or_else(|| data.get("message"))
+                .or_else(|| data.get("text"))
                 .or_else(|| data.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -11298,6 +11448,7 @@ fn apply_verified_record_body(
                 },
                 text,
                 ts_ms: ts,
+                data: Some(data),
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {

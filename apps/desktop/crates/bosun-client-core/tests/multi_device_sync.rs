@@ -929,3 +929,85 @@ async fn a_sent_message_shows_once() {
     settle().await;
     assert_eq!(h.items(&engine), ["itm_from_machine"]);
 }
+
+#[tokio::test]
+async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
+    let mut h = Harness::new().await;
+    let text = "改".repeat(500);
+    let request = |extra: Value| {
+        let mut data = json!({
+            "request": "req_1", "source": h.machine.device, "task": "tsk_1", "attempt": "tsk_1.a1",
+            "spawnDigest": "A".repeat(43), "project": "prj_1", "runtime": "codex", "mode": "auto",
+            "textPreview": "改".repeat(341), "expiresAt": now_ms() + 60_000, "policyRevision": 1,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        data
+    };
+    let pending = request(json!({}));
+    let settled = request(json!({ "decision": "accept", "decidedBy": h.laptop.device, "at": 1 }));
+    h.append(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({
+            "machine": h.machine.device, "runtime": "bosun", "mode": "read_only",
+            "project": { "id": "incoming_tasks", "path": "" }, "purpose": "incoming_tasks",
+        }),
+    );
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| engine.all_thread_details().contains_key(&h.thread)).await;
+    h.publish("req_1", "task_request", "pending", pending);
+    wait_until(|| engine.state().incoming_tasks.len() == 1).await;
+    let state = engine.state();
+    assert!(state.threads.is_empty(), "{:?}", state.threads);
+    assert_eq!(state.selected_thread_id, None);
+    assert_eq!(state.incoming_tasks[0].machine_id, h.machine.device);
+    assert_eq!(state.incoming_tasks[0].full_text, None);
+
+    // The approval on the source machine lists the whole task. In this harness one machine is both.
+    h.publish(
+        "itm_apr",
+        "approval_request",
+        "completed",
+        json!({ "request": "apr_1", "action": { "input": { "tasks": [{ "attempt": "tsk_1.a1", "text": text }] } } }),
+    );
+    wait_until(|| engine.state().incoming_tasks[0].full_text.as_deref() == Some(text.as_str())).await;
+
+    h.relay.lock().unwrap().reply = json!({ "rememberSkipped": true });
+    let thread = h.thread.clone();
+    let decide = |accept: bool| ClientAction::DecideIncomingTask {
+        thread_id: thread.clone(),
+        request_id: "req_1".into(),
+        accept,
+        remember: true,
+    };
+    let outcome = engine.dispatch(decide(true)).await.unwrap();
+    assert!(matches!(outcome, ActionOutcome::IncomingTaskDecided { remember_skipped: true }));
+    let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+    let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+    let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+    body.as_object_mut().unwrap().remove("ckpt");
+    assert_eq!(
+        body,
+        json!({
+            "op": "task_decide", "task": "tsk_1", "attempt": "tsk_1.a1", "request": "req_1",
+            "spawnDigest": "A".repeat(43), "decision": "accept", "remember": true,
+        })
+    );
+
+    h.publish("req_1", "task_request", "completed", settled);
+    wait_until(|| engine.state().incoming_tasks[0].record["status"] == "completed").await;
+    let again = engine.dispatch(decide(false)).await;
+    assert!(matches!(again, Err(EngineError::CommandRejected(reason)) if reason == "stale_task"));
+
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let cached = h.open().state();
+    assert!(cached.threads.is_empty(), "{:?}", cached.threads);
+    assert_eq!(cached.incoming_tasks.len(), 1);
+    assert_eq!(cached.incoming_tasks[0].record["status"], "completed");
+}

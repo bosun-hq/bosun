@@ -2,6 +2,13 @@ import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
 import { b64u, ProtocolError, type FolderNavigation, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   BrowserShareSessionRecord,
@@ -163,6 +170,7 @@ export class DemoDataSource implements BosunDataSource {
   private readonly waiting = new Map<ThreadId, WaitingMessage[]>();
   private threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private extraSubtasks: SubtaskItem[] = [];
+  private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
   private wakeJobsList: WakeJobRecord[] = [];
@@ -1718,8 +1726,27 @@ export function deriveWebPushCekAndNonce(
     };
   }
 
+  incomingTasks(): IncomingTask[] {
+    return this.incomingTasksList.map(t => (t.expiresAt <= this.now() ? { ...t, state: "expired" as const } : t)).filter(t => t.state === "pending");
+  }
+
+  /** Another machine asks to run a task here. */
+  offerIncomingTask(task: IncomingTask): void {
+    this.incomingTasksList = [...this.incomingTasksList, task];
+    this.emit({ type: "threads" });
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.connection() === "connected");
+    const state = decision === "accept" ? "accepted" : "declined";
+    this.incomingTasksList = this.incomingTasksList.map(t => (t.id === id ? { ...t, state } : t));
+    this.emit({ type: "threads" });
+    return {};
+  }
+
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = [];
+    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
     for (const snap of this.threadsMap.values()) {
       for (const item of snap.items) {
         if (item.kind === "approval" && item.state === "pending") {

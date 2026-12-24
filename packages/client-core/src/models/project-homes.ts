@@ -1,4 +1,4 @@
-import type { BosunDataSource, Machine, ThreadId, ThreadSummary } from "../types.ts";
+import type { BosunDataSource, Machine, ThreadId, ThreadLocation, ThreadSummary } from "../types.ts";
 import { buildProjectIndex, type LogicalProject, type ProjectIndex } from "./project-index.ts";
 
 /** A project as a place to work: its directories, and the main chat where the user asks for things. */
@@ -20,6 +20,8 @@ export interface ProjectHomes {
   ofChat(threadId: ThreadId): ProjectHome | undefined;
   /** The project a session or subtask session belongs to. Undefined for sessions without a project. */
   ofThread(threadId: ThreadId): ProjectHome | undefined;
+  /** The project a directory belongs to. */
+  ofLocation(location: ThreadLocation): ProjectHome | undefined;
 }
 
 /** Orders two main chats of one project the same way on every device. A chat of unknown age counts as the newest. */
@@ -85,18 +87,23 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
       (activeAt.get(b.key) ?? 0) - (activeAt.get(a.key) ?? 0) ||
       a.name.localeCompare(b.name),
   );
-  return { list, byKey, ofChat: id => byChat.get(id), ofThread };
+  return { list, byKey, ofChat: id => byChat.get(id), ofThread, ofLocation: location => byKey.get(projects.resolve(location).key) };
 }
 
 /** The same data source, showing only one project. A null key shows what belongs to no project. */
 export function projectSource(source: BosunDataSource, homes: ProjectHomes, projectKey: string | null): BosunDataSource {
   const threads = source.threads().filter(t => (homes.ofThread(t.id)?.key ?? null) === projectKey);
   const ids = new Set(threads.map(t => t.id));
+  const incomingTasks = () => source.incomingTasks!().filter(t => (homes.ofLocation(t.location)?.key ?? null) === projectKey);
   const has = (threadId: ThreadId) => ids.has(threadId);
   const own: Partial<BosunDataSource> = {
     threads: () => threads,
     subtasks: () => source.subtasks().filter(s => has(s.parentThreadId)),
-    attentionItems: () => source.attentionItems().filter(i => has(i.threadId)),
+    attentionItems: () => {
+      const incoming = new Set(source.incomingTasks ? incomingTasks().map(t => t.id) : []);
+      return source.attentionItems().filter(i => (i.kind === "task_request" ? incoming.has(i.id) : has(i.threadId)));
+    },
+    ...(source.incomingTasks ? { incomingTasks } : {}),
     ...(source.planLifecycles ? { planLifecycles: () => source.planLifecycles!().filter(p => has(p.threadId)) } : {}),
     ...(source.childDecisions ? { childDecisions: () => source.childDecisions!().filter(d => has(d.parentThreadId)) } : {}),
     ...(source.deliveryWatches ? { deliveryWatches: () => source.deliveryWatches!().filter(w => has(w.threadId)) } : {}),

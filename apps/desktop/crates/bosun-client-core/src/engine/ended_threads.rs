@@ -193,6 +193,7 @@ fn drop_threads(
     let gone = &d.ended.deleted;
     d.state.threads.retain(|t| !gone.contains(&t.id));
     d.state.subtasks.retain(|t| !gone.contains(&t.thread_id));
+    d.state.incoming_tasks.retain(|t| !gone.contains(&t.thread_id));
     d.pending_records
         .retain(|(thread, _)| !gone.contains(thread));
     d.pending_outbound_meta

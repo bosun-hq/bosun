@@ -151,6 +151,18 @@ import type {
   CloneProjectInput,
   WaitingMessage,
 } from "./types.ts";
+import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, type MachineNameOf } from "./models/daemon-text.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  isIncomingTasksHeader,
+  readIncomingTask,
+  spawnTexts,
+  taskDecideCommand,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
@@ -483,6 +495,7 @@ function recordBodyToTimelineItem(
   const ts = typeof body.ts === "number" ? body.ts : Date.now();
   const runtimeLabel: RuntimeLabel = ctx?.runtimeLabel ?? "Claude Code";
   const projectPath = ctx?.projectPath || undefined;
+  const nameOf: MachineNameOf = id => ctx?.machinesMap?.get(id)?.name;
   switch (body.kind) {
     case "user_message":
       return {
@@ -587,7 +600,7 @@ function recordBodyToTimelineItem(
         cwd: approvalCwd(data),
         command: formatApprovalCommand(data, diffs),
         ...(isCompleteCommandApproval(data) ? { commandComplete: true as const } : {}),
-        reason: typeof data.reason === "string" ? data.reason : "",
+        reason: typeof data.reason === "string" ? daemonText(data.reason, nameOf) : "",
         state,
         ...(onceOnly ? { onceOnly: true } : {}),
         ...(diffs.length > 0 ? { diffs } : {}),
@@ -721,17 +734,17 @@ function recordBodyToTimelineItem(
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
         state: taskState,
         ...(phase ? { phase } : {}),
-        ...(currentAction ? { currentAction } : {}),
+        ...(currentAction ? { currentAction: daemonText(currentAction, nameOf) } : {}),
         ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
-        ...(errorDetail ? { errorDetail } : {}),
+        ...(errorDetail ? { errorDetail: daemonReason(errorDetail, nameOf) } : {}),
         ...(resultSummary ? { resultSummary } : {}),
         ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
         ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
         ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
-        summary: firstText(resultSummary, data.summary, data.text) ?? "",
+        summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
       };
@@ -815,8 +828,7 @@ function recordBodyToTimelineItem(
         kind: "notice",
         id: body.item,
         tone: body.kind === "error" ? "danger" : "info",
-        title: typeof data.title === "string" ? data.title : body.kind === "error" ? "运行异常" : "提示",
-        body: typeof data.body === "string" ? data.body : typeof data.message === "string" ? data.message : "",
+        ...noticeText(body.kind, data, nameOf),
         ts,
       };
     default:
@@ -900,6 +912,12 @@ export class WebLiveSession implements BosunDataSource {
   private lastDiscsAfter: string | null = null;
   private metaResumeSupported = false;
   private hlcClock: HlcClock | null = null;
+  /** The threads in which machines keep the tasks sent to them, with the newest record of each request. */
+  private readonly incomingRecords = new Map<ThreadId, Map<string, RecordBody>>();
+  /** The full texts of dispatched subtasks, by the machine that sent them and the attempt. */
+  private readonly spawnedTexts = new Map<string, string>();
+  /** Approval reasons that name a machine this session does not know yet. */
+  private readonly unnamedReasons: { threadId: ThreadId; itemId: string; raw: string }[] = [];
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
   private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
   private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
@@ -1188,6 +1206,7 @@ export class WebLiveSession implements BosunDataSource {
 
   threads(): ThreadSummary[] {
     return [...this.threadsMap.values()]
+      .filter(snap => !this.incomingRecords.has(snap.summary.id))
       .map(snap => snap.summary)
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
@@ -1197,11 +1216,39 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
-    return this.threadsMap.get(threadId);
+    return this.incomingRecords.has(threadId) ? undefined : this.threadsMap.get(threadId);
+  }
+
+  private readonly machineNameOf = (machineId: string): string | undefined => this.machinesMap.get(machineId)?.name;
+
+  incomingTasks(): IncomingTask[] {
+    const out: IncomingTask[] = [];
+    const machines = this.machines();
+    for (const [threadId, records] of this.incomingRecords) {
+      const location = this.threadsMap.get(threadId)?.summary.location;
+      if (!location || location.machineRemoved) continue;
+      for (const body of records.values()) {
+        const fullText = this.spawnedTexts.get(`${String(body.data.source)}:${String(body.data.attempt)}`);
+        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf, fullText });
+        if (task?.state === "pending") out.push(task);
+      }
+    }
+    return out.sort((a, b) => b.ts - a.ts);
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.state === "connected");
+    const body = this.incomingRecords.get(task.threadId)!.get(task.requestId)!;
+    // Not kept for a retry: the user decides about the request as it is now.
+    const { result } = await this.signDispatchAndAwaitAck(task.targetId, taskDecideCommand(body, decision, remember), undefined, {
+      persistOutbox: false,
+    });
+    return result.rememberSkipped === true ? { rememberSkipped: true } : {};
   }
 
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = [];
+    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
     for (const snap of this.threadsMap.values()) {
       if (snap.summary.location.machineRemoved) continue;
       for (const item of snap.items) {
@@ -1651,7 +1698,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(msg.id);
         if (refused) {
           clearTimeout(refused.timer);
-          refused.reject(new ProtocolError(code, `发送失败，中继未接收：${code}`));
+          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : `没有发出去，中继没有接收（${code}）。请重试。`));
         }
         await this.localStore.acknowledge(msg.id);
         return;
@@ -2157,7 +2204,7 @@ export class WebLiveSession implements BosunDataSource {
       for (const state of [
         this.threadsMap, this.threadHeads, this.threadStreams, this.threadRuns, this.threadLatestPos,
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
-        this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
+        this.incomingRecords, this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
         this.removedWriterReads, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
       ]) state.delete(id);
       for (const [key, material] of this.openedKeyMaterials) {
@@ -2298,8 +2345,12 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private renameMachineInThreads(machineId: MachineId, previous: string, next: string): void {
+    this.nameReasons();
     let changed = false;
     for (const [threadId, snap] of this.threadsMap) {
+      for (const item of snap.items) {
+        if (item.kind === "subtask" && item.machineId === machineId && item.machine === previous) item.machine = next;
+      }
       if (snap.summary.location.machineId !== machineId) continue;
       snap.summary.location.machineName = next;
       for (const item of snap.items) {
@@ -3237,7 +3288,7 @@ export class WebLiveSession implements BosunDataSource {
         waiter.reject(deliveryUnknown());
       } else {
         const reason = typeof body.reason === "string" && body.reason ? body.reason : "rejected";
-        waiter.reject(new ProtocolError(reason, `命令被拒绝：${reason}`));
+        waiter.reject(new ProtocolError(reason, rejectionText(reason)));
       }
     }
   }
@@ -3366,6 +3417,13 @@ export class WebLiveSession implements BosunDataSource {
     const threadId = snap.summary.id;
     this.recordPositionSeen(threadId, pos, body);
     snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
+    if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
+      const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
+      this.incomingRecords.set(threadId, records);
+      if (body.kind === "task_request" && this.admitItemPosition(threadId, body.item, pos, first)) records.set(body.item, body);
+    }
+    for (const { attempt, text } of spawnTexts(body)) this.spawnedTexts.set(`${writerId}:${attempt}`, text);
+    if (body.kind === "task_request") return;
     if (body.kind === "thread") {
       const shown = this.headerPositions.get(threadId);
       if (shown && compareReadPosition(pos, shown) < 0) return;
@@ -3469,6 +3527,27 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  private noteUnnamedReason(threadId: ThreadId, itemId: string, raw: unknown): void {
+    if (typeof raw !== "string") return;
+    let unnamed = false;
+    daemonText(raw, id => {
+      const name = this.machineNameOf(id);
+      unnamed ||= name === undefined;
+      return name;
+    });
+    if (unnamed) this.unnamedReasons.push({ threadId, itemId, raw });
+  }
+
+  /** Machines can arrive after the records that name them. */
+  private nameReasons(): void {
+    for (const { threadId, itemId, raw } of this.unnamedReasons.splice(0)) {
+      const item = this.threadsMap.get(threadId)?.items.find(i => i.id === itemId);
+      if (item?.kind !== "approval") continue;
+      item.reason = daemonText(raw, this.machineNameOf);
+      this.noteUnnamedReason(threadId, itemId, raw);
+    }
+  }
+
   private projectItem(
     snap: ThreadSnapshot,
     body: RecordBody,
@@ -3506,6 +3585,7 @@ export class WebLiveSession implements BosunDataSource {
         if (shown) this.placeItem(snap, shown);
         return;
       }
+      if (mapped.kind === "approval") this.noteUnnamedReason(threadId, mapped.id, body.data.reason);
       const runState = this.runStateOf(threadId);
       if (mapped.kind === "assistant") {
         if (body.status === "running") {
@@ -3829,7 +3909,7 @@ export class WebLiveSession implements BosunDataSource {
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
-      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+      throw new ProtocolError("offline", rejectionText("offline"));
     }
     const persistOutbox = options?.persistOutbox !== false;
     const id = randomCommandId();
@@ -3848,7 +3928,7 @@ export class WebLiveSession implements BosunDataSource {
           if (persistOutbox) void this.localStore.acknowledge(id);
           reject(persistOutbox
             ? deliveryUnknown()
-            : new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
+            : new ProtocolError("timeout", rejectionText("timeout")));
         }
       }, options?.ackTimeoutMs ?? this.commandAckTimeoutMs);
       const message = body.op === "send" && threadId && typeof body.text === "string"
@@ -3879,7 +3959,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(id);
       }
       if (persistOutbox) await this.localStore.acknowledge(id);
-      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+      throw new ProtocolError("offline", rejectionText("offline"));
     }
     try {
       const result = await ackPromise;

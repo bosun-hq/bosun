@@ -188,7 +188,8 @@ export function ThreadsTab({
                 const kindLabel =
                   item.kind === "approval" ? "审批" :
                   item.kind === "question" ? "提问" :
-                  item.kind === "plan" ? "计划" : "密钥";
+                  item.kind === "plan" ? "计划" :
+                  item.kind === "task_request" ? "接受任务" : "密钥";
                 return (
                   <button
                     key={item.id}
