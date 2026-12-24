@@ -109,7 +109,7 @@ export class Machine {
     return done.stdout.toString();
   }
   async projectId(): Promise<string> {
-    const listed = JSON.parse(Bun.spawnSync([RUST_BOSUND, "project", "list", "--json"], { env: this.env() }).stdout.toString());
+    const listed = JSON.parse(this.cli("project", "list", "--json"));
     return (listed.projects ?? listed)[0].id;
   }
   async send(thread: string, text: string, extra: Record<string, unknown> = {}) {
