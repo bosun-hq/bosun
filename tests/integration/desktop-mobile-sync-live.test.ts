@@ -177,6 +177,7 @@ interface ProbeHandle {
     deviceId: string;
     joinRequest: JoinRequest | null;
     webHostUrl: string;
+    webBootstrapUrl: string;
     shouldAutoConnect: boolean;
     offlineMachineCount: number;
     offlineThreadCount: number;
@@ -222,10 +223,17 @@ async function spawnDesktopProbe(args: string[]): Promise<ProbeHandle> {
   const readyLine = await readLine();
   const ready = JSON.parse(readyLine) as ProbeHandle["ready"];
 
-  // Extract the real per-launch bridge token from DesktopWebHost HTML (exact same path as WKWebView!).
-  const htmlResp = await fetch(`${ready.webHostUrl}/`);
+  // The bare origin must not hand the bridge token to an arbitrary local process...
+  const bareResp = await fetch(`${ready.webHostUrl}/`);
+  expect(bareResp.status).toBe(403);
+  expect(await bareResp.text()).not.toContain("__BOSUN_DESKTOP_BRIDGE__");
+
+  // ...only the single-use link the host mints for its own WebView does (exact same path as WKWebView!).
+  const htmlResp = await fetch(ready.webBootstrapUrl);
   expect(htmlResp.status).toBe(200);
+  expect(htmlResp.headers.get("set-cookie") ?? "").toContain("HttpOnly");
   const html = await htmlResp.text();
+  expect((await fetch(ready.webBootstrapUrl)).status).toBe(403);
   const match = /window\.__BOSUN_DESKTOP_BRIDGE__\s*=\s*(?:Object\.freeze\()?(\{[^)]+\})\)?;/.exec(html);
   if (!match?.[1]) {
     throw new Error(`Could not find injected __BOSUN_DESKTOP_BRIDGE__ in DesktopWebHost index.html`);

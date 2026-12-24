@@ -57,6 +57,7 @@ fn main() {
         "deviceId": id.device,
         "joinRequest": join_req,
         "webHostUrl": web_host.base_url(),
+        "webBootstrapUrl": web_host.mint_bootstrap_url(),
         "shouldAutoConnect": should_auto_connect,
         "offlineMachineCount": st.machines.len(),
         "offlineThreadCount": st.threads.len(),

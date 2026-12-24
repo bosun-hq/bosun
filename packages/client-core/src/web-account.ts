@@ -354,6 +354,29 @@ export interface WebAccountClientOptions {
   openSocket?: (url: string) => WebSocket;
 }
 
+export type OAuthProvider = "github" | "google";
+
+/** Mirrors the server's `NATIVE_OAUTH_TTL_MS`: an unfinished attempt is dropped after three minutes. */
+export const OAUTH_ATTEMPT_TTL_MS = 180_000;
+
+export interface OAuthAttempt {
+  provider: OAuthProvider;
+  /** Base64url of 32 random bytes. Keep in memory only; never put it in a URL or storage. */
+  pollSecret: string;
+  startUrl: string;
+  expiresAtMs: number;
+}
+
+export type OAuthPollResult = { status: "pending" } | { status: "ok"; email?: string };
+
+const OAUTH_STATE_DOMAIN = new TextEncoder().encode("bosun/oauth-state/v1");
+
+/** `state = b64u(sha256("bosun/oauth-state/v1" || pollSecret))`, matching `apps/api` exactly. */
+export function oauthStateFromPollSecret(pollSecret: Uint8Array): string {
+  if (pollSecret.length !== 32) throw new ProtocolError("invalid", "OAuth poll secret must be 32 bytes");
+  return b64u(sha256(OAUTH_STATE_DOMAIN, pollSecret));
+}
+
 /**
  * Browser-native Account & Enrollment client using standard `fetch` (`credentials: "include"`)
  * and `WebSocket` for Email OTP, OAuth/Passkey links, first-device enrollment, secondary
@@ -435,6 +458,67 @@ export class WebAccountClient {
 
   oauthStartUrl(provider: "github" | "google", state: string): string {
     return `${this.httpOrigin}/v0/auth/oauth/start?provider=${encodeURIComponent(provider)}&state=${encodeURIComponent(state)}`;
+  }
+
+  /**
+   * Prepares one browser OAuth sign-in attempt. The random `pollSecret` stays in this tab's memory;
+   * only its hash (`state`) goes into the authorization URL, so a page that sees the URL cannot
+   * collect the session. Open `startUrl` in a new tab, then call `pollOAuthSignIn(pollSecret)`.
+   */
+  createOAuthAttempt(provider: OAuthProvider, now: number = Date.now()): OAuthAttempt {
+    const secret = crypto.getRandomValues(new Uint8Array(32));
+    try {
+      const state = oauthStateFromPollSecret(secret);
+      return {
+        provider,
+        pollSecret: b64u(secret),
+        startUrl: this.oauthStartUrl(provider, state),
+        expiresAtMs: now + OAUTH_ATTEMPT_TTL_MS,
+      };
+    } finally {
+      secret.fill(0);
+    }
+  }
+
+  /**
+   * Polls `POST /v0/auth/oauth/poll` once. `pending` means the person has not finished in the
+   * provider tab yet. `ok` means the server has set the session cookie on this response; the
+   * attempt is consumed and must not be polled again. Server-side failures throw `AccountHttpError`
+   * (`oauth_failed`, `account_disabled`, `expired`, 429).
+   */
+  async pollOAuthSignIn(pollSecret: string, signal?: AbortSignal): Promise<OAuthPollResult> {
+    const response = await this.fetchImpl(`${this.httpOrigin}/v0/auth/oauth/poll`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pollSecret }),
+      ...(signal ? { signal } : {}),
+    });
+    if (response.status === 202) return { status: "pending" };
+    if (!response.ok) {
+      let code = "";
+      try {
+        const err = (await response.json()) as { error?: unknown; code?: unknown };
+        code = typeof err.error === "string" ? err.error : typeof err.code === "string" ? err.code : "";
+      } catch {
+        // Ignore non-JSON error responses.
+      }
+      const retryAfterSeconds = parseRetryAfterHeader(response.headers?.get?.("Retry-After") ?? null);
+      throw new AccountHttpError(
+        response.status === 429 ? "rate_limit" : "http_error",
+        code || `请求失败 (${response.status})`,
+        response.status,
+        retryAfterSeconds,
+      );
+    }
+    let email: string | undefined;
+    try {
+      const data = (await response.json()) as { user?: { email?: unknown } } | null;
+      if (typeof data?.user?.email === "string" && data.user.email.trim()) email = data.user.email.trim();
+    } catch {
+      // The session cookie is what matters; the body is informational.
+    }
+    return { status: "ok", ...(email ? { email } : {}) };
   }
 
   passkeySignInUrl(): string {

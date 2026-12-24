@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use bosun_crypto::{b64u, sha256_parts};
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +11,75 @@ use thiserror::Error;
 use url::Url;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+/// One encrypted attachment upload may take minutes on a slow link (TypeScript uses the same bound).
+const BLOB_TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Lifetime of one native OAuth attempt; mirrors `NATIVE_OAUTH_TTL_MS` in `apps/api/src/accounts.ts`.
+pub const NATIVE_OAUTH_TTL_MS: u64 = 180_000;
+
+/// Domain separator hashed in front of the poll secret (`oauthStateFromPollSecret` on the server).
+const OAUTH_STATE_DOMAIN: &[u8] = b"bosun/oauth-state/v1";
+
+/// Derives the public OAuth `state` from the 32 raw poll-secret bytes:
+/// `b64url(sha256("bosun/oauth-state/v1" || secret))`. Only the state travels through the browser;
+/// the secret is sent solely in the body of `POST /v0/auth/oauth/poll`.
+pub fn oauth_state_from_poll_secret(secret: &[u8; 32]) -> String {
+    b64u(&sha256_parts(&[OAUTH_STATE_DOMAIN, secret]))
+}
+
+/// Social sign-in providers accepted by `GET /v0/auth/oauth/start`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OAuthProvider {
+    Github,
+    Google,
+}
+
+impl OAuthProvider {
+    /// Parses the exact wire name (`"github"` / `"google"`); anything else is rejected.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "github" => Some(Self::Github),
+            "google" => Some(Self::Google),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Github => "github",
+            Self::Google => "google",
+        }
+    }
+}
+
+/// One answer of `POST /v0/auth/oauth/poll`.
+pub enum OAuthPollOutcome {
+    /// `202`: the user has not finished authorizing in the browser yet.
+    Pending,
+    /// `200`: authorization finished; the single-use entry was consumed and a session cookie issued.
+    SignedIn(AccountSession),
+}
+
+impl std::fmt::Debug for OAuthPollOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Pending => f.write_str("Pending"),
+            Self::SignedIn(session) => f
+                .debug_struct("SignedIn")
+                .field("user_id", &session.user_id)
+                .field("email", &session.email)
+                .field("session_cookie", &"<redacted>")
+                .finish(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct OAuthPollBody<'a> {
+    #[serde(rename = "pollSecret")]
+    poll_secret: &'a str,
+}
 
 #[derive(Debug, Error)]
 pub enum AccountHttpError {
@@ -216,6 +286,91 @@ impl AccountHttpClient {
         parse_json_response(resp).await
     }
 
+    /// `GET /v0/auth/providers`, read the way the web client's `fetchProviders` reads it: email
+    /// sign-in counts as enabled unless the server says `false`, social providers only on `true`.
+    pub async fn fetch_sign_in_providers(&self) -> Result<AuthProviders, AccountHttpError> {
+        let url = self.endpoint("/v0/auth/providers")?;
+        let resp = self
+            .http
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        let body: Value = parse_json_response(resp).await?;
+        if !body.is_object() {
+            return Err(AccountHttpError::InvalidJson(
+                "Auth providers response is not an object".into(),
+            ));
+        }
+        let flag = |name: &str| body.get(name).and_then(Value::as_bool);
+        Ok(AuthProviders {
+            email: flag("email") != Some(false),
+            github: flag("github") == Some(true),
+            google: flag("google") == Some(true),
+            passkey: flag("passkey") == Some(true),
+        })
+    }
+
+    /// Browser entry point of the native OAuth flow: `GET /v0/auth/oauth/start?provider=..&state=..`.
+    pub fn oauth_start_url(
+        &self,
+        provider: OAuthProvider,
+        state: &str,
+    ) -> Result<Url, AccountHttpError> {
+        let mut url = self.endpoint("/v0/auth/oauth/start")?;
+        url.query_pairs_mut()
+            .append_pair("provider", provider.as_str())
+            .append_pair("state", state);
+        Ok(url)
+    }
+
+    /// `POST /v0/auth/oauth/poll` with `{ pollSecret }`. The route only answers requests carrying an
+    /// allowlisted `Origin`, so this sends the account service's own origin like every other POST here.
+    pub async fn poll_oauth_sign_in(
+        &self,
+        poll_secret: &str,
+    ) -> Result<OAuthPollOutcome, AccountHttpError> {
+        let url = self.endpoint("/v0/auth/oauth/poll")?;
+        let body = serde_json::to_vec(&OAuthPollBody { poll_secret })
+            .map_err(|e| AccountHttpError::InvalidJson(e.to_string()))?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .body(body)
+            .send()
+            .await?;
+        if resp.status().as_u16() == 202 {
+            return Ok(OAuthPollOutcome::Pending);
+        }
+        let session_cookie = extract_session_cookie(resp.headers());
+        let body: Value = parse_json_response(resp).await?;
+        if body.get("status").and_then(Value::as_str) != Some("ok") {
+            return Err(AccountHttpError::InvalidJson(
+                "Unexpected OAuth poll response".into(),
+            ));
+        }
+        let field = |pointer: &str| {
+            body.pointer(pointer)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        let user_id = field("/user/id")
+            .ok_or_else(|| AccountHttpError::InvalidJson("Missing user id".into()))?;
+        let email = field("/user/email")
+            .ok_or_else(|| AccountHttpError::InvalidJson("Missing user email".into()))?;
+        let session_cookie = session_cookie.ok_or(AccountHttpError::MissingSessionCookie)?;
+        Ok(OAuthPollOutcome::SignedIn(AccountSession {
+            user_id,
+            email,
+            session_cookie,
+        }))
+    }
+
     /// `POST /api/auth/email-otp/send-verification-otp`
     pub async fn send_email_otp(&self, email: &str) -> Result<(), AccountHttpError> {
         let url = self.endpoint("/api/auth/email-otp/send-verification-otp")?;
@@ -382,6 +537,54 @@ impl AccountHttpClient {
     }
 
     /// `POST /api/auth/sign-out`
+    /// Origin (`scheme://host[:port]`) this client talks to.
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+
+    /// Uploads one sealed (already encrypted) blob to the URL a `blob_put_ticket` reply named.
+    ///
+    /// The URL must be `{origin}/v0/blobs/{blob}` on this client's own origin with no query: the
+    /// ticket is a bearer credential and is never sent anywhere else. Redirects are not followed.
+    /// Returns once the service answers `201`.
+    pub async fn put_blob(
+        &self,
+        url: &str,
+        blob: &str,
+        ticket: &str,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), AccountHttpError> {
+        let parsed = Url::parse(url).map_err(|e| AccountHttpError::InvalidUrl(e.to_string()))?;
+        if parsed.origin().ascii_serialization() != self.origin
+            || parsed.path() != format!("/v0/blobs/{blob}")
+            || parsed.query().is_some()
+            || parsed.fragment().is_some()
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+        {
+            return Err(AccountHttpError::InvalidUrl(
+                "blob upload URL is not on the account service".into(),
+            ));
+        }
+        let resp = self
+            .http
+            .put(parsed)
+            .timeout(BLOB_TRANSFER_TIMEOUT)
+            .header(header::AUTHORIZATION, format!("Bosun-Ticket {ticket}"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .body(ciphertext)
+            .send()
+            .await?;
+        let status = resp.status().as_u16();
+        if status != 201 {
+            return Err(AccountHttpError::HttpStatus {
+                status,
+                message: "blob upload was not accepted".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub async fn sign_out(&self, session_cookie: &str) -> Result<(), AccountHttpError> {
         let url = self.endpoint("/api/auth/sign-out")?;
         let resp = self

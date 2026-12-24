@@ -6,7 +6,7 @@ import {
   type RuntimeQuotaWindow,
   type RuntimeSummary,
 } from "@bosun/identity";
-import { ProtocolError } from "@bosun/protocol";
+import { b64u, ProtocolError } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -355,6 +355,65 @@ export interface BridgeSnapshotPayload {
   threadDetails: Record<string, RustThreadDetail>;
   artifactPreviews?: Record<string, string>;
   buildInfo?: { client?: string; webDistDir?: string };
+}
+
+/** Largest single attachment the Rust core will seal (`MAX_BLOB_PLAINTEXT_BYTES`). */
+const MAX_BRIDGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+/** All attachments of one message must fit the loopback host's request limit once base64url-encoded. */
+const MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+
+interface BridgeAttachmentPayload {
+  id: string;
+  name: string;
+  mime: string;
+  bytes: number;
+  /** File content, base64url without padding. The Rust core encrypts it before it leaves the Mac. */
+  data?: string;
+}
+
+/**
+ * Hands each attachment's content to the Rust core over the loopback bridge. The core seals it
+ * (BSB0), uploads the ciphertext and puts only the reference into the signed command; without the
+ * content it refuses the message, so a file can no longer be dropped while the UI says "sent".
+ */
+async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
+  const out: BridgeAttachmentPayload[] = [];
+  let total = 0;
+  for (const att of attachments ?? []) {
+    let bytes: Uint8Array | null = null;
+    if (att.blob) bytes = new Uint8Array(await att.blob.arrayBuffer());
+    else if (typeof att.textContent === "string") bytes = new TextEncoder().encode(att.textContent);
+    if (!bytes) {
+      out.push({ id: att.id, name: att.name, mime: att.mime, bytes: att.bytes });
+      continue;
+    }
+    total += bytes.byteLength;
+    if (bytes.byteLength > MAX_BRIDGE_ATTACHMENT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
+      throw new ProtocolError("too_large", `附件超过 64 MB，无法发送：${att.name}`);
+    }
+    out.push({ id: att.id, name: att.name, mime: att.mime, bytes: bytes.byteLength, data: b64u(bytes) });
+  }
+  return out;
+}
+
+const ATTACHMENT_ERROR_TEXT: Record<string, string> = {
+  missing_bytes: "附件内容没有送达，请重新添加后再发送。",
+  too_large: "附件超过 64 MB，无法发送。",
+  too_many: "一条消息最多带 16 个附件。",
+  storage_unavailable: "这个服务器没有配置附件存储，无法发送附件。",
+  quota: "这个账号的附件存储已满，无法上传。",
+  offline: "发送附件需要连接到中继服务器，请联网后重试。",
+  timeout: "附件上传超时，请重试。",
+  transfer: "附件上传失败，请检查网络后重试。",
+  rejected: "服务器拒绝了这次附件上传，请重试。",
+};
+
+/** The Rust core reports `Attachment upload failed (<code>): …`; show the person a plain sentence. */
+function localizeAttachmentError(err: unknown): unknown {
+  const raw = err instanceof Error ? err.message : "";
+  const code = /Attachment upload failed \(([a-z_]+)\)/.exec(raw)?.[1];
+  if (!code) return err;
+  return new ProtocolError(code === "too_large" ? "too_large" : "internal", ATTACHMENT_ERROR_TEXT[code] ?? "附件上传失败，请重试。");
 }
 
 function validBridgeTimestamp(value: unknown): number | undefined {
@@ -1681,12 +1740,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.dispatchAction({
-      kind: "sendMessage",
-      threadId,
-      text,
-      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
-    });
+    const payload = await bridgeAttachmentPayload(attachments);
+    try {
+      await this.dispatchAction({ kind: "sendMessage", threadId, text, attachments: payload });
+    } catch (err) {
+      throw localizeAttachmentError(err);
+    }
   }
 
   async steer(threadId: ThreadId, text: string): Promise<void> {
@@ -1694,12 +1753,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.dispatchAction({
-      kind: "queueMessage",
-      threadId,
-      text,
-      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
-    });
+    const payload = await bridgeAttachmentPayload(attachments);
+    try {
+      await this.dispatchAction({ kind: "queueMessage", threadId, text, attachments: payload });
+    } catch (err) {
+      throw localizeAttachmentError(err);
+    }
   }
 
   async editQueued(_threadId: ThreadId, _queuedId: string, _text: string): Promise<void> {
@@ -1908,6 +1967,63 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       accountId: String(outcome.accountId ?? this.accountId ?? ""),
       email: String(outcome.email ?? this.email ?? email.trim()),
     };
+  }
+
+  /** Which sign-in methods the account service at `serviceUrl` has enabled (asked by the Rust core). */
+  async desktopAuthProviders(serviceUrl: string): Promise<{ email: boolean; github: boolean; google: boolean }> {
+    try {
+      const outcome = await this.dispatchAction({ kind: "authProviders", serviceUrl });
+      return {
+        email: outcome.email !== false,
+        github: outcome.github === true,
+        google: outcome.google === true,
+      };
+    } catch {
+      return { email: true, github: false, google: false };
+    }
+  }
+
+  /**
+   * Starts a GitHub / Google sign-in: the Rust core creates the poll secret (it never reaches this
+   * page), opens the system browser on the provider's authorization page and remembers the attempt.
+   */
+  async startDesktopOAuth(serviceUrl: string, provider: "github" | "google"): Promise<{ expiresAtMs: number }> {
+    const outcome = await this.dispatchAction({ kind: "startOAuthSignIn", serviceUrl, provider });
+    const expiresAtMs = validBridgeTimestamp(outcome.expiresAtMs);
+    return { expiresAtMs: expiresAtMs ?? Date.now() + 180_000 };
+  }
+
+  /** One poll of the pending attempt. Resolves `pending` until the person finishes in the browser. */
+  async pollDesktopOAuth(): Promise<{ kind: "pending" } | DesktopSignInOutcome> {
+    const outcome = await this.dispatchAction({ kind: "pollOAuthSignIn" });
+    if (outcome.kind === "oauthPending") return { kind: "pending" };
+    if (outcome.kind === "enrollmentRequired") {
+      return {
+        kind: "enrollmentRequired",
+        accountId: String(outcome.accountId ?? ""),
+        email: String(outcome.email ?? ""),
+        sponsorOnline: outcome.sponsorOnline === true,
+        sponsorReachable: outcome.sponsorReachable === true,
+        pairV1: outcome.pairV1 === true,
+        hasPassphraseVault: outcome.hasPassphraseVault === true,
+      };
+    }
+    if (outcome.kind === "signedIn") {
+      return {
+        kind: "signedIn",
+        accountId: String(outcome.accountId ?? this.accountId ?? ""),
+        email: String(outcome.email ?? this.email ?? ""),
+      };
+    }
+    throw new ProtocolError("internal", "Desktop bridge returned an unexpected sign-in result");
+  }
+
+  async reopenDesktopOAuth(): Promise<void> {
+    await this.dispatchAction({ kind: "reopenOAuthSignIn" });
+  }
+
+  async cancelDesktopOAuth(): Promise<void> {
+    await this.dispatchAction({ kind: "cancelOAuthSignIn" });
   }
 
   async recoverDesktopAccountWithCode(

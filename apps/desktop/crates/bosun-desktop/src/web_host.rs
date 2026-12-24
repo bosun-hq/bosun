@@ -34,6 +34,77 @@ use crate::runtime_bridge::RuntimeBridge;
 
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// A token-authenticated `POST /api/desktop/action` may carry attachment content (base64url of at
+/// most 64 MiB of plaintext per message plus the JSON around it). Requests without the launch
+/// token keep the small limit, so an unauthenticated local process cannot make the host buffer this.
+const MAX_ACTION_BODY_BYTES: usize = 96 * 1024 * 1024;
+
+/// One-time page-open links live under this path: `GET /__bosun/open/<secret>`.
+const BOOTSTRAP_PATH_PREFIX: &str = "/__bosun/open/";
+/// Cookie that marks the app's own WebView once it has opened a one-time link.
+const SESSION_COOKIE: &str = "bosun_desktop_session";
+/// Unused one-time links kept at once (initial load, an explicit re-attach, `--print-web-url`).
+const MAX_PENDING_BOOTSTRAPS: usize = 4;
+
+/// Who may receive the HTML entry that carries the bridge token.
+///
+/// The token used to be written into `index.html`, which any local process could fetch. Now the
+/// entry is only served to (a) whoever presents an unused one-time secret, which exists only in
+/// this process and in the URL it hands to its own WebView, and (b) requests carrying the session
+/// cookie that the one-time link sets. Static assets hold no secrets and stay public.
+struct PageAccess {
+    session: Zeroizing<String>,
+    bootstraps: std::sync::Mutex<Vec<Zeroizing<String>>>,
+}
+
+impl PageAccess {
+    fn new() -> Self {
+        Self {
+            session: Zeroizing::new(bosun_crypto::b64u(&bosun_crypto::random_bytes::<32>())),
+            bootstraps: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn mint_bootstrap(&self) -> Zeroizing<String> {
+        let secret = Zeroizing::new(bosun_crypto::b64u(&bosun_crypto::random_bytes::<32>()));
+        let mut pending = self.bootstraps.lock().unwrap_or_else(|e| e.into_inner());
+        if pending.len() >= MAX_PENDING_BOOTSTRAPS {
+            pending.remove(0);
+        }
+        pending.push(secret.clone());
+        secret
+    }
+
+    /// Consumes `candidate` if it is an unused one-time secret. Every pending secret is compared
+    /// in constant time so the answer does not reveal how close a guess was.
+    fn redeem_bootstrap(&self, candidate: &str) -> bool {
+        let mut pending = self.bootstraps.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found = None;
+        for (index, secret) in pending.iter().enumerate() {
+            if constant_time_eq(secret.as_bytes(), candidate.as_bytes()) {
+                found = Some(index);
+            }
+        }
+        match found {
+            Some(index) => {
+                pending.remove(index);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn has_session_cookie(&self, req: &ParsedRequest) -> bool {
+        req.headers.get("cookie").is_some_and(|raw| {
+            raw.split(';').any(|pair| {
+                pair.trim()
+                    .strip_prefix(SESSION_COOKIE)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .is_some_and(|value| constant_time_eq(value.as_bytes(), self.session.as_bytes()))
+            })
+        })
+    }
+}
 
 /// Resolves the built shared Web UI directory (`apps/web/dist`) with strict release-build trust boundaries.
 ///
@@ -114,6 +185,7 @@ pub struct DesktopWebHost {
     addr: SocketAddr,
     #[cfg_attr(not(test), allow(dead_code))]
     token: Arc<Zeroizing<String>>,
+    page_access: Arc<PageAccess>,
     web_dist: PathBuf,
     _shutdown: Arc<std::sync::Mutex<Option<oneshot::Sender<()>>>>,
 }
@@ -132,6 +204,7 @@ impl DesktopWebHost {
         let token = Arc::new(Zeroizing::new(bosun_crypto::b64u(
             &bosun_crypto::random_bytes::<32>(),
         )));
+        let page_access = Arc::new(PageAccess::new());
         let engine = bridge.engine().clone();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
 
@@ -141,6 +214,7 @@ impl DesktopWebHost {
             let ctx = Arc::new(HostContext {
                 addr: local_addr,
                 token: Arc::clone(&token),
+                page_access: Arc::clone(&page_access),
                 web_dist: canonical_dist.clone(),
                 engine,
             });
@@ -151,6 +225,7 @@ impl DesktopWebHost {
         Ok(Self {
             addr,
             token,
+            page_access,
             web_dist: canonical_dist,
             _shutdown: Arc::new(std::sync::Mutex::new(Some(shutdown_tx))),
         })
@@ -162,6 +237,17 @@ impl DesktopWebHost {
 
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.addr.port())
+    }
+
+    /// A fresh single-use URL that opens the Web UI. Load it in the app's own WebView (or, for
+    /// QA, one browser): the first request consumes it, receives the page with the bridge and a
+    /// session cookie for reloads. Fetching `base_url()` without that cookie gets no bridge.
+    pub fn mint_bootstrap_url(&self) -> String {
+        format!(
+            "{}{BOOTSTRAP_PATH_PREFIX}{}",
+            self.base_url(),
+            self.page_access.mint_bootstrap().as_str()
+        )
     }
 
     pub fn web_dist(&self) -> &Path {
@@ -189,6 +275,7 @@ impl Drop for DesktopWebHost {
 struct HostContext {
     addr: SocketAddr,
     token: Arc<Zeroizing<String>>,
+    page_access: Arc<PageAccess>,
     web_dist: PathBuf,
     engine: ClientEngine,
 }
@@ -226,7 +313,10 @@ struct ParsedRequest {
     body: Vec<u8>,
 }
 
-async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedRequest>, &'static str> {
+async fn read_http_request(
+    stream: &mut TcpStream,
+    token: &str,
+) -> Result<Option<ParsedRequest>, &'static str> {
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 4096];
 
@@ -262,7 +352,17 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<ParsedReques
         .get("content-length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-    if content_len > MAX_BODY_BYTES {
+    let authenticated_action = method == "POST"
+        && target == "/api/desktop/action"
+        && headers
+            .get("x-bosun-desktop-token")
+            .is_some_and(|provided| constant_time_eq(provided.as_bytes(), token.as_bytes()));
+    let body_limit = if authenticated_action {
+        MAX_ACTION_BODY_BYTES
+    } else {
+        MAX_BODY_BYTES
+    };
+    if content_len > body_limit {
         return Err("body too large");
     }
 
@@ -334,7 +434,7 @@ fn validate_token(req: &ParsedRequest, ctx: &HostContext) -> bool {
 }
 
 async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Result<(), std::io::Error> {
-    let req = match read_http_request(&mut stream).await {
+    let req = match read_http_request(&mut stream, &ctx.token).await {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
         Err(msg) => {
@@ -402,7 +502,107 @@ async fn handle_connection(mut stream: TcpStream, ctx: Arc<HostContext>) -> Resu
         return Ok(());
     }
 
-    serve_static_asset(&mut stream, &path, req.method == "HEAD", &ctx).await
+    if let Some(candidate) = path.strip_prefix(BOOTSTRAP_PATH_PREFIX) {
+        if req.method != "GET" || !ctx.page_access.redeem_bootstrap(candidate) {
+            return write_page_access_denied(&mut stream).await;
+        }
+        return serve_html_entry(&mut stream, false, &ctx, true).await;
+    }
+
+    let page_allowed = ctx.page_access.has_session_cookie(&req);
+    serve_static_asset(&mut stream, &path, req.method == "HEAD", &ctx, page_allowed).await
+}
+
+/// Answer for an HTML entry request that is neither a valid one-time link nor from the app's own
+/// WebView. It carries no bridge, no token and no hint about why it was refused.
+async fn write_page_access_denied(stream: &mut TcpStream) -> Result<(), std::io::Error> {
+    let body = "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><title>Bosun</title></head><body><p>这个页面只能在 Bosun 桌面应用里打开。请回到 Bosun，或重新启动它。</p></body></html>";
+    let header = format!(
+        "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    stream.write_all(body.as_bytes()).await?;
+    stream.flush().await
+}
+
+/// Serves `index.html` with the bridge injected. `opening` is the answer to a one-time link: it
+/// also sets the session cookie and rewrites the address bar to `/` before the app boots, so the
+/// spent secret is not left in the URL and a reload goes through the cookie.
+async fn serve_html_entry(
+    stream: &mut TcpStream,
+    head_only: bool,
+    ctx: &HostContext,
+    opening: bool,
+) -> Result<(), std::io::Error> {
+    let Ok(canonical) = std::fs::canonicalize(ctx.web_dist.join("index.html")) else {
+        write_json_response(stream, 404, "Not Found", &json!({ "error": "asset not found" })).await?;
+        return Ok(());
+    };
+    if !canonical.starts_with(&ctx.web_dist) {
+        write_json_response(
+            stream,
+            403,
+            "Forbidden",
+            &json!({ "error": "asset escapes web-dist root" }),
+        )
+        .await?;
+        return Ok(());
+    }
+    let bytes = match std::fs::read(&canonical) {
+        Ok(b) => b,
+        Err(_) => {
+            write_json_response(stream, 404, "Not Found", &json!({ "error": "unreadable asset" })).await?;
+            return Ok(());
+        }
+    };
+    let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<16>());
+    let bridge_json = serde_json::to_string(&json!({
+        "baseUrl": expected_origin(ctx.addr),
+        "token": ctx.token.as_str(),
+        "client": "bosun-desktop",
+        "artifactExternalBrowser": true,
+    }))
+    .unwrap_or_else(|_| "{}".to_owned());
+    let tidy_url = if opening {
+        "try{history.replaceState(null,\"\",\"/\")}catch(e){}"
+    } else {
+        ""
+    };
+    let inject = format!(
+        "<script nonce=\"{nonce}\">{tidy_url}window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});</script>"
+    );
+    let html = String::from_utf8_lossy(&bytes);
+    // An inline classic script in <head> runs before the app's deferred module scripts, so the
+    // router never sees the one-time path.
+    let patched = if let Some(idx) = html.find("</head>") {
+        format!("{}{inject}{}", &html[..idx], &html[idx..])
+    } else {
+        format!("{inject}{html}")
+    };
+    let body = patched.into_bytes();
+    let csp = format!(
+        "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+    );
+    let set_cookie = if opening {
+        // Session cookie (no Max-Age): WebKit keeps it in memory for this run and does not write
+        // it to the on-disk cookie store, and the value changes on every launch.
+        format!(
+            "Set-Cookie: {SESSION_COOKIE}={}; Path=/; HttpOnly; SameSite=Strict\r\n",
+            ctx.page_access.session.as_str()
+        )
+    } else {
+        String::new()
+    };
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{set_cookie}Content-Security-Policy: {csp}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(header.as_bytes()).await?;
+    if !head_only {
+        stream.write_all(&body).await?;
+    }
+    stream.flush().await
 }
 
 fn build_bridge_snapshot(ctx: &HostContext) -> Value {
@@ -641,6 +841,22 @@ enum DesktopBridgeAction {
         email: String,
         otp: String,
     },
+    AuthProviders {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+    },
+    #[serde(rename = "startOAuthSignIn")]
+    StartOAuthSignIn {
+        #[serde(rename = "serviceUrl")]
+        service_url: String,
+        provider: String,
+    },
+    #[serde(rename = "pollOAuthSignIn")]
+    PollOAuthSignIn,
+    #[serde(rename = "reopenOAuthSignIn")]
+    ReopenOAuthSignIn,
+    #[serde(rename = "cancelOAuthSignIn")]
+    CancelOAuthSignIn,
     RecoverAccountWithCode {
         #[serde(rename = "serviceUrl")]
         service_url: String,
@@ -738,24 +954,59 @@ struct BridgeAttachment {
     name: String,
     mime: String,
     bytes: usize,
+    /// The file content, base64url without padding. Absent for metadata-only entries, which the
+    /// engine refuses in Live mode instead of sending a message without its file.
+    #[serde(default)]
+    data: Option<String>,
 }
 
 const fn default_true() -> bool {
     true
 }
 
-fn to_pending_attachments(items: Vec<BridgeAttachment>) -> Vec<PendingAttachment> {
+fn to_pending_attachments(items: Vec<BridgeAttachment>) -> Result<Vec<PendingAttachment>, String> {
     items
         .into_iter()
-        .map(|a| PendingAttachment {
-            id: a.id,
-            filename: a.name,
-            mime_type: a.mime,
-            byte_len: a.bytes,
-            preview: None,
-            bytes: None,
+        .map(|a| {
+            let bytes = match a.data {
+                Some(encoded) => {
+                    let decoded = bosun_crypto::from_b64u(&encoded)
+                        .map_err(|_| format!("attachment '{}' is not valid base64url", a.name))?;
+                    if decoded.len() != a.bytes {
+                        return Err(format!(
+                            "attachment '{}' declares {} bytes but carries {}",
+                            a.name,
+                            a.bytes,
+                            decoded.len()
+                        ));
+                    }
+                    Some(decoded)
+                }
+                None => None,
+            };
+            Ok(PendingAttachment {
+                id: a.id,
+                filename: a.name,
+                mime_type: a.mime,
+                byte_len: a.bytes,
+                preview: None,
+                bytes,
+            })
         })
         .collect()
+}
+
+async fn write_invalid_attachment(
+    stream: &mut TcpStream,
+    reason: &str,
+) -> Result<(), std::io::Error> {
+    write_json_response(
+        stream,
+        400,
+        "Bad Request",
+        &json!({ "ok": false, "error": format!("invalid attachment: {reason}") }),
+    )
+    .await
 }
 
 fn try_parse_runtime_id(raw: &str) -> Option<RuntimeId> {
@@ -767,8 +1018,17 @@ fn try_parse_runtime_id(raw: &str) -> Option<RuntimeId> {
     }
 }
 
-fn parse_runtime_id(raw: &str) -> RuntimeId {
-    try_parse_runtime_id(raw).unwrap_or(RuntimeId::Claude)
+async fn write_unsupported_runtime(
+    stream: &mut TcpStream,
+    raw: &str,
+) -> Result<(), std::io::Error> {
+    write_json_response(
+        stream,
+        400,
+        "Bad Request",
+        &json!({ "ok": false, "error": format!("unsupported runtimeId: {raw}") }),
+    )
+    .await
 }
 
 fn parse_workspace_mode(raw: &str) -> WorkspaceMode {
@@ -825,10 +1085,13 @@ async fn handle_bridge_action(
             thread_id,
             text,
             attachments,
-        } => ClientAction::SendMessage {
-            thread_id,
-            text,
-            attachments: to_pending_attachments(attachments),
+        } => match to_pending_attachments(attachments) {
+            Ok(attachments) => ClientAction::SendMessage {
+                thread_id,
+                text,
+                attachments,
+            },
+            Err(reason) => return write_invalid_attachment(stream, &reason).await,
         },
         DesktopBridgeAction::Steer { thread_id, text } => {
             ClientAction::SteerMessage { thread_id, text }
@@ -837,10 +1100,13 @@ async fn handle_bridge_action(
             thread_id,
             text,
             attachments,
-        } => ClientAction::QueueMessage {
-            thread_id,
-            text,
-            attachments: to_pending_attachments(attachments),
+        } => match to_pending_attachments(attachments) {
+            Ok(attachments) => ClientAction::QueueMessage {
+                thread_id,
+                text,
+                attachments,
+            },
+            Err(reason) => return write_invalid_attachment(stream, &reason).await,
         },
         DesktopBridgeAction::RemoveQueued {
             thread_id,
@@ -855,10 +1121,21 @@ async fn handle_bridge_action(
             request_id,
             decision,
         } => {
+            // Fail closed: an unrecognised decision must never be coerced into an approval.
             let parsed_dec = match decision.as_str() {
+                "approve_once" | "allow_once" => ApprovalDecision::AllowOnce,
                 "approve_session" | "allow_for_session" => ApprovalDecision::AllowForSession,
                 "decline" | "deny" => ApprovalDecision::Deny,
-                _ => ApprovalDecision::AllowOnce,
+                other => {
+                    write_json_response(
+                        stream,
+                        400,
+                        "Bad Request",
+                        &json!({ "ok": false, "error": format!("unsupported approval decision: {other}") }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
             };
             ClientAction::DecideApproval {
                 thread_id,
@@ -939,7 +1216,10 @@ async fn handle_bridge_action(
             permission_mode,
             text,
         } => {
-            let rt = parse_runtime_id(&runtime_id);
+            let Some(rt) = try_parse_runtime_id(&runtime_id) else {
+                write_unsupported_runtime(stream, &runtime_id).await?;
+                return Ok(());
+            };
             let effective_mode = if rt == RuntimeId::Agy {
                 PermissionMode::ApprovalRequired
             } else {
@@ -996,11 +1276,17 @@ async fn handle_bridge_action(
             machine_id,
             runtime_id,
             enabled,
-        } => ClientAction::SetRuntimeEnabled {
-            machine_id,
-            runtime: parse_runtime_id(&runtime_id),
-            enabled,
-        },
+        } => {
+            let Some(runtime) = try_parse_runtime_id(&runtime_id) else {
+                write_unsupported_runtime(stream, &runtime_id).await?;
+                return Ok(());
+            };
+            ClientAction::SetRuntimeEnabled {
+                machine_id,
+                runtime,
+                enabled,
+            }
+        }
         DesktopBridgeAction::SetThemeMode { mode } => {
             let parsed_mode = match mode.as_str() {
                 "dark" => ThemeMode::Dark,
@@ -1030,6 +1316,19 @@ async fn handle_bridge_action(
             email,
             otp,
         },
+        DesktopBridgeAction::AuthProviders { service_url } => {
+            ClientAction::FetchAuthProviders { service_url }
+        }
+        DesktopBridgeAction::StartOAuthSignIn {
+            service_url,
+            provider,
+        } => ClientAction::StartOAuthSignIn {
+            service_url,
+            provider,
+        },
+        DesktopBridgeAction::PollOAuthSignIn => ClientAction::PollOAuthSignIn,
+        DesktopBridgeAction::ReopenOAuthSignIn => ClientAction::ReopenOAuthSignIn,
+        DesktopBridgeAction::CancelOAuthSignIn => ClientAction::CancelOAuthSignIn,
         DesktopBridgeAction::RecoverAccountWithCode {
             service_url,
             account_id,
@@ -1189,6 +1488,25 @@ async fn handle_bridge_action(
                     "result": res,
                 }),
                 ActionOutcome::RelayConnecting => json!({ "kind": "relayConnecting" }),
+                ActionOutcome::AuthProviders {
+                    email,
+                    github,
+                    google,
+                } => json!({
+                    "kind": "authProviders",
+                    "email": email,
+                    "github": github,
+                    "google": google,
+                }),
+                ActionOutcome::OAuthStarted {
+                    provider,
+                    expires_at_ms,
+                } => json!({
+                    "kind": "oauthStarted",
+                    "provider": provider.as_str(),
+                    "expiresAtMs": expires_at_ms,
+                }),
+                ActionOutcome::OAuthPending => json!({ "kind": "oauthPending" }),
             };
             let payload = ActionResponsePayload {
                 ok: true,
@@ -1231,6 +1549,7 @@ async fn serve_static_asset(
     raw_path: &str,
     head_only: bool,
     ctx: &HostContext,
+    page_allowed: bool,
 ) -> Result<(), std::io::Error> {
     let rel = match sanitize_relative_path(raw_path) {
         Ok(r) => r,
@@ -1257,6 +1576,14 @@ async fn serve_static_asset(
         }
     };
 
+    if is_html_entry {
+        // The HTML entry carries the bridge token: only the app's own WebView gets it.
+        if !page_allowed {
+            return write_page_access_denied(stream).await;
+        }
+        return serve_html_entry(stream, head_only, ctx, false).await;
+    }
+
     let Ok(canonical) = std::fs::canonicalize(&candidate) else {
         write_json_response(stream, 404, "Not Found", &json!({ "error": "asset not found" })).await?;
         return Ok(());
@@ -1279,39 +1606,6 @@ async fn serve_static_asset(
             return Ok(());
         }
     };
-
-    if is_html_entry {
-        let nonce = bosun_crypto::b64u(&bosun_crypto::random_bytes::<16>());
-        let bridge_json = serde_json::to_string(&json!({
-            "baseUrl": expected_origin(ctx.addr),
-            "token": ctx.token.as_str(),
-            "client": "bosun-desktop",
-            "artifactExternalBrowser": true,
-        }))
-        .unwrap_or_else(|_| "{}".to_owned());
-        let inject = format!(
-            "<script nonce=\"{nonce}\">window.__BOSUN_DESKTOP_BRIDGE__=Object.freeze({bridge_json});</script>"
-        );
-        let html = String::from_utf8_lossy(&bytes);
-        let patched = if let Some(idx) = html.find("</head>") {
-            format!("{}{inject}{}", &html[..idx], &html[idx..])
-        } else {
-            format!("{inject}{html}")
-        };
-        let body = patched.into_bytes();
-        let csp = format!(
-            "default-src 'self'; script-src 'self' 'nonce-{nonce}'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
-        );
-        let header = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: {csp}\r\nX-Frame-Options: DENY\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
-            body.len()
-        );
-        stream.write_all(header.as_bytes()).await?;
-        if !head_only {
-            stream.write_all(&body).await?;
-        }
-        return stream.flush().await;
-    }
 
     let content_type = content_type_for(&canonical);
     let header = format!(
@@ -1475,10 +1769,42 @@ mod tests {
                     .starts_with("http://127.0.0.1:")
             );
 
-            // 7. Index HTML injects bridge script with nonce + reflects single-file edits immediately
+            // 7. The HTML entry carries the bridge token, so it is only served to the app's own
+            //    WebView. A bare request (any local process) gets a page with no bridge...
+            for target in ["/", "/index.html", "/thread/thr_1"] {
+                let (st, head, body) = raw_http(
+                    addr,
+                    &format!("GET {target} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+                )
+                .await;
+                assert_eq!(st, 403, "{target}");
+                assert!(!body.contains("__BOSUN_DESKTOP_BRIDGE__"), "{target}");
+                assert!(!body.contains(token.as_str()) && !head.contains(token.as_str()), "{target}");
+                assert!(!head.to_ascii_lowercase().contains("set-cookie"), "{target}");
+            }
+            //    ...static assets hold no secrets and stay public...
+            std::fs::write(tmp.join("app.js"), "console.log('asset')").expect("write asset");
+            let (st, _, body) = raw_http(
+                addr,
+                &format!("GET /app.js HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(body.contains("console.log('asset')"));
+
+            //    ...and a single-use link opens the page once, with the bridge and a session cookie.
+            let open_url = host.mint_bootstrap_url();
+            let open_path = open_url.strip_prefix(&host.base_url()).expect("same origin").to_owned();
+            assert!(open_path.starts_with("/__bosun/open/"));
+            let (st, _, _) = raw_http(
+                addr,
+                &format!("GET /__bosun/open/not-the-secret HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 403);
             let (st, head, body) = raw_http(
                 addr,
-                &format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+                &format!("GET {open_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
             )
             .await;
             assert_eq!(st, 200);
@@ -1486,6 +1812,50 @@ mod tests {
             assert!(body.contains("MARKER_V1"));
             assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__"));
             assert!(body.contains("\"artifactExternalBrowser\":true"));
+            assert!(body.contains(token.as_str()));
+            assert!(body.contains("history.replaceState"), "the spent secret must leave the address bar");
+            let cookie_line = head
+                .lines()
+                .find(|l| l.to_ascii_lowercase().starts_with("set-cookie:"))
+                .expect("opening sets the session cookie")
+                .to_owned();
+            assert!(cookie_line.contains("HttpOnly") && cookie_line.contains("SameSite=Strict"));
+            assert!(!cookie_line.contains("Max-Age") && !cookie_line.contains("Expires"));
+            let cookie = cookie_line["set-cookie:".len()..]
+                .split(';')
+                .next()
+                .unwrap()
+                .trim()
+                .to_owned();
+            assert!(cookie.starts_with("bosun_desktop_session="));
+            assert!(!cookie.contains(token.as_str()), "the cookie is not the API token");
+
+            let (st, _, body) = raw_http(
+                addr,
+                &format!("GET {open_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 403, "a one-time link cannot be replayed");
+            assert!(!body.contains("__BOSUN_DESKTOP_BRIDGE__"));
+
+            //    A reload (or SPA route) from that WebView presents the cookie and gets the page;
+            //    a guessed cookie does not. Single-file edits still show up immediately.
+            let (st, head, body) = raw_http(
+                addr,
+                &format!("GET /thread/thr_1 HTTP/1.1\r\nHost: {host_hdr}\r\nCookie: theme=dark; {cookie}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(body.contains("__BOSUN_DESKTOP_BRIDGE__") && body.contains(token.as_str()));
+            assert!(!body.contains("history.replaceState"));
+            assert!(!head.to_ascii_lowercase().contains("set-cookie"));
+            let (st, _, body) = raw_http(
+                addr,
+                &format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nCookie: bosun_desktop_session=guess\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 403);
+            assert!(!body.contains("__BOSUN_DESKTOP_BRIDGE__"));
 
             std::fs::write(
                 &index_path,
@@ -1494,11 +1864,24 @@ mod tests {
             .expect("edit index");
             let (st, _, body2) = raw_http(
                 addr,
-                &format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+                &format!("GET / HTTP/1.1\r\nHost: {host_hdr}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n"),
             )
             .await;
             assert_eq!(st, 200);
             assert!(body2.contains("MARKER_V2_SHARED_EDIT"));
+
+            //    Only a handful of unused links exist at once: the oldest is dropped.
+            let stale = host.mint_bootstrap_url();
+            for _ in 0..MAX_PENDING_BOOTSTRAPS {
+                let _ = host.mint_bootstrap_url();
+            }
+            let stale_path = stale.strip_prefix(&host.base_url()).unwrap();
+            let (st, _, _) = raw_http(
+                addr,
+                &format!("GET {stale_path} HTTP/1.1\r\nHost: {host_hdr}\r\nConnection: close\r\n\r\n"),
+            )
+            .await;
+            assert_eq!(st, 403);
         });
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -1998,6 +2381,108 @@ mod tests {
     }
 
     #[test]
+    fn desktop_web_host_rejects_unknown_approval_decision_and_runtime_without_coercion() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_strict_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        let state = engine.state();
+        let pending = state
+            .attention
+            .iter()
+            .find(|a| a.kind == bosun_client_core::AttentionKind::Approval)
+            .expect("demo world has a pending approval")
+            .clone();
+        let machine = state.machines[0].clone();
+        let threads_before = state.threads.len();
+        let claude_enabled_before = machine
+            .runtimes
+            .iter()
+            .find(|r| r.id == RuntimeId::Claude)
+            .map(|r| r.enabled);
+
+        bridge.block_on(async {
+            let post = |body: Value| {
+                let body = body.to_string();
+                format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+
+            // An unrecognised decision string must NOT be coerced into "approve once".
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "approve",
+                    "threadId": pending.thread_id,
+                    "requestId": pending.request_id,
+                    "decision": "declined",
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+
+            // Unknown runtimes must NOT silently become Claude.
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "createThread",
+                    "machineId": machine.id,
+                    "workspaceMode": "scratch",
+                    "runtimeId": "gemini",
+                    "text": "hello",
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "setRuntimeEnabled",
+                    "machineId": machine.id,
+                    "runtimeId": "gemini",
+                    "enabled": false,
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+        });
+
+        let after = engine.state();
+        assert!(
+            after
+                .attention
+                .iter()
+                .any(|a| a.request_id == pending.request_id),
+            "rejected decision must leave the approval pending"
+        );
+        assert_eq!(after.threads.len(), threads_before);
+        assert_eq!(
+            after.machines[0]
+                .runtimes
+                .iter()
+                .find(|r| r.id == RuntimeId::Claude)
+                .map(|r| r.enabled),
+            claude_enabled_before
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn desktop_web_host_enforces_token_and_rejects_demo_wake_without_false_success() {
         let tmp = std::env::temp_dir().join(format!(
             "bosun_web_host_wake_{}",
@@ -2065,5 +2550,279 @@ mod tests {
         });
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// Minimal account service for the OAuth bridge test: advertises GitHub only and answers every
+    /// poll with 202 while recording the poll secrets it was sent.
+    async fn start_oauth_stub_account_service() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stub");
+        let origin = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        let secrets = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&secrets);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let seen = Arc::clone(&seen);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    let (head_end, content_len) = loop {
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let Ok(n) = stream.read(&mut chunk).await else { return };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let request_line = head.lines().next().unwrap_or("").to_owned();
+                    let (status, body) = if request_line.starts_with("GET /v0/auth/providers ") {
+                        ("200 OK", json!({ "email": true, "github": true, "google": false }))
+                    } else if request_line.starts_with("POST /v0/auth/oauth/poll ") {
+                        let parsed: Value = serde_json::from_slice(&buf[head_end..]).unwrap_or(Value::Null);
+                        if let Some(secret) = parsed.get("pollSecret").and_then(Value::as_str) {
+                            seen.lock().unwrap().push(secret.to_owned());
+                        }
+                        ("202 Accepted", json!({ "status": "pending" }))
+                    } else {
+                        ("404 Not Found", json!({ "error": "not_found" }))
+                    };
+                    let body = body.to_string();
+                    let reply = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (origin, secrets)
+    }
+
+    #[test]
+    fn desktop_web_host_bridges_oauth_sign_in_actions_with_stable_json_shapes() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_oauth_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let engine = ClientEngine::new_demo();
+        // Never launch a real browser from tests.
+        let opened = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&opened);
+        engine.set_oauth_browser_opener(move |url| {
+            sink.lock().unwrap().push(url.to_owned());
+            Ok(())
+        });
+        let bridge = RuntimeBridge::new(engine).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let (service_url, poll_secrets) = start_oauth_stub_account_service().await;
+            let mut bridge_bodies: Vec<String> = Vec::new();
+            let mut act = async |payload: Value, with_token: bool| -> (u16, Value) {
+                let body = payload.to_string();
+                let token_hdr = if with_token {
+                    format!("X-Bosun-Desktop-Token: {token}\r\n")
+                } else {
+                    String::new()
+                };
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                bridge_bodies.push(resp.clone());
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+
+            // The new actions sit behind the same token check as every other bridge action.
+            let (status, _) = act(
+                json!({ "kind": "startOAuthSignIn", "serviceUrl": service_url, "provider": "github" }),
+                false,
+            )
+            .await;
+            assert_eq!(status, 401);
+            assert!(opened.lock().unwrap().is_empty());
+
+            let (status, resp) =
+                act(json!({ "kind": "authProviders", "serviceUrl": service_url }), true).await;
+            assert_eq!(status, 200);
+            assert_eq!(resp["ok"], true);
+            assert_eq!(
+                resp["outcome"],
+                json!({ "kind": "authProviders", "email": true, "github": true, "google": false })
+            );
+
+            for (provider, code) in [("gitlab", "invalid_provider"), ("google", "provider_unavailable")] {
+                let (status, resp) = act(
+                    json!({ "kind": "startOAuthSignIn", "serviceUrl": service_url, "provider": provider }),
+                    true,
+                )
+                .await;
+                assert_eq!(status, 400);
+                assert_eq!(resp["ok"], false);
+                let error = resp["error"].as_str().unwrap_or_default();
+                assert!(error.contains(code), "{provider}: {error}");
+            }
+            assert!(opened.lock().unwrap().is_empty());
+
+            let (status, resp) = act(
+                json!({ "kind": "startOAuthSignIn", "serviceUrl": service_url, "provider": "github" }),
+                true,
+            )
+            .await;
+            assert_eq!(status, 200);
+            let outcome = resp["outcome"].as_object().expect("outcome object");
+            assert_eq!(outcome.len(), 3, "{outcome:?}");
+            assert_eq!(outcome["kind"], "oauthStarted");
+            assert_eq!(outcome["provider"], "github");
+            assert!(outcome["expiresAtMs"].as_u64().is_some_and(|ms| ms > 1_700_000_000_000));
+            let start_url = opened.lock().unwrap().last().cloned().expect("browser opened");
+            assert!(start_url.starts_with(&format!("{service_url}/v0/auth/oauth/start?provider=github&state=")));
+
+            let (status, resp) = act(json!({ "kind": "pollOAuthSignIn" }), true).await;
+            assert_eq!(status, 200);
+            assert_eq!(resp["outcome"], json!({ "kind": "oauthPending" }));
+
+            let (status, resp) = act(json!({ "kind": "reopenOAuthSignIn" }), true).await;
+            assert_eq!(status, 200);
+            assert_eq!(resp["outcome"], json!({ "kind": "ok" }));
+            assert_eq!(*opened.lock().unwrap(), vec![start_url.clone(), start_url.clone()]);
+
+            for _ in 0..2 {
+                let (status, resp) = act(json!({ "kind": "cancelOAuthSignIn" }), true).await;
+                assert_eq!(status, 200);
+                assert_eq!(resp["outcome"], json!({ "kind": "ok" }));
+            }
+
+            let (status, resp) = act(json!({ "kind": "pollOAuthSignIn" }), true).await;
+            assert_eq!(status, 400);
+            assert_eq!(resp["ok"], false);
+            assert_eq!(
+                resp["error"],
+                "OAuth sign-in failed (no_pending): no OAuth sign-in is in progress"
+            );
+
+            // The poll secret reached the account service only: never the browser URL, never the web UI.
+            let secrets = poll_secrets.lock().unwrap().clone();
+            assert_eq!(secrets.len(), 1);
+            assert!(!start_url.contains(&secrets[0]));
+            assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_attachments_carry_their_content_and_reject_malformed_entries() {
+        let parse = |raw: Value| -> Result<Vec<PendingAttachment>, String> {
+            let items: Vec<BridgeAttachment> = serde_json::from_value(raw).unwrap();
+            to_pending_attachments(items)
+        };
+
+        // Content present: decoded bytes reach the engine with the declared length.
+        let ok = parse(json!([
+            { "id": "a1", "name": "log.txt", "mime": "text/plain", "bytes": 5, "data": "aGVsbG8" },
+        ]))
+        .unwrap();
+        assert_eq!(ok[0].bytes.as_deref(), Some(b"hello".as_slice()));
+        assert_eq!(ok[0].byte_len, 5);
+        assert_eq!(ok[0].filename, "log.txt");
+
+        // Metadata-only entries still parse; the engine refuses them in Live mode.
+        let meta = parse(json!([{ "id": "a2", "name": "x.bin", "mime": "x/y", "bytes": 9 }])).unwrap();
+        assert!(meta[0].bytes.is_none());
+
+        // A length that does not match the content, or content that is not base64url, is a 400.
+        assert!(parse(json!([
+            { "id": "a3", "name": "short.txt", "mime": "text/plain", "bytes": 6, "data": "aGVsbG8" },
+        ]))
+        .unwrap_err()
+        .contains("declares 6 bytes but carries 5"));
+        assert!(parse(json!([
+            { "id": "a4", "name": "bad.txt", "mime": "text/plain", "bytes": 5, "data": "aGVsbG8=" },
+        ]))
+        .unwrap_err()
+        .contains("not valid base64url"));
+    }
+
+    #[test]
+    fn only_a_token_authenticated_action_may_send_a_large_body() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let token = "launch-token-for-test";
+            let big = MAX_BODY_BYTES + 1;
+            let cases = [
+                // (request head, accepted)
+                (format!("POST /api/desktop/action HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {big}\r\n\r\n"), true),
+                (format!("POST /api/desktop/action HTTP/1.1\r\nX-Bosun-Desktop-Token: wrong\r\nContent-Length: {big}\r\n\r\n"), false),
+                (format!("POST /api/desktop/action HTTP/1.1\r\nContent-Length: {big}\r\n\r\n"), false),
+                (format!("POST /api/desktop/other HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {big}\r\n\r\n"), false),
+                (format!("POST /api/desktop/action HTTP/1.1\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Length: {}\r\n\r\n", MAX_ACTION_BODY_BYTES + 1), false),
+            ];
+            for (head, accepted) in cases {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let addr = listener.local_addr().unwrap();
+                let send_body = accepted;
+                let head_for_client = head.clone();
+                let client = tokio::spawn(async move {
+                    let mut stream = TcpStream::connect(addr).await.unwrap();
+                    stream.write_all(head_for_client.as_bytes()).await.unwrap();
+                    if send_body {
+                        let chunk = vec![b'a'; 1 << 20];
+                        let mut left = big;
+                        while left > 0 {
+                            let n = left.min(chunk.len());
+                            stream.write_all(&chunk[..n]).await.unwrap();
+                            left -= n;
+                        }
+                    }
+                    stream
+                });
+                let (mut server_side, _) = listener.accept().await.unwrap();
+                let parsed = read_http_request(&mut server_side, token).await;
+                match (accepted, parsed) {
+                    (true, Ok(Some(req))) => assert_eq!(req.body.len(), big),
+                    (false, Err(reason)) => assert_eq!(reason, "body too large", "{head}"),
+                    (expected, other) => panic!(
+                        "accepted={expected} but got {:?} for {head}",
+                        other.map(|r| r.map(|req| req.body.len()))
+                    ),
+                }
+                let _ = client.await;
+            }
+        });
     }
 }
