@@ -119,6 +119,11 @@ pub(crate) async fn dispatch_command(
         return;
     }
 
+    // It has its own answers for a thread that is not here.
+    if op == "pr.checkout" {
+        return crate::pr_checkout::handle_pr_checkout(session, shared, sender, cmd_id, body).await;
+    }
+
     // A verified inbox grant lets clients read task cards. Decisions use
     // task_decide (task + attempt + request), never a conversation command.
     if !is_peer_op
@@ -2861,10 +2866,6 @@ async fn handle_pr_or_github_command(
             Some(thread) if op == "pr.merge" => shared.merge_pr(thread, body).await,
             Some(thread) => shared.pr_merge_target(thread).await.map(|target| json!({ "pr": target })),
         },
-        "pr.checkout" => match shared.checkout_refusal(thread_opt.as_deref(), &cwd) {
-            Some(code) => Err(code),
-            None => prs::handle_pr_checkout(body, &cwd).await,
-        },
         _ => Err("unsupported_op"),
     };
 
@@ -2885,15 +2886,6 @@ async fn handle_pr_or_github_command(
             let mut map = Map::new();
             map.insert("outcome".into(), json!("indeterminate"));
             map.insert("reason".into(), json!("delivery_unknown"));
-            session.send_command_result(shared, sender, cmd_id, map);
-        }
-        Err(detail) if op == "pr.checkout" && prs::PR_CHECKOUT_REFUSAL_DETAILS.contains(&detail) => {
-            let mut map = Map::new();
-            map.insert("outcome".into(), json!("rejected"));
-            map.insert("reason".into(), json!("unavailable"));
-            if body["refusalDetails"] == true {
-                map.insert("detail".into(), json!(detail));
-            }
             session.send_command_result(shared, sender, cmd_id, map);
         }
         Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
