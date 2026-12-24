@@ -343,5 +343,8 @@ pub(crate) async fn retry(
             return Err("closed");
         }
     }
+    if !task_queue::can_admit(shared, orch, &task.root_thread, 1) {
+        return Err("queue_full");
+    }
     start_attempt(shared, orch, task, next, "reassigned").await.map_err(|(code, _)| code)
 }

@@ -192,6 +192,29 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(results(source).sort()).toEqual(ids.map((id: string, i: number) => `[result of ${id}]\n${i + 1}`).sort());
     }, 60_000);
 
+    test("the queue takes as many children as the config allows, and later work waits for a place", async () => {
+      await start({ maxActiveChildren: 1, queueLimit: 1 });
+      const held = (name: string, extra = {}) => job(run({ hold: name }, { say: name }), extra);
+      await source.send(parent, run(
+        { call: "spawn_tasks", args: { tasks: [held("first"), held("second"), job("too many")] } },
+        { call: "spawn_tasks", args: { tasks: [held("first", { clientKey: "first" }), held("second"),
+          job("third", { dependsOn: ["first"] }), job("fourth", { dependsOn: ["first"] })] } },
+        { say: "spawned" },
+      ));
+      await until(() => source.tools("spawn_tasks").length === 2, 15_000, "spawns");
+      const [refused, { tasks }] = answers(source, "spawn_tasks");
+      expect(refused.error.error).toBe("queue_full");
+      const [, second, third, fourth] = tasks.map((x: any) => x.task);
+      await settled(parent, second, "queued");
+      source.release("first");
+      // The second child runs now. One of the dependents gets the only place.
+      await settled(parent, third, "queued");
+      await source.waitFor(parent, r => r.kind === "task" && r.data.task === fourth && r.data.reason === "queue_full", "a full queue");
+      expect(card(parent, fourth).data).toMatchObject({ state: "blocked" });
+      source.release("second");
+      for (const task of [second, third, fourth]) await settled(parent, task, "done");
+    }, 60_000);
+
     test("a status wait takes the result, so no second message brings it", async () => {
       await start();
       await source.send(parent, run(

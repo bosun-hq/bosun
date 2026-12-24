@@ -31,9 +31,9 @@ use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime};
 
 /// How long a sent spawn stays valid while its target is unreachable.
 const SPAWN_VALID_MS: i64 = 7 * 24 * 60 * 60 * 1000;
-const DEFAULT_ACTIVE_CHILDREN: u32 = 8;
+const DEFAULT_ACTIVE_CHILDREN: u32 = 4;
 /// Subtasks that may wait for a free slot per parent thread.
-const QUEUE_LIMIT: usize = 64;
+const DEFAULT_QUEUE_LIMIT: u32 = 64;
 /// Starts in a row that may fail before the user has to decide.
 pub(crate) const FAILED_START_LIMIT: u32 = 3;
 
@@ -80,7 +80,13 @@ pub(crate) struct AttemptChange {
 type Refusal = (&'static str, String);
 
 fn active_limit(shared: &EngineShared) -> usize {
-    shared.config.lock().unwrap().max_active_children.unwrap_or(DEFAULT_ACTIVE_CHILDREN) as usize
+    let set = shared.config.lock().unwrap().max_active_children;
+    set.filter(|limit| *limit > 0).unwrap_or(DEFAULT_ACTIVE_CHILDREN) as usize
+}
+
+fn queue_limit(shared: &EngineShared) -> usize {
+    let set = shared.config.lock().unwrap().queue_limit;
+    set.filter(|limit| *limit > 0).unwrap_or(DEFAULT_QUEUE_LIMIT) as usize
 }
 
 fn active_children(orch: &Orchestrator, parent: &str) -> usize {
@@ -102,7 +108,7 @@ pub(crate) fn can_admit(shared: &EngineShared, orch: &Orchestrator, parent: &str
     } else {
         0
     };
-    roots <= free + QUEUE_LIMIT.saturating_sub(queued)
+    roots <= free + queue_limit(shared).saturating_sub(queued)
 }
 
 fn spawn_request(shared: &EngineShared, d: &Delegation) -> TaskSpawnRequest {
@@ -200,7 +206,7 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
         }
     };
     staged.sort_by_key(|d: &Delegation| d.seq);
-    let limit = active_limit(shared);
+    let (limit, places_in_queue) = (active_limit(shared), queue_limit(shared));
     let mut places: HashMap<String, usize> = HashMap::new();
     for mut d in staged {
         let task = d.entry.task_id.clone();
@@ -229,7 +235,7 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
             } else {
                 (TaskState::BlockedFailed, names(failed))
             };
-            if let Some(rec) = orch.set_waiting(&task, state, Waiting { blocked_by, queue: None }) {
+            if let Some(rec) = orch.set_waiting(&task, state, Waiting { blocked_by, ..Default::default() }) {
                 emit_task_card_if_tracked(shared, &orch, &rec);
                 shared.task_wait_notify.notify_waiters();
             }
@@ -238,8 +244,12 @@ pub(crate) fn advance(shared: &EngineShared, quiet: &HashSet<String>) -> HashMap
         let place = places.entry(d.parent_thread.clone()).or_default();
         if *place > 0 || active_children(&orch, &d.parent_thread) >= limit {
             *place += 1;
-            let waiting = Waiting { blocked_by: Vec::new(), queue: Some((*place, limit)) };
-            if let Some(rec) = orch.set_waiting(&task, TaskState::Queued, waiting) {
+            let (state, waiting) = if *place > places_in_queue {
+                (TaskState::Blocked, Waiting { queue_full: true, ..Default::default() })
+            } else {
+                (TaskState::Queued, Waiting { queue: Some((*place, limit)), ..Default::default() })
+            };
+            if let Some(rec) = orch.set_waiting(&task, state, waiting) {
                 emit_task_card_if_tracked(shared, &orch, &rec);
             }
             continue;

@@ -808,6 +808,8 @@ pub(crate) struct Waiting {
     pub(crate) blocked_by: Vec<String>,
     /// Place in the parent's fan-out queue, and how many subtasks may run at once.
     pub(crate) queue: Option<(usize, usize)>,
+    /// The queue has no place left. It goes on by itself.
+    pub(crate) queue_full: bool,
 }
 
 impl Orchestrator {
@@ -2690,6 +2692,9 @@ impl Orchestrator {
             let waiting = self.waiting(&task.task_id).unwrap_or_default();
             if !waiting.blocked_by.is_empty() {
                 card["blockedBy"] = json!(waiting.blocked_by);
+            }
+            if waiting.queue_full {
+                card["reason"] = json!("queue_full");
             }
             if task.state == TaskState::Queued {
                 // The child thread does not exist before the task is sent.

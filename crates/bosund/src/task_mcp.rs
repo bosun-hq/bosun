@@ -2807,7 +2807,7 @@ fn format_task_status_entry(shared: &EngineShared, orch: &Orchestrator, t: &crat
             "dependency_failed"
         }
     });
-    if let Some(reason) = blocked_reason.or(t.reason.as_deref()) {
+    if let Some(reason) = blocked_reason.or(t.reason.as_deref()).or(card["reason"].as_str()) {
         entry["reason"] = json!(reason);
     }
     if let Some(ref now) = t.now {
