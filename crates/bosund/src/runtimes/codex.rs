@@ -3,6 +3,8 @@
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
 mod approvals;
+#[cfg(unix)]
+mod bun_path;
 mod child_transcript;
 pub(super) mod failure;
 mod turn_items;
@@ -1830,6 +1832,9 @@ impl TurnRouting {
 }
 
 struct CodexProcess {
+    /// Removed once the app-server is gone.
+    #[cfg(unix)]
+    bun_path: Option<bun_path::BunPath>,
     group: AgentGroupGuard,
     child: Child,
     rpc: Arc<CodexRpc>,
@@ -1865,6 +1870,12 @@ impl CodexProcess {
         let env = codex_launch_env_with_extra(&extra_env);
         let mut args = build_codex_app_server_args();
         let path = env.get("PATH").map_or("", String::as_str);
+        #[cfg(unix)]
+        let bun_path = bun_path::BunPath::new(cwd, path, &user_home());
+        #[cfg(unix)]
+        let with_bun = bun_path.as_ref().map(bun_path::BunPath::search_path);
+        #[cfg(unix)]
+        let path = with_bun.as_deref().unwrap_or(path);
         args.extend(codex_shell_path_args(path));
         let mut cmd = Command::new(binary);
         cmd.args(&args)
@@ -2422,6 +2433,8 @@ impl CodexProcess {
         });
 
         Ok(Self {
+            #[cfg(unix)]
+            bun_path,
             group,
             child,
             rpc,
@@ -2885,6 +2898,10 @@ impl RuntimeAdapter for CodexAdapter {
                     });
                 let summary = codex_reasoning_summary(&config);
                 self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
+                #[cfg(unix)]
+                if let Some(bun) = &proc.bun_path {
+                    bun.refresh();
+                }
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
