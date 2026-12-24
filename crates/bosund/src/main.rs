@@ -20,6 +20,7 @@ use bosund::crypto::b64u;
 use bosund::enroll::{self, Invitation, LoginOptions};
 use bosund::engine::{run_daemon, DaemonRunOptions};
 use bosund::files::validate_project_path;
+use bosund::home_check::check_home;
 use bosund::identity_ext::join_request;
 use bosund::local_state;
 use bosund::login_path;
@@ -598,6 +599,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let checked = match command {
+        // These read no keys, or check the home themselves.
+        Commands::Logs { .. } | Commands::Service { .. } | Commands::LocalState { .. } | Commands::SignOut { .. } => Ok(()),
+        _ => check_home(&paths, matches!(command, Commands::Daemon { .. })),
+    };
+    if let Err(err) = checked {
+        eprintln!("bosun: {err}");
+        return ExitCode::FAILURE;
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

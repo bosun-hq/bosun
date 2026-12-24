@@ -12,6 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::home_check::check_home;
 use crate::config::{read_config, BosunPaths};
 use crate::service::{
     current_uid, is_valid_staging_relay, managed_footer, parse_launchctl_disabled, parse_launchctl_print,
@@ -510,6 +511,7 @@ fn with_staging_relay(ctx: &ServiceContext, previous: Option<&UnitSnapshot>) -> 
     if previous.is_some_and(|unit| !uses_state_home(ctx, &unit.text)) {
         return Err(HOME_DIFFERS.into());
     }
+    check_home(&ctx.paths, false).map_err(|err| err.to_string())?;
     let config = read_config(&ctx.paths).map_err(|err| err.to_string())?;
     let config_relay = config.as_ref().and_then(|c| c.relay.clone());
     let config_live = config.as_ref().and_then(|c| c.live_relay.clone());

@@ -515,7 +515,7 @@ pub async fn start_daemon(
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
     );
     let machine_prefs = Arc::new(MachinePreferencesStore::open(&paths.home)?);
-    machine_prefs.set_local_update_checks_off(cfg.runtime_update_checks == Some(false));
+    machine_prefs.set_local_update_checks_off(cfg.update_checks_off());
     let usage_sources = Arc::new(UsageSourceStore::open(&paths.home)?);
     let user_s3 = Arc::new(DaemonUserS3Storage::new(
         paths.home.clone(),

@@ -21,6 +21,7 @@ pub mod engine;
 pub mod enroll;
 mod engine_dispatch;
 pub mod files;
+pub mod home_check;
 pub mod identity_ext;
 mod local_changes;
 mod live_reply;
