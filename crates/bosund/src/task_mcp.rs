@@ -3450,8 +3450,7 @@ fn handle_read_ref(shared: &EngineShared, caller: &ActiveTurnBinding, args: Valu
     let Some(ref_id) = args.get("id").and_then(Value::as_str) else {
         return mcp_err("invalid", Some("id is required"));
     };
-    let guard = shared.stored_refs.lock().unwrap();
-    if let Some(entry) = guard.get(ref_id) {
+    if let Ok(Some(entry)) = shared.events.reference(ref_id) {
         if entry.thread == caller.thread_id {
             return mcp_ok(json!({ "id": ref_id, "value": entry.record }));
         }

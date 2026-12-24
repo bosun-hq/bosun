@@ -128,6 +128,11 @@ export class Daemon {
     this.proc = undefined;
   }
   log() { return readFileSync(this.logFile, "utf8"); }
+  /** How much of the account's device list the daemon has verified. */
+  knownDevices(): number {
+    using db = new Database(join(this.home, "local-relay.db"));
+    return db.query<{ n: number }, [string]>("SELECT count(*) AS n FROM local_relay_devs WHERE account = ?").get(this.fx.client.list.account)!.n;
+  }
   prompts(): string[] {
     return readFileSync(this.turnsLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).prompt);
   }

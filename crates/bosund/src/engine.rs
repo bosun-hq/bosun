@@ -51,7 +51,7 @@ use crate::crypto::{
 use crate::live_reply;
 use crate::engine_dispatch;
 use crate::files::{
-    discover_project_candidates, ProjectFolderBrowser, StoredRefEntry, WorkspaceCleanupConfig,
+    discover_project_candidates, ProjectFolderBrowser, WorkspaceCleanupConfig,
 };
 use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
@@ -79,6 +79,7 @@ use crate::protocol::{
 };
 use crate::prs::MachinePreferencesStore;
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
+use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
 use crate::runtimes::agy::{
     agy_version_is_supported, fetch_agy_quota, filter_current_quota_groups, AgyQuotaOutcome,
@@ -588,7 +589,6 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(HashMap::new()),
-        stored_refs: Mutex::new(HashMap::new()),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
@@ -1353,7 +1353,6 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
-    pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
@@ -2672,26 +2671,40 @@ impl EngineShared {
         let next_seq = state.seq + 1;
         let epoch = state.epoch;
         let prev = state.last_hash;
-        let mut sent = body.clone();
-        self.use_account_ids(state.route, &mut sent.data);
-
-        let (env, hash) = build_record(
-            thread_id,
-            epoch,
-            next_seq,
-            &prev,
-            &sent,
-            &state.key_id,
-            &state.thread_key,
-            &self.identity,
-            None,
-        )
-        .map_err(|e| format!("build_record failed: {e}"))?;
+        let build = |body: &RecordBody| {
+            let mut sent = body.clone();
+            self.use_account_ids(state.route, &mut sent.data);
+            let (env, hash) = build_record(
+                thread_id,
+                epoch,
+                next_seq,
+                &prev,
+                &sent,
+                &state.key_id,
+                &state.thread_key,
+                &self.identity,
+                None,
+            )
+            .map_err(|e| format!("build_record failed: {e}"))?;
+            let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
+            Ok::<_, String>((env, hash, raw))
+        };
+        let (mut env, mut hash, mut raw) = build(body)?;
+        let max = record_size::budget(body);
+        let shrunk;
+        let body = if raw.len() > max {
+            let measure = |body: &RecordBody| build(body).map_or(usize::MAX, |(_, _, raw)| raw.len());
+            shrunk = record_size::shrink(body, raw.len(), max, measure)
+                .ok_or_else(|| format!("{} record of {} bytes is too large", body.kind, raw.len()))?;
+            (env, hash, raw) = build(&shrunk)?;
+            &shrunk
+        } else {
+            body
+        };
 
         let payload_json =
             serde_json::to_string(body).map_err(|e| format!("serialize record body failed: {e}"))?;
         let hash_b64 = b64u(&hash);
-        let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
         let synced = state.route == DirectRouteTarget::Remote;
         self.events
             .append_record_with_envelope(
@@ -7889,6 +7902,8 @@ async fn run_in_process_engine(
                                         "account": rs.account,
                                         "after": next,
                                     }));
+                                } else if !commands::extends_known_list(&broker, rs) {
+                                    // Stays out of sync: nothing is sent or run until the relay has the list again.
                                 } else {
                                     remote_sync.devs_done = true;
                                     let _ = broker.store_account_device_list(&rs.account, rs.list.entries());
@@ -16143,7 +16158,7 @@ done
         };
         let cards = |daemon: &RunningDaemon| -> Vec<RecordBody> {
             let mut cards: Vec<RecordBody> = Vec::new();
-            for page in daemon.shared.events.record_pages(&thread, 0) {
+            for page in daemon.shared.events.record_pages(&thread) {
                 for stored in page.unwrap() {
                     assert!(!stored.payload_json.contains(VALUE));
                     let body: RecordBody = serde_json::from_str(&stored.payload_json).unwrap();

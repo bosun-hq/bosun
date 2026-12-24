@@ -2505,7 +2505,7 @@ fn handle_read_ref(
     body: &Value,
 ) {
     let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| {
-        shared.stored_refs.lock().unwrap().get(ref_id).cloned()
+        shared.events.reference(ref_id).ok().flatten()
     });
     match res {
         Ok(reference) => {
@@ -2546,14 +2546,15 @@ fn handle_capture_ref(
                 .unwrap()
                 .get(&captured.thread)
                 .map(|s| s.workspace_root.clone().unwrap_or_else(|| s.cwd.clone()));
-            shared.stored_refs.lock().unwrap().insert(
-                captured.ref_id.clone(),
-                StoredRefEntry {
-                    thread: captured.thread.clone(),
-                    record: captured.record.clone(),
-                    root,
-                },
-            );
+            let entry = StoredRefEntry {
+                thread: captured.thread.clone(),
+                record: captured.record.clone(),
+                root,
+            };
+            if let Err(err) = shared.events.put_reference(&captured.ref_id, &entry) {
+                tracing::error!(error = %err, "failed to store a reference");
+                return session.send_rejected(shared, sender, cmd_id, "internal");
+            }
             if let Ok(rec_body) = serde_json::from_value::<RecordBody>(captured.record.clone()) {
                 let _ = shared.emit_thread_record(&captured.thread, &rec_body);
             }

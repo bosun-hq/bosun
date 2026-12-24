@@ -4,6 +4,7 @@
 use rusqlite::{params, OptionalExtension, Row};
 use std::collections::{HashMap, HashSet};
 
+use crate::files::StoredRefEntry;
 use crate::store::{EventStore, StoreError, StoredRecord};
 use crate::upgrade::DirectRouteTarget;
 
@@ -30,6 +31,12 @@ CREATE TABLE IF NOT EXISTS thread_deletions (
   nonce     TEXT NOT NULL,
   marker    TEXT,
   done      INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS thread_refs (
+  ref_id    TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL,
+  record    TEXT NOT NULL,
+  root      TEXT
 ) WITHOUT ROWID;";
 
 /// Recipients by `(thread, key id)`.
@@ -98,6 +105,27 @@ impl EventStore {
 
     pub(crate) fn remove_unsent_blob(&self, thread: &str, blob: &str) -> Result<(), StoreError> {
         self.change("DELETE FROM unsent_blobs WHERE thread_id = ?1 AND blob = ?2", params![thread, blob])
+    }
+
+    pub(crate) fn put_reference(&self, id: &str, entry: &StoredRefEntry) -> Result<(), StoreError> {
+        let root = entry.root.as_ref().map(|root| root.to_string_lossy());
+        self.change(
+            "INSERT OR REPLACE INTO thread_refs VALUES (?1, ?2, ?3, ?4)",
+            params![id, entry.thread, entry.record.to_string(), root],
+        )
+    }
+
+    pub(crate) fn reference(&self, id: &str) -> Result<Option<StoredRefEntry>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT thread_id, record, root FROM thread_refs WHERE ref_id = ?1";
+        let row = conn.query_row(sql, params![id], |r| {
+            Ok(StoredRefEntry {
+                thread: r.get(0)?,
+                record: serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                root: r.get::<_, Option<String>>(2)?.map(Into::into),
+            })
+        });
+        Ok(row.optional()?)
     }
 
     pub(crate) fn put_granted_key(&self, scope: &str, key: &str, recipient: &str) -> Result<(), StoreError> {
@@ -244,6 +272,7 @@ impl EventStore {
             "DELETE FROM uplink_grants WHERE scope = ?1",
             "DELETE FROM granted_keys WHERE scope = ?1",
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
+            "DELETE FROM thread_refs WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

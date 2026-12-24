@@ -69,13 +69,19 @@ pub(crate) struct AccountCopies {
     attached: Mutex<Option<Attached>>,
 }
 
-/// Replaces every string that is a thread id `other` knows. Text that only mentions an id, such as the
+const LINK: &str = "bosun://thread/";
+
+/// Replaces every string that is a thread id `other` knows, or a link into that thread. Text that only mentions an id, such as the
 /// path of a worktree, stays as it is.
 fn replace_ids<'a>(value: &mut Value, other: &impl Fn(&str) -> Option<&'a String>) {
     match value {
         Value::String(text) => {
             if let Some(id) = other(text) {
                 *text = id.clone();
+            } else if let Some((id, rest)) = text.strip_prefix(LINK).and_then(|link| link.split_once('/')) {
+                if let Some(id) = other(id) {
+                    *text = format!("{LINK}{id}/{rest}");
+                }
             }
         }
         Value::Array(items) => items.iter_mut().for_each(|item| replace_ids(item, other)),

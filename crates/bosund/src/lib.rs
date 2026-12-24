@@ -29,6 +29,7 @@ pub mod projects;
 pub mod protocol;
 pub mod prs;
 pub mod queue;
+mod record_size;
 pub mod relay;
 pub(crate) mod runtime_handoff;
 pub mod runtimes;

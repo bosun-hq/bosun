@@ -72,6 +72,63 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(late.alerts).toEqual([]);
   }, 60_000);
 
+  test("a reply too large for the relay is shortened and the thread goes on", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "LARGE 1500000");
+    const large = await client.waitFor(thread, body => body.kind === "assistant_message" && body.status === "completed", "large reply", 15_000);
+    expect(large.data).toMatchObject({ truncated: { fields: ["text"], originalBytes: expect.any(Number) } });
+    expect(String(large.data.text)).toEndWith("x…");
+    expect(String(large.data.text).length).toBeGreaterThan(500_000);
+    await daemon.send(client, thread, "next");
+    await client.waitFor(thread, reply("ok: next"), "next reply", 15_000);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("a reference to a message is still there after a restart", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "quote me");
+    await client.waitFor(thread, reply("ok: quote me"), "reply", 15_000);
+    const at = client.bodies(thread).findIndex(reply("ok: quote me"));
+    const captured = await client.call({ op: "capture_ref", thread, epoch: 0, sourceEpoch: 0, sourceSeq: at + 1,
+      item: client.bodies(thread)[at]!.item, type: "message_text", selection: [4, 9] });
+    expect(captured).toMatchObject({ outcome: "accepted", thread });
+    await daemon.stop("SIGKILL");
+    daemon.start();
+    const read = await client.call({ op: "read_ref", ref: captured.item }, { resultTimeoutMs: 15_000 });
+    expect(client.replies.get(read.id)![0]!.body).toMatchObject({ outcome: "accepted", reference: { text: "quote" } });
+  }, 60_000);
+
+  test("a relay that forgot devices gets nothing until it knows them again", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.addClient();
+    await until(() => daemon.knownDevices() === client.list.entries.length, 5000, "the new device");
+    await daemon.stop();
+    const seq = client.list.entries.length;
+    const forgotten = relayDb(daemon, db => {
+      const row = db.query("SELECT * FROM devlist WHERE account = ? AND seq = ?").get(client.list.account, seq);
+      db.run("DELETE FROM devlist WHERE account = ? AND seq = ?", [client.list.account, seq]);
+      return row as Record<string, string>;
+    });
+    daemon.start();
+    await until(() => daemon.log().includes("contradicts the known one"), 15_000, "the refusal");
+    void client.call({ op: "send", thread, text: "waits", delivery: "new" }).catch(() => {});
+    await Bun.sleep(500);
+    expect(daemon.prompts()).toEqual([]);
+    await daemon.stop();
+    relayDb(daemon, db => db.run(`INSERT INTO devlist (${Object.keys(forgotten)}) VALUES (${Object.keys(forgotten).map(() => "?")})`, Object.values(forgotten)));
+    daemon.start();
+    await client.waitFor(thread, reply("ok: waits"), "reply once the list is back", 15_000);
+  }, 60_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;

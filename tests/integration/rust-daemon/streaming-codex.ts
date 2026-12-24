@@ -1,5 +1,5 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
-// `WAIT` never ends, and every other prompt is echoed.
+// `WAIT` never ends, `LARGE n` answers with n characters, and every other prompt is echoed.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -16,7 +16,8 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
   const item = { type: "agentMessage", id: `msg_${crypto.randomUUID()}`, text: "" };
   const at = { threadId: thread, turnId: live.id };
   const stream = /STREAM (\[.*\])/.exec(prompt);
-  const [pieces, gap] = stream ? JSON.parse(stream[1]!) as [string[], number] : [[`ok: ${prompt}`], 0];
+  const large = /LARGE (\d+)/.exec(prompt);
+  const [pieces, gap] = stream ? JSON.parse(stream[1]!) as [string[], number] : [[large ? "x".repeat(Number(large[1])) : `ok: ${prompt}`], 0];
   send({ method: "item/started", params: { ...at, item } });
   let text = "";
   for (const piece of pieces) {

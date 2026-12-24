@@ -20,6 +20,7 @@ use crate::crypto::{command_digest, open_command, random_bytes, user_message_ite
 use crate::engine::{EngineSession, EngineShared};
 use crate::engine_dispatch::{self, publish_message};
 use crate::files::is_file_op;
+use crate::local_relay::LocalRelayBroker;
 use crate::identity_ext::{parse_checkpoint, parse_command_envelope, DeviceInfo};
 use crate::protocol::RecordBody;
 use crate::queue::QueueEngine;
@@ -147,14 +148,38 @@ enum Checkpoint {
 }
 
 fn check_list(session: &mut EngineSession, op: &str, body: &Value) -> Checkpoint {
-    let Some(raw) = body.get("ckpt").filter(|_| is_sensitive(op, body)) else {
+    if !is_sensitive(op, body) {
         return Checkpoint::Agrees;
+    }
+    let Some(raw) = body.get("ckpt") else {
+        // Only this machine's own user reaches the local route, so its list cannot be withheld.
+        return match session.route {
+            DirectRouteTarget::Local => Checkpoint::Agrees,
+            DirectRouteTarget::Remote => Checkpoint::Refused("missing_checkpoint"),
+        };
     };
     match parse_checkpoint(raw).and_then(|ckpt| session.list.accept_checkpoint(&ckpt)) {
         Ok(()) => Checkpoint::Agrees,
         Err(err) if err.code() == "list_behind" => Checkpoint::Behind,
         Err(err) => Checkpoint::Refused(err.code()),
     }
+}
+
+/// Whether the relay's device list continues the one this machine verified before. If it does not,
+/// the session goes back to the verified list.
+pub(crate) fn extends_known_list(broker: &LocalRelayBroker, session: &mut EngineSession) -> bool {
+    let Some(known) = broker.device_list(&session.account) else {
+        return true;
+    };
+    let Err(err) = known.checkpoint().and_then(|known| session.list.check_trusted(&known)) else {
+        return true;
+    };
+    if known.head().is_none() {
+        return true;
+    }
+    error!(account = %session.account, error = %err, "the relay's device list contradicts the known one");
+    session.list = known;
+    false
 }
 
 fn acknowledge(session: &EngineSession, from: &str, id: &str) {
