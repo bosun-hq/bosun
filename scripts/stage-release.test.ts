@@ -197,24 +197,38 @@ test("the settings check covers every secret and environment the called release 
   const directory = join(import.meta.dir, "../.github/workflows");
   const read = async (name: string) =>
     (Bun.YAML.parse(await Bun.file(join(directory, `${name}.yml`)).text()) as { jobs: Record<string, Job> }).jobs;
-  const secretNames = (jobs: Job[]) =>
-    [...new Set([...JSON.stringify(jobs).matchAll(/secrets\.([A-Z0-9_]+)/g)].map(match => match[1]!))].sort();
+  const names = (context: "secrets" | "vars", jobs: Job[]) =>
+    [...new Set([...JSON.stringify(jobs).matchAll(new RegExp(`${context}\\.([A-Z0-9_]+)`, "g"))].map(match => match[1]!))].sort();
   const settings = await read("release-settings");
-  const builders = {
-    linux: "package-linux", macos: "sign-macos-release", ios: "ios-release", android: "package-android",
+  const { assemble } = await read("release");
+  const { distribution, ...platforms } = settings;
+  expect(names("vars", [distribution!])).toEqual(names("vars", [assemble!]));
+  // An environment here could supply a value that assembly, which has none, would not see.
+  expect(assemble!.environment).toBeUndefined();
+  expect(distribution!.environment).toBeUndefined();
+  const builders: Record<string, string[]> = {
+    linux: ["package-linux"], macos: ["sign-macos-release"],
+    ios: ["ios-release", "ios-release-preflight"], android: ["package-android"],
   };
-  expect(Object.keys(settings).sort()).toEqual(Object.keys(builders).sort());
-  for (const [platform, workflow] of Object.entries(builders)) {
-    const check = settings[platform]!;
-    const jobs = Object.values(await read(workflow));
+  expect(Object.keys(platforms).sort()).toEqual(Object.keys(builders).sort());
+  for (const [platform, workflows] of Object.entries(builders)) {
+    const check = platforms[platform]!;
+    const jobs = (await Promise.all(workflows.map(read))).flatMap(found => Object.values(found));
     expect(check.if).toContain("github.ref_type == 'tag'");
-    expect(jobs.map(job => job.environment).filter(Boolean)).toContain(check.environment);
-    expect(secretNames([check])).toEqual(secretNames(jobs));
+    expect(new Set(jobs.map(job => job.environment).filter(Boolean))).toEqual(new Set([check.environment]));
+    expect(names("secrets", [check])).toEqual(names("secrets", jobs));
+    expect(names("vars", [check])).toEqual(names("vars", jobs));
     const run = check.steps!.map(step => step.run ?? "").join("\n");
-    for (const name of secretNames(jobs)) expect(run).toContain(`secret:${name}`);
-    // The check sees whether a secret is set. Its value stays out of the step.
+    for (const name of names("secrets", jobs)) expect(run).toContain(`secret:${name}`);
+    for (const name of names("vars", jobs)) {
+      // ASC_APP_ID can be a secret or a variable. A missing Firebase configuration only warns.
+      if (name === "ASC_APP_ID") continue;
+      expect(run).toContain(name === "BOSUN_ANDROID_FIREBASE_CONFIG" ? `"$${name}"` : `variable:${name}`);
+    }
     for (const step of check.steps!) {
-      for (const value of Object.values(step.env ?? {})) {
+      for (const [name, value] of Object.entries(step.env ?? {})) {
+        expect([...value.matchAll(/(?:secrets|vars)\.([A-Z0-9_]+)/g)].every(match => match[1] === name)).toBe(true);
+        // The check sees whether a secret is set. Its value stays out of the step.
         if (value.includes("secrets.")) expect(value).toEndWith("&& 'set' }}");
       }
     }
