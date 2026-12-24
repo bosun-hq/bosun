@@ -832,6 +832,7 @@ impl BosunApp {
                                     thread_id: tid3.clone(),
                                     request_id: req3.clone(),
                                     decision: ApprovalDecision::Deny,
+                                    feedback: None,
                                 });
                             }),
                         ))
@@ -844,6 +845,7 @@ impl BosunApp {
                                     thread_id: tid2.clone(),
                                     request_id: req2.clone(),
                                     decision: ApprovalDecision::AllowForSession,
+                                    feedback: None,
                                 });
                             }),
                         ))
@@ -856,6 +858,7 @@ impl BosunApp {
                                     thread_id: tid1.clone(),
                                     request_id: req1.clone(),
                                     decision: ApprovalDecision::AllowOnce,
+                                    feedback: None,
                                 });
                             }),
                         )),

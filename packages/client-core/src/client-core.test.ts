@@ -1111,6 +1111,61 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     }
   });
 
+  test("DesktopBridgeDataSource sends queue edits, decline reasons, secret declines and cleanup settings, and surfaces refusals", async () => {
+    const dispatched: Record<string, unknown>[] = [];
+    let refusal: string | null = null;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname !== "/api/desktop/action") return Response.json({ ok: true });
+        dispatched.push((await req.json()) as Record<string, unknown>);
+        return refusal
+          ? Response.json({ ok: false, error: refusal }, { status: 400 })
+          : Response.json({ ok: true, outcome: {} });
+      },
+    });
+    const machine = { id: "dev_m1", name: "Workstation", platform: "macOS", online: true, isLocal: true, lastSeenMs: 1, runtimes: [] };
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: `http://127.0.0.1:${srv.port}`, token: "tok_test", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" },
+          authState: { kind: "local_only" },
+          machines: [{ ...machine, workspaceCleanup: "6h" }, { ...machine, id: "dev_m2", workspaceCleanup: "bogus" }],
+          projects: [],
+          threads: [],
+          attention: [],
+          subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {},
+      },
+    );
+    try {
+      expect(bridge.machines().map(m => m.workspaceCleanup)).toEqual(["6h", undefined]);
+      await bridge.editQueued("thr_1", "itm_q", "Edited");
+      const receipt = await bridge.approve("thr_1", "apr_1", "decline", "Use trash instead");
+      expect(receipt.feedback).toBe("Use trash instead");
+      await bridge.approve("thr_1", "apr_2", "decline");
+      await bridge.declineSecret("thr_1", "sec_1");
+      await bridge.setWorkspaceCleanup("dev_m1", "1h");
+      expect(dispatched).toEqual([
+        { kind: "editQueued", threadId: "thr_1", queuedId: "itm_q", text: "Edited" },
+        { kind: "approve", threadId: "thr_1", requestId: "apr_1", decision: "decline", feedback: "Use trash instead" },
+        { kind: "approve", threadId: "thr_1", requestId: "apr_2", decision: "decline" },
+        { kind: "declineSecret", threadId: "thr_1", requestId: "sec_1" },
+        { kind: "setWorkspaceCleanup", machineId: "dev_m1", after: "1h" },
+      ]);
+      refusal = "unsupported_op";
+      await expect(bridge.declineSecret("thr_1", "sec_1")).rejects.toThrow("unsupported_op");
+      await expect(bridge.editQueued("thr_1", "itm_q", "Late")).rejects.toThrow("unsupported_op");
+    } finally {
+      bridge.close();
+      srv.stop(true);
+    }
+  });
+
   test("DesktopBridgeDataSource.usage() filters range/runtime honestly and never fabricates splits or machine-filtered totals", () => {
     const daily = Array.from({ length: 10 }, (_, idx) => ({
       date: `2026-12-${String(10 + idx).padStart(2, "0")}`,

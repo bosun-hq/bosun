@@ -34,6 +34,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             active_runs: 1,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
                 RuntimeStatusView {
@@ -168,6 +169,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             active_runs: 0,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
                 RuntimeStatusView {

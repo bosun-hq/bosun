@@ -289,6 +289,7 @@ export function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const typeIcon =
     item.type === "file_change" ? <FileCode2 size={16} strokeWidth={1.8} /> :
@@ -305,10 +306,13 @@ export function ApprovalCard({
   const submit = async (decision: ApprovalDecision, note?: string) => {
     if (busy) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       await onApprove(item.id, decision, note);
       setDeclining(false);
       setFeedback("");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
     } finally {
       setBusy(false);
     }
@@ -486,6 +490,22 @@ export function ApprovalCard({
                 </div>
               ))}
             </div>
+          </div>
+        )}
+
+        {submitError && pending && (
+          <div
+            data-testid={`approval-error:${item.id}`}
+            role="alert"
+            style={{
+              fontSize: 12,
+              color: "var(--danger-fg)",
+              padding: "6px 10px",
+              borderRadius: 8,
+              background: "var(--danger-bg)",
+            }}
+          >
+            {submitError}
           </div>
         )}
 
@@ -1202,6 +1222,7 @@ export function SecretCard({
   const defaultDelivery: SecretDelivery = item.consumer ? "use" : item.login ? "runtime_login" : "file";
   const [delivery, setDelivery] = useState<SecretDelivery>(defaultDelivery);
   const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -1216,10 +1237,27 @@ export function SecretCard({
     const raw = secretValue;
     if (!raw.trim() || busy) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       await onProvide(item.id, raw, delivery);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
     } finally {
       setSecretValue("");
+      setBusy(false);
+    }
+  };
+
+  const handleDecline = async () => {
+    if (busy) return;
+    setSecretValue("");
+    setBusy(true);
+    setSubmitError(null);
+    try {
+      await onDecline(item.id);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
+    } finally {
       setBusy(false);
     }
   };
@@ -1321,6 +1359,22 @@ export function SecretCard({
             </>
           )}
 
+          {submitError && waiting && (
+            <div
+              data-testid={`secret-error:${item.id}`}
+              role="alert"
+              style={{
+                fontSize: 12,
+                color: "var(--danger-fg)",
+                padding: "6px 10px",
+                borderRadius: 8,
+                background: "var(--danger-bg)",
+              }}
+            >
+              {submitError}
+            </div>
+          )}
+
           {item.resolution && (
             <div style={{ fontSize: 12, color: "var(--description)" }}>{item.resolution}</div>
           )}
@@ -1340,10 +1394,7 @@ export function SecretCard({
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={busy}
-              onClick={async () => {
-                setSecretValue("");
-                await onDecline(item.id);
-              }}
+              onClick={() => void handleDecline()}
             >
               拒绝
             </button>
