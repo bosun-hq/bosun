@@ -203,6 +203,13 @@ describe("buildWorkTasks", () => {
     expect(task({ state: "cancelled" }).status).toBe("done");
   });
 
+  it("stops asking about a failed subtask once its session moved on, and keeps the failure visible", () => {
+    const task = (updatedAt: number) =>
+      tasksById({ threads: [thread("root", { updatedAt })], subtasks: [subtask("s", { parentThreadId: "root", state: "failed", updatedAt: 200 })] }).get("s")!;
+    expect(task(200)).toMatchObject({ status: "needs_you", note: "失败" });
+    expect(task(300)).toMatchObject({ status: "done", note: "失败" });
+  });
+
   it("treats a pending check as running, and a failed one as waiting for the user until the session moves on", () => {
     const root = (watches: DeliveryWatchRecord[], updatedAt = 100) =>
       tasksById({ threads: [thread("root", { updatedAt, badge: "new_result" })], deliveryWatches: watches }).get("root")!;
