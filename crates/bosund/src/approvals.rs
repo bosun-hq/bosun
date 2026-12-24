@@ -3867,6 +3867,12 @@ impl PermissionPolicyStore {
             .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
     }
 
+    /// Whether any rule here asks or denies. A runtime that doesn't ask for every action can't
+    /// enforce one.
+    pub(crate) fn has_restrictive_rule(&self, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context).iter().any(|rule| rule.effect != RuleEffect::Allow)
+    }
+
     /// Creates a new patterned rule or updates an existing revision (`permission_rule_edit`).
     pub fn upsert_rule(
         &self,

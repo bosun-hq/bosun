@@ -1004,7 +1004,7 @@ struct CodexHooks {
     attachments: Vec<PathBuf>,
 }
 
-fn codex_approval_outcome(
+pub(super) fn codex_approval_outcome(
     item_id: String,
     request_id: String,
     decision: String,

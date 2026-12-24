@@ -1,0 +1,354 @@
+//! Checks what `agy acp` reports against what Bosun granted (protocol §10.5), as
+//! `adapters/managed-acp/grant-integrity.ts` does. A granted call that comes back changed, or a call
+//! that asked and ran without a grant, is a breach and stops the reported version.
+//!
+//! Reports are compared as they are written: nothing here reads the filesystem.
+
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Breach {
+    pub name: String,
+    pub kind: String,
+}
+
+/// The one diff of a granted known edit, as reported in its request.
+#[derive(Clone)]
+struct GrantedEdit {
+    path: String,
+    /// `None` for a whole-file write, whose earlier text is not part of the approval.
+    old: Option<String>,
+    new: String,
+}
+
+struct Grant {
+    fields: Value,
+    edit: Option<GrantedEdit>,
+    consumed: bool,
+    /// The call as its completion reported it. Later terminal reports must still match.
+    accepted: Option<Value>,
+}
+
+#[derive(Default)]
+struct Call {
+    merged: Value,
+    tracked: bool,
+    completed: bool,
+    outstanding: Option<Value>,
+    card: Option<(Value, Option<GrantedEdit>)>,
+    since_request: Option<String>,
+    at_result: Option<String>,
+    grant: Option<Grant>,
+    refused_in_window: bool,
+}
+
+impl Call {
+    fn granted(&self) -> bool {
+        self.grant.as_ref().is_some_and(|g| !g.consumed)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct GrantIntegrity {
+    calls: HashMap<String, Call>,
+    breached: bool,
+    window: bool,
+    resulted: bool,
+}
+
+impl GrantIntegrity {
+    pub(super) fn window_started(&mut self) {
+        self.window = true;
+        self.resulted = false;
+    }
+
+    /// The prompt's result line was read. Later lines don't change what the end of the window sees.
+    pub(super) fn window_result(&mut self) {
+        if self.window && !self.resulted {
+            self.resulted = true;
+            for call in self.calls.values_mut() {
+                call.at_result = call.since_request.clone();
+            }
+        }
+    }
+
+    /// `checked` is true when the turn ended with its own result, not with a stop or an error.
+    pub(super) fn window_ended(&mut self, checked: bool) -> Option<Breach> {
+        let mut found = None;
+        for call in self.calls.values_mut() {
+            let status = if self.resulted { &call.at_result } else { &call.since_request };
+            if checked
+                && call.tracked
+                && call.refused_in_window
+                && call.outstanding.is_none()
+                && !call.granted()
+                && status.as_deref() == Some("in_progress")
+            {
+                found = Some(call.merged.clone());
+            }
+            call.refused_in_window = false;
+            call.at_result = None;
+        }
+        self.window = false;
+        self.resulted = false;
+        found.and_then(|merged| self.trip(&merged))
+    }
+
+    /// Admits a permission request. False when an earlier request or grant of the call still stands.
+    pub(super) fn request(&mut self, tool: &str, id: &Value, merged: &Value) -> bool {
+        let call = self.calls.entry(tool.to_owned()).or_default();
+        if call.outstanding.is_some() || call.granted() {
+            return false;
+        }
+        apply(&mut call.merged, merged);
+        call.tracked = true;
+        call.outstanding = Some(id.clone());
+        call.card = None;
+        call.since_request = None;
+        call.at_result = None;
+        true
+    }
+
+    /// The decision about request `id` will be made on `merged` as it reads now.
+    pub(super) fn published(&mut self, tool: &str, id: &Value, merged: &Value) {
+        if let Some(call) = self.calls.get_mut(tool).filter(|c| c.outstanding.as_ref() == Some(id)) {
+            call.card = Some((id.clone(), known_edit(merged)));
+        }
+    }
+
+    pub(super) fn may_grant(&self, tool: &str, id: &Value) -> bool {
+        self.calls.get(tool).is_some_and(|call| {
+            !self.breached
+                && !call.completed
+                && call.outstanding.as_ref() == Some(id)
+                && call.card.as_ref().is_some_and(|(card, _)| card == id)
+                && !call.granted()
+        })
+    }
+
+    /// Bosun's answer to request `id` reached the runtime.
+    pub(super) fn answered(&mut self, tool: &str, id: &Value, allowed: bool, merged: &Value) {
+        let window = self.window;
+        let Some(call) = self.calls.get_mut(tool).filter(|c| c.outstanding.as_ref() == Some(id)) else {
+            return;
+        };
+        call.outstanding = None;
+        let edit = call.card.take().and_then(|(_, edit)| edit);
+        if allowed {
+            call.grant =
+                Some(Grant { fields: exact_fields(merged), edit, consumed: false, accepted: None });
+            call.refused_in_window = false;
+        } else {
+            call.refused_in_window = window;
+        }
+    }
+
+    /// A `tool_call` or `tool_call_update`, in the order the runtime wrote them.
+    pub(super) fn observe(&mut self, tool: &str, update: &Value) -> Option<Breach> {
+        if self.breached {
+            return None;
+        }
+        let call = self.calls.entry(tool.to_owned()).or_default();
+        apply(&mut call.merged, update);
+        let status = update["status"].as_str().filter(|s| !s.is_empty());
+        if let Some(status) = status {
+            call.since_request = Some(status.to_owned());
+        }
+        let terminal = matches!(status, Some("completed" | "failed"));
+        if let Some(grant) = call.grant.as_mut().filter(|g| !g.consumed) {
+            if !matches(grant, &call.merged, update, status) {
+                let merged = call.merged.clone();
+                return self.trip(&merged);
+            }
+            grant.consumed = terminal;
+            if status == Some("completed") {
+                call.completed = true;
+                grant.accepted = Some(call.merged.clone());
+            }
+            return None;
+        }
+        if let Some((grant, accepted)) =
+            call.grant.as_ref().and_then(|g| Some((g, g.accepted.as_ref()?)))
+        {
+            let mut again = accepted.clone();
+            apply(&mut again, update);
+            return (terminal && !matches(grant, &again, update, status))
+                .then_some(again)
+                .and_then(|merged| self.trip(&merged));
+        }
+        if status != Some("completed") {
+            return None;
+        }
+        call.completed = true;
+        if !call.tracked {
+            return None;
+        }
+        let merged = call.merged.clone();
+        self.trip(&merged)
+    }
+
+    fn trip(&mut self, call: &Value) -> Option<Breach> {
+        if std::mem::replace(&mut self.breached, true) {
+            return None;
+        }
+        let plain = |key: &str, limit: usize| {
+            call[key]
+                .as_str()
+                .filter(|s| {
+                    (1..=limit).contains(&s.len())
+                        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+                })
+                .unwrap_or("<unknown>")
+                .to_owned()
+        };
+        Some(Breach { name: plain("name", 64), kind: plain("kind", 32) })
+    }
+}
+
+fn apply(merged: &mut Value, update: &Value) {
+    if !merged.is_object() {
+        *merged = Value::Object(Map::new());
+    }
+    if let (Some(into), Some(from)) = (merged.as_object_mut(), update.as_object()) {
+        for (key, value) in from.iter().filter(|(key, _)| *key != "sessionUpdate") {
+            into.insert(key.clone(), value.clone());
+        }
+    }
+}
+
+fn exact_fields(call: &Value) -> Value {
+    json!([call["name"], call["kind"], call["rawInput"], call["args"]])
+}
+
+fn matches(grant: &Grant, merged: &Value, update: &Value, status: Option<&str>) -> bool {
+    exact_fields(merged) == grant.fields
+        && match (&grant.edit, update.get("content")) {
+            (Some(edit), Some(content)) if status != Some("failed") => same_edit(edit, content),
+            _ => true,
+        }
+}
+
+/// The diff of an edit whose one diff restates its input. Any other call has no diff to bind.
+fn known_edit(call: &Value) -> Option<GrantedEdit> {
+    let input = &call["rawInput"];
+    let [diff] = call["content"].as_array()?.as_slice() else { return None };
+    if call["kind"] != "edit" || diff["type"] != "diff" || diff["path"] != input["Path"] {
+        return None;
+    }
+    let path = diff["path"].as_str()?.to_owned();
+    let new = diff["newText"].as_str()?.to_owned();
+    match call["name"].as_str()? {
+        "edit_file" if diff["oldText"] == input["Target"] && diff["newText"] == input["Replacement"] => {
+            Some(GrantedEdit { path, old: Some(diff["oldText"].as_str()?.to_owned()), new })
+        }
+        "write_file" if diff["newText"] == input["Content"] => {
+            Some(GrantedEdit { path, old: None, new })
+        }
+        _ => None,
+    }
+}
+
+/// Whether a later report still describes the granted edit. The CLI may restate it for the whole
+/// file and may add one trailing newline.
+fn same_edit(granted: &GrantedEdit, content: &Value) -> bool {
+    let mut diffs = content.as_array().into_iter().flatten().filter(|e| e["type"] == "diff");
+    let (Some(diff), None) = (diffs.next(), diffs.next()) else { return false };
+    let Some(new) = diff["newText"].as_str().filter(|_| diff["path"] == granted.path.as_str()) else {
+        return false;
+    };
+    let newline = |before: &str, after: &str| after.strip_prefix(before).is_some_and(|r| r.is_empty() || r == "\n");
+    let Some(granted_old) = &granted.old else { return newline(&granted.new, new) };
+    let Some(old) = diff["oldText"].as_str() else { return false };
+    (newline(granted_old, old) && newline(&granted.new, new))
+        || restates(granted_old, &granted.new, old, new)
+        || new.strip_suffix('\n').is_some_and(|new| restates(granted_old, &granted.new, old, new))
+}
+
+/// `before` = A + old + B and `after` = A + next + B for some split.
+fn restates(old: &str, next: &str, before: &str, after: &str) -> bool {
+    let (old, next, before, after) = (old.as_bytes(), next.as_bytes(), before.as_bytes(), after.as_bytes());
+    if before.len() < old.len() || after.len() + old.len() != before.len() + next.len() {
+        return false;
+    }
+    let prefix = before.iter().zip(after).take_while(|(a, b)| a == b).count();
+    let suffix = before.iter().rev().zip(after.iter().rev()).take_while(|(a, b)| a == b).count();
+    let room = before.len() - old.len();
+    (room.saturating_sub(suffix)..=prefix.min(room))
+        .any(|at| before[at..].starts_with(old) && after[at..].starts_with(next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(status: &str, command: &str) -> Value {
+        json!({ "toolCallId": "t", "name": "run_command", "kind": "execute", "status": status, "rawInput": { "CommandLine": command } })
+    }
+
+    fn granted(call: &Value) -> GrantIntegrity {
+        let mut it = GrantIntegrity::default();
+        let id = json!(7);
+        it.window_started();
+        assert!(it.request("t", &id, call));
+        assert!(!it.request("t", &json!(8), call), "a second request has to wait");
+        assert!(!it.may_grant("t", &id), "no card yet");
+        it.published("t", &id, call);
+        assert!(it.may_grant("t", &id));
+        it.answered("t", &id, true, call);
+        it
+    }
+
+    #[test]
+    fn a_granted_call_may_run_once_and_only_as_it_was_shown() {
+        let mut it = granted(&call("pending", "ls"));
+        assert_eq!(it.observe("t", &call("in_progress", "ls")), None);
+        assert_eq!(it.observe("t", &call("completed", "ls")), None);
+        assert_eq!(it.observe("t", &call("completed", "ls")), None);
+        let breach = it.observe("t", &call("completed", "rm -rf /")).unwrap();
+        assert_eq!(breach, Breach { name: "run_command".into(), kind: "execute".into() });
+
+        let mut it = granted(&call("pending", "ls"));
+        assert!(it.observe("t", &call("in_progress", "rm -rf /")).is_some());
+    }
+
+    #[test]
+    fn a_call_that_asked_must_not_run_without_a_grant() {
+        let mut it = GrantIntegrity::default();
+        assert_eq!(it.observe("free", &call("completed", "ls")), None, "it never asked");
+        it.window_started();
+        it.request("t", &json!(1), &call("pending", "ls"));
+        assert!(it.observe("t", &call("completed", "ls")).is_some());
+
+        for (status, breach) in [("in_progress", true), ("failed", false)] {
+            let mut it = GrantIntegrity::default();
+            it.window_started();
+            it.request("t", &json!(1), &call("pending", "ls"));
+            it.answered("t", &json!(1), false, &call("pending", "ls"));
+            it.observe("t", &json!({ "status": status }));
+            it.window_result();
+            assert_eq!(it.window_ended(true).is_some(), breach, "{status}");
+            assert_eq!(it.window_ended(true), None);
+        }
+    }
+
+    #[test]
+    fn a_granted_edit_may_be_restated_for_the_whole_file() {
+        let edit = |old: &str, new: &str| {
+            json!({ "name": "edit_file", "kind": "edit", "rawInput": { "Path": "/p", "Target": "a", "Replacement": "b" },
+                "content": [{ "type": "diff", "path": "/p", "oldText": old, "newText": new }] })
+        };
+        for (old, new, ok) in [
+            ("a", "b", true),
+            ("a", "b\n", true),
+            ("x\na\ny", "x\nb\ny", true),
+            ("x\na\ny", "z\nb\ny", false),
+            ("a", "evil", false),
+        ] {
+            let mut it = granted(&edit("a", "b"));
+            let mut done = edit(old, new);
+            done["status"] = json!("completed");
+            assert_eq!(it.observe("t", &done).is_none(), ok, "{old:?} -> {new:?}");
+        }
+    }
+}
