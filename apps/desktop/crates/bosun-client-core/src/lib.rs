@@ -71,7 +71,7 @@ pub use state::{
     AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
-    PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, QuotaBarView,
+    PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
     ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,

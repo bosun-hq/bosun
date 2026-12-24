@@ -539,12 +539,18 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
       // 2. Start Mobile WebLiveSession AND connect Rust Desktop Process #1 (arming a mid-pagination drop!)
       const mobileKeys = new MemoryDeviceKeyStore();
       await saveDeviceKeys(mobileKeys, mobileDevice);
+      const sentToMobile: Record<string, unknown>[] = [];
       mobileSession = new WebLiveSession({
         relayUrl: relayWsUrl,
         accountId: keys.account,
         keyStore: mobileKeys,
         localStore: new MemoryLocalStore(),
         allowInsecureLoopback: true,
+        openSocket: url => {
+          const socket = new WebSocket(url);
+          socket.addEventListener("message", ({ data }) => sentToMobile.push(JSON.parse(String(data))));
+          return socket;
+        },
       });
       await mobileSession.start();
 
@@ -593,6 +599,12 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
       expect(wireTap.sentByServer.filter(m => m.t === "devs_end" && m.more === true).length).toBeGreaterThanOrEqual(2);
       expect(wireTap.sentByServer.filter(m => m.t === "grants_end" && m.more === true).length).toBeGreaterThanOrEqual(1);
       expect(wireTap.sentByServer.filter(m => m.t === "discs_end" && m.more === true).length).toBeGreaterThanOrEqual(1);
+
+      // Frames are ephemeral: the relay never sends them to a subscriber that is still catching up, and a synced
+      // timeline alone does not prove catch-up is over. `meta_live` marks the point from which frames are forwarded.
+      const isLive = (sent: Record<string, unknown>[]) =>
+        sent.some(m => m.t === "meta_live" && m.thread === targetThreadId);
+      await waitFor(() => isLive(wireTap.sentByServer) && isLive(sentToMobile));
 
       // 3. LIVE STREAMING (`frm`): out-of-order idx + replay duplicate + reasoning -> clean final `rec` handoff!
       const now = Date.now();
