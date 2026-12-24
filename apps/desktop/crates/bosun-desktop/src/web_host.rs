@@ -22,7 +22,7 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput,
-    ThemeMode,
+    SecretDelivery, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -775,7 +775,11 @@ enum DesktopBridgeAction {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
-        value: String,
+        value: BridgeSecret,
+        /// `use` | `runtime_login` | `file`. Absent lets the engine pick the least exposing
+        /// delivery the request offers; an unknown string is refused, never replaced.
+        #[serde(default)]
+        delivery: Option<String>,
     },
     DeclineSecret {
         #[serde(rename = "threadId")]
@@ -886,6 +890,12 @@ enum DesktopBridgeAction {
         artifact_id: String,
         #[serde(rename = "openBrowser", default = "default_true")]
         open_browser: bool,
+    },
+    LoadArtifactPreview {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
     },
     SendEmailOtp {
         #[serde(rename = "serviceUrl")]
@@ -1002,6 +1012,35 @@ enum DesktopBridgeAction {
     },
     ReconcileLocalMachine,
     SignOut,
+}
+
+/// A secret value as it arrives on the bridge. It is never printed: `Debug` is redacted, and a
+/// value of the wrong JSON type is refused without being echoed into the error body.
+struct BridgeSecret(Zeroizing<String>);
+
+impl std::fmt::Debug for BridgeSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for BridgeSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)
+            .map(|value| Self(Zeroizing::new(value)))
+            .map_err(|_| serde::de::Error::custom("secret value must be a string"))
+    }
+}
+
+/// Reads the `delivery` of a `provideSecret` action. Fail closed: an unknown delivery is an error
+/// (HTTP 400), never coerced into another way of handing the secret to the runtime.
+fn parse_secret_delivery(raw: Option<&str>) -> Result<Option<SecretDelivery>, String> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => SecretDelivery::from_wire(raw)
+            .map(Some)
+            .ok_or_else(|| "unsupported secret delivery (expected use, runtime_login or file)".to_owned()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1259,10 +1298,25 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
             value,
-        } => ClientAction::SubmitSecret {
-            thread_id,
-            request_id,
-            value: Zeroizing::new(value),
+            delivery,
+        } => match parse_secret_delivery(delivery.as_deref()) {
+            Ok(delivery) => ClientAction::SubmitSecret {
+                thread_id,
+                request_id,
+                value: value.0,
+                delivery,
+            },
+            Err(reason) => {
+                // `value` is dropped (and zeroized) here; the body names only the delivery rule.
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": reason }),
+                )
+                .await?;
+                return Ok(());
+            }
         },
         DesktopBridgeAction::DeclineSecret {
             thread_id,
@@ -1436,6 +1490,13 @@ async fn handle_bridge_action(
             artifact_id,
             open_browser,
         },
+        DesktopBridgeAction::LoadArtifactPreview {
+            thread_id,
+            artifact_id,
+        } => ClientAction::LoadArtifactPreview {
+            thread_id,
+            artifact_id,
+        },
         DesktopBridgeAction::SendEmailOtp { service_url, email } => {
             ClientAction::SendEmailOtp { service_url, email }
         }
@@ -1576,6 +1637,14 @@ async fn handle_bridge_action(
                     "shellUrl": info.shell_url,
                     "contentUrl": info.content_url
                 }),
+                // Verified content travels in this one answer only: the snapshot is re-sent on
+                // every state change and must not carry it.
+                ActionOutcome::ArtifactPreview {
+                    artifact_id,
+                    version,
+                    html,
+                    text,
+                } => artifact_preview_outcome_json(&artifact_id, version, html, text),
                 ActionOutcome::SearchResults(hits) => json!({ "kind": "searchResults", "hits": hits }),
                 ActionOutcome::SignedIn { account_id, email } => {
                     json!({ "kind": "signedIn", "accountId": account_id, "email": email })
@@ -1665,6 +1734,28 @@ async fn handle_bridge_action(
             .await
         }
     }
+}
+
+/// `{ kind: "artifactPreview", artifactId, version, html?, text? }`: exactly one of `html` /
+/// `text` is present, the other key is absent.
+fn artifact_preview_outcome_json(
+    artifact_id: &str,
+    version: u64,
+    html: Option<String>,
+    text: Option<String>,
+) -> Value {
+    let mut out = json!({
+        "kind": "artifactPreview",
+        "artifactId": artifact_id,
+        "version": version,
+    });
+    if let Some(html) = html {
+        out["html"] = json!(html);
+    }
+    if let Some(text) = text {
+        out["text"] = json!(text);
+    }
+    out
 }
 
 fn sanitize_relative_path(raw_path: &str) -> Result<PathBuf, &'static str> {
@@ -3028,6 +3119,293 @@ mod tests {
             assert_eq!(secrets.len(), 1);
             assert!(!start_url.contains(&secrets[0]));
             assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_secret_actions_parse_strictly_and_never_echo_the_value() {
+        // Pure parsing: the delivery is optional, and only the three wire names are accepted.
+        assert_eq!(parse_secret_delivery(None), Ok(None));
+        assert_eq!(parse_secret_delivery(Some("use")), Ok(Some(SecretDelivery::Use)));
+        assert_eq!(
+            parse_secret_delivery(Some("runtime_login")),
+            Ok(Some(SecretDelivery::RuntimeLogin))
+        );
+        assert_eq!(parse_secret_delivery(Some("file")), Ok(Some(SecretDelivery::File)));
+        for unknown in ["", "File", "runtimeLogin", "env", "clipboard"] {
+            assert!(parse_secret_delivery(Some(unknown)).is_err(), "{unknown:?}");
+        }
+
+        let provide: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1",
+            "value": "PLAINTEXT-bridge-value", "delivery": "runtime_login",
+        }))
+        .unwrap();
+        assert!(
+            !format!("{provide:?}").contains("PLAINTEXT-bridge-value"),
+            "a bridge action must be printable without its secret"
+        );
+        let DesktopBridgeAction::ProvideSecret { thread_id, request_id, value, delivery } = provide
+        else {
+            panic!("expected provideSecret");
+        };
+        assert_eq!((thread_id.as_str(), request_id.as_str()), ("thr_1", "sec_1"));
+        assert_eq!(value.0.as_str(), "PLAINTEXT-bridge-value");
+        assert_eq!(delivery.as_deref(), Some("runtime_login"));
+
+        let without_delivery: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1", "value": "v",
+        }))
+        .unwrap();
+        assert!(matches!(
+            without_delivery,
+            DesktopBridgeAction::ProvideSecret { delivery: None, .. }
+        ));
+
+        let decline: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "declineSecret", "threadId": "thr_1", "requestId": "sec_1",
+        }))
+        .unwrap();
+        assert!(matches!(
+            decline,
+            DesktopBridgeAction::DeclineSecret { thread_id, request_id }
+                if thread_id == "thr_1" && request_id == "sec_1"
+        ));
+
+        // A value of the wrong JSON type is refused without repeating it.
+        let err = serde_json::from_value::<DesktopBridgeAction>(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1", "value": 4815162342u64,
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("secret value must be a string"), "{err}");
+        assert!(!err.contains("4815162342"), "{err}");
+    }
+
+    #[test]
+    fn desktop_web_host_rejects_unknown_secret_delivery_and_bridges_decline() {
+        const SECRET: &str = "PLAINTEXT-bridge-secret-42";
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_secret_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        let pending = engine
+            .state()
+            .attention
+            .iter()
+            .find(|a| a.kind == bosun_client_core::AttentionKind::Secret)
+            .expect("demo world has a pending secret request")
+            .clone();
+        let secret_status = |engine: &ClientEngine| {
+            engine.all_thread_details()[&pending.thread_id]
+                .timeline
+                .iter()
+                .find_map(|it| match it {
+                    bosun_client_core::TimelineItemView::SecretRequest {
+                        request_id,
+                        status,
+                        ..
+                    } if request_id == &pending.request_id => Some(*status),
+                    _ => None,
+                })
+                .expect("secret card")
+        };
+
+        bridge.block_on(async {
+            let post = |body: Value| {
+                let body = body.to_string();
+                format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+
+            // An unknown delivery is a 400: it must NOT fall back to another delivery.
+            for delivery in ["clipboard", "USE", ""] {
+                let (st, _, resp) = raw_http(
+                    addr,
+                    &post(json!({
+                        "kind": "provideSecret",
+                        "threadId": pending.thread_id,
+                        "requestId": pending.request_id,
+                        "value": SECRET,
+                        "delivery": delivery,
+                    })),
+                )
+                .await;
+                assert_eq!(st, 400, "{delivery:?}: {resp}");
+                assert!(resp.contains("unsupported secret delivery"), "{resp}");
+                assert!(!resp.contains(SECRET), "an error body must never echo the secret");
+            }
+            // So is a delivery or a value of the wrong JSON type, and an empty value.
+            for body in [
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": SECRET, "delivery": 1 }),
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": 4815162342u64 }),
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": "  ", "delivery": "file" }),
+            ] {
+                let (st, _, resp) = raw_http(addr, &post(body)).await;
+                assert_eq!(st, 400, "{resp}");
+                assert!(!resp.contains(SECRET) && !resp.contains("4815162342"), "{resp}");
+            }
+            assert_eq!(
+                secret_status(&engine),
+                bosun_client_core::SecretRequestStatus::Pending,
+                "a refused action must leave the request pending"
+            );
+
+            // An unknown request is an error, not a silent success.
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": "sec_does_not_exist",
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": pending.request_id,
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "{resp}");
+            assert_eq!(
+                secret_status(&engine),
+                bosun_client_core::SecretRequestStatus::Cancelled
+            );
+
+            // Declined is final: a second decline is an error, not another success.
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": pending.request_id,
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+            assert!(resp.contains("already_resolved"), "{resp}");
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_web_host_bridges_artifact_previews_with_a_stable_json_shape() {
+        // Wire shape of the request...
+        let parsed: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "loadArtifactPreview", "threadId": "thr_1", "artifactId": "art_1",
+        }))
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            DesktopBridgeAction::LoadArtifactPreview { ref thread_id, ref artifact_id }
+                if thread_id == "thr_1" && artifact_id == "art_1"
+        ));
+        assert!(
+            serde_json::from_value::<DesktopBridgeAction>(
+                json!({ "kind": "loadArtifactPreview", "threadId": "thr_1" })
+            )
+            .is_err(),
+            "the artifact id is required"
+        );
+        // ...and of the answer: the kind of content decides which single key carries it.
+        assert_eq!(
+            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None),
+            json!({ "kind": "artifactPreview", "artifactId": "art_1", "version": 3, "html": "<h1>x</h1>" })
+        );
+        assert_eq!(
+            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into())),
+            json!({ "kind": "artifactPreview", "artifactId": "art_2", "version": 1, "text": "# notes" })
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_artifact_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |payload: Value, with_token: bool| -> (u16, Value) {
+                let body = payload.to_string();
+                let token_hdr = if with_token {
+                    format!("X-Bosun-Desktop-Token: {token}\r\n")
+                } else {
+                    String::new()
+                };
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+            let load = |artifact: &str| {
+                json!({
+                    "kind": "loadArtifactPreview",
+                    "threadId": "thr_gpui_migration",
+                    "artifactId": artifact,
+                })
+            };
+
+            // Artifact content sits behind the same token check as every other bridge action.
+            let (status, resp) = act(load("art_perf_report"), false).await;
+            assert_eq!(status, 401);
+            assert!(resp.get("outcome").is_none());
+
+            let (status, resp) = act(load("art_perf_report"), true).await;
+            assert_eq!(status, 200);
+            assert_eq!(resp["ok"], true);
+            let outcome = resp["outcome"].as_object().expect("outcome object");
+            assert_eq!(outcome.len(), 4, "{:?}", outcome.keys().collect::<Vec<_>>());
+            assert_eq!(outcome["kind"], "artifactPreview");
+            assert_eq!(outcome["artifactId"], "art_perf_report");
+            assert_eq!(outcome["version"], 1);
+            let html = outcome["html"].as_str().expect("html content");
+            assert!(html.contains("<html") && html.len() > 200);
+            assert!(!outcome.contains_key("text"));
+
+            let (status, resp) = act(load("art_missing"), true).await;
+            assert_eq!(status, 400);
+            assert_eq!(resp["ok"], false);
+            assert_eq!(resp["error"], "Artifact not found: art_missing");
         });
 
         let _ = std::fs::remove_dir_all(&tmp);

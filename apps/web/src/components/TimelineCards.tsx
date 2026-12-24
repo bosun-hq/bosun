@@ -1229,6 +1229,7 @@ export function SecretCard({
   const defaultDelivery: SecretDelivery = item.consumer ? "use" : item.login ? "runtime_login" : "file";
   const [delivery, setDelivery] = useState<SecretDelivery>(defaultDelivery);
   const [busy, setBusy] = useState(false);
+  // Why the machine (or the local core) refused the last attempt. The card stays waiting.
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -1284,7 +1285,13 @@ export function SecretCard({
         contextMono
         status={
           <span className={`badge ${waiting ? "badge--warning" : item.state === "saved" ? "badge--success" : "badge--neutral"}`}>
-            {waiting ? "待提供" : item.state === "saved" ? "已加密送达" : "已拒绝"}
+            {waiting
+              ? "待提供"
+              : item.state === "saved"
+                ? "已加密送达"
+                : item.state === "deleted"
+                  ? "已删除"
+                  : "已拒绝"}
           </span>
         }
       />
@@ -1373,6 +1380,7 @@ export function SecretCard({
           {item.resolution && (
             <div style={{ fontSize: 12, color: "var(--description)" }}>{item.resolution}</div>
           )}
+
         </div>
 
         {waiting && (
@@ -1389,6 +1397,7 @@ export function SecretCard({
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={busy}
+              data-testid={`secret-decline:${item.id}`}
               onClick={() => void handleDecline()}
             >
               拒绝

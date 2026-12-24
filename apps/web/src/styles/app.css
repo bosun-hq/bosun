@@ -2413,6 +2413,16 @@ a:focus-visible,
   border-radius: 10px;
 }
 
+.bosun-artifact-pane__notice {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-bottom: 1px solid var(--danger-border);
+}
+
 .bosun-artifact-pane__body {
   flex: 1 1 auto;
   min-height: 0;

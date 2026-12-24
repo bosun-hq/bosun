@@ -912,6 +912,8 @@ impl BosunApp {
             thread_id,
             request_id,
             value,
+            // The engine picks the least exposing delivery the request offers.
+            delivery: None,
         });
         // Never announce delivery before the engine reports the outcome.
         cx.spawn(async move |this, cx| {
@@ -924,6 +926,39 @@ impl BosunApp {
                         app.set_local_toast(
                             NoticeTone::Error,
                             format!("密钥提交失败：{err}"),
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn decline_secret_for_request(
+        &mut self,
+        thread_id: String,
+        request_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A value typed into the card is dropped as soon as the user refuses the request.
+        self.clear_secret_input(window, cx);
+        let rx = self.bridge.dispatch_for_result(ClientAction::DeclineSecret {
+            thread_id,
+            request_id,
+        });
+        // The card only changes once the engine reports the machine's answer.
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_local_toast(NoticeTone::Info, "已拒绝提供密钥", cx);
+                    }
+                    Err(err) => {
+                        app.set_local_toast(
+                            NoticeTone::Error,
+                            format!("拒绝密钥请求失败：{err}"),
                             cx,
                         );
                     }

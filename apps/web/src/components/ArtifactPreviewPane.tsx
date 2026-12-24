@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ExternalLink, FileCode2, FileText, Globe, Image as ImageIcon, RefreshCw, ShieldAlert, X } from "lucide-react";
 import { formatBytes, type ArtifactItem } from "@bosun/client-core";
 
@@ -181,6 +181,7 @@ export function ArtifactPreviewPane({
   onClose: () => void;
 }) {
   const [openingExternal, setOpeningExternal] = useState(false);
+  const [externalError, setExternalError] = useState<string | null>(null);
 
   const title = item?.title ?? fallbackTitle ?? "产物预览";
   const isActive = item?.state === "active";
@@ -195,12 +196,21 @@ export function ArtifactPreviewPane({
     return buildSandboxedArtifactSrcDoc(item.previewHtml, { theme });
   }, [hasHtml, item?.previewHtml, theme]);
 
+  // A failure belongs to the artifact version it happened for.
+  useEffect(() => {
+    setExternalError(null);
+  }, [item?.id, item?.version, item?.state]);
+
   const handleOpenExternal = async () => {
     if (!item || !isActive || openingExternal) return;
     if (onOpenExternal) {
       setOpeningExternal(true);
+      setExternalError(null);
       try {
         await onOpenExternal(item.id);
+      } catch (err) {
+        // Opening downloads and verifies the content first; say why nothing opened.
+        setExternalError(err instanceof Error && err.message ? err.message : "无法在系统浏览器打开此产物，请稍后重试。");
       } finally {
         setOpeningExternal(false);
       }
@@ -272,6 +282,12 @@ export function ArtifactPreviewPane({
           </button>
         </div>
       </div>
+
+      {externalError && isActive && (
+        <div className="bosun-artifact-pane__notice" role="alert" data-testid="artifact-external-error">
+          {externalError}
+        </div>
+      )}
 
       <div className="bosun-artifact-pane__body">
         {!item ? (
