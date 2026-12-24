@@ -13,7 +13,7 @@ import {
   type RuntimeLabel,
   type ThreadId,
 } from "@bosun/client-core";
-import { threadTitle } from "../screens/NewThreadScreen.tsx";
+import { threadTitle, unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
@@ -150,12 +150,15 @@ export function TaskOrchestratorModal({
   home,
   onClose,
   onCreated,
+  onCreatedUnsent,
 }: {
   source: BosunDataSource;
   /** Keeps the plan inside this project and opens its lead session as a Thread of it. */
   home?: ProjectHome;
   onClose: () => void;
   onCreated: (threadId: ThreadId) => void;
+  /** The thread is there, but the task did not reach it. */
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
 }) {
   const [sourceRev, setSourceRev] = useState(0);
   // React to live machine/project/runtime inventory updates while modal is open
@@ -443,7 +446,13 @@ export function TaskOrchestratorModal({
       });
       onClose();
       onCreated(threadId);
-    } catch {
+    } catch (err) {
+      const unsent = onCreatedUnsent && unsentStart(err, prompt);
+      if (unsent) {
+        onClose();
+        onCreatedUnsent(unsent);
+        return;
+      }
       setError("未能启动跨机编排，请检查机器连接与权限后重试。");
     } finally {
       setSubmitting(false);

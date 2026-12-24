@@ -1,13 +1,21 @@
-import { useEffect, useState, type RefObject } from "react";
+import { useEffect, useRef, type RefObject } from "react";
 
 const FOCUSABLE = "input:not([type=file]), textarea, select, button, a[href], [tabindex]";
 
-/** Keeps Tab inside an open dialog, and gives the focus back to where it was when the dialog closes. */
-export function useModalFocus(dialog: RefObject<HTMLElement | null>): void {
+/**
+ * Keeps Tab inside an open dialog, and gives the focus back to where it was when the dialog closes.
+ * A dialog that can hide and come back passes `shown`.
+ */
+export function useModalFocus(dialog: RefObject<HTMLElement | null>, shown = true): void {
   // Read while rendering: `autoFocus` moves the focus before effects run.
-  const [opener] = useState(() => document.activeElement);
+  const opener = useRef<Element | null>(null);
+  const wasShown = useRef(false);
+  if (shown && !wasShown.current) opener.current = document.activeElement;
+  wasShown.current = shown;
 
   useEffect(() => {
+    if (!shown) return;
+    const back = opener.current;
     const onTab = (e: KeyboardEvent) => {
       // A dialog that waits behind another one is hidden.
       if (e.key !== "Tab" || !dialog.current || dialog.current.closest("[hidden]")) return;
@@ -18,7 +26,7 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>): void {
       const last = items[items.length - 1];
       if (!first || !last) return;
       const active = document.activeElement;
-      const outside = !dialog.current.contains(active);
+      const outside = active === dialog.current || !dialog.current.contains(active);
       if (e.shiftKey ? active === first || outside : active === last || outside) {
         e.preventDefault();
         (e.shiftKey ? last : first).focus();
@@ -27,7 +35,7 @@ export function useModalFocus(dialog: RefObject<HTMLElement | null>): void {
     window.addEventListener("keydown", onTab);
     return () => {
       window.removeEventListener("keydown", onTab);
-      if (opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      if (back instanceof HTMLElement && back.isConnected) back.focus();
     };
-  }, [dialog, opener]);
+  }, [dialog, shown]);
 }

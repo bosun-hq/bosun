@@ -16,6 +16,7 @@ import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
 import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
+import type { UnsentStart } from "./NewThreadScreen.tsx";
 import { PROJECT_TOOL_TITLE, ProjectToolPanel, type ProjectTool } from "./TasksTab.tsx";
 
 export type ProjectView = "chat" | "tasks" | "context" | ProjectTool;
@@ -100,6 +101,7 @@ export function ProjectScreen({
   renderNewThread,
   onBack,
   onOpenThread,
+  onCreatedUnsent,
   onOpenSubtask,
   onOpenMachineSettings,
   onOpenConnectMachine,
@@ -118,6 +120,7 @@ export function ProjectScreen({
   renderNewThread: (tabs: React.ReactNode, onClose: () => void) => React.ReactNode;
   onBack?: () => void;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
+  onCreatedUnsent: (unsent: UnsentStart) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
   onOpenConnectMachine?: () => void;
@@ -227,7 +230,7 @@ export function ProjectScreen({
         </div>
       )}
       {orchestratorOpen && (
-        <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
+        <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} onCreatedUnsent={onCreatedUnsent} />
       )}
     </div>
   );

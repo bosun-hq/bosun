@@ -20,6 +20,7 @@ import {
   WebAccountClient,
   WebDeviceKeys,
   WebRecoverySyncStore,
+  successorOf,
   type ArtifactItem,
   type BosunDataSource,
   type DeviceKeyStore,
@@ -58,7 +59,7 @@ import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
 import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
 import { MobileDockNav } from "./components/Primitives.tsx";
 import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
-import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
+import { NewThreadScreen, type UnsentStart } from "./screens/NewThreadScreen.tsx";
 import { SettingsTab, type SettingsSubpage } from "./screens/SettingsTab.tsx";
 import {
   isLoopbackBrowserOrigin,
@@ -280,7 +281,8 @@ function BosunShell({
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
-  const [moving, setMoving] = useState<{ threadId: ThreadId; resume: boolean } | null>(null);
+  /** The moves on this device that still run or have something to say. The first one that is not away shows. */
+  const [moves, setMoves] = useState<readonly { threadId: ThreadId; resume: boolean; away: boolean }[]>([]);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
@@ -453,6 +455,7 @@ function BosunShell({
     setTerminalOpen(false);
     setRightSplitByParent({});
     setSubtaskNotice(null);
+    setMoves([]);
     setMobileReturnParentId(null);
     setMobileArtifact(null);
     artifactLoadSeqRef.current += 1;
@@ -482,6 +485,7 @@ function BosunShell({
       workspace.clearDrafts();
       setRightSplitByParent({});
       setSubtaskNotice(null);
+      setMoves([]);
       setMobileReturnParentId(null);
       setMobileArtifact(null);
       artifactLoadSeqRef.current += 1;
@@ -490,6 +494,26 @@ function BosunShell({
       seenAttentionIdsRef.current = null;
     }
   }, [activeIdentityKey, workspace.clearDrafts]);
+
+  // A thread that moved has no composer any more, whoever moved it. What was typed for it belongs to its successor.
+  useEffect(() => {
+    if (!activeSource) return;
+    const next = new Map<ThreadId, ThreadId>();
+    for (const key of Object.keys(workspace.paneDrafts)) {
+      const from = key.slice(key.indexOf("::") + 2);
+      const seen = new Set([from]);
+      let last = from;
+      for (;;) {
+        const summary = activeSource.thread(last)?.summary;
+        const to = summary && successorOf(summary);
+        if (!to || seen.has(to) || !activeSource.thread(to)) break;
+        seen.add(to);
+        last = to;
+      }
+      if (last !== from) next.set(from, last);
+    }
+    if (next.size > 0) workspace.moveDrafts(next);
+  });
 
   // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute
   // and `notifyShowContent` privacy setting) without spamming on initial boot or sending plaintext remotely.
@@ -706,6 +730,10 @@ function BosunShell({
     return () => sw.removeEventListener?.("message", onMessage);
   }, []);
 
+  // Set below, where the projects are known.
+  const openNewThreadRef = useRef<() => void>(() => {});
+  const afterMoveRef = useRef<(from: ThreadId, to: ThreadId, follow: boolean) => void>(() => {});
+
   // Global shortcuts (`apps/client/src/data/shortcuts.ts`):
   // ⌘K works on both desktop and mobile; remaining shortcuts apply on desktop shell.
   useEffect(() => {
@@ -722,12 +750,7 @@ function BosunShell({
       if (!isDesktop) return;
       if (key === "n") {
         e.preventDefault();
-        setDesktopSettings(null);
-        setPaletteOpen(false);
-        setTab("threads");
-        setCreatingThread(true);
-        setEmptyProjectKey(null);
-        setNewThreadFocusSeq(n => n + 1);
+        openNewThreadRef.current();
       } else if (key === ",") {
         e.preventDefault();
         setPaletteOpen(false);
@@ -995,6 +1018,15 @@ function BosunShell({
     setProjectStart(null);
   };
 
+  /** Opens a thread that was created without what was written for it, and puts that in its composer. */
+  const openUnsent = ({ threadId, text, attachments, message }: UnsentStart, paneId = workspace.focusedPane.id) => {
+    if (paneId === workspace.focusedPane.id) openThread(threadId);
+    else workspace.assignThreadToPane(paneId, threadId);
+    workspace.setPaneDraftText(paneId, threadId, text);
+    workspace.setPaneDraftAttachments(paneId, threadId, attachments);
+    setSubtaskNotice({ parentThreadId: threadId, message });
+  };
+
   const openProject = (key: string, view: ProjectView = "chat") => {
     const home = homes.byKey.get(key);
     if (!home) return;
@@ -1051,6 +1083,7 @@ function BosunShell({
           {...draftProps(`thread:${home.key}`)}
           onBack={onClose}
           onCreated={id => openThread(id)}
+          onCreatedUnsent={unsent => openUnsent(unsent)}
           onOpenMachineSettings={openMachineSettings}
           onOpenConnectMachine={openConnectMachine}
         />
@@ -1060,6 +1093,7 @@ function BosunShell({
         setActiveThreadId(null);
       }}
       onOpenThread={openThreadAt}
+      onCreatedUnsent={openUnsent}
       onOpenSubtask={openSubtaskSplit}
       onOpenMachineSettings={() => openMachineSettings()}
       onOpenConnectMachine={openConnectMachine}
@@ -1088,6 +1122,7 @@ function BosunShell({
         onBack={() => setEmptyProjectKey(null)}
         onCreateState={state => setProjectStart(state === "done" ? null : { key: home.key, failed: state === "failed" })}
         onCreated={id => openThread(id)}
+        onCreatedUnsent={unsent => openUnsent(unsent)}
         onOpenMachineSettings={openMachineSettings}
         onOpenConnectMachine={openConnectMachine}
       />
@@ -1097,30 +1132,47 @@ function BosunShell({
   const incomingTaskDialog = incomingTaskId && (
     <IncomingTaskDialog key={incomingTaskId} taskId={incomingTaskId} source={source} onClose={closeIncomingTask} />
   );
-  const openMove = (threadId: ThreadId, resume = false) => setMoving({ threadId, resume });
-  const moveDialog = moving && (
-    <MoveThreadDialog
-      key={`${moving.threadId}:${moving.resume}`}
-      source={source}
-      homes={homes}
-      threadId={moving.threadId}
-      resume={moving.resume}
-      onClose={() => setMoving(null)}
-      onMoved={(to, follow) => {
-        const from = moving.threadId;
-        setMoving(null);
-        const paneId = workspace.focusedPane.id;
-        const { text, attachments } = workspace.getPaneDraft(paneId, from);
-        if (text || attachments.length > 0) {
-          workspace.setPaneDraftText(paneId, to, text);
-          workspace.setPaneDraftAttachments(paneId, to, attachments);
-          workspace.setPaneDraftText(paneId, from, "");
-          workspace.setPaneDraftAttachments(paneId, from, []);
-        }
-        const shown = tab === "threads" && !creatingThread && (workspace.focusedPane.threadId ?? activeThreadId) === from;
-        if (follow || shown) openThread(to);
-      }}
-    />
+  const openMove = (threadId: ThreadId, resume = false) =>
+    setMoves(prev => [...prev.filter(m => m.threadId !== threadId), { threadId, resume, away: false }]);
+  afterMoveRef.current = (from, to, follow) => {
+    setMoves(prev => prev.filter(m => m.threadId !== from));
+    if (follow) {
+      setDesktopSettings(null);
+      openThread(to);
+      return;
+    }
+    const current = isDesktop ? (workspace.focusedPane.threadId ?? activeThreadId) : activeThreadId;
+    if (tab === "threads" && !creatingThread && !emptyProjectKey && current === from) {
+      openThread(to);
+      // The user may be on another page of the project.
+      setProjectView(projectView);
+    }
+  };
+  const frontMove = moves.find(m => !m.away);
+  // The key keeps running moves alive when the page around them changes, for example to the settings.
+  const moveDialogs = (
+    <React.Fragment key="moves">
+      {moves.map(({ threadId, resume, away }) => (
+        <MoveThreadDialog
+          key={`${threadId}:${resume}`}
+          source={source}
+          homes={homes}
+          threadId={threadId}
+          resume={resume}
+          away={away}
+          hidden={threadId !== frontMove?.threadId}
+          onAwayChange={next =>
+            setMoves(prev => {
+              const move = prev.find(m => m.threadId === threadId);
+              // One that comes back waits behind the window that is open.
+              return !move || move.away === next ? prev : [...prev.filter(m => m !== move), { ...move, away: next }];
+            })
+          }
+          onClose={() => setMoves(prev => prev.filter(m => m.threadId !== threadId))}
+          onMoved={(to, follow) => afterMoveRef.current(threadId, to, follow)}
+        />
+      ))}
+    </React.Fragment>
   );
 
   const newProjectDialog = newProjectOpen && (
@@ -1454,6 +1506,7 @@ function BosunShell({
     }
     setNewThreadFocusSeq(n => n + 1);
   };
+  openNewThreadRef.current = openNewThread;
 
   const navigateDesktop = (route: DesktopRoute) => {
     if (route === "settings") {
@@ -1530,6 +1583,7 @@ function BosunShell({
             onOpenConnectMachine={openConnectMachine}
             {...(pushEnvOverride ? { pushEnvOverride } : {})}
           />
+          {moveDialogs}
           {connectMachineDialog}
           {notificationBannersOverlay}
           {deviceApprovalDialog}
@@ -1830,6 +1884,7 @@ function BosunShell({
                   focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
+                  onCreatedUnsent={unsent => openUnsent(unsent)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenConnectMachine={openConnectMachine}
                 />
@@ -1933,6 +1988,7 @@ function BosunShell({
                             focusRequest={newThreadFocusSeq}
                             onBack={() => workspace.removePane(pane.id)}
                             onCreated={id => workspace.assignThreadToPane(pane.id, id)}
+                            onCreatedUnsent={unsent => openUnsent(unsent, pane.id)}
                             onOpenMachineSettings={openMachineSettings}
                             onOpenConnectMachine={openConnectMachine}
                           />
@@ -2115,7 +2171,7 @@ function BosunShell({
         />
         {newProjectDialog}
         {incomingTaskDialog}
-        {moveDialog}
+        {moveDialogs}
         {connectMachineDialog}
         {notificationBannersOverlay}
         {deviceApprovalDialog}
@@ -2179,6 +2235,7 @@ function BosunShell({
                   focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
+                  onCreatedUnsent={unsent => openUnsent(unsent)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenConnectMachine={openConnectMachine}
                 />
@@ -2437,7 +2494,7 @@ function BosunShell({
       />
       {newProjectDialog}
       {incomingTaskDialog}
-      {moveDialog}
+      {moveDialogs}
       {connectMachineDialog}
       {notificationBannersOverlay}
       {deviceApprovalDialog}

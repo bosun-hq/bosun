@@ -710,9 +710,7 @@ export function ThreadScreen({
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
-      {!summary.location.machineRemoved && (
-        <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
-      )}
+      <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
 
       {movedOrMoving ? (
         <ThreadMoveNotice

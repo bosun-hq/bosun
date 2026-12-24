@@ -1299,7 +1299,7 @@ export function DesktopSidebar({
                     : item.kind === "plan"
                       ? "计划"
                       : item.kind === "task_request"
-                        ? `来自${source.incomingTasks?.().find(t => t.id === item.id)?.sourceName ?? "其他机器"}`
+                        ? `来自 ${source.incomingTasks?.().find(t => t.id === item.id)?.sourceName ?? "其他机器"}`
                         : "密钥";
               const detailLabel =
                 parentThread && item.machineId !== parentThread.location.machineId
