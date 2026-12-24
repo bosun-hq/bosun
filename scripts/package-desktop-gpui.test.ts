@@ -61,6 +61,13 @@ describe("package-desktop-gpui.ts", () => {
     );
     expect(webEnv.VITE_BOSUN_CLI_VERSION).toBe("0.1.4-rc.7");
     expect(cargoEnv.BOSUN_DEFAULT_API_ORIGIN).toBe("https://beta.example.test");
+    // A custom endpoint is not production: keys and data stay in the development namespace.
+    expect(cargoEnv.BOSUN_RELEASE_STORAGE).toBe("0");
+    // The default production package opts into production storage, whatever the shell exported.
+    const { apiOrigin: _customOrigin, ...defaultEndpoint } = opts;
+    const production = buildStepEnv(defaultEndpoint, { BOSUN_RELEASE_STORAGE: "0" });
+    expect(production.cargoEnv.BOSUN_RELEASE_STORAGE).toBe("1");
+    expect(production.cargoEnv.BOSUN_DEFAULT_API_ORIGIN).toBeUndefined();
 
     const plist = buildInfoPlist(opts, true);
     expect(plist).toContain("<key>BosunDefaultApiOrigin</key>");

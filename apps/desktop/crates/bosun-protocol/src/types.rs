@@ -225,6 +225,7 @@ pub enum ArtifactKind {
     Html,
     Site,
     Markdown,
+    Text,
     Json,
     Image,
     Pdf,

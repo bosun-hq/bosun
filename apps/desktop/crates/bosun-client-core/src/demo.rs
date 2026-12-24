@@ -345,6 +345,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 entry: Some("index.html".into()),
                 byte_len: DEMO_ARTIFACT_HTML.len() as u64,
                 preview_url: None,
+                version: 1,
+                deleted: false,
                 ts_ms: DEMO_BASE_TS - 140_000,
             },
             TimelineItemView::ApprovalRequest {
@@ -436,6 +438,11 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 env_name: "BOSUN_STAGING_RELAY_TOKEN".into(),
                 description: "Staging relay token for end-to-end encrypted WebSocket smoke test (sealed directly to target machine; never stored locally).".into(),
                 status: SecretRequestStatus::Pending,
+                url: None,
+                consumer_host: Some("relay.staging.bosun.dev".into()),
+                login_runtime: None,
+                ttl_secs: Some(7_200),
+                delivered_mode: None,
                 ts_ms: DEMO_BASE_TS - 60_000,
             },
             TimelineItemView::SubtaskCard {

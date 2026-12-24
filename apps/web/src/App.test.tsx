@@ -1300,7 +1300,7 @@ describe("Bosun Mobile Web PWA", () => {
         },
       );
 
-    // 1. Online sponsor available on Desktop bridge -> shows request-approval button & displays 6-digit code
+    // 1. Online sponsor available on Desktop bridge -> requests approval and displays the 6-digit code
     const bridgeOnline = makeBridge(true);
     const { unmount: unmountOnline } = render(
       <App initialSource={bridgeOnline} initialSignedIn={false} />,
@@ -1310,8 +1310,7 @@ describe("Bosun Mobile Web PWA", () => {
     await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeInTheDocument());
     fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "123456" } });
     fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-start-btn")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("signin-pair-start-btn"));
+    // A fresh sign-in on a new device asks the online device straight away: no second click.
     await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"));
     expect(calls).toContain("startDevicePairing");
     unmountOnline();

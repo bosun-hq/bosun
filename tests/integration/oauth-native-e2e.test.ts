@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, spyOn, test } from "bun:test";
 import { startRelay } from "../../apps/api/src/server.ts";
 import { desktopEnrollment } from "../../apps/client/src/enrollment/desktop.ts";
@@ -44,6 +45,22 @@ function fakeSource(): DataSource {
     messages: async () => [],
     send: async () => {},
   } as unknown as DataSource;
+}
+
+const cookiePairs = (response: Response) => response.headers.getSetCookie().map(c => c.split(";", 1)[0]!);
+
+/** Presses "确认登录" on the page `/complete` shows, as the browser that ran the flow would. */
+async function confirmSignIn(realFetch: typeof fetch, origin: string, completeUrl: string, cookie: string, signal: AbortSignal) {
+  const page = await realFetch(completeUrl, { headers: { Cookie: cookie }, signal });
+  expect(page.status).toBe(200);
+  const body = await page.text();
+  expect(body).toContain("确认登录");
+  expect(body).not.toContain("code=");
+  return realFetch(`${origin}/v0/auth/oauth/complete`, {
+    method: "POST", signal,
+    headers: { Cookie: cookie, Origin: origin, "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ state: new URL(completeUrl).searchParams.get("state")!, decision: "allow" }).toString(),
+  });
 }
 
 describe("Native OAuth (GitHub/Google), same-email linking and email-verified reset, with no server-held keys", () => {
@@ -172,7 +189,7 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
             expect(completeUrl).toContain("/v0/auth/oauth/complete");
             const sessionCookies = cbResp.headers.getSetCookie().map(c => c.split(";", 1)[0]).join("; ");
 
-            const completeResp = await realFetch(completeUrl, { headers: { Cookie: sessionCookies }, signal });
+            const completeResp = await confirmSignIn(realFetch, origin, completeUrl, `${startCookies}; ${sessionCookies}`, signal);
             expect(completeResp.status).toBe(200);
             const htmlBody = await completeResp.text();
             const match = htmlBody.match(/bosun:\/\/auth\/callback\?[^"&]+(?:&amp;[^"&]+)*/);
@@ -239,7 +256,7 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
             expect(cbResp.status).toBe(302);
             const completeUrl = cbResp.headers.get("Location")!;
             const sessionCookies = cbResp.headers.getSetCookie().map(c => c.split(";", 1)[0]).join("; ");
-            const completeResp = await realFetch(completeUrl, { headers: { Cookie: sessionCookies }, signal });
+            const completeResp = await confirmSignIn(realFetch, origin, completeUrl, `${startCookies}; ${sessionCookies}`, signal);
             expect(completeResp.status).toBe(200);
 
             // Hang forever simulating broken bosun:// until aborted by the winning poll channel!
@@ -288,6 +305,85 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
       expect(newAccountId).toBeTruthy();
     } finally {
       await actualServer.stop();
+    }
+  });
+
+  test("only the browser that started and confirmed a sign-in releases its session, and an unverified provider email never links", async () => {
+    const origin = "http://127.0.0.1:39185";
+    const email = "victim@example.test";
+    let otp = "";
+    const server = startRelay({
+      dbPath: ":memory:", hostname: "127.0.0.1", port: 39185,
+      accountAuth: {
+        origin, secret: "managed-sync-test-secret-with-32-chars-minimum", registration: "open", rateLimit: false,
+        sendEmail: async message => { otp = message.otp; },
+        github: { clientId: "gh-id", clientSecret: "gh-secret" },
+      },
+    });
+    const realFetch = globalThis.fetch;
+    let verified = false;
+    const mock = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === "https://github.com/login/oauth/access_token") return Promise.resolve(Response.json({ access_token: "gh-access", token_type: "bearer" }));
+      if (url === "https://api.github.com/user") return Promise.resolve(Response.json({ id: 4242, login: "someone", email: null }));
+      if (url === "https://api.github.com/user/emails") return Promise.resolve(Response.json([{ email, verified, primary: true }]));
+      return realFetch(input, init);
+    };
+    const spy = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mock, { preconnect: realFetch.preconnect }));
+    try {
+      await server.ready;
+      const json = { "Content-Type": "application/json", Origin: origin };
+      await realFetch(`${origin}/api/auth/email-otp/send-verification-otp`, { method: "POST", headers: json, body: JSON.stringify({ email, type: "sign-in" }) });
+      const signedIn = await realFetch(`${origin}/api/auth/sign-in/email-otp`, { method: "POST", headers: json, body: JSON.stringify({ email, otp }) });
+      const session = cookiePairs(signedIn).join("; ");
+      expect(session).toContain("session_token=");
+
+      const attempt = (fill: number) => {
+        const secret = new Uint8Array(32).fill(fill);
+        const state = createHash("sha256").update("bosun/oauth-state/v1").update(secret).digest("base64url");
+        const poll = () => realFetch(`${origin}/v0/auth/oauth/poll`, { method: "POST", headers: json, body: JSON.stringify({ pollSecret: Buffer.from(secret).toString("base64url") }) });
+        const start = () => realFetch(`${origin}/v0/auth/oauth/start?provider=github&state=${state}`, { redirect: "manual" });
+        const complete = (cookie: string, decision?: string, from = origin) => realFetch(`${origin}/v0/auth/oauth/complete${decision ? "" : `?state=${state}`}`, decision
+          ? { method: "POST", headers: { Cookie: cookie, Origin: from, "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ state, decision }).toString() }
+          : { headers: { Cookie: cookie } });
+        return { poll, start, complete };
+      };
+
+      // A signed-in browser that never started the attempt releases nothing, by link or by form.
+      const forwarded = attempt(1);
+      await forwarded.complete(session);
+      await forwarded.complete(session, "allow");
+      expect((await forwarded.poll()).status).toBe(202);
+      // Another attempt's proof does not carry over.
+      const other = cookiePairs(await attempt(2).start()).join("; ");
+      await forwarded.complete(`${session}; ${other}`, "allow");
+      expect((await forwarded.poll()).status).toBe(202);
+
+      // Started here: nothing is released before the confirmation, and a cross-site form is refused.
+      const started = attempt(3);
+      const proof = `${session}; ${cookiePairs(await started.start()).join("; ")}`;
+      expect(await (await started.complete(proof)).text()).toContain(email);
+      expect((await started.complete(proof, "allow", "https://evil.example")).status).toBe(403);
+      expect((await started.poll()).status).toBe(202);
+      await started.complete(proof, "allow");
+      expect((await started.poll()).status).toBe(200);
+      const declined = attempt(4);
+      await declined.complete(`${session}; ${cookiePairs(await declined.start()).join("; ")}`, "cancel");
+      expect((await declined.poll()).status).toBe(400);
+
+      // GitHub reports the victim's address as unverified: no session for the existing user. Verified, it links.
+      const github = async (fill: number) => {
+        const start = await attempt(fill).start();
+        const state = new URL(start.headers.get("Location")!).searchParams.get("state")!;
+        const back = await realFetch(`${origin}/api/auth/callback/github?${new URLSearchParams({ state, code: "c" })}`, { headers: { Cookie: cookiePairs(start).join("; ") }, redirect: "manual" });
+        return cookiePairs(back).some(c => /session_token=./.test(c));
+      };
+      expect(await github(5)).toBe(false);
+      verified = true;
+      expect(await github(6)).toBe(true);
+    } finally {
+      spy.mockRestore();
+      await server.stop();
     }
   });
 });
