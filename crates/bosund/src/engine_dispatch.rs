@@ -133,6 +133,12 @@ pub(crate) async fn dispatch_command(
     if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
         return thread_move::reject(session, shared, sender, cmd_id, reason, to);
     }
+    if crate::worktree_cleanup::starts_work(op)
+        && body["thread"].as_str().is_some_and(|thread| shared.worktree_is_gone(thread))
+    {
+        shared.settle_missing_worktree(body["thread"].as_str().unwrap_or_default());
+        return session.send_rejected(shared, sender, cmd_id, "closed");
+    }
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
@@ -560,6 +566,11 @@ fn create_thread(
     }
 
     let restored = carried.and_then(|c| c.snapshot.map(|snapshot| (snapshot, c.dest)));
+    // Until the thread is known, nothing else shows that it needs the worktree.
+    let _attaching = match &parsed.workspace {
+        WorkspaceSelection::Attach { worktree } => Some(shared.attach_worktree(worktree)?),
+        _ => None,
+    };
     let (project_id, project_name, cwd, workspace_root, worktree_id, ws_meta) =
         match &parsed.project {
             None => {
@@ -2446,85 +2457,13 @@ fn handle_project_workspaces(
 
 async fn handle_workspace_action(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    let keep = |workspace: &str, discard| thread_move::keeps_worktree(shared, workspace, discard);
-    match files::apply_workspace_action_unless(body, &shared.projects, keep) {
-        Ok(_) => {
-            let cfg = files::WorkspaceCleanupConfig::load(&shared.paths.home);
-            let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-            if let Some(ws_id) = body
-                .get("workspace")
-                .and_then(Value::as_str)
-                .filter(|id| is_thread_id(id))
-            {
-                let tracked_cwd = {
-                    let threads = shared.threads.lock().unwrap();
-                    threads.get(ws_id).map(|st| st.cwd.clone())
-                };
-                if let Some(wt_cwd) = tracked_cwd {
-                    let pinned = cfg.pinned.contains(ws_id);
-                    let cleaned = matches!(action, "clean_now" | "discard") && !wt_cwd.exists();
-                    let base_commit = if wt_cwd.exists() {
-                        files::probe_git_branch_and_head(&wt_cwd).1
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        shared
-                            .events
-                            .records_after(ws_id, (0, 0), 2048)
-                            .ok()
-                            .and_then(|rows| {
-                                rows.into_iter().rev().find_map(|r| {
-                                    serde_json::from_str::<RecordBody>(&r.payload_json)
-                                        .ok()
-                                        .filter(|b| b.kind == "workspace")
-                                        .and_then(|b| {
-                                            b.data
-                                                .get("baseCommit")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned)
-                                        })
-                                })
-                            })
-                    });
-                    if let Some(base_commit) = base_commit {
-                        let mut data = json!({
-                            "id": ws_id,
-                            "owner": shared.identity.device,
-                            "branch": format!("bosun/{ws_id}"),
-                            "baseCommit": base_commit,
-                            "pinned": if cleaned { false } else { pinned },
-                            "state": if cleaned { "cleaned" } else { "active" },
-                            "cleanAt": Value::Null,
-                        });
-                        if cleaned {
-                            data["bytes"] = json!(0u64);
-                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd) {
-                            data["dirty"] = json!(dirty);
-                            data["unpushed"] = json!(unpushed);
-                        }
-                        let _ = shared.emit_thread_record(
-                            ws_id,
-                            &RecordBody {
-                                item: "itm_workspace".to_owned(),
-                                kind: "workspace".to_owned(),
-                                run: None,
-                                ts: Utc::now().timestamp_millis(),
-                                status: "completed".to_owned(),
-                                data,
-                                native: None,
-                            },
-                        );
-                    }
-                }
-            }
-            *shared.workspace_cleanup.lock().unwrap() = cfg;
-            shared.refresh_worktrees_bytes_async();
+    match shared.apply_worktree_command(body).await {
+        Ok(()) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }
@@ -2534,7 +2473,7 @@ async fn handle_workspace_action(
 
 async fn handle_workspace_cleanup_settings(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
@@ -2545,6 +2484,7 @@ async fn handle_workspace_cleanup_settings(
     };
     match res {
         Ok(_) => {
+            crate::worktree_cleanup::settings_changed(shared);
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }

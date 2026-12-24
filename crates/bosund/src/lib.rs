@@ -81,6 +81,7 @@ mod s3_deletes;
 mod thread_grants;
 mod thread_limit;
 mod thread_meta;
+mod worktree_cleanup;
 mod thread_move;
 pub mod thread_ops;
 pub mod tool_images;

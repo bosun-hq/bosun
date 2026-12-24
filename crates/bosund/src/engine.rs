@@ -617,6 +617,7 @@ pub async fn start_daemon(
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
         workspace_cleanup: Mutex::new(workspace_cleanup),
+        worktrees: Default::default(),
         cached_worktrees_bytes: Arc::new(Mutex::new((0, None))),
         worktrees_refresh_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         turn_usage: Arc::clone(&turn_usage),
@@ -1467,6 +1468,7 @@ pub(crate) struct EngineShared {
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
     pub(crate) workspace_cleanup: Mutex<WorkspaceCleanupConfig>,
+    pub(crate) worktrees: crate::worktree_cleanup::Worktrees,
     pub(crate) cached_worktrees_bytes: Arc<Mutex<(u64, Option<u64>)>>,
     pub(crate) worktrees_refresh_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) turn_usage: Arc<TurnUsageLedger>,
@@ -1813,7 +1815,7 @@ impl EngineShared {
         let due = self.wake_store.due_threads(&self.identity.device, now_ms).unwrap_or_default();
         let held = due
             .into_iter()
-            .filter(|thread| !crate::thread_move::may_run(self, thread))
+            .filter(|thread| !crate::thread_move::may_run(self, thread) || self.worktree_is_gone(thread))
             .collect();
         let claimed = match self.wake_store.claim_due_jobs_except(
             &self.identity.device,
@@ -4107,6 +4109,7 @@ impl Drop for ActiveRunGuard {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
             runtime.spawn(async move {
                 crate::thread_move::publish_workspace_work(&shared, &thread).await;
+                crate::worktree_cleanup::observe(&shared, &thread).await;
             });
         }
     }
@@ -4455,6 +4458,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
         !self.shared.limits.is_waiting(thread_id)
             && !self.shared.fork_seed_unsettled(thread_id)
             && crate::thread_move::may_run(&self.shared, thread_id)
+            && !self.shared.worktree_is_gone(thread_id)
     }
 
     fn dispatch_turn<'a>(
@@ -4528,7 +4532,7 @@ impl EngineTurnDispatcher {
             if !self.shared.allows_thread_commands(thread_id) {
                 return DispatchOutcome::Failed("unknown_thread".into());
             }
-            if !crate::thread_move::may_run(&self.shared, thread_id) {
+            if !crate::thread_move::may_run(&self.shared, thread_id) || self.shared.worktree_is_gone(thread_id) {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
             let payload: Value = match serde_json::from_str(&item.payload_json) {
@@ -8143,6 +8147,7 @@ async fn run_in_process_engine(
     thread_limit::spawn(&shared);
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
+    crate::worktree_cleanup::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

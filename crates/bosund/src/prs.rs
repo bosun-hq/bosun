@@ -733,7 +733,7 @@ async fn detect_git_repo_and_branch(cwd: &Path) -> Result<(String, String), &'st
     Ok((repo, branch))
 }
 
-fn parse_github_remote(remote: &str) -> Option<String> {
+pub(crate) fn parse_github_remote(remote: &str) -> Option<String> {
     let stripped = remote
         .strip_prefix("https://github.com/")
         .or_else(|| remote.strip_prefix("ssh://git@github.com/"))
@@ -901,6 +901,22 @@ async fn fetch_pr_snapshot_on_demand(
         return Err("too_large");
     }
     Ok(snapshot)
+}
+
+/// When GitHub merged a pull request of exactly this head into `base`.
+pub(crate) async fn merged_pull_request(cwd: &Path, repo: &str, branch: &str, head: &str, base: &str) -> Option<i64> {
+    let owner = repo.split('/').next()?;
+    let (path, head_field, base_field) = (format!("repos/{repo}/pulls"), format!("head={owner}:{branch}"), format!("base={base}"));
+    let args = [
+        "api", "--hostname", GITHUB_HOST, "--method", "GET", "--raw-field", &head_field, "--raw-field", &base_field,
+        "--raw-field", "state=closed", "--raw-field", "per_page=100", "--", &path,
+    ];
+    let out = run_cmd("gh", &args, cwd, SUBPROCESS_TIMEOUT).await;
+    let pulls: Vec<Value> = serde_json::from_str(&out.stdout).ok().filter(|_| out.status_code == Some(0))?;
+    pulls
+        .iter()
+        .filter(|pr| pr["head"]["sha"] == head && pr["head"]["ref"] == branch && pr["base"]["ref"] == base)
+        .find_map(|pr| parse_iso_ms(pr["merged_at"].as_str()?))
 }
 
 /// On-demand `pr.read` / `pr.detail` handler returning `{ "pr": PrSnapshot }`.

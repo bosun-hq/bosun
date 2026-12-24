@@ -674,6 +674,21 @@ impl EventStore {
             .optional()?)
     }
 
+    pub(crate) fn latest_record_of_kind(&self, thread_id: &str, kind: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
     /// Returns the status of the newest stored record of `kind`, across epochs.
     pub(crate) fn latest_status_of_kind(
         &self,

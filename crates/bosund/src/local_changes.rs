@@ -44,14 +44,16 @@ pub fn watch_local_changes(
 }
 
 impl EngineShared {
-    /// Whether a thread or a terminal still works in the project, so that it must not be removed.
+    /// Whether a thread, a terminal or a worktree still needs the project, so that it must not be removed.
     pub(crate) fn project_busy(&self, project: &str) -> bool {
         let threads: Vec<(String, bool)> = {
             let threads = self.threads.lock().unwrap();
             let own = threads.iter().filter(|(_, state)| state.project_id.as_deref() == Some(project));
             own.map(|(id, state)| (id.clone(), state.active_run.is_some())).collect()
         };
-        threads.iter().any(|(id, running)| *running || self.has_queued(id)) || self.terminals.project_busy(project)
+        threads.iter().any(|(id, running)| *running || self.has_queued(id) || self.interactions.has_pending(id))
+            || self.terminals.project_busy(project)
+            || self.project_worktrees_busy(project)
     }
 
     /// Whether a thread still uses its scratch folder, so that the folder must not be deleted.
