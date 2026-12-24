@@ -601,6 +601,64 @@ impl AccountHttpClient {
     }
 }
 
+/// Why an object download did not produce the expected ciphertext.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobDownloadError {
+    /// The storage answered 404 / 410: the object is gone or the link expired.
+    NotFound,
+    /// The answer was not exactly the announced number of bytes.
+    Integrity,
+    /// Connection failure, timeout, or any other refusal.
+    Transfer,
+}
+
+/// Downloads one ciphertext object from the presigned URL the relay issued (`blob_get_url`).
+///
+/// `url` must already have passed `validate_blob_download_url`. No cookie, credential or other
+/// header is attached: the link itself is the only authorization, and redirects are refused so it
+/// cannot be bounced to another host. The body must be exactly `expected_len` bytes; more is cut
+/// off as soon as it is seen instead of being buffered.
+pub async fn download_presigned_blob(
+    url: Url,
+    expected_len: usize,
+) -> Result<Vec<u8>, BlobDownloadError> {
+    let http = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(BLOB_TRANSFER_TIMEOUT)
+        .user_agent("BosunDesktop/0.1")
+        .build()
+        .map_err(|_| BlobDownloadError::Transfer)?;
+    let mut resp = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| BlobDownloadError::Transfer)?;
+    let status = resp.status().as_u16();
+    if status == 404 || status == 410 {
+        return Err(BlobDownloadError::NotFound);
+    }
+    if status != 200 {
+        return Err(BlobDownloadError::Transfer);
+    }
+    if resp
+        .content_length()
+        .is_some_and(|declared| declared != expected_len as u64)
+    {
+        return Err(BlobDownloadError::Integrity);
+    }
+    let mut ciphertext = Vec::with_capacity(expected_len);
+    while let Some(chunk) = resp.chunk().await.map_err(|_| BlobDownloadError::Transfer)? {
+        if chunk.len() > expected_len - ciphertext.len() {
+            return Err(BlobDownloadError::Integrity);
+        }
+        ciphertext.extend_from_slice(&chunk);
+    }
+    if ciphertext.len() != expected_len {
+        return Err(BlobDownloadError::Integrity);
+    }
+    Ok(ciphertext)
+}
+
 fn extract_session_cookie(headers: &header::HeaderMap) -> Option<String> {
     let mut cookies = Vec::new();
     for val in headers.get_all(header::SET_COOKIE) {

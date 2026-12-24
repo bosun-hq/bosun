@@ -1300,6 +1300,9 @@ impl BosunApp {
             SecretRequestStatus::Cancelled => {
                 status_badge("已取消", theme.fill, theme.hairline, theme.description)
             }
+            SecretRequestStatus::Deleted => {
+                status_badge("已删除", theme.fill, theme.hairline, theme.description)
+            }
         };
 
         div()
@@ -1617,6 +1620,7 @@ impl BosunApp {
             ArtifactKind::Html => "HTML",
             ArtifactKind::Site => "Site",
             ArtifactKind::Markdown => "Markdown",
+            ArtifactKind::Text => "Text",
             ArtifactKind::Json => "JSON",
             ArtifactKind::Image => "Image",
             ArtifactKind::Pdf => "PDF",
