@@ -2,8 +2,8 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { openBlob, type BlobReference } from "@bosun/crypto";
 import { buildPortMessage, buildThreadMeta, openPortMessage, openThreadRecord, readDiscoveredProjects, readNativeImportReport, readRuntimeSummaries, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
 import {
@@ -11,6 +11,7 @@ import {
   type GitHubPage, type GitHubPreviewOp, type GitHubPreviewRequest, type RecordBody,
 } from "@bosun/protocol";
 import { BlobTransfer } from "@bosun/crypto/blob-transfer";
+import { claudeNativeFork } from "../../apps/bosund/src/adapters/claude/native-fork.ts";
 import { relayUrl } from "../../apps/bosund/src/testing/e2e.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { importProjectChange, projectedContinuation, projectedImport, resolveImportedResume } from "../../apps/client/src/data/t3.ts";
@@ -763,6 +764,50 @@ esac
     expect(daemon.nativeThreads()).toEqual([session!, session!]);
   }, 90_000);
 
+  // The daemon branches nothing while any Claude Code runs on the computer.
+  test.skipIf(claudeRuns())("a Claude session from the terminal goes on natively and stays as it was there", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    const claude = join(daemon.dir, "bin/claude");
+    writeFileSync(claude, `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "rust-daemon/scripted-claude.ts")} ${daemon.dir} "$@"\n`, { mode: 0o755 });
+    const source = claudeSession(daemon, ["from the <terminal> é", "yes"]);
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 20_000, "import");
+    const [sourceThread] = client.keyrings.keys();
+    const before = readFileSync(source.path, "utf8");
+    const thread = await daemon.createThread(client, { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "native" });
+    await until(() => client.items(thread).length > 0, 5000, "header");
+    expect(projectedContinuation(client.items(thread)[0]!, thread as never, machine.device as never))
+      .toEqual({ continuedFrom: { threadId: sourceThread, method: "native" } } as never);
+    expect(readdirSync(dirname(source.path))).toHaveLength(1);
+    await daemon.send(client, thread, "go on");
+    await client.waitFor(thread, reply("ok: go on"), "reply", 20_000);
+    expect(readFileSync(source.path, "utf8")).toBe(before);
+
+    // The TypeScript daemon would take the same branch, and the Agent SDK writes the same rows.
+    const provider = claudeNativeFork({ CLAUDE_CONFIG_DIR: join(daemon.dir, ".claude") }, claude, async () => null, async () => true);
+    const { files } = await provider.scan(daemon.project, Date.now());
+    const [branch, ...more] = [...files.values()].filter(file => file.session !== source.id);
+    expect(more).toEqual([]);
+    const text = readFileSync(branch!.path, "utf8");
+    const marker = JSON.parse(text.trimEnd().split("\n").at(-1)!).customTitle;
+    const pin = { highWater: 2, prefixDigest: new Bun.CryptoHasher("sha256").update(before).digest("hex") };
+    const snapshot = await provider.source(files.get(source.id)!, source.id, daemon.project, pin);
+    expect(await provider.matches(branch!, snapshot, source.id, marker)).toBe(true);
+    const sdk = join(daemon.dir, "sdk");
+    mkdirSync(sdk);
+    const copy = await provider.fork(snapshot, source.id, daemon.project, sdk, marker, async () => {});
+    expect(rowsOf(text)).toEqual(rowsOf(readFileSync(join(sdk, `${copy}.jsonl`), "utf8")));
+
+    await daemon.stop();
+    daemon.start();
+    await daemon.send(client, thread, "and on");
+    await client.waitFor(thread, reply("ok: and on"), "reply after a restart", 20_000);
+    expect(resumed(daemon)).toEqual([branch!.session, branch!.session]);
+    expect(client.alerts).toEqual([]);
+  }, 90_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
@@ -963,10 +1008,30 @@ function codexSession(daemon: Daemon, said: string[], { cwd = daemon.project, mi
 }
 
 function claudeSession(daemon: Daemon, said: string[]) {
-  const sessionId = crypto.randomUUID();
+  const id = crypto.randomUUID();
   const timestamp = new Date(Date.now() - 3_600_000).toISOString();
-  return sessionFile(join(daemon.dir, `.claude/projects/-work/${sessionId}.jsonl`), (content, fromUser) => {
-    const role = fromUser ? "user" : "assistant";
-    return { type: role, sessionId, cwd: daemon.project, timestamp, entrypoint: "cli", message: { role, content } };
-  }, said);
+  let parentUuid: string | null = null;
+  const directory = daemon.project.replace(/[^a-zA-Z0-9]/g, "-");
+  return { id, ...sessionFile(join(daemon.dir, `.claude/projects/${directory}/${id}.jsonl`), (content, fromUser) => {
+    const [type, uuid] = [fromUser ? "user" : "assistant", crypto.randomUUID()];
+    const row = { parentUuid, isSidechain: false, type, message: { role: type, content }, uuid, timestamp, entrypoint: "cli", cwd: daemon.project, sessionId: id };
+    parentUuid = uuid;
+    return row;
+  }, said) };
+}
+
+function claudeRuns(): boolean {
+  return Bun.spawnSync(["/bin/ps", "-axo", "comm="]).stdout.toString().split("\n").some(line => basename(line.trim()) === "claude");
+}
+
+/** The sessions that the turns of the scripted Claude went on in. */
+function resumed(daemon: Daemon): string[] {
+  return readFileSync(daemon.turnsLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).resume);
+}
+
+/** The lines of a branch, without the ids and times that every branch has its own of. */
+function rowsOf(text: string): string[] {
+  const rows = text.trimEnd().split("\n").map(line => JSON.parse(line));
+  rows.forEach((row, n) => { text = text.replaceAll(row.uuid, `row-${n}`); });
+  return text.replaceAll(rows[0].sessionId, "session").replaceAll(rows.at(-1).timestamp, "now").split("\n");
 }

@@ -67,7 +67,7 @@ pub(crate) fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()).map_or_else(|| user_home().join(".codex"), PathBuf::from)
 }
 
-fn claude_home() -> PathBuf {
+pub(crate) fn claude_home() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| user_home().join(".claude"), PathBuf::from)

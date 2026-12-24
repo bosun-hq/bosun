@@ -718,9 +718,6 @@ async fn continue_import(session: &EngineSession, shared: &EngineShared, body: &
         genesis.data["branch"] = json!(branch);
     }
     let seed = if command.native {
-        if source.runtime != RuntimeId::Codex {
-            return Err("unavailable");
-        }
         let import = shared.events.native_imports(&session.account).map_err(|_| "unavailable")?;
         let import = import.into_iter().find(|import| import.thread == command.source).ok_or("unavailable")?;
         let state = crate::native_fork::prepare(shared, &import, &cwd).await.ok_or("unavailable")?;

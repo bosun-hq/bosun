@@ -1,5 +1,5 @@
-//! Branches a Codex session that was started outside Bosun, so that a thread goes on in it while the
-//! original stays as it is (§5.2, "Native history continuation").
+//! Branches a session that was started outside Bosun, so that a thread goes on in it while the original
+//! stays as it is (§5.2, "Native history continuation"). Claude Code is in `native_fork_claude.rs`.
 //!
 //! The branch must hold exactly the imported history. That can only be proven for the one Codex version
 //! whose files were examined; with any other one the client offers to continue from the text instead.
@@ -23,8 +23,10 @@ use crate::account_store::NativeImport;
 use crate::config::user_home;
 use crate::crypto::sha256_parts;
 use crate::engine::EngineShared;
+use crate::native_fork_claude as claude;
 use crate::native_history::codex_home;
 use crate::protocol::RuntimeId;
+use crate::prs::RuntimeBillingMode;
 use crate::runtimes::codex::{build_codex_app_server_args, codex_launch_env};
 use crate::runtimes::discovery::find_runtime_binary;
 
@@ -37,7 +39,25 @@ const MAX_HEAD_BYTES: u64 = 64 * 1024;
 const MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// What the first turn of a continued thread branches off, and how far that got.
+/// What the first turn of a continued thread branches off, and how that ended.
+#[derive(Serialize, Deserialize)]
+struct Continuation {
+    #[serde(flatten)]
+    source: Source,
+    #[serde(default)]
+    session: Option<String>,
+    #[serde(default)]
+    failed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Source {
+    Codex(Fork),
+    Claude(claude::Fork),
+}
+
+/// A branch of a Codex session, and how far that got.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Fork {
     source: String,
@@ -52,10 +72,6 @@ struct Fork {
     asked: Option<Vec<String>>,
     #[serde(default)]
     reply: Option<Reply>,
-    #[serde(default)]
-    session: Option<String>,
-    #[serde(default)]
-    failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +82,21 @@ struct Reply {
 
 /// Checks that the session can be branched. The branch is made by the first turn.
 pub(crate) async fn prepare(shared: &EngineShared, import: &NativeImport, cwd: &Path) -> Option<String> {
+    is_uuid(&import.session).then_some(())?;
+    uses_subscription(shared, import.runtime).then_some(())?;
+    match import.runtime {
+        RuntimeId::Codex => prepare_codex(shared, import, cwd).await,
+        RuntimeId::Claude => claude::prepare(import, cwd).await,
+        _ => None,
+    }
+}
+
+/// The sessions belong to the signed-in account. A key must not take one over.
+fn uses_subscription(shared: &EngineShared, runtime: RuntimeId) -> bool {
+    shared.machine_prefs.chosen_billing(runtime.as_str()) != Some(RuntimeBillingMode::ApiKey)
+}
+
+async fn prepare_codex(shared: &EngineShared, import: &NativeImport, cwd: &Path) -> Option<String> {
     let models = shared.usage_store.load_models(RuntimeId::Codex, None).ok()??;
     let model = models.iter().find(|model| model.default == Some(true)).or_else(|| models.first())?.id.clone();
     let mut fork = Fork {
@@ -78,10 +109,7 @@ pub(crate) async fn prepare(shared: &EngineShared, import: &NativeImport, cwd: &
         account: Value::Null,
         asked: None,
         reply: None,
-        session: None,
-        failed: false,
     };
-    is_uuid(&fork.source).then_some(())?;
     let mut codex = Codex::start(&fork).await?;
     let _source = hold(&fork.home, &fork.source)?;
     let path = codex.path_of(&fork, &fork.source).await?;
@@ -99,28 +127,36 @@ pub(crate) async fn before_turn(shared: &EngineShared, thread: &str) -> Result<(
         error!(%thread, error = %err, "failed to read what a thread continues");
     })?;
     let Some(saved) = saved else { return Ok(()) };
-    let mut fork: Fork = serde_json::from_str(&saved).map_err(|_| ())?;
-    if fork.session.is_some() {
+    let mut continuation: Continuation = serde_json::from_str(&saved).map_err(|_| ())?;
+    if continuation.session.is_some() {
         return Ok(());
     }
-    if fork.failed {
+    if continuation.failed {
         return Err(());
     }
-    let save = |fork: &Fork| {
-        let state = serde_json::to_string(fork).ok()?;
-        shared.events.put_native_continuation(thread, &state).ok()
+    let save = |state: serde_json::Result<String>| {
+        shared.events.put_native_continuation(thread, &state.ok()?).ok()
     };
-    let session = branch(&mut fork, &save).await;
-    let bound = session.filter(|session| {
-        shared.events.ensure_thread(thread, RuntimeId::Codex, Some(session)).is_ok()
-    });
-    fork.failed = bound.is_none();
-    fork.session = bound;
-    if save(&fork).is_none() || fork.failed {
-        error!(%thread, "a Codex session could not be continued");
+    let runtime = match continuation.source {
+        Source::Codex(_) => RuntimeId::Codex,
+        Source::Claude(_) => RuntimeId::Claude,
+    };
+    let session = match &mut continuation.source {
+        _ if !uses_subscription(shared, runtime) => None,
+        Source::Codex(fork) => branch(fork, &|fork| save(serde_json::to_string(fork))).await,
+        Source::Claude(fork) => match claude::Local::find() {
+            Some(local) => claude::branch(fork, &local, &|fork| save(serde_json::to_string(fork))).await,
+            None => None,
+        },
+    };
+    let bound = session.filter(|session| shared.events.ensure_thread(thread, runtime, Some(session)).is_ok());
+    continuation.failed = bound.is_none();
+    continuation.session = bound;
+    if save(serde_json::to_string(&continuation)).is_none() || continuation.failed {
+        error!(%thread, %runtime, "a session could not be continued");
         return Err(());
     }
-    info!(%thread, "continues a Codex session that was started outside Bosun");
+    info!(%thread, %runtime, "continues a session that was started outside Bosun");
     Ok(())
 }
 
@@ -184,7 +220,7 @@ fn accept(fork: &Fork, result: &Value) -> Option<Reply> {
         .then(|| Some(Reply { session: session.to_owned(), path: thread["path"].as_str()?.into() }))?
 }
 
-fn is_uuid(id: &str) -> bool {
+pub(crate) fn is_uuid(id: &str) -> bool {
     id.len() == 36
         && id.char_indices().all(|(at, c)| match at {
             8 | 13 | 18 | 23 => c == '-',

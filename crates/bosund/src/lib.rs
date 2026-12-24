@@ -35,6 +35,7 @@ pub mod local_state;
 pub mod login_path;
 mod machine_sign_in;
 mod native_fork;
+mod native_fork_claude;
 mod native_history;
 mod native_import;
 pub mod orchestration;

@@ -271,7 +271,7 @@ impl EventStore {
         )
     }
 
-    /// The Codex session that the first turn of this thread branches off, as JSON.
+    /// The session that the first turn of this thread branches off, as JSON.
     pub(crate) fn native_continuation(&self, thread: &str) -> Result<Option<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let sql = "SELECT state FROM native_continuations WHERE thread_id = ?1";
