@@ -166,6 +166,8 @@ export interface NoticeText {
 export function noticeText(kind: "notice" | "error", data: Record<string, unknown>, nameOf?: MachineNameOf): NoticeText {
   const written = daemonText(text(data.body) || text(data.message) || text(data.text), nameOf);
   const title = daemonText(text(data.title), nameOf);
+  // The run went on, so it is not a failure.
+  if (data.willRetry === true) return { title: "运行时遇到临时错误，已自动重试", body: written };
   if (kind === "error") return { title: title || "运行异常", body: written || errorClassText(text(data.class)) };
   switch (data.code) {
     case "settings_changed":
@@ -175,6 +177,8 @@ export function noticeText(kind: "notice" | "error", data: Record<string, unknow
         title: "已切换运行时",
         body: data.workspace === "same" ? "" : "新的运行时不在原来的工作目录里，请先确认改动还在。",
       };
+    case "interrupt_requested":
+      return { title: "已请求停止", body: "" };
     case "server_restarted":
       return { title: "Bosun 在那台机器上重启了，这次运行已中断", body: "" };
     case "task_result_delivered":

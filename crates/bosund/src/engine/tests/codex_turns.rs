@@ -377,13 +377,16 @@ async fn a_subagent_that_asks_after_the_turn_is_declined_at_once() {
 async fn a_stop_that_codex_ignores_or_refuses_ends_the_turn_anyway() {
     for answer in [":", r#"refuse '{"code":-32600,"message":"no"}'"#] {
         let mut f = Fixture::new("auto_edit", &format!(
-            r#"*'"method":"turn/start"'*) begin; [ "$n" = 1 ] || finish completed;; *'"method":"turn/interrupt"'*) {answer};;"#
+            r#"*'"method":"turn/start"'*) begin; if [ "$n" = 1 ]; then note item/agentMessage/delta '"itemId":"m","delta":"HALF"'; else finish completed; fi;;
+            *'"method":"turn/interrupt"'*) {answer};;"#
         )).await;
         f.send("go").await;
-        f.wait(|f| f.tmp.path().join("turns").exists().then_some(())).await;
+        f.wait(|f| f.of_kind("assistant_message").pop()).await;
         let thread = f.thread.clone();
         f.command(json!({ "op": "interrupt", "thread": thread })).await;
         assert_eq!(f.ended(1).await.status, "interrupted");
+        let half = f.of_kind("assistant_message").pop().unwrap();
+        assert_eq!((half.status.as_str(), &half.data["text"]), ("interrupted", &json!("HALF")));
         f.send("again").await;
         assert_eq!(f.ended(2).await.status, "completed");
         assert_eq!(f.trace("thread/resume").len(), 1);

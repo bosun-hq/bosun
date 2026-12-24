@@ -152,7 +152,7 @@ describe("DesktopBridgeDataSource secret requests", () => {
     expect(file.consumer).toBeNull();
     expect(file.login).toBeNull();
     expect(file.ttlHours).toBe(2); // absent ttl_secs
-    expect(file.state).toBe("declined");
+    expect(file.state).toBe("cancelled");
 
     expect(deleted.state).toBe("deleted");
     expect(deleted.deliveredMode).toBe("use");

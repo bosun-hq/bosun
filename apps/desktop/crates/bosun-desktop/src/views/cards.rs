@@ -731,6 +731,7 @@ impl BosunApp {
             ApprovalStatus::Denied => {
                 status_badge("已拒绝", theme.danger_bg, theme.danger_border, theme.danger)
             }
+            ApprovalStatus::Cancelled => status_badge("已取消", theme.fill, theme.hairline, theme.description),
         };
 
         div()

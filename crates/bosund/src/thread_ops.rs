@@ -856,7 +856,10 @@ impl ParsedThreadCreate {
         }
         let context = match map.get("context").filter(|v| !v.is_null()) {
             None => None,
-            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("context requires home")),
+            // A main chat brings it along from the machine it was on.
+            Some(_) if home.is_none() && !(project_chat && map.contains_key("continues")) => {
+                return Err(ThreadOpError::invalid("context requires home"));
+            }
             Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
         };
 

@@ -377,6 +377,8 @@ function isListBehind(err: unknown): boolean {
 const DIRECTORY_COMMAND_TTL_MS = 30_000;
 /** The machine answers a clone when it is done, which takes minutes for a large repository. */
 const CLONE_TIMEOUT_MS = 10 * 60_000;
+/** How often listeners hear about changed threads while many relay messages wait. */
+const CATCH_UP_ANNOUNCE_MS = 500;
 
 function registeredProject(result: Record<string, unknown>): string {
   if (!isProjectId(result.project)) throw new ProtocolError("invalid", "机器没有返回项目 ID");
@@ -795,7 +797,9 @@ function recordBodyToTimelineItem(
           ? "saved"
           : rawStatus === "deleted" || (rawStatus === "cancelled" && data.reason === "deleted")
             ? "deleted"
-            : "declined";
+            : rawStatus === "cancelled"
+              ? "cancelled"
+              : "declined";
       const resolution = data.resolution && typeof data.resolution === "object"
         ? (data.resolution as Record<string, unknown>)
         : {};
@@ -879,7 +883,7 @@ function recordBodyToTimelineItem(
       return {
         kind: "notice",
         id: body.item,
-        tone: body.kind === "error" ? "danger" : "info",
+        tone: body.kind === "error" && data.willRetry !== true ? "danger" : "info",
         ...noticeText(body.kind, data, nameOf),
         ts,
       };
@@ -983,6 +987,12 @@ export class WebLiveSession implements BosunDataSource {
   private pendingOutboundMeta: PendingOutboundMeta[] = [];
   /** Relay messages are applied one at a time, in arrival order. */
   private inbound: Promise<void> = Promise.resolve();
+  private inboundLeft = 0;
+  /** Threads that relay messages changed and listeners have not heard about yet. */
+  private readonly unannounced = new Set<ThreadId>();
+  private announcedAt = 0;
+  /** The thread rows as this session last stored them. */
+  private readonly storedFlags = new Map<ThreadId, string>();
   private readonly threadHeads = new Map<ThreadId, ThreadHead>();
   private readonly itemPositions = new Map<ThreadId, Map<string, ItemPosition>>();
   private readonly headerPositions = new Map<ThreadId, ReadPosition>();
@@ -1524,6 +1534,36 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  /** Runs after the relay messages that arrived before it. */
+  private enqueueInbound(work: () => Promise<void> | void): void {
+    this.inboundLeft += 1;
+    this.inbound = this.inbound.then(work).catch(() => {
+      // One bad message must not stop the ones after it.
+    }).then(() => {
+      this.inboundLeft -= 1;
+      if (this.inboundLeft === 0 || Date.now() - this.announcedAt >= CATCH_UP_ANNOUNCE_MS) this.announceThreads();
+    });
+  }
+
+  /**
+   * For changes made by a relay message. Listeners draw the whole app again, so a long catch-up tells them now and
+   * then instead of once for each record, and always when its last message is applied.
+   */
+  private threadChanged(threadId: ThreadId): void {
+    this.mover.threadsChanged();
+    this.unannounced.add(threadId);
+    if (this.inboundLeft === 0) this.announceThreads();
+  }
+
+  private announceThreads(): void {
+    if (this.unannounced.size === 0) return;
+    this.announcedAt = Date.now();
+    const changed = [...this.unannounced];
+    this.unannounced.clear();
+    for (const threadId of changed) this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
   private setState(next: ConnectionState): void {
     if (this.state === next) return;
     this.state = next;
@@ -1685,9 +1725,7 @@ export class WebLiveSession implements BosunDataSource {
         void this.handleMessage(msg, data, ws).catch(() => {});
         return;
       }
-      this.inbound = this.inbound.then(() => this.handleMessage(msg, data, ws)).catch(() => {
-        // One bad message must not stop the ones after it.
-      });
+      this.enqueueInbound(() => this.handleMessage(msg, data, ws));
     };
     ws.onclose = event => {
       if (this.socket !== ws) return;
@@ -2081,8 +2119,7 @@ export class WebLiveSession implements BosunDataSource {
         await this.finishRemovedWriterRead(msg.thread);
         const snap = this.threadsMap.get(msg.thread);
         if (snap && this.syncThreadStatus(msg.thread, snap)) {
-          this.emit({ type: "thread", threadId: msg.thread });
-          this.emit({ type: "threads" });
+          this.threadChanged(msg.thread);
         }
       }
       return;
@@ -2321,8 +2358,7 @@ export class WebLiveSession implements BosunDataSource {
     // Nobody is left to answer an approval or a question.
     snap.summary.waiting = [];
     this.syncThreadStatus(threadId, snap);
-    this.emit({ type: "thread", threadId });
-    this.emit({ type: "threads" });
+    this.threadChanged(threadId);
   }
 
   private async handleDeletionPage(msg: Record<string, unknown>): Promise<void> {
@@ -3038,8 +3074,7 @@ export class WebLiveSession implements BosunDataSource {
     }
     const existingSnap = this.threadsMap.get(threadId);
     if (existingSnap && this.syncThreadStatus(threadId, existingSnap)) {
-      this.emit({ type: "thread", threadId });
-      this.emit({ type: "threads" });
+      this.threadChanged(threadId);
     }
   }
 
@@ -3178,17 +3213,20 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private async persistThreadFlags(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
-    await this.persistProjection(threadId, {
-      threads: [{
-        id: threadId,
-        machineId: snap.summary.location.machineId,
-        projectId: snap.summary.location.projectId ?? null,
-        header: { title: snap.summary.title },
-        unread: snap.summary.unread,
-        pinned: Boolean(snap.summary.pinned),
-        archived: Boolean(snap.summary.archived),
-      }],
-    });
+    const row = {
+      id: threadId,
+      machineId: snap.summary.location.machineId,
+      projectId: snap.summary.location.projectId ?? null,
+      header: { title: snap.summary.title },
+      unread: snap.summary.unread,
+      pinned: Boolean(snap.summary.pinned),
+      archived: Boolean(snap.summary.archived),
+    };
+    // Most records change none of this.
+    const flags = JSON.stringify(row);
+    if (this.storedFlags.get(threadId) === flags) return;
+    this.storedFlags.set(threadId, flags);
+    await this.persistProjection(threadId, { threads: [row] });
   }
 
   private async persistPendingMeta(): Promise<void> {
@@ -3246,8 +3284,7 @@ export class WebLiveSession implements BosunDataSource {
       this.applyMetaStateToSummary(threadId, snap);
       this.syncThreadStatus(threadId, snap);
       await this.persistThreadFlags(threadId, snap);
-      this.emit({ type: "thread", threadId });
-      this.emit({ type: "threads" });
+      this.threadChanged(threadId);
     }
     await this.saveSetting(metaStateSettingKey(threadId), next);
     return true;
@@ -3272,7 +3309,7 @@ export class WebLiveSession implements BosunDataSource {
     const delay = Math.min(60 * 60 * 1_000, Math.max(1_000, Math.min(...due) - Date.now()));
     this.deferredMetaTimer = setTimeout(() => {
       this.deferredMetaTimer = null;
-      this.inbound = this.inbound.then(() => this.retryDeferredMeta()).catch(() => {});
+      this.enqueueInbound(() => this.retryDeferredMeta());
     }, delay);
   }
 
@@ -3981,8 +4018,7 @@ export class WebLiveSession implements BosunDataSource {
     this.applyMetaStateToSummary(threadId, snap);
     this.syncThreadStatus(threadId, snap);
     await this.persistThreadFlags(threadId, snap);
-    this.emit({ type: "thread", threadId });
-    this.emit({ type: "threads" });
+    this.threadChanged(threadId);
   }
 
   /** `raw` opens the epoch in which a new thread starts. If it cannot be used, the epoch before it is tried (§7). */
@@ -4035,7 +4071,7 @@ export class WebLiveSession implements BosunDataSource {
       return { items, proofs: staged.proofs };
     };
     void read().catch(() => null).then(content => {
-      this.inbound = this.inbound.then(() => (this.closed ? undefined : done(content))).catch(() => {});
+      this.enqueueInbound(() => (this.closed ? undefined : done(content)));
     });
   }
 
@@ -4151,8 +4187,7 @@ export class WebLiveSession implements BosunDataSource {
         const runState = this.runStateOf(threadId);
         if (runState.latestRunId === null) runState.untrackedStreaming = true;
         this.syncThreadStatus(threadId, snap);
-        this.emit({ type: "thread", threadId });
-        this.emit({ type: "threads" });
+        this.threadChanged(threadId);
         return;
       }
 
@@ -4180,8 +4215,7 @@ export class WebLiveSession implements BosunDataSource {
       if (runState.latestRunId === null) runState.untrackedStreaming = true;
       this.syncThreadStatus(threadId, snap);
       snap.summary.updatedAt = Math.max(snap.summary.updatedAt, at);
-      this.emit({ type: "thread", threadId });
-      this.emit({ type: "threads" });
+      this.threadChanged(threadId);
     } catch {
       // Dropped frame error.
     }

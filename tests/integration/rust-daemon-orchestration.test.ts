@@ -1164,6 +1164,25 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(await list(2)).toEqual({ threads, incomplete: [target.device.device] });
     }, 90_000);
 
+    test("a Thread on another machine writes a decision to its main chat", async () => {
+      await start();
+      const chat = await source.createThread("full_access", { role: "project", title: "Bosun" });
+      const there = await target.createThread("full_access", { home: chat, title: "Load test", context: { goal: "Ship", rules: "", decisions: [] } });
+      const decide = (text: string) => run({ call: "record_decision", args: { text } }, { say: "noted" });
+      await target.send(there, decide("Use k6"));
+      await until(() => target.tools("record_decision").length === 1, 20_000, "decision");
+      expect(answers(target, "record_decision")).toEqual([{ ok: true, rev: 1 }]);
+      const saved = await source.waitFor(chat, r => r.kind === "project_context", "context");
+      expect(saved.data.decisions).toMatchObject([{ text: "Use k6", thread: there }]);
+      // The Thread gets it back with its next turn, like every other one.
+      await target.send(there, run({ say: "next" }));
+      await until(() => target.prompts().at(-1)!.includes("- Use k6"), 20_000, "context");
+      await source.stop("SIGKILL");
+      await target.send(there, decide("Stop at 10k"));
+      await until(() => target.tools("record_decision").length === 2, 20_000, "refusal");
+      expect(answers(target, "record_decision").at(-1).error.error).toBe("remote_main_chat");
+    }, 90_000);
+
     test("a follow-up shows a passage to children on both machines", async () => {
       await start();
       const ref = await capture(source, parent);
