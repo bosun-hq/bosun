@@ -161,7 +161,7 @@ test("the release workflow verifies the tag with the action from the checked-out
 });
 
 test("all four client bundles depend on validated tag pushes", async () => {
-  type Job = { needs?: string; uses?: string; if?: string };
+  type Job = { needs?: string; uses?: string; if?: string; secrets?: string };
   type Workflow = { on: Record<string, unknown>; jobs: Record<string, Job> };
   const readWorkflow = async (name: string) =>
     Bun.YAML.parse(await Bun.file(join(import.meta.dir, "..", ".github", "workflows", name + ".yml")).text()) as Workflow;
@@ -169,7 +169,10 @@ test("all four client bundles depend on validated tag pushes", async () => {
   expect(release.on).toEqual({ push: { tags: ["v*"] } });
   const tagPush = "github.event_name == 'push' && github.ref_type == 'tag' && github.event.deleted == false";
   expect(release.jobs.validate?.if).toBe(tagPush);
-  expect(release.jobs.enrollment?.needs).toBe("validate");
+  expect(release.jobs.settings).toEqual({
+    needs: "validate", uses: "./.github/workflows/release-settings.yml", secrets: "inherit",
+  });
+  expect(release.jobs.enrollment?.needs).toBe("settings");
   const builders = {
     linux: "package-linux",
     macos: "sign-macos-release",
@@ -177,12 +180,65 @@ test("all four client bundles depend on validated tag pushes", async () => {
     android: "package-android",
   };
   for (const [platform, workflow] of Object.entries(builders)) {
-    expect(release.jobs[platform]).toEqual({ needs: "enrollment", uses: `./.github/workflows/${workflow}.yml` });
+    // Without secrets: inherit, environment secrets are silently empty in the called workflow.
+    expect(release.jobs[platform]).toEqual({
+      needs: "enrollment", uses: `./.github/workflows/${workflow}.yml`,
+      ...(platform === "linux" ? {} : { secrets: "inherit" }),
+    });
     expect(Object.keys((await readWorkflow(workflow)).on)).toEqual(["workflow_call"]);
   }
   const publisher = await readWorkflow("release-android");
   expect(Object.keys(publisher.on)).toEqual(["workflow_dispatch"]);
   expect(publisher.jobs.internal?.needs).toBe("validate");
+});
+
+test("the settings check covers every secret and environment the called release workflows use", async () => {
+  type Job = { if?: string; environment?: string; steps?: { env?: Record<string, string>; run?: string }[] };
+  const directory = join(import.meta.dir, "../.github/workflows");
+  const read = async (name: string) =>
+    (Bun.YAML.parse(await Bun.file(join(directory, `${name}.yml`)).text()) as { jobs: Record<string, Job> }).jobs;
+  const secretNames = (jobs: Job[]) =>
+    [...new Set([...JSON.stringify(jobs).matchAll(/secrets\.([A-Z0-9_]+)/g)].map(match => match[1]!))].sort();
+  const settings = await read("release-settings");
+  const builders = {
+    linux: "package-linux", macos: "sign-macos-release", ios: "ios-release", android: "package-android",
+  };
+  expect(Object.keys(settings).sort()).toEqual(Object.keys(builders).sort());
+  for (const [platform, workflow] of Object.entries(builders)) {
+    const check = settings[platform]!;
+    const jobs = Object.values(await read(workflow));
+    expect(check.if).toContain("github.ref_type == 'tag'");
+    expect(jobs.map(job => job.environment).filter(Boolean)).toContain(check.environment);
+    expect(secretNames([check])).toEqual(secretNames(jobs));
+    const run = check.steps!.map(step => step.run ?? "").join("\n");
+    for (const name of secretNames(jobs)) expect(run).toContain(`secret:${name}`);
+    // The check sees whether a secret is set. Its value stays out of the step.
+    for (const step of check.steps!) {
+      for (const value of Object.values(step.env ?? {})) {
+        if (value.includes("secrets.")) expect(value).toEndWith("&& 'set' }}");
+      }
+    }
+  }
+});
+
+test("the settings check lists every missing name at once and never prints values", () => {
+  const script = join(import.meta.dir, "../.github/scripts/require-settings.sh");
+  const run = (env: Record<string, string>, ...args: string[]) => {
+    const result = Bun.spawnSync(["bash", script, ...args], { env: { PATH: process.env.PATH!, ...env } });
+    return { code: result.exitCode, output: result.stdout.toString() + result.stderr.toString() };
+  };
+  const names = ["secret:KEY_B64", "secret:KEY_PASSWORD", "variable:RELAY_URL"];
+  const partial = run({ KEY_B64: "hidden-value", KEY_PASSWORD: "" }, "bosun-test", ...names);
+  expect(partial.code).toBe(1);
+  expect(partial.output).toContain("::error");
+  expect(partial.output).toContain("bosun-test");
+  expect(partial.output).toContain("secret KEY_PASSWORD, variable RELAY_URL");
+  expect(partial.output).not.toContain("KEY_B64");
+  expect(partial.output).not.toContain("hidden-value");
+  const complete = run({ KEY_B64: "hidden-value", KEY_PASSWORD: "x", RELAY_URL: "y" }, "bosun-test", ...names);
+  expect(complete.code).toBe(0);
+  expect(complete.output).not.toContain("hidden-value");
+  expect(run({}, "bosun-test", "secret:bad-name").code).toBe(2);
 });
 
 test("the workflow assembles a fixture using its reachable distribution directory and checksums the formula and desktop cask", async () => {

@@ -30,8 +30,15 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: bun scripts/stage-release.ts check "$RELEASE_TAG"
 
-  enrollment:
+  # GitHub resolves an environment secret to an empty string in a called workflow
+  # unless the caller passes it, so each call that signs uses secrets: inherit.
+  settings:
     needs: validate
+    uses: ./.github/workflows/release-settings.yml
+    secrets: inherit
+
+  enrollment:
+    needs: settings
     uses: ./.github/workflows/native-enrollment-gate.yml
     with:
       source_sha: ${{ github.sha }}
@@ -43,14 +50,17 @@ jobs:
   macos:
     needs: enrollment
     uses: ./.github/workflows/sign-macos-release.yml
+    secrets: inherit
 
   ios:
     needs: enrollment
     uses: ./.github/workflows/ios-release.yml
+    secrets: inherit
 
   android:
     needs: enrollment
     uses: ./.github/workflows/package-android.yml
+    secrets: inherit
 
   assemble:
     needs: [linux, macos]
