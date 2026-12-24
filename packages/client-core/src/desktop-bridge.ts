@@ -191,6 +191,7 @@ interface RustProjectView {
   machineId: string;
   name: string;
   path: string;
+  remote?: string | null;
   branch?: string | null;
 }
 
@@ -757,6 +758,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: p.id,
           name: p.name,
           path: p.path,
+          ...(p.remote ? { remote: p.remote } : {}),
           ...(p.branch ? { branch: p.branch } : {}),
         }));
       const disabledRuntimes = m.runtimes

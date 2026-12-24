@@ -125,7 +125,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     demo.close();
   });
 
-  it("renders Global Inbox, Plan Lifecycle, Parent Agent Child Decisions, Delivery Watches, Wake/Cron/Webhooks, and Scoped Browser Sharing end-to-end", async () => {
+  it("renders Task Overview, Plan Lifecycle, Parent Agent Child Decisions, Delivery Watches, Wake/Cron/Webhooks, and Scoped Browser Sharing end-to-end", async () => {
     const demo = new DemoDataSource();
     const { unmount } = render(<App initialSource={demo} />);
 
@@ -136,15 +136,16 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
     expect(screen.getByTestId("tasks-desktop-root")).toBeInTheDocument();
 
-    // 1. Global Inbox (P1 #6): separates needs_user vs waiting_external, collapses routine items by default
-    fireEvent.click(screen.getByTestId("task-center-tab:inbox"));
-    expect(screen.getByTestId("global-inbox-panel")).toBeInTheDocument();
-    expect(screen.getByTestId("inbox-expand-routine")).toHaveAttribute("aria-expanded", "false");
-    expect(screen.getByTestId("inbox-item:inbox_dec_dec_escalate_prod_1")).toHaveTextContent("升级决策");
-    expect(screen.getByTestId("inbox-item:inbox_watch_watch_ci_412")).toHaveTextContent("等待外部");
-    expect(screen.getByTestId("inbox-item:inbox_wake_wake_arm_offline")).toHaveTextContent("等待在线");
-    fireEvent.click(screen.getByTestId("inbox-expand-routine"));
-    expect(screen.getByTestId("inbox-expand-routine")).toHaveAttribute("aria-expanded", "true");
+    // 1. Overview: each request opens where it is answered, and finished work is collapsed
+    expect(screen.queryByTestId("task-center-back")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-group-needs_you")).toHaveTextContent("KV Cache 分块回收优化方案");
+    expect(screen.getByTestId("task-status:thr_web_push")).toHaveTextContent("等 CI");
+    expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-group-done-toggle"));
+    expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-request:dec_escalate_prod_1"));
+    expect(screen.getByTestId("decision-card:dec_escalate_prod_1")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-center-back"));
 
     // 2. Plan Lifecycle (P0 #2), Parent Child Decisions (P0 #3), Delivery Watches (P0 #4)
     fireEvent.click(screen.getByTestId("task-center-tab:plans"));
@@ -184,6 +185,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(await screen.findByTestId("watch-card:watch_ci_412")).toHaveTextContent("cancelled");
 
     // 3. Wake Timers (P0 #1) + Cron & Authenticated Webhooks (P1 #5)
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:schedules"));
     expect(screen.getByTestId("wake-webhook-panel")).toBeInTheDocument();
     expect(screen.getByTestId("wake-state:wake_arm_offline")).toHaveTextContent("等待在线");
@@ -231,6 +233,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(await screen.findByText("Release Hook")).toBeInTheDocument();
 
     // 4. Scoped, Revocable Browser Sharing (P1 #8)
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:browser"));
     expect(screen.getByTestId("browser-share-panel")).toBeInTheDocument();
 
@@ -464,6 +467,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       });
       expect(document.activeElement).toBe(el);
     }
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:browser"));
     for (const id of ["browser-share-origin", "browser-share-label"]) {
       const el = screen.getByTestId(id);
@@ -707,11 +711,6 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
 
-    // 1. Global Inbox: no dead cancel buttons for wake/watch/plan items when methods are absent
-    fireEvent.click(screen.getByTestId("task-center-tab:inbox"));
-    expect(screen.queryByTestId("inbox-cancel:inbox_watch_watch_ci_412")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("inbox-cancel:inbox_wake_wake_arm_offline")).not.toBeInTheDocument();
-
     // 2. Plan & Delivery: explicit unavailable notice, ZERO dead confirm/edit/pause/cancel/decision/watch buttons
     fireEvent.click(screen.getByTestId("task-center-tab:plans"));
     expect(screen.getByTestId("plan-delivery-unavailable")).toBeInTheDocument();
@@ -721,6 +720,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.queryByTestId("watch-cancel:watch_ci_412")).not.toBeInTheDocument();
 
     // 3. Wake & Webhook: NO dead create forms or row mutation buttons; clear unavailable notices rendered
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:schedules"));
     expect(screen.getByTestId("wake-unavailable-notice")).toBeInTheDocument();
     expect(screen.getByTestId("webhook-unavailable-notice")).toBeInTheDocument();
@@ -732,6 +732,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(screen.queryByTestId("wake-delete:wake_ci_check")).not.toBeInTheDocument();
 
     // 4. Browser Share: NO dead create form or revoke button; clear unavailable notice rendered
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:browser"));
     expect(screen.getByTestId("browser-share-unavailable-notice")).toBeInTheDocument();
     expect(screen.queryByTestId("browser-share-form")).not.toBeInTheDocument();
@@ -763,6 +764,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     fireEvent.click(screen.getByTestId("wake-pause:wake_ci_check"));
     expect(await screen.findByTestId("wake-webhook-error")).toHaveTextContent("权限不足");
 
+    fireEvent.click(screen.getByTestId("task-center-back"));
     fireEvent.click(screen.getByTestId("task-center-tab:browser"));
     fireEvent.click(screen.getByTestId("browser-share-revoke:bshare_local_preview"));
     expect(await screen.findByTestId("browser-share-error")).toHaveTextContent("中继连接已断开");

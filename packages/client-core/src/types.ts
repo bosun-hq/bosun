@@ -57,6 +57,8 @@ export interface ProjectInfo {
   id: string;
   name: string;
   path: string;
+  /** Normalized Git remote (`host/owner/repo`), without credentials. */
+  remote?: string;
   branch?: string;
   dirty?: boolean;
 }

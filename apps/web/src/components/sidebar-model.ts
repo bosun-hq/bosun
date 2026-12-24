@@ -1,10 +1,13 @@
-import type {
-  ConnectionState,
-  Machine,
-  MachineId,
-  SubtaskItem,
-  ThreadId,
-  ThreadSummary,
+import {
+  buildProjectIndex,
+  subtaskWorkStatus,
+  type ConnectionState,
+  type LogicalProject,
+  type Machine,
+  type MachineId,
+  type SubtaskItem,
+  type ThreadId,
+  type ThreadSummary,
 } from "@bosun/client-core";
 
 export type TaskStatus = "waiting" | "running" | "review" | "todo" | "idle";
@@ -22,7 +25,7 @@ export const DEFAULT_GROUP_LIMIT = 5;
 
 export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
-  running: "运行中",
+  running: "进行中",
   review: "待验收",
   todo: "待做",
   idle: "",
@@ -37,7 +40,7 @@ export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
 export const STATUS_FILTER_LABEL: Readonly<Record<SidebarStatusFilter, string>> = {
   all: "全部",
   attention: "待处理",
-  running: "运行中",
+  running: "进行中",
   todo: "待做",
 };
 
@@ -46,9 +49,9 @@ export const STATUS_SECTION_ORDER: readonly TaskStatus[] = ["waiting", "review",
 export const STATUS_SECTION_TITLE: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
   review: "待验收",
-  running: "运行中",
+  running: "进行中",
   todo: "待做",
-  idle: "其他",
+  idle: "已完成",
 };
 
 // Exact non-ticket prefix guard ported from `apps/client/src/data/sidebar-tasks.ts`.
@@ -138,11 +141,10 @@ export function threadTaskStatus(
   thread: ThreadSummary,
   threadSubtasks: readonly SubtaskItem[] = [],
 ): TaskStatus {
-  const subWaiting = threadSubtasks.some(
-    s => s.state === "waiting_approval" || s.state === "waiting_input",
-  );
+  const subtaskStatuses = threadSubtasks.map(s => subtaskWorkStatus(s.state));
+  const subWaiting = subtaskStatuses.includes("needs_you");
   if (thread.waiting.length > 0 || thread.badge === "waiting_approval" || subWaiting) return "waiting";
-  const subRunning = threadSubtasks.some(s => s.state === "running");
+  const subRunning = subtaskStatuses.includes("running");
   if (thread.running || thread.badge === "running" || subRunning) return "running";
   if (thread.badge === "new_result") return "review";
   if (thread.messageCount === 0) return "todo";
@@ -365,70 +367,41 @@ export function buildSidebarGroups(input: {
     });
   }
 
-  // Default `"project"` mode: consolidate same logical project name across different machines
-  // while keeping distinct projectIds on the same machine separate (`sidebar-tasks.ts:408-455`).
+  // Default `"project"` mode: one group per project, whichever machines its directories are on.
   type ProjectBucket = {
     key: string;
     name: string;
     threads: ThreadSummary[];
     machineIds: Set<MachineId>;
-    machineProjectIds: Map<MachineId, string>;
     fallbackMachineName: string;
-    scratch: boolean;
   };
+  const projects = buildProjectIndex(machines);
   const buckets = new Map<string, ProjectBucket>();
-  const ensureBucket = (
-    name: string,
-    machineId: MachineId,
-    machineNameFallback: string,
-    projectIdentity: string,
-    scratch: boolean,
-  ): ProjectBucket => {
-    const logicalKey = scratch ? `scratch:${machineId}` : `project:${name.toLowerCase()}`;
-    const singleKey = `${machineId}:${projectIdentity}`;
-    let key = logicalKey;
-    const existing = buckets.get(logicalKey);
-    if (existing) {
-      const seenOnMachine = existing.machineProjectIds.get(machineId);
-      if (seenOnMachine !== undefined && seenOnMachine !== projectIdentity) {
-        key = singleKey;
-      }
-    }
-    let bucket = buckets.get(key);
+  const ensureBucket = (project: LogicalProject, machineId: MachineId, machineName: string): ProjectBucket => {
+    let bucket = buckets.get(project.key);
     if (!bucket) {
       bucket = {
-        key,
-        name,
+        key: project.key,
+        name: project.name,
         threads: [],
-        machineIds: new Set([machineId]),
-        machineProjectIds: new Map([[machineId, projectIdentity]]),
-        fallbackMachineName: machineNameFallback,
-        scratch,
+        machineIds: new Set(),
+        fallbackMachineName: machineName,
       };
-      buckets.set(key, bucket);
-    } else {
-      bucket.machineIds.add(machineId);
-      if (!bucket.machineProjectIds.has(machineId)) {
-        bucket.machineProjectIds.set(machineId, projectIdentity);
-      }
+      buckets.set(project.key, bucket);
     }
+    bucket.machineIds.add(machineId);
     return bucket;
   };
 
   for (const t of filtered) {
-    const projName = t.location.project.trim() || "无项目";
-    const scratch = t.location.workspaceMode === "scratch" || !t.location.project.trim();
-    const projectIdentity = t.location.projectId ?? projName;
-    const bucket = ensureBucket(projName, t.location.machineId, t.location.machineName, projectIdentity, scratch);
-    bucket.threads.push(t);
+    ensureBucket(projects.resolve(t.location), t.location.machineId, t.location.machineName).threads.push(t);
   }
 
   // Include registered projects with 0 threads when no active filter narrows the list
   if (!hasFilter) {
-    for (const m of machines) {
-      if (filter.machineId && m.id !== filter.machineId) continue;
-      for (const p of m.projects) {
-        ensureBucket(p.name, m.id, m.name, p.id, false);
+    for (const project of projects.registered) {
+      for (const { machineId } of project.members) {
+        ensureBucket(project, machineId, machineMap.get(machineId)?.name ?? machineId);
       }
     }
   }

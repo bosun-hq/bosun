@@ -7075,6 +7075,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             };
             let pname = p.get("name").and_then(Value::as_str).unwrap_or(pid);
             let ppath = p.get("path").and_then(Value::as_str).unwrap_or("");
+            let remote = p.get("remote").and_then(Value::as_str).map(str::to_owned);
             let branch = p.get("branch").and_then(Value::as_str).map(str::to_owned);
             let thread_count = d
                 .thread_details
@@ -7089,6 +7090,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                 machine_id: machine_id.to_owned(),
                 name: pname.to_owned(),
                 path: ppath.to_owned(),
+                remote,
                 branch,
                 is_git: true,
                 thread_count,

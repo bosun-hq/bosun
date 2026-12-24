@@ -1827,6 +1827,7 @@ export class WebLiveSession implements BosunDataSource {
         id: p.id,
         name: p.name,
         path: "",
+        ...(p.remote ? { remote: p.remote } : {}),
         ...(p.dirty !== undefined ? { dirty: p.dirty } : {}),
       }));
       const rawDisabled = inv.machineSettings?.runtimePreferences?.disabled ?? inv.runtimePreferences?.disabled;

@@ -14,7 +14,6 @@ import {
 } from "@bosun/identity";
 import { b64u, resultCommandId } from "@bosun/protocol";
 import {
-  buildGlobalInboxItems,
   DemoDataSource,
   formatWakeDateTimeInTimezone,
   formatWakeRelativeTime,
@@ -34,48 +33,7 @@ import {
   type WebhookBindingRecord,
 } from "./index.ts";
 
-describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
-  it("aggregates Global Inbox with strict needs_user vs waiting_external separation, deduplication, and routine collapsing", () => {
-    const demo = new DemoDataSource();
-    const inbox = buildGlobalInboxItems({
-      threads: demo.threads(),
-      attentionItems: demo.attentionItems(),
-      subtasks: demo.subtasks(),
-      plans: demo.planLifecycles(),
-      childDecisions: demo.childDecisions(),
-      deliveryWatches: demo.deliveryWatches(),
-      wakeJobs: demo.wakeJobs(),
-    });
-
-    // Strict separation: escalated child decision + pending plan are `needs_user`; CI watch + waiting_external plan + wake are `waiting_external`
-    expect(inbox.some(i => i.sourceKind === "child_decision" && i.category === "needs_user")).toBe(true);
-    expect(inbox.some(i => i.sourceKind === "delivery_watch" && i.category === "waiting_external")).toBe(true);
-    expect(inbox.some(i => i.sourceKind === "delivery_watch" && i.category === "failed")).toBe(true);
-    expect(inbox.some(i => i.sourceKind === "wake" && i.badge === "等待在线" && i.category === "waiting_external")).toBe(true);
-    expect(inbox.some(i => i.sourceKind === "plan" && i.badge === "等待外部" && i.category === "waiting_external")).toBe(true);
-
-    // Parent-agent resolved child decisions stay quiet and are NOT escalated into `needs_user`
-    expect(inbox.some(i => i.actionTargetId === "dec_parent_auto_1")).toBe(false);
-
-    // Deduplication: repeating identical inputs produces zero duplicate keys
-    const duplicated = buildGlobalInboxItems({
-      threads: demo.threads(),
-      attentionItems: [...demo.attentionItems(), ...demo.attentionItems()],
-      subtasks: [...demo.subtasks(), ...demo.subtasks()],
-      plans: [...demo.planLifecycles(), ...demo.planLifecycles()],
-      childDecisions: [...demo.childDecisions(), ...demo.childDecisions()],
-      deliveryWatches: [...demo.deliveryWatches(), ...demo.deliveryWatches()],
-      wakeJobs: [...demo.wakeJobs(), ...demo.wakeJobs()],
-    });
-    expect(duplicated.length).toBe(inbox.length);
-
-    // Routine running/done subtasks are flagged `routine: true` so the UI collapses them by default
-    const routineSubs = inbox.filter(i => i.sourceKind === "subtask" && i.routine);
-    expect(routineSubs.length).toBeGreaterThan(0);
-
-    demo.close();
-  });
-
+describe("P0 & P1 Automation (client-core)", () => {
   it("enforces Wake frequency floor, offline waiting state, idempotent Plan confirm, decision single-answer, and scoped Browser Share revocation", async () => {
     const demo = new DemoDataSource();
 

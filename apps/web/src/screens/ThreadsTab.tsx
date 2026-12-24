@@ -3,14 +3,13 @@ import {
   Archive,
   ChevronDown,
   ChevronRight,
-  Laptop,
   MessageSquare,
   Pin,
   Plus,
-  Server,
   ShieldAlert,
 } from "lucide-react";
 import {
+  buildProjectIndex,
   formatRelativeTime,
   type AttentionItem,
   type BosunDataSource,
@@ -64,23 +63,17 @@ export function ThreadsTab({
   }, [threads, query, showArchived]);
 
   const groups = useMemo(() => {
-    const map = new Map<string, { key: string; machineName: string; project: string; os: "macOS" | "Linux"; online: boolean; items: ThreadSummary[] }>();
+    const projects = buildProjectIndex(machines);
+    const map = new Map<string, { key: string; project: string; machineNames: Map<string, string>; items: ThreadSummary[] }>();
     for (const thread of filteredThreads) {
-      const key = `${thread.location.machineId}:${thread.location.project}`;
-      const machine = machines.find(m => m.id === thread.location.machineId);
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(thread);
-      } else {
-        map.set(key, {
-          key,
-          machineName: thread.location.machineName,
-          project: thread.location.project,
-          os: machine?.os ?? "macOS",
-          online: machine?.online ?? false,
-          items: [thread],
-        });
+      const project = projects.resolve(thread.location);
+      let group = map.get(project.key);
+      if (!group) {
+        group = { key: project.key, project: project.name, machineNames: new Map(), items: [] };
+        map.set(project.key, group);
       }
+      group.machineNames.set(thread.location.machineId, thread.location.machineName);
+      group.items.push(thread);
     }
     return [...map.values()];
   }, [filteredThreads, machines]);
@@ -252,10 +245,10 @@ export function ThreadsTab({
                 >
                   <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
                     {collapsed ? <ChevronRight size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
-                    {group.os === "macOS" ? <Laptop size={13} strokeWidth={1.8} /> : <Server size={13} strokeWidth={1.8} />}
-                    <span className="truncate" style={{ color: "var(--subtitle)" }}>{group.machineName}</span>
-                    <span>/</span>
                     <span className="truncate" style={{ color: "var(--title)", fontWeight: 600 }}>{group.project}</span>
+                    <span className="truncate">
+                      {group.machineNames.size === 1 ? [...group.machineNames.values()][0] : `${group.machineNames.size} 台机器`}
+                    </span>
                   </span>
                   <span className="tabular">{group.items.length}</span>
                 </button>

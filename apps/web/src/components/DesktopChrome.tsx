@@ -522,6 +522,7 @@ function SidebarHoverCard({
 
 export function DesktopSidebar({
   source,
+  waitingTasksCount,
   activeRoute,
   activeThreadId,
   activeRightChildId,
@@ -540,6 +541,7 @@ export function DesktopSidebar({
   onSignIn,
 }: {
   source: BosunDataSource;
+  waitingTasksCount: number;
   activeRoute: DesktopRoute;
   activeThreadId: ThreadId | null;
   activeRightChildId?: ThreadId | null;
@@ -635,9 +637,6 @@ export function DesktopSidebar({
   const lowQuotaWarning = usage.limits.some(
     l => l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15),
   );
-  const waitingSubtasks = subtasks.filter(
-    s => s.state === "waiting_approval" || s.state === "waiting_input" || s.state === "failed",
-  ).length;
   const onlineMachines = machines.filter(m => m.online).length;
 
   const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId), [threads]);
@@ -1416,14 +1415,14 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "tasks" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label={waitingSubtasks ? `任务，${waitingSubtasks} 个等你处理` : "任务"}
-            title={waitingSubtasks ? `任务（${waitingSubtasks} 个等你处理）` : "任务"}
+            aria-label={waitingTasksCount ? `任务，${waitingTasksCount} 个等你处理` : "任务"}
+            title={waitingTasksCount ? `任务（${waitingTasksCount} 个等你处理）` : "任务"}
             data-testid="sidebar-tasks-btn"
             onClick={() => onNavigate("tasks")}
             style={{ position: "relative" }}
           >
             <ListTodo size={14} strokeWidth={1.8} />
-            {waitingSubtasks > 0 && <span className="bosun-icon-corner-dot" data-testid="tasks-attention" />}
+            {waitingTasksCount > 0 && <span className="bosun-icon-corner-dot" data-testid="tasks-attention" />}
           </button>
           <button
             type="button"

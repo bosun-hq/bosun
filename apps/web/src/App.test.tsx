@@ -46,20 +46,23 @@ describe("Bosun Mobile Web PWA", () => {
     // Attention queue (等你处理) visible on ThreadsTab
     expect(screen.getByTestId("attention-section")).toBeInTheDocument();
 
-    // Switch to Tasks tab and check parent-grouped orchestration + default collapsed routine subtasks
+    // Switch to Tasks tab and check the overview grouped by state
     fireEvent.click(screen.getByTestId("tab:tasks"));
     expect(screen.getByTestId("tasks-tab")).toBeInTheDocument();
-    expect(screen.getByTestId("tasks-machines-strip")).toHaveTextContent("离线");
     expect(screen.getByTestId("tasks-filter-segments")).toBeInTheDocument();
-    expect(screen.getByTestId("task-parent-group:thr_web_push")).toBeInTheDocument();
-    expect(screen.getByTestId("task-parent-group:thr_kv_cache")).toBeInTheDocument();
+    expect(screen.getByTestId("task-group-needs_you")).toContainElement(screen.getByTestId("task-row:itm_sub_offline_long"));
+    // Finished work is collapsed until asked for
+    expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tasks-filter:done"));
+    expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-group-needs_you")).not.toBeInTheDocument();
 
-    // Failed/offline subtask is highlighted & expanded immediately; routine running/done subtasks collapsed by default!
-    expect(screen.getByTestId("subtask-card:itm_sub_offline_long")).toBeInTheDocument();
-    expect(screen.queryByTestId("subtask-card:itm_sub_1")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("expand-routine:thr_web_push"));
-    expect(screen.getByTestId("subtask-card:itm_sub_1")).toBeInTheDocument();
-    expect(screen.getByTestId("subtask-card:itm_sub_2")).toBeInTheDocument();
+    // A project narrows the list, and one tap on a request opens the session that asks
+    fireEvent.click(screen.getByTestId("tasks-filter:all"));
+    fireEvent.click(screen.getByTestId("overview-project:project:inference-engine"));
+    expect(screen.queryByTestId("task-row:thr_web_push")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-request:thr_kv_cache:itm_kv_q1"));
+    expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", "thr_kv_cache");
 
     demo.close();
   });
@@ -426,7 +429,7 @@ describe("Bosun Mobile Web PWA", () => {
     // Retry failed online subtask in TasksTab
     fireEvent.click(screen.getByTestId("thread-back-btn"));
     fireEvent.click(screen.getByTestId("tab:tasks"));
-    fireEvent.click(screen.getByTestId("subtask-retry:sub_failed_demo"));
+    fireEvent.click(screen.getByTestId("task-retry:sub_failed_demo"));
     await waitFor(() => {
       expect(demo.subtasks().find(s => s.id === "sub_failed_demo")?.state).toBe("running");
     });
@@ -2393,7 +2396,7 @@ describe("Bosun Mobile Web PWA", () => {
     unmount();
     base.close();
 
-    // Zero-machine Tasks view (desktop list + map): single heading, explained disabled button, actionable `连接机器` button
+    // Zero-machine Tasks view: single heading, explained disabled button, actionable `连接机器` button
     const zBase = new DemoDataSource();
     const zeroTasksSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(zBase)), zBase, {
       machines: () => [],
@@ -2407,10 +2410,6 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("task-board-orchestrate")).toBeDisabled();
     expect(screen.getByTestId("task-board-orchestrate")).toHaveAttribute("title", expect.stringContaining("连接"));
     expect(screen.getByTestId("task-board-empty")).toHaveTextContent("还没有已连接的机器");
-    // Switch to map view too -> also explains zero machines & keeps `连接机器` actionable
-    fireEvent.click(screen.getByTestId("task-view-map"));
-    expect(screen.getByTestId("task-map-orchestrate")).toBeDisabled();
-    expect(screen.getByTestId("task-map-empty")).toHaveTextContent("还没有已连接的机器");
     fireEvent.click(screen.getByTestId("tasks-connect-machine-btn"));
     expect(screen.getByTestId("connect-machine-guide")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
@@ -2895,8 +2894,10 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("model-sheet-effort:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Tasks desktop view switch (`列表` / `编排图`)
+    // Task overview state filter, and the `总览` / `编排图` switch on the map
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
+    expect(screen.getByTestId("tasks-filter-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.click(screen.getByTestId("task-center-tab:map"));
     expect(screen.getByTestId("task-view-seg:indicator")).toHaveAttribute("data-gliding-indicator", "true");
 
     // Usage desktop range & view segmented switches

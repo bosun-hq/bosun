@@ -81,6 +81,8 @@ export function dotBgColor(tone: TaskDotTone): string {
 export interface SharedTaskActionsProps {
   task: SubtaskItem;
   source: BosunDataSource;
+  /** The request is listed separately and answered in the child session, so no answer controls are shown here. */
+  answeredInChild?: boolean;
   onOpenThread: (threadId: ThreadId) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }
@@ -89,7 +91,7 @@ export interface SharedTaskActionsProps {
  * Shared working controls used by both `TaskBoard` list rows and `OrchestrationMapView` details pane
  * (`apps/client/src/ui/TaskActions.tsx`). Every button invokes real `BosunDataSource` methods.
  */
-export function SharedTaskActions({ task, source, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
+export function SharedTaskActions({ task, source, answeredInChild = false, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -164,7 +166,7 @@ export function SharedTaskActions({ task, source, onOpenThread, onOpenSubtask }:
         </div>
       )}
 
-      {!offline && task.state === "waiting_approval" && (
+      {!offline && !answeredInChild && task.state === "waiting_approval" && (
         <div className="bosun-task-actions__decision">
           {task.pendingPrompt && (
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
@@ -194,7 +196,7 @@ export function SharedTaskActions({ task, source, onOpenThread, onOpenSubtask }:
         </div>
       )}
 
-      {!offline && task.state === "waiting_input" && (
+      {!offline && !answeredInChild && task.state === "waiting_input" && (
         <div className="bosun-task-actions__decision">
           {task.pendingPrompt && (
             <div style={{ fontSize: 12.5, color: "var(--warning-fg)" }}>{task.pendingPrompt}</div>
@@ -651,7 +653,7 @@ export function TaskViewSwitch({
         testId="task-view-seg"
         value={view}
         options={[
-          { id: "list", label: "列表", testId: "task-view-list" },
+          { id: "list", label: "总览", testId: "task-view-list" },
           { id: "map", label: "编排图", testId: "task-view-map" },
         ]}
         onChange={onChange}

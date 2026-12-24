@@ -7508,9 +7508,12 @@ button.settings-row:hover {
 
 .bosun-task-group__head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  align-self: flex-start;
   gap: 8px;
+  margin: 0;
   padding: 0 8px;
+  color: var(--description);
 }
 
 .bosun-task-group__title {
@@ -7522,12 +7525,6 @@ button.settings-row:hover {
 .bosun-task-group__count {
   font-size: 12px;
   font-weight: 500;
-  color: var(--description);
-}
-
-.bosun-task-group__empty {
-  padding: 0 8px;
-  font-size: 14px;
   color: var(--description);
 }
 
@@ -7546,7 +7543,7 @@ button.settings-row:hover {
   gap: 8px;
 }
 
-.bosun-task-row--sep {
+.bosun-task-row + .bosun-task-row {
   border-top: 1px solid var(--hairline);
 }
 
@@ -7557,6 +7554,7 @@ button.settings-row:hover {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  text-align: left;
   cursor: pointer;
   transition: background-color 100ms var(--ease-out);
 }
@@ -7581,10 +7579,8 @@ button.settings-row:hover {
 }
 
 .bosun-task-row__status {
-  flex-shrink: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
+  flex: 0 1 auto;
+  max-width: 50%;
   font-size: 12px;
   color: var(--body);
 }
@@ -7594,16 +7590,6 @@ button.settings-row:hover {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.bosun-task-route-pill {
-  flex-shrink: 0;
-  padding: 1px 8px;
-  border-radius: 999px;
-  background: var(--fill-weak);
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--subtitle);
 }
 
 .bosun-task-row__meta {
@@ -8210,11 +8196,77 @@ button.settings-row:hover {
 }
 
 /* ---- P0 (#1-#4) & P1 (#5, #6, #8): Automation & Global Inbox Panels ---- */
-.bosun-task-center-tabs {
+.bosun-overview-tools,
+.bosun-overview-projects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.bosun-task-requests {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.bosun-task-request {
+  min-width: 0;
+  min-height: 32px;
+  padding: 4px 8px;
+  border-radius: 8px;
   display: flex;
   align-items: center;
   gap: 8px;
+  text-align: left;
+  background: var(--fill-weak);
+  color: var(--description);
+}
+
+.bosun-task-request:hover {
+  background: var(--fill);
+}
+
+.bosun-task-request .badge,
+.bosun-task-request svg {
+  flex-shrink: 0;
+}
+
+.bosun-task-request__title {
+  flex: 1 1 auto;
   min-width: 0;
+  font-size: 13px;
+  color: var(--body);
+}
+
+.bosun-overview-mobile {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.bosun-overview-mobile__scroll {
+  padding: 14px 16px 28px;
+}
+
+.bosun-overview-mobile .bosun-task-row__top {
+  flex-wrap: wrap;
+  row-gap: 2px;
+}
+
+.bosun-overview-mobile .bosun-task-row__title {
+  flex-basis: 70%;
+}
+
+.bosun-overview-mobile .bosun-task-row__status {
+  flex-basis: 100%;
+  max-width: 100%;
+}
+
+.bosun-overview-mobile .bosun-task-request,
+.bosun-overview-mobile .bosun-pill-btn,
+.bosun-overview-mobile .btn {
+  min-height: 40px !important;
 }
 
 .bosun-pill-btn {

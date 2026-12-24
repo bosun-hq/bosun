@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
 import {
+  buildWorkTasks,
+  workTaskInput,
   clearAllPendingOtp,
   clearPersistedSessionPointer,
   clearPersistedWebSession,
@@ -830,12 +832,10 @@ function BosunShell({
     return activeSource ? activeSource.attentionItems().length : 0;
   }, [activeSource, tick]);
 
-  const activeTasksCount = useMemo(() => {
+  const waitingTasksCount = useMemo(() => {
     void tick;
     return activeSource
-      ? activeSource
-          .subtasks()
-          .filter(s => s.state === "running" || s.state === "waiting_approval" || s.state === "waiting_input").length
+      ? buildWorkTasks(workTaskInput(activeSource)).filter(t => t.status === "needs_you").length
       : 0;
   }, [activeSource, tick]);
 
@@ -944,6 +944,8 @@ function BosunShell({
     }
     void source.markThreadRead?.(threadId);
   };
+
+  const openThreadAt = (threadId: ThreadId, itemId?: string) => openThread(threadId, itemId);
 
   const toggleRightSplitFor = (parentId: ThreadId | null) => {
     if (!parentId) return;
@@ -1390,6 +1392,7 @@ function BosunShell({
         {sidebarOpen && (
           <DesktopSidebar
             source={source}
+            waitingTasksCount={waitingTasksCount}
             activeRoute={desktopRoute}
             activeThreadId={effectiveThreadId}
             activeRightChildId={activeRightChildId}
@@ -1683,7 +1686,7 @@ function BosunShell({
                   source={source}
                   desktop
                   requestedTab={taskCenterRequest}
-                  onOpenThread={id => openThread(id)}
+                  onOpenThread={openThreadAt}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}
                   onOpenConnectMachine={openConnectMachine}
@@ -1857,7 +1860,7 @@ function BosunShell({
   // ---- MOBILE SHELL (`< 900px`): responsive 4-tab layout with slim floating rounded dock ----
   const navItems: readonly { id: MainTab; label: string; icon: React.ReactNode; count?: number }[] = [
     { id: "threads", label: "对话", icon: <MessageSquare size={19} strokeWidth={1.8} />, ...(attentionCount > 0 ? { count: attentionCount } : {}) },
-    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(activeTasksCount > 0 ? { count: activeTasksCount } : {}) },
+    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(waitingTasksCount > 0 ? { count: waitingTasksCount } : {}) },
     { id: "usage", label: "用量", icon: <BarChart3 size={19} strokeWidth={1.8} /> },
     { id: "settings", label: "设置", icon: <Settings size={19} strokeWidth={1.8} /> },
   ];
@@ -2048,7 +2051,7 @@ function BosunShell({
             <TasksTab
               source={source}
               requestedTab={taskCenterRequest}
-              onOpenThread={id => openThread(id)}
+              onOpenThread={openThreadAt}
               onOpenSubtask={openSubtaskSplit}
               onOpenMachineSettings={() => openMachineSettings()}
               onOpenConnectMachine={openConnectMachine}

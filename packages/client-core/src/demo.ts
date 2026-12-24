@@ -179,7 +179,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         disabledRuntimes: ["grok"],
         projects: [
-          { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", branch: "feat/web-push", dirty: true },
+          { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
           { id: "prj_tokens", name: "design-tokens", path: "/Users/demo/work/design-tokens", branch: "main", dirty: false },
         ],
         runtimes: [
@@ -310,7 +310,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsWorktree: true,
         supportsScratch: true,
         projects: [
-          { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", branch: "main", dirty: false },
+          { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
         runtimes: [
           {

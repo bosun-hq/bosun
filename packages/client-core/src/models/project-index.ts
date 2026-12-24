@@ -1,0 +1,128 @@
+import type { Machine, MachineId, ThreadLocation } from "../types.ts";
+
+/** One project as the user sees it. It can span several registered directories on several machines. */
+export interface LogicalProject {
+  key: string;
+  name: string;
+  scratch: boolean;
+  /** Registered directories in this project. Empty for scratch and unregistered projects. */
+  members: { machineId: MachineId; projectId: string }[];
+}
+
+type ProjectLocation = Pick<ThreadLocation, "machineId" | "project" | "projectId" | "workspaceMode">;
+
+export interface ProjectIndex {
+  /** Every registered project, each once. */
+  registered: readonly LogicalProject[];
+  resolve(location: ProjectLocation): LogicalProject;
+}
+
+const NO_PROJECT_NAME = "无项目";
+
+const normalizeName = (name: string): string => name.trim().toLowerCase();
+const memberKey = (machineId: MachineId, projectId: string): string => `${machineId}:${projectId}`;
+
+interface RegisteredEntry {
+  machineId: MachineId;
+  projectId: string;
+  name: string;
+}
+
+function hasTwoOnOneMachine(entries: readonly RegisteredEntry[]): boolean {
+  return new Set(entries.map(e => e.machineId)).size < entries.length;
+}
+
+function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string, T[]> {
+  const groups = new Map<string, T[]>();
+  for (const item of items) {
+    const key = keyOf(item);
+    const group = groups.get(key);
+    if (group) group.push(item);
+    else groups.set(key, [item]);
+  }
+  return groups;
+}
+
+/**
+ * Groups registered directories into the projects a user recognizes.
+ *
+ * - The same Git remote on different machines is one project, whatever each machine calls it.
+ * - Two directories of one remote on the same machine (a monorepo's packages, or two clones) stay apart. Their
+ *   names then decide which directory on another machine they belong with.
+ * - Directories without a known remote fall back to their name. They never join a project that has a remote.
+ */
+export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
+  const projects = new Map<string, LogicalProject>();
+  const byMember = new Map<string, LogicalProject>();
+  const byName = new Map<string, Set<LogicalProject>>();
+
+  const add = (key: string, name: string, entry: RegisteredEntry) => {
+    let project = projects.get(key);
+    if (!project) {
+      project = { key, name, scratch: false, members: [] };
+      projects.set(key, project);
+    }
+    project.members.push({ machineId: entry.machineId, projectId: entry.projectId });
+    byMember.set(memberKey(entry.machineId, entry.projectId), project);
+    const nameKey = normalizeName(entry.name);
+    byName.set(nameKey, (byName.get(nameKey) ?? new Set()).add(project));
+  };
+
+  /** Adds same-named entries under `key`, keeping a second directory on one machine as its own project. */
+  const addNamed = (key: string, entries: readonly RegisteredEntry[]) => {
+    const seenMachines = new Set<MachineId>();
+    for (const entry of entries) {
+      const repeated = seenMachines.has(entry.machineId);
+      seenMachines.add(entry.machineId);
+      add(repeated ? memberKey(entry.machineId, entry.projectId) : key, entry.name, entry);
+    }
+  };
+
+  const withRemote: (RegisteredEntry & { remote: string })[] = [];
+  const withoutRemote: RegisteredEntry[] = [];
+  for (const machine of machines) {
+    for (const p of machine.projects) {
+      const entry = { machineId: machine.id, projectId: p.id, name: p.name.trim() || p.id };
+      if (p.remote) withRemote.push({ ...entry, remote: p.remote.toLowerCase() });
+      else withoutRemote.push(entry);
+    }
+  }
+
+  for (const [remote, entries] of groupBy(withRemote, e => e.remote)) {
+    const names = groupBy(entries, e => normalizeName(e.name));
+    if (hasTwoOnOneMachine(entries)) {
+      for (const [name, named] of names) addNamed(`remote:${remote}#${name}`, named);
+      continue;
+    }
+    const displayName = names.size === 1 ? entries[0]!.name : remote.slice(remote.lastIndexOf("/") + 1);
+    for (const entry of entries) add(`remote:${remote}`, displayName, entry);
+  }
+  for (const [name, entries] of groupBy(withoutRemote, e => normalizeName(e.name))) {
+    addNamed(`project:${name}`, entries);
+  }
+
+  const registered = [...projects.values()];
+
+  return {
+    registered,
+    resolve(location) {
+      const name = location.project.trim();
+      if (location.workspaceMode === "scratch" || !name) {
+        return { key: `scratch:${location.machineId}`, name: name || NO_PROJECT_NAME, scratch: true, members: [] };
+      }
+      const known = location.projectId && byMember.get(memberKey(location.machineId, location.projectId));
+      if (known) return known;
+
+      // The machine's inventory is missing or no longer lists this directory, so only the name is left. Join a
+      // registered project when the name can mean only one, and this machine has no other directory in it.
+      const candidates = byName.get(normalizeName(name)) ?? new Set<LogicalProject>();
+      const [only] = candidates;
+      const taken = only?.members.some(m => m.machineId === location.machineId) && location.projectId !== undefined;
+      if (only && candidates.size === 1 && !taken) return only;
+      const key = only
+        ? memberKey(location.machineId, location.projectId ?? normalizeName(name))
+        : `project:${normalizeName(name)}`;
+      return { key, name, scratch: false, members: [] };
+    },
+  };
+}
