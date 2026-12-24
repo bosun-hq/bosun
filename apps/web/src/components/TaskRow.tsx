@@ -15,6 +15,7 @@ import {
   type WorkTaskPullRequest,
   type WorkTaskTarget,
 } from "@bosun/client-core";
+import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
@@ -65,6 +66,7 @@ export function TaskRow({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { subtask } = task;
+  if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const open = () => {
     if (!subtask?.childThreadId) onOpenThread(task.threadId);
     // Without a child session, this explains in the parent why there is nothing to open.
@@ -165,10 +167,10 @@ function useOpenedPullRequests(source: BosunDataSource, threads: readonly Thread
 /** Every task the source knows, with the pull requests its sessions opened. */
 export function useWorkTasks(source: BosunDataSource): WorkTask[] {
   const input = workTaskInput(source);
-  const { threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs } = input;
+  const { threads, subtasks, machines, attentionItems, incomingTasks, plans, childDecisions, deliveryWatches, wakeJobs } = input;
   const openedPullRequests = useOpenedPullRequests(source, threads);
   return useMemo(
     () => buildWorkTasks({ ...input, openedPullRequests }),
-    [openedPullRequests, threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs],
+    [openedPullRequests, threads, subtasks, machines, attentionItems, incomingTasks, plans, childDecisions, deliveryWatches, wakeJobs],
   );
 }

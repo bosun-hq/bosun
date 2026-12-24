@@ -67,6 +67,7 @@ import {
 } from "./screens/SignInScreen.tsx";
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
+import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { ThreadsTab } from "./screens/ThreadsTab.tsx";
@@ -82,6 +83,11 @@ import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
 type MainTab = "threads" | "tasks" | "usage" | "settings";
+
+/** The request behind an item of 等你处理 that is a task from another machine. It has no session to open. */
+function incomingTaskAt(source: BosunDataSource, threadId: ThreadId, itemId?: string): string | undefined {
+  return source.incomingTasks?.().find(t => t.threadId === threadId && (!itemId || t.requestId === itemId))?.id;
+}
 
 function useWindowWidth(): number {
   const [width, setWidth] = useState<number>(() =>
@@ -271,6 +277,7 @@ function BosunShell({
   const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
+  const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
@@ -823,7 +830,11 @@ function BosunShell({
         setFindOpen(true);
       } else if (key === "a" && e.shiftKey && !desktopSettings) {
         const next = activeSource.attentionItems()[0];
-        if (next) {
+        const incoming = next && incomingTaskAt(activeSource, next.threadId, next.itemId);
+        if (incoming) {
+          e.preventDefault();
+          setIncomingTaskId(incoming);
+        } else if (next) {
           e.preventDefault();
           setTab("threads");
           setCreatingThread(false);
@@ -844,6 +855,8 @@ function BosunShell({
     workspace.focusedPane.threadId,
     activeThreadId,
   ]);
+
+  const closeIncomingTask = useCallback(() => setIncomingTaskId(null), []);
 
   const attentionCount = useMemo(() => {
     void tick;
@@ -1077,6 +1090,9 @@ function BosunShell({
       )
     ));
 
+  const incomingTaskDialog = incomingTaskId && (
+    <IncomingTaskDialog key={incomingTaskId} taskId={incomingTaskId} source={source} onClose={closeIncomingTask} />
+  );
   const newProjectDialog = newProjectOpen && (
     <NewProjectDialog
       source={source}
@@ -1094,6 +1110,11 @@ function BosunShell({
   );
 
   const openThread = (threadId: ThreadId, itemId?: string, pushHistory = true) => {
+    const incoming = incomingTaskAt(source, threadId, itemId);
+    if (incoming) {
+      setIncomingTaskId(incoming);
+      return;
+    }
     setTab("threads");
     setCreatingThread(false);
     setEmptyProjectKey(null);
@@ -2050,6 +2071,7 @@ function BosunShell({
           onNavigate={navigateDesktop}
         />
         {newProjectDialog}
+        {incomingTaskDialog}
         {connectMachineDialog}
         {notificationBannersOverlay}
         {deviceApprovalDialog}
@@ -2367,6 +2389,7 @@ function BosunShell({
         }}
       />
       {newProjectDialog}
+      {incomingTaskDialog}
       {connectMachineDialog}
       {notificationBannersOverlay}
       {deviceApprovalDialog}

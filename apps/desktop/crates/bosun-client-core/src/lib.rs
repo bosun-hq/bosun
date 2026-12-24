@@ -71,7 +71,7 @@ pub use relay::{
     provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
 pub use state::{
-    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
+    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,

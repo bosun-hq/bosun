@@ -16,6 +16,7 @@ import type {
   ThreadSummary,
   WaitingKind,
 } from "../types.ts";
+import { incomingTaskTitle, type IncomingTask } from "./incoming-tasks.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
 import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
 
@@ -65,6 +66,8 @@ export interface WorkTask {
   updatedAt: number;
   /** Set when the task was dispatched by another session. */
   subtask?: SubtaskItem;
+  /** Set while a task from another machine waits to be accepted. It has no session yet. */
+  incoming?: IncomingTask;
 }
 
 export interface WorkTaskInput {
@@ -72,6 +75,7 @@ export interface WorkTaskInput {
   subtasks: readonly SubtaskItem[];
   machines: readonly Machine[];
   attentionItems: readonly AttentionItem[];
+  incomingTasks?: readonly IncomingTask[];
   plans?: readonly PlanLifecycleRecord[];
   childDecisions?: readonly ChildDecisionRecord[];
   deliveryWatches?: readonly DeliveryWatchRecord[];
@@ -133,6 +137,7 @@ function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
 
 /** Reads everything `buildWorkTasks` needs from a data source. Sources without automation leave those parts out. */
 export function workTaskInput(source: BosunDataSource): WorkTaskInput {
+  const incomingTasks = source.incomingTasks?.();
   const plans = source.planLifecycles?.();
   const childDecisions = source.childDecisions?.();
   const deliveryWatches = source.deliveryWatches?.();
@@ -142,6 +147,7 @@ export function workTaskInput(source: BosunDataSource): WorkTaskInput {
     subtasks: source.subtasks(),
     machines: source.machines(),
     attentionItems: source.attentionItems(),
+    ...(incomingTasks?.length ? { incomingTasks } : {}),
     ...(plans ? { plans } : {}),
     ...(childDecisions ? { childDecisions } : {}),
     ...(deliveryWatches ? { deliveryWatches } : {}),
@@ -159,7 +165,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   const subtaskIds = new Set(input.subtasks.map(s => s.id));
   for (const item of input.attentionItems) {
     // A waiting subtask has its own row, which also holds the way to answer it.
-    if (subtaskIds.has(item.itemId)) continue;
+    // So does a task another machine sent.
+    if (subtaskIds.has(item.itemId) || item.kind === "task_request") continue;
     push(attentionByThread, item.threadId, {
       id: item.id,
       label: REQUEST_LABEL[item.kind],
@@ -233,6 +240,24 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   }
 
   const tasks: WorkTask[] = [];
+
+  for (const incoming of input.incomingTasks ?? []) {
+    if (incoming.state !== "pending") continue;
+    tasks.push({
+      id: incoming.id,
+      project: projects.resolve(incoming.location),
+      title: incomingTaskTitle(incoming),
+      status: "needs_you",
+      requests: [],
+      pullRequests: [],
+      threadId: incoming.threadId,
+      machineId: incoming.targetId,
+      machineName: incoming.targetName,
+      runtime: incoming.location.runtime,
+      updatedAt: incoming.ts,
+      incoming,
+    });
+  }
 
   const openSubtasksByParent = new Map<ThreadId, number>();
   for (const subtask of input.subtasks) {

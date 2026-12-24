@@ -11478,3 +11478,117 @@ button.settings-row:hover {
   line-height: 16px;
   color: var(--danger);
 }
+
+/* A task another machine sent */
+.bosun-incoming {
+  gap: 12px;
+}
+
+.bosun-incoming__title {
+  min-width: 0;
+  margin: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-incoming__title .badge {
+  flex: none;
+}
+
+.bosun-incoming__facts {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-incoming__facts > div {
+  display: flex;
+  gap: 12px;
+}
+
+.bosun-incoming__facts dt {
+  flex: 0 0 48px;
+  color: var(--description);
+}
+
+.bosun-incoming__facts dd {
+  min-width: 0;
+  margin: 0;
+  color: var(--body);
+  overflow-wrap: anywhere;
+}
+
+.bosun-incoming__facts small {
+  display: block;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-incoming__text {
+  flex: none;
+  max-height: 280px;
+  overflow-y: auto;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--fill-weak);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--body);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.bosun-incoming__note {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--subtitle);
+}
+
+.bosun-incoming__error {
+  padding: 0;
+}
+
+.bosun-incoming__remember {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--body);
+  cursor: pointer;
+}
+
+.bosun-incoming__remember input {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 2px 0;
+  accent-color: var(--title);
+}
+
+.bosun-incoming__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.bosun-incoming__actions:empty {
+  display: none;
+}
+
+.bosun-overview-mobile .bosun-incoming__actions .btn {
+  flex: 1;
+  min-height: 44px;
+}

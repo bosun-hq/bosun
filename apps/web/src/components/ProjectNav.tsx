@@ -13,7 +13,7 @@ export function projectActivity(tasks: readonly WorkTask[], homes: ProjectHomes)
   const byKey = new Map<string, ProjectActivity>();
   for (const task of tasks) {
     if (task.status !== "needs_you" && task.status !== "running") continue;
-    const home = homes.ofThread(task.subtask?.parentThreadId ?? task.threadId);
+    const home = task.incoming ? homes.ofLocation(task.incoming.location) : homes.ofThread(task.subtask?.parentThreadId ?? task.threadId);
     if (!home) continue;
     const entry = byKey.get(home.key) ?? { needsYou: 0, running: 0 };
     if (task.status === "needs_you") entry.needsYou += 1;

@@ -1,3 +1,4 @@
+import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type {
@@ -534,7 +535,8 @@ export interface AttentionItem {
   machineId: MachineId;
   machineName: string;
   runtime: RuntimeLabel;
-  kind: WaitingKind;
+  /** `task_request` asks to accept a task from another machine. Its `itemId` is the request, not a timeline item. */
+  kind: WaitingKind | "task_request";
   itemId: string;
   title: string;
   subtitle: string;
@@ -706,6 +708,10 @@ export interface BosunDataSource {
   isThreadDeleted?(threadId: ThreadId): boolean;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
+  /** Tasks that other machines sent and that were not decided when this was read. */
+  incomingTasks?(): IncomingTask[];
+  /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
+  decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];

@@ -634,6 +634,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             tone: NoticeTone::Info,
             text: "Archived legacy NSH WebView teardown checklist (archived-only sentinel token: nsh_retired_marker).".into(),
             ts_ms: DEMO_BASE_TS - 86_400_000,
+            data: None,
         }],
         streaming_text: None,
         streaming_reasoning: None,
@@ -886,6 +887,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         toasts: vec![],
         pending_device_joins: vec![],
         removed_machine_ids: Vec::new(),
+        incoming_tasks: Vec::new(),
         deleted_thread_ids: Vec::new(),
     };
 

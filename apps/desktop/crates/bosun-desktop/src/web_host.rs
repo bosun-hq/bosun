@@ -21,8 +21,8 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
-    EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput,
-    SecretDelivery, ThemeMode,
+    EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
+    ScheduleWakeInput, SecretDelivery, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -805,6 +805,15 @@ enum DesktopBridgeAction {
         #[serde(rename = "subtaskId")]
         subtask_id: String,
     },
+    DecideIncomingTask {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+        accept: bool,
+        #[serde(default)]
+        remember: bool,
+    },
     RetrySubtask {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -1344,6 +1353,17 @@ async fn handle_bridge_action(
             thread_id,
             subtask_id,
         },
+        DesktopBridgeAction::DecideIncomingTask {
+            thread_id,
+            request_id,
+            accept,
+            remember,
+        } => ClientAction::DecideIncomingTask {
+            thread_id,
+            request_id,
+            accept,
+            remember,
+        },
         DesktopBridgeAction::RetrySubtask {
             thread_id,
             subtask_id,
@@ -1632,6 +1652,10 @@ async fn handle_bridge_action(
                     "count": count,
                     "decisionIds": decision_ids
                 }),
+                ActionOutcome::IncomingTaskDecided { remember_skipped } => json!({
+                    "kind": "incomingTaskDecided",
+                    "rememberSkipped": remember_skipped,
+                }),
                 ActionOutcome::ArtifactOpened(info) => json!({
                     "kind": "artifactOpened",
                     "shellUrl": info.shell_url,
@@ -1728,6 +1752,12 @@ async fn handle_bridge_action(
             match &err {
                 EngineError::CommandRejected(reason) => body["code"] = json!(reason),
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
+                EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
+                EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),
+                EngineError::MachineNotFound(_) => body["code"] = json!("unknown_target"),
+                EngineError::ThreadNotFound(_) => body["code"] = json!("unknown_thread"),
+                EngineError::SubtaskNotFound(_) => body["code"] = json!("unknown_subtask"),
+                EngineError::RequestNotFound(_) => body["code"] = json!("stale_request"),
                 _ => {}
             }
             write_json_response(stream, 400, "Bad Request", &body)
