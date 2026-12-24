@@ -1138,7 +1138,7 @@ async fn execute_bosun_tool(
         "task_status" => handle_task_status(&server.shared, &caller, turn.ended.subscribe(), args).await,
         "send_to_task" => {
             let mode = live_caller_mode(&server.shared, &caller);
-            let reply = match crate::task_followup::send_tool(&server.shared, &caller, mode, &args).await {
+            let reply = match crate::task_followup::send_tool(&server.shared, &caller, turn.ended.subscribe(), mode, &args).await {
                 Ok(reply) => mcp_ok(reply),
                 Err((code, message)) => mcp_err(code, Some(message)),
             };
@@ -2559,7 +2559,7 @@ impl Drop for SpawnApproval<'_> {
 async fn request_daemon_spawn_approval(
     shared: &EngineShared,
     caller: &ActiveTurnBinding,
-    mut turn_ended: watch::Receiver<Option<&'static str>>,
+    turn_ended: watch::Receiver<Option<&'static str>>,
     effective_caller_mode: PermissionMode,
     tool_name: &str,
     single_mode: bool,
@@ -2567,9 +2567,6 @@ async fn request_daemon_spawn_approval(
     batch_profile: Option<&str>,
     reasons: &[String],
 ) -> bool {
-    let apr_id = new_interaction_id("apr");
-    let item_id = new_interaction_id("itm");
-
     let build_entry_json = |e: &PreparedSpawnEntry| -> Value {
         let mut obj = Map::new();
         obj.insert("task".into(), json!(e.task_id));
@@ -2657,17 +2654,35 @@ async fn request_daemon_spawn_approval(
         Value::Object(obj)
     };
 
+    let reason = format!(
+        "Confirmed scope for {} subtask(s): {}",
+        entries.len(),
+        reasons.join(", "),
+    );
+    let title = format!("Bosun 子任务范围授权 ({} 项)", entries.len());
+    request_tool_approval(shared, caller, turn_ended, tool_name, input, Some(reason), Some(title), batch_profile).await
+}
+
+/// Asks the user about one resolved action of a Bosun tool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_tool_approval(
+    shared: &EngineShared,
+    caller: &ActiveTurnBinding,
+    mut turn_ended: watch::Receiver<Option<&'static str>>,
+    tool_name: &str,
+    input: Value,
+    reason: Option<String>,
+    title: Option<String>,
+    profile: Option<&str>,
+) -> bool {
+    let apr_id = new_interaction_id("apr");
+    let item_id = new_interaction_id("itm");
     let action = json!({
         "server": TASK_MCP_NAME,
         "name": tool_name,
         "input": input,
     });
 
-    let human_reason = format!(
-        "Confirmed scope for {} subtask(s): {}",
-        entries.len(),
-        reasons.join(", "),
-    );
     let details = PendingApprovalDetails {
         item_id: item_id.clone(),
         run_id: Some(caller.run_id.clone()),
@@ -2682,8 +2697,8 @@ async fn request_daemon_spawn_approval(
         project: None,
         workspace: None,
         runtime: None,
-        reason: Some(human_reason),
-        title: Some(format!("Bosun 子任务范围授权 ({} 项)", entries.len())),
+        reason,
+        title,
         cwd: None,
         path: None,
         command: None,
@@ -2691,7 +2706,7 @@ async fn request_daemon_spawn_approval(
         plan_hash: None,
         plan_modes: Vec::new(),
         exact_action_key: None,
-        profile: batch_profile.map(str::to_owned),
+        profile: profile.map(str::to_owned),
     };
 
     let bind = compute_bind_digest(&details.bind_input(&apr_id))

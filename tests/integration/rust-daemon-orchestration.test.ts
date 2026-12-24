@@ -112,6 +112,29 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(results(source)).toEqual([`[result of ${task}]\nok: child work`]);
     }, 60_000);
 
+    test("a Claude parent in approval_required asks before it writes to a child", async () => {
+      await start();
+      const claude = await source.createThread("approval_required", { runtime: "claude" });
+      const asked = async (tool: string, args: { text: string; [key: string]: unknown }) => {
+        await source.send(claude, `CALL ${tool} ${JSON.stringify(args)}`);
+        return source.waitFor(claude, r => r.kind === "approval_request" && r.status === "waiting" && (r.data.action as any).input.text === args.text, tool);
+      };
+      await source.decide(claude, await asked("spawn_task", job(run({ hold: "go" }, { say: "first" }))));
+      const { task, attempt, childThread } = await spawned(source);
+      await settled(claude, task, "running");
+      const declined = await asked("send_to_task", { task, text: "unwanted" });
+      expect(declined.data).toMatchObject({ native: null, choices: ["approve_once", "decline"], action: { server: "bosun", name: "send_to_task",
+        input: { task, attempt, run: expect.stringMatching(/^run_/), text: "unwanted", delivery: "queue", target, project, runtime: "codex", childThread } } });
+      expect(await source.decide(claude, declined, "decline")).toMatchObject({ outcome: "accepted" });
+      await until(() => source.tools("send_to_task").length === 1, 10_000, "refusal");
+      expect(await source.decide(claude, await asked("send_to_task", { task, text: "wanted" }))).toMatchObject({ outcome: "accepted" });
+      await until(() => source.tools("send_to_task").length === 2, 10_000, "answer");
+      expect(answers(source, "send_to_task")).toMatchObject([{ error: { error: "declined" } }, { outcome: "queued" }]);
+      source.release("go");
+      await until(() => source.prompts().includes("wanted"), 10_000, "follow-up");
+      expect(source.prompts()).not.toContain("unwanted");
+    }, 60_000);
+
     test("the shared plan of a parent thread is shown in it", async () => {
       await start();
       source.cli("task", "plan", "set", "--thread", parent, "--title", "Release", "--summary", "Ship it", "--step", "Build", "--step", "Publish");
@@ -290,7 +313,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       ));
       await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "asked", "answer");
       expect(answers(source, "task_status")[0].tasks[0]).toMatchObject({ state: "paused", reason: "usage_limit",
-        window: { kind: "five_hour" }, resetAt: paused.data.limit.resetAt, resumeAt: null });
+        window: { kind: "five_hour" }, resetAt: (paused.data.limit as any).resetAt, resumeAt: null });
       expect(answers(source, "send_to_task")[0].outcome).toBe("queued");
 
       await source.stop();
@@ -318,7 +341,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await start();
       await source.send(parent, run({ call: "spawn_task", args: job(run({ limit: "reset" })) }, { say: "spawned" }));
       const { task, attempt, childThread } = await spawned(source);
-      const { pauseId } = (await settled(parent, task, "paused")).data.limit;
+      const { pauseId } = (await settled(parent, task, "paused")).data.limit as any;
       const stopped = await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" });
       expect(stopped.outcome).toBe("accepted");
       await settled(parent, task, "cancelled");

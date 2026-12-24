@@ -4,15 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
-use crate::crypto::{user_message_item_id, DeviceRole};
+use crate::approvals::sha256_b64u;
+use crate::crypto::{canonicalize_value, user_message_item_id, DeviceRole};
 use crate::engine::EngineShared;
 use crate::engine_dispatch::{publish_message, steer_message};
 use crate::orchestration::SubtaskRecord;
-use crate::protocol::{PermissionMode, QueueVia, TaskState};
+use crate::protocol::{PermissionMode, QueueVia, RuntimeId, TaskState};
 use crate::queue::QueueEngine;
 use crate::task_refs;
-use crate::task_mcp::{ActiveTurnBinding, MAX_SPAWN_TEXT_BYTES};
+use crate::task_mcp::{request_tool_approval, ActiveTurnBinding, MAX_SPAWN_TEXT_BYTES};
+use crate::thread_ops::permission_mode_wire_str;
 use crate::upgrade::DirectRouteTarget;
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -101,6 +104,7 @@ async fn deliver(
 pub(crate) async fn send_tool(
     shared: &EngineShared,
     caller: &ActiveTurnBinding,
+    turn_ended: watch::Receiver<Option<&'static str>>,
     mode: PermissionMode,
     args: &Value,
 ) -> Result<Value, (Refusal, &'static str)> {
@@ -125,7 +129,8 @@ pub(crate) async fn send_tool(
         .get_task(task)
         .filter(|task| task.root_thread == caller.thread_id)
         .ok_or(("unknown_task", "The task does not belong to this thread"))?;
-    let run = orch.task_meta(&task.task_id).and_then(|meta| meta.child_run);
+    let meta = orch.task_meta(&task.task_id);
+    let run = meta.as_ref().and_then(|meta| meta.child_run.clone());
     let reply = |outcome: &str, run: Option<&str>| {
         let mut reply = json!({
             "task": task.task_id,
@@ -148,6 +153,40 @@ pub(crate) async fn send_tool(
         return Ok(reply("closed", None));
     }
     let steer = expected.as_deref().filter(|_| steer);
+    // Codex has already asked in its own prompt. Claude leaves Bosun's tools to the daemon.
+    let codex = shared.threads.lock().unwrap().get(&caller.thread_id).is_some_and(|st| st.runtime == RuntimeId::Codex);
+    if mode == PermissionMode::ApprovalRequired && !codex {
+        let mut input = json!({
+            "task": task.task_id,
+            "text": text,
+            "refs": task_refs::to_json(&refs),
+            "delivery": if steer.is_some() { "steer" } else { "queue" },
+            "target": task.target_machine,
+            "attempt": task.attempt_id,
+            "run": run,
+            "project": meta.as_ref().map(|meta| &meta.project),
+            "runtime": task.runtime.as_str(),
+            "mode": permission_mode_wire_str(task.mode),
+            "model": task.model,
+            "childThread": task.child_thread,
+        });
+        if let Some(run) = steer {
+            input["expectedRun"] = json!(run);
+        }
+        input["digest"] = json!(sha256_b64u(&canonicalize_value(&input).unwrap_or_default()));
+        if !request_tool_approval(shared, caller, turn_ended, "send_to_task", input, None, None, None).await {
+            return Err(("declined", "The message was declined or cancelled"));
+        }
+        // The approval covers this attempt and this run only.
+        let same = orch.get_task(&task.task_id).is_some_and(|now| {
+            now.attempt_id == task.attempt_id
+                && (takes_follow_ups(now.state) || queued_here && now.state == TaskState::Accepted)
+                && (steer.is_none() || matches!(now.state, TaskState::Running | TaskState::Stalled))
+        }) && orch.task_meta(&task.task_id).and_then(|meta| meta.child_run) == run;
+        if !same {
+            return Err(("declined", "The task changed while the user was asked"));
+        }
+    }
     if task.target_machine == shared.identity.device {
         let queue = shared.current_queue_engine().ok_or(("unavailable", "Queue engine unavailable"))?;
         let shared_refs = refs.iter().filter_map(|id| Some((id.clone(), shared.stored_ref(id)?)));
