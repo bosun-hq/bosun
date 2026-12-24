@@ -217,6 +217,18 @@ impl EventStore {
         Ok(row)
     }
 
+    /// Removes everything stored about a deleted thread.
+    pub fn purge_thread(&self, thread_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM uplink_grants WHERE scope = ?1", params![thread_id])?;
+        for table in ["records", "uplink_outbox", "uplink_cursor", "threads"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), params![thread_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_threads(&self) -> Result<Vec<ThreadRow>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(

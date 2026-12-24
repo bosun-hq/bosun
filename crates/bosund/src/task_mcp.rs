@@ -2333,6 +2333,8 @@ async fn handle_spawn_batch(
             seq: now + i as i64,
             user_retries: 0,
             sent_text: None,
+            failed_starts: 0,
+            chain: task_queue::new_chain(),
         })
         .collect();
     if let Err((code, message)) = task_queue::stage(shared, &orch, &batch) {

@@ -31,6 +31,8 @@ const SPAWN_VALID_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const DEFAULT_ACTIVE_CHILDREN: u32 = 8;
 /// Subtasks that may wait for a free slot per parent thread.
 const QUEUE_LIMIT: usize = 64;
+/// Starts in a row that may fail before the user has to decide.
+pub(crate) const FAILED_START_LIMIT: u32 = 3;
 
 /// One attempt as it was asked for, before dependency results are added to its text.
 #[derive(Clone, Serialize, Deserialize)]
@@ -49,6 +51,15 @@ pub(crate) struct Delegation {
     /// The text the target received, once sent.
     #[serde(default)]
     pub(crate) sent_text: Option<String>,
+    #[serde(default)]
+    pub(crate) failed_starts: u32,
+    /// Names the current run of attempts to the user's decision about its failed starts.
+    #[serde(default = "new_chain")]
+    pub(crate) chain: String,
+}
+
+pub(crate) fn new_chain() -> String {
+    crate::runtimes::new_interaction_id("chn")
 }
 
 /// What a new attempt changes. Everything else repeats the task as it was first asked for.
@@ -539,6 +550,8 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
         seq: 0,
         user_retries: 0,
         sent_text: None,
+        failed_starts: 0,
+        chain: new_chain(),
     })
 }
 
@@ -551,6 +564,12 @@ pub(crate) fn next_attempt(
 ) -> Result<Delegation, Refusal> {
     let mut d = delegation_of(shared, orch, task)
         .ok_or(("unknown_task", "The task's original request is not known".to_owned()))?;
+    if d.failed_starts >= FAILED_START_LIMIT {
+        return Err(("breaker_open", "The task's runtime failed to start three times in a row".to_owned()));
+    }
+    if orch.task_meta(&task.task_id).is_some_and(|meta| meta.child_run.is_some()) {
+        d.failed_starts = 0;
+    }
     let e = &mut d.entry;
     e.attempt_id = next_attempt_id(&task.task_id, &task.attempt_id);
     if let Some(runtime) = change.runtime.filter(|rt| *rt != e.runtime) {

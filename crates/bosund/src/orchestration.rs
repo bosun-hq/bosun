@@ -987,17 +987,53 @@ impl Orchestrator {
 
     /// The attempt could not be sent.
     pub(crate) fn fail_send(&self, task_id: &str, reason: &str) -> Option<SubtaskRecord> {
+        self.fail(task_id, TaskState::NotStarted, reason)
+    }
+
+    /// Ends an attempt whose target will not end it itself.
+    pub(crate) fn fail(&self, task_id: &str, state: TaskState, reason: &str) -> Option<SubtaskRecord> {
         let mut tasks = self.tasks.lock().unwrap();
         let rec = tasks.get_mut(task_id).filter(|t| !t.state.is_ended())?;
         self.waiting.lock().unwrap().remove(task_id);
-        rec.state = TaskState::NotStarted;
+        rec.state = state;
         rec.phase = TaskPhase::Failed;
         rec.reason = Some(reason.to_owned());
+        rec.now = None;
+        rec.open_questions.clear();
         rec.updated_at = Utc::now().timestamp_millis();
         let updated = rec.clone();
         drop(tasks);
         self.save_task(task_id);
         Some(updated)
+    }
+
+    /// Forgets the tasks a deleted thread asked for, and what another machine asked it to do.
+    pub(crate) fn forget_thread(&self, thread: &str) -> Vec<SubtaskRecord> {
+        let mut gone = Vec::new();
+        self.tasks.lock().unwrap().retain(|_, task| {
+            let keep = task.root_thread != thread
+                && (task.child_thread != thread || task.source_machine == self.local_identity.device);
+            if !keep {
+                gone.push(task.clone());
+            }
+            keep
+        });
+        self.plans.lock().unwrap().remove(thread);
+        let stored = |kind: &str, id: &str| {
+            if let Some(Err(err)) = self.store.as_ref().map(|store| store.remove(kind, id)) {
+                tracing::error!(kind, id, error = %err, "failed to forget a deleted thread's task");
+            }
+        };
+        stored(PLAN, thread);
+        for task in &gone {
+            self.task_meta.lock().unwrap().remove(&task.task_id);
+            self.task_not_after.lock().unwrap().remove(&task.task_id);
+            self.prior_phases.lock().unwrap().remove(&task.task_id);
+            self.waiting.lock().unwrap().remove(&task.task_id);
+            self.questions.lock().unwrap().retain(|_, question| question.task_id != task.task_id);
+            stored(TASK, &task.task_id);
+        }
+        gone
     }
 
     pub(crate) fn waiting(&self, task_id: &str) -> Option<Waiting> {
@@ -1187,7 +1223,7 @@ impl Orchestrator {
                     }
                     return Ok(existing.clone());
                 }
-                if !existing.state.is_terminal() {
+                if !existing.state.is_ended() {
                     return Err(OrchestrationError::PolicyRejected(
                         "duplicate_active_task".into(),
                     ));

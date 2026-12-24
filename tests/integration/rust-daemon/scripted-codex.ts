@@ -1,6 +1,6 @@
 // A stand-in for `codex app-server` that a real daemon can start. A prompt line `RUN [...]` is a script, and every
 // other prompt is echoed. Tool calls go over HTTP to the daemon's own Bosun tools, as the real Codex makes them.
-import { appendFileSync, existsSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
@@ -126,6 +126,15 @@ if (import.meta.main) {
       case "initialized": break;
       case "thread/start":
       case "thread/resume": {
+        // How many more starts the test wants refused.
+        const refusals = join(control, "refuse-starts");
+        const left = existsSync(refusals) ? Number(readFileSync(refusals, "utf8")) : 0;
+        if (left > 0) {
+          writeFileSync(refusals, String(left - 1));
+          log({ event: "refused" });
+          send({ id: message.id, error: { code: -32600, message: "start refused" } });
+          break;
+        }
         const server = params.config?.["mcp_servers.bosun"];
         if (server) tools = { url: server.url, headers: server.http_headers };
         thread = params.threadId ?? "native-" + crypto.randomUUID();

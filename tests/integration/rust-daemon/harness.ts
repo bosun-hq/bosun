@@ -2,7 +2,7 @@
 import { Database } from "bun:sqlite";
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type DeviceIdentity, exportDevice, threadIdOf } from "@bosun/identity";
+import { type DeviceIdentity, deviceSigner, exportDevice, revokeEntry, threadIdOf } from "@bosun/identity";
 import { b64u, type RecordBody } from "@bosun/protocol";
 import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
 
@@ -77,7 +77,14 @@ export class Machine {
   prompts() { return this.events().filter(e => e.event === "turn").map(e => e.prompt!); }
   decisions() { return this.events().filter(e => e.event === "decision").map(e => e.decision!); }
   tools(name: string) { return this.events().filter(e => e.event === "tool" && e.name === name); }
+  /** Everything the daemon keeps about its subtasks. */
+  stored() {
+    const db = new Database(join(this.dir, "bosun/tasks.sqlite"), { readonly: true });
+    try { return JSON.stringify(db.query("SELECT kind, id, body FROM orchestration WHERE kind NOT LIKE 'result_%'").all()); } finally { db.close(); }
+  }
   release(name: string) { writeFileSync(join(this.control, name), ""); }
+  refuseStarts(count: number) { writeFileSync(join(this.control, "refuse-starts"), String(count)); }
+  refused() { return this.events().filter(e => e.event === "refused").length; }
   liveAgents() { return [...new Set(this.events().flatMap(e => [e.pid, ...(e.child ? [e.child] : [])]))].filter(alive); }
   async createThread(mode = "full_access", extra: Record<string, unknown> = {}): Promise<string> {
     const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
@@ -91,6 +98,11 @@ export class Machine {
   async follow(thread: string) {
     await until(() => this.client.keyrings.has(thread), 5000, "thread key grant");
     this.client.sub(thread);
+  }
+  cli(...args: string[]) {
+    const done = Bun.spawnSync([RUST_BOSUND, ...args], { env: this.env() });
+    if (done.exitCode) throw new Error(done.stderr.toString() + done.stdout.toString());
+    return done.stdout.toString();
   }
   async projectId(): Promise<string> {
     const listed = JSON.parse(Bun.spawnSync([RUST_BOSUND, "project", "list", "--json"], { env: this.env() }).stdout.toString());
@@ -132,6 +144,10 @@ export async function twoMachines(config: { source?: Record<string, unknown>; ta
   const target = new Machine("target", fx.peer, fx.account, port, join(fx.dir, "target"), peerClient, config.target ?? {});
   return {
     fx, source, target,
+    /** The user removes a machine from the account. */
+    async revoke(device: string) {
+      await fx.client.publish(revokeEntry(fx.client.list, deviceSigner(fx.client.keys), device, 99));
+    },
     async cleanup() {
       peerClient.disconnect();
       await Promise.all([source.stop("SIGKILL"), target.stop("SIGKILL")]);

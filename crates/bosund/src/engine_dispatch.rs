@@ -13,7 +13,7 @@ use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::approvals::{
     build_answer_reply, build_approve_reply, build_mcp_reply, build_permission_reply,
@@ -1809,6 +1809,40 @@ async fn handle_thread_delete(
         return send_del_rejected(session, "unknown_thread");
     }
 
+    let orch = shared.current_orchestrator();
+    let family = match orch {
+        Some(ref orch) => match crate::thread_removal::family(shared, orch, &parsed.thread) {
+            Ok(family) => family,
+            Err(reason) => return send_del_rejected(session, reason),
+        },
+        None => vec![parsed.thread.clone()],
+    };
+    for thread in family {
+        let parsed = ParsedThreadDelete { thread, ..parsed.clone() };
+        remove_thread(session, shared, queue_engine, &parsed, now_ms).await;
+        if let Some(ref orch) = orch {
+            crate::thread_removal::forget_tasks(shared, orch, &parsed.thread);
+        }
+        if let Err(err) = shared.events.purge_thread(&parsed.thread) {
+            error!(thread = %parsed.thread, error = %err, "failed to remove a deleted thread's history");
+        }
+    }
+
+    if let Ok(reply) =
+        build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
+    {
+        session.send_command_result_value(shared, sender, cmd_id, &reply);
+    }
+}
+
+async fn remove_thread(
+    session: &mut EngineSession,
+    shared: &EngineShared,
+    queue_engine: &Arc<QueueEngine>,
+    parsed: &ParsedThreadDelete,
+    now_ms: i64,
+) {
+    let head_opt = shared.events.head(&parsed.thread).ok().flatten();
     // Stop runtime adapter, cancel interactions, clear pending queue, cancel active wakes, expire session rules.
     let _ = shared
         .interactions
@@ -1851,12 +1885,6 @@ async fn handle_thread_delete(
                 session.send_raw_envelope(shared, raw);
             }
         }
-    }
-
-    if let Ok(reply) =
-        build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
-    {
-        session.send_command_result_value(shared, sender, cmd_id, &reply);
     }
 }
 
@@ -4858,7 +4886,12 @@ fn handle_task_reopen(
         return send_reopen_rejected(session, "stale_attempt");
     }
 
-    match orch.reopen_task(&parsed.task, None) {
+    let reopened = match crate::task_queue::delegation(shared, &parsed.task) {
+        Some(delegation) => crate::task_watch::reopen(shared, &orch, &existing, delegation, &parsed.chain)
+            .map(|()| orch.get_task(&parsed.task).unwrap_or(existing)),
+        None => orch.reopen_task(&parsed.task, None).map_err(|err| map_orch_error_to_task_reason(&err, false)),
+    };
+    match reopened {
         Ok(record) => {
             emit_task_card_if_tracked(shared, &orch, &record);
             shared.task_wait_notify.notify_waiters();
@@ -4868,7 +4901,7 @@ fn handle_task_reopen(
                 session.send_command_result_value(shared, sender, cmd_id, &reply);
             }
         }
-        Err(err) => send_reopen_rejected(session, map_orch_error_to_task_reason(&err, false)),
+        Err(reason) => send_reopen_rejected(session, reason),
     }
 }
 
@@ -5176,6 +5209,10 @@ fn handle_task_ack(
         _ => None,
     };
 
+    if parsed.start_failure.is_some() && !existing.state.is_ended() {
+        crate::task_watch::failed_start(shared, &orch, &existing);
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
     if let Some(ref run) = parsed.run {
         orch.set_child_run(&parsed.task, run);
     }

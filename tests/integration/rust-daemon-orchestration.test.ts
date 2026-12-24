@@ -91,6 +91,14 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(results(source)).toEqual([`[result of ${task}]\nok: child work`]);
     }, 60_000);
 
+    test("the shared plan of a parent thread is shown in it", async () => {
+      await start();
+      source.cli("task", "plan", "set", "--thread", parent, "--title", "Release", "--summary", "Ship it", "--step", "Build", "--step", "Publish");
+      const plan = await source.waitFor(parent, r => r.item === "itm_shared_plan", "plan");
+      expect(plan).toMatchObject({ kind: "plan", data: { title: "Release", steps: [
+        { text: "Build", status: "pending" }, { text: "Publish", status: "pending" }] } });
+    }, 60_000);
+
     test("a batch runs in the order of its dependencies and passes results on", async () => {
       await start();
       await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [
@@ -259,6 +267,42 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const done = await settled(parent, isolated.task, "done");
       expect(done.data.isolation).toBe("worktree");
       expect(source.prompts()).not.toContain("no such base");
+    }, 60_000);
+
+    test("a runtime that cannot start is tried three times, then the user decides", async () => {
+      await start();
+      await source.send(parent, run({ hold: "go" }, { call: "spawn_task", args: job("stubborn") }, { say: "spawned" }));
+      await until(() => source.prompts().length === 1, 10_000, "parent turn");
+      source.refuseStarts(3);
+      source.release("go");
+      const { task } = await spawned(source);
+      const failed = (await settled(parent, task, "failed")).data as any;
+      expect(failed).toMatchObject({ attempt: `${task}.a3`, reason: "start_breaker_open", breaker: { failedStarts: 3, state: "open" } });
+      expect(failed.retry).toBeUndefined();
+      expect(source.refused()).toBe(3);
+      await until(() => results(source).length === 1, 10_000, "result");
+      const reopen = (chain: string) => source.client.call({ op: "task_reopen", thread: parent, task, attempt: failed.attempt, chain, origin: "user" });
+      expect(await reopen("chn_other")).toMatchObject({ outcome: "rejected", reason: "stale_attempt" });
+      expect(await reopen(failed.breaker.chain)).toMatchObject({ outcome: "accepted" });
+      expect((await settled(parent, task, "done")).data).toMatchObject({ attempt: `${task}.a4`, result: { summary: "ok: stubborn" } });
+      await until(() => results(source).length === 2, 10_000, "results");
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\nTask failed: three consecutive failed starts.`, `[result of ${task}]\nok: stubborn`]);
+    }, 60_000);
+
+    test("a thread is deleted with its finished subtasks, and not while one is open", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "child" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      const child = (await settled(parent, task, "running")).data.childThread as string;
+      const remove = (thread: string) => source.client.call({ op: "thread_delete", thread, expiresAt: Date.now() + 60_000 });
+      expect(await remove(parent)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      expect(await remove(child)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      source.release("go");
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(await remove(parent)).toMatchObject({ outcome: "accepted" });
+      for (const thread of [parent, child]) expect(await remove(thread)).toMatchObject({ outcome: "rejected", reason: "unknown_thread" });
+      expect(source.stored()).not.toContain(task);
     }, 60_000);
   });
 
@@ -462,9 +506,32 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       target.start();
       await Bun.sleep(3000);
       // Either the cancel came before the child was taken up again, or it stopped that turn.
-      const turns = target.events().slice(target.events().findIndex(e => e.event === "thread/resume"));
+      const resumed = target.events().findIndex(e => e.event === "thread/resume");
+      const turns = resumed < 0 ? [] : target.events().slice(resumed);
       expect(turns.filter(e => e.event === "turn").length).toBe(turns.filter(e => e.event === "end").length);
       expect(results(source)).toEqual([`[result of ${task}] (failed)\ncancelled`]);
+    }, 90_000);
+
+    test("a target whose runtime will not start is asked again", async () => {
+      await start();
+      target.refuseStarts(2);
+      await source.send(parent, run({ call: "spawn_task", args: job("third time") }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      expect((await settled(parent, task, "done")).data).toMatchObject({ attempt: `${task}.a3`, result: { summary: "ok: third time" } });
+      expect(target.refused()).toBe(2);
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nok: third time`]);
+    }, 90_000);
+
+    test("a machine that is removed fails its subtasks", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "never" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      await t.revoke(machine);
+      expect((await settled(parent, task, "failed")).data.reason).toBe("target_revoked");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\ntarget_revoked`]);
     }, 90_000);
   });
 });

@@ -715,6 +715,7 @@ pub async fn start_daemon(
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
         tokio::spawn(async move {
+            let mut away = HashMap::new();
             loop {
                 let orch = shared.current_orchestrator();
                 let changed = async {
@@ -732,6 +733,7 @@ pub async fn start_daemon(
                 crate::task_queue::advance(&shared, &Default::default());
                 if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
                     crate::task_peers::deliver_waiting(&shared, &orch);
+                    crate::task_watch::check_targets(&shared, &orch, &mut away);
                 }
             }
         });
@@ -10296,7 +10298,10 @@ async fn handle_local_ipc_request(
                 updated_by.as_deref().unwrap_or("lead"),
                 expected_revision,
             ) {
-                Ok(plan) => LocalIpcResponse::ok(json!({ "plan": plan })),
+                Ok(plan) => {
+                    crate::task_actions::show_plan(shared, &plan);
+                    LocalIpcResponse::ok(json!({ "plan": plan }))
+                }
                 Err(e) => LocalIpcResponse::err(e.to_string()),
             }
         }

@@ -1,13 +1,14 @@
 //! What the user can do on a subtask's card: cancel it, run it again or move it to another machine.
 
 use serde_json::{json, Value};
+use tracing::error;
 
 use crate::crypto::command_digest;
 use crate::engine::{deliver_task_result_to_parent, EngineShared};
-use crate::orchestration::{Orchestrator, SubtaskRecord};
-use crate::protocol::{PermissionMode, RuntimeId, RuntimeModel, TaskState, MAX_ENVELOPE_BYTES};
+use crate::orchestration::{Orchestrator, SharedPlan, SubtaskRecord, TaskPhase};
+use crate::protocol::{PermissionMode, RecordBody, RuntimeId, RuntimeModel, TaskState, MAX_ENVELOPE_BYTES};
 use crate::task_mcp::{start_attempt, stop_attempt, TargetChecks};
-use crate::task_queue::{self, AttemptChange, Delegation};
+use crate::task_queue::{self, AttemptChange, Delegation, FAILED_START_LIMIT};
 use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime, ReassignDestination};
 
 const RETRY_LIMIT: u32 = 3;
@@ -81,6 +82,8 @@ fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> 
 fn can_retry(task: &SubtaskRecord, d: &Delegation) -> bool {
     matches!(task.state, TaskState::Failed | TaskState::Cancelled | TaskState::NotStarted)
         && d.user_retries < RETRY_LIMIT
+        && d.failed_starts < FAILED_START_LIMIT
+        && task.reason.as_deref() != Some("target_revoked")
 }
 
 /// Adds what the child was sent, and the offer to run it again, to the task's card.
@@ -90,6 +93,13 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
     };
     if let Some(ref workspace) = d.entry.workspace {
         card["isolation"] = json!(workspace);
+    }
+    if d.failed_starts > 0 {
+        card["breaker"] = json!({
+            "chain": d.chain,
+            "failedStarts": d.failed_starts,
+            "state": if d.failed_starts >= FAILED_START_LIMIT { "open" } else { "closed" },
+        });
     }
     let text = match d.sent_text {
         Some(ref sent) => sent,
@@ -114,6 +124,45 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
             "mode": permission_mode_wire_str(task.mode),
             "action": action,
         });
+    }
+}
+
+/// Writes the shared plan into the parent thread, where every device of the account reads it. Each
+/// change replaces the one before.
+pub(crate) fn show_plan(shared: &EngineShared, plan: &SharedPlan) {
+    if !shared.threads.lock().unwrap().contains_key(&plan.parent_thread) {
+        return;
+    }
+    let mut data = json!({ "title": plan.title, "summary": plan.summary, "revision": plan.revision });
+    if plan.steps.is_empty() {
+        let parts = [&plan.title, &plan.summary, &plan.markdown];
+        let text: Vec<&str> = parts.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+        data["text"] = json!(text.join("\n\n"));
+    }
+    let steps: Vec<Value> = plan
+        .steps
+        .iter()
+        .map(|step| {
+            let status = match step.phase {
+                TaskPhase::Done => "completed",
+                _ if step.status == "completed" || step.status == "running" => step.status.as_str(),
+                _ => "pending",
+            };
+            json!({ "text": step.title, "status": status })
+        })
+        .collect();
+    data["steps"] = json!(steps);
+    let record = RecordBody {
+        item: "itm_shared_plan".to_owned(),
+        kind: "plan".to_owned(),
+        run: None,
+        ts: plan.updated_at,
+        status: "completed".to_owned(),
+        data,
+        native: None,
+    };
+    if let Err(err) = shared.emit_thread_record(&plan.parent_thread, &record) {
+        error!(thread = %plan.parent_thread, error = %err, "failed to show the shared plan");
     }
 }
 
@@ -145,6 +194,9 @@ pub(crate) async fn retry(
         return Err("closed");
     }
     if let Some(d) = task_queue::delegation(shared, &task.task_id) {
+        if d.failed_starts >= FAILED_START_LIMIT {
+            return Err("breaker_open");
+        }
         if d.user_retries >= RETRY_LIMIT {
             return Err("retry_limit");
         }

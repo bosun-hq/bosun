@@ -43,6 +43,8 @@ mod task_peers;
 mod task_queue;
 mod task_schema;
 pub mod task_store;
+mod task_watch;
+mod thread_removal;
 pub mod terminal;
 pub mod thread_ops;
 pub mod tool_images;

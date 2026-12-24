@@ -14,6 +14,7 @@ use crate::orchestration::{Orchestrator, SubtaskRecord, TaskPhase};
 use crate::protocol::{QueueStatus, RecordBody, TaskState};
 use crate::task_schema::{result_depth_ok, ResultSchema};
 use crate::task_store;
+use crate::task_watch;
 
 /// Longest result that travels inside a task's own records and messages.
 pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024;
@@ -229,6 +230,15 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         return;
     };
     if !matches!(end, TurnEnd::Failed(_)) && has_follow_up(shared, thread, item) {
+        return;
+    }
+    if matches!(end, TurnEnd::Failed(_)) && task.state == TaskState::Accepted {
+        if task.source_machine == shared.identity.device {
+            return task_watch::failed_start(shared, &orch, &task);
+        }
+        if let Some(ended) = orch.fail(task_id, TaskState::NotStarted, "runtime_unavailable") {
+            report_to_source(shared, thread, &ended, &task_watch::not_started_ack(shared, &ended));
+        }
         return;
     }
     let (phase, state, reason, text, json) = match end {
