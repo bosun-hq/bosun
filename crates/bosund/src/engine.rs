@@ -621,7 +621,7 @@ pub async fn start_daemon(
         turn_usage: Arc::clone(&turn_usage),
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
-        context_usages: Mutex::new(HashMap::new()),
+        context_usages: Mutex::new(events.context_usages()?),
         run_progress: RunProgress::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
@@ -6573,14 +6573,7 @@ impl EngineTurnDispatcher {
                             }
                         }
                         TurnEvent::ContextUsageUpdate { used, size } => {
-                            stream_shared.context_usages.lock().unwrap().insert(
-                                stream_tid.clone(),
-                                json!({
-                                    "used": used,
-                                    "size": size,
-                                    "at": Utc::now().timestamp_millis(),
-                                }),
-                            );
+                            crate::context_usage::note(&stream_shared, &stream_tid, runtime, used, size);
                         }
                         TurnEvent::RateLimitUpdate {
                             runtime: rt,
@@ -6858,6 +6851,7 @@ impl EngineTurnDispatcher {
             let (emitted_any_assistant, emitted_error, last_assistant_text) =
                 forwarder.await.unwrap_or((false, false, String::new()));
             self.shared.seed_turn_ended(thread_id, &res);
+            crate::context_usage::turn_ended(&self.shared, thread_id, run_started_at);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
@@ -7312,6 +7306,7 @@ impl EngineSession {
             crate::native_import::describe(shared, &self.account, &mut inventory);
             shared.native_imports.note_account(&self.account, &secret);
         }
+        crate::context_usage::describe(shared, &mut inventory);
         shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;

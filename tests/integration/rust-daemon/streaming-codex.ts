@@ -58,6 +58,11 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
     send({ method: "item/agentMessage/delta", params: { ...at, itemId: item.id, delta: piece } });
     await Bun.sleep(gap);
   }
+  const context = /CONTEXT (\d+)/.exec(prompt);
+  if (context) {
+    const last = { inputTokens: Number(context[1]), cachedInputTokens: 0, outputTokens: 1, reasoningOutputTokens: 0, totalTokens: Number(context[1]) + 1 };
+    send({ method: "thread/tokenUsage/updated", params: { ...at, tokenUsage: { last, total: last, modelContextWindow: 1000 } } });
+  }
   if (prompt.includes("ASK")) {
     send({ id: 900, method: "item/commandExecution/requestApproval", params: { ...at, itemId: "cmd_1", command: "make deploy", cwd: process.cwd() } });
     await new Promise<void>(resolve => { answered = resolve; });

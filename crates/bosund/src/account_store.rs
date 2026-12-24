@@ -3,6 +3,7 @@
 
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -73,6 +74,10 @@ CREATE TABLE IF NOT EXISTS native_imports (
 CREATE TABLE IF NOT EXISTS native_continuations (
   thread_id TEXT PRIMARY KEY,
   state     TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS context_usages (
+  thread_id TEXT PRIMARY KEY,
+  usage     TEXT NOT NULL
 ) WITHOUT ROWID;";
 
 /// A conversation from outside Bosun that this machine published as a read-only thread.
@@ -275,6 +280,19 @@ impl EventStore {
 
     pub(crate) fn put_native_continuation(&self, thread: &str, state: &str) -> Result<(), StoreError> {
         self.change("INSERT OR REPLACE INTO native_continuations VALUES (?1, ?2)", params![thread, state])
+    }
+
+    pub(crate) fn context_usages(&self) -> Result<HashMap<String, Value>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT thread_id, usage FROM context_usages")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|row| row.map(|(thread, usage)| (thread, serde_json::from_str(&usage).unwrap_or_default())))
+            .collect::<rusqlite::Result<_>>()
+            .map_err(StoreError::from)
+    }
+
+    pub(crate) fn put_context_usage(&self, thread: &str, usage: &Value) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO context_usages VALUES (?1, ?2)", params![thread, usage.to_string()])
     }
 
     /// Native sessions that this machine's threads run in.
@@ -503,6 +521,7 @@ impl EventStore {
             "DELETE FROM thread_pauses WHERE thread_id = ?1",
             "DELETE FROM thread_forks WHERE thread_id = ?1",
             "DELETE FROM native_continuations WHERE thread_id = ?1",
+            "DELETE FROM context_usages WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

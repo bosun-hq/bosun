@@ -14,6 +14,7 @@ pub mod browser_share;
 mod command_ledger;
 mod commands;
 pub mod config;
+mod context_usage;
 pub mod crypto;
 pub mod direct_lan;
 pub mod editor;

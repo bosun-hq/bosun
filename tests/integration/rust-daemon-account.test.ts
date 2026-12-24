@@ -5,7 +5,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { openBlob, type BlobReference } from "@bosun/crypto";
-import { buildThreadMeta, openThreadRecord, readDiscoveredProjects, readNativeImportReport, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
+import { buildThreadMeta, openThreadRecord, readDiscoveredProjects, readNativeImportReport, readRuntimeSummaries, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
 import {
   b64u, EMPTY_META_CURSOR, matchesForkNotice, parseForkedFrom, sealMetaCheckpointPart, signMetaCheckpoint, SnapshotProjection, stageSnapshot,
   type RecordBody,
@@ -202,6 +202,29 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     await withClaude();
     claude('{"loggedIn":true,"authMethod":"claude.ai"}');
     expect(await change()).toMatchObject({ outcome: "accepted" });
+  }, 60_000);
+
+  test("clients see how full the context of each thread is", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const full = await daemon.createThread(client);
+    const other = await daemon.createThread(client);
+    await daemon.send(client, full, "CONTEXT 900");
+    await client.waitFor(full, reply("ok: CONTEXT 900"), "reply", 15_000);
+    await daemon.send(client, other, "CONTEXT 20");
+    const shown = () => {
+      const rows = readRuntimeSummaries(daemon.inventory()?.runtimes, Date.now());
+      return rows?.find(row => row.id === "codex")?.contextUsages?.map(({ threadId, used, size }) => [threadId, used, size]);
+    };
+    const both = [[other, 20, 1000], [full, 900, 1000]];
+    await until(() => shown()?.length === 2, 15_000, "both readings");
+    expect(shown()).toEqual(both);
+    await daemon.stop();
+    daemon.received.length = 0;
+    daemon.start();
+    await until(() => daemon.inventory() !== undefined, 15_000, "inventory after a restart");
+    expect(shown()).toEqual(both);
   }, 60_000);
 
   test("the file of an artifact is renewed when the daemon connects", async () => {
