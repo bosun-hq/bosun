@@ -587,8 +587,11 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            let (policy, kind, label, action, summary, mut detail, exact_key) =
+            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+            if kind == ApprovalType::FileChange {
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, None).await;
+            }
             let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
             match ctx.permissions.evaluate(mode, &policy, &self.policy_scope(&ctx)) {
                 RuleEffect::Allow => {

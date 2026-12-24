@@ -197,6 +197,8 @@ impl ApprovalRequests {
         let cwd = self.cwd.to_string_lossy().into_owned();
         let exact_key = self.exact_key(&ctx, &cwd, ApprovalType::FileChange, &action);
         let mut policy_action = target.policy;
+        let codex_home = crate::runtimes::sign_in::codex_auth_file().parent().map(Path::to_owned);
+        crate::runtimes::protected_paths::guard(&mut policy_action, &ctx, &root, codex_home).await;
         policy_action.exact_action_key = exact_key.clone();
         match self.evaluate(&ctx, &policy_action) {
             RuleEffect::Allow => return self.decide("accept").await,

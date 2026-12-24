@@ -1622,7 +1622,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
     };
 
     let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
-    let (policy_action, approval_type, action, summary, mut detail, exact_key) =
+    let (mut policy_action, approval_type, action, summary, mut detail, exact_key) =
         build_claude_policy_and_binding(
             &tool_name,
             &input,
@@ -1631,6 +1631,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             ctx.project_id.as_deref(),
         );
     if approval_type == ApprovalType::FileChange {
+        crate::runtimes::protected_paths::guard(&mut policy_action, &ctx, &project_root, Some(claude_config_dir())).await;
         if let Err(reason) = policy::file_options(&tool_name, &input) {
             // The card could not show exactly what would happen, so nobody may allow it.
             if let Some(ref tx) = events_tx {

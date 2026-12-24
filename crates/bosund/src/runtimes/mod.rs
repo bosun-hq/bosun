@@ -4,6 +4,7 @@
 mod agent_group;
 pub mod agy;
 pub(crate) mod billing;
+mod protected_paths;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
