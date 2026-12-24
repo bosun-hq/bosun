@@ -1,10 +1,8 @@
 use super::*;
+use serde_json::Value;
 use std::cell::RefCell;
 use std::os::unix::fs::PermissionsExt;
 
-const SOURCE: &str = include_str!("../../../apps/bosund/src/native-history/fixtures/claude-2.1.358.jsonl");
-/// What `forkSession` of the Agent SDK 0.3.332 wrote for `SOURCE`, with the title "Fixture fork".
-const SDK_COPY: &str = include_str!("../../../apps/bosund/src/native-history/fixtures/claude-sdk-0.3.332-fork.jsonl");
 const SOURCE_ID: &str = "0f0e0d0c-0b0a-4908-8706-050403020100";
 
 struct Fixture {
@@ -73,56 +71,6 @@ impl Fixture {
     }
 }
 
-/// The lines with places instead of the ids that a copy makes up, and without its times.
-fn comparable(text: &str) -> Vec<String> {
-    let rows = Transcript::parse(text).unwrap().rows;
-    let mut text = text.replace(rows[0]["sessionId"].as_str().unwrap(), "SESSION");
-    for (at, row) in rows.iter().enumerate() {
-        text = text.replace(row["uuid"].as_str().unwrap(), &format!("ROW-{at}"));
-    }
-    text.replace(rows.last().unwrap()["timestamp"].as_str().unwrap(), "NOW").lines().map(str::to_owned).collect()
-}
-
-#[test]
-fn the_copy_is_the_one_of_the_agent_sdk() {
-    let source = Transcript::parse(SOURCE).unwrap();
-    let text = copy(&source, SOURCE_ID, &uuid_v4(), "Fixture fork").unwrap();
-    assert_eq!(comparable(&text), comparable(SDK_COPY));
-}
-
-#[test]
-fn a_copy_that_lost_or_changed_something_is_not_a_branch() {
-    let cwd = Path::new("/work");
-    let (first, second) = (uuid_v4(), uuid_v4());
-    let mut last = row("assistant", &second, Some(&first), cwd);
-    last["logicalParentUuid"] = json!(first);
-    let rows = [row("user", &first, None, cwd), last];
-    let source = Transcript::parse(&rows.iter().map(|row| format!("{row}\n")).collect::<String>()).unwrap();
-    let id = uuid_v4();
-    let branch = Transcript::parse(&copy(&source, SOURCE_ID, &id, "marker").unwrap()).unwrap().rows;
-    let is_branch = |rows: &[Value], marker: &str| continues(rows, &id, &source.rows, SOURCE_ID, marker);
-    assert!(is_branch(&branch, "marker"));
-    assert!(!is_branch(&branch, "another marker"));
-    assert!(!is_branch(&branch[1..], "marker"));
-    for (key, value) in [
-        ("isSidechain", json!(true)),
-        ("requestSessionId", json!(id)),
-        ("logicalParentUuid", json!(null)),
-        ("parentUuid", json!(uuid_v4())),
-        ("message", json!({ "role": "assistant", "content": "changed" })),
-        ("forkedFrom", json!({ "sessionId": SOURCE_ID, "messageUuid": first })),
-        ("extra", json!(1)),
-    ] {
-        let mut changed = branch.clone();
-        changed[1][key] = value;
-        assert!(!is_branch(&changed, "marker"), "{key}");
-    }
-    // `forkSession` drops fields of some rows.
-    let source = Transcript::parse(SOURCE).unwrap();
-    let branch = Transcript::parse(SDK_COPY).unwrap().rows;
-    assert!(!continues(&branch, branch[0]["sessionId"].as_str().unwrap(), &source.rows, SOURCE_ID, "Fixture fork"));
-}
-
 #[tokio::test]
 async fn the_branch_is_a_new_session_and_the_original_stays() {
     let mut fixture = Fixture::new();
@@ -158,7 +106,7 @@ async fn after_a_crash_only_the_marked_copy_is_taken() {
     let add = |marker: &str| {
         let id = uuid_v4();
         let path = fixture.sessions.join(format!("{id}.jsonl"));
-        fs::write(&path, copy(&source, SOURCE_ID, &id, marker).unwrap()).unwrap();
+        fs::write(&path, source.copy(SOURCE_ID, &id, marker).unwrap()).unwrap();
         path
     };
     add("a branch the person made");
@@ -173,7 +121,7 @@ async fn after_a_crash_only_the_marked_copy_is_taken() {
 
 #[tokio::test]
 async fn a_session_that_is_not_exactly_the_imported_one_is_not_branched() {
-    let cases: [(&str, fn(&mut Fixture)); 12] = [
+    let cases: [(&str, fn(&mut Fixture)); 11] = [
         ("went on", |f| {
             let mut rows = f.rows();
             rows.push(row("user", &uuid_v4(), None, &f.fork.cwd));
@@ -183,7 +131,7 @@ async fn a_session_that_is_not_exactly_the_imported_one_is_not_branched() {
         }),
         ("another kind of row", |f| {
             let mut rows = f.rows();
-            rows.push(json!({ "type": "attachment", "sessionId": SOURCE_ID, "cwd": f.fork.cwd }));
+            rows.push(json!({ "type": "content-replacement", "sessionId": SOURCE_ID, "replacements": [] }));
             f.write(&rows);
         }),
         ("a row from elsewhere", |f| {
@@ -191,14 +139,9 @@ async fn a_session_that_is_not_exactly_the_imported_one_is_not_branched() {
             rows[1]["cwd"] = json!("/elsewhere");
             f.write(&rows);
         }),
-        ("a branch itself", |f| {
+        ("started in a directory below", |f| {
             let mut rows = f.rows();
-            rows[1]["forkedFrom"] = json!({ "sessionId": uuid_v4(), "messageUuid": uuid_v4() });
-            f.write(&rows);
-        }),
-        ("a subagent", |f| {
-            let mut rows = f.rows();
-            rows[1]["isSidechain"] = json!(true);
+            rows[0]["cwd"] = json!(f.fork.cwd.join("below"));
             f.write(&rows);
         }),
         ("in use", |f| minutes_ago(&f.path, 5)),
@@ -264,4 +207,19 @@ fn a_directory_has_the_name_that_claude_code_gives_it() {
     let long = format!("/tmp/{}", "abc/".repeat(60));
     let key = project_key(Path::new(&long)).unwrap();
     assert_eq!((key.len(), &key[200..]), (207, "-ctco8j"));
+}
+
+#[tokio::test]
+async fn a_real_session_that_went_into_a_directory_below_is_branched() {
+    let mut fixture = Fixture::new();
+    let text = include_str!("../tests/fixtures/claude-2.1.358/branched.jsonl");
+    let text = text.replace("/fixture/project", fixture.fork.cwd.to_str().unwrap());
+    let rows = Transcript::parse(&text).unwrap().rows;
+    fixture.fork.source = rows[0]["sessionId"].as_str().unwrap().to_owned();
+    fs::remove_file(&fixture.path).unwrap();
+    fixture.path = fixture.sessions.join(format!("{}.jsonl", fixture.fork.source));
+    fixture.write(&rows);
+    let before = fs::read(&fixture.path).unwrap();
+    assert!(fixture.branch().await.is_some());
+    assert_eq!(fs::read(&fixture.path).unwrap(), before);
 }

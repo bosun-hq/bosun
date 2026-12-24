@@ -416,6 +416,63 @@ thread. No automatic context fallback.
   expected fork-attempt marker in `customTitle`. Shape-check `uuid` and `timestamp`.
   This row and the fork-attempt marker stay local. A normalization profile has an exact audited
   adapter/version and field list. Unknown transformations are unavailable.
+- **Claude SDK 0.3.332, comparison v3.** A writer MAY apply this
+  comparison instead of v2. The Rust daemon does. The TypeScript daemon
+  still applies v2, which refuses every file that Claude Code 2.1.358
+  writes today, and offers to continue from the text instead. The
+  difference is local. The branch MUST hold the same conversation as the
+  source, and the rules of v2 hold with these changes.
+  - `highWater` counts every row of the source. The rows with type `user`,
+    `assistant`, `system` and `attachment` are the conversation. The branch
+    MUST hold all of them in order, then the settings rows, then the
+    `custom-title` row. Ordinals count only the conversation.
+  - The settings rows are the last `atis-latch` and the last `tools-used`
+    of the source, with the destination `sessionId`. They MUST have the
+    source `sessionId`, exactly three fields and the known value type.
+  - These rows MAY be missing in the branch, because they change nothing
+    that the model is told:
+    `custom-title`, `ai-title` and `agent-name` (names of the session);
+    `api-request`, `api-request-blob`, `api-request-route` and
+    `api-request-shape` (a log of sent requests);
+    `cost-state` (costs so far);
+    `file-history-snapshot` and `file-history-delta` (undo of file edits);
+    `permission-mode` (each turn sets its own);
+    `pr-link` (status line);
+    `queue-operation` (a log of waiting messages. A delivered message is
+    also a conversation row);
+    `mode`, only with the value `normal`;
+    `call-started` and `declined-call`, only when the conversation has a
+    result for that call. Otherwise the provider makes one up from them;
+    `last-prompt`, unless the last one names a conversation row that a
+    `user` or `assistant` row follows before it. The person has rewound the
+    session then, and the provider goes on at the named row. The branch
+    would go on at the last one.
+  - Any other row type makes the source `unavailable`. This includes
+    `progress`, `content-replacement` and types that a later version adds.
+    A row with `isSidechain: true`, which belongs to a subagent, does as
+    well. Claude Code 2.1.358 keeps those in other files.
+  - `slug`, `sourceToolAssistantUUID` and `summarizedTurnPromptUuids` are
+    deleted from the normalized source and MUST NOT be in the branch. A
+    source with `teamName`, `agentName`, `sessionKind`,
+    `droppedPromptUuids`, `sentAsUuid`, `rowsAheadOfPutBack`,
+    `turnAttributionKey` or `compactMetadata.runningTurnSends`, or a
+    `system` row with the subtype `model_refusal_fallback` or
+    `voice_call_talk`, is `unavailable`. The SDK changes these in ways that
+    this comparison does not cover.
+  - The links of a compaction are normalized to ordinals like
+    `parentUuid`: `anchorUuid`, `uuids` and `allUuids` in
+    `compactMetadata.preservedMessages`, and `headUuid`, `anchorUuid` and
+    `tailUuid` in `compactMetadata.preservedSegment`. So is
+    `attachment.nameOnlyAnnouncements`. A value anywhere else outside
+    `message` that equals the `uuid` of a row makes the source
+    `unavailable`.
+  - The source MAY itself be a branch. Its `forkedFrom` is then
+    `{ sessionId, messageUuid }` with two ids, and is replaced. The
+    expected `requestSessionId` of an assistant row is the one of the
+    source row, else its `forkedFrom.sessionId`, else the source
+    `sessionId`.
+  - The first conversation row MUST have the resolved cwd. The others MAY
+    have a directory below it, where a tool went.
 - **Codex 0.172.0, reference comparison v2.** The writer MUST request a
   persistent fork without attaching to the source or continuing an inherited
   goal. The writer MUST verify the distinct destination thread id and the

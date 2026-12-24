@@ -12,6 +12,7 @@ pub mod approvals;
 pub mod artifacts;
 mod automation_dispatch;
 pub mod browser_share;
+mod claude_transcript;
 mod command_ledger;
 mod commands;
 pub mod config;

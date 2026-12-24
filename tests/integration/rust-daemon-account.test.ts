@@ -808,6 +808,30 @@ esac
     expect(client.alerts).toEqual([]);
   }, 90_000);
 
+  // The TypeScript daemon still offers only the text of such a session.
+  test.skipIf(claudeRuns())("a file that Claude Code really wrote goes on natively", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    writeFileSync(join(daemon.dir, "bin/claude"), `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "rust-daemon/scripted-claude.ts")} ${daemon.dir} "$@"\n`, { mode: 0o755 });
+    const rows = readFileSync(join(import.meta.dir, "../../crates/bosund/tests/fixtures/claude-2.1.358/terminal.jsonl"), "utf8")
+      .replaceAll("/fixture/project", daemon.project).trimEnd().split("\n").map(line => JSON.parse(line));
+    const directory = join(daemon.dir, ".claude/projects", daemon.project.replace(/[^a-zA-Z0-9]/g, "-"));
+    const source = sessionFile(join(directory, `${rows[0].sessionId}.jsonl`), row => JSON.parse(row), rows.map(row => JSON.stringify(row)));
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 20_000, "import");
+    const [sourceThread] = client.keyrings.keys();
+    const before = readFileSync(source.path, "utf8");
+    const thread = await daemon.createThread(client, { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "native" });
+    await daemon.send(client, thread, "go on");
+    await client.waitFor(thread, reply("ok: go on"), "reply", 20_000);
+    expect(readFileSync(source.path, "utf8")).toBe(before);
+    const [session] = resumed(daemon);
+    const branch = readFileSync(join(directory, `${session}.jsonl`), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    const told = (rows: any[]) => rows.filter(row => ["user", "assistant", "system", "attachment"].includes(row.type)).map(row => row.message ?? row.attachment ?? row.subtype);
+    expect(told(branch)).toEqual(told(rows));
+  }, 90_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
