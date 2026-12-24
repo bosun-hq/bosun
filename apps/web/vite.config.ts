@@ -72,7 +72,7 @@ export function resolveBosunCliRelease(
   };
 }
 
-export function resolveBosunApiOrigin(raw: string | undefined): ResolvedBosunApiOrigin | null {
+export function resolveBosunApiOrigin(raw: string | undefined, allowLoopbackHttp = false): ResolvedBosunApiOrigin | null {
   if (raw === undefined) return null;
   if (/[\u0000-\u001f\u007f]/.test(raw)) {
     throw new Error("Invalid VITE_BOSUN_API_ORIGIN: must not contain control characters");
@@ -82,6 +82,10 @@ export function resolveBosunApiOrigin(raw: string | undefined): ResolvedBosunApi
 
   if (/[\u0000-\u0020\u007f]/.test(trimmed)) {
     throw new Error("Invalid VITE_BOSUN_API_ORIGIN: must not contain whitespace or control characters");
+  }
+  if (allowLoopbackHttp && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(trimmed)) {
+    const { origin, host } = new URL(trimmed);
+    return { httpsOrigin: origin, wssOrigin: `ws://${host}`, host };
   }
   if (!/^https:\/\//i.test(trimmed)) {
     throw new Error("Invalid VITE_BOSUN_API_ORIGIN: must be an https:// origin");
@@ -238,7 +242,7 @@ export default defineConfig(({ command, mode }) => {
     process.env.VITE_BOSUN_API_ORIGIN !== undefined
       ? process.env.VITE_BOSUN_API_ORIGIN
       : env.VITE_BOSUN_API_ORIGIN;
-  const apiOrigin = resolveBosunApiOrigin(rawApiOrigin);
+  const apiOrigin = resolveBosunApiOrigin(rawApiOrigin, command === "serve");
   const rawCliReleaseUrl =
     process.env.VITE_BOSUN_CLI_RELEASE_URL !== undefined
       ? process.env.VITE_BOSUN_CLI_RELEASE_URL

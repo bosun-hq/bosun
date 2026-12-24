@@ -49,7 +49,7 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     );
     const checking = screen.getByTestId("auth-checking");
     expect(checking).toHaveClass("bosun-boot-skeleton--auth");
-    expect(checking.getAttribute("data-layout")).toBe("workflow-left");
+    expect(checking.getAttribute("data-layout")).toBe("poster-left");
     expect(screen.getByTestId("auth-checking-workflow")).toBeTruthy();
     expect(checking.textContent).not.toContain("正在验证会话");
     expect(screen.queryByTestId("bosun-app-shell")).toBeNull();
@@ -124,14 +124,14 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(otpInput.getAttribute("inputmode")).toBe("numeric");
     expect(otpInput.getAttribute("autocomplete")).toBe("one-time-code");
     expect(screen.getByTestId("signin-otp-email").textContent).toBe("alice@example.test");
-    expect(screen.getByTestId("signin-change-email-btn")).toHaveClass("bosun-signin__change-btn");
+    expect(screen.getByTestId("signin-change-email-btn")).toHaveClass("bosun-signin__link-btn");
     expect(screen.queryByTestId("signin-custom-server-badge")).toBeNull();
     expect(screen.queryByTestId("signin-status")).toBeNull();
 
     // Resend button is immediately disabled with legible ~60s countdown.
     const resendBtn = screen.getByTestId("signin-resend-otp-btn") as HTMLButtonElement;
     expect(resendBtn.disabled).toBe(true);
-    expect(resendBtn.textContent).toMatch(/^\d+\s*秒后重发$/);
+    expect(resendBtn.textContent).toMatch(/^\d+\s*秒后可重新发送$/);
 
     // Paste with spaces/non-digits & full-width digits sanitizes cleanly to 6 digits and enables Verify.
     const verifyBtn = screen.getByTestId("signin-verify-otp-btn") as HTMLButtonElement;
@@ -259,7 +259,7 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     fireEvent.click(resendBtn);
     await waitFor(() => expect(screen.getByTestId("signin-error").textContent).toContain("29"));
     expect((screen.getByTestId("signin-resend-otp-btn") as HTMLButtonElement).disabled).toBe(true);
-    expect((screen.getByTestId("signin-resend-otp-btn") as HTMLButtonElement).textContent).toMatch(/^(28|29)\s*秒后重发$/);
+    expect((screen.getByTestId("signin-resend-otp-btn") as HTMLButtonElement).textContent).toMatch(/^(28|29)\s*秒后可重新发送$/);
 
     // Unlock again via cross-tab update, then verify 503 delivery error keeps resend immediately actionable!
     savePendingOtp(expiredCooldownRec);
@@ -276,7 +276,7 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect((screen.getByTestId("signin-resend-otp-btn") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("hides custom server URL completely when Advanced is collapsed on both Email and OTP steps and reveals it only when expanded", async () => {
+  it("names the server host in the footer on both Email and OTP steps and reveals the editable URL only when expanded", async () => {
     setViewportWidth(390);
     window.localStorage.setItem(
       "bosun.web.ui-prefs.v1",
@@ -296,19 +296,21 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     const keyStore = new MemoryDeviceKeyStore();
     render(<App authServices={{ authStore, keyStore, fetchImpl }} />);
 
-    // Email step: custom server URL must NOT appear anywhere while Advanced is collapsed.
+    // Email step: the footer says which server this sign-in goes to; the editable URL stays collapsed.
     await waitFor(() => expect(screen.getByTestId("signin-email-input")).toBeTruthy());
+    const serverLine = () => screen.getByTestId("signin-advanced-toggle").parentElement?.textContent ?? "";
     expect(screen.queryByTestId("signin-custom-server-badge")).toBeNull();
     expect(screen.queryByTestId("relay-url-input")).toBeNull();
-    expect(screen.getByTestId("signin-screen").textContent).not.toContain("custom.relay.example.test");
+    expect(serverLine()).toContain("custom.relay.example.test");
+    expect(serverLine()).not.toContain("https://");
 
-    // Advance to OTP step: custom server URL must STILL remain completely hidden while collapsed.
+    // Advance to OTP step: same footer, editable URL still collapsed.
     fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "bob@example.test" } });
     fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeTruthy());
     expect(screen.queryByTestId("signin-custom-server-badge")).toBeNull();
     expect(screen.queryByTestId("relay-url-input")).toBeNull();
-    expect(screen.getByTestId("signin-screen").textContent).not.toContain("custom.relay.example.test");
+    expect(serverLine()).toContain("custom.relay.example.test");
 
     // Expanding Advanced reveals the custom server URL input and privacy note.
     fireEvent.click(screen.getByTestId("signin-advanced-toggle"));
@@ -316,13 +318,12 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     expect(relayInput.value).toBe("https://custom.relay.example.test");
     expect(screen.getByTestId("signin-advanced-privacy-note")).toBeTruthy();
 
-    // Collapsing hides the custom server URL again.
+    // Collapsing hides the editable URL again.
     fireEvent.click(screen.getByTestId("signin-advanced-toggle"));
     expect(screen.queryByTestId("relay-url-input")).toBeNull();
-    expect(screen.getByTestId("signin-screen").textContent).not.toContain("custom.relay.example.test");
   });
 
-  it("renders approved v4 workflow-left / form-right layout across email, OTP, existing-account and auth skeleton without mirroring or demo chrome", async () => {
+  it("renders the poster-left / form-right layout across email, OTP, existing-account and auth skeleton without demo chrome", async () => {
     setViewportWidth(1280);
     const fetchImpl = vi.fn(async (input: string | URL | Request) => {
       const url = String(input);
@@ -360,44 +361,33 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
 
     await waitFor(() => expect(screen.getByTestId("signin-email-input")).toBeTruthy());
 
-    // Desktop wide split grid: workflow visual on LEFT (grid-column: 1), flat login form on RIGHT (grid-column: 2).
+    // Desktop split: poster on the LEFT, form pane on the RIGHT, both inside one shell.
     const main = screen.getByTestId("signin-main");
-    expect(main.getAttribute("data-layout")).toBe("workflow-left");
+    expect(main.getAttribute("data-layout")).toBe("poster-left");
     const visual = screen.getByTestId("signin-workflow-visual");
     const formPanel = screen.getByTestId("signin-form-panel");
     expect(main.contains(visual)).toBe(true);
     expect(main.contains(formPanel)).toBe(true);
-    // Flat form: no nested surface-card wrapper.
+    expect(visual.compareDocumentPosition(formPanel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(formPanel.querySelector(".surface-card")).toBeNull();
 
-    // Verify stylesheet locks workflow visual to column 1 (left) and form panel to column 2 (right),
-    // and collapses to single-column login-first on mobile (<= 959px) without mirroring the SVG.
+    // The stylesheet puts the poster in the first grid track and stacks it above the form on narrow
+    // windows; the session-check skeleton reuses the same shell so the two cannot drift apart.
     const appCss = readFileSync(resolve(__dirname, "styles/app.css"), "utf8");
-    expect(appCss).toMatch(/\.bosun-signin__main\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(312px,\s*372px\)/);
-    expect(appCss).toMatch(/\.bosun-signin__visual\s*\{[^}]*grid-column:\s*1;[^}]*grid-row:\s*1;/);
-    expect(appCss).toMatch(/\.bosun-signin__panel\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1;/);
-    expect(appCss).toMatch(/\.bosun-boot-skeleton__auth-main\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)\s+minmax\(312px,\s*372px\)/);
-    expect(appCss).toMatch(/\.bosun-boot-skeleton__auth-visual\s*\{[^}]*grid-column:\s*1;[^}]*grid-row:\s*1;/);
-    expect(appCss).toMatch(/\.bosun-boot-skeleton__auth-panel\s*\{[^}]*grid-column:\s*2;[^}]*grid-row:\s*1;/);
-    expect(appCss).toMatch(/@media \(max-width:\s*959px\)[\s\S]*\.bosun-signin__visual,[\s\S]*display:\s*none;/);
+    expect(appCss).toMatch(/\.bosun-signin__shell\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*clamp\(420px,\s*46vw,\s*680px\)\)\s+minmax\(0,\s*1fr\)/);
+    expect(appCss).toMatch(/@media \(max-width:\s*899px\)[\s\S]*\.bosun-signin__shell\s*\{[^}]*flex-direction:\s*column;/);
+    expect(appCss).not.toContain("bosun-boot-skeleton__auth-main");
 
-    // SVG workflow: unmirrored, all 5 stages + 3 runtimes present, zero external URLs.
+    // Poster: one unmirrored inline SVG, the three runtimes named beside it, zero external URLs.
     const svg = screen.getByTestId("signin-workflow-svg");
     expect(svg.getAttribute("role")).toBe("img");
-    expect(svg.getAttribute("viewBox")).toBe("0 0 784 520");
+    expect(svg.getAttribute("viewBox")).toBe("0 0 260 400");
     expect(svg.getAttribute("transform")).toBeNull();
-    expect(svg.textContent).toContain("拆分任务");
-    expect(svg.textContent).toContain("实现接口");
-    expect(svg.textContent).toContain("Claude Code");
-    expect(svg.textContent).toContain("更新界面");
-    expect(svg.textContent).toContain("Codex");
-    expect(svg.textContent).toContain("补充测试");
-    expect(svg.textContent).toContain("Antigravity");
-    expect(svg.textContent).toContain("审查变更");
-    expect(svg.textContent).toContain("合并");
+    for (const word of ["拆分任务", "实现接口", "Claude Code", "更新界面", "Codex", "补充测试", "Antigravity"]) {
+      expect(visual.textContent).toContain(word);
+    }
     expect(svg.querySelectorAll("image")).toHaveLength(0);
     expect(svg.innerHTML).not.toMatch(/https?:\/\/(?!www\.w3\.org\/2000\/svg)/i);
-    expect(svg.innerHTML).not.toContain("lobe-icons");
 
     // Zero demo/preview footer, device simulator, or fake sample controls.
     const fullText = screen.getByTestId("signin-screen").textContent ?? "";
@@ -416,29 +406,30 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "invalid-email" } });
     fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
     expect(screen.getByTestId("signin-error").textContent).toBe("请输入有效的邮箱地址");
-    expect(fetchImpl).not.toHaveBeenCalled();
+    expect(fetchImpl.mock.calls.some(call => String(call[0]).includes("/api/auth/"))).toBe(false);
 
-    // Valid email -> OTP step keeps workflow-left split layout intact.
+    // Valid email -> OTP step keeps the poster-left split layout intact.
     fireEvent.change(screen.getByTestId("signin-email-input"), { target: { value: "existing@example.test" } });
     fireEvent.click(screen.getByTestId("signin-send-otp-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeTruthy());
     expect(screen.getByTestId("signin-workflow-svg")).toBeTruthy();
-    expect(screen.getByTestId("signin-main").getAttribute("data-layout")).toBe("workflow-left");
+    expect(screen.getByTestId("signin-main").getAttribute("data-layout")).toBe("poster-left");
 
-    // Verify OTP for existing account without local keys -> existing-account step keeps workflow-left split layout.
+    // Verify OTP for existing account without local keys -> existing-account step keeps the same layout.
     fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "654321" } });
     fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-existing-account")).toBeTruthy());
     expect(screen.getByTestId("signin-workflow-svg")).toBeTruthy();
-    expect(screen.getByTestId("signin-main").getAttribute("data-layout")).toBe("workflow-left");
+    expect(screen.getByTestId("signin-main").getAttribute("data-layout")).toBe("poster-left");
   });
 
   it("supports workflow pause/resume, prefers-reduced-motion static state, and packaged desktop native-local return", () => {
     setViewportWidth(1280);
     const onReturn = vi.fn();
+    const offlineServices = { fetchImpl: async () => new Response(JSON.stringify({ error: "not_found" }), { status: 404 }) };
     const { unmount } = render(
       <PreferencesProvider>
-        <SignInScreen onAuthenticated={() => {}} onReturnToNativeLocal={onReturn} />
+        <SignInScreen onAuthenticated={() => {}} onReturnToNativeLocal={onReturn} authServices={offlineServices} />
       </PreferencesProvider>,
     );
 
@@ -487,7 +478,7 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     try {
       render(
         <PreferencesProvider>
-          <SignInScreen onAuthenticated={() => {}} />
+          <SignInScreen onAuthenticated={() => {}} authServices={offlineServices} />
         </PreferencesProvider>,
       );
       const reducedSvg = screen.getByTestId("signin-workflow-svg");
@@ -751,5 +742,160 @@ describe("Shared Web Login UX, Skeleton Session Check & Pending OTP Cooldown", (
     fireEvent.click(screen.getByTestId("signin-retry-verified-btn"));
     await waitFor(() => expect(screen.getByTestId("signin-existing-account")).toBeTruthy());
     expect(screen.getByTestId("signin-screen").textContent).toContain("alice@example.test");
+  });
+
+  it("offers GitHub / Google only when the server enables them, waits in a second tab, and returns to email on failure or cancel", async () => {
+    setViewportWidth(1280);
+    let pollAnswer: () => Response = () => new Response(JSON.stringify({ status: "pending" }), { status: 202 });
+    const pollBodies: string[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/v0/auth/providers")) {
+        return new Response(JSON.stringify({ email: true, github: true, google: false, passkey: true }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.endsWith("/v0/auth/oauth/poll")) {
+        pollBodies.push(String(init?.body ?? ""));
+        return pollAnswer();
+      }
+      return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+    });
+    const opened: string[] = [];
+    const openSpy = vi.spyOn(window, "open").mockImplementation((url?: string | URL) => {
+      opened.push(String(url));
+      return null;
+    });
+
+    try {
+      render(
+        <PreferencesProvider>
+          <SignInScreen onAuthenticated={() => {}} authServices={{ fetchImpl, allowInsecureLoopback: true }} />
+        </PreferencesProvider>,
+      );
+
+      // Only the provider the server reported shows up; the other never renders as a dead button.
+      const githubBtn = await screen.findByTestId("signin-oauth-github-btn");
+      expect(screen.queryByTestId("signin-oauth-google-btn")).toBeNull();
+
+      fireEvent.click(githubBtn);
+      expect(opened).toHaveLength(1);
+      const startUrl = new URL(opened[0]!);
+      expect(startUrl.pathname).toBe("/v0/auth/oauth/start");
+      expect(startUrl.searchParams.get("provider")).toBe("github");
+      const state = startUrl.searchParams.get("state") ?? "";
+      expect(state).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+      // Waiting step: the secret is polled in the body, never placed in the URL, and differs from `state`.
+      expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("在浏览器里完成登录");
+      expect(screen.getByTestId("signin-oauth-countdown").textContent).toMatch(/^\d:\d\d 后过期$/);
+      expect((screen.getByTestId("signin-oauth-reopen-btn") as HTMLAnchorElement).href).toBe(opened[0]);
+      await waitFor(() => expect(pollBodies.length).toBeGreaterThan(0));
+      const secret = (JSON.parse(pollBodies[0]!) as { pollSecret: string }).pollSecret;
+      expect(secret).toMatch(/^[A-Za-z0-9_-]{43}$/);
+      expect(secret).not.toBe(state);
+      expect(opened[0]).not.toContain(secret);
+      const stored = [window.localStorage, window.sessionStorage]
+        .flatMap(store => Array.from({ length: store.length }, (_, i) => store.getItem(store.key(i) ?? "") ?? ""))
+        .join("\n");
+      expect(stored).not.toContain(secret);
+      expect(stored).not.toContain(state);
+
+      // Cancel goes back to the email step and stops polling.
+      fireEvent.click(screen.getByTestId("signin-oauth-cancel-btn"));
+      expect(screen.getByTestId("signin-email-input")).toBeTruthy();
+      expect(screen.queryByTestId("signin-oauth-wait")).toBeNull();
+
+      // A provider-side failure lands back on the email step with a plain message.
+      pollAnswer = () => new Response(JSON.stringify({ error: "oauth_failed" }), { status: 400 });
+      fireEvent.click(screen.getByTestId("signin-oauth-github-btn"));
+      await waitFor(() => expect(screen.getByTestId("signin-error").textContent).toContain("GitHub 授权没有完成"));
+      expect(screen.getByTestId("signin-email-input")).toBeTruthy();
+      expect(opened).toHaveLength(2);
+      expect(new URL(opened[1]!).searchParams.get("state")).not.toBe(state);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  it("signs in on the desktop bridge through the system browser and asks an online device for approval without a second click", async () => {
+    setViewportWidth(1280);
+    const calls: string[] = [];
+    let pollOutcome: Record<string, unknown> = { kind: "pending" };
+    const onDesktopAuthenticated = vi.fn();
+    const bridge = {
+      relayUrl: "https://relay.bosun.sh",
+      toasts: () => [],
+      subscribe: () => () => {},
+      authStateKind: () => "signed_out",
+      desktopAuthProviders: async () => ({ email: true, github: true, google: true }),
+      startDesktopOAuth: async (_url: string, provider: string) => {
+        calls.push(`start:${provider}`);
+        return { expiresAtMs: Date.now() + 180_000 };
+      },
+      pollDesktopOAuth: async () => {
+        calls.push("poll");
+        return pollOutcome;
+      },
+      reopenDesktopOAuth: async () => {
+        calls.push("reopen");
+      },
+      cancelDesktopOAuth: async () => {
+        calls.push("cancel");
+      },
+      startDesktopPairing: async () => {
+        calls.push("pair");
+        return { pairingId: "p1", sas: "482915", expiresAt: Date.now() + 300_000, autoCompleting: true };
+      },
+      cancelDesktopPairing: async () => {
+        calls.push("pair-cancel");
+      },
+    };
+    const renderScreen = () =>
+      render(
+        <PreferencesProvider>
+          <SignInScreen
+            onAuthenticated={() => {}}
+            onDesktopAuthenticated={onDesktopAuthenticated}
+            desktopBridge={bridge as never}
+          />
+        </PreferencesProvider>,
+      );
+
+    // 1. Google -> pending -> reopen -> signed in.
+    const first = renderScreen();
+    fireEvent.click(await screen.findByTestId("signin-oauth-google-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-oauth-wait")).toBeTruthy());
+    expect(calls).toContain("start:google");
+    await waitFor(() => expect(calls).toContain("poll"));
+    fireEvent.click(screen.getByTestId("signin-oauth-reopen-btn"));
+    await waitFor(() => expect(calls).toContain("reopen"));
+    pollOutcome = { kind: "signedIn", accountId: "acc_1", email: "user@example.test" };
+    fireEvent(window, new Event("focus"));
+    await waitFor(() => expect(onDesktopAuthenticated).toHaveBeenCalledTimes(1));
+    first.unmount();
+
+    // 2. GitHub on an account that already has devices: the approval request goes out by itself,
+    //    there is no recovery-key or passphrase entry, and cancelling offers the request again.
+    calls.length = 0;
+    pollOutcome = {
+      kind: "enrollmentRequired",
+      accountId: "acc_2",
+      email: "user@example.test",
+      sponsorOnline: true,
+      sponsorReachable: true,
+      pairV1: true,
+    };
+    renderScreen();
+    fireEvent.click(await screen.findByTestId("signin-oauth-github-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-pair-sas").textContent).toBe("482915"));
+    expect(calls.filter(call => call === "pair")).toHaveLength(1);
+    const existing = screen.getByTestId("signin-existing-account");
+    expect(existing.textContent).not.toMatch(/恢复口令|恢复密钥/);
+    expect(existing.querySelector("input")).toBeNull();
+    fireEvent.click(screen.getByTestId("signin-pair-cancel-btn"));
+    await waitFor(() => expect(screen.getByTestId("signin-pair-start-btn")).toBeTruthy());
+    expect(calls).toContain("pair-cancel");
   });
 });

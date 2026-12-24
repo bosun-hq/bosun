@@ -75,7 +75,10 @@ export function ChoiceSelect<T extends string = string>({
     const maxHeight = Math.max(120, Math.min(240, openUp ? rect.top - 12 : spaceBelow - 12));
     setMenuStyle({
       position: "fixed",
-      left: clampedLeft,
+      // A label wider than the trigger grows away from the edge that the menu is aligned to.
+      ...(align === "end" && rect.right >= maxW + 8
+        ? { right: Math.max(8, window.innerWidth - rect.right) }
+        : { left: clampedLeft }),
       minWidth: minW,
       maxWidth: maxW,
       maxHeight,

@@ -1,12 +1,21 @@
 import {
   LIMIT_WINDOWS,
+  readDiscoveredProjects,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
   type RuntimeQuotaWindow,
   type RuntimeSummary,
 } from "@bosun/identity";
-import { ProtocolError } from "@bosun/protocol";
+import {
+  b64u,
+  ProtocolError,
+  readProjectFolders,
+  WORKSPACE_CLEANUP_DELAYS,
+  type FolderNavigation,
+  type ProjectFolders,
+  type RecordBody,
+} from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -16,15 +25,36 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { readThreadMove } from "./models/thread-chain.ts";
+import {
+  threadMovedError,
+  ThreadMover,
+  type MoveJob,
+  type MoveThreadInput,
+  type MoveThreadResult,
+  type ThreadMoveStatus,
+} from "./thread-mover.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import type { FetchLike } from "./web-account.ts";
+import { parseQuestionPrompts } from "./models/question-prompts.ts";
+import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  readIncomingTask,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
   ApprovalReceipt,
+  ArtifactItem,
   AttentionItem,
   BosunDataSource,
+  CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
@@ -57,6 +87,8 @@ import type {
   UsageRange,
   UsageSnapshot,
   WaitingKind,
+  WaitingMessage,
+  WorkspaceCleanupAfter,
   WorkspaceMode,
 } from "./types.ts";
 
@@ -185,7 +217,12 @@ interface RustMachineView {
   permissionCap?: string | null;
   supportsProjectChat?: boolean;
   supportsProjectContext?: boolean;
+  supportsProjectFolders?: boolean;
+  supportsProjectClone?: boolean;
+  supportsThreadMove?: boolean;
+  discovered?: unknown;
   usage?: unknown;
+  workspaceCleanup?: string | null;
   runtimes: RustRuntimeStatus[];
 }
 
@@ -224,6 +261,10 @@ interface RustThreadSummary {
   role?: string;
   createdAtMs?: number;
   homeThreadId?: string;
+  continues?: string;
+  move?: unknown;
+  movedTo?: string;
+  localChanges?: boolean;
   projectContext?: unknown;
   result?: { summary: string; ts: number };
 }
@@ -284,6 +325,7 @@ interface RustAppState {
     createdAtMs: number;
   }[];
   subtasks: RustSubtaskView[];
+  incomingTasks?: { threadId: string; machineId: string; record: RecordBody; fullText?: string }[];
   wakeJobs?: WakeJobRecord[];
   usage: {
     totalTokens: number;
@@ -320,6 +362,8 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
   };
+  removedMachineIds?: string[];
+  deletedThreadIds?: string[];
   pendingDeviceJoins?: {
     id: string;
     device: string;
@@ -364,6 +408,118 @@ export interface BridgeSnapshotPayload {
   threadDetails: Record<string, RustThreadDetail>;
   artifactPreviews?: Record<string, string>;
   buildInfo?: { client?: string; webDistDir?: string };
+}
+
+/** Largest single attachment the Rust core will seal (`MAX_BLOB_PLAINTEXT_BYTES`). */
+const MAX_BRIDGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+/** All attachments of one message must fit the loopback host's request limit once base64url-encoded. */
+const MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+
+interface BridgeAttachmentPayload {
+  id: string;
+  name: string;
+  mime: string;
+  bytes: number;
+  /** File content, base64url without padding. The Rust core encrypts it before it leaves the Mac. */
+  data?: string;
+}
+
+/**
+ * Hands each attachment's content to the Rust core over the loopback bridge. The core seals it
+ * (BSB0), uploads the ciphertext and puts only the reference into the signed command; without the
+ * content it refuses the message, so a file can no longer be dropped while the UI says "sent".
+ */
+async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
+  const out: BridgeAttachmentPayload[] = [];
+  let total = 0;
+  for (const att of attachments ?? []) {
+    let bytes: Uint8Array | null = null;
+    if (att.blob) bytes = new Uint8Array(await att.blob.arrayBuffer());
+    else if (typeof att.textContent === "string") bytes = new TextEncoder().encode(att.textContent);
+    if (!bytes) {
+      out.push({ id: att.id, name: att.name, mime: att.mime, bytes: att.bytes });
+      continue;
+    }
+    total += bytes.byteLength;
+    if (bytes.byteLength > MAX_BRIDGE_ATTACHMENT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
+      throw new ProtocolError("too_large", `附件超过 64 MB，无法发送：${att.name}`);
+    }
+    out.push({ id: att.id, name: att.name, mime: att.mime, bytes: bytes.byteLength, data: b64u(bytes) });
+  }
+  return out;
+}
+
+const ATTACHMENT_ERROR_TEXT: Record<string, string> = {
+  missing_bytes: "附件内容没有送达，请重新添加后再发送。",
+  too_large: "附件超过 64 MB，无法发送。",
+  too_many: "一条消息最多带 16 个附件。",
+  storage_unavailable: "这个服务器没有配置附件存储，无法发送附件。",
+  quota: "这个账号的附件存储已满，无法上传。",
+  offline: "发送附件需要连接到中继服务器，请联网后重试。",
+  timeout: "附件上传超时，请重试。",
+  transfer: "附件上传失败，请检查网络后重试。",
+  rejected: "服务器拒绝了这次附件上传，请重试。",
+};
+
+/** The Rust core reports `Attachment upload failed (<code>): …`; show the person a plain sentence. */
+function localizeAttachmentError(err: unknown): unknown {
+  const raw = err instanceof Error ? err.message : "";
+  const code = /Attachment upload failed \(([a-z_]+)\)/.exec(raw)?.[1];
+  if (!code) return err;
+  return new ProtocolError(code === "too_large" ? "too_large" : "internal", ATTACHMENT_ERROR_TEXT[code] ?? "附件上传失败，请重试。");
+}
+
+const ARTIFACT_ERROR_TEXT: Record<string, string> = {
+  not_found: "未找到该产物文件或已过期",
+  not_synced: "该产物的正文尚未同步到此客户端，暂无法在此预览",
+  too_large: "产物超过体积安全上限，暂无法加载",
+  offline: "未连接中继，恢复连接后可加载产物",
+  storage_unavailable: "暂无法从中继存储下载该产物，请稍后重试",
+  integrity: "产物内容完整性校验失败，已阻止显示",
+  timeout: "从中继存储下载该产物超时，请稍后重试",
+  transfer: "暂无法从中继存储下载该产物，请稍后重试",
+};
+
+/** Same error codes as `LiveSession.loadArtifactPreview` uses for the same failures. */
+const ARTIFACT_ERROR_CODE: Record<string, string> = {
+  not_found: "not_found",
+  unsupported: "unsupported",
+  too_large: "too_large",
+  offline: "disconnected",
+  integrity: "integrity",
+};
+
+/**
+ * The Rust core reports `Artifact unavailable (<code>): …`; show the person the sentence the web
+ * client uses for the same failure. `unsupported` has two causes the code does not tell apart: a
+ * site has no inline preview, anything else is content kept in the user's own object storage.
+ */
+function localizeArtifactError(err: unknown, siteWithoutInlinePreview = false): unknown {
+  const raw = err instanceof Error ? err.message : "";
+  const code = /Artifact unavailable \(([a-z_]+)\)/.exec(raw)?.[1];
+  if (!code) return err;
+  const text = code === "unsupported"
+    ? siteWithoutInlinePreview
+      ? "站点类产物暂不支持在此内联预览，请在浏览器中打开"
+      : "该产物存储在个人对象存储中，桌面端暂无法读取"
+    : ARTIFACT_ERROR_TEXT[code] ?? "产物下载失败";
+  return new ProtocolError(ARTIFACT_ERROR_CODE[code] ?? "unavailable", text);
+}
+
+/** Verified preview content the Rust core returned for one artifact version. */
+interface BridgeArtifactPreview {
+  version: number;
+  html?: string;
+  text?: string;
+}
+
+/** Previews kept in memory at once (the Rust core keeps the same number of verified contents). */
+const MAX_BRIDGE_ARTIFACT_PREVIEWS = 6;
+
+const artifactPreviewKey = (threadId: string, artifactId: string) => JSON.stringify([threadId, artifactId]);
+
+function bridgeArtifactKind(raw: unknown): "html" | "site" | "markdown" | "text" {
+  return raw === "html" || raw === "site" || raw === "markdown" ? raw : "text";
 }
 
 function validBridgeTimestamp(value: unknown): number | undefined {
@@ -523,6 +679,26 @@ function mapConnectionState(raw: unknown): ConnectionState {
   return "offline";
 }
 
+const MOVE_JOBS_KEY = "bosun.thread-moves.v0";
+
+/** Only this device knows how to go on with a move it started, so that has to survive a restart. */
+function loadMoveJobs(): MoveJob[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(MOVE_JOBS_KEY) ?? "[]");
+    return Array.isArray(saved) ? (saved as MoveJob[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMoveJobs(jobs: readonly MoveJob[]): void {
+  try {
+    localStorage.setItem(MOVE_JOBS_KEY, JSON.stringify(jobs));
+  } catch {
+    // Without storage the move still completes while the app stays open.
+  }
+}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -536,10 +712,15 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
+  private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
+  private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
   private _authStateKind: DesktopAuthStateKind = "signed_out";
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
+  private readonly mover: ThreadMover;
 
   constructor(
     config: DesktopBridgeConfig,
@@ -548,6 +729,31 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   ) {
     this.config = config;
     this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.mover = new ThreadMover({
+      accountId: () => this.accountId,
+      connected: () => this.connection() === "connected",
+      allThreads: () => this.allThreads(),
+      snapshot: id => this.thread(id),
+      machine: id => this.machines().find(m => m.id === id),
+      isDeleted: id => this.isThreadDeleted(id),
+      moveCommand: async (_machineId, body) =>
+        (await this.dispatchAction({ kind: "moveThread", threadId: body.thread, to: body.to, phase: body.phase })).move,
+      createSuccessor: async input => void (await this.createThread(input)),
+      setMeta: async (threadId, { field, value }) => {
+        switch (field) {
+          case "title": return void (await this.dispatchAction({ kind: "setThreadTitle", threadId, title: value }));
+          case "movedTo": return void (await this.dispatchAction({ kind: "setThreadMovedTo", threadId, to: value }));
+          case "pinned": return this.setThreadPinned(threadId, value);
+          case "archived": return this.setThreadArchived(threadId, value);
+        }
+      },
+      loadJobs: async () => loadMoveJobs(),
+      saveJobs: async jobs => saveMoveJobs(jobs),
+      changed: threadId => {
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+      },
+    });
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
@@ -695,6 +901,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       this.deviceId = undefined;
       this.email = undefined;
     }
+    // Previews belong to the signed-in account's verified records.
+    if (this._authStateKind === "signed_out") this.artifactPreviewCache.clear();
     this.emit({ type: "connection", state: this.connection() });
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
@@ -709,6 +917,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private emit(event: DataEvent): void {
+    if (event.type === "threads") this.mover?.scheduleRecovery();
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -728,6 +937,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ok?: boolean;
       error?: string;
       code?: string;
+      to?: string;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
     } | null = null;
@@ -736,6 +946,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ok?: boolean;
         error?: string;
         code?: string;
+        to?: string;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
       };
@@ -743,10 +954,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       data = null;
     }
     if (!resp.ok || data?.ok === false) {
-      throw new ProtocolError(
-        resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal"),
-        data?.error || `Desktop bridge action failed (${resp.status})`,
-      );
+      const moved = threadMovedError({ reason: data?.code, to: data?.to });
+      if (moved) throw moved;
+      const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
+      const refusal = data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined;
+      throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
@@ -784,6 +996,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
       const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
       const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      const discovered = readDiscoveredProjects(m.discovered) ?? [];
+      const workspaceCleanup = WORKSPACE_CLEANUP_DELAYS.find(delay => delay === m.workspaceCleanup);
       return {
         id: m.id,
         name: m.name,
@@ -797,10 +1011,15 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
+        ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
+        ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
+        ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
+        ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
@@ -882,8 +1101,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private mapThreadSummary(t: RustThreadSummary, detail?: RustThreadDetail): ThreadSummary {
     const rtId = normalizeRuntimeId(t.runtime);
     const rtInfo = runtimeMeta(rtId);
+    const machineRemoved = this.snapshot?.state.removedMachineIds?.includes(t.machineId) ?? false;
     const waiting = new Set<WaitingKind>();
-    if (detail) {
+    if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
         const k = raw.kind;
         if (k === "approval_request" && raw.status === "pending") waiting.add("approval");
@@ -913,11 +1133,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           "")
       : "";
     const projectContext = readProjectContext(t.projectContext);
+    const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
+      ...(t.continues ? { continues: t.continues } : {}),
+      ...(move ? { move } : {}),
+      ...(t.movedTo ? { movedTo: t.movedTo } : {}),
+      ...(t.localChanges ? { localChanges: true } : {}),
       ...(projectContext ? { projectContext } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
@@ -937,6 +1162,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(t.effort ? { effort: t.effort } : {}),
         ...(t.fast ? { fast: true } : {}),
         permissionMode: normalizePermissionMode(t.permissionMode),
+        ...(machineRemoved ? { machineRemoved: true } : {}),
       },
       ...(typeof t.runtimeEpoch === "number" ? { runtimeEpoch: t.runtimeEpoch } : {}),
       updatedAt: t.updatedAtMs,
@@ -946,12 +1172,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
-      running: Boolean(detail?.isRunning),
+      // Nobody can tell whether a run on a machine that can't be reached goes on.
+      running: Boolean(detail?.isRunning) && !this.snapshot?.state.machines?.some(m => m.id === t.machineId && !m.online && !m.presenceUnknown),
       lastPreview: t.preview,
     };
   }
 
   threads(): ThreadSummary[] {
+    return this.mover.chains().heads;
+  }
+
+  private allThreads(): ThreadSummary[] {
     if (!this.snapshot) return [];
     const details = this.snapshot.threadDetails ?? {};
     return (this.snapshot.state.threads ?? []).map(t => this.mapThreadSummary(t, details[t.id]));
@@ -988,28 +1219,32 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       permissionMode: effectiveMode,
       state: mapSubtaskState(sub.status),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: sub.currentAction } : {}),
+      ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
       ...(sub.blockingReason && mapSubtaskState(String(sub.status)) === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
-      ...(sub.errorDetail ? { errorDetail: sub.errorDetail } : {}),
+      ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
       ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
       ...(sub.canRetry ? { canRetry: true } : {}),
-      summary: sub.latestOutput,
+      summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
   }
 
+  isThreadDeleted(threadId: ThreadId): boolean {
+    return this.snapshot?.state.deletedThreadIds?.includes(threadId) ?? false;
+  }
+
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
     if (!this.snapshot) return undefined;
     const detail = this.snapshot.threadDetails?.[threadId];
-    if (!detail) return undefined;
+    if (!detail || this.snapshot.state.incomingTasks?.some(t => t.threadId === threadId)) return undefined;
     const summary = this.mapThreadSummary(detail.summary, detail);
     const projectPath = summary.location.path || undefined;
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
@@ -1135,7 +1370,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
           if (single) approvalDiffs = [single];
         }
-        const rawType = String(raw.type ?? raw.tool ?? "").toLowerCase();
+        const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
           rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
             ? "file_change"
@@ -1144,6 +1379,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        const command = formatApprovalCommand(raw, approvalDiffs);
+        const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
         items.push({
           kind: "approval",
           id: requestId,
@@ -1151,10 +1388,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           bindDigest: String(raw.bind ?? requestId),
           type: approvalType,
           who: `${summary.location.runtime} · ${summary.location.machineName}`,
-          cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : summary.location.project,
-          command: formatApprovalCommand(raw, approvalDiffs),
-          reason: String(raw.reason ?? raw.title ?? ""),
+          cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+          command,
+          ...(raw.command_complete === true && raw.approval_type === "command" && raw.command === command
+            ? { commandComplete: true as const }
+            : {}),
+          reason: daemonText(String(raw.reason ?? (raw.title !== command ? raw.title : undefined) ?? ""), this.machineNameOf),
           state,
+          ...(hosts.length > 0 ? { hosts } : {}),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {
@@ -1180,13 +1421,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               ...(o.description ? { description: o.description } : {}),
             }))
           : [];
+        const signedQuestions = parseQuestionPrompts(raw.questions);
         const qItem: QuestionItem = {
           kind: "question",
           id: requestId,
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
-          state: raw.answered ? "answered" : "waiting",
-          questions: [
+          state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
               header: "确认项",
@@ -1279,6 +1521,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } else if (kind === "secret_request") {
         const requestId = String(raw.request_id ?? raw.requestId ?? id);
         const stRaw = String(raw.status ?? "pending");
+        // `use` and `runtime_login` are only offered when the request itself carries a consumer
+        // or a login; never invent one, or the card would offer a delivery the machine rejects.
+        const consumerHost = raw.consumer_host ?? raw.consumerHost;
+        const loginRuntime = raw.login_runtime ?? raw.loginRuntime;
+        const ttlSecs = raw.ttl_secs ?? raw.ttlSecs;
+        const url = raw.url;
+        const deliveredMode = raw.delivered_mode ?? raw.deliveredMode;
         const sItem: SecretItem = {
           kind: "secret",
           id: requestId,
@@ -1286,10 +1535,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           runtime: summary.location.runtime,
           label: String(raw.env_name ?? raw.envName ?? "SECRET"),
           reason: String(raw.description ?? ""),
-          consumer: { kind: "http", host: summary.location.machineName },
-          login: null,
-          ttlHours: 2,
-          state: stRaw === "submitted" ? "saved" : stRaw === "cancelled" ? "declined" : "waiting",
+          ...(typeof url === "string" && url ? { url } : {}),
+          consumer: typeof consumerHost === "string" ? { kind: "http", host: consumerHost } : null,
+          login: typeof loginRuntime === "string" ? { runtime: loginRuntime } : null,
+          // Whole hours where possible, two decimals otherwise; never shown as zero.
+          ttlHours:
+            typeof ttlSecs === "number" && ttlSecs > 0 ? Math.max(0.01, Math.round(ttlSecs / 36) / 100) : 2,
+          state:
+            stRaw === "submitted"
+              ? "saved"
+              : stRaw === "cancelled"
+                ? "declined"
+                : stRaw === "deleted"
+                  ? "deleted"
+                  : "waiting",
+          ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
+            ? { deliveredMode }
+            : {}),
           ts,
         };
         items.push(sItem);
@@ -1309,24 +1571,45 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             machineOnline: true,
             runtime: summary.location.runtime,
             state: mapSubtaskState(String(raw.status ?? "running")),
-            summary: String(raw.summary ?? ""),
+            summary: daemonText(String(raw.summary ?? ""), this.machineNameOf),
             updatedAt: ts,
             ts,
           });
         }
       } else if (kind === "artifact_card") {
         const artifactId = String(raw.artifact_id ?? raw.artifactId ?? id);
-        const previewHtml = previews[artifactId];
+        const artifactKind = bridgeArtifactKind(raw.artifact_kind ?? raw.artifactKind);
+        const rawVersion = Number(raw.version);
+        const version = Number.isSafeInteger(rawVersion) && rawVersion >= 1 ? rawVersion : 1;
+        const deleted = raw.deleted === true;
+        const mime =
+          artifactKind === "html"
+            ? "text/html"
+            : artifactKind === "site"
+              ? "application/zip"
+              : artifactKind === "markdown"
+                ? "text/markdown"
+                : "text/plain";
+        // Demo artifacts arrive with the snapshot; Live ones only after `loadArtifactPreview`
+        // fetched and verified this exact version.
+        const cacheKey = artifactPreviewKey(threadId, artifactId);
+        const loaded = this.artifactPreviewCache.get(cacheKey);
+        if (loaded && (deleted || loaded.version !== version)) this.artifactPreviewCache.delete(cacheKey);
+        const current = !deleted && loaded?.version === version ? loaded : undefined;
+        const previewHtml = deleted ? undefined : current?.html ?? previews[artifactId];
+        const previewText = previewHtml === undefined ? current?.text : undefined;
+        const rawBytes = Number(raw.byte_len ?? raw.byteLen ?? previewHtml?.length ?? 0);
         items.push({
           kind: "artifact",
           id: artifactId,
           title: String(raw.title ?? "Artifact"),
-          artifactKind: "html",
-          version: 1,
-          bytes: Number(raw.byte_len ?? raw.byteLen ?? previewHtml?.length ?? 0),
-          mime: "text/html",
-          state: "active",
-          ...(previewHtml ? { previewHtml } : {}),
+          artifactKind,
+          version,
+          bytes: deleted || !Number.isFinite(rawBytes) || rawBytes < 0 ? 0 : rawBytes,
+          mime,
+          state: deleted ? "deleted" : "active",
+          ...(previewHtml !== undefined ? { previewHtml } : {}),
+          ...(previewText !== undefined ? { previewText } : {}),
           ts,
         });
       } else if (kind === "thread_result") {
@@ -1338,8 +1621,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "notice",
           id,
           tone,
-          title: String(raw.text ?? ""),
-          body: "",
+          ...noticeText(tone === "danger" ? "error" : "notice", {
+            ...(raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : { [tone === "danger" ? "message" : "title"]: raw.text }),
+          }, this.machineNameOf),
           ts,
         });
       }
@@ -1399,7 +1683,42 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
+  private readonly machineNameOf = (machineId: string): string | undefined =>
+    this.snapshot?.state.machines?.find(m => m.id === machineId)?.name;
+
+  incomingTasks(): IncomingTask[] {
+    const state = this.snapshot?.state;
+    if (!state?.incomingTasks?.length) return [];
+    const machines = this.machines();
+    return state.incomingTasks
+      .filter(entry => !state.removedMachineIds?.includes(entry.machineId))
+      .flatMap(({ threadId, machineId, record, fullText }) => {
+        const task = readIncomingTask(record, { threadId, target: machineId }, { machines, nameOf: this.machineNameOf, fullText });
+        return task?.state === "pending" ? [task] : [];
+      })
+      .sort((a, b) => b.ts - a.ts);
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.connection() === "connected");
+    const outcome = await this.dispatchAction({
+      kind: "decideIncomingTask",
+      threadId: task.threadId,
+      requestId: task.requestId,
+      accept: decision === "accept",
+      remember: remember && !task.onceOnly,
+    });
+    return outcome.rememberSkipped === true ? { rememberSkipped: true } : {};
+  }
+
   attentionItems(): AttentionItem[] {
+    const threadAttention = this.threadAttention();
+    const incoming = this.incomingTasks().map(incomingTaskAttention);
+    return incoming.length ? [...incoming, ...threadAttention].sort((a, b) => b.ts - a.ts) : threadAttention;
+  }
+
+  private threadAttention(): AttentionItem[] {
     if (!this.snapshot) return [];
     const threadsById = new Map((this.snapshot.state.threads ?? []).map(t => [t.id, t]));
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
@@ -1425,8 +1744,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         runtime: runtimeMeta(runtimeId).label,
         kind,
         itemId: a.requestId,
-        title: a.title,
-        subtitle: a.subtitle,
+        title: daemonText(a.title, this.machineNameOf),
+        subtitle: daemonText(a.subtitle, this.machineNameOf),
         ts: a.createdAtMs,
       };
     });
@@ -1704,30 +2023,90 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return () => this.listeners.delete(listener);
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.dispatchAction({
-      kind: "sendMessage",
-      threadId,
-      text,
-      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
-    });
+  readonly sendsFiles = true;
+
+  /** Messages sent while their machine was offline. They leave once the thread shows them. */
+  private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    const own = this.waiting.filter(w => w.threadId === threadId);
+    if (own.length === 0) return own;
+    const items = this.thread(threadId)?.items ?? [];
+    // A machine that closed the thread refuses whatever still waited for it.
+    const closed = this.allThreads().find(t => t.id === threadId)?.move?.state === "moved";
+    return own
+      .filter(w => !items.some(i => i.kind === "user" && i.ts >= w.sentAt && i.md === w.text))
+      .map(w => (closed ? { ...w, failed: true } : w));
   }
 
-  async steer(threadId: ThreadId, text: string): Promise<void> {
-    await this.dispatchAction({ kind: "steer", threadId, text });
+  async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
+    this.waiting = this.waiting.filter(w => w.id !== id);
+    this.emit({ type: "thread", threadId });
+  }
+
+  private machineIsOffline(threadId: ThreadId): boolean {
+    const machineId = this.snapshot?.state.threads?.find(t => t.id === threadId)?.machineId;
+    const machine = this.snapshot?.state.machines?.find(m => m.id === machineId);
+    return Boolean(machine && !machine.online && !machine.presenceUnknown);
+  }
+
+  private async deliver(
+    kind: "sendMessage" | "steer" | "queueMessage",
+    threadId: ThreadId,
+    text: string,
+    attachments: BridgeAttachmentPayload[],
+  ): Promise<void> {
+    const sentAt = Date.now();
+    try {
+      await this.dispatchAction({ kind, threadId, text, attachments });
+    } catch (err) {
+      // The relay keeps the message until its machine is back.
+      if (err instanceof ProtocolError && err.code === "delivery_unknown" && this.machineIsOffline(threadId)) {
+        this.waiting.push({ id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt });
+        this.emit({ type: "thread", threadId });
+        return;
+      }
+      if (err instanceof ProtocolError && err.code === "stale_run") {
+        throw new ProtocolError("stale_run", "当前没有正在运行的回复，请直接发送或加入队列。");
+      }
+      throw localizeAttachmentError(err);
+    }
+  }
+
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const files = await bridgeAttachmentPayload(attachments);
+    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, files));
+  }
+
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const files = await bridgeAttachmentPayload(attachments);
+    // The run this was meant for ended with the move.
+    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, files));
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    await this.dispatchAction({
-      kind: "queueMessage",
-      threadId,
-      text,
-      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
-    });
+    const files = await bridgeAttachmentPayload(attachments);
+    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, files));
   }
 
-  async editQueued(_threadId: ThreadId, _queuedId: string, _text: string): Promise<void> {
-    // Queue editing not yet exposed as a separate ClientAction in Rust engine.
+  moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
+    return this.mover.move(threadId, input);
+  }
+
+  threadMove(threadId: ThreadId): ThreadMoveStatus | undefined {
+    return this.mover.status(threadId);
+  }
+
+  finishMove(threadId: ThreadId): Promise<MoveThreadResult> {
+    return this.mover.finish(threadId);
+  }
+
+  cancelMove(threadId: ThreadId): Promise<void> {
+    return this.mover.cancel(threadId);
+  }
+
+  async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
+    await this.dispatchAction({ kind: "editQueued", threadId, queuedId, text });
   }
 
   async removeQueued(threadId: ThreadId, queuedId: string): Promise<void> {
@@ -1744,6 +2123,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       threadId,
       requestId: itemId,
       decision,
+      ...(feedback ? { feedback } : {}),
     });
     return {
       decision,
@@ -1755,13 +2135,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
-    const first = answer ? Object.values(answer)[0] : undefined;
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,
       requestId: itemId,
-      selected: first?.selected ?? [],
-      freeform: first?.other ?? null,
+      ...(answer ? { answers: answer } : { skip: true }),
     });
   }
 
@@ -1793,17 +2171,18 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async provideSecret(threadId: ThreadId, itemId: string, value: string, _delivery: SecretDelivery): Promise<void> {
+  async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
     await this.dispatchAction({
       kind: "provideSecret",
       threadId,
       requestId: itemId,
       value,
+      delivery,
     });
   }
 
-  async declineSecret(_threadId: ThreadId, _itemId: string): Promise<void> {
-    // Decline handled locally if unsupported by remote engine.
+  async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.dispatchAction({ kind: "declineSecret", threadId, requestId: itemId });
   }
 
   private findSubtaskThreadId(subtaskId: string): string {
@@ -1844,15 +2223,77 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {
-    await this.dispatchAction({
-      kind: "openArtifact",
-      threadId,
-      artifactId,
-      openBrowser: true,
-    });
+    try {
+      await this.dispatchAction({
+        kind: "openArtifact",
+        threadId,
+        artifactId,
+        openBrowser: true,
+      });
+    } catch (err) {
+      throw localizeArtifactError(err);
+    }
+  }
+
+  /**
+   * Asks the Rust core for an artifact's content. The core downloads the encrypted object,
+   * authenticates it against the signed record and only then answers, so whatever lands in
+   * `previewHtml` / `previewText` is the verified content of the version the card shows.
+   */
+  async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
+    const current = this.thread(threadId)?.items.find(
+      (i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId,
+    );
+    if (!current || current.state !== "active") {
+      throw new ProtocolError("not_found", "未找到可预览的产物");
+    }
+    if (current.previewHtml !== undefined || current.previewText !== undefined) return;
+    const key = artifactPreviewKey(threadId, artifactId);
+    const inFlight = this.artifactPreviewLoads.get(key);
+    if (inFlight) return inFlight;
+
+    const loadTask = (async () => {
+      let outcome: Record<string, unknown>;
+      try {
+        outcome = await this.dispatchAction({ kind: "loadArtifactPreview", threadId, artifactId });
+      } catch (err) {
+        throw localizeArtifactError(err, current.artifactKind === "site");
+      }
+      const version = Number(outcome.version);
+      const html = typeof outcome.html === "string" ? outcome.html : undefined;
+      const text = typeof outcome.text === "string" ? outcome.text : undefined;
+      if (
+        this.closed ||
+        outcome.kind !== "artifactPreview" ||
+        outcome.artifactId !== artifactId ||
+        !Number.isSafeInteger(version) ||
+        (html === undefined && text === undefined)
+      ) {
+        return;
+      }
+      this.artifactPreviewCache.delete(key);
+      this.artifactPreviewCache.set(key, html !== undefined ? { version, html } : { version, text: text! });
+      while (this.artifactPreviewCache.size > MAX_BRIDGE_ARTIFACT_PREVIEWS) {
+        const oldest = this.artifactPreviewCache.keys().next().value;
+        if (oldest === undefined) break;
+        this.artifactPreviewCache.delete(oldest);
+      }
+      this.emit({ type: "thread", threadId });
+    })();
+
+    this.artifactPreviewLoads.set(key, loadTask);
+    try {
+      await loadTask;
+    } finally {
+      if (this.artifactPreviewLoads.get(key) === loadTask) this.artifactPreviewLoads.delete(key);
+    }
   }
 
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    // Reads the files first, so a file that is too large does not leave an empty thread behind.
+    const files = await bridgeAttachmentPayload(input.attachments);
+    const title = input.role || input.home || files.length ? input.title || input.text.trim().slice(0, 60) : "";
+    const context = input.context && { goal: input.context.goal, rules: input.context.rules, decisions: input.context.decisions };
     const outcome = await this.dispatchAction({
       kind: "createThread",
       machineId: input.machineId,
@@ -1863,11 +2304,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       permissionMode: input.permissionMode,
       ...(input.role ? { role: input.role } : {}),
       ...(input.home ? { home: input.home } : {}),
-      ...((input.role || input.home) && input.title ? { title: input.title } : {}),
+      ...(title ? { title } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-      text: input.text,
+      text: files.length ? "" : input.text,
+      ...(input.id && input.continues
+        ? { successor: { nonce: input.id.nonce, continues: input.continues, ...(context ? { context } : {}) } }
+        : {}),
     });
-    return String(outcome.threadId ?? "");
+    const threadId = String(outcome.threadId ?? "");
+    // Files are sealed for one thread, so they go with its first message once it exists.
+    if (files.length) await this.deliver("sendMessage", threadId, input.text, files);
+    return threadId;
+  }
+
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    const outcome = await this.dispatchAction({ kind: "browseFolders", machineId, ...navigation });
+    const page = readProjectFolders(outcome.projectFolders);
+    if (!page) throw new ProtocolError("invalid", "机器返回的文件夹列表无法识别");
+    return page;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
+    return String(outcome.projectId);
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addDiscovered", machineId, candidate });
+    return String(outcome.projectId);
+  }
+
+  async cloneProject(machineId: MachineId, input: CloneProjectInput): Promise<string> {
+    const { folder, remote, name } = input;
+    const outcome = await this.dispatchAction({ kind: "cloneProject", machineId, folder, remote, name });
+    return String(outcome.projectId);
   }
 
   async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
@@ -1905,8 +2375,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
   }
 
-  async setWorkspaceCleanup(): Promise<void> {
-    // Managed by daemon policy.
+  async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
+    await this.dispatchAction({ kind: "setWorkspaceCleanup", machineId, after });
   }
 
   async sendDesktopEmailOtp(serviceUrl: string, email: string): Promise<void> {
@@ -1940,6 +2410,63 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       accountId: String(outcome.accountId ?? this.accountId ?? ""),
       email: String(outcome.email ?? this.email ?? email.trim()),
     };
+  }
+
+  /** Which sign-in methods the account service at `serviceUrl` has enabled (asked by the Rust core). */
+  async desktopAuthProviders(serviceUrl: string): Promise<{ email: boolean; github: boolean; google: boolean }> {
+    try {
+      const outcome = await this.dispatchAction({ kind: "authProviders", serviceUrl });
+      return {
+        email: outcome.email !== false,
+        github: outcome.github === true,
+        google: outcome.google === true,
+      };
+    } catch {
+      return { email: true, github: false, google: false };
+    }
+  }
+
+  /**
+   * Starts a GitHub / Google sign-in: the Rust core creates the poll secret (it never reaches this
+   * page), opens the system browser on the provider's authorization page and remembers the attempt.
+   */
+  async startDesktopOAuth(serviceUrl: string, provider: "github" | "google"): Promise<{ expiresAtMs: number }> {
+    const outcome = await this.dispatchAction({ kind: "startOAuthSignIn", serviceUrl, provider });
+    const expiresAtMs = validBridgeTimestamp(outcome.expiresAtMs);
+    return { expiresAtMs: expiresAtMs ?? Date.now() + 180_000 };
+  }
+
+  /** One poll of the pending attempt. Resolves `pending` until the person finishes in the browser. */
+  async pollDesktopOAuth(): Promise<{ kind: "pending" } | DesktopSignInOutcome> {
+    const outcome = await this.dispatchAction({ kind: "pollOAuthSignIn" });
+    if (outcome.kind === "oauthPending") return { kind: "pending" };
+    if (outcome.kind === "enrollmentRequired") {
+      return {
+        kind: "enrollmentRequired",
+        accountId: String(outcome.accountId ?? ""),
+        email: String(outcome.email ?? ""),
+        sponsorOnline: outcome.sponsorOnline === true,
+        sponsorReachable: outcome.sponsorReachable === true,
+        pairV1: outcome.pairV1 === true,
+        hasPassphraseVault: outcome.hasPassphraseVault === true,
+      };
+    }
+    if (outcome.kind === "signedIn") {
+      return {
+        kind: "signedIn",
+        accountId: String(outcome.accountId ?? this.accountId ?? ""),
+        email: String(outcome.email ?? this.email ?? ""),
+      };
+    }
+    throw new ProtocolError("internal", "Desktop bridge returned an unexpected sign-in result");
+  }
+
+  async reopenDesktopOAuth(): Promise<void> {
+    await this.dispatchAction({ kind: "reopenOAuthSignIn" });
+  }
+
+  async cancelDesktopOAuth(): Promise<void> {
+    await this.dispatchAction({ kind: "cancelOAuthSignIn" });
   }
 
   async recoverDesktopAccountWithCode(
@@ -2112,8 +2639,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   close(): void {
+    this.mover.close();
     this.closed = true;
     this.abortController?.abort();
     this.listeners.clear();
+    this.artifactPreviewCache.clear();
+    this.artifactPreviewLoads.clear();
   }
 }

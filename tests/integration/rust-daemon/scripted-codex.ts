@@ -54,6 +54,11 @@ if (import.meta.main) {
 
   async function turn(input: string, id: string) {
     const [from, prompt] = signed(input);
+    // Like a real model, it goes on with the work that the conversation asked for last.
+    const memory = join(control, `${thread}.txt`);
+    const goesOn = prompt.startsWith("Continue where you left off.") && existsSync(memory);
+    const work = goesOn ? readFileSync(memory, "utf8") : prompt;
+    writeFileSync(memory, work);
     const live = active!;
     const vars: Record<string, unknown> = {};
     const fill = (value: unknown): unknown => {
@@ -79,7 +84,7 @@ if (import.meta.main) {
       send({ method: "item/completed", params: { threadId: thread, turnId: id, item } });
     };
     log({ event: "turn", thread, prompt, from });
-    const script = prompt.split("\n").find(line => line.startsWith("RUN "));
+    const script = work.split("\n").find(line => line.startsWith("RUN "));
     let steps: Step[] = [{ say: "ok: " + prompt }];
     if (script) steps = JSON.parse(script.slice(4));
     for (const step of steps) {

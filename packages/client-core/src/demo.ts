@@ -1,7 +1,14 @@
 import { ed25519Sign, sha256 } from "@bosun/crypto";
 import { createDevice } from "@bosun/identity";
-import { b64u, type PermissionMode, type WorkspaceCleanupAfter } from "@bosun/protocol";
+import { b64u, ProtocolError, type FolderNavigation, type PermissionMode, type ProjectFolders, type WorkspaceCleanupAfter } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   BrowserShareSessionRecord,
@@ -26,6 +33,7 @@ import type {
   ApprovalReceipt,
   AttentionItem,
   BosunDataSource,
+  CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
@@ -34,6 +42,7 @@ import type {
   MachineId,
   ModelChoice,
   PendingAttachment,
+  ProjectInfo,
   QuestionAnswer,
   QuotaLimitItem,
   RuntimeLabel,
@@ -47,13 +56,33 @@ import type {
   UsageModelRow,
   UsageRange,
   UsageSnapshot,
+  WaitingMessage,
   WebPushRegistrationPayload,
 } from "./types.ts";
 import type { ProjectContext } from "./models/project-context.ts";
+import { parseCloneAddress } from "./models/repositories.ts";
+import { isThreadHandedOver } from "./models/thread-chain.ts";
+import {
+  ThreadMover,
+  type MoveJob,
+  type MoveThreadInput,
+  type MoveThreadResult,
+  type ThreadMoveCommand,
+  type ThreadMoveStatus,
+} from "./thread-mover.ts";
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 const DAY = 24 * HOUR;
+
+/** The folders of every demo machine, by path from the home folder. */
+const DEMO_FOLDERS: Readonly<Record<string, readonly string[]>> = {
+  "": ["Desktop", "Documents", "work"],
+  Desktop: ["project"],
+  "Desktop/project": ["prototype"],
+  Documents: ["notes"],
+  work: ["bosun-site", "design-tokens", "playground"],
+};
 
 function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineId | null, runtimeFilter: RuntimeLabel | null): UsageBucket[] {
   const machineScale = machineFilter === "dev_macbook_pro" ? 0.64 : machineFilter === "dev_gpu_box_01" ? 0.36 : 1;
@@ -146,8 +175,11 @@ export class DemoDataSource implements BosunDataSource {
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private readonly now: () => number;
   private machinesList: Machine[];
+  private readonly folderPages = new Map<string, { machineId: MachineId; path: string[] }>();
+  private readonly waiting = new Map<ThreadId, WaitingMessage[]>();
   private threadsMap = new Map<ThreadId, ThreadSnapshot>();
   private extraSubtasks: SubtaskItem[] = [];
+  private incomingTasksList: IncomingTask[] = [];
   private devicesList: DeviceRosterItem[];
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
   private wakeJobsList: WakeJobRecord[] = [];
@@ -161,6 +193,82 @@ export class DemoDataSource implements BosunDataSource {
   private streamTimers: ReturnType<typeof setTimeout>[] = [];
   /** Audit log of individual Ed25519 approval signatures issued during this session. */
   readonly signedApprovalLog: { threadId: ThreadId; itemId: string; decision: ApprovalDecision; sig: string }[] = [];
+
+  private moveJobs: readonly MoveJob[] = [];
+  private readonly mover = new ThreadMover({
+    accountId: () => this.accountId,
+    connected: () => true,
+    allThreads: () => [...this.threadsMap.values()].map(s => s.summary),
+    snapshot: id => this.threadsMap.get(id),
+    machine: id => this.machinesList.find(m => m.id === id),
+    isDeleted: () => false,
+    moveCommand: (_machineId, body) => this.answerMove(body),
+    createSuccessor: async input => {
+      await this.pretendToWork();
+      await this.createThread(input);
+    },
+    setMeta: async (id, { field, value }) => {
+      Object.assign(this.getThreadOrThrow(id).summary, { [field]: value });
+    },
+    loadJobs: async () => this.moveJobs,
+    saveJobs: async jobs => void (this.moveJobs = jobs),
+    changed: threadId => {
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    },
+  });
+
+  private pretendToWork(): Promise<void> {
+    return new Promise(resolve => this.streamTimers.push(setTimeout(resolve, 500)));
+  }
+
+  /** Answers as the machine of the thread would. */
+  private async answerMove({ thread, to, phase }: ThreadMoveCommand): Promise<unknown> {
+    const snap = this.getThreadOrThrow(thread);
+    const jobs = this.wakeJobsList.filter(j => j.threadId === thread && j.state === "scheduled");
+    const queued = snap.queued.length;
+    if (!this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online) {
+      throw new ProtocolError("delivery_unknown", "机器尚未确认");
+    }
+    const open = this.subtasks().some(s =>
+      s.parentThreadId === thread && !["done", "failed", "cancelled"].includes(s.state));
+    if (phase === "prepare" && open) throw new ProtocolError("open_subtasks", "命令被拒绝：open_subtasks");
+    snap.summary.move = {
+      state: phase === "prepare" ? "moving" : phase === "commit" ? "moved" : "cancelled",
+      to,
+      at: this.now(),
+    };
+    if (phase === "commit") {
+      snap.queued = [];
+      this.wakeJobsList = this.wakeJobsList.filter(j => !jobs.includes(j));
+    }
+    if (phase !== "prepare") return undefined;
+    snap.summary.running = false;
+    for (const item of snap.items) {
+      if (item.kind === "approval" && item.state === "pending") item.state = "cancelled";
+      if (item.kind === "assistant") item.streaming = false;
+    }
+    this.recomputeSummary(snap);
+    this.emit({ type: "threads" });
+    await this.pretendToWork();
+    return { to, skipped: [".env.local", "apps/push/apns.p8"], schedules: jobs.length, queued };
+  }
+
+  moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
+    return this.mover.move(threadId, input);
+  }
+
+  threadMove(threadId: ThreadId): ThreadMoveStatus | undefined {
+    return this.mover.status(threadId);
+  }
+
+  finishMove(threadId: ThreadId): Promise<MoveThreadResult> {
+    return this.mover.finish(threadId);
+  }
+
+  cancelMove(threadId: ThreadId): Promise<void> {
+    return this.mover.cancel(threadId);
+  }
 
   constructor(now = () => Date.now()) {
     this.now = now;
@@ -180,10 +288,17 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
+        supportsThreadMove: true,
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
           { id: "prj_tokens", name: "design-tokens", path: "/Users/demo/work/design-tokens", branch: "main", dirty: false },
+        ],
+        discovered: [
+          { candidate: "cand_aaaaaaaaaaaaaaaaaaaaaaaaaa", name: "bosun-site", path: "~/work/bosun-site", remote: "github.com/bosun-hq/bosun-site", branch: "main", lastUsedAt: t - 3 * HOUR, runtimes: ["claude"] },
+          { candidate: "cand_bbbbbbbbbbbbbbbbbbbbbbbbbb", name: "notes", path: "~/Documents/notes", lastUsedAt: t - 2 * DAY, runtimes: ["codex"] },
         ],
         runtimes: [
           {
@@ -263,6 +378,9 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
+        supportsThreadMove: true,
         projects: [
           { id: "prj_inference", name: "inference-engine", path: "/srv/ml/inference-engine", branch: "fix/kv-cache", dirty: true },
         ],
@@ -316,6 +434,9 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsProjectFolders: true,
+        supportsProjectClone: true,
+        supportsThreadMove: true,
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
@@ -1023,6 +1144,7 @@ export function deriveWebPushCekAndNonce(
           who: "Claude Code · MacBook Pro",
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/push/src/webpush.test.ts packages/identity/src/push.test.ts",
+          commandComplete: true,
           reason: "验证 RFC 8291 Appendix A 向量与 Web Push 注册结构测试全部通过",
           state: "pending",
           ts: t - 3 * MINUTE,
@@ -1144,7 +1266,7 @@ export function deriveWebPushCekAndNonce(
           summary: "目标机器 build-arm-02 离线导致测试中断，可重试或切换在线机器",
           attempt: 1,
           canRetry: true,
-          updatedAt: t - 3 * MINUTE,
+          updatedAt: t - 35_000,
           ts: t - 6 * MINUTE,
         },
         {
@@ -1452,6 +1574,7 @@ export function deriveWebPushCekAndNonce(
           who: "Codex · MacBook Pro (子会话)",
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/web/src/sw-notify.test.ts --bail",
+          commandComplete: true,
           reason: "在子会话隔离工作树内执行完整 Service Worker 深链回归测试",
           state: "pending",
           ts: t - 30_000,
@@ -1625,7 +1748,7 @@ export function deriveWebPushCekAndNonce(
         summary: "目标环境未安装 nvcc 12.1 工具链，已跳过旧版兼容编译",
         attempt: 1,
         canRetry: true,
-        updatedAt: t - 48 * MINUTE,
+        updatedAt: t - 8 * MINUTE,
         ts: t - 55 * MINUTE,
       },
     ];
@@ -1671,8 +1794,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   threads(): ThreadSummary[] {
-    return [...this.threadsMap.values()]
-      .map(s => s.summary)
+    return this.mover.chains().heads
       .sort(
         (a, b) =>
           Number(Boolean(a.parentThreadId)) - Number(Boolean(b.parentThreadId)) ||
@@ -1691,9 +1813,29 @@ export function deriveWebPushCekAndNonce(
     };
   }
 
+  incomingTasks(): IncomingTask[] {
+    return this.incomingTasksList.map(t => (t.expiresAt <= this.now() ? { ...t, state: "expired" as const } : t)).filter(t => t.state === "pending");
+  }
+
+  /** Another machine asks to run a task here. */
+  offerIncomingTask(task: IncomingTask): void {
+    this.incomingTasksList = [...this.incomingTasksList, task];
+    this.emit({ type: "threads" });
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.connection() === "connected");
+    const state = decision === "accept" ? "accepted" : "declined";
+    this.incomingTasksList = this.incomingTasksList.map(t => (t.id === id ? { ...t, state } : t));
+    this.emit({ type: "threads" });
+    return {};
+  }
+
   attentionItems(): AttentionItem[] {
-    const out: AttentionItem[] = [];
+    const out: AttentionItem[] = this.incomingTasks().map(incomingTaskAttention);
     for (const snap of this.threadsMap.values()) {
+      if (isThreadHandedOver(snap.summary)) continue;
       for (const item of snap.items) {
         if (item.kind === "approval" && item.state === "pending") {
           out.push({
@@ -1953,8 +2095,18 @@ export function deriveWebPushCekAndNonce(
   readonly sendsFiles = true;
 
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.mover.deliver(threadId, target => this.receive(target, text, attachments));
+  }
+
+  private async receive(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
+    if (this.machinesList.find(m => m.id === snap.summary.location.machineId)?.online === false) {
+      const message = { id: `cmd_${ts.toString(36)}_${this.waitingMessages(threadId).length}`, text, files: attachments?.length ?? 0, sentAt: ts };
+      this.waiting.set(threadId, [...this.waitingMessages(threadId), message]);
+      this.emit({ type: "thread", threadId });
+      return;
+    }
     snap.items.push({
       kind: "user",
       id: `itm_u_${ts.toString(36)}`,
@@ -2321,12 +2473,88 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "thread", threadId: task.parentThreadId });
   }
 
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    this.onlineMachine(machineId);
+    let path: string[] = [];
+    if (navigation) {
+      const page = this.folderPages.get(navigation.folder);
+      if (!page || page.machineId !== machineId) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+      const child = "child" in navigation ? DEMO_FOLDERS[page.path.join("/")]?.[navigation.child] : undefined;
+      if (!child) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+      path = [...page.path, child];
+    }
+    const folder = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+    this.folderPages.set(folder, { machineId, path });
+    return { folder, names: [...(DEMO_FOLDERS[path.join("/")] ?? [])], more: false, canAdd: path.length > 0 };
+  }
+
+  private onlineMachine(machineId: MachineId): Machine {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine?.online) throw new ProtocolError("offline", "机器离线");
+    return machine;
+  }
+
+  private openFolder(machineId: MachineId, folder: string): string[] {
+    const page = this.folderPages.get(folder);
+    if (!page || page.machineId !== machineId) throw new ProtocolError("unknown_candidate", "文件夹列表已过期");
+    return page.path;
+  }
+
+  private registerProject(machineId: MachineId, project: Omit<ProjectInfo, "id">): string {
+    const machine = this.onlineMachine(machineId);
+    const known = machine.projects.find(p => p.path === project.path);
+    if (known) return known.id;
+    const id = `prj_demo_${machine.projects.length + 1}_${this.now().toString(36)}`;
+    this.machinesList = this.machinesList.map(m =>
+      m === machine ? { ...m, projects: [...m.projects, { id, ...project }] } : m,
+    );
+    this.emit({ type: "machines" });
+    return id;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    const path = this.openFolder(machineId, folder);
+    return this.registerProject(machineId, { name: path.at(-1)!, path: `~/${path.join("/")}` });
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    const found = this.onlineMachine(machineId).discovered?.find(d => d.candidate === candidate);
+    if (!found) throw new ProtocolError("unknown_candidate", "找不到这个目录");
+    const { name, path, remote, branch } = found;
+    const id = this.registerProject(machineId, { name, path, ...(remote ? { remote } : {}), ...(branch ? { branch } : {}) });
+    this.machinesList = this.machinesList.map(m =>
+      m.id === machineId ? { ...m, discovered: m.discovered!.filter(d => d.candidate !== candidate) } : m,
+    );
+    this.emit({ type: "machines" });
+    return id;
+  }
+
+  async cloneProject(machineId: MachineId, { folder, remote, name }: CloneProjectInput): Promise<string> {
+    const path = this.openFolder(machineId, folder);
+    const repository = parseCloneAddress(remote)?.repository;
+    return this.registerProject(machineId, {
+      name,
+      path: ["~", ...path, name].join("/"),
+      ...(repository ? { remote: repository } : {}),
+      branch: "main",
+    });
+  }
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    return this.waiting.get(threadId) ?? [];
+  }
+
+  async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
+    this.waiting.set(threadId, this.waitingMessages(threadId).filter(w => w.id !== id));
+    this.emit({ type: "thread", threadId });
+  }
+
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
     const machine = this.machinesList.find(m => m.id === input.machineId) ?? this.machinesList[0]!;
     const project = machine.projects.find(p => p.id === input.projectId);
     const meta = runtimeMeta(input.runtimeId);
     const ts = this.now();
-    const id = `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
     const effectiveMode: PermissionMode = input.runtimeId === "agy"
@@ -2338,6 +2566,8 @@ export function deriveWebPushCekAndNonce(
         id,
         ...(input.role ? { role: input.role } : {}),
         ...(input.home ? { homeThreadId: input.home } : {}),
+        ...(input.continues ? { continues: input.continues.thread } : {}),
+        ...(input.context ? { context: input.context } : {}),
         createdAt: ts,
         title,
         location: {

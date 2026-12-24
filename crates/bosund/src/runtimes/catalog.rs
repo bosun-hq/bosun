@@ -438,7 +438,11 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
         )
         .await?;
         let acc_res = read_rpc_response(&mut lines, 2).await?;
-        let account_obj = acc_res.get("account").and_then(Value::as_object);
+        // A provider from `config.toml` may need no account.
+        let needs_account = acc_res["requiresOpenaiAuth"] != false;
+        let no_account = serde_json::Map::new();
+        let account_obj =
+            acc_res.get("account").and_then(Value::as_object).or((!needs_account).then_some(&no_account));
         let Some(account) = account_obj else {
             probe.login = Some(LoginState::LoggedOut);
             return Ok::<_, String>(probe);

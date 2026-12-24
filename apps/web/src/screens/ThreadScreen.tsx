@@ -3,6 +3,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowLeftRight,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   formatBytes,
+  isMachineOffline,
   formatClock,
   type ApprovalDecision,
   type ApprovalItem,
@@ -32,6 +34,8 @@ import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
+import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
+import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
@@ -63,7 +67,6 @@ export function ThreadScreen({
   paneFocused = true,
   canClosePane = false,
   availableThreads,
-  activeRightChildId,
   activeRightArtifactId,
   parentBreadcrumb,
   onFocusPane,
@@ -78,7 +81,9 @@ export function ThreadScreen({
   onToggleTerminal,
   onOpenMachineSettings,
   onOpenProjectTool,
+  onMoveThread,
   tabs,
+  followNewest = false,
 }: {
   source: BosunDataSource;
   threadId: ThreadId;
@@ -96,7 +101,6 @@ export function ThreadScreen({
   paneFocused?: boolean;
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
-  activeRightChildId?: ThreadId | null;
   activeRightArtifactId?: string | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
@@ -111,8 +115,12 @@ export function ThreadScreen({
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
+  /** Asks for another machine, or goes on with a move that stopped. */
+  onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
+  /** Opens at the newest message and follows new ones, unless the user scrolled up to read. */
+  followNewest?: boolean;
 }) {
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
@@ -122,17 +130,12 @@ export function ThreadScreen({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
-  const machine = useMemo(
-    () => source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null,
-    [source, snapshot?.summary.location.machineId],
-  );
+  // Not memoized: the machine can arrive later than the session, and go offline without the session changing.
+  const machine = source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null;
 
-  const pendingApprovals = useMemo<ApprovalItem[]>(
-    () =>
-      snapshot
-        ? snapshot.items.filter((i): i is ApprovalItem => i.kind === "approval" && i.state === "pending")
-        : [],
-    [snapshot],
+  // A live source changes the snapshot and its items in place, so nothing derived from them can be memoized on them.
+  const pendingApprovals = (snapshot?.items ?? []).filter(
+    (i): i is ApprovalItem => i.kind === "approval" && i.state === "pending",
   );
 
   const jumpToItem = (itemId: string) => {
@@ -170,15 +173,16 @@ export function ThreadScreen({
     }
   }, [focusSeq, threadId]);
 
-  // A project's main chat opens at its newest message and follows new ones, unless the user scrolled up to read.
-  const followsNewest = Boolean(tabs);
   const atNewest = useRef(true);
+  const lastItem = snapshot?.items.at(-1);
+  // Changes whenever a message is added or the newest one grows.
+  const newest = followNewest && lastItem ? `${snapshot!.items.length}:${lastItem.id}:${JSON.stringify(lastItem).length}` : "";
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (followsNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
-  }, [followsNewest, focusItemId, snapshot]);
+    if (followNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
+  }, [followNewest, focusItemId, newest]);
 
-  const mentionFiles = useMemo(() => {
+  const mentionFiles = (() => {
     if (!snapshot) return [];
     const set = new Set<string>(snapshot.changedFiles ?? []);
     for (const item of snapshot.items) {
@@ -191,17 +195,18 @@ export function ThreadScreen({
       }
     }
     return [...set];
-  }, [snapshot]);
+  })();
 
   if (!snapshot) {
     return (
       <div style={{ padding: 24, color: "var(--description)" }}>
-        未找到对应对话线程。
+        {source.isThreadDeleted?.(threadId) ? "这个会话已被永久删除。" : "未找到对应对话线程。"}
       </div>
     );
   }
 
   const { summary, items, queued } = snapshot;
+  const movedOrMoving = isThreadMovedOrMoving(source, summary);
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -241,7 +246,7 @@ export function ThreadScreen({
   };
 
   const findNeedle = findQuery.trim().toLowerCase();
-  const visibleItems = useMemo(() => {
+  const visibleItems = (() => {
     if (!findNeedle) return items;
     return items.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -265,9 +270,9 @@ export function ThreadScreen({
       }
       return true;
     });
-  }, [items, findNeedle]);
+  })();
 
-  const dispatchedGroups = useMemo(() => groupDispatched(visibleItems), [visibleItems]);
+  const dispatchedGroups = groupDispatched(visibleItems);
 
   const workspaceLabel =
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :
@@ -370,7 +375,19 @@ export function ThreadScreen({
                 <CheckCheck size={17} strokeWidth={1.8} />
               </button>
             )}
-            {source.setThreadPinned && (
+            {onMoveThread && canMoveThread(source, summary) && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-move-btn"
+                aria-label="换台机器继续"
+                title="换台机器继续"
+                onClick={() => onMoveThread(threadId)}
+              >
+                <ArrowLeftRight size={17} strokeWidth={1.8} />
+              </button>
+            )}
+            {source.setThreadPinned && !movedOrMoving && (
               <button
                 type="button"
                 className="btn--icon"
@@ -384,7 +401,7 @@ export function ThreadScreen({
                 {summary.pinned ? <PinOff size={17} strokeWidth={1.8} /> : <Pin size={17} strokeWidth={1.8} />}
               </button>
             )}
-            {source.setThreadArchived && (
+            {source.setThreadArchived && !movedOrMoving && (
               <button
                 type="button"
                 className="btn--icon"
@@ -483,6 +500,7 @@ export function ThreadScreen({
         }}
       >
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
+          <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {
             switch (item.kind) {
               case "user":
@@ -520,6 +538,7 @@ export function ThreadScreen({
                   <article key={item.id} className="assistant-block">
                     <MarkdownBody markdown={item.md} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
+                      {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
                       {item.streaming && summary.running && (
                         <span
                           data-testid={`assistant-streaming:${item.id}`}
@@ -651,6 +670,7 @@ export function ThreadScreen({
             items={queued}
             running={summary.running}
             onPromote={async item => {
+              if (source.promoteQueued) return source.promoteQueued(threadId, item.id);
               await source.steer(threadId, item.text, []);
               await source.removeQueued(threadId, item.id);
             }}
@@ -690,6 +710,22 @@ export function ThreadScreen({
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
+      {!summary.location.machineRemoved && (
+        <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
+      )}
+
+      {movedOrMoving ? (
+        <ThreadMoveNotice
+          source={source}
+          threadId={threadId}
+          {...(onOpenThread ? { onOpenThread } : {})}
+          {...(onMoveThread ? { onFinish: () => onMoveThread(threadId, true) } : {})}
+        />
+      ) : summary.location.machineRemoved ? (
+        <div className="composer-wrap" role="note" style={{ color: "var(--description)", textAlign: "center" }}>
+          运行这个会话的机器已被移除，历史仍可查看，但不能继续发送消息。
+        </div>
+      ) : (
       <MobileComposer
         machine={machine}
         modelChoice={currentModelChoice}
@@ -723,6 +759,7 @@ export function ThreadScreen({
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
       />
+      )}
     </div>
   );
 }

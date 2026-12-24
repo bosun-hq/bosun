@@ -1300,7 +1300,7 @@ describe("Bosun Mobile Web PWA", () => {
         },
       );
 
-    // 1. Online sponsor available on Desktop bridge -> shows request-approval button & displays 6-digit code
+    // 1. Online sponsor available on Desktop bridge -> requests approval and displays the 6-digit code
     const bridgeOnline = makeBridge(true);
     const { unmount: unmountOnline } = render(
       <App initialSource={bridgeOnline} initialSignedIn={false} />,
@@ -1310,8 +1310,7 @@ describe("Bosun Mobile Web PWA", () => {
     await waitFor(() => expect(screen.getByTestId("signin-otp-input")).toBeInTheDocument());
     fireEvent.change(screen.getByTestId("signin-otp-input"), { target: { value: "123456" } });
     fireEvent.click(screen.getByTestId("signin-verify-otp-btn"));
-    await waitFor(() => expect(screen.getByTestId("signin-pair-start-btn")).toBeInTheDocument());
-    fireEvent.click(screen.getByTestId("signin-pair-start-btn"));
+    // A fresh sign-in on a new device asks the online device straight away: no second click.
     await waitFor(() => expect(screen.getByTestId("signin-pair-sas")).toHaveTextContent("654321"));
     expect(calls).toContain("startDevicePairing");
     unmountOnline();
@@ -2165,6 +2164,21 @@ describe("Bosun Mobile Web PWA", () => {
       if (origSwDesc) Object.defineProperty(navigator, "serviceWorker", origSwDesc);
       else Reflect.deleteProperty(navigator, "serviceWorker");
     }
+  });
+
+  it("shows why a new thread was refused and keeps the draft", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    demo.createThread = async () => {
+      throw new Error("bad_thread_id");
+    };
+    render(<App initialSource={demo} />);
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("发送未完成：bad_thread_id");
+    expect(input.value).toBe("你好");
   });
 
   it("opens and visibly focuses New Thread from sidebar, ⌘N, ⌘K, mobile, already-on-draft, zero threads, and zero machines without losing drafts", async () => {
@@ -3348,7 +3362,7 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
-  it("prefers local machine (isLocal) as default with subtle 本机 label, guides absent/logged-out provider CLIs, and keeps streaming + changed-files UI aligned with authoritative run state", async () => {
+  it("starts on a machine with a usable agent and marks the local one with a subtle 本机 label, guides absent/logged-out provider CLIs, and keeps streaming + changed-files UI aligned with authoritative run state", async () => {
     setDesktopViewport();
     const base = new DemoDataSource();
     const [origFirst, origSecond] = base.machines();
@@ -3448,9 +3462,12 @@ describe("Bosun Mobile Web PWA", () => {
       });
       expect(screen.queryByTestId("thread-running-indicator")).not.toBeInTheDocument();
 
-      // 2. NewThread defaults to localSecond (isLocal: true) even though remoteFirst is machines[0], with subtle 本机 tag!
+      // 2. The local machine has no usable agent, so NewThread starts on the one that has. The local one stays available.
       fireEvent.click(screen.getByTestId("new-thread-btn"));
       const machineBtn = screen.getByTestId("new-thread-machine-btn");
+      expect(machineBtn).toHaveTextContent(remoteFirst.name);
+      fireEvent.click(machineBtn);
+      fireEvent.click(within(screen.getByRole("dialog", { name: "选择机器" })).getByText(localSecond.name));
       expect(machineBtn).toHaveTextContent(localSecond.name);
       expect(screen.getByTestId("new-thread-local-machine-tag")).toHaveTextContent("本机");
 

@@ -1,5 +1,6 @@
-import type { RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { PermissionMode, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
+import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
+import type { FolderNavigation, PermissionMode, ProjectFolders, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -18,8 +19,10 @@ import type {
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { ThreadMoveRecord } from "./models/thread-chain.ts";
+import type { MoveThreadInput, MoveThreadResult, ThreadMoveStatus } from "./thread-mover.ts";
 
-export type { PermissionMode, RuntimeSummary, WorkspaceCleanupAfter };
+export type { DiscoveredProject, FolderNavigation, PermissionMode, ProjectFolders, RuntimeSummary, WorkspaceCleanupAfter };
 
 export type MachineId = string;
 export type ThreadId = string;
@@ -88,6 +91,14 @@ export interface Machine {
   supportsProjectChat?: boolean;
   /** The machine gives its Threads the context of their project. */
   supportsProjectContext?: boolean;
+  /** The machine lists its folders and registers one that the user picks. */
+  supportsProjectFolders?: boolean;
+  /** The machine can clone a repository into one of its folders. */
+  supportsProjectClone?: boolean;
+  /** The machine can hand a thread over to another machine, and take one over. */
+  supportsThreadMove?: boolean;
+  /** Directories the machine's agents used lately that are not registered. */
+  discovered?: DiscoveredProject[];
 }
 
 export interface ModelOption {
@@ -136,6 +147,8 @@ export interface ThreadLocation {
   effort?: string;
   fast?: boolean;
   permissionMode: PermissionMode;
+  /** The machine was removed from the account. The thread stays readable and accepts nothing new. */
+  machineRemoved?: boolean;
 }
 
 export interface ThreadSummary {
@@ -145,6 +158,14 @@ export interface ThreadSummary {
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
   homeThreadId?: ThreadId;
+  /** The thread on another machine that this one says it carries on. It proves nothing by itself. */
+  continues?: ThreadId;
+  /** What this thread's machine last recorded about moving it. */
+  move?: ThreadMoveRecord;
+  /** The thread that a device of the user named as the one that carries on. */
+  movedTo?: ThreadId;
+  /** The threads this one carries on, oldest first. Only the last thread of a chain is listed. */
+  earlier?: ThreadSummary[];
   createdAt?: number;
   /** On a main chat: what every Thread of the project starts from. */
   projectContext?: ProjectContext;
@@ -162,6 +183,18 @@ export interface ThreadSummary {
   pinned?: boolean;
   running: boolean;
   lastPreview?: string;
+  /** The machine reported work in this session's directory that is not pushed anywhere. */
+  localChanges?: boolean;
+}
+
+/** A message that waits in the mailbox of an offline machine. */
+export interface WaitingMessage {
+  id: string;
+  text: string;
+  files: number;
+  sentAt: number;
+  /** The machine refused it, or it waited too long. */
+  failed?: boolean;
 }
 
 export interface AttachmentMeta {
@@ -289,6 +322,8 @@ export interface ApprovalItem {
   who: string;
   cwd: string;
   command: string;
+  /** Set by the source when `command` is everything being approved, so it can be answered from its text alone. */
+  commandComplete?: true;
   reason: string;
   state: ApprovalState;
   onceOnly?: boolean;
@@ -376,6 +411,8 @@ export type SecretDelivery = "use" | "runtime_login" | "file";
 export interface SecretItem {
   kind: "secret";
   id: string;
+  requestId?: string;
+  bindDigest?: string;
   machine: string;
   runtime: RuntimeLabel;
   label: string;
@@ -510,7 +547,8 @@ export interface AttentionItem {
   machineId: MachineId;
   machineName: string;
   runtime: RuntimeLabel;
-  kind: WaitingKind;
+  /** `task_request` asks to accept a task from another machine. Its `itemId` is the request, not a timeline item. */
+  kind: WaitingKind | "task_request";
   itemId: string;
   title: string;
   subtitle: string;
@@ -633,6 +671,12 @@ export interface MachineInviteHandle {
   close(): void;
 }
 
+export interface CloneProjectInput {
+  folder: string;
+  remote: string;
+  name: string;
+}
+
 export interface CreateThreadInput {
   machineId: MachineId;
   projectId?: string;
@@ -649,6 +693,12 @@ export interface CreateThreadInput {
   title?: string;
   text: string;
   attachments?: PendingAttachment[];
+  /** The ID to create it under, when it was chosen before. */
+  id?: { thread: ThreadId; nonce: string };
+  /** The thread on another machine that this one carries on. `package` comes from that machine, unchanged. */
+  continues?: { thread: ThreadId; history: string; package?: unknown };
+  /** The project context for a main chat that starts with one. */
+  context?: ProjectContext;
 }
 
 export type DataEvent =
@@ -672,8 +722,14 @@ export interface BosunDataSource {
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  /** Whether the thread was deleted for good, here or on another device. */
+  isThreadDeleted?(threadId: ThreadId): boolean;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
+  /** Tasks that other machines sent and that were not decided when this was read. */
+  incomingTasks?(): IncomingTask[];
+  /** Signs one decision. With `remember` the target treats every later task of that machine the same way. */
+  decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;
   devices(): DeviceRosterItem[];
   pendingDeviceJoins?(): PendingDeviceJoin[];
@@ -689,6 +745,11 @@ export interface BosunDataSource {
   queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
   removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;
+  /** Messages that an offline machine has not received yet. */
+  waitingMessages?(threadId: ThreadId): WaitingMessage[];
+  dismissWaitingMessage?(threadId: ThreadId, id: string): Promise<void>;
+  /** Sends a queued message to the active run in one step. Without it, callers steer and then remove. */
+  promoteQueued?(threadId: ThreadId, queuedId: string): Promise<void>;
   interrupt(threadId: ThreadId): Promise<void>;
 
   approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt>;
@@ -711,8 +772,24 @@ export interface BosunDataSource {
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
+  browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
+  /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
+  addFolder?(machineId: MachineId, folder: string): Promise<string>;
+  /** Registers one of the machine's `discovered` directories. */
+  addDiscovered?(machineId: MachineId, candidate: string): Promise<string>;
+  /** Clones `remote` into a new directory `name` inside the folder a page shows, and registers it. */
+  cloneProject?(machineId: MachineId, input: CloneProjectInput): Promise<string>;
   /** Replaces the context of a project. Fails when `context.rev` is no longer the current one. */
   setProjectContext?(chatId: ThreadId, context: ProjectContext): Promise<void>;
+  /** Carries a thread on in a new thread on another machine, and closes this one for good. */
+  moveThread?(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult>;
+  /** What is known about a move of this thread that is not over, or that this device just made. */
+  threadMove?(threadId: ThreadId): ThreadMoveStatus | undefined;
+  /** Completes a move that stopped halfway. Resolves with the thread that carries on. */
+  finishMove?(threadId: ThreadId): Promise<MoveThreadResult>;
+  /** Gives the thread back to its machine. Fails while the new thread may still appear. */
+  cancelMove?(threadId: ThreadId): Promise<void>;
   setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void>;
   setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void>;
   markThreadRead?(threadId: ThreadId): Promise<void>;

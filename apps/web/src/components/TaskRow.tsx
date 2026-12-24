@@ -3,6 +3,7 @@ import { GitMerge, GitPullRequest } from "lucide-react";
 import {
   buildWorkTasks,
   formatRelativeTime,
+  isMachineOffline,
   PULL_REQUEST_STATE_LABEL,
   pullRequestsOpenedIn,
   workTaskInput,
@@ -14,6 +15,7 @@ import {
   type WorkTaskPullRequest,
   type WorkTaskTarget,
 } from "@bosun/client-core";
+import { IncomingTaskCard } from "./IncomingTaskCard.tsx";
 import { SharedTaskActions } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { TaskRequestRow } from "./TaskRequestRow.tsx";
@@ -64,12 +66,19 @@ export function TaskRow({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { subtask } = task;
+  if (task.incoming) return <IncomingTaskCard task={task.incoming} source={source} />;
   const open = () => {
     if (!subtask?.childThreadId) onOpenThread(task.threadId);
     // Without a child session, this explains in the parent why there is nothing to open.
     if (subtask && onOpenSubtask) onOpenSubtask(subtask.parentThreadId, subtask);
     else if (subtask?.childThreadId) onOpenThread(task.threadId);
   };
+  const machine = source.machines().find(m => m.id === task.machineId);
+  const offline = isMachineOffline(machine, source.connection() === "connected") && [
+    "机器离线",
+    machine?.lastSeenAt ? `最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : null,
+    source.threads().find(t => t.id === task.threadId)?.localChanges ? "改动还在那台机器上" : null,
+  ].filter(Boolean).join(" · ");
   const meta = [showProject ? task.project.name : null, task.machineName, showParent && task.parentTitle ? `来自 ${task.parentTitle}` : null]
     .filter(Boolean)
     .join(" · ");
@@ -90,6 +99,11 @@ export function TaskRow({
           {task.latest && (
             <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
               {task.latest}
+            </span>
+          )}
+          {offline && (
+            <span data-testid={`task-offline:${task.id}`} className="bosun-task-row__meta">
+              {offline}
             </span>
           )}
           <span className="bosun-task-row__meta-line">
@@ -136,7 +150,7 @@ function useOpenedPullRequests(source: BosunDataSource, threads: readonly Thread
   const cache = useRef(new Map<ThreadId, { source: BosunDataSource; updatedAt: number; prs: WorkTaskPullRequest[] }>());
   return useMemo(() => {
     const opened = new Map<ThreadId, WorkTaskPullRequest[]>();
-    for (const thread of threads) {
+    for (const thread of threads.flatMap(t => [...(t.earlier ?? []), t])) {
       let entry = cache.current.get(thread.id);
       if (!entry || entry.source !== source || entry.updatedAt !== thread.updatedAt) {
         const snapshot = source.thread(thread.id);
@@ -153,10 +167,10 @@ function useOpenedPullRequests(source: BosunDataSource, threads: readonly Thread
 /** Every task the source knows, with the pull requests its sessions opened. */
 export function useWorkTasks(source: BosunDataSource): WorkTask[] {
   const input = workTaskInput(source);
-  const { threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs } = input;
+  const { threads, subtasks, machines, attentionItems, incomingTasks, plans, childDecisions, deliveryWatches, wakeJobs } = input;
   const openedPullRequests = useOpenedPullRequests(source, threads);
   return useMemo(
     () => buildWorkTasks({ ...input, openedPullRequests }),
-    [openedPullRequests, threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs],
+    [openedPullRequests, threads, subtasks, machines, attentionItems, incomingTasks, plans, childDecisions, deliveryWatches, wakeJobs],
   );
 }

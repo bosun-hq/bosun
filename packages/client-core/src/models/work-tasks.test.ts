@@ -144,6 +144,11 @@ describe("buildProjectIndex", () => {
     expect(two.registered).not.toContain(two.resolve(location));
   });
 
+  it("never joins same-named directories without a remote", () => {
+    const index = buildProjectIndex([machine("a", [{}]), machine("b", [{}])]);
+    expect(index.registered.map(p => p.members.map(m => m.machineId))).toEqual([["a"], ["b"]]);
+  });
+
   it("groups scratch sessions per machine", () => {
     const index = buildProjectIndex([]);
     expect(index.resolve(thread("t", {}, { workspaceMode: "scratch" }).location).key).toBe("scratch:a");
@@ -201,6 +206,13 @@ describe("buildWorkTasks", () => {
     expect(task({ state: "running", machineOnline: false })).toMatchObject({ status: "running" });
     expect(task({ state: "done" }).status).toBe("done");
     expect(task({ state: "cancelled" }).status).toBe("done");
+  });
+
+  it("stops asking about a failed subtask once its session moved on, and keeps the failure visible", () => {
+    const task = (updatedAt: number) =>
+      tasksById({ threads: [thread("root", { updatedAt })], subtasks: [subtask("s", { parentThreadId: "root", state: "failed", updatedAt: 200 })] }).get("s")!;
+    expect(task(200)).toMatchObject({ status: "needs_you", note: "失败" });
+    expect(task(300)).toMatchObject({ status: "done", note: "失败" });
   });
 
   it("treats a pending check as running, and a failed one as waiting for the user until the session moves on", () => {

@@ -3,7 +3,7 @@
 use bosun_client_core::bosun_protocol::ArtifactKind;
 use bosun_client_core::{
     ApprovalDecision, ApprovalStatus, ClientAction, NoticeTone, PlanDecision, PlanReviewStatus,
-    SecretRequestStatus, SubtaskStatus, TimelineItemView,
+    QuestionReply, SecretRequestStatus, SubtaskStatus, TimelineItemView,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
@@ -126,7 +126,9 @@ impl BosunApp {
                 options,
                 selected,
                 freeform_answer,
+                questions,
                 answered,
+                skipped,
                 ..
             } => self.render_question_card(
                 thread_id,
@@ -136,7 +138,9 @@ impl BosunApp {
                 options,
                 selected,
                 freeform_answer.as_deref(),
+                questions,
                 *answered,
+                *skipped,
                 theme,
                 cx,
             ),
@@ -202,6 +206,8 @@ impl BosunApp {
                 entry,
                 byte_len,
                 preview_url,
+                version,
+                deleted,
                 ..
             } => self.render_artifact_card(
                 thread_id,
@@ -211,6 +217,8 @@ impl BosunApp {
                 entry.as_deref(),
                 *byte_len,
                 preview_url.as_deref(),
+                *version,
+                *deleted,
                 theme,
                 cx,
             ),
@@ -835,6 +843,7 @@ impl BosunApp {
                                     thread_id: tid3.clone(),
                                     request_id: req3.clone(),
                                     decision: ApprovalDecision::Deny,
+                                    feedback: None,
                                 });
                             }),
                         ))
@@ -847,6 +856,7 @@ impl BosunApp {
                                     thread_id: tid2.clone(),
                                     request_id: req2.clone(),
                                     decision: ApprovalDecision::AllowForSession,
+                                    feedback: None,
                                 });
                             }),
                         ))
@@ -859,12 +869,48 @@ impl BosunApp {
                                     thread_id: tid1.clone(),
                                     request_id: req1.clone(),
                                     decision: ApprovalDecision::AllowOnce,
+                                    feedback: None,
                                 });
                             }),
                         )),
                 )
             })
             .into_any_element()
+    }
+
+    /// Sends a question reply, keeping the picked options and typed text until it is accepted.
+    fn reply_to_question(
+        &mut self,
+        thread_id: String,
+        request_id: String,
+        reply: QuestionReply,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clears_input = matches!(&reply, QuestionReply::First { freeform: Some(_), .. });
+        let rx = self.bridge.dispatch_for_result(ClientAction::AnswerQuestion {
+            thread_id,
+            request_id: request_id.clone(),
+            reply,
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update_in(cx, |app, window, cx| match res {
+                    Ok(_) => {
+                        app.question_selections.remove(&request_id);
+                        if clears_input {
+                            app.question_freeform_input
+                                .update(cx, |i, cx| i.set_value("", window, cx));
+                        }
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        app.set_local_toast(NoticeTone::Error, format!("提交回答失败：{err}"), cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -877,7 +923,9 @@ impl BosunApp {
         options: &[bosun_client_core::QuestionOption],
         selected: &[String],
         freeform_answer: Option<&str>,
+        questions: &[serde_json::Value],
         answered: bool,
+        skipped: bool,
         theme: &BosunTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -888,6 +936,16 @@ impl BosunApp {
             .unwrap_or_else(|| selected.to_vec());
         let tid_submit = thread_id.to_owned();
         let req_submit = request_id.to_owned();
+        let tid_skip = thread_id.to_owned();
+        let req_skip = request_id.to_owned();
+        // This card shows one question; the daemon needs an answer to each of them.
+        let single = questions.len() <= 1;
+        let allow_other = questions.first().is_none_or(|q| {
+            q.get("allowOther")
+                .or_else(|| q.get("allow_other"))
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+        });
         let hover_weak = theme.fill_weak;
 
         div()
@@ -926,7 +984,7 @@ impl BosunApp {
                     )
                     .when(answered, |this| {
                         this.child(status_badge(
-                            "已回答",
+                            if skipped { "已跳过" } else { "已回答" },
                             theme.success_bg,
                             theme.success_border,
                             theme.success_fg,
@@ -941,7 +999,8 @@ impl BosunApp {
                     .gap(px(8.))
                     .p(px(16.))
                     .children(options.iter().map(|opt| {
-                        let is_picked = local_selected.contains(&opt.id);
+                        let is_picked = local_selected.contains(&opt.id)
+                            || local_selected.contains(&opt.label);
                         let req_id_opt = request_id.to_owned();
                         let opt_id = opt.id.clone();
 
@@ -1030,6 +1089,17 @@ impl BosunApp {
                                 }))
                             })
                     }))
+                    .when(!answered && !single, |el| {
+                        el.child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme.description)
+                                .child(format!(
+                                    "共有 {} 个问题，请在网页或手机端回答。",
+                                    questions.len()
+                                )),
+                        )
+                    })
                     .when(!answered, |el| {
                         el.child(
                             div()
@@ -1037,48 +1107,63 @@ impl BosunApp {
                                 .items_center()
                                 .gap(px(8.))
                                 .pt(px(4.))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .child(Input::new(&self.question_freeform_input)),
-                                )
-                                .child(primary_button(
-                                    ElementId::Name(format!("q-submit-{request_id}").into()),
-                                    "提交回答",
+                                .child(div().flex_1().when(single && allow_other, |d| {
+                                    d.child(Input::new(&self.question_freeform_input))
+                                }))
+                                .child(secondary_button(
+                                    ElementId::Name(format!("q-skip-{request_id}").into()),
+                                    "跳过",
                                     theme,
                                     cx.listener(move |this, _, window, cx| {
-                                        let picked = this
-                                            .question_selections
-                                            .remove(&req_submit)
-                                            .unwrap_or_default();
-                                        let free = this
-                                            .question_freeform_input
-                                            .read(cx)
-                                            .value()
-                                            .to_string();
-                                        let freeform = if free.trim().is_empty() {
-                                            None
-                                        } else {
-                                            Some(free)
-                                        };
-                                        if picked.is_empty() && freeform.is_none() {
-                                            this.set_local_toast(
-                                                NoticeTone::Warning,
-                                                "请选择一个选项或输入回答",
+                                        this.reply_to_question(
+                                            tid_skip.clone(),
+                                            req_skip.clone(),
+                                            QuestionReply::Skip,
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                                .when(single, |row| {
+                                    row.child(primary_button(
+                                        ElementId::Name(format!("q-submit-{request_id}").into()),
+                                        "提交回答",
+                                        theme,
+                                        cx.listener(move |this, _, window, cx| {
+                                            let picked = this
+                                                .question_selections
+                                                .get(&req_submit)
+                                                .cloned()
+                                                .unwrap_or_default();
+                                            let freeform = allow_other
+                                                .then(|| {
+                                                    this.question_freeform_input
+                                                        .read(cx)
+                                                        .value()
+                                                        .to_string()
+                                                })
+                                                .filter(|free| !free.trim().is_empty());
+                                            if picked.is_empty() && freeform.is_none() {
+                                                this.set_local_toast(
+                                                    NoticeTone::Warning,
+                                                    "请选择一个选项或输入回答",
+                                                    cx,
+                                                );
+                                                return;
+                                            }
+                                            this.reply_to_question(
+                                                tid_submit.clone(),
+                                                req_submit.clone(),
+                                                QuestionReply::First {
+                                                    selected: picked,
+                                                    freeform,
+                                                },
+                                                window,
                                                 cx,
                                             );
-                                            return;
-                                        }
-                                        this.question_freeform_input
-                                            .update(cx, |i, cx| i.set_value("", window, cx));
-                                        this.bridge.dispatch(ClientAction::AnswerQuestion {
-                                            thread_id: tid_submit.clone(),
-                                            request_id: req_submit.clone(),
-                                            selected: picked,
-                                            freeform,
-                                        });
-                                    }),
-                                )),
+                                        }),
+                                    ))
+                                }),
                         )
                     })
                     .when(answered, |el| {
@@ -1292,6 +1377,8 @@ impl BosunApp {
         let is_pending = status == SecretRequestStatus::Pending;
         let tid = thread_id.to_owned();
         let req = request_id.to_owned();
+        let tid_decline = thread_id.to_owned();
+        let req_decline = request_id.to_owned();
 
         let badge = match status {
             SecretRequestStatus::Pending => {
@@ -1302,6 +1389,9 @@ impl BosunApp {
             }
             SecretRequestStatus::Cancelled => {
                 status_badge("已取消", theme.fill, theme.hairline, theme.description)
+            }
+            SecretRequestStatus::Deleted => {
+                status_badge("已删除", theme.fill, theme.hairline, theme.description)
             }
         };
 
@@ -1359,7 +1449,7 @@ impl BosunApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(theme.description)
-                            .child("默认采用 use 一次性投递：仅注入当前目标机器进程环境变量，提交后立即从客户端内存清零，不写入本地缓存与日志。"),
+                            .child("密钥加密后只发送给目标机器，并按该请求提供的最小暴露方式投递（use 优先，其次运行时登录，最后文件）；本客户端不保存明文，也不写入本地缓存与日志。"),
                     )
                     .when(is_pending, |el| {
                         el.child(
@@ -1373,6 +1463,19 @@ impl BosunApp {
                                         .flex_1()
                                         .child(Input::new(&self.secret_input).mask_toggle()),
                                 )
+                                .child(secondary_button(
+                                    ElementId::Name(format!("secret-decline-{request_id}").into()),
+                                    "拒绝",
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.decline_secret_for_request(
+                                            tid_decline.clone(),
+                                            req_decline.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
                                 .child(primary_button(
                                     ElementId::Name(format!("secret-submit-{request_id}").into()),
                                     "加密提交",
@@ -1613,6 +1716,8 @@ impl BosunApp {
         entry: Option<&str>,
         byte_len: u64,
         preview_url: Option<&str>,
+        version: u64,
+        deleted: bool,
         theme: &BosunTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1620,6 +1725,7 @@ impl BosunApp {
             ArtifactKind::Html => "HTML",
             ArtifactKind::Site => "Site",
             ArtifactKind::Markdown => "Markdown",
+            ArtifactKind::Text => "Text",
             ArtifactKind::Json => "JSON",
             ArtifactKind::Image => "Image",
             ArtifactKind::Pdf => "PDF",
@@ -1678,7 +1784,11 @@ impl BosunApp {
                                 )
                             })
                             .child("·")
-                            .child("v1 · 127.0.0.1 沙盒预览"),
+                            .child(if deleted {
+                                format!("v{version} · 已删除")
+                            } else {
+                                format!("v{version} · 127.0.0.1 沙盒预览")
+                            }),
                     )
                     .when_some(preview_url, |el, url| {
                         el.child(
@@ -1691,21 +1801,23 @@ impl BosunApp {
                         )
                     }),
             )
-            .child(
-                primary_button(
-                    ElementId::Name(format!("artifact-open-{artifact_id}").into()),
-                    "在浏览器中打开",
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
-                    }),
+            .when(!deleted, |el| {
+                el.child(
+                    primary_button(
+                        ElementId::Name(format!("artifact-open-{artifact_id}").into()),
+                        "在浏览器中打开",
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
+                        }),
+                    )
+                    .child(lucide_icon(
+                        IconName::ExternalLink,
+                        px(13.),
+                        theme.primary_foreground,
+                    )),
                 )
-                .child(lucide_icon(
-                    IconName::ExternalLink,
-                    px(13.),
-                    theme.primary_foreground,
-                )),
-            )
+            })
             .into_any_element()
     }
 

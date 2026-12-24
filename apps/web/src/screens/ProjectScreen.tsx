@@ -11,6 +11,7 @@ import {
 } from "@bosun/client-core";
 import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
 import { ProjectContextPanel } from "../components/ProjectContextPanel.tsx";
+import { ProjectMachines } from "../components/ProjectMachines.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
@@ -210,12 +211,15 @@ export function ProjectScreen({
                 />
               </>
             ) : view === "context" ? (
-              <ProjectContextPanel
-                source={source}
-                home={home}
-                onOpenThread={onOpenThread}
-                onOpenChat={() => onViewChange("chat")}
-              />
+              <>
+                <ProjectContextPanel
+                  source={source}
+                  home={home}
+                  onOpenThread={onOpenThread}
+                  onOpenChat={() => onViewChange("chat")}
+                />
+                <ProjectMachines source={source} home={home} />
+              </>
             ) : (
               <ProjectToolPanel tool={view} source={scoped} onOpenThread={onOpenThread} />
             )}
@@ -223,7 +227,7 @@ export function ProjectScreen({
         </div>
       )}
       {orchestratorOpen && (
-        <TaskOrchestratorModal source={source} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
+        <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
       )}
     </div>
   );

@@ -24,3 +24,16 @@ if (typeof window !== "undefined" && !window.matchMedia) {
 if (typeof Element !== "undefined" && !Element.prototype.scrollIntoView) {
   Element.prototype.scrollIntoView = () => {};
 }
+
+// Unit tests never reach the real relay: the sign-in screen asks its server which sign-in methods
+// are enabled, and a test that renders it without a fake `fetchImpl` must not do a DNS lookup.
+if (typeof globalThis.fetch === "function") {
+  const realFetch = globalThis.fetch.bind(globalThis);
+  globalThis.fetch = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (/^https?:\/\/relay\.bosun\.sh(?:[/:?#]|$)/.test(url)) {
+      return Promise.reject(new TypeError("Network access to the relay is disabled in unit tests"));
+    }
+    return realFetch(input, init);
+  }) as typeof fetch;
+}

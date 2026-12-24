@@ -730,6 +730,16 @@ impl EventStore {
 // 2. QueueStore (`queue.sqlite`) — durable always-sendable per-thread queue
 // ---------------------------------------------------------------------------
 
+/// What becomes of a message whose turn ended with the process. The runtime may have acted on it, so
+/// it is never sent twice unasked.
+pub(crate) enum AfterRestart {
+    Stop,
+    /// The next turn goes on with the work of the interrupted one.
+    Continue,
+    /// It stays in the queue until the user has decided.
+    Ask,
+}
+
 pub struct QueueStore {
     conn: Mutex<Connection>,
 }
@@ -1253,6 +1263,49 @@ impl QueueStore {
              WHERE id = ?2 AND thread_id = ?3 AND status = 'delivering'",
             params![ts, item_id, thread_id],
         )?;
+        Ok(())
+    }
+
+    /// Notes that the runtime is about to get the messages that this thread's turn took.
+    pub(crate) fn mark_sent(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET payload_json = json_set(payload_json, '$.sent', json('true'))
+             WHERE thread_id = ?1 AND status = 'delivering'",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Settles messages whose turn ended with the last process.
+    pub(crate) fn settle_sent(&self, after: impl Fn(&str) -> AfterRestart) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sent: Vec<(String, String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, coalesce(json_extract(payload_json, '$.continues'), 0) FROM message_queue
+                 WHERE status IN ('queued', 'delivering') AND json_extract(payload_json, '$.sent')
+                 ORDER BY thread_id, sort_order, queue_seq",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut continued = std::collections::HashSet::new();
+        for (id, thread, again) in &sent {
+            let sql = match after(thread) {
+                AfterRestart::Ask => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(payload_json, '$.sent') WHERE id = ?1"
+                }
+                // Once, so work that ends the process cannot do so forever.
+                AfterRestart::Continue if !again && continued.insert(thread) => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(json_set(payload_json, '$.continues', json('true')), '$.sent') WHERE id = ?1"
+                }
+                _ => "UPDATE message_queue SET status = 'delivered', updated_at = ?2 WHERE id = ?1",
+            };
+            tx.execute(sql, params![id, now_ms()])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

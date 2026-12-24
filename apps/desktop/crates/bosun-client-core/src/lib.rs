@@ -9,18 +9,21 @@ pub mod demo;
 pub mod editor;
 pub mod engine;
 pub mod formatting;
+pub mod live_records;
 pub mod local_store;
 pub mod pairing;
 pub mod power;
 pub mod private_ws;
 pub mod relay;
+mod secret_answer;
 pub mod state;
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, PasskeyInfo, default_service_endpoints,
-    normalize_service_endpoints, resolve_default_service_endpoints,
+    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
+    OAuthProvider, PasskeyInfo, default_service_endpoints, normalize_service_endpoints,
+    oauth_state_from_poll_secret, resolve_default_service_endpoints,
 };
 pub use artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
@@ -41,8 +44,9 @@ pub use editor::{
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
-    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,
-    LocalMachineReconcileOutcome, ScheduleWakeInput,
+    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError,
+    SuccessorRequest, ThreadMovePhase,
+    LiveEngineConfig, LocalMachineReconcileOutcome, ScheduleWakeInput,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
@@ -68,12 +72,12 @@ pub use relay::{
     provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
 pub use state::{
-    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
+    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
-    PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, QuotaBarView,
-    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
+    RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
     WakeJobView, WakeRunView, visible_runtimes,
 };

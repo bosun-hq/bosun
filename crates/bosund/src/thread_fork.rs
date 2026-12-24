@@ -235,7 +235,7 @@ impl EngineShared {
         }
     }
 
-    fn fork_seed(&self, thread: &str) -> Option<ForkSeed> {
+    pub(crate) fn fork_seed(&self, thread: &str) -> Option<ForkSeed> {
         self.events.fork_seed(thread).unwrap_or_else(|err| {
             error!(%thread, error = %err, "failed to read the excerpt of a fork");
             None

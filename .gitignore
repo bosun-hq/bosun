@@ -1,6 +1,7 @@
 node_modules/
 .nsh/
 dist/
+/.dev/
 apps/.bosun-release-client-*/
 *.log
 .env

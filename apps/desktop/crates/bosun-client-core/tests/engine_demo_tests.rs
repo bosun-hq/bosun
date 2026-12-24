@@ -61,6 +61,7 @@ async fn demo_engine_full_interactive_flow() {
             effort: None,
             role: None,
             home: None,
+            successor: None,
         })
         .await
         .unwrap_err();
@@ -242,6 +243,7 @@ async fn demo_engine_full_interactive_flow() {
             effort: None,
             role: None,
             home: None,
+            successor: None,
         })
         .await
         .unwrap();
@@ -249,6 +251,18 @@ async fn demo_engine_full_interactive_flow() {
 
     engine.queue_message(&new_tid, "Queued follow-up", vec![]).await.unwrap();
     let qid = engine.state().active_thread.unwrap().queued_messages[0].id.clone();
+    engine
+        .dispatch(ClientAction::EditQueued {
+            thread_id: new_tid.clone(),
+            queued_id: qid.clone(),
+            text: "Edited follow-up".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        engine.state().active_thread.unwrap().queued_messages[0].text,
+        "Edited follow-up"
+    );
     engine.remove_queued(&new_tid, &qid).await.unwrap();
     assert!(engine.state().active_thread.unwrap().queued_messages.is_empty());
 
@@ -321,6 +335,7 @@ async fn project_context_is_saved_on_the_version_it_was_based_on() {
             effort: None,
             role: Some("project".into()),
             home: None,
+            successor: None,
         })
         .await
         .unwrap();

@@ -177,6 +177,7 @@ interface ProbeHandle {
     deviceId: string;
     joinRequest: JoinRequest | null;
     webHostUrl: string;
+    webBootstrapUrl: string;
     shouldAutoConnect: boolean;
     offlineMachineCount: number;
     offlineThreadCount: number;
@@ -222,10 +223,17 @@ async function spawnDesktopProbe(args: string[]): Promise<ProbeHandle> {
   const readyLine = await readLine();
   const ready = JSON.parse(readyLine) as ProbeHandle["ready"];
 
-  // Extract the real per-launch bridge token from DesktopWebHost HTML (exact same path as WKWebView!).
-  const htmlResp = await fetch(`${ready.webHostUrl}/`);
+  // The bare origin must not hand the bridge token to an arbitrary local process...
+  const bareResp = await fetch(`${ready.webHostUrl}/`);
+  expect(bareResp.status).toBe(403);
+  expect(await bareResp.text()).not.toContain("__BOSUN_DESKTOP_BRIDGE__");
+
+  // ...only the single-use link the host mints for its own WebView does (exact same path as WKWebView!).
+  const htmlResp = await fetch(ready.webBootstrapUrl);
   expect(htmlResp.status).toBe(200);
+  expect(htmlResp.headers.get("set-cookie") ?? "").toContain("HttpOnly");
   const html = await htmlResp.text();
+  expect((await fetch(ready.webBootstrapUrl)).status).toBe(403);
   const match = /window\.__BOSUN_DESKTOP_BRIDGE__\s*=\s*(?:Object\.freeze\()?(\{[^)]+\})\)?;/.exec(html);
   if (!match?.[1]) {
     throw new Error(`Could not find injected __BOSUN_DESKTOP_BRIDGE__ in DesktopWebHost index.html`);
@@ -539,12 +547,18 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
       // 2. Start Mobile WebLiveSession AND connect Rust Desktop Process #1 (arming a mid-pagination drop!)
       const mobileKeys = new MemoryDeviceKeyStore();
       await saveDeviceKeys(mobileKeys, mobileDevice);
+      const sentToMobile: Record<string, unknown>[] = [];
       mobileSession = new WebLiveSession({
         relayUrl: relayWsUrl,
         accountId: keys.account,
         keyStore: mobileKeys,
         localStore: new MemoryLocalStore(),
         allowInsecureLoopback: true,
+        openSocket: url => {
+          const socket = new WebSocket(url);
+          socket.addEventListener("message", ({ data }) => sentToMobile.push(JSON.parse(String(data))));
+          return socket;
+        },
       });
       await mobileSession.start();
 
@@ -593,6 +607,12 @@ describe("Cross-Language Real Relay E2E: Multi-Page Sync, Live Streaming, Bidire
       expect(wireTap.sentByServer.filter(m => m.t === "devs_end" && m.more === true).length).toBeGreaterThanOrEqual(2);
       expect(wireTap.sentByServer.filter(m => m.t === "grants_end" && m.more === true).length).toBeGreaterThanOrEqual(1);
       expect(wireTap.sentByServer.filter(m => m.t === "discs_end" && m.more === true).length).toBeGreaterThanOrEqual(1);
+
+      // Frames are ephemeral: the relay never sends them to a subscriber that is still catching up, and a synced
+      // timeline alone does not prove catch-up is over. `meta_live` marks the point from which frames are forwarded.
+      const isLive = (sent: Record<string, unknown>[]) =>
+        sent.some(m => m.t === "meta_live" && m.thread === targetThreadId);
+      await waitFor(() => isLive(wireTap.sentByServer) && isLive(sentToMobile));
 
       // 3. LIVE STREAMING (`frm`): out-of-order idx + replay duplicate + reasoning -> clean final `rec` handoff!
       const now = Date.now();

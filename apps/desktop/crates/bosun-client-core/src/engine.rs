@@ -7,13 +7,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bosun_crypto::{
-    account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash, random_bytes,
-    recovery_code_of, sha256,
+    BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
+    blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
+    sha256,
 };
+use bosun_protocol::ArtifactKind;
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
-    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
+    OpenedRecord, PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
     WorkspaceMode, build_genesis_entry, build_grant, build_key_entry, build_meta,
     committed_account_key, compare_read_position, create_device, device_from_secrets,
     empty_meta_cursor, entry_hash, equal_meta_cursor, export_device, extend_meta_cursor,
@@ -28,13 +30,20 @@ use thiserror::Error;
 use tokio::sync::{broadcast, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account_http::{
-    AccountHttpClient, AccountHttpError, default_service_endpoints, normalize_service_endpoints,
+    AccountHttpClient, AccountHttpError, AccountSession, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
+    BlobDownloadError, OAuthProvider, default_service_endpoints, download_presigned_blob,
+    normalize_service_endpoints, oauth_state_from_poll_secret,
 };
 use crate::artifact_host::{
-    ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
+    ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
+    clear_cache_dir, open_in_system_browser, validate_browser_url, write_cache_file,
+};
+use crate::live_records::{
+    ActiveArtifact, ArtifactRecord, MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_SITE_ARCHIVE_BYTES,
+    parse_artifact_record, validate_blob_download_url,
 };
 use crate::credentials::{
     CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
@@ -43,6 +52,7 @@ use crate::credentials::{
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
+use crate::live_records::parse_secret_request;
 use crate::local_store::{
     FrameAcceptStatus as StoreFrameAcceptStatus, LocalStore, LocalStoreError, LogPosition,
     ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
@@ -55,20 +65,24 @@ use crate::power;
 #[cfg(unix)]
 use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
 use crate::relay::{
-    BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
-    RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
+    BLOB_EXCHANGE_ID_PREFIX, BackoffSchedule, RelayClient, RelayClientConfig, RelayError,
+    RelayEvent, RelayHandle, RelayOutbound, RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
     open_signed_command, provision_staged_first_device_ws, recover_joined_device_ws,
     verify_device_on_relay_ws,
 };
+use crate::secret_answer::seal_secret_answer;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
-    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretRequestStatus,
-    SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
-    ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
-    WakeJobView, visible_runtimes,
+    QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
+    SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
+    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
+
+mod ended_threads;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -88,6 +102,12 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
+    #[error("Command rejected by daemon: {code}")]
+    ThreadMoved { code: String, to: String },
+    /// The command may have run, so callers must not present it as failed or send it again on their own.
+    #[error("机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。")]
+    DeliveryUnknown,
     #[error("Local store is already bound to account '{existing}', cannot open for '{requested}'")]
     AccountMismatch { existing: String, requested: String },
     #[error("Local profile is already bound to device '{existing}', cannot open with device '{requested}'")]
@@ -104,6 +124,21 @@ pub enum EngineError {
     Relay(#[from] RelayError),
     #[error("Account HTTP error: {0}")]
     AccountHttp(#[from] AccountHttpError),
+    /// Browser OAuth sign-in could not start or finish. `code` is machine-readable: the account
+    /// service's own code where it sent one (`oauth_failed`, `account_disabled`, `expired`, ...),
+    /// otherwise one of `no_pending`, `cancelled`, `invalid_provider`, `provider_unavailable`.
+    #[error("OAuth sign-in failed ({code}): {message}")]
+    OAuthSignIn { code: String, message: String },
+    /// An attachment could not be encrypted and stored. `code` is machine-readable:
+    /// `missing_bytes`, `too_large`, `too_many`, `storage_unavailable`, `quota`, `offline`,
+    /// `rejected`, `timeout` or `transfer`.
+    #[error("Attachment upload failed ({code}): {message}")]
+    AttachmentUpload { code: String, message: String },
+    /// An artifact's content could not be fetched and verified. `code` is machine-readable:
+    /// `not_found`, `not_synced`, `unsupported`, `too_large`, `offline`, `storage_unavailable`,
+    /// `integrity`, `timeout` or `transfer`.
+    #[error("Artifact unavailable ({code}): {message}")]
+    ArtifactLoad { code: String, message: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -127,6 +162,22 @@ pub struct CreateThreadRequest {
     /// The main chat of the project that the thread belongs to.
     #[serde(default)]
     pub home: Option<String>,
+    /// Set when the thread carries on one from another machine.
+    #[serde(default)]
+    pub successor: Option<SuccessorRequest>,
+}
+
+/// What a new thread needs to carry on one from another machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuccessorRequest {
+    /// Chosen before the old machine was asked, because it has to name the new thread.
+    pub nonce: String,
+    /// `{thread, history, package?}`, sent as it is.
+    pub continues: Value,
+    /// The project context for a main chat.
+    #[serde(default)]
+    pub context: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -188,11 +239,17 @@ pub enum ClientAction {
     SteerMessage {
         thread_id: String,
         text: String,
+        attachments: Vec<PendingAttachment>,
     },
     QueueMessage {
         thread_id: String,
         text: String,
         attachments: Vec<PendingAttachment>,
+    },
+    EditQueued {
+        thread_id: String,
+        queued_id: String,
+        text: String,
     },
     RemoveQueued {
         thread_id: String,
@@ -207,10 +264,32 @@ pub enum ClientAction {
         thread_id: String,
         context: Value,
     },
+    /// Looks at, registers or clones a directory on a machine.
+    Directory {
+        machine_id: String,
+        action: DirectoryAction,
+    },
+    /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
+    MoveThread {
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        thread_id: String,
+        title: String,
+    },
+    /// Names the thread that carries this one on.
+    SetThreadMovedTo {
+        thread_id: String,
+        to: String,
+    },
     DecideApproval {
         thread_id: String,
         request_id: String,
         decision: ApprovalDecision,
+        /// Optional reason typed while declining; sent inside the signed `approve` command.
+        feedback: Option<String>,
     },
     /// Batch approval: signs and dispatches one independent decision per `(request_id, decision)`.
     DecideApprovalsBatch {
@@ -220,8 +299,7 @@ pub enum ClientAction {
     AnswerQuestion {
         thread_id: String,
         request_id: String,
-        selected: Vec<String>,
-        freeform: Option<String>,
+        reply: QuestionReply,
     },
     DecidePlan {
         thread_id: String,
@@ -250,6 +328,19 @@ pub enum ClientAction {
         thread_id: String,
         request_id: String,
         value: Zeroizing<String>,
+        /// How the machine should hand the value to the runtime. `None` picks the least exposing
+        /// delivery the request offers (`use`, then `runtime_login`, then `file`).
+        delivery: Option<SecretDelivery>,
+    },
+    /// Tells the machine the user will not provide the requested secret (`secret_decline`).
+    DeclineSecret {
+        thread_id: String,
+        request_id: String,
+    },
+    /// Sets how long a machine keeps finished worktrees (`workspace_cleanup_settings`).
+    SetWorkspaceCleanup {
+        machine_id: String,
+        after: String,
     },
     ReplySubtask {
         thread_id: String,
@@ -260,6 +351,14 @@ pub enum ClientAction {
         thread_id: String,
         subtask_id: String,
     },
+    /// Accepts or declines a task another machine sent (`task_decide`). With `remember` the target treats every
+    /// later task of that machine the same way.
+    DecideIncomingTask {
+        thread_id: String,
+        request_id: String,
+        accept: bool,
+        remember: bool,
+    },
     RetrySubtask {
         thread_id: String,
         subtask_id: String,
@@ -269,6 +368,11 @@ pub enum ClientAction {
         artifact_id: String,
         /// When `true`, launches the OS system browser at the loopback `shell_url`.
         open_browser: bool,
+    },
+    /// Fetches, verifies and returns an artifact's content for an inline preview.
+    LoadArtifactPreview {
+        thread_id: String,
+        artifact_id: String,
     },
     SetRuntimeEnabled {
         machine_id: String,
@@ -321,6 +425,22 @@ pub enum ClientAction {
         email: String,
         otp: String,
     },
+    /// Reads which sign-in methods the account service at `service_url` offers.
+    FetchAuthProviders {
+        service_url: String,
+    },
+    /// Starts a GitHub / Google sign-in in the system browser. The poll secret is generated and kept
+    /// inside the engine; any previous attempt is dropped.
+    StartOAuthSignIn {
+        service_url: String,
+        provider: String,
+    },
+    /// Asks the account service once whether the pending browser sign-in has finished.
+    PollOAuthSignIn,
+    /// Opens the browser again on the pending attempt's start URL.
+    ReopenOAuthSignIn,
+    /// Drops the pending attempt (idempotent).
+    CancelOAuthSignIn,
     RecoverAccountWithCode {
         service_url: String,
         account_id: String,
@@ -355,12 +475,14 @@ impl std::fmt::Debug for ClientAction {
             Self::SubmitSecret {
                 thread_id,
                 request_id,
+                delivery,
                 ..
             } => f
                 .debug_struct("SubmitSecret")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .field("value", &"<redacted>")
+                .field("delivery", delivery)
                 .finish(),
             Self::SelectThread { thread_id } => f
                 .debug_struct("SelectThread")
@@ -393,7 +515,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("text_len", &text.len())
                 .field("attachments", &attachments.len())
                 .finish(),
-            Self::SteerMessage { thread_id, text } => f
+            Self::SteerMessage { thread_id, text, .. } => f
                 .debug_struct("SteerMessage")
                 .field("thread_id", thread_id)
                 .field("text_len", &text.len())
@@ -408,6 +530,16 @@ impl std::fmt::Debug for ClientAction {
                 .field("text_len", &text.len())
                 .field("attachments", &attachments.len())
                 .finish(),
+            Self::EditQueued {
+                thread_id,
+                queued_id,
+                text,
+            } => f
+                .debug_struct("EditQueued")
+                .field("thread_id", thread_id)
+                .field("queued_id", queued_id)
+                .field("text_len", &text.len())
+                .finish(),
             Self::RemoveQueued {
                 thread_id,
                 queued_id,
@@ -421,19 +553,44 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .finish(),
             Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => f
+                .debug_struct("MoveThread")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .field("phase", phase)
+                .finish(),
+            Self::SetThreadTitle { thread_id, .. } => f
+                .debug_struct("SetThreadTitle")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::SetThreadMovedTo { thread_id, to } => f
+                .debug_struct("SetThreadMovedTo")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .finish(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
+                .finish(),
+            Self::Directory { machine_id, .. } => f
+                .debug_struct("Directory")
+                .field("machine_id", machine_id)
                 .finish(),
             Self::DecideApproval {
                 thread_id,
                 request_id,
                 decision,
+                feedback,
             } => f
                 .debug_struct("DecideApproval")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .field("decision", decision)
+                .field("feedback_len", &feedback.as_ref().map(String::len))
                 .finish(),
             Self::DecideApprovalsBatch {
                 thread_id,
@@ -484,6 +641,19 @@ impl std::fmt::Debug for ClientAction {
                 .field("effort", effort)
                 .field("fast", fast)
                 .finish(),
+            Self::DeclineSecret {
+                thread_id,
+                request_id,
+            } => f
+                .debug_struct("DeclineSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::SetWorkspaceCleanup { machine_id, after } => f
+                .debug_struct("SetWorkspaceCleanup")
+                .field("machine_id", machine_id)
+                .field("after", after)
+                .finish(),
             Self::ReplySubtask {
                 thread_id,
                 subtask_id,
@@ -500,6 +670,17 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("CancelSubtask")
                 .field("thread_id", thread_id)
                 .field("subtask_id", subtask_id)
+                .finish(),
+            Self::DecideIncomingTask {
+                request_id,
+                accept,
+                remember,
+                ..
+            } => f
+                .debug_struct("DecideIncomingTask")
+                .field("request_id", request_id)
+                .field("accept", accept)
+                .field("remember", remember)
                 .finish(),
             Self::RetrySubtask {
                 thread_id,
@@ -518,6 +699,14 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("artifact_id", artifact_id)
                 .field("open_browser", open_browser)
+                .finish(),
+            Self::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => f
+                .debug_struct("LoadArtifactPreview")
+                .field("thread_id", thread_id)
+                .field("artifact_id", artifact_id)
                 .finish(),
             Self::SetRuntimeEnabled {
                 machine_id,
@@ -583,6 +772,21 @@ impl std::fmt::Debug for ClientAction {
                 .field("email", email)
                 .field("otp", &"<redacted>")
                 .finish(),
+            Self::FetchAuthProviders { service_url } => f
+                .debug_struct("FetchAuthProviders")
+                .field("service_url", service_url)
+                .finish(),
+            Self::StartOAuthSignIn {
+                service_url,
+                provider,
+            } => f
+                .debug_struct("StartOAuthSignIn")
+                .field("service_url", service_url)
+                .field("provider", provider)
+                .finish(),
+            Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::ReopenOAuthSignIn => f.write_str("ReopenOAuthSignIn"),
+            Self::CancelOAuthSignIn => f.write_str("CancelOAuthSignIn"),
             Self::RecoverAccountWithCode {
                 service_url,
                 account_id,
@@ -648,14 +852,66 @@ pub enum LocalMachineReconcileOutcome {
     Skipped,
 }
 
+/// A machine names its folders by handles, so no path leaves this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryAction {
+    /// The home folder without a `folder`. With one, its `child` or its next page.
+    Browse {
+        folder: Option<String>,
+        child: Option<u32>,
+    },
+    Register {
+        folder: String,
+    },
+    RegisterDiscovered {
+        candidate: String,
+    },
+    Clone {
+        folder: String,
+        remote: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMovePhase {
+    Prepare,
+    Commit,
+    Cancel,
+}
+
+/// Packing and uploading a large workspace takes minutes.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Folder commands must reach the machine within a minute. This leaves room for a clock that is off.
+const DIRECTORY_COMMAND_TTL_MS: i64 = 30_000;
+const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The machine answers a clone when it is done, which takes minutes for a large repository.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// One page of folders, as the machine sent it.
+    Folders(Value),
+    ProjectRegistered { project_id: String },
+    /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
+    ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
+    /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
+    IncomingTaskDecided { remember_skipped: bool },
     ArtifactOpened(ArtifactSessionInfo),
+    /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
+    /// for `markdown` / `text`.
+    ArtifactPreview {
+        artifact_id: String,
+        version: u64,
+        html: Option<String>,
+        text: Option<String>,
+    },
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
     SignedIn {
@@ -676,6 +932,19 @@ pub enum ActionOutcome {
         expires_at_ms: u64,
         auto_completing: bool,
     },
+    /// Sign-in methods offered by an account service (`FetchAuthProviders`).
+    AuthProviders {
+        email: bool,
+        github: bool,
+        google: bool,
+    },
+    /// The browser was opened for an OAuth attempt that lapses at `expires_at_ms` (Unix ms).
+    OAuthStarted {
+        provider: OAuthProvider,
+        expires_at_ms: u64,
+    },
+    /// The user has not finished authorizing in the browser yet; poll again.
+    OAuthPending,
     LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
@@ -739,6 +1008,309 @@ const SETTING_SYNC_GRANT_CURSOR: &str = "sync.grant_cursor.v0";
 const SETTING_SYNC_DISCS: &str = "sync.discs.v0";
 const SETTING_SYNC_PENDING_META: &str = "sync.pending_meta.v0";
 const META_FUTURE_MS: u64 = 5 * 60 * 1_000;
+/// Upper bound of timeline items replayed per thread on cold start (`LocalStore::timeline`
+/// serves at most 200 rows per page, so restore pages through it).
+const RESTORE_TIMELINE_MAX_ROWS: usize = 10_000;
+/// How long the account relay may take to answer a `blob_put` reservation.
+const BLOB_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(10);
+/// `blob_commit` can copy the object server-side before it answers.
+const BLOB_COMMIT_TIMEOUT: Duration = Duration::from_secs(300);
+/// Same bound as the TypeScript `BlobTransfer`: more than this many open exchanges is a bug.
+const MAX_PENDING_BLOB_EXCHANGES: usize = 32;
+/// A message carries at most this many attachments (the daemon materializes each one).
+const MAX_ATTACHMENTS_PER_MESSAGE: usize = 16;
+
+fn attachment_error(code: &str, message: impl Into<String>) -> EngineError {
+    EngineError::AttachmentUpload {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn artifact_error(code: &str, message: impl Into<String>) -> EngineError {
+    EngineError::ArtifactLoad {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Why one request/reply exchange with the relay's blob storage produced no usable answer. The
+/// caller decides how to present it: an upload and a download word the same failure differently.
+#[derive(Debug)]
+enum BlobExchangeError {
+    /// The local device was revoked from the account.
+    Revoked(String),
+    /// Not connected to the account relay (a local daemon socket has no object storage).
+    Offline,
+    /// The relay connection went away during the exchange.
+    Closed,
+    /// Too many exchanges are already waiting for an answer.
+    Busy,
+    Timeout,
+    /// The relay answered `rejected` with this code.
+    Rejected(String),
+    /// The relay answered with a frame this operation does not expect.
+    Unexpected,
+}
+
+impl BlobExchangeError {
+    fn into_attachment_error(self, op: &str) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => attachment_error(
+                "offline",
+                "attachments need a connection to the account relay",
+            ),
+            Self::Closed => attachment_error("offline", "the relay connection closed"),
+            Self::Busy => attachment_error("transfer", "too many uploads in progress"),
+            Self::Timeout => attachment_error("timeout", format!("no answer to {op}")),
+            Self::Rejected(code) => match code.as_str() {
+                "quota" => attachment_error("quota", "attachment storage for this account is full"),
+                "storage_unavailable" | "unsupported" | "disabled" => attachment_error(
+                    "storage_unavailable",
+                    "this server has no attachment storage",
+                ),
+                other => attachment_error("rejected", format!("{op} was refused ({other})")),
+            },
+            Self::Unexpected => attachment_error("rejected", format!("unexpected reply to {op}")),
+        }
+    }
+
+    fn into_artifact_error(self) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => artifact_error(
+                "offline",
+                "artifacts need a connection to the account relay",
+            ),
+            Self::Closed => artifact_error("offline", "the relay connection closed"),
+            Self::Busy => artifact_error("transfer", "too many transfers in progress"),
+            Self::Timeout => artifact_error("timeout", "the relay did not answer"),
+            Self::Rejected(code) => match code.as_str() {
+                "not_found" | "thread_deleted" => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                "storage_unavailable" | "unsupported" | "disabled" => artifact_error(
+                    "storage_unavailable",
+                    "this server has no artifact storage",
+                ),
+                other => artifact_error("transfer", format!("the download was refused ({other})")),
+            },
+            Self::Unexpected => artifact_error("transfer", "unexpected reply from the relay"),
+        }
+    }
+}
+
+/// Verified plaintext of one artifact version, kept in memory for previews.
+#[derive(Clone)]
+struct LoadedArtifact {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// A loopback preview session serving one verified Live artifact version.
+#[derive(Clone)]
+struct LiveArtifactSession {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    info: ArtifactSessionInfo,
+}
+
+/// Verified artifact contents kept in memory at once; the oldest is dropped first.
+const MAX_CACHED_ARTIFACTS: usize = 6;
+/// Memory the cached contents may take together. The newest entry always stays, so one large
+/// site archive is still served from memory when it is opened right after being previewed.
+const MAX_CACHED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+/// A change of the verified version during a download restarts it at most this many times.
+const MAX_ARTIFACT_LOAD_ATTEMPTS: usize = 3;
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A minimal page showing a `markdown` / `text` artifact as plain text. The content is escaped:
+/// nothing in it is ever interpreted as markup.
+fn text_artifact_page(title: &str, text: &str) -> Vec<u8> {
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>{}</title>\
+         <style>body{{margin:24px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;\
+         font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}}</style></head>\
+         <body><pre>{}</pre></body></html>\n",
+        escape_html_text(title),
+        escape_html_text(text),
+    )
+    .into_bytes()
+}
+
+/// Drops the cached content and preview sessions of one artifact (new version or deletion). The
+/// sessions are stopped by `ClientEngine::stop_retired_artifact_sessions`.
+fn forget_artifact_content(d: &mut EngineData, thread_id: &str, artifact_id: &str) {
+    d.live_artifact_content
+        .retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+    let mut kept = Vec::with_capacity(d.live_artifact_sessions.len());
+    for session in d.live_artifact_sessions.drain(..) {
+        if session.thread_id == thread_id && session.artifact == artifact_id {
+            d.retired_artifact_sessions.push(session.info.id);
+        } else {
+            kept.push(session);
+        }
+    }
+    d.live_artifact_sessions = kept;
+}
+
+/// Latest verified metadata of a Live artifact, or why there is nothing to load.
+fn verified_artifact_in(
+    d: &EngineData,
+    thread_id: &str,
+    artifact_id: &str,
+) -> Result<ActiveArtifact, EngineError> {
+    if let Some(meta) = d
+        .verified_artifacts
+        .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+    {
+        return Ok(meta.clone());
+    }
+    let deleted = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id: aid, deleted: true, .. }
+                    if aid == artifact_id
+            )
+        })
+    });
+    Err(if deleted {
+        artifact_error("not_found", "the artifact was deleted")
+    } else {
+        artifact_error(
+            "not_synced",
+            "this client has no verified record of the artifact yet",
+        )
+    })
+}
+
+/// Forgets every Live artifact (sign-out, leaving Live mode); open sessions are retired.
+fn clear_live_artifacts(d: &mut EngineData) {
+    d.verified_artifacts.clear();
+    d.live_artifact_content.clear();
+    let retired = d.live_artifact_sessions.drain(..).map(|s| s.info.id);
+    d.retired_artifact_sessions.extend(retired);
+}
+
+/// Whether a validated `artifact` record may replace what its card shows. Versions only move
+/// forward: an older record, or an active record at the version that was already deleted, does
+/// not (the same rule as the web client).
+fn artifact_record_applies(d: &EngineData, thread_id: &str, record: &ArtifactRecord) -> bool {
+    let incoming_active = matches!(record, ArtifactRecord::Active(_));
+    let superseded = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id, version: shown, deleted, .. }
+                    if artifact_id == record.artifact()
+                        && (record.version() < *shown
+                            || (record.version() == *shown && *deleted && incoming_active))
+            )
+        })
+    });
+    !superseded
+}
+
+/// An `artifact` record the projection refuses: invalid, or behind what its card shows. Such a
+/// record must not replace the stored record of its item either, or the next cold start would
+/// replay it in place of the one the card was built from.
+fn is_refused_artifact_record(d: &EngineData, thread_id: &str, body: &Value) -> bool {
+    body.get("kind").and_then(Value::as_str) == Some("artifact")
+        && parse_artifact_record(body)
+            .is_none_or(|record| !artifact_record_applies(d, thread_id, &record))
+}
+
+/// Projects one validated `artifact` record onto its card.
+fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRecord) {
+    if !artifact_record_applies(d, thread_id, &record) {
+        return;
+    }
+    let artifact_id = record.artifact().to_owned();
+    let version = record.version();
+    let key = (thread_id.to_owned(), artifact_id.clone());
+    let Some(detail) = d.thread_details.get_mut(thread_id) else {
+        return;
+    };
+    let slot = detail.timeline.iter().position(|it| {
+        matches!(it, TimelineItemView::ArtifactCard { artifact_id: aid, .. } if aid == &artifact_id)
+    });
+    let kept_preview_url = match slot.map(|i| &detail.timeline[i]) {
+        Some(TimelineItemView::ArtifactCard { preview_url, .. }) => preview_url.clone(),
+        _ => None,
+    };
+    // The same record delivered again (reconnect, replay) keeps what was already loaded.
+    let unchanged = match &record {
+        ArtifactRecord::Active(active) => d.verified_artifacts.get(&key) == Some(active),
+        ArtifactRecord::Deleted { .. } => false,
+    };
+    let view = match &record {
+        ArtifactRecord::Active(active) => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: active.title.clone(),
+            artifact_kind: active.kind,
+            entry: active.entry.clone(),
+            byte_len: active.bytes,
+            preview_url: kept_preview_url.filter(|_| unchanged),
+            version,
+            deleted: false,
+            ts_ms: active.updated_at,
+        },
+        ArtifactRecord::Deleted {
+            title,
+            kind,
+            updated_at,
+            ..
+        } => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: title.clone(),
+            artifact_kind: *kind,
+            entry: None,
+            byte_len: 0,
+            preview_url: None,
+            version,
+            deleted: true,
+            ts_ms: *updated_at,
+        },
+    };
+    match slot.or_else(|| detail.timeline.iter().position(|it| it.id() == artifact_id)) {
+        Some(index) => detail.timeline[index] = view,
+        None => detail.timeline.push(view),
+    }
+    if unchanged {
+        return;
+    }
+    match record {
+        ArtifactRecord::Active(active) => {
+            d.verified_artifacts.insert(key, active);
+        }
+        ArtifactRecord::Deleted { .. } => {
+            d.verified_artifacts.remove(&key);
+        }
+    }
+    forget_artifact_content(d, thread_id, &artifact_id);
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -768,25 +1340,81 @@ struct StagedFirstDeviceJournal {
 #[derive(Debug, Default, Clone)]
 struct StreamItemBuffer {
     item_id: String,
-    chunks: BTreeMap<u64, String>,
+    /// Complete text through delta `next - 1`, from delta 0 or from a `delta_snapshot`.
+    text: String,
+    next: u64,
+    /// Text the item already showed when this buffer started, or a longer durable prefix. It is used until `text`
+    /// reaches further.
+    base: String,
+    /// Deltas past a missing one. They are shown after a "…" until the gap closes.
+    ahead: BTreeMap<u64, String>,
+    /// Text of deltas without an index.
     fallback: String,
     started_at: i64,
 }
 
 impl StreamItemBuffer {
+    fn new(item_id: &str, started_at: i64, base: String) -> Self {
+        Self {
+            item_id: item_id.to_owned(),
+            started_at,
+            base,
+            ..Default::default()
+        }
+    }
+
     fn push(&mut self, idx: Option<u64>, piece: &str) {
         match idx {
-            Some(i) => {
-                self.chunks.entry(i).or_insert_with(|| piece.to_owned());
+            Some(i) if i >= self.next => {
+                self.ahead.entry(i).or_insert_with(|| piece.to_owned());
+                self.close_gap();
             }
+            Some(_) => {}
             None => self.fallback.push_str(piece),
         }
     }
 
+    /// Replaces the text with a complete prefix, unless ours already reaches further.
+    fn push_snapshot(&mut self, through: u64, text: &str) {
+        let Some(next) = through.checked_add(1).filter(|next| *next > self.next) else {
+            return;
+        };
+        self.text = text.to_owned();
+        self.next = next;
+        self.ahead.retain(|idx, _| *idx >= next);
+        self.close_gap();
+    }
+
+    fn close_gap(&mut self) {
+        while let Some(piece) = self.ahead.remove(&self.next) {
+            self.text.push_str(&piece);
+            self.next += 1;
+        }
+    }
+
+    /// A durable record carries text up to some delta, without saying which one. Deltas received before it are
+    /// treated as part of it, so nothing is shown twice.
+    fn push_durable(&mut self, text: &str) {
+        if text.len() > self.text.len() && text.len() > self.base.len() {
+            self.base = text.to_owned();
+            self.ahead.clear();
+        }
+    }
+
+    /// A device that joins mid-reply keeps following it. The "…" marks text it has not received yet.
     fn assembled(&self) -> String {
-        let mut out = String::new();
-        for chunk in self.chunks.values() {
-            out.push_str(chunk);
+        let mut out = if self.text.len() >= self.base.len() {
+            self.text.clone()
+        } else {
+            self.base.clone()
+        };
+        let mut next = self.next;
+        for (idx, piece) in &self.ahead {
+            if *idx != next {
+                out.push('…');
+            }
+            out.push_str(piece);
+            next = idx.saturating_add(1);
         }
         out.push_str(&self.fallback);
         out
@@ -816,7 +1444,36 @@ struct PendingMetaUpdate {
     in_flight_digest: Option<String>,
 }
 
+/// Metadata that cannot be applied yet: its key or author is not known here, or its clock is ahead of ours.
+#[derive(Debug, Clone)]
+struct DeferredMeta {
+    envelope: Value,
+    digest: String,
+    /// Earliest time to try again. `None` waits for a new key or device entry.
+    retry_at: Option<u64>,
+}
+
+struct PendingCommand {
+    waiter: oneshot::Sender<Result<Value, CommandFailure>>,
+    /// The signed envelope of a command in the outbox, once handed to the relay. It is sent again under the
+    /// same id after a reconnect, and the relay drops the copy it already has.
+    resend: Option<Value>,
+    created: std::time::Instant,
+}
+
+enum CommandFailure {
+    Rejected(String),
+    Moved { code: String, to: String },
+    Unknown,
+}
+
 enum OutboundSyncAction {
+    SendRaw {
+        raw: Value,
+    },
+    ResendCommand {
+        envelope: Value,
+    },
     RequestDevs {
         account: String,
         after: u64,
@@ -857,11 +1514,143 @@ struct ActivePairingJoin {
     handle: JoinHandle<()>,
 }
 
+/// The single in-progress browser OAuth sign-in. `poll_secret` never leaves the engine except in
+/// the body of `POST /v0/auth/oauth/poll`; only the `state` derived from it is put in `start_url`.
+struct PendingOAuthSignIn {
+    attempt_id: u64,
+    provider: OAuthProvider,
+    http_origin: String,
+    ws_url: String,
+    start_url: String,
+    poll_secret: Zeroizing<String>,
+    expires_at_ms: u64,
+    /// A poll (or the sign-in completion that follows a successful one) is running for this attempt.
+    poll_in_flight: bool,
+}
+
+impl std::fmt::Debug for PendingOAuthSignIn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // `start_url` carries the state; it is not a secret but there is no reason to log it either.
+        f.debug_struct("PendingOAuthSignIn")
+            .field("attempt_id", &self.attempt_id)
+            .field("provider", &self.provider)
+            .field("http_origin", &self.http_origin)
+            .field("expires_at_ms", &self.expires_at_ms)
+            .field("poll_in_flight", &self.poll_in_flight)
+            .field("poll_secret", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+static NEXT_OAUTH_ATTEMPT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Launches a URL in the user's browser; replaceable so tests and headless hosts never spawn one.
+type BrowserOpener = Arc<dyn Fn(&str) -> Result<(), ArtifactHostError> + Send + Sync>;
+
+/// Marks an OAuth attempt's poll as finished when the polling future ends or is dropped: releases
+/// the in-flight flag, or removes the attempt once it reached a final answer.
+struct OAuthPollGuard {
+    inner: Arc<EngineInner>,
+    attempt_id: u64,
+    clear_on_drop: bool,
+}
+
+impl Drop for OAuthPollGuard {
+    fn drop(&mut self) {
+        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if guard
+            .pending_oauth
+            .as_ref()
+            .is_some_and(|p| p.attempt_id == self.attempt_id)
+        {
+            if self.clear_on_drop {
+                guard.pending_oauth = None;
+            } else if let Some(pending) = guard.pending_oauth.as_mut() {
+                pending.poll_in_flight = false;
+            }
+        }
+    }
+}
+
+fn oauth_error(code: &str, message: impl Into<String>) -> EngineError {
+    EngineError::OAuthSignIn {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn oauth_no_pending_error() -> EngineError {
+    oauth_error("no_pending", "no OAuth sign-in is in progress")
+}
+
+fn oauth_expired_error() -> EngineError {
+    oauth_error(
+        "expired",
+        "the login request expired; start the sign-in again",
+    )
+}
+
+fn oauth_cancelled_error() -> EngineError {
+    oauth_error("cancelled", "the OAuth sign-in was cancelled")
+}
+
+/// Whether a failed poll says nothing about the attempt itself (network blip, throttling, gateway
+/// error): the server keeps its entry in all of these, so the attempt stays alive.
+fn oauth_poll_error_is_transient(err: &AccountHttpError) -> bool {
+    match err {
+        AccountHttpError::Transport(_) => true,
+        AccountHttpError::HttpStatus { status, .. } => *status == 429 || *status >= 500,
+        _ => false,
+    }
+}
+
+/// Maps a final (non-transient) poll failure to an `EngineError`, keeping the server's error code.
+fn oauth_poll_failure(err: AccountHttpError) -> EngineError {
+    let AccountHttpError::HttpStatus { status, message } = &err else {
+        return EngineError::AccountHttp(err);
+    };
+    let server_code = serde_json::from_str::<Value>(message)
+        .ok()
+        .and_then(|body| body.get("error").and_then(Value::as_str).map(str::to_owned))
+        .filter(|code| {
+            (1..=64).contains(&code.len())
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        });
+    match (*status, server_code.as_deref()) {
+        (410, _) | (_, Some("expired")) => oauth_expired_error(),
+        (_, Some("oauth_failed")) => oauth_error(
+            "oauth_failed",
+            "authorization was cancelled or could not be completed in the browser",
+        ),
+        (_, Some("account_disabled")) => {
+            oauth_error("account_disabled", "this account has been disabled")
+        }
+        (status, Some(code)) => oauth_error(
+            code,
+            format!("the account service rejected the sign-in (HTTP {status})"),
+        ),
+        (status, None) => oauth_error(
+            "oauth_failed",
+            format!("the account service rejected the sign-in (HTTP {status})"),
+        ),
+    }
+}
+
 struct EngineData {
     mode: EngineMode,
     state: AppState,
     thread_details: HashMap<String, ThreadDetailView>,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
+    /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
+    verified_artifacts: HashMap<(String, String), ActiveArtifact>,
+    /// Downloaded and verified artifact plaintext, oldest first (at most `MAX_CACHED_ARTIFACTS`).
+    live_artifact_content: Vec<LoadedArtifact>,
+    /// Loopback sessions serving the current version of Live artifacts, oldest first.
+    live_artifact_sessions: Vec<LiveArtifactSession>,
+    /// Sessions whose artifact was replaced or deleted and that still have to be stopped.
+    retired_artifact_sessions: Vec<u32>,
     /// Local device identity used for Ed25519 signing (approval receipts, relay auth, commands).
     identity: DeviceIdentity,
     /// Verified append-only Bosun device list for the active account (§11.2).
@@ -931,10 +1720,25 @@ struct EngineData {
     /// Latest verified `"thread"` header state per thread (writer, runtime, runtimeEpoch, imported).
     /// Cross-runtime switches (`thread_runtime_switch`) require a verified header and its exact epoch.
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
+    /// Wire identifiers of verified `secret_request` records keyed by `(thread_id, request_id)`.
+    secret_wire: HashMap<(String, String), SecretWire>,
+    /// Metadata envelopes waiting for a key, a device entry or the clock, per thread.
+    deferred_meta: HashMap<String, Vec<DeferredMeta>>,
+    /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
+    record_titles: HashMap<String, String>,
+    /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
+    spawned_texts: HashMap<(String, String), String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
-    pending_cmd_acks: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    pending_cmd_acks: HashMap<String, PendingCommand>,
+    /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
+    pending_blob_exchanges: HashMap<String, oneshot::Sender<Value>>,
+    /// The relay's `welcome` said this account binds stored blobs to their thread.
+    relay_thread_delete: bool,
+    ended: ended_threads::EndedThreads,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    /// The single in-progress browser OAuth sign-in, if any.
+    pending_oauth: Option<PendingOAuthSignIn>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
@@ -971,6 +1775,40 @@ struct EngineData {
     active_stream_tasks: HashMap<String, JoinHandle<()>>,
 }
 
+/// Wire identifiers of a verified `secret_request` record: an answer must repeat the daemon's
+/// request id and binding, and may only name a delivery the request offered.
+#[derive(Debug, Clone)]
+struct SecretWire {
+    item_id: String,
+    bind: String,
+    /// The request declares a consumer, so `use` delivery is offered.
+    offers_use: bool,
+    /// The request declares a runtime login, so `runtime_login` delivery is offered.
+    offers_login: bool,
+}
+
+impl SecretWire {
+    fn offers(&self, delivery: SecretDelivery) -> bool {
+        match delivery {
+            SecretDelivery::Use => self.offers_use,
+            SecretDelivery::RuntimeLogin => self.offers_login,
+            SecretDelivery::File => true,
+        }
+    }
+
+    /// The least exposing delivery this request offers: `use` keeps the value inside the daemon,
+    /// `runtime_login` hands it to the runtime once, `file` leaves it readable on disk.
+    fn least_exposing_delivery(&self) -> SecretDelivery {
+        if self.offers_use {
+            SecretDelivery::Use
+        } else if self.offers_login {
+            SecretDelivery::RuntimeLogin
+        } else {
+            SecretDelivery::File
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct VerifiedThreadHeader {
     writer_id: String,
@@ -984,6 +1822,8 @@ struct EngineInner {
     store: Mutex<Option<LocalStore>>,
     credentials: Arc<dyn CredentialStore>,
     artifact_host: ArtifactHost,
+    /// Browser launcher used for OAuth sign-in (`open_in_system_browser` unless overridden).
+    oauth_browser_opener: Mutex<BrowserOpener>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
 }
@@ -1011,6 +1851,10 @@ impl ClientEngine {
                 state: world.state,
                 thread_details: world.thread_details,
                 artifact_blobs: world.artifact_blobs,
+                verified_artifacts: HashMap::new(),
+                live_artifact_content: Vec::new(),
+                live_artifact_sessions: Vec::new(),
+                retired_artifact_sessions: Vec::new(),
                 identity,
                 device_list: None,
                 keyring: None,
@@ -1045,8 +1889,16 @@ impl ClientEngine {
                 machine_sign_pks: HashMap::new(),
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
+                secret_wire: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
+                deferred_meta: HashMap::new(),
+                record_titles: HashMap::new(),
+                spawned_texts: HashMap::new(),
+                pending_blob_exchanges: HashMap::new(),
+                relay_thread_delete: false,
+                ended: Default::default(),
                 pending_account_session: None,
+                pending_oauth: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
                 seen_join_announcements: HashSet::new(),
@@ -1071,6 +1923,7 @@ impl ClientEngine {
             store: Mutex::new(None),
             credentials: Arc::new(MemoryCredentialStore::new()),
             artifact_host: ArtifactHost::new(),
+            oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
             tx,
             watch_tx,
         };
@@ -1334,6 +2187,7 @@ impl ClientEngine {
             selected_thread_id: None,
             active_thread: None,
             subtasks: vec![],
+            incoming_tasks: vec![],
             wake_jobs: vec![],
             usage: UsageSnapshotView {
                 window_label: "Last 14 days".into(),
@@ -1355,6 +2209,8 @@ impl ClientEngine {
                 default_permission_mode: PermissionMode::AutoEdit,
             },
             pending_device_joins: vec![],
+            removed_machine_ids: Vec::new(),
+            deleted_thread_ids: Vec::new(),
             toasts: vec![],
         };
 
@@ -1369,6 +2225,10 @@ impl ClientEngine {
             state,
             thread_details: HashMap::new(),
             artifact_blobs: HashMap::new(),
+            verified_artifacts: HashMap::new(),
+            live_artifact_content: Vec::new(),
+            live_artifact_sessions: Vec::new(),
+            retired_artifact_sessions: Vec::new(),
             identity,
             device_list: initial_device_list,
             keyring: initial_keyring,
@@ -1403,8 +2263,16 @@ impl ClientEngine {
             machine_sign_pks: HashMap::new(),
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
+            secret_wire: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
+            deferred_meta: HashMap::new(),
+            record_titles: HashMap::new(),
+            spawned_texts: HashMap::new(),
+            pending_blob_exchanges: HashMap::new(),
+            relay_thread_delete: false,
+            ended: Default::default(),
             pending_account_session: None,
+            pending_oauth: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
             seen_join_announcements: HashSet::new(),
@@ -1446,6 +2314,7 @@ impl ClientEngine {
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
                 artifact_host: ArtifactHost::new(),
+            oauth_browser_opener: Mutex::new(Arc::new(open_in_system_browser) as BrowserOpener),
                 tx,
                 watch_tx,
             }),
@@ -1612,6 +2481,586 @@ impl ClientEngine {
             }
             Ok(())
         });
+    }
+
+    /// Finishes a sign-in once the account service has issued an HTTP session: looks the account
+    /// up, stages / resumes first-device enrollment, re-joins through local keys or recovery sync,
+    /// or reports that another device has to approve this one. Shared by every sign-in method.
+    async fn complete_account_sign_in(
+        &self,
+        client: &AccountHttpClient,
+        session: AccountSession,
+        http_origin: String,
+        ws_url: String,
+    ) -> Result<ActionOutcome, EngineError> {
+        let profile = client.get_account(&session.session_cookie).await?;
+        let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+        let login_identity = session.email.trim().to_ascii_lowercase();
+
+        // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
+        let mut staged_journal: Option<StagedFirstDeviceJournal> =
+            match self
+                .inner
+                .credentials
+                .get_bytes(&CredentialKey::FirstDeviceEnrollment)?
+            {
+                Some(raw_bytes) => {
+                    let parsed = serde_json::from_slice::<StagedFirstDeviceJournal>(&raw_bytes)
+                        .ok()
+                        .filter(|j| {
+                            j.v == 1
+                                && j.relay_url == ws_url
+                                && j.login_identity == login_identity
+                        });
+                    parsed
+                }
+                None => None,
+            };
+
+        // If another device won the race with a different accountId, discard our unbound stale stage.
+        if let (Some(existing), Some(stage)) = (&profile, &staged_journal)
+            && existing.account_id != stage.account_id
+        {
+            let _ = self
+                .inner
+                .credentials
+                .delete(&CredentialKey::FirstDeviceEnrollment);
+            staged_journal = None;
+        }
+
+        let resume_matching_stage = staged_journal.as_ref().is_some_and(|stage| {
+            profile.is_none()
+                || profile
+                    .as_ref()
+                    .is_some_and(|existing| existing.account_id == stage.account_id)
+        });
+
+        let mut used_first_device_stage = false;
+        let (account_id, device, verified_entries) = if resume_matching_stage || profile.is_none() {
+            used_first_device_stage = true;
+            let mut stage = if let Some(existing_stage) = staged_journal {
+                // Ensure durable recovery-sync code still exists before resuming.
+                let has_recovery = load_recovery_sync(
+                    self.inner.credentials.as_ref(),
+                    &existing_stage.account_id,
+                )?
+                .is_some();
+                if !has_recovery {
+                    let _ = client.sign_out(&session.session_cookie).await;
+                    return Err(EngineError::Credential(CredentialError::Unreadable));
+                }
+                existing_stage
+            } else {
+                // Brand-new fresh account: build & persist BOTH recovery-sync and resumable
+                // first-device stage in protected credentials BEFORE any remote mutation.
+                let mut entropy = random_bytes::<16>();
+                let recovery_code = Zeroizing::new(
+                    recovery_code_of(&entropy, None)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                );
+                let keys = account_from_entropy(&entropy, None)
+                    .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                entropy.fill(0);
+
+                let device = create_device(DeviceRole::Client);
+                let req = join_request(&device, &keys.account);
+                let genesis = build_genesis_entry(&keys, &req, now_ms)
+                    .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let mut secret = random_bytes::<32>();
+                let committed = committed_account_key(&keys.account, "k1", secret)
+                    .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                secret.fill(0);
+                let mut staged_list =
+                    DeviceList::verify(&keys.account, std::slice::from_ref(&genesis), None)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let commit_entry = build_key_entry(
+                    &staged_list,
+                    &device.device,
+                    &device.sign_seed,
+                    "k1",
+                    &committed.commit,
+                    now_ms,
+                )
+                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                staged_list
+                    .append(&commit_entry)
+                    .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let local_grant = build_grant(
+                    &committed,
+                    &device.device,
+                    &device.box_public,
+                    &device,
+                    &staged_list,
+                )
+                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                let rbox = staged_list.account_rbox().ok_or_else(|| {
+                    EngineError::InvalidInput("Missing account rbox in genesis".into())
+                })?;
+                let escrow_grant = build_grant(
+                    &committed,
+                    &keys.account,
+                    &rbox,
+                    &device,
+                    &staged_list,
+                )
+                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+                let next_stage = StagedFirstDeviceJournal {
+                    v: 1,
+                    relay_url: ws_url.clone(),
+                    login_identity: login_identity.clone(),
+                    account_id: keys.account.clone(),
+                    bound: false,
+                    genesis,
+                    device: export_device(&device),
+                    commit_entry,
+                    local_grant,
+                    escrow_grant,
+                };
+                let stage_bytes = Zeroizing::new(
+                    serde_json::to_vec(&next_stage)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                );
+
+                // Fail closed BEFORE POST /v0/accounts if protected credential storage fails!
+                if let Err(err) = save_recovery_sync(
+                    self.inner.credentials.as_ref(),
+                    &keys.account,
+                    recovery_code.as_str(),
+                ) {
+                    let _ = client.sign_out(&session.session_cookie).await;
+                    return Err(EngineError::Credential(err));
+                }
+                if let Err(err) = self
+                    .inner
+                    .credentials
+                    .set_bytes(&CredentialKey::FirstDeviceEnrollment, &stage_bytes)
+                {
+                    clear_recovery_sync(self.inner.credentials.as_ref(), &keys.account);
+                    let _ = client.sign_out(&session.session_cookie).await;
+                    return Err(EngineError::Credential(err));
+                }
+                next_stage
+            };
+
+            let device = import_device(&stage.device)
+                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+
+            if !stage.bound && profile.is_none() {
+                let bound_account_id = client
+                    .bind_first_device(&session.session_cookie, &stage.genesis)
+                    .await?;
+                if bound_account_id != stage.account_id {
+                    return Err(EngineError::InvalidInput(
+                        "Account service returned unexpected account ID".into(),
+                    ));
+                }
+                stage.bound = true;
+                let updated_bytes = Zeroizing::new(
+                    serde_json::to_vec(&stage)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                );
+                let _ = self
+                    .inner
+                    .credentials
+                    .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
+            } else if !stage.bound && profile.is_some() {
+                stage.bound = true;
+                let updated_bytes = Zeroizing::new(
+                    serde_json::to_vec(&stage)
+                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
+                );
+                let _ = self
+                    .inner
+                    .credentials
+                    .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
+            }
+
+            let entries = provision_staged_first_device_ws(
+                &ws_url,
+                &stage.account_id,
+                &device,
+                &stage.genesis,
+                &stage.commit_entry,
+                &stage.local_grant,
+                &stage.escrow_grant,
+                now_ms,
+            )
+            .await?;
+            (stage.account_id, device, entries)
+        } else {
+            let existing = profile.expect("profile is Some in else branch");
+            // 1. Reuse already-enrolled active device keys on this Mac if valid for this account.
+            let existing_stored_device = {
+                let s = self
+                    .inner
+                    .credentials
+                    .get_bytes(&CredentialKey::DeviceSigning)
+                    .ok()
+                    .flatten();
+                let b = self
+                    .inner
+                    .credentials
+                    .get_bytes(&CredentialKey::DeviceEncryption)
+                    .ok()
+                    .flatten();
+                match (s, b) {
+                    (Some(sign), Some(box_k)) => {
+                        let sign_arr: Option<[u8; 32]> = sign.as_slice().try_into().ok();
+                        let box_arr: Option<[u8; 32]> = box_k.as_slice().try_into().ok();
+                        match (sign_arr, box_arr) {
+                            (Some(sa), Some(ba)) => {
+                                Some(device_from_secrets(DeviceRole::Client, sa, ba))
+                            }
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            };
+
+            let mut joined: Option<(DeviceIdentity, Vec<Value>)> = None;
+            if let Some(dev) = existing_stored_device
+                && verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev)
+                    .await
+                    .is_ok()
+            {
+                joined = Some((dev, Vec::new()));
+            }
+
+            // 2. Seamless re-login via OS Keychain / iCloud recovery-sync slot (zero recovery UI!).
+            if joined.is_none()
+                && let Ok(Some(synced_code)) =
+                    load_recovery_sync(self.inner.credentials.as_ref(), &existing.account_id)
+            {
+                let fresh_device = create_device(DeviceRole::Client);
+                let prior_self = load_self_devices(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &existing.account_id,
+                );
+                add_self_device(
+                    self.inner.credentials.as_ref(),
+                    &ws_url,
+                    &existing.account_id,
+                    &fresh_device.device,
+                );
+                match recover_joined_device_ws(
+                    &ws_url,
+                    &existing.account_id,
+                    synced_code.as_str(),
+                    &fresh_device,
+                    &prior_self,
+                    now_ms,
+                )
+                .await
+                {
+                    Ok(entries) => {
+                        joined = Some((fresh_device, entries));
+                    }
+                    Err(RelayError::Crypto(msg))
+                        if msg.contains("invalid_recovery")
+                            || msg.contains("wrong_account") =>
+                    {
+                        clear_recovery_sync(
+                            self.inner.credentials.as_ref(),
+                            &existing.account_id,
+                        );
+                    }
+                    Err(err) => {
+                        let _ = client.sign_out(&session.session_cookie).await;
+                        return Err(EngineError::Relay(err));
+                    }
+                }
+            }
+
+            let Some((dev, entries)) = joined else {
+                // Cross-device or legacy recovery-only account without local keys or recovery sync:
+                // preserve account & data — never silently reset! Retain the authenticated HTTP
+                // session cookie so the user can request approval from an already-signed-in device.
+                let old_session = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pending_account_session.replace(PendingAccountSession {
+                        account_id: existing.account_id.clone(),
+                        email: session.email.clone(),
+                        http_origin: http_origin.clone(),
+                        ws_url: ws_url.clone(),
+                        session_cookie: Zeroizing::new(session.session_cookie),
+                    })
+                };
+                if let Some(old) = old_session
+                    && let Ok(old_client) = AccountHttpClient::new(&old.http_origin)
+                {
+                    let _ = old_client.sign_out(&old.session_cookie).await;
+                }
+                return Ok(ActionOutcome::EnrollmentRequired {
+                    account_id: existing.account_id,
+                    email: session.email,
+                    sponsor_online: existing.sponsor_online,
+                    sponsor_reachable: existing.sponsor_reachable,
+                    pair_v1: existing.pair_v1,
+                    has_passphrase_vault: existing.has_passphrase_vault,
+                });
+            };
+            (existing.account_id, dev, entries)
+        };
+
+        let active_device_id = device.device.clone();
+        let _ = client.sign_out(&session.session_cookie).await;
+        {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_account_session = None;
+            if let Some(mut old_join) = guard.active_pairing_join.take() {
+                if let Some(cancel) = old_join.cancel_tx.take() {
+                    let _ = cancel.send(());
+                }
+                old_join.handle.abort();
+            }
+        }
+        self.finalize_live_sign_in(
+            &account_id,
+            &session.email,
+            &http_origin,
+            &ws_url,
+            device,
+            &verified_entries,
+        )?;
+        // Record THIS installation's active client device ID (pruning any retired prior IDs).
+        let verified_list = DeviceList::verify(&account_id, &verified_entries, None).ok();
+        let mut next_self: Vec<String> = load_self_devices(
+            self.inner.credentials.as_ref(),
+            &ws_url,
+            &account_id,
+        )
+        .into_iter()
+        .filter(|id| {
+            id != &active_device_id
+                && verified_list.as_ref().is_some_and(|l| l.is_active(id))
+        })
+        .collect();
+        next_self.push(active_device_id);
+        set_self_devices(
+            self.inner.credentials.as_ref(),
+            &ws_url,
+            &account_id,
+            &next_self,
+        );
+        if used_first_device_stage {
+            // Only clear staged journal AFTER verified key publication, device key persistence,
+            // and SQLCipher binding all succeeded.
+            self.inner
+                .credentials
+                .delete(&CredentialKey::FirstDeviceEnrollment)?;
+        }
+        Ok(ActionOutcome::SignedIn {
+            account_id,
+            email: session.email,
+        })
+    }
+
+    /// Replaces the launcher used to open the browser for OAuth sign-in (the default is
+    /// `open_in_system_browser`). URLs are validated with `validate_browser_url` before any launcher
+    /// runs. Meant for tests and hosts without a desktop browser.
+    pub fn set_oauth_browser_opener<F>(&self, opener: F)
+    where
+        F: Fn(&str) -> Result<(), ArtifactHostError> + Send + Sync + 'static,
+    {
+        *self
+            .inner
+            .oauth_browser_opener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Arc::new(opener);
+    }
+
+    /// Test hook: makes the pending OAuth attempt (if any) count as expired right now.
+    #[doc(hidden)]
+    pub fn expire_pending_oauth_sign_in_for_tests(&self) {
+        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pending) = guard.pending_oauth.as_mut() {
+            pending.expires_at_ms = 0;
+        }
+    }
+
+    fn open_oauth_browser(&self, url: &str) -> Result<(), EngineError> {
+        validate_browser_url(url)?;
+        let opener = self
+            .inner
+            .oauth_browser_opener
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        opener(url)?;
+        Ok(())
+    }
+
+    /// Drops the pending OAuth attempt: any attempt for `None`, otherwise only the given one.
+    fn clear_pending_oauth(&self, attempt_id: Option<u64>) {
+        let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if attempt_id.is_none_or(|id| {
+            guard
+                .pending_oauth
+                .as_ref()
+                .is_some_and(|p| p.attempt_id == id)
+        }) {
+            guard.pending_oauth = None;
+        }
+    }
+
+    /// `FetchAuthProviders`: never fails. An unreachable or unreadable service is reported as
+    /// "email only", the same fallback the web client's `fetchProviders` uses.
+    async fn fetch_auth_providers(&self, service_url: &str) -> ActionOutcome {
+        let fetched = async {
+            let (http_origin, _) = normalize_service_endpoints(service_url)?;
+            AccountHttpClient::new(&http_origin)?
+                .fetch_sign_in_providers()
+                .await
+        }
+        .await;
+        match fetched {
+            Ok(providers) => ActionOutcome::AuthProviders {
+                email: providers.email,
+                github: providers.github,
+                google: providers.google,
+            },
+            Err(_) => ActionOutcome::AuthProviders {
+                email: true,
+                github: false,
+                google: false,
+            },
+        }
+    }
+
+    /// `StartOAuthSignIn`: checks the provider is enabled on that service, creates the poll secret
+    /// and its public state, records the attempt, then opens the browser on the start URL.
+    async fn start_oauth_sign_in(
+        &self,
+        service_url: &str,
+        provider: &str,
+    ) -> Result<ActionOutcome, EngineError> {
+        let provider = OAuthProvider::parse(provider).ok_or_else(|| {
+            oauth_error(
+                "invalid_provider",
+                "unsupported sign-in provider; expected \"github\" or \"google\"",
+            )
+        })?;
+        let (http_origin, ws_url) = normalize_service_endpoints(service_url)?;
+        // A new start always supersedes whatever attempt was pending, even if this one fails below.
+        self.clear_pending_oauth(None);
+
+        let client = AccountHttpClient::new(&http_origin)?;
+        let providers = client.fetch_sign_in_providers().await?;
+        let enabled = match provider {
+            OAuthProvider::Github => providers.github,
+            OAuthProvider::Google => providers.google,
+        };
+        if !enabled {
+            return Err(oauth_error(
+                "provider_unavailable",
+                format!(
+                    "{} sign-in is not enabled on this server",
+                    provider.as_str()
+                ),
+            ));
+        }
+
+        let mut secret = random_bytes::<32>();
+        let poll_secret = Zeroizing::new(b64u(&secret));
+        let state = oauth_state_from_poll_secret(&secret);
+        secret.zeroize();
+        let start_url = String::from(client.oauth_start_url(provider, &state)?);
+        validate_browser_url(&start_url)?;
+
+        let attempt_id =
+            NEXT_OAUTH_ATTEMPT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let expires_at_ms =
+            (Utc::now().timestamp_millis().max(0) as u64).saturating_add(NATIVE_OAUTH_TTL_MS);
+        {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_oauth = Some(PendingOAuthSignIn {
+                attempt_id,
+                provider,
+                http_origin,
+                ws_url,
+                start_url: start_url.clone(),
+                poll_secret,
+                expires_at_ms,
+                poll_in_flight: false,
+            });
+        }
+        if let Err(err) = self.open_oauth_browser(&start_url) {
+            self.clear_pending_oauth(Some(attempt_id));
+            return Err(err);
+        }
+        Ok(ActionOutcome::OAuthStarted {
+            provider,
+            expires_at_ms,
+        })
+    }
+
+    /// `PollOAuthSignIn`: one `POST /v0/auth/oauth/poll`. A finished authorization continues into
+    /// `complete_account_sign_in`, exactly like a verified email code.
+    async fn poll_oauth_sign_in(&self) -> Result<ActionOutcome, EngineError> {
+        let (attempt_id, http_origin, ws_url, poll_secret) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+            let Some(pending) = guard.pending_oauth.as_mut() else {
+                return Err(oauth_no_pending_error());
+            };
+            if pending.poll_in_flight {
+                // Another poll (or the sign-in it led to) is still running; let that one answer.
+                return Ok(ActionOutcome::OAuthPending);
+            }
+            if now_ms >= pending.expires_at_ms {
+                guard.pending_oauth = None;
+                return Err(oauth_expired_error());
+            }
+            pending.poll_in_flight = true;
+            (
+                pending.attempt_id,
+                pending.http_origin.clone(),
+                pending.ws_url.clone(),
+                pending.poll_secret.clone(),
+            )
+        };
+        let mut in_flight = OAuthPollGuard {
+            inner: self.inner.clone(),
+            attempt_id,
+            clear_on_drop: false,
+        };
+
+        let client = AccountHttpClient::new(&http_origin)?;
+        let polled = client.poll_oauth_sign_in(poll_secret.as_str()).await;
+        drop(poll_secret);
+        let still_current = self
+            .inner
+            .data
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pending_oauth
+            .as_ref()
+            .is_some_and(|p| p.attempt_id == attempt_id);
+
+        match polled {
+            Ok(OAuthPollOutcome::SignedIn(session)) => {
+                if !still_current {
+                    // Cancelled or superseded while the request was in the air: the server already
+                    // consumed its entry, so revoke the session instead of signing in behind the
+                    // user's back.
+                    let _ = client.sign_out(&session.session_cookie).await;
+                    return Err(oauth_cancelled_error());
+                }
+                in_flight.clear_on_drop = true;
+                self.complete_account_sign_in(&client, session, http_origin, ws_url)
+                    .await
+            }
+            _ if !still_current => Err(oauth_cancelled_error()),
+            Ok(OAuthPollOutcome::Pending) => Ok(ActionOutcome::OAuthPending),
+            Err(err) if oauth_poll_error_is_transient(&err) => Ok(ActionOutcome::OAuthPending),
+            Err(err) => {
+                in_flight.clear_on_drop = true;
+                Err(oauth_poll_failure(err))
+            }
+        }
     }
 
     /// Dispatches a `ClientAction` and broadcasts any state transitions.
@@ -1837,14 +3286,27 @@ impl ClientEngine {
                 };
 
                 if mode == EngineMode::Live {
-                    let payload = json!({
+                    // Every attachment is sealed and stored before the command is signed: the
+                    // daemon only ever receives references it can fetch and decrypt.
+                    let refs = self
+                        .upload_live_attachments(&thread_id, attachments)
+                        .await?;
+                    let mut payload = json!({
                         "op": "send",
                         "thread": thread_id,
                         "delivery": "new",
                         "text": text_owned,
                     });
+                    if !refs.is_empty() {
+                        payload["attachments"] = Value::Array(refs);
+                    }
                     self.send_live_command_and_await_ack(&machine_id, &payload)
                         .await?;
+                    // The writer's verified `user_message` / `run` records are authoritative in
+                    // Live mode (same as the TypeScript `WebLiveSession`): a local echo with a
+                    // client-minted item id would duplicate the daemon's record, and optimistic
+                    // `is_running` could outlive a run that already finished.
+                    return Ok(ActionOutcome::Ok);
                 }
 
                 self.mutate(|d| {
@@ -1876,38 +3338,50 @@ impl ClientEngine {
                     Ok(())
                 })?;
 
-                // Persist to SQLCipher if present (live mode).
-                self.persist_user_message(&thread_id, &msg_id, &text_owned, ts)?;
-
-                if mode == EngineMode::Demo {
-                    self.spawn_demo_stream(thread_id, text_owned);
-                }
+                self.spawn_demo_stream(thread_id, text_owned);
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::SteerMessage { thread_id, text } => {
-                if text.trim().is_empty() {
+            ClientAction::SteerMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                if text.trim().is_empty() && attachments.is_empty() {
                     return Err(EngineError::InvalidInput("Steer text cannot be empty".into()));
                 }
-                let (mode, machine_id) = {
+                let (mode, machine_id, run) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (guard.mode, detail.summary.machine_id.clone())
+                    (
+                        guard.mode,
+                        detail.summary.machine_id.clone(),
+                        guard.active_run_items.get(&thread_id).cloned(),
+                    )
                 };
                 if mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &machine_id,
-                        &json!({
-                            "op": "send",
-                            "thread": thread_id,
-                            "delivery": "steer",
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    // The daemon refuses a steer that does not name the run it is meant for.
+                    let run = run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?;
+                    let refs = self
+                        .upload_live_attachments(&thread_id, attachments)
+                        .await?;
+                    let mut payload = json!({
+                        "op": "send",
+                        "thread": thread_id,
+                        "delivery": "steer",
+                        "expectedRun": run,
+                        "text": text,
+                    });
+                    if !refs.is_empty() {
+                        payload["attachments"] = Value::Array(refs);
+                    }
+                    self.send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
+                    // The daemon's verified steer `user_message` record is authoritative.
+                    return Ok(ActionOutcome::Ok);
                 }
                 let ts = now_ms();
                 self.mutate(|d| {
@@ -1920,6 +3394,7 @@ impl ClientEngine {
                         tone: NoticeTone::Info,
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
+                        data: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -1945,30 +3420,99 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
                     (guard.mode, detail.summary.machine_id.clone())
                 };
+                let attachment_count = attachments.len();
+                // The daemon names the queued item; later edits and removals must use that ID.
+                let mut item_id = None;
                 if mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &machine_id,
-                        &json!({
-                            "op": "send",
-                            "thread": thread_id,
-                            "delivery": "queue",
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    let refs = self
+                        .upload_live_attachments(&thread_id, attachments)
+                        .await?;
+                    let mut payload = json!({
+                        "op": "send",
+                        "thread": thread_id,
+                        "delivery": "queue",
+                        "text": text,
+                    });
+                    if !refs.is_empty() {
+                        payload["attachments"] = Value::Array(refs);
+                    }
+                    let (_, ack) = self
+                        .send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
+                    item_id = ack.get("item").and_then(Value::as_str).map(str::to_owned);
                 }
+                let id = match item_id {
+                    Some(id) => id,
+                    // Live without the daemon's item id: a locally minted bubble could never be
+                    // edited or cancelled (`queue_edit` needs that id) and would never clear, so
+                    // wait for the daemon's verified record instead.
+                    None if mode == EngineMode::Live => return Ok(ActionOutcome::Ok),
+                    None => format!("qmsg_{}", Uuid::new_v4().simple()),
+                };
                 let ts = now_ms();
                 self.mutate(|d| {
                     let detail = d
                         .thread_details
                         .get_mut(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    // The signed record may have arrived before the ACK, queued or already sent.
+                    if detail.queued_messages.iter().any(|m| m.id == id)
+                        || detail.timeline.iter().any(|it| it.id() == id)
+                    {
+                        return Ok(ActionOutcome::Ok);
+                    }
                     detail.queued_messages.push(QueuedMessageView {
-                        id: format!("qmsg_{}", Uuid::new_v4().simple()),
+                        id,
                         text,
-                        attachment_count: attachments.len(),
+                        attachment_count,
                         queued_at_ms: ts,
                     });
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::EditQueued {
+                thread_id,
+                queued_id,
+                text,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Queued message cannot be empty".into(),
+                    ));
+                }
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "queue_edit",
+                            "thread": thread_id,
+                            "queuedItem": queued_id,
+                            "text": text,
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    match detail.queued_messages.iter_mut().find(|m| m.id == queued_id) {
+                        Some(message) => message.text = text,
+                        // Live: the edited message may have been sent before this ACK landed.
+                        None if mode == EngineMode::Live => {}
+                        None => return Err(EngineError::RequestNotFound(queued_id)),
+                    }
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
@@ -1992,8 +3536,8 @@ impl ClientEngine {
                         &json!({
                             "op": "queue_edit",
                             "thread": thread_id,
-                            "item": queued_id,
-                            "action": "cancel",
+                            "queuedItem": queued_id,
+                            "cancel": true,
                         }),
                     )
                     .await?;
@@ -2005,7 +3549,8 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
                     let before = detail.queued_messages.len();
                     detail.queued_messages.retain(|m| m.id != queued_id);
-                    if detail.queued_messages.len() == before {
+                    // Live: the daemon's `cancelled` record may have removed it before this ACK.
+                    if mode != EngineMode::Live && detail.queued_messages.len() == before {
                         return Err(EngineError::RequestNotFound(queued_id));
                     }
                     sync_selected_if_matches(d, &thread_id);
@@ -2060,8 +3605,9 @@ impl ClientEngine {
                     detail.timeline.push(TimelineItemView::Notice {
                         id: format!("itm_int_{}", Uuid::new_v4().simple()),
                         tone: NoticeTone::Warning,
-                        text: "Run interrupted by user".into(),
+                        text: "你停止了这次运行".into(),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -2108,7 +3654,11 @@ impl ClientEngine {
                         .unwrap_or_else(|| "default".into());
                     let account_id = match &d.state.auth_state {
                         AuthState::SignedIn { account_id, .. } => account_id.clone(),
-                        _ => "acc_local_0000000000000000000000".into(),
+                        // The daemon derives the thread id from the account of the local connection.
+                        _ => d
+                            .local_direct_account_id
+                            .clone()
+                            .unwrap_or_else(|| "acc_local_0000000000000000000000".into()),
                     };
                     let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
                         .or(rt.permission_cap)
@@ -2149,7 +3699,10 @@ impl ClientEngine {
                 };
 
                 let thread_id = if engine_mode == EngineMode::Live {
-                    let nonce = b64u(&bosun_crypto::random_bytes::<16>());
+                    let nonce = match &req.successor {
+                        Some(successor) => successor.nonce.clone(),
+                        None => b64u(&bosun_crypto::random_bytes::<16>()),
+                    };
                     let tid = bosun_crypto::thread_id_of(&account_id, &req.machine_id, &nonce)
                         .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
                     let mut body = Map::new();
@@ -2203,8 +3756,21 @@ impl ClientEngine {
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
                     }
-                    self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
-                        .await?;
+                    let mut timeout = COMMAND_ACK_TIMEOUT;
+                    if let Some(successor) = &req.successor {
+                        timeout = MOVE_TIMEOUT;
+                        body.insert("continues".into(), successor.continues.clone());
+                        if let Some(context) = &successor.context {
+                            body.insert("context".into(), context.clone());
+                        }
+                    }
+                    self.send_live_command_within(
+                        &req.machine_id,
+                        &Value::Object(body),
+                        true,
+                        timeout,
+                    )
+                    .await?;
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -2237,7 +3803,8 @@ impl ClientEngine {
                         .or_else(|| {
                             req.initial_prompt
                                 .as_deref()
-                                .map(|p| p.chars().take(60).collect::<String>())
+                                .map(title_from_message)
+                                .filter(|t| !t.is_empty())
                         })
                         .unwrap_or_else(|| {
                             format!("New {} thread", req.runtime.metadata().display_name)
@@ -2285,6 +3852,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            continues: req.successor.as_ref().and_then(|successor| {
+                                let old = successor.continues.get("thread")?;
+                                old.as_str().map(str::to_owned)
+                            }),
                             ..ThreadProjectView::default()
                         },
                     };
@@ -2385,10 +3956,68 @@ impl ClientEngine {
                 })
             }
 
+            ClientAction::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => {
+                let (machine_id, moved_to) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode != EngineMode::Live {
+                        return Err(EngineError::CommandRejected("unsupported".into()));
+                    }
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let meta = d.thread_meta_states.get(&thread_id);
+                    (
+                        detail.summary.machine_id.clone(),
+                        meta.and_then(|ms| ms.fields.get("movedTo")).cloned(),
+                    )
+                };
+                let mut payload = json!({
+                    "op": "thread_move",
+                    "thread": thread_id,
+                    "phase": phase,
+                    "to": to,
+                });
+                if phase == ThreadMovePhase::Prepare {
+                    payload["expiresAt"] = json!(now_ms() + MOVE_TIMEOUT.as_millis() as i64);
+                }
+                if phase == ThreadMovePhase::Commit {
+                    // The newest choice with its clock, so that the old machine picks the same one
+                    // as every client.
+                    let (to, hlc) =
+                        moved_to.ok_or_else(|| EngineError::CommandRejected("invalid".into()))?;
+                    payload["to"] = to;
+                    payload["hlc"] = json!(hlc);
+                }
+                let (_, body) = self
+                    .send_live_command_within(&machine_id, &payload, true, MOVE_TIMEOUT)
+                    .await?;
+                Ok(ActionOutcome::ThreadMove(
+                    body.get("move").cloned().unwrap_or(Value::Null),
+                ))
+            }
+
+            ClientAction::SetThreadTitle { thread_id, title } => {
+                self.set_thread_meta(&thread_id, "title", json!(title)).await
+            }
+
+            ClientAction::SetThreadMovedTo { thread_id, to } => {
+                self.set_thread_meta(&thread_id, "movedTo", json!(to)).await
+            }
+
+            ClientAction::Directory { machine_id, action } => {
+                self.directory_command(&machine_id, action).await
+            }
+
             ClientAction::DecideApproval {
                 thread_id,
                 request_id,
                 decision,
+                feedback,
             } => {
                 let (mode, machine_id, bind_opt) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -2418,7 +4047,7 @@ impl ClientEngine {
                         ApprovalDecision::AllowForSession => ("approve_session", "session"),
                         ApprovalDecision::Deny => ("decline", "once"),
                     };
-                    let payload = json!({
+                    let mut payload = json!({
                         "op": "approve",
                         "thread": thread_id,
                         "request": request_id,
@@ -2426,6 +4055,9 @@ impl ClientEngine {
                         "bind": bind_opt.unwrap_or_default(),
                         "scope": wire_scope,
                     });
+                    if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload["feedback"] = json!(fb);
+                    }
                     let (cmd_id, _) = self
                         .send_live_command_and_await_ack(&machine_id, &payload)
                         .await?;
@@ -2464,6 +4096,35 @@ impl ClientEngine {
                         "Batch approval requires at least one decision".into(),
                     ));
                 }
+                let engine_mode = self
+                    .inner
+                    .data
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .mode;
+                if engine_mode == EngineMode::Live {
+                    // Each decision is its own signed `approve` command awaited against the
+                    // daemon's `command_result`; signing locally without sending would mark the
+                    // cards approved while the run stays blocked on the machine.
+                    let mut decision_ids = Vec::with_capacity(decisions.len());
+                    for (request_id, decision) in decisions {
+                        if let ActionOutcome::ApprovalSigned { decision_id, .. } =
+                            Box::pin(self.dispatch(ClientAction::DecideApproval {
+                                thread_id: thread_id.clone(),
+                                request_id,
+                                decision,
+                                feedback: None,
+                            }))
+                            .await?
+                        {
+                            decision_ids.push(decision_id);
+                        }
+                    }
+                    return Ok(ActionOutcome::ApprovalBatchSigned {
+                        count: decision_ids.len(),
+                        decision_ids,
+                    });
+                }
                 // Sign ONE independent Ed25519 decision per approval request — never collapsed!
                 let decision_ids = self.mutate(|d| {
                     let sign_sk = d.identity.sign_seed;
@@ -2497,38 +4158,116 @@ impl ClientEngine {
             ClientAction::AnswerQuestion {
                 thread_id,
                 request_id,
-                selected,
-                freeform,
-            } => self.mutate(|d| {
-                let detail = d
-                    .thread_details
-                    .get_mut(&thread_id)
-                    .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                let mut found = false;
-                for item in &mut detail.timeline {
-                    if let TimelineItemView::QuestionCard {
-                        request_id: rid,
-                        selected: sel,
-                        freeform_answer,
-                        answered,
-                        ..
-                    } = item
-                        && rid == &request_id
-                    {
-                        *sel = selected.clone();
-                        *freeform_answer = freeform.clone();
-                        *answered = true;
-                        found = true;
-                        break;
+                reply,
+            } => {
+                let (mode, machine_id, item_id, bind, answers) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let (item_id, bind, options, first_id) = detail
+                        .timeline
+                        .iter()
+                        .find_map(|item| match item {
+                            TimelineItemView::QuestionCard {
+                                id, request_id: rid, bind, questions, options, ..
+                            } if rid == &request_id => Some((
+                                id.clone(),
+                                bind.clone(),
+                                options,
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                            )),
+                            _ => None,
+                        })
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    // `None` skips the question.
+                    let answers = match reply {
+                        QuestionReply::Skip => None,
+                        QuestionReply::Each(answers) => Some(answers),
+                        QuestionReply::First { selected, freeform } => {
+                            // Native cards pick by option ID; the wire names options by label.
+                            let selected = selected
+                                .into_iter()
+                                .map(|pick| {
+                                    options
+                                        .iter()
+                                        .find(|o| o.id == pick)
+                                        .map_or(pick, |o| o.label.clone())
+                                })
+                                .collect();
+                            Some(BTreeMap::from([(
+                                first_id.unwrap_or("q0").to_owned(),
+                                QuestionAnswer { selected, other: freeform },
+                            )]))
+                        }
+                    };
+                    if answers.as_ref().is_some_and(BTreeMap::is_empty) {
+                        return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                };
+                if mode == EngineMode::Live {
+                    let mut payload = json!({
+                        "op": "answer",
+                        "thread": thread_id,
+                        "item": item_id,
+                        "request": request_id,
+                        "bind": bind.unwrap_or_default(),
+                        "origin": "user",
+                        "answer": {},
+                    });
+                    match &answers {
+                        None => payload["decline"] = json!(true),
+                        Some(answers) => {
+                            for (question, answer) in answers {
+                                let other =
+                                    answer.other.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                                payload["answer"][question] =
+                                    json!({ "selected": answer.selected, "other": other, "note": null });
+                            }
+                        }
+                    }
+                    // Only a daemon `command_result` may mark the question answered.
+                    self.send_live_command_and_await_ack(&machine_id, &payload).await?;
                 }
-                if !found {
-                    return Err(EngineError::RequestNotFound(request_id));
-                }
-                recompute_attention(&mut d.state, &d.thread_details);
-                sync_selected_if_matches(d, &thread_id);
-                Ok(ActionOutcome::Ok)
-            }),
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::QuestionCard {
+                            request_id: rid,
+                            questions,
+                            selected,
+                            freeform_answer,
+                            answered,
+                            skipped,
+                            ..
+                        } = item
+                            && rid == &request_id
+                            // The daemon's resolved record may have arrived before this ACK.
+                            && !*answered
+                        {
+                            *answered = true;
+                            *skipped = answers.is_none();
+                            let first_id =
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str);
+                            if let Some(answer) = answers.as_ref().and_then(|all| match first_id {
+                                Some(id) => all.get(id),
+                                None => all.values().next(),
+                            }) {
+                                *selected = answer.selected.clone();
+                                *freeform_answer = answer.other.clone();
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
 
             ClientAction::DecidePlan {
                 thread_id,
@@ -2921,14 +4660,102 @@ impl ClientEngine {
                 thread_id,
                 request_id,
                 mut value,
+                delivery,
             } => {
                 if value.trim().is_empty() {
                     return Err(EngineError::InvalidInput(
                         "Secret value cannot be empty".into(),
                     ));
                 }
-                // Seal secret payload immediately (in live mode, sealed box to target machine;
-                // in demo mode, compute transient sealed digest only), then zeroize plaintext!
+                // Live: the value goes only to the machine that asked, sealed to its box key
+                // (wire shape: `apps/bosund/src/secrets` `applyAuthorized` / `secretValue`).
+                let live_target = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode == EngineMode::Live {
+                        let detail = d
+                            .thread_details
+                            .get(&thread_id)
+                            .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                        let wire = d
+                            .secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned()
+                            .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                        let machine_id = detail.summary.machine_id.clone();
+                        let box_pk = active_machine_box_key(&d, &machine_id)?;
+                        Some((machine_id, box_pk, wire))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((machine_id, box_pk, wire)) = live_target {
+                    let delivery = match delivery {
+                        // Refused here, with nothing sent: the machine would reject it anyway
+                        // (`delivery_not_offered`), and the choice is never replaced silently.
+                        Some(chosen) if !wire.offers(chosen) => {
+                            return Err(EngineError::InvalidInput(format!(
+                                "delivery_not_offered: this secret request does not offer '{}' delivery",
+                                chosen.as_wire()
+                            )));
+                        }
+                        Some(chosen) => chosen,
+                        None => wire.least_exposing_delivery(),
+                    };
+                    let sealed =
+                        seal_secret_answer(&box_pk, &request_id, &wire.bind, value.as_str());
+                    // The plaintext is gone before anything is awaited; only the sealed box
+                    // leaves this scope.
+                    value.zeroize();
+                    drop(value);
+                    let sealed = sealed.map_err(|_| {
+                        EngineError::Relay(RelayError::Crypto(
+                            "could not seal the secret to the target machine's box key".into(),
+                        ))
+                    })?;
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("secret_provide"));
+                    body.insert("thread".into(), json!(thread_id));
+                    body.insert("item".into(), json!(wire.item_id));
+                    body.insert("request".into(), json!(request_id));
+                    body.insert("bind".into(), json!(wire.bind));
+                    body.insert("sealed".into(), json!(sealed));
+                    body.insert("delivery".into(), json!(delivery.as_wire()));
+                    body.insert("origin".into(), json!("user"));
+                    // Never written to the local outbox: a sealed secret must not sit on disk
+                    // waiting to be replayed.
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &Value::Object(body),
+                        false,
+                    )
+                    .await?;
+                    // The machine accepted. Its own `completed` record follows and replaces the
+                    // card; until then show what it confirmed. A rejection or timeout returned
+                    // above and left the card pending.
+                    return self.mutate(|d| {
+                        if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                            for item in &mut detail.timeline {
+                                if let TimelineItemView::SecretRequest {
+                                    request_id: rid,
+                                    status,
+                                    delivered_mode,
+                                    ..
+                                } = item
+                                    && rid == &request_id
+                                    && *status == SecretRequestStatus::Pending
+                                {
+                                    *status = SecretRequestStatus::Submitted;
+                                    *delivered_mode = Some(delivery);
+                                    break;
+                                }
+                            }
+                        }
+                        recompute_attention(&mut d.state, &d.thread_details);
+                        sync_selected_if_matches(d, &thread_id);
+                        Ok(ActionOutcome::Ok)
+                    });
+                }
+                // Demo: nothing is sent anywhere; seal to a throwaway key and zeroize.
                 let secret_byte_len = value.len();
                 let ephemeral_pk =
                     bosun_crypto::x25519_public_key(&bosun_crypto::random_bytes::<32>());
@@ -2970,9 +4797,121 @@ impl ClientEngine {
                             "Sealed {env_name_label} ({secret_byte_len} bytes) and zeroized local memory"
                         ),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DeclineSecret {
+                thread_id,
+                request_id,
+            } => {
+                let (engine_mode, machine_id, wire, projected_item) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        d.secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned(),
+                        detail.timeline.iter().find_map(|item| match item {
+                            TimelineItemView::SecretRequest { id, request_id: rid, .. }
+                                if rid == &request_id || id == &request_id =>
+                            {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        }),
+                    )
+                };
+                if engine_mode == EngineMode::Live {
+                    // The agent keeps waiting until the machine hears the refusal, so the card
+                    // only changes once the machine accepted it.
+                    let body = match wire {
+                        // The machine accepts a refusal only when it repeats the request id and
+                        // binding of the verified `secret_request` record.
+                        Some(wire) => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": wire.item_id,
+                            "request": request_id,
+                            "bind": wire.bind,
+                            "origin": "user",
+                        }),
+                        // Let the machine judge a request this client has no verified record of;
+                        // its refusal is returned to the caller.
+                        None => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": projected_item.unwrap_or_else(|| request_id.clone()),
+                        }),
+                    };
+                    self.send_live_command_and_await_ack(&machine_id, &body)
+                        .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let mut found = false;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::SecretRequest {
+                            id,
+                            request_id: rid,
+                            status,
+                            ..
+                        } = item
+                            && (rid == &request_id || id == &request_id)
+                        {
+                            found = true;
+                            // In Live mode the machine's own record may already have replaced
+                            // the card; never overwrite a status it published.
+                            if *status == SecretRequestStatus::Pending {
+                                *status = SecretRequestStatus::Cancelled;
+                            } else if engine_mode == EngineMode::Demo {
+                                return Err(EngineError::CommandRejected(
+                                    "already_resolved".into(),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    if !found && engine_mode == EngineMode::Demo {
+                        return Err(EngineError::RequestNotFound(request_id));
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SetWorkspaceCleanup { machine_id, after } => {
+                let mode = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.state.machines.iter().any(|m| m.id == machine_id) {
+                        return Err(EngineError::MachineNotFound(machine_id));
+                    }
+                    guard.mode
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({ "op": "workspace_cleanup_settings", "after": after }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    if let Some(machine) = d.state.machines.iter_mut().find(|m| m.id == machine_id) {
+                        machine.workspace_cleanup = Some(after);
+                    }
                     Ok(ActionOutcome::Ok)
                 })
             }
@@ -3022,7 +4961,7 @@ impl ClientEngine {
                         .find(|s| s.id == subtask_id && s.thread_id == thread_id)
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Running;
-                    sub.latest_output = format!("User replied: {text}");
+                    sub.latest_output = format!("你的回复：{text}");
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -3035,7 +4974,7 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Running;
-                                *summary = format!("Continuing with reply: {text}");
+                                *summary = format!("收到回复，继续执行：{text}");
                             }
                         }
                     }
@@ -3090,9 +5029,9 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Cancelled;
                     sub.phase = "cancelled".into();
-                    sub.current_action = "Cancelled by user".into();
+                    sub.current_action = "已由你取消".into();
                     sub.can_retry = true;
-                    sub.latest_output = "Cancelled by user".into();
+                    sub.latest_output = "已由你取消".into();
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -3105,13 +5044,56 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Cancelled;
-                                *summary = "Cancelled".into();
+                                *summary = "已取消".into();
                             }
                         }
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DecideIncomingTask {
+                thread_id,
+                request_id,
+                accept,
+                remember,
+            } => {
+                let (machine_id, payload) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let task = d
+                        .state
+                        .incoming_tasks
+                        .iter()
+                        .find(|t| t.thread_id == thread_id && t.record["item"] == request_id.as_str())
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    if task.record["status"] != "pending" {
+                        return Err(EngineError::CommandRejected("stale_task".into()));
+                    }
+                    let data = &task.record["data"];
+                    let mut payload = json!({
+                        "op": "task_decide",
+                        "task": data["task"],
+                        "attempt": data["attempt"],
+                        "request": data["request"],
+                        "spawnDigest": data["spawnDigest"],
+                        "decision": if accept { "accept" } else { "decline" },
+                    });
+                    // The target never remembers a decision about a task with its own permission profile.
+                    if let Some(profile) = data.get("profile") {
+                        payload["profile"] = profile.clone();
+                    } else if remember {
+                        payload["remember"] = json!(true);
+                    }
+                    (task.machine_id.clone(), payload)
+                };
+                // Not kept for a retry: the user decides about the request as it is now.
+                let (_, result) = self
+                    .send_live_command_and_await_ack_opts(&machine_id, &payload, false)
+                    .await?;
+                Ok(ActionOutcome::IncomingTaskDecided {
+                    remember_skipped: result.get("rememberSkipped") == Some(&json!(true)),
                 })
             }
 
@@ -3181,12 +5163,12 @@ impl ClientEngine {
                     sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
-                    sub.current_action = format!("Retrying attempt #{}", sub.attempt);
+                    sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
                     sub.blocking_reason = None;
                     sub.error_detail = None;
                     sub.can_retry = false;
                     sub.latest_output =
-                        format!("Retrying attempt #{} on {}", sub.attempt, sub.machine_name);
+                        format!("正在“{}”上进行第 {} 次尝试", sub.machine_name, sub.attempt);
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -3214,25 +5196,35 @@ impl ClientEngine {
                 artifact_id,
                 open_browser,
             } => {
-                let (title, html_bytes, color_scheme) = {
+                let demo = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
-                        return Err(EngineError::ArtifactNotFound(artifact_id));
-                    };
-                    let scheme = match guard.state.theme_mode {
-                        ThemeMode::Dark => "dark",
-                        _ => "light",
-                    };
-                    (title.clone(), bytes.clone(), scheme.to_owned())
+                    if guard.mode == EngineMode::Demo {
+                        let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let scheme = match guard.state.theme_mode {
+                            ThemeMode::Dark => "dark",
+                            _ => "light",
+                        };
+                        Some((title.clone(), bytes.clone(), scheme.to_owned()))
+                    } else {
+                        None
+                    }
                 };
 
-                let session = self.inner.artifact_host.start_inline_html(
-                    artifact_id.clone(),
-                    Some(title),
-                    &html_bytes,
-                    None,
-                    Some(color_scheme),
-                )?;
+                let session = match demo {
+                    Some((title, html_bytes, color_scheme)) => {
+                        self.inner.artifact_host.start_inline_html(
+                            artifact_id.clone(),
+                            Some(title),
+                            &html_bytes,
+                            None,
+                            Some(color_scheme),
+                        )?
+                    }
+                    // Live: only content that matched the signed record is ever served.
+                    None => self.open_live_artifact(&thread_id, &artifact_id).await?,
+                };
 
                 if open_browser {
                     open_in_system_browser(&session.shell_url)?;
@@ -3258,6 +5250,73 @@ impl ClientEngine {
                 })?;
 
                 Ok(ActionOutcome::ArtifactOpened(session))
+            }
+
+            ClientAction::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => {
+                let unsupported = || {
+                    artifact_error(
+                        "unsupported",
+                        "this kind of artifact has no inline preview; open it in the browser",
+                    )
+                };
+                let inline = |kind: ArtifactKind| {
+                    matches!(
+                        kind,
+                        ArtifactKind::Html | ArtifactKind::Markdown | ArtifactKind::Text
+                    )
+                };
+                // Demo artifacts are answered from the built-in blobs; Live ones only after the
+                // kind is known to be previewable, so a site archive is never downloaded for this.
+                let demo = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.mode == EngineMode::Demo {
+                        let Some((_, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let shown = guard.thread_details.get(&thread_id).and_then(|detail| {
+                            detail.timeline.iter().find_map(|it| match it {
+                                TimelineItemView::ArtifactCard {
+                                    artifact_id: aid,
+                                    artifact_kind,
+                                    version,
+                                    ..
+                                } if aid == &artifact_id => Some((*artifact_kind, *version)),
+                                _ => None,
+                            })
+                        });
+                        let (kind, version) = shown.unwrap_or((ArtifactKind::Html, 1));
+                        Some((kind, version, Arc::new(bytes.clone())))
+                    } else if !inline(verified_artifact_in(&guard, &thread_id, &artifact_id)?.kind)
+                    {
+                        return Err(unsupported());
+                    } else {
+                        None
+                    }
+                };
+                let (kind, version, bytes) = match demo {
+                    Some(found) => found,
+                    None => {
+                        let (meta, bytes) =
+                            self.load_live_artifact(&thread_id, &artifact_id).await?;
+                        (meta.kind, meta.version, bytes)
+                    }
+                };
+                // Lossy, like the web client: an artifact with a stray byte still previews.
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                let (html, text) = match kind {
+                    ArtifactKind::Html => (Some(content), None),
+                    ArtifactKind::Markdown | ArtifactKind::Text => (None, Some(content)),
+                    _ => return Err(unsupported()),
+                };
+                Ok(ActionOutcome::ArtifactPreview {
+                    artifact_id,
+                    version,
+                    html,
+                    text,
+                })
             }
 
             ClientAction::SetRuntimeEnabled {
@@ -3304,10 +5363,17 @@ impl ClientEngine {
                     return Ok(ActionOutcome::SearchResults(vec![]));
                 }
                 // Try SQLCipher FTS5 first if a live store is attached.
-                let db_hits: Option<Vec<SearchHit>> = {
+                // Lock order is `data` -> `store` everywhere else (relay event handling persists
+                // while holding `data`), so release `store` before touching `data` here.
+                let db_rows = {
                     let store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(store) = store_guard.as_ref() {
-                        let rows = store.search(trimmed, 50, include_archived)?;
+                    match store_guard.as_ref() {
+                        Some(store) => Some(store.search(trimmed, 50, include_archived)?),
+                        None => None,
+                    }
+                };
+                let db_hits: Option<Vec<SearchHit>> = {
+                    if let Some(rows) = db_rows {
                         let data_guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                         let hits = rows
                             .into_iter()
@@ -3453,369 +5519,43 @@ impl ClientEngine {
                 let (http_origin, ws_url) = normalize_service_endpoints(&account_url)?;
                 let client = AccountHttpClient::new(&http_origin)?;
                 let session = client.verify_email_otp(email.trim(), otp.trim()).await?;
-                let profile = client.get_account(&session.session_cookie).await?;
-                let now_ms = Utc::now().timestamp_millis().max(0) as u64;
-                let login_identity = session.email.trim().to_ascii_lowercase();
+                self.complete_account_sign_in(&client, session, http_origin, ws_url)
+                    .await
+            }
 
-                // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
-                let mut staged_journal: Option<StagedFirstDeviceJournal> =
-                    match self
-                        .inner
-                        .credentials
-                        .get_bytes(&CredentialKey::FirstDeviceEnrollment)?
-                    {
-                        Some(raw_bytes) => {
-                            let parsed = serde_json::from_slice::<StagedFirstDeviceJournal>(&raw_bytes)
-                                .ok()
-                                .filter(|j| {
-                                    j.v == 1
-                                        && j.relay_url == ws_url
-                                        && j.login_identity == login_identity
-                                });
-                            parsed
-                        }
-                        None => None,
-                    };
+            ClientAction::FetchAuthProviders { service_url } => {
+                Ok(self.fetch_auth_providers(&service_url).await)
+            }
 
-                // If another device won the race with a different accountId, discard our unbound stale stage.
-                if let (Some(existing), Some(stage)) = (&profile, &staged_journal)
-                    && existing.account_id != stage.account_id
-                {
-                    let _ = self
-                        .inner
-                        .credentials
-                        .delete(&CredentialKey::FirstDeviceEnrollment);
-                    staged_journal = None;
-                }
+            ClientAction::StartOAuthSignIn {
+                service_url,
+                provider,
+            } => self.start_oauth_sign_in(&service_url, &provider).await,
 
-                let resume_matching_stage = staged_journal.as_ref().is_some_and(|stage| {
-                    profile.is_none()
-                        || profile
-                            .as_ref()
-                            .is_some_and(|existing| existing.account_id == stage.account_id)
-                });
+            ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
 
-                let mut used_first_device_stage = false;
-                let (account_id, device, verified_entries) = if resume_matching_stage || profile.is_none() {
-                    used_first_device_stage = true;
-                    let mut stage = if let Some(existing_stage) = staged_journal {
-                        // Ensure durable recovery-sync code still exists before resuming.
-                        let has_recovery = load_recovery_sync(
-                            self.inner.credentials.as_ref(),
-                            &existing_stage.account_id,
-                        )?
-                        .is_some();
-                        if !has_recovery {
-                            let _ = client.sign_out(&session.session_cookie).await;
-                            return Err(EngineError::Credential(CredentialError::Unreadable));
-                        }
-                        existing_stage
-                    } else {
-                        // Brand-new fresh account: build & persist BOTH recovery-sync and resumable
-                        // first-device stage in protected credentials BEFORE any remote mutation.
-                        let mut entropy = random_bytes::<16>();
-                        let recovery_code = Zeroizing::new(
-                            recovery_code_of(&entropy, None)
-                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
-                        );
-                        let keys = account_from_entropy(&entropy, None)
-                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        entropy.fill(0);
-
-                        let device = create_device(DeviceRole::Client);
-                        let req = join_request(&device, &keys.account);
-                        let genesis = build_genesis_entry(&keys, &req, now_ms)
-                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        let mut secret = random_bytes::<32>();
-                        let committed = committed_account_key(&keys.account, "k1", secret)
-                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        secret.fill(0);
-                        let mut staged_list =
-                            DeviceList::verify(&keys.account, std::slice::from_ref(&genesis), None)
-                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        let commit_entry = build_key_entry(
-                            &staged_list,
-                            &device.device,
-                            &device.sign_seed,
-                            "k1",
-                            &committed.commit,
-                            now_ms,
-                        )
-                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        staged_list
-                            .append(&commit_entry)
-                            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        let local_grant = build_grant(
-                            &committed,
-                            &device.device,
-                            &device.box_public,
-                            &device,
-                            &staged_list,
-                        )
-                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-                        let rbox = staged_list.account_rbox().ok_or_else(|| {
-                            EngineError::InvalidInput("Missing account rbox in genesis".into())
-                        })?;
-                        let escrow_grant = build_grant(
-                            &committed,
-                            &keys.account,
-                            &rbox,
-                            &device,
-                            &staged_list,
-                        )
-                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-
-                        let next_stage = StagedFirstDeviceJournal {
-                            v: 1,
-                            relay_url: ws_url.clone(),
-                            login_identity: login_identity.clone(),
-                            account_id: keys.account.clone(),
-                            bound: false,
-                            genesis,
-                            device: export_device(&device),
-                            commit_entry,
-                            local_grant,
-                            escrow_grant,
-                        };
-                        let stage_bytes = Zeroizing::new(
-                            serde_json::to_vec(&next_stage)
-                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
-                        );
-
-                        // Fail closed BEFORE POST /v0/accounts if protected credential storage fails!
-                        if let Err(err) = save_recovery_sync(
-                            self.inner.credentials.as_ref(),
-                            &keys.account,
-                            recovery_code.as_str(),
-                        ) {
-                            let _ = client.sign_out(&session.session_cookie).await;
-                            return Err(EngineError::Credential(err));
-                        }
-                        if let Err(err) = self
-                            .inner
-                            .credentials
-                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &stage_bytes)
-                        {
-                            clear_recovery_sync(self.inner.credentials.as_ref(), &keys.account);
-                            let _ = client.sign_out(&session.session_cookie).await;
-                            return Err(EngineError::Credential(err));
-                        }
-                        next_stage
-                    };
-
-                    let device = import_device(&stage.device)
-                        .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
-
-                    if !stage.bound && profile.is_none() {
-                        let bound_account_id = client
-                            .bind_first_device(&session.session_cookie, &stage.genesis)
-                            .await?;
-                        if bound_account_id != stage.account_id {
-                            return Err(EngineError::InvalidInput(
-                                "Account service returned unexpected account ID".into(),
-                            ));
-                        }
-                        stage.bound = true;
-                        let updated_bytes = Zeroizing::new(
-                            serde_json::to_vec(&stage)
-                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
-                        );
-                        let _ = self
-                            .inner
-                            .credentials
-                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
-                    } else if !stage.bound && profile.is_some() {
-                        stage.bound = true;
-                        let updated_bytes = Zeroizing::new(
-                            serde_json::to_vec(&stage)
-                                .map_err(|e| EngineError::InvalidInput(e.to_string()))?,
-                        );
-                        let _ = self
-                            .inner
-                            .credentials
-                            .set_bytes(&CredentialKey::FirstDeviceEnrollment, &updated_bytes);
-                    }
-
-                    let entries = provision_staged_first_device_ws(
-                        &ws_url,
-                        &stage.account_id,
-                        &device,
-                        &stage.genesis,
-                        &stage.commit_entry,
-                        &stage.local_grant,
-                        &stage.escrow_grant,
-                        now_ms,
-                    )
-                    .await?;
-                    (stage.account_id, device, entries)
-                } else {
-                    let existing = profile.expect("profile is Some in else branch");
-                    // 1. Reuse already-enrolled active device keys on this Mac if valid for this account.
-                    let existing_stored_device = {
-                        let s = self
-                            .inner
-                            .credentials
-                            .get_bytes(&CredentialKey::DeviceSigning)
-                            .ok()
-                            .flatten();
-                        let b = self
-                            .inner
-                            .credentials
-                            .get_bytes(&CredentialKey::DeviceEncryption)
-                            .ok()
-                            .flatten();
-                        match (s, b) {
-                            (Some(sign), Some(box_k)) => {
-                                let sign_arr: Option<[u8; 32]> = sign.as_slice().try_into().ok();
-                                let box_arr: Option<[u8; 32]> = box_k.as_slice().try_into().ok();
-                                match (sign_arr, box_arr) {
-                                    (Some(sa), Some(ba)) => {
-                                        Some(device_from_secrets(DeviceRole::Client, sa, ba))
-                                    }
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        }
-                    };
-
-                    let mut joined: Option<(DeviceIdentity, Vec<Value>)> = None;
-                    if let Some(dev) = existing_stored_device
-                        && verify_device_on_relay_ws(&ws_url, &existing.account_id, &dev)
-                            .await
-                            .is_ok()
-                    {
-                        joined = Some((dev, Vec::new()));
-                    }
-
-                    // 2. Seamless re-login via OS Keychain / iCloud recovery-sync slot (zero recovery UI!).
-                    if joined.is_none()
-                        && let Ok(Some(synced_code)) =
-                            load_recovery_sync(self.inner.credentials.as_ref(), &existing.account_id)
-                    {
-                        let fresh_device = create_device(DeviceRole::Client);
-                        let prior_self = load_self_devices(
-                            self.inner.credentials.as_ref(),
-                            &ws_url,
-                            &existing.account_id,
-                        );
-                        add_self_device(
-                            self.inner.credentials.as_ref(),
-                            &ws_url,
-                            &existing.account_id,
-                            &fresh_device.device,
-                        );
-                        match recover_joined_device_ws(
-                            &ws_url,
-                            &existing.account_id,
-                            synced_code.as_str(),
-                            &fresh_device,
-                            &prior_self,
-                            now_ms,
-                        )
-                        .await
-                        {
-                            Ok(entries) => {
-                                joined = Some((fresh_device, entries));
-                            }
-                            Err(RelayError::Crypto(msg))
-                                if msg.contains("invalid_recovery")
-                                    || msg.contains("wrong_account") =>
-                            {
-                                clear_recovery_sync(
-                                    self.inner.credentials.as_ref(),
-                                    &existing.account_id,
-                                );
-                            }
-                            Err(err) => {
-                                let _ = client.sign_out(&session.session_cookie).await;
-                                return Err(EngineError::Relay(err));
-                            }
-                        }
-                    }
-
-                    let Some((dev, entries)) = joined else {
-                        // Cross-device or legacy recovery-only account without local keys or recovery sync:
-                        // preserve account & data — never silently reset! Retain the authenticated HTTP
-                        // session cookie so the user can request approval from an already-signed-in device.
-                        let old_session = {
-                            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.pending_account_session.replace(PendingAccountSession {
-                                account_id: existing.account_id.clone(),
-                                email: session.email.clone(),
-                                http_origin: http_origin.clone(),
-                                ws_url: ws_url.clone(),
-                                session_cookie: Zeroizing::new(session.session_cookie),
-                            })
-                        };
-                        if let Some(old) = old_session
-                            && let Ok(old_client) = AccountHttpClient::new(&old.http_origin)
-                        {
-                            let _ = old_client.sign_out(&old.session_cookie).await;
-                        }
-                        return Ok(ActionOutcome::EnrollmentRequired {
-                            account_id: existing.account_id,
-                            email: session.email,
-                            sponsor_online: existing.sponsor_online,
-                            sponsor_reachable: existing.sponsor_reachable,
-                            pair_v1: existing.pair_v1,
-                            has_passphrase_vault: existing.has_passphrase_vault,
-                        });
-                    };
-                    (existing.account_id, dev, entries)
-                };
-
-                let active_device_id = device.device.clone();
-                let _ = client.sign_out(&session.session_cookie).await;
-                {
+            ClientAction::ReopenOAuthSignIn => {
+                let start_url = {
                     let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.pending_account_session = None;
-                    if let Some(mut old_join) = guard.active_pairing_join.take() {
-                        if let Some(cancel) = old_join.cancel_tx.take() {
-                            let _ = cancel.send(());
+                    let now_ms = Utc::now().timestamp_millis().max(0) as u64;
+                    match guard.pending_oauth.as_ref() {
+                        None => return Err(oauth_no_pending_error()),
+                        Some(pending)
+                            if !pending.poll_in_flight && now_ms >= pending.expires_at_ms =>
+                        {
+                            guard.pending_oauth = None;
+                            return Err(oauth_expired_error());
                         }
-                        old_join.handle.abort();
+                        Some(pending) => pending.start_url.clone(),
                     }
-                }
-                self.finalize_live_sign_in(
-                    &account_id,
-                    &session.email,
-                    &http_origin,
-                    &ws_url,
-                    device,
-                    &verified_entries,
-                )?;
-                // Record THIS installation's active client device ID (pruning any retired prior IDs).
-                let verified_list = DeviceList::verify(&account_id, &verified_entries, None).ok();
-                let mut next_self: Vec<String> = load_self_devices(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &account_id,
-                )
-                .into_iter()
-                .filter(|id| {
-                    id != &active_device_id
-                        && verified_list.as_ref().is_some_and(|l| l.is_active(id))
-                })
-                .collect();
-                next_self.push(active_device_id);
-                set_self_devices(
-                    self.inner.credentials.as_ref(),
-                    &ws_url,
-                    &account_id,
-                    &next_self,
-                );
-                if used_first_device_stage {
-                    // Only clear staged journal AFTER verified key publication, device key persistence,
-                    // and SQLCipher binding all succeeded.
-                    self.inner
-                        .credentials
-                        .delete(&CredentialKey::FirstDeviceEnrollment)?;
-                }
-                Ok(ActionOutcome::SignedIn {
-                    account_id,
-                    email: session.email,
-                })
+                };
+                self.open_oauth_browser(&start_url)?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::CancelOAuthSignIn => {
+                self.clear_pending_oauth(None);
+                Ok(ActionOutcome::Ok)
             }
 
             ClientAction::RecoverAccountWithCode {
@@ -4127,8 +5867,10 @@ impl ClientEngine {
                 d.state = world.state;
                 d.thread_details = world.thread_details;
                 d.artifact_blobs = world.artifact_blobs;
+                clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)
-            }),
+            })
+            .inspect(|_| self.stop_retired_artifact_sessions()),
 
             ClientAction::DismissToast { toast_id } => self.mutate(|d| {
                 d.state.toasts.retain(|t| t.id != toast_id);
@@ -4164,6 +5906,9 @@ impl ClientEngine {
                 d.devs_synced = false;
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
+                d.ended = Default::default();
+                d.state.removed_machine_ids.clear();
+                d.state.deleted_thread_ids.clear();
                 d.last_grants_after = None;
                 d.last_discs_after = None;
                 d.verified_grant_envelopes.clear();
@@ -4180,6 +5925,8 @@ impl ClientEngine {
                 d.thread_meta_cursors.clear();
                 d.thread_meta_subs.clear();
                 d.seen_meta_digests.clear();
+                d.deferred_meta.clear();
+                d.record_titles.clear();
                 d.pending_outbound_meta.clear();
                 d.latest_discovery_seq.clear();
                 d.wake_jobs_by_machine.clear();
@@ -4254,6 +6001,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -4270,6 +6020,8 @@ impl ClientEngine {
             d.thread_meta_cursors.clear();
             d.thread_meta_subs.clear();
             d.seen_meta_digests.clear();
+            d.deferred_meta.clear();
+            d.record_titles.clear();
             d.pending_outbound_meta.clear();
             d.online_devices.clear();
             d.latest_discovery_seq.clear();
@@ -4825,6 +6577,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -4897,6 +6652,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -4913,6 +6671,8 @@ impl ClientEngine {
             d.thread_meta_cursors.clear();
             d.thread_meta_subs.clear();
             d.seen_meta_digests.clear();
+            d.deferred_meta.clear();
+            d.record_titles.clear();
             d.pending_outbound_meta.clear();
             d.online_devices.clear();
             d.latest_discovery_seq.clear();
@@ -4921,8 +6681,12 @@ impl ClientEngine {
             d.machine_sign_pks.clear();
             d.machine_box_pks.clear();
             d.verified_thread_headers.clear();
+            d.secret_wire.clear();
             d.pending_cmd_acks.clear();
+            d.pending_blob_exchanges.clear();
+            d.relay_thread_delete = false;
             d.pending_account_session = None;
+            d.pending_oauth = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());
@@ -4945,6 +6709,8 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.thread_details.clear();
             d.artifact_blobs.clear();
+            clear_live_artifacts(d);
+            let _ = power::set_keep_awake(false);
             d.state.auth_state = AuthState::SignedOut;
             d.state.connection_state = ConnectionState::Disconnected;
             d.state.onboarding_completed = false;
@@ -4955,10 +6721,17 @@ impl ClientEngine {
             d.state.selected_thread_id = None;
             d.state.active_thread = None;
             d.state.subtasks.clear();
+            d.state.incoming_tasks.clear();
+            d.spawned_texts.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
         })?;
+        // Verified artifact content of the departing account is no longer served or kept.
+        self.stop_retired_artifact_sessions();
+        if let Some(acc) = previous_account.as_deref() {
+            clear_cache_dir(Some(acc));
+        }
 
         // 2. Delete active device keys & staged enrollment while preserving the separate
         // `RecoverySync` slot for direct re-login. Propagate errors so logout never silently
@@ -5530,6 +7303,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::SteerMessage {
             thread_id: thread_id.into(),
             text: text.into(),
+            attachments: vec![],
         })
         .await?;
         Ok(())
@@ -5589,6 +7363,7 @@ impl ClientEngine {
                 thread_id: thread_id.into(),
                 request_id: request_id.into(),
                 decision,
+                feedback: None,
             })
             .await?
         {
@@ -5624,8 +7399,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::AnswerQuestion {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
-            selected,
-            freeform,
+            reply: QuestionReply::First { selected, freeform },
         })
         .await?;
         Ok(())
@@ -5651,6 +7425,7 @@ impl ClientEngine {
         Ok(())
     }
 
+    /// Provides a requested secret with the least exposing delivery the request offers.
     pub async fn submit_secret(
         &self,
         thread_id: impl Into<String>,
@@ -5661,6 +7436,20 @@ impl ClientEngine {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
             value,
+            delivery: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decline_secret(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::DeclineSecret {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
         })
         .await?;
         Ok(())
@@ -5761,53 +7550,514 @@ impl ClientEngine {
         Ok(result)
     }
 
-    fn persist_user_message(
+    /// Seals and stores every attachment of one outgoing message and returns the references the
+    /// `send` command carries (`{ name, mime, blob, fileKey, size }`, the shape the TypeScript
+    /// client sends and `bosund` materializes). Fails as a whole: a message is never sent with
+    /// some of its attachments missing.
+    async fn upload_live_attachments(
         &self,
         thread_id: &str,
-        item_id: &str,
-        text: &str,
-        ts: i64,
-    ) -> Result<(), EngineError> {
-        let mut store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(store) = store_guard.as_mut() else {
-            return Ok(());
-        };
-        let seq = (ts % 1_000_000_000).max(1);
-        let thread_row = {
-            let data = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            data.state.threads.iter().find(|t| t.id == thread_id).cloned()
-        };
-        let mut batch = ProjectionBatch::default();
-        if let Some(summary) = thread_row {
-            batch.threads.push(StoredThread {
-                id: summary.id,
-                machine_id: summary.machine_id,
-                project_id: summary.project_id,
-                header: json!({ "title": summary.title }),
-                unread: i64::from(summary.unread_count),
-                pinned: summary.pinned,
-                archived: summary.archived,
-                preserve_local_flags: true,
-            });
+        attachments: Vec<PendingAttachment>,
+    ) -> Result<Vec<Value>, EngineError> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
         }
-        batch.records.push(StoredRecord {
-            thread_id: thread_id.to_owned(),
-            position: crate::local_store::LogPosition { epoch: 1, seq },
-            first_epoch: None,
-            first_seq: None,
-            item_id: item_id.to_owned(),
-            item: json!({
-                "kind": "user_message",
-                "status": "completed",
-                "ts": ts,
-                "data": { "text": text }
-            }),
-            searchable: text.to_owned(),
-            seed: false,
-            seed_order: None,
-        });
-        store.apply_projection(batch)?;
-        Ok(())
+        if attachments.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(attachment_error(
+                "too_many",
+                format!("a message can carry at most {MAX_ATTACHMENTS_PER_MESSAGE} attachments"),
+            ));
+        }
+        // Check everything that can be checked before the first byte is uploaded.
+        for att in &attachments {
+            let Some(bytes) = att.bytes.as_ref() else {
+                return Err(attachment_error(
+                    "missing_bytes",
+                    format!("attachment '{}' arrived without its content", att.filename),
+                ));
+            };
+            if bytes.len() > bosun_crypto::MAX_BLOB_PLAINTEXT_BYTES {
+                return Err(attachment_error(
+                    "too_large",
+                    format!("attachment '{}' is larger than 64 MB", att.filename),
+                ));
+            }
+        }
+        let mut refs = Vec::with_capacity(attachments.len());
+        for att in attachments {
+            let bytes = Zeroizing::new(att.bytes.unwrap_or_default());
+            let reference = self.upload_thread_blob(thread_id, &bytes).await?;
+            let mut entry = json!({
+                "name": att.filename,
+                "mime": att.mime_type,
+                "blob": reference.blob,
+                "fileKey": reference.file_key,
+                "size": reference.size,
+            });
+            if let Some(storage_id) = reference.storage_id {
+                entry["storageId"] = json!(storage_id);
+            }
+            refs.push(entry);
+        }
+        Ok(refs)
+    }
+
+    /// Encrypts `plaintext` into a BSB0 object, reserves it on the account relay (`blob_put`),
+    /// uploads the ciphertext with the returned one-time ticket and commits it (`blob_commit`).
+    /// The file key exists only in the returned reference, which travels inside the signed and
+    /// encrypted command; the relay and object storage only ever see ciphertext.
+    async fn upload_thread_blob(
+        &self,
+        thread_id: &str,
+        plaintext: &[u8],
+    ) -> Result<BlobReference, EngineError> {
+        let (reference, ciphertext) = seal_blob(plaintext)
+            .map_err(|e| attachment_error("too_large", e.to_string()))?;
+        let blob = reference.blob.clone();
+
+        let ticket_reply = self
+            .blob_exchange(
+                "blob_put",
+                thread_id,
+                json!({ "blob": blob, "bytes": ciphertext.len() }),
+                &["blob_put_ticket", "blob_exists"],
+                BLOB_EXCHANGE_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.into_attachment_error("blob_put"))?;
+        if ticket_reply.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
+            return Err(attachment_error("rejected", "blob reservation answered for another object"));
+        }
+        if ticket_reply.get("t").and_then(Value::as_str) == Some("blob_exists") {
+            return Ok(reference);
+        }
+        let ticket = ticket_reply
+            .get("ticket")
+            .and_then(Value::as_str)
+            .filter(|t| is_blob_id(t))
+            .ok_or_else(|| attachment_error("rejected", "blob reservation carried no usable ticket"))?;
+        let url = ticket_reply
+            .get("url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| attachment_error("rejected", "blob reservation carried no upload URL"))?;
+        let expires_at = ticket_reply
+            .get("expiresAt")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if expires_at <= now_ms().max(0) as u64 {
+            return Err(attachment_error("rejected", "blob reservation already expired"));
+        }
+
+        // The ticket is only ever presented to the account service this relay belongs to.
+        let relay_url = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.state.settings.relay_url.clone()
+        };
+        let (http_origin, _) = normalize_service_endpoints(&relay_url)?;
+        let client = AccountHttpClient::new(&http_origin)?;
+        client
+            .put_blob(url, &blob, ticket, ciphertext)
+            .await
+            .map_err(|e| match e {
+                AccountHttpError::HttpStatus { status: 413, .. } => {
+                    attachment_error("too_large", "the account service refused the object size")
+                }
+                AccountHttpError::HttpStatus { status, .. } => {
+                    attachment_error("transfer", format!("upload answered HTTP {status}"))
+                }
+                AccountHttpError::InvalidUrl(reason) => attachment_error("rejected", reason),
+                other => attachment_error("transfer", other.to_string()),
+            })?;
+
+        let committed = self
+            .blob_exchange(
+                "blob_commit",
+                thread_id,
+                json!({ "blob": blob }),
+                &["blob_committed"],
+                BLOB_COMMIT_TIMEOUT,
+            )
+            .await
+            .map_err(|e| e.into_attachment_error("blob_commit"))?;
+        if committed.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
+            return Err(attachment_error("rejected", "blob commit answered for another object"));
+        }
+        Ok(reference)
+    }
+
+    /// One request/reply exchange with the account relay's blob storage. The reply is matched by
+    /// a fresh `blob:<uuid>` id. The failure is neutral: an upload turns it into an
+    /// `AttachmentUpload` error, an artifact download into an `ArtifactLoad` error.
+    async fn blob_exchange(
+        &self,
+        op: &str,
+        thread_id: &str,
+        body: Value,
+        expected: &[&str],
+        timeout: Duration,
+    ) -> Result<Value, BlobExchangeError> {
+        let id = format!("{BLOB_EXCHANGE_ID_PREFIX}{}", Uuid::new_v4());
+        let (tx, rx) = oneshot::channel::<Value>();
+        let (relay_handle, scoped) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.local_device_revoked {
+                return Err(BlobExchangeError::Revoked(guard.identity.device.clone()));
+            }
+            // The local daemon socket has no object storage behind it.
+            if guard.state.connection_state != ConnectionState::Connected
+                || guard.local_direct_account_id.is_some()
+            {
+                return Err(BlobExchangeError::Offline);
+            }
+            let relay_handle = guard
+                .relay_handle
+                .clone()
+                .ok_or(BlobExchangeError::Offline)?;
+            if guard.pending_blob_exchanges.len() >= MAX_PENDING_BLOB_EXCHANGES {
+                return Err(BlobExchangeError::Busy);
+            }
+            guard.pending_blob_exchanges.insert(id.clone(), tx);
+            (relay_handle, guard.relay_thread_delete)
+        };
+        let forget = |id: &str| {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.pending_blob_exchanges.remove(id);
+        };
+
+        let mut frame = json!({ "v": 0, "t": op, "id": id });
+        if let (Some(frame_map), Some(body_map)) = (frame.as_object_mut(), body.as_object()) {
+            for (key, value) in body_map {
+                frame_map.insert(key.clone(), value.clone());
+            }
+            // Accounts with thread deletion bind every stored object to its thread.
+            if scoped {
+                frame_map.insert("thread".into(), json!(thread_id));
+            }
+        }
+        if relay_handle.send(RelayOutbound::Raw(frame)).await.is_err() {
+            forget(&id);
+            return Err(BlobExchangeError::Closed);
+        }
+
+        let reply = match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(reply)) => reply,
+            Ok(Err(_)) => return Err(BlobExchangeError::Closed),
+            Err(_) => {
+                forget(&id);
+                return Err(BlobExchangeError::Timeout);
+            }
+        };
+        let kind = reply.get("t").and_then(Value::as_str).unwrap_or_default();
+        if kind == "rejected" {
+            let code = reply.get("code").and_then(Value::as_str).unwrap_or("rejected");
+            return Err(BlobExchangeError::Rejected(code.to_owned()));
+        }
+        if !expected.contains(&kind) {
+            return Err(BlobExchangeError::Unexpected);
+        }
+        Ok(reply)
+    }
+
+    /// Stops the loopback sessions of artifacts that were replaced, deleted or signed out of.
+    fn stop_retired_artifact_sessions(&self) {
+        let retired = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.retired_artifact_sessions)
+        };
+        for id in retired {
+            self.inner.artifact_host.stop(id);
+        }
+    }
+
+    /// Returns the verified plaintext of a Live artifact at its currently verified version,
+    /// downloading it through the account relay unless it is already in memory. Content is only
+    /// ever returned or cached after its ciphertext, length and plaintext hash all matched the
+    /// signed record; if the record moves on while a download is in flight, that download is
+    /// discarded and the new version is fetched instead.
+    async fn load_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<(ActiveArtifact, Arc<Vec<u8>>), EngineError> {
+        let key = (thread_id.to_owned(), artifact_id.to_owned());
+        for _ in 0..MAX_ARTIFACT_LOAD_ATTEMPTS {
+            let (meta, cached) = {
+                let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+                let cached = guard
+                    .live_artifact_content
+                    .iter()
+                    .find(|c| {
+                        c.thread_id == thread_id
+                            && c.artifact == artifact_id
+                            && c.version == meta.version
+                    })
+                    .map(|c| Arc::clone(&c.bytes));
+                (meta, cached)
+            };
+            if let Some(bytes) = cached {
+                return Ok((meta, bytes));
+            }
+            let bytes = Arc::new(self.download_artifact(thread_id, &meta).await?);
+
+            let still_current = {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let still_current = guard.verified_artifacts.get(&key) == Some(&meta);
+                if still_current {
+                    let cache = &mut guard.live_artifact_content;
+                    cache.retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+                    cache.push(LoadedArtifact {
+                        thread_id: thread_id.to_owned(),
+                        artifact: artifact_id.to_owned(),
+                        version: meta.version,
+                        bytes: Arc::clone(&bytes),
+                    });
+                    while cache.len() > MAX_CACHED_ARTIFACTS
+                        || (cache.len() > 1
+                            && cache.iter().map(|c| c.bytes.len()).sum::<usize>()
+                                > MAX_CACHED_ARTIFACT_BYTES)
+                    {
+                        cache.remove(0);
+                    }
+                }
+                still_current
+            };
+            if still_current {
+                return Ok((meta, bytes));
+            }
+        }
+        Err(artifact_error(
+            "transfer",
+            "the artifact kept changing while it was loading",
+        ))
+    }
+
+    /// Fetches one artifact version from the account relay's object storage and authenticates
+    /// it against the signed record: `blob_get` yields a short-lived presigned link, the object
+    /// behind it must be exactly the announced ciphertext, every chunk must open with the file
+    /// key, and the plaintext must have the recorded length and SHA-256.
+    async fn download_artifact(
+        &self,
+        thread_id: &str,
+        meta: &ActiveArtifact,
+    ) -> Result<Vec<u8>, EngineError> {
+        // The user's own object storage needs credentials this client does not hold.
+        if meta.storage_id.is_some() {
+            return Err(artifact_error(
+                "unsupported",
+                "the artifact is kept in the account's own object storage, which this client cannot read",
+            ));
+        }
+        let limit = if meta.kind == ArtifactKind::Site {
+            MAX_ARTIFACT_SITE_ARCHIVE_BYTES
+        } else {
+            MAX_ARTIFACT_FILE_BYTES
+        };
+        let too_large = || artifact_error("too_large", "the artifact exceeds the size limit");
+        let size = usize::try_from(meta.bytes)
+            .ok()
+            .filter(|_| meta.bytes <= limit)
+            .ok_or_else(too_large)?;
+        let ciphertext_len = blob_ciphertext_bytes(size).map_err(|_| too_large())?;
+
+        let reply = self
+            .blob_exchange(
+                "blob_get",
+                thread_id,
+                json!({ "blob": meta.blob }),
+                &["blob_get_url"],
+                BLOB_EXCHANGE_TIMEOUT,
+            )
+            .await
+            .map_err(BlobExchangeError::into_artifact_error)?;
+        if reply.get("blob").and_then(Value::as_str) != Some(meta.blob.as_str()) {
+            return Err(artifact_error("transfer", "the relay answered for another object"));
+        }
+        let expires_at = reply.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+        if expires_at <= now_ms().max(0) as u64 {
+            return Err(artifact_error("transfer", "the download link already expired"));
+        }
+        // The link is a bearer capability on a host the relay chose: it is checked before use and
+        // never logged or repeated in an error. Plain HTTP is only followed to loopback, and only
+        // when the account service itself is a loopback development server.
+        let insecure_loopback = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            normalize_service_endpoints(&guard.state.settings.relay_url)
+                .is_ok_and(|(http_origin, _)| http_origin.starts_with("http://"))
+        };
+        let url = reply
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|raw| validate_blob_download_url(raw, insecure_loopback).ok())
+            .ok_or_else(|| {
+                artifact_error("transfer", "the relay returned an unusable download link")
+            })?;
+
+        let ciphertext = download_presigned_blob(url, ciphertext_len)
+            .await
+            .map_err(|e| match e {
+                BlobDownloadError::NotFound => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                BlobDownloadError::Integrity => {
+                    artifact_error("integrity", "the stored object has an unexpected size")
+                }
+                BlobDownloadError::Transfer => artifact_error("transfer", "the download failed"),
+            })?;
+        let reference = BlobReference {
+            blob: meta.blob.clone(),
+            file_key: meta.file_key.clone(),
+            size,
+            storage_id: None,
+        };
+        let plaintext = open_blob(&reference, &ciphertext, false).map_err(|_| {
+            artifact_error("integrity", "the stored object failed authentication")
+        })?;
+        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
+            return Err(artifact_error(
+                "integrity",
+                "the content does not match the signed record",
+            ));
+        }
+        Ok(plaintext)
+    }
+
+    /// Serves the current verified version of a Live artifact from a loopback session: `html`
+    /// as is, a `site` archive through the tar host, `markdown` / `text` as an escaped plain-text
+    /// page. Opening the same version again reuses its session.
+    async fn open_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<ArtifactSessionInfo, EngineError> {
+        self.stop_retired_artifact_sessions();
+        let host = &self.inner.artifact_host;
+        let (reusable, color_scheme, account) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+            // A session someone stopped through `artifact_host()` is no longer worth keeping.
+            guard
+                .live_artifact_sessions
+                .retain(|s| host.is_active(s.info.id));
+            let reusable = guard
+                .live_artifact_sessions
+                .iter()
+                .find(|s| {
+                    s.thread_id == thread_id
+                        && s.artifact == artifact_id
+                        && s.version == meta.version
+                })
+                .map(|s| s.info.clone());
+            let scheme = match guard.state.theme_mode {
+                ThemeMode::Dark => "dark",
+                _ => "light",
+            };
+            (reusable, scheme.to_owned(), active_account_id(&guard))
+        };
+        if let Some(info) = reusable {
+            let _ = host.update_theme(info.id, String::new(), &color_scheme);
+            return Ok(info);
+        }
+
+        let (meta, bytes) = self.load_live_artifact(thread_id, artifact_id).await?;
+        let start = || -> Result<ArtifactSessionInfo, EngineError> {
+            match meta.kind {
+                ArtifactKind::Html => Ok(host.start_inline_html(
+                    artifact_id,
+                    Some(meta.title.clone()),
+                    &bytes,
+                    None,
+                    Some(color_scheme.clone()),
+                )?),
+                ArtifactKind::Site => {
+                    // The tar host reads from a file: an owner-only one that exists only for
+                    // as long as this session serves it.
+                    let file_path = write_cache_file(
+                        if account.is_empty() { "live" } else { account.as_str() },
+                        artifact_id,
+                        u32::try_from(meta.version).unwrap_or(u32::MAX),
+                        &meta.sha256,
+                        &bytes,
+                    )
+                    .map_err(ArtifactHostError::Io)?;
+                    Ok(host.start_owned_file(ArtifactStartOptions {
+                        file_path,
+                        kind: ArtifactHostKind::Site,
+                        entry: meta.entry.clone(),
+                        artifact_id: artifact_id.to_owned(),
+                        title: Some(meta.title.clone()),
+                        theme_css: None,
+                        color_scheme: Some(color_scheme.clone()),
+                        storage_seed_json: None,
+                    })?)
+                }
+                ArtifactKind::Markdown | ArtifactKind::Text => {
+                    let page = text_artifact_page(&meta.title, &String::from_utf8_lossy(&bytes));
+                    if page.len() as u64 > MAX_ARTIFACT_FILE_BYTES {
+                        return Err(artifact_error(
+                            "too_large",
+                            "the text is too large to show as a page",
+                        ));
+                    }
+                    Ok(host.start_inline_html(
+                        artifact_id,
+                        Some(meta.title.clone()),
+                        &page,
+                        None,
+                        Some(color_scheme.clone()),
+                    )?)
+                }
+                _ => Err(artifact_error(
+                    "unsupported",
+                    "this kind of artifact cannot be opened here",
+                )),
+            }
+        };
+        let info = match start() {
+            // Every slot is taken: give up the oldest Live session and try once more.
+            Err(EngineError::ArtifactHost(ArtifactHostError::TooManySessions)) => {
+                let oldest = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    (!guard.live_artifact_sessions.is_empty())
+                        .then(|| guard.live_artifact_sessions.remove(0).info.id)
+                };
+                match oldest {
+                    Some(id) => {
+                        host.stop(id);
+                        start()?
+                    }
+                    None => return Err(ArtifactHostError::TooManySessions.into()),
+                }
+            }
+            other => other?,
+        };
+
+        // The record may have moved on while the content was being prepared: a session is only
+        // kept for the version that is still the verified one.
+        let current = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let current = guard
+                .verified_artifacts
+                .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+                == Some(&meta);
+            if current {
+                guard.live_artifact_sessions.push(LiveArtifactSession {
+                    thread_id: thread_id.to_owned(),
+                    artifact: artifact_id.to_owned(),
+                    version: meta.version,
+                    info: info.clone(),
+                });
+            }
+            current
+        };
+        if !current {
+            host.stop(info.id);
+            return Err(artifact_error(
+                "transfer",
+                "the artifact changed while it was being opened",
+            ));
+        }
+        Ok(info)
     }
 
     async fn send_live_command_and_await_ack(
@@ -5819,14 +8069,128 @@ impl ClientEngine {
             .await
     }
 
+    async fn set_thread_meta(
+        &self,
+        thread_id: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<ActionOutcome, EngineError> {
+        let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        self.mutate(|d| {
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            if d.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+            }
+            if !d.thread_details.contains_key(thread_id) {
+                return Err(EngineError::ThreadNotFound(thread_id.to_owned()));
+            }
+            apply_and_queue_local_meta_update(
+                d,
+                &self.inner.store,
+                thread_id,
+                field,
+                value,
+                &mut outbound,
+            );
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, thread_id);
+            Ok(())
+        })?;
+        for (relay, action) in outbound {
+            if let OutboundSyncAction::PublishMetaRaw { raw_json } = action {
+                let _ = relay.submit_meta_raw(raw_json).await;
+            }
+        }
+        Ok(ActionOutcome::Ok)
+    }
+
+    /// Never kept for a later retry: it acts on what the user sees right now.
+    async fn directory_command(
+        &self,
+        machine_id: &str,
+        action: DirectoryAction,
+    ) -> Result<ActionOutcome, EngineError> {
+        if self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let expires_at = now_ms() + DIRECTORY_COMMAND_TTL_MS;
+        let timeout = match action {
+            DirectoryAction::Clone { .. } => CLONE_TIMEOUT,
+            _ => COMMAND_ACK_TIMEOUT,
+        };
+        let payload = match action {
+            DirectoryAction::Browse { folder, child } => {
+                let mut payload = json!({ "op": "project_folders", "expiresAt": expires_at });
+                if let Some(folder) = folder {
+                    payload["folder"] = json!(folder);
+                    match child {
+                        Some(child) => payload["child"] = json!(child),
+                        None => payload["next"] = json!(true),
+                    }
+                }
+                let (_, body) = self
+                    .send_live_command_within(machine_id, &payload, false, timeout)
+                    .await?;
+                let page = body.get("projectFolders").cloned();
+                return page.map(ActionOutcome::Folders).ok_or_else(|| {
+                    EngineError::CommandRejected("daemon ACK missing projectFolders".into())
+                });
+            }
+            DirectoryAction::Register { folder } => {
+                json!({ "op": "project_folder_add", "folder": folder, "expiresAt": expires_at })
+            }
+            DirectoryAction::RegisterDiscovered { candidate } => {
+                json!({ "op": "project_add", "candidate": candidate })
+            }
+            DirectoryAction::Clone {
+                folder,
+                remote,
+                name,
+            } => json!({
+                "op": "project_clone",
+                "folder": folder,
+                "remote": remote,
+                "name": name,
+                "expiresAt": expires_at,
+            }),
+        };
+        let (_, body) = self
+            .send_live_command_within(machine_id, &payload, false, timeout)
+            .await?;
+        let project_id = body.get("project").and_then(Value::as_str);
+        project_id
+            .map(|id| ActionOutcome::ProjectRegistered {
+                project_id: id.to_owned(),
+            })
+            .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
         payload: &Value,
         persist_outbox: bool,
     ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_within(
+            target_machine_id,
+            payload,
+            persist_outbox,
+            COMMAND_ACK_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send_live_command_within(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
+    ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
-        let (tx, rx) = oneshot::channel::<Result<Value, String>>();
+        let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
         let (identity, box_pk, relay_handle, checkpoint) = {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             if guard.local_device_revoked {
@@ -5839,19 +8203,19 @@ impl ClientEngine {
                 .relay_handle
                 .clone()
                 .ok_or(EngineError::Relay(RelayError::Closed))?;
-            let box_pk = match guard.device_list.as_ref().filter(|l| l.head().is_some()) {
-                Some(list) => list
-                    .require_active(target_machine_id, Some(DeviceRole::Machine))
-                    .ok()
-                    .map(|info| info.box_pub),
-                None => guard.machine_box_pks.get(target_machine_id).copied(),
-            }
-            .ok_or_else(|| EngineError::MachineNotFound(target_machine_id.to_owned()))?;
+            let box_pk = active_machine_box_key(&guard, target_machine_id)?;
             let checkpoint = guard
                 .device_list
                 .as_ref()
                 .and_then(|l| l.checkpoint().ok());
-            guard.pending_cmd_acks.insert(cmd_id.clone(), tx);
+            guard.pending_cmd_acks.insert(
+                cmd_id.clone(),
+                PendingCommand {
+                    waiter: tx,
+                    resend: None,
+                    created: std::time::Instant::now(),
+                },
+            );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
         };
         let cleanup_failed = |cmd_id: &str| {
@@ -5890,20 +8254,34 @@ impl ClientEngine {
                 store.enqueue_command(&cmd_id, payload)?;
             }
         }
+        if persist_outbox {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.pending_cmd_acks.get_mut(&cmd_id) {
+                pending.resend = serde_json::to_value(&envelope).ok();
+            }
+        }
         if let Err(err) = relay_handle.submit_command(&envelope).await {
             cleanup_failed(&cmd_id);
             return Err(EngineError::Relay(err));
         }
 
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
-            Ok(Ok(Err(reason))) => {
+            Ok(Ok(Err(failure))) => {
                 cleanup_failed(&cmd_id);
-                Err(EngineError::CommandRejected(reason))
+                Err(match failure {
+                    CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
+                    CommandFailure::Unknown => EngineError::DeliveryUnknown,
+                })
             }
             Ok(Err(_)) => {
                 cleanup_failed(&cmd_id);
                 Err(EngineError::Relay(RelayError::Closed))
+            }
+            Err(_) if persist_outbox => {
+                cleanup_failed(&cmd_id);
+                Err(EngineError::DeliveryUnknown)
             }
             Err(_) => {
                 cleanup_failed(&cmd_id);
@@ -5978,6 +8356,7 @@ impl ClientEngine {
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
         let _ = self.mutate(|d| {
+            retry_deferred_meta(d, &self.inner.store, false);
             match event {
                 RelayEvent::Connecting { attempt } => {
                     d.state.connection_state = if attempt <= 1 {
@@ -5992,16 +8371,21 @@ impl ClientEngine {
                 RelayEvent::Connected {
                     online,
                     meta_resume,
+                    thread_delete,
                     ..
                 } => {
                     d.state.connection_state = ConnectionState::Connected;
                     d.relay_supports_meta_resume = meta_resume;
+                    d.relay_thread_delete = thread_delete;
+                    // Replies to exchanges of the previous socket can never arrive.
+                    d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
                     d.online_devices = online.into_iter().collect();
                     d.subscribed_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -6038,25 +8422,37 @@ impl ClientEngine {
                         attempt: 1,
                         next_retry_ms,
                     };
+                    // Dropping the senders fails every waiting upload with `offline`.
+                    d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
                     d.subscribed_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_devs_after = None;
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
                     // Clear ephemeral live streaming state on disconnect so reconnect catch-up
                     // restores cleanly from authoritative persisted records without stale fragments.
                     clear_all_ephemeral_streams(d);
-                    for (cmd_id, waiter) in d.pending_cmd_acks.drain() {
+                    // The relay may already hold a command from the outbox, so it stays pending and is sent
+                    // again under the same id after the reconnect.
+                    let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
+                        std::mem::take(&mut d.pending_cmd_acks)
+                            .into_iter()
+                            .partition(|(_, pending)| pending.resend.is_some());
+                    d.pending_cmd_acks = kept;
+                    for (cmd_id, pending) in failed {
                         if let Ok(store_guard) = self.inner.store.lock()
                             && let Some(store) = store_guard.as_ref()
                         {
                             let _ = store.acknowledge_command(&cmd_id);
                         }
-                        let _ = waiter.send(Err("disconnected".into()));
+                        let _ = pending
+                            .waiter
+                            .send(Err(CommandFailure::Rejected("disconnected".into())));
                     }
                 }
                 RelayEvent::Message(msg) => match msg {
@@ -6066,7 +8462,11 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            if d.devs_synced {
+                                ended_threads::follow_removed_writers(d, &mut outbound);
+                            }
                         }
                     }
                     RelayWireMessage::DevsEnd {
@@ -6104,9 +8504,11 @@ impl ClientEngine {
                             }
                         } else {
                             d.devs_synced = true;
+                            ended_threads::request_deletions(d, &self.inner.store, &mut outbound);
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
 
                             if let Some(rh) = d.relay_handle.clone() {
@@ -6137,6 +8539,18 @@ impl ClientEngine {
                                 let known = kr.known_threads();
                                 queue_thread_subscriptions(d, known, &mut outbound);
                             }
+                            if let Some(rh) = d.relay_handle.clone() {
+                                let mut commands: Vec<_> = d.pending_cmd_acks.values().collect();
+                                commands.sort_by_key(|pending| pending.created);
+                                for envelope in
+                                    commands.into_iter().filter_map(|pending| pending.resend.clone())
+                                {
+                                    outbound.push((
+                                        rh.clone(),
+                                        OutboundSyncAction::ResendCommand { envelope },
+                                    ));
+                                }
+                            }
                             if d.local_machine_auto_provision
                                 && !d.local_device_revoked
                                 && !d.local_machine_reconcile_in_flight
@@ -6159,6 +8573,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                         }
                     }
@@ -6166,12 +8581,7 @@ impl ClientEngine {
                         let prev_after = d.last_grants_after.unwrap_or(d.grant_cursor);
                         if next > d.grant_cursor {
                             d.grant_cursor = next;
-                            persist_account_setting(
-                                &self.inner.store,
-                                &active_account_id(d),
-                                SETTING_SYNC_GRANT_CURSOR,
-                                json!(d.grant_cursor),
-                            );
+                            persist_grant_cursor(d, &self.inner.store);
                         }
                         if more {
                             if next > prev_after {
@@ -6194,6 +8604,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                         }
                     }
@@ -6247,7 +8658,9 @@ impl ClientEngine {
                     RelayWireMessage::Record {
                         thread, envelope, ..
                     } => {
-                        if d.pending_records.len() < 4096 {
+                        if !ended_threads::collect_record(d, &thread, &envelope)
+                            && d.pending_records.len() < 4096
+                        {
                             d.pending_records.push((thread, envelope));
                         }
                         drain_verified_records(d, &self.inner.store);
@@ -6257,6 +8670,9 @@ impl ClientEngine {
                         // `sub` (re-subbing on `more: true` would cancel its ongoing catch-up).
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
+                        if !more {
+                            ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
+                        }
                         if !more && !d.relay_supports_meta_resume {
                             flush_pending_meta_for_thread(
                                 d,
@@ -6366,19 +8782,20 @@ impl ClientEngine {
                                 {
                                     let _ = store.acknowledge_command(reply_to);
                                 }
-                                if let Some(waiter) = d.pending_cmd_acks.remove(reply_to) {
-                                    if body.get("outcome").and_then(Value::as_str)
-                                        == Some("accepted")
-                                    {
-                                        let _ = waiter.send(Ok(body));
-                                    } else {
-                                        let reason = body
-                                            .get("reason")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("rejected")
-                                            .to_owned();
-                                        let _ = waiter.send(Err(reason));
-                                    }
+                                if let Some(pending) = d.pending_cmd_acks.remove(reply_to) {
+                                    let outcome = body.get("outcome").and_then(Value::as_str);
+                                    // A directory that is already registered comes back as a
+                                    // rejection that names its project.
+                                    let registered = body.get("reason").and_then(Value::as_str)
+                                        == Some("duplicate")
+                                        && body.get("project").is_some_and(Value::is_string);
+                                    let result = match outcome {
+                                        _ if registered => Ok(body),
+                                        Some("accepted") => Ok(body),
+                                        Some("indeterminate") => Err(CommandFailure::Unknown),
+                                        _ => Err(rejection(&body)),
+                                    };
+                                    let _ = pending.waiter.send(result);
                                 }
                             }
                         }
@@ -6495,7 +8912,43 @@ impl ClientEngine {
                             let _ = store.acknowledge_command(&id);
                         }
                     }
-                    RelayWireMessage::Error { code, message } => {
+                    RelayWireMessage::Unknown(raw)
+                        if raw["t"] == "thread_deleted" || raw["t"] == "thread_deletions_page" =>
+                    {
+                        ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
+                    }
+                    RelayWireMessage::BlobReply(reply) => {
+                        if let Some(waiter) = reply
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .and_then(|id| d.pending_blob_exchanges.remove(id))
+                        {
+                            let _ = waiter.send(reply);
+                        }
+                    }
+                    // A relay without blob storage answers blob requests with an untagged
+                    // `unknown_type`: fail the waiting uploads instead of raising a stray toast.
+                    RelayWireMessage::Error { code, id: None, .. }
+                        if code == "unknown_type" && !d.pending_blob_exchanges.is_empty() =>
+                    {
+                        for (_, waiter) in d.pending_blob_exchanges.drain() {
+                            let _ = waiter.send(json!({
+                                "v": 0, "t": "rejected", "code": "storage_unavailable",
+                            }));
+                        }
+                    }
+                    // The relay refused one command and stored nothing.
+                    RelayWireMessage::Error { code, id: Some(id), .. } => {
+                        if let Ok(store_guard) = self.inner.store.lock()
+                            && let Some(store) = store_guard.as_ref()
+                        {
+                            let _ = store.acknowledge_command(&id);
+                        }
+                        if let Some(pending) = d.pending_cmd_acks.remove(&id) {
+                            let _ = pending.waiter.send(Err(CommandFailure::Rejected(code)));
+                        }
+                    }
+                    RelayWireMessage::Error { code, message, id: None } => {
                         push_toast(&mut d.state, NoticeTone::Error, code, Some(message));
                     }
                     _ => {}
@@ -6504,9 +8957,16 @@ impl ClientEngine {
             Ok(())
         });
 
-        for (rh, action) in outbound {
-            tokio::spawn(async move {
+        // One task for the batch, so requests reach the relay in the order they were queued.
+        tokio::spawn(async move {
+            for (rh, action) in outbound {
                 match action {
+                    OutboundSyncAction::ResendCommand { envelope } => {
+                        let _ = rh.submit_command_raw(envelope).await;
+                    }
+                    OutboundSyncAction::SendRaw { raw } => {
+                        let _ = rh.submit_command_raw(raw).await;
+                    }
                     OutboundSyncAction::RequestDevs { account, after } => {
                         let _ = rh.request_devs(account, after).await;
                     }
@@ -6537,8 +8997,8 @@ impl ClientEngine {
                         let _ = rh.submit_meta_raw(raw_json).await;
                     }
                 }
-            });
-        }
+            }
+        });
         if let Some(target_machine) = hydrate_local_wakes {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -6551,6 +9011,7 @@ impl ClientEngine {
                 let _ = engine.reconcile_local_machine().await;
             });
         }
+        self.stop_retired_artifact_sessions();
     }
 }
 
@@ -6614,6 +9075,10 @@ fn queue_thread_subscriptions(
         return;
     };
     for thread_id in threads {
+        if ended_threads::is_writer_removed(d, &thread_id) {
+            ended_threads::follow_removed_writer(d, &thread_id, out);
+            continue;
+        }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
             let (epoch, seq) = d
                 .thread_record_heads
@@ -6634,9 +9099,10 @@ fn queue_thread_subscriptions(
     }
 }
 
+/// Stops the live indicators. The buffers stay: deltas missed while offline leave a gap, and the text already
+/// shown remains until a snapshot or the durable record replaces it.
 fn clear_all_ephemeral_streams(d: &mut EngineData) {
     let tids: Vec<String> = d.thread_streams.keys().cloned().collect();
-    d.thread_streams.clear();
     for tid in tids {
         if let Some(detail) = d.thread_details.get_mut(&tid) {
             detail.is_running = false;
@@ -6762,10 +9228,23 @@ fn apply_verified_dev_entries(
             persist_account_setting(store_mutex, &acc, SETTING_SYNC_DEVS, raw_entries);
         }
     }
+    ended_threads::mark_removed_machines(d);
 }
 
 /// Strictly verifies & decrypts buffered `grant` envelopes via `bosun_protocol::open_grant`
 /// and adds verified account/thread keys into `Keyring`. Returns unlocked thread scopes.
+/// Buffered grants live in memory only, so the stored cursor must not pass them.
+fn persist_grant_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    if d.pending_grants.is_empty() {
+        persist_account_setting(
+            store_mutex,
+            &active_account_id(d),
+            SETTING_SYNC_GRANT_CURSOR,
+            json!(d.grant_cursor),
+        );
+    }
+}
+
 fn drain_verified_grants(
     d: &mut EngineData,
     store_mutex: &Mutex<Option<LocalStore>>,
@@ -6782,6 +9261,9 @@ fn drain_verified_grants(
     let mut persisted_changed = false;
     let batch = std::mem::take(&mut d.pending_grants);
     for raw in batch {
+        if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+            continue;
+        }
         match open_grant(&raw, list, &d.identity) {
             Ok(opened) => {
                 if keyring.add_opened_grant(&opened).is_ok() {
@@ -6817,6 +9299,7 @@ fn drain_verified_grants(
             SETTING_SYNC_GRANTS,
             Value::Array(d.verified_grant_envelopes.clone()),
         );
+        persist_grant_cursor(d, store_mutex);
     }
     unlocked_threads
 }
@@ -6933,7 +9416,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
     let platform = inventory
         .get("os")
         .and_then(Value::as_str)
-        .unwrap_or("macOS")
+        .unwrap_or("Linux")
         .to_owned();
     let last_seen_ms = inventory
         .get("at")
@@ -7180,8 +9663,18 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         supports_project_chat: inventory.get("projectChat").and_then(Value::as_bool) == Some(true),
         supports_project_context: inventory.get("projectContext").and_then(Value::as_bool)
             == Some(true),
+        supports_project_folders: inventory.get("projectFolders").and_then(Value::as_bool)
+            == Some(true),
+        supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
+            == Some(true),
+        supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
+        discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
+        workspace_cleanup: inventory
+            .pointer("/workspaceCleanup/after")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         runtimes,
         last_seen_ms,
     };
@@ -7290,6 +9783,7 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
         return;
     }
 
+    let mut applied_any = false;
     loop {
         let mut progressed = false;
         let mut remaining = Vec::new();
@@ -7325,26 +9819,15 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                 continue;
             };
 
+            // `ended_threads` checks the records of a removed machine against the signed cutoff.
+            if author.revoked_seq.is_some() {
+                continue;
+            }
+
             // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
             let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
                 continue;
             };
-
-            // Enforce revocation cutoff if the machine was revoked.
-            if author.revoked_seq.is_some() {
-                let Some(cutoff) = list.cutoff(&env.author, &env.thread) else {
-                    continue;
-                };
-                if (env.epoch, env.seq) > (cutoff.epoch, cutoff.seq) {
-                    continue;
-                }
-                if env.epoch == cutoff.epoch
-                    && env.seq == cutoff.seq
-                    && b64u(&hash) != cutoff.hash
-                {
-                    continue;
-                }
-            }
 
             // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
             if let Some((last_epoch, last_seq, last_hash, _)) =
@@ -7386,78 +9869,106 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                 }
             }
 
-            d.thread_record_heads.insert(
-                env.thread.clone(),
-                (env.epoch, env.seq, hash, env.key.clone()),
-            );
             progressed = true;
-
-            let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
-            if is_incoming_unread_record(&body_val) {
-                let pos = ReadPosition {
-                    epoch: env.epoch,
-                    seq: env.seq,
-                };
-                d.thread_latest_incoming_pos
-                    .entry(env.thread.clone())
-                    .and_modify(|cur| {
-                        if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
-                            *cur = pos;
-                        }
-                    })
-                    .or_insert(pos);
-            }
-            apply_verified_record_body(d, &env.thread, &env.author, &body_val);
-            recompute_thread_unread_from_meta(d, &env.thread);
-
-            // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
-            if let Ok(mut store_guard) = store_mutex.lock()
-                && let Some(store) = store_guard.as_mut()
-            {
-                let mut proj = ProjectionBatch::default();
-                if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
-                    proj.threads.push(stored_thread_from_summary(summary));
-                }
-                proj.cursors.push(StoredCursor {
-                    thread_id: env.thread.clone(),
-                    head_hash: Some(b64u(&hash)),
-                    frame_key: Some(env.key.clone()),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                });
-                let searchable = body
-                    .data
-                    .get("text")
-                    .or_else(|| body.data.get("markdown"))
-                    .or_else(|| body.data.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                proj.records.push(StoredRecord {
-                    thread_id: env.thread.clone(),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                    first_epoch: None,
-                    first_seq: None,
-                    item_id: body.item.clone(),
-                    item: body_val,
-                    searchable,
-                    seed: false,
-                    seed_order: None,
-                });
-                let _ = store.apply_projection(proj);
-            }
+            let record = OpenedRecord { envelope: env, body, hash };
+            apply_opened_record(d, store_mutex, record);
         }
 
         d.pending_records = remaining;
         if !progressed {
             break;
         }
+        applied_any = true;
     }
+    if applied_any {
+        sync_keep_awake(d);
+    }
+}
+
+/// Applies one verified record in memory and in the store.
+fn apply_opened_record(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    record: OpenedRecord,
+) {
+    let OpenedRecord { envelope: env, body, hash } = record;
+    d.thread_record_heads.insert(
+        env.thread.clone(),
+        (env.epoch, env.seq, hash, env.key.clone()),
+    );
+    let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
+    if is_incoming_unread_record(&body_val) {
+        let pos = ReadPosition {
+            epoch: env.epoch,
+            seq: env.seq,
+        };
+        d.thread_latest_incoming_pos
+            .entry(env.thread.clone())
+            .and_modify(|cur| {
+                if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
+                    *cur = pos;
+                }
+            })
+            .or_insert(pos);
+    }
+    let refused_artifact = is_refused_artifact_record(d, &env.thread, &body_val);
+    apply_verified_record_body(d, &env.thread, &env.author, &body_val);
+    recompute_thread_unread_from_meta(d, &env.thread);
+
+    // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
+    if let Ok(mut store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_mut()
+    {
+        let mut proj = ProjectionBatch::default();
+        let listed = d.state.threads.iter().find(|t| t.id == env.thread);
+        let kept = d.thread_details.get(&env.thread).map(|t| &t.summary);
+        if let Some(summary) = listed.or(kept) {
+            proj.threads.push(stored_thread_from_summary(summary));
+        }
+        proj.cursors.push(StoredCursor {
+            thread_id: env.thread.clone(),
+            head_hash: Some(b64u(&hash)),
+            frame_key: Some(env.key.clone()),
+            position: LogPosition {
+                epoch: env.epoch as i64,
+                seq: env.seq as i64,
+            },
+        });
+        let searchable = body
+            .data
+            .get("text")
+            .or_else(|| body.data.get("markdown"))
+            .or_else(|| body.data.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        // The chain position always advances. A refused artifact record is not stored.
+        if !refused_artifact {
+            proj.records.push(StoredRecord {
+                thread_id: env.thread.clone(),
+                position: LogPosition {
+                    epoch: env.epoch as i64,
+                    seq: env.seq as i64,
+                },
+                first_epoch: None,
+                first_seq: None,
+                item_id: body.item.clone(),
+                item: body_val,
+                searchable,
+                seed: false,
+                seed_order: None,
+            });
+        }
+        let _ = store.apply_projection(proj);
+    }
+}
+
+/// Holds the system keep-awake assertion only while some thread has an active run (and the
+/// setting allows it), so a finished live run never leaves the machine awake indefinitely.
+fn sync_keep_awake(d: &EngineData) {
+    let want = d.state.settings.keep_awake_when_running
+        && d.thread_details.values().any(|t| t.is_running);
+    let _ = power::set_keep_awake(want);
 }
 
 fn is_incoming_unread_record(body: &Value) -> bool {
@@ -7495,6 +10006,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
             "createdAt": summary.project.created_at_ms,
+            "continues": summary.project.continues,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -7529,6 +10041,20 @@ fn recompute_thread_unread_from_meta(d: &mut EngineData, thread_id: &str) {
     }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);
+}
+
+/// Text the timeline already shows for a streamed item.
+fn shown_stream_text(timeline: &[TimelineItemView], item_id: &str) -> String {
+    timeline
+        .iter()
+        .find_map(|it| match it {
+            TimelineItemView::AssistantMessage { id, markdown, .. } if id == item_id => {
+                Some(markdown.clone())
+            }
+            TimelineItemView::Reasoning { id, text, .. } if id == item_id => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
 }
 
 /// Strictly verifies & projects an ephemeral `frm` frame envelope (`open_frame` + `accept_frame` replay guard).
@@ -7615,18 +10141,23 @@ fn handle_verified_frame(
         return;
     }
 
-    if body.kind != "delta" && body.kind != "text_delta" {
-        return;
-    }
+    let snapshot_through = match body.kind.as_str() {
+        "delta" | "text_delta" => None,
+        "delta_snapshot" => match body.extra.get("through").and_then(Value::as_u64) {
+            Some(through) => Some(through),
+            None => return,
+        },
+        _ => return,
+    };
     let piece = body
         .extra
         .get("text")
         .or_else(|| body.extra.get("delta"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if piece.is_empty() {
+        .and_then(Value::as_str);
+    // An empty delta still takes up an index.
+    let Some(piece) = piece else {
         return;
-    }
+    };
     let item_id = body
         .extra
         .get("item")
@@ -7641,6 +10172,11 @@ fn handle_verified_frame(
         .unwrap_or("text");
     let idx = body.extra.get("idx").and_then(Value::as_u64);
 
+    let shown = d
+        .thread_details
+        .get(&env.thread)
+        .map(|detail| shown_stream_text(&detail.timeline, &item_id))
+        .unwrap_or_default();
     let stream = d.thread_streams.entry(env.thread.clone()).or_default();
     if stream.finalized_items.contains(&item_id) {
         // Final authoritative record for this item already arrived -> drop late/replayed delta!
@@ -7648,26 +10184,21 @@ fn handle_verified_frame(
     }
 
     if part == "reasoning" {
-        let buf = stream.reasoning.get_or_insert_with(|| StreamItemBuffer {
-            item_id: item_id.clone(),
-            chunks: BTreeMap::new(),
-            fallback: String::new(),
-            started_at: body.at,
-        });
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer {
-                item_id: item_id.clone(),
-                chunks: BTreeMap::new(),
-                fallback: String::new(),
-                started_at: body.at,
-            };
+        let buf = stream
+            .reasoning
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.reasoning.insert(buf);
+        match snapshot_through {
+            Some(through) => buf.push_snapshot(through, piece),
+            None => buf.push(idx, piece),
         }
-        buf.push(idx, piece);
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
             detail.is_running = true;
-            detail.streaming_reasoning = Some(assembled.clone());
+            detail.streaming_reasoning = (!assembled.is_empty()).then(|| assembled.clone());
             let view = TimelineItemView::Reasoning {
                 id: item_id.clone(),
                 summary: "思考中".into(),
@@ -7683,26 +10214,21 @@ fn handle_verified_frame(
             }
         }
     } else {
-        let buf = stream.assistant.get_or_insert_with(|| StreamItemBuffer {
-            item_id: item_id.clone(),
-            chunks: BTreeMap::new(),
-            fallback: String::new(),
-            started_at: body.at,
-        });
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer {
-                item_id: item_id.clone(),
-                chunks: BTreeMap::new(),
-                fallback: String::new(),
-                started_at: body.at,
-            };
+        let buf = stream
+            .assistant
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.assistant.insert(buf);
+        match snapshot_through {
+            Some(through) => buf.push_snapshot(through, piece),
+            None => buf.push(idx, piece),
         }
-        buf.push(idx, piece);
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
             detail.is_running = true;
-            detail.streaming_text = Some(assembled.clone());
+            detail.streaming_text = (!assembled.is_empty()).then(|| assembled.clone());
             let existing_model = detail.timeline.iter().find_map(|it| match it {
                 TimelineItemView::AssistantMessage { id, model, .. } if id == &item_id => {
                     model.clone()
@@ -7768,6 +10294,21 @@ fn handle_verified_meta_envelope(
         sub.cursor = next_cursor;
     }
 
+    if !outer_thread.is_empty()
+        && raw_val.get("thread").and_then(Value::as_str) != Some(outer_thread)
+    {
+        return;
+    }
+    admit_meta_envelope(d, store_mutex, raw_val, digest);
+}
+
+/// Applies one metadata envelope, or keeps it for `retry_deferred_meta` when it cannot be judged yet.
+fn admit_meta_envelope(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    raw_val: &Value,
+    digest: String,
+) {
     let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref()) else {
         return;
     };
@@ -7777,14 +10318,28 @@ fn handle_verified_meta_envelope(
     let Ok(env) = parse_meta_envelope(raw_val) else {
         return;
     };
-    if !outer_thread.is_empty() && env.thread != outer_thread {
-        return;
-    }
+    let mut defer = |retry_at: Option<u64>| {
+        let waiting = d.deferred_meta.entry(env.thread.clone()).or_default();
+        if !waiting.iter().any(|entry| entry.digest == digest) {
+            waiting.push(DeferredMeta {
+                envelope: raw_val.clone(),
+                digest: digest.clone(),
+                retry_at,
+            });
+        }
+    };
     // Strictly authenticate active client device signer (matches `apps/account/src/server.ts:987`).
-    let Ok(author) = list.require_active(&env.author, Some(DeviceRole::Client)) else {
-        return;
+    let author = match list.require_active(&env.author, Some(DeviceRole::Client)) {
+        Ok(author) => author,
+        Err(err) => {
+            if err.code() == "unknown_device" {
+                defer(None);
+            }
+            return;
+        }
     };
     let Some(thread_key) = keyring.thread_key_by_id(&env.thread, &env.key) else {
+        defer(None);
         return;
     };
     let Ok(update) = open_meta::<MetaUpdate>(&env, &author.sign, thread_key) else {
@@ -7795,6 +10350,7 @@ fn handle_verified_meta_envelope(
     }
     let now_u64 = now_ms().max(0) as u64;
     if update.hlc.wall > now_u64.saturating_add(META_FUTURE_MS) {
+        defer(Some(update.hlc.wall.saturating_sub(META_FUTURE_MS)));
         return;
     }
 
@@ -7808,6 +10364,48 @@ fn handle_verified_meta_envelope(
 
     d.hlc_clock.observe(&update.hlc, now_u64);
     apply_verified_meta_update(d, store_mutex, &env.thread, update, Some(raw_val.clone()));
+}
+
+/// Tries deferred metadata again. `keys_changed` includes entries that wait for a key or a device entry.
+fn retry_deferred_meta(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    keys_changed: bool,
+) {
+    let now = now_ms().max(0) as u64;
+    let due = |entry: &DeferredMeta| entry.retry_at.map_or(keys_changed, |at| at <= now);
+    let threads: Vec<String> = d
+        .deferred_meta
+        .iter()
+        .filter(|(_, entries)| entries.iter().any(due))
+        .map(|(thread, _)| thread.clone())
+        .collect();
+    for thread in threads {
+        for entry in d.deferred_meta.remove(&thread).unwrap_or_default() {
+            admit_meta_envelope(d, store_mutex, &entry.envelope, entry.digest);
+        }
+        persist_meta_cursor(d, store_mutex, &thread);
+    }
+}
+
+/// Deferred metadata lives in memory only, so the stored cursor must not pass it.
+fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, thread_id: &str) {
+    if d.deferred_meta.contains_key(thread_id) {
+        return;
+    }
+    if let Some(cursor) = d.thread_meta_cursors.get(thread_id) {
+        persist_account_setting(
+            store_mutex,
+            &active_account_id(d),
+            &meta_cursor_setting_key(thread_id),
+            serde_json::to_value(cursor).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn moved_to_of(ms: &MetaState) -> Option<String> {
+    let (value, _) = ms.fields.get("movedTo")?;
+    value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
 }
 
 fn apply_verified_meta_update(
@@ -7831,12 +10429,7 @@ fn apply_verified_meta_update(
     if let Some(ms) = meta_state_snapshot {
         let pinned_opt = ms.fields.get("pinned").and_then(|(v, _)| v.as_bool());
         let archived_opt = ms.fields.get("archived").and_then(|(v, _)| v.as_bool());
-        let title_opt = ms
-            .fields
-            .get("title")
-            .and_then(|(v, _)| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let title_opt = shown_thread_title(d, thread_id);
         let work_status_opt = ms
             .fields
             .get("workStatus")
@@ -7855,6 +10448,11 @@ fn apply_verified_meta_update(
             if let Some(ws) = work_status_opt {
                 detail.summary.work_status = ws;
             }
+        }
+        if let Some(to) = moved_to_of(&ms) {
+            update_thread_summary(d, thread_id, |summary| {
+                summary.project.moved_to = Some(to.clone());
+            });
         }
         if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
             if let Some(p) = pinned_opt {
@@ -7905,6 +10503,39 @@ fn apply_verified_meta_update(
     }
 }
 
+/// The `title` metadata value, or the title from the thread's record when there is none.
+/// Title of a thread that was never named. Every client derives the same one from the first message.
+fn title_from_message(text: &str) -> String {
+    text.trim().chars().take(48).collect()
+}
+
+fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str) {
+    let title = title_from_message(first_message);
+    if title.is_empty() {
+        return;
+    }
+    if let Some(detail) = d.thread_details.get_mut(thread_id)
+        && detail.summary.title == thread_id
+    {
+        detail.summary.title = title.clone();
+    }
+    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
+        && sum.title == thread_id
+    {
+        sum.title = title;
+    }
+}
+
+fn shown_thread_title(d: &EngineData, thread_id: &str) -> Option<String> {
+    d.thread_meta_states
+        .get(thread_id)
+        .and_then(|ms| ms.fields.get("title"))
+        .and_then(|(value, _)| value.as_str())
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| d.record_titles.get(thread_id).map(String::as_str))
+        .map(str::to_owned)
+}
+
 fn meta_cursor_setting_key(thread_id: &str) -> String {
     format!("meta.cursor.v0:{thread_id}")
 }
@@ -7931,13 +10562,7 @@ fn handle_meta_page_end(
     let is_live = sub.live;
     d.thread_meta_cursors
         .insert(thread_id.to_owned(), next.clone());
-    let acc = active_account_id(d);
-    persist_account_setting(
-        store_mutex,
-        &acc,
-        &meta_cursor_setting_key(thread_id),
-        serde_json::to_value(&next).unwrap_or(Value::Null),
-    );
+    persist_meta_cursor(d, store_mutex, thread_id);
     // Only ack during catch-up (`!live`); `apps/account` rejects `meta_page_ack` once `sub.live == true`.
     if !is_live
         && let Some(rh) = d.relay_handle.clone()
@@ -7968,14 +10593,8 @@ fn handle_meta_live(
         sub.cursor = meta_cursor.clone();
     }
     d.thread_meta_cursors
-        .insert(thread_id.to_owned(), meta_cursor.clone());
-    let acc = active_account_id(d);
-    persist_account_setting(
-        store_mutex,
-        &acc,
-        &meta_cursor_setting_key(thread_id),
-        serde_json::to_value(&meta_cursor).unwrap_or(Value::Null),
-    );
+        .insert(thread_id.to_owned(), meta_cursor);
+    persist_meta_cursor(d, store_mutex, thread_id);
     flush_pending_meta_for_thread(d, store_mutex, thread_id, outbound);
 }
 
@@ -8137,12 +10756,47 @@ fn flush_pending_meta_for_thread(
 
 /// Cryptographically re-verifies cached protocol envelopes and restores verified offline state
 /// from SQLCipher on cold restart. Never lowers verification and never deletes user data on corruption.
+/// Where each stored item belongs in the timeline. Rows hold an item's latest version, but live the item stays
+/// where it first appeared, so a restart must not move it. A user message is the exception: one that waited in
+/// the queue belongs where it was sent to the agent.
+fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64)> {
+    let position = |row: &crate::local_store::TimelineRow| {
+        if row.item.get("kind").and_then(Value::as_str) == Some("user_message") {
+            (row.epoch, row.seq)
+        } else {
+            (row.first_epoch, row.first_seq)
+        }
+    };
+    // Every attempt of a subtask shares one card.
+    let task_of = |row: &crate::local_store::TimelineRow| {
+        (row.item.get("kind").and_then(Value::as_str) == Some("task"))
+            .then(|| row.item.pointer("/data/task").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_owned)
+    };
+    let mut tasks: HashMap<String, (i64, i64)> = HashMap::new();
+    for row in rows {
+        if let Some(task) = task_of(row) {
+            let first = tasks.entry(task).or_insert_with(|| position(row));
+            *first = (*first).min(position(row));
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let at = task_of(row).and_then(|task| tasks.get(&task).copied());
+            (row.item_id.clone(), at.unwrap_or_else(|| position(row)))
+        })
+        .collect()
+}
+
 fn restore_verified_state_from_store(
     d: &mut EngineData,
     store: &LocalStore,
     account_id: &str,
     warnings: &mut Vec<(String, String)>,
 ) -> Result<(), EngineError> {
+    d.ended.load(store, account_id);
+
     // 1. Re-verify persisted DeviceList entries (`sync.devs.v0`).
     let mut devs_ok = false;
     if let Some(Value::Array(raw_devs)) = store.get_setting(Some(account_id), SETTING_SYNC_DEVS)?
@@ -8198,6 +10852,9 @@ fn restore_verified_state_from_store(
             store.get_setting(Some(account_id), SETTING_SYNC_GRANTS)?
         {
             for raw in raw_grants {
+                if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+                    continue;
+                }
                 match open_grant(&raw, list, &d.identity) {
                     Ok(opened) => {
                         if keyring.add_opened_grant(&opened).is_ok() {
@@ -8413,8 +11070,29 @@ fn restore_verified_state_from_store(
         );
 
         // Replay persisted timeline records in chronological order so offline view has full content.
-        let mut rows = store.timeline(&tid, None, 10_000, false)?;
+        let mut rows: Vec<crate::local_store::TimelineRow> = Vec::new();
+        let mut before: Option<crate::local_store::TimelineCursor> = None;
+        loop {
+            // `LocalStore::timeline` clamps every page to 200 rows (newest first).
+            let page = store.timeline(&tid, before.take(), 200, false)?;
+            let page_len = page.len();
+            if let Some(oldest) = page.last() {
+                before = Some(crate::local_store::TimelineCursor {
+                    epoch: oldest.epoch,
+                    seq: oldest.seq,
+                    first_epoch: Some(oldest.first_epoch),
+                    first_seq: Some(oldest.first_seq),
+                    item_id: Some(oldest.item_id.clone()),
+                    seed_order: oldest.seed_order,
+                });
+            }
+            rows.extend(page);
+            if page_len < 200 || rows.len() >= RESTORE_TIMELINE_MAX_ROWS {
+                break;
+            }
+        }
         rows.sort_by_key(|r| (r.epoch, r.seq));
+        let order = timeline_item_order(&rows);
         for row in rows {
             if is_incoming_unread_record(&row.item) {
                 let pos = ReadPosition {
@@ -8431,6 +11109,12 @@ fn restore_verified_state_from_store(
                     .or_insert(pos);
             }
             apply_verified_record_body(d, &tid, &writer_id, &row.item);
+        }
+        if let Some(detail) = d.thread_details.get_mut(&tid) {
+            detail.timeline.sort_by_key(|it| {
+                let item = it.id().split("::fc::").next().unwrap_or_default();
+                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX))
+            });
         }
 
         // Restore persisted MetaState, HLC clock, seen digests, and meta stream cursor.
@@ -8482,6 +11166,11 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(to) = moved_to_of(&ms) {
+                update_thread_summary(d, &tid, |summary| {
+                    summary.project.moved_to = Some(to.clone());
+                });
+            }
             if let Some(detail) = d.thread_details.get_mut(&tid) {
                 detail.summary.pinned = pinned;
                 detail.summary.archived = archived;
@@ -8521,7 +11210,23 @@ fn restore_verified_state_from_store(
         .map(|t| t.id.clone());
     recompute_attention(&mut d.state, &d.thread_details);
     sync_active_thread(d, initial_sel);
+    ended_threads::mark_removed_machines(d);
     Ok(())
+}
+
+fn rejection(result: &Value) -> CommandFailure {
+    let code = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("rejected")
+        .to_owned();
+    match result.get("to").and_then(Value::as_str) {
+        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
+            code,
+            to: to.to_owned(),
+        },
+        _ => CommandFailure::Rejected(code),
+    }
 }
 
 fn update_thread_summary(
@@ -8549,14 +11254,95 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     };
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
+    let continues = other_thread("/continues");
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
+    project.continues = continues.or(project.continues.take());
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
     if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
         project.created_at_ms = Some(created);
+    }
+}
+
+/// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
+/// must be an active device with the machine role) or, before a list exists, from the verified
+/// local-direct key map. Commands and secrets for a machine are only ever sealed to this key.
+fn active_machine_box_key(d: &EngineData, machine_id: &str) -> Result<[u8; 32], EngineError> {
+    match d.device_list.as_ref().filter(|l| l.head().is_some()) {
+        Some(list) => list
+            .require_active(machine_id, Some(DeviceRole::Machine))
+            .ok()
+            .map(|info| info.box_pub),
+        None => d.machine_box_pks.get(machine_id).copied(),
+    }
+    .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))
+}
+
+/// A machine keeps the tasks other machines send it in a thread of its own. It is no conversation, so it stays out
+/// of the thread list. Its details stay, for syncing.
+fn is_incoming_tasks_record(kind: &str, data: &Value) -> bool {
+    kind == "task_request"
+        || (kind == "thread" && data.get("purpose").and_then(Value::as_str) == Some("incoming_tasks"))
+}
+
+fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
+    d.state.threads.retain(|t| t.id != thread_id);
+    if d.state.selected_thread_id.as_deref() == Some(thread_id) {
+        sync_active_thread(d, None);
+    }
+}
+
+/// Keeps the newest record of one request. The clients read it, so they check it in one place.
+fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
+    let full_text = body
+        .pointer("/data/attempt")
+        .and_then(Value::as_str)
+        .zip(body.pointer("/data/source").and_then(Value::as_str))
+        .and_then(|(attempt, source)| d.spawned_texts.get(&(source.to_owned(), attempt.to_owned())))
+        .cloned();
+    let view = IncomingTaskView {
+        thread_id: thread_id.to_owned(),
+        machine_id: machine_id.to_owned(),
+        record: body.clone(),
+        full_text,
+    };
+    let slot = d
+        .state
+        .incoming_tasks
+        .iter_mut()
+        .find(|t| t.thread_id == thread_id && t.record["item"] == body["item"]);
+    match slot {
+        Some(slot) => *slot = view,
+        None => d.state.incoming_tasks.push(view),
+    }
+}
+
+/// Remembers the whole text of each subtask a spawn approval lists. The target of a task gets only its beginning.
+fn remember_spawned_texts(d: &mut EngineData, writer_id: &str, data: &Value) {
+    let Some(input) = data.pointer("/action/input") else {
+        return;
+    };
+    let entries = match input.get("tasks").and_then(Value::as_array) {
+        Some(tasks) => tasks.iter().collect(),
+        None => vec![input],
+    };
+    for entry in entries {
+        let (Some(attempt), Some(text)) = (
+            entry.get("attempt").and_then(Value::as_str),
+            entry.get("text").and_then(Value::as_str),
+        ) else {
+            continue;
+        };
+        for task in &mut d.state.incoming_tasks {
+            if task.record["data"]["source"] == writer_id && task.record["data"]["attempt"] == attempt {
+                task.full_text = Some(text.to_owned());
+            }
+        }
+        d.spawned_texts
+            .insert((writer_id.to_owned(), attempt.to_owned()), text.to_owned());
     }
 }
 
@@ -8620,7 +11406,8 @@ fn apply_verified_record_body(
             effort: None,
             fast: false,
             permission_mode: default_mode,
-            workspace_mode: WorkspaceMode::Worktree,
+            // A thread in its own worktree also has a `workspace` record.
+            workspace_mode: WorkspaceMode::MainDir,
             branch: None,
             work_status: WorkStatus::InProgress,
             badge: ThreadBadge::Done,
@@ -8632,7 +11419,10 @@ fn apply_verified_record_body(
             updated_at_ms: ts,
             project: ThreadProjectView::default(),
         };
-        d.state.threads.insert(0, summary.clone());
+        let listed = !is_incoming_tasks_record(kind, &data);
+        if listed {
+            d.state.threads.insert(0, summary.clone());
+        }
         d.thread_details.insert(
             thread_id.to_owned(),
             ThreadDetailView {
@@ -8647,16 +11437,38 @@ fn apply_verified_record_body(
                 changed_files: vec![],
             },
         );
-        if d.state.selected_thread_id.is_none() {
+        if listed && d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
     }
+    if is_incoming_tasks_record(kind, &data) {
+        hide_incoming_tasks_thread(d, thread_id);
+    }
+
+    if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
+        title_unnamed_thread(d, thread_id, data["text"].as_str().unwrap_or_default());
+    }
 
     match kind {
+        "task_request" => upsert_incoming_task(d, thread_id, writer_id, body),
         "project_context" => {
             if data.get("rev").and_then(Value::as_u64).is_some() {
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
+                });
+            }
+        }
+        "thread_moved" => {
+            let state = data
+                .get("state")
+                .and_then(|state| serde_json::from_value::<ThreadMoveState>(state.clone()).ok());
+            if let (Some(state), Some(to)) = (state, data.get("to").and_then(Value::as_str)) {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.move_record = Some(ThreadMoveView {
+                        state,
+                        to: to.to_owned(),
+                        at: ts,
+                    });
                 });
             }
         }
@@ -8723,6 +11535,11 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(title) = title_opt.as_ref() {
+                d.record_titles.insert(thread_id.to_owned(), title.clone());
+            }
+            // A rename from any device wins over the title in the record.
+            let title_opt = shown_thread_title(d, thread_id);
             let model_opt = data
                 .get("model")
                 .and_then(Value::as_str)
@@ -8836,6 +11653,25 @@ fn apply_verified_record_body(
                     sum.workspace_mode = ws;
                 }
                 sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "workspace" | "workspace_attachment" => {
+            // Absent when the machine does not say whether this work exists anywhere else.
+            let changed = |key: &str| {
+                data.get(key)
+                    .map(|v| v.as_bool().unwrap_or(false) || v.as_u64().is_some_and(|n| n > 0))
+            };
+            let local_changes = match (changed("dirty"), changed("unpushed")) {
+                (None, None) => None,
+                (dirty, unpushed) => Some(dirty == Some(true) || unpushed == Some(true)),
+            };
+            let detail = d.thread_details.get_mut(thread_id).map(|t| &mut t.summary);
+            let listed = d.state.threads.iter_mut().find(|t| t.id == thread_id);
+            for sum in detail.into_iter().chain(listed) {
+                sum.workspace_mode = WorkspaceMode::Worktree;
+                if let Some(local_changes) = local_changes {
+                    sum.project.local_changes = local_changes;
+                }
             }
         }
         "plan_review" => {
@@ -9213,6 +12049,7 @@ fn apply_verified_record_body(
             }
         }
         "approval_request" => {
+            remember_spawned_texts(d, writer_id, &data);
             let request_id = data
                 .get("request")
                 .and_then(Value::as_str)
@@ -9234,6 +12071,15 @@ fn apply_verified_record_body(
             };
             let changes = extract_file_change_entries(&data);
             let combined_diff = combine_file_change_diffs(&changes, data.get("diff").and_then(Value::as_str));
+            let data_text = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let approval_type = data_text("type");
+            let is_command = approval_type.as_deref() == Some("command");
+            let command = approval_command_text(&data);
             let view = TimelineItemView::ApprovalRequest {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
@@ -9244,16 +12090,20 @@ fn apply_verified_record_body(
                     .and_then(Value::as_str)
                     .unwrap_or("command")
                     .to_owned(),
-                title: ["title", "command", "path"]
-                    .iter()
-                    .find_map(|key| data.get(*key).and_then(Value::as_str).filter(|text| !text.is_empty()))
-                    .unwrap_or("待审批操作")
-                    .to_owned(),
-                command: data
-                    .get("command")
-                    .or_else(|| data.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                title: data_text("title")
+                    .or_else(|| command.clone())
+                    .or_else(|| data_text("path"))
+                    .unwrap_or_else(|| "待审批操作".to_owned()),
+                command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
+                command: command.or_else(|| if is_command { None } else { data_text("path") }),
+                cwd: data_text("cwd").or_else(|| {
+                    data.pointer("/action/cwd")
+                        .and_then(Value::as_str)
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(str::to_owned)
+                }),
+                hosts: approval_hosts(&data),
+                approval_type,
                 reason: data
                     .get("reason")
                     .and_then(Value::as_str)
@@ -9370,10 +12220,14 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or(&item_id)
                 .to_owned();
-            let first_q = data
-                .get("questions")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first());
+            let questions =
+                data.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let first_q = questions.first();
+            let first_answer = first_q
+                .and_then(|q| q.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| data.get("answer")?.get(id))
+                .and_then(|a| serde_json::from_value::<QuestionAnswer>(a.clone()).ok());
             let prompt = first_q
                 .and_then(|q| q.get("prompt"))
                 .and_then(Value::as_str)
@@ -9403,15 +12257,20 @@ fn apply_verified_record_body(
                         .collect()
                 })
                 .unwrap_or_default();
+            let (selected, freeform_answer) =
+                first_answer.map(|a| (a.selected, a.other)).unwrap_or_default();
             let view = TimelineItemView::QuestionCard {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
+                bind: data.get("bind").and_then(Value::as_str).map(str::to_owned),
                 prompt,
                 multi_select,
                 options,
-                selected: vec![],
-                freeform_answer: None,
+                questions,
+                selected,
+                freeform_answer,
                 answered: status != "waiting",
+                skipped: !matches!(status, "waiting" | "completed"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -9425,6 +12284,52 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "secret_request" => {
+            // A record without the request id or binding an answer needs gets no card: it could
+            // only ever be shown, never answered.
+            if let Some(rec) = parse_secret_request(body) {
+                d.secret_wire.insert(
+                    (thread_id.to_owned(), rec.request.clone()),
+                    SecretWire {
+                        item_id: rec.item.clone(),
+                        bind: rec.bind.clone(),
+                        offers_use: rec.consumer_host.is_some(),
+                        offers_login: rec.login_runtime.is_some(),
+                    },
+                );
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    let slot = detail.timeline.iter_mut().find(|it| {
+                        it.id() == rec.item
+                            || matches!(it, TimelineItemView::SecretRequest { request_id: rid, .. } if rid == &rec.request)
+                    });
+                    // A cancelled record replaces `reason` with its cancellation code, so the
+                    // card keeps the description it already showed.
+                    let description = rec.reason.unwrap_or_else(|| match slot.as_deref() {
+                        Some(TimelineItemView::SecretRequest { description, .. }) => {
+                            description.clone()
+                        }
+                        _ => String::new(),
+                    });
+                    let view = TimelineItemView::SecretRequest {
+                        id: rec.item,
+                        request_id: rec.request,
+                        env_name: rec.label,
+                        description,
+                        status: rec.status,
+                        url: rec.url,
+                        consumer_host: rec.consumer_host,
+                        login_runtime: rec.login_runtime,
+                        ttl_secs: rec.ttl_secs,
+                        delivered_mode: rec.delivered_mode,
+                        ts_ms: ts,
+                    };
+                    match slot {
+                        Some(slot) => *slot = view,
+                        None => detail.timeline.push(view),
+                    }
+                }
+            }
+        }
         "user_message" => {
             let text = data
                 .get("text")
@@ -9432,24 +12337,55 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let view = TimelineItemView::UserMessage {
-                id: item_id.clone(),
-                text: text.clone(),
-                attachments: vec![],
-                ts_ms: ts,
-            };
+            // `pending`/`waiting` messages are still in the daemon's queue, not in the conversation.
+            // Agent-origin ones (wakes, subtask results) are not the user's to edit or remove.
+            let from_user = data.get("origin").and_then(Value::as_str) != Some("agent");
+            let queued = from_user && matches!(status, "pending" | "waiting");
+            // Removed or expired before it was ever sent.
+            let withdrawn = from_user && status == "cancelled" && data.get("queue").is_some();
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
-                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
-                    *slot = view;
+                if queued {
+                    let attachment_count = data
+                        .get("attachments")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if let Some(message) =
+                        detail.queued_messages.iter_mut().find(|m| m.id == item_id)
+                    {
+                        message.text = text.clone();
+                        message.attachment_count = attachment_count;
+                    } else {
+                        detail.queued_messages.push(QueuedMessageView {
+                            id: item_id.clone(),
+                            text: text.clone(),
+                            attachment_count,
+                            queued_at_ms: ts,
+                        });
+                    }
                 } else {
-                    detail.timeline.push(view);
+                    detail.queued_messages.retain(|m| m.id != item_id);
                 }
-                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
-                detail.summary.preview = text.chars().take(90).collect();
             }
-            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
-                sum.updated_at_ms = sum.updated_at_ms.max(ts);
-                sum.preview = text.chars().take(90).collect();
+            if !queued && !withdrawn {
+                let view = TimelineItemView::UserMessage {
+                    id: item_id.clone(),
+                    text: text.clone(),
+                    attachments: vec![],
+                    ts_ms: ts,
+                };
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                        *slot = view;
+                    } else {
+                        detail.timeline.push(view);
+                    }
+                    detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+                    detail.summary.preview = text.chars().take(90).collect();
+                }
+                if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                    sum.updated_at_ms = sum.updated_at_ms.max(ts);
+                    sum.preview = text.chars().take(90).collect();
+                }
             }
         }
         "assistant_message" => {
@@ -9463,10 +12399,15 @@ fn apply_verified_record_body(
             let interrupted = matches!(status, "interrupted" | "cancelled");
             let buffered_text = d
                 .thread_streams
-                .get(thread_id)
-                .and_then(|s| s.assistant.as_ref())
+                .get_mut(thread_id)
+                .and_then(|s| s.assistant.as_mut())
                 .filter(|b| b.item_id == item_id)
-                .map(StreamItemBuffer::assembled);
+                .map(|buf| {
+                    if streaming {
+                        buf.push_durable(&markdown);
+                    }
+                    buf.assembled()
+                });
             if !streaming {
                 let stream = d.thread_streams.entry(thread_id.to_owned()).or_default();
                 stream.finalized_items.insert(item_id.clone());
@@ -9480,7 +12421,21 @@ fn apply_verified_record_body(
             }
             // If this is a `running` placeholder or an `interrupted`/`cancelled` record with empty
             // `text`, preserve the already-buffered streamed text rather than blanking it out.
-            let effective_markdown = if (streaming || interrupted) && markdown.is_empty() {
+            // A `running` record can also carry a durable prefix that is behind the live text.
+            let effective_markdown = if let (true, Some(live)) = (streaming, &buffered_text) {
+                live.clone()
+            } else if streaming {
+                let live = d
+                    .thread_details
+                    .get(thread_id)
+                    .map(|detail| shown_stream_text(&detail.timeline, &item_id))
+                    .unwrap_or_default();
+                if live.starts_with(&markdown) {
+                    live
+                } else {
+                    markdown
+                }
+            } else if interrupted && markdown.is_empty() {
                 buffered_text.unwrap_or(markdown)
             } else {
                 markdown
@@ -9588,7 +12543,8 @@ fn apply_verified_record_body(
             }
         }
         "run" => {
-            let running = status == "running";
+            // A run that waits for an approval is still the run that a steer has to name.
+            let running = matches!(status, "running" | "pending" | "waiting");
             let interrupted = matches!(status, "interrupted" | "cancelled");
             if running {
                 d.active_run_items.insert(
@@ -9636,6 +12592,12 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "artifact" => {
+            // Machine-authored metadata is validated once; a rejected record leaves no card.
+            if let Some(record) = parse_artifact_record(body) {
+                apply_artifact_record(d, thread_id, record);
+            }
+        }
         "notice" | "error" => {
             if kind == "error" {
                 d.active_run_items.remove(thread_id);
@@ -9652,6 +12614,7 @@ fn apply_verified_record_body(
             let text = data
                 .get("body")
                 .or_else(|| data.get("message"))
+                .or_else(|| data.get("text"))
                 .or_else(|| data.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
@@ -9665,6 +12628,7 @@ fn apply_verified_record_body(
                 },
                 text,
                 ts_ms: ts,
+                data: Some(data),
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
@@ -10002,6 +12966,54 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
         }
     }
     (add, del)
+}
+
+/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+fn approval_command_text(data: &Value) -> Option<String> {
+    let format = |value: &Value| -> Option<String> {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Array(argv) => argv
+                .iter()
+                .map(|part| part.as_str().map_or_else(|| part.to_string(), str::to_owned))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::Object(object) => object.get("shell")?.as_str()?.to_owned(),
+            _ => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    };
+    data.get("command")
+        .and_then(format)
+        .or_else(|| data.pointer("/action/command").and_then(format))
+}
+
+fn approval_hosts(data: &Value) -> Vec<String> {
+    data.get("hosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether approving grants something the command text does not show.
+/// Mirrors `isCompleteCommandApproval` in `packages/client-core/src/models/diff-parser.ts`.
+fn approval_asks_for_more(data: &Value) -> bool {
+    let is_set = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    };
+    is_set(data.get("hosts"))
+        || is_set(data.get("changes"))
+        || is_set(data.get("diffs"))
+        || ["env", "additionalPermissions", "network"]
+            .iter()
+            .any(|key| is_set(data.pointer(&format!("/action/{key}"))))
 }
 
 fn extract_file_change_entries(data: &Value) -> Vec<FileChangeEntryView> {

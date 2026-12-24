@@ -540,6 +540,12 @@ export function buildStepEnv(
   if (opts.cliVersion) {
     webEnv.VITE_BOSUN_CLI_VERSION = opts.cliVersion;
   }
+  // Same rule as `package-macos.ts` / `package-linux.ts`: a package built against the default
+  // production service stores device keys and the local database in the production namespace
+  // (`dev.bosun.*`); one built against a custom endpoint keeps the development namespace
+  // (`dev.bosun.dev.*`). Always set explicitly — `bosun-client-core` reads it with `option_env!`,
+  // and an inherited or missing value would silently ship production builds on dev storage.
+  cargoEnv.BOSUN_RELEASE_STORAGE = opts.apiOrigin ? "0" : "1";
   return { webEnv, cargoEnv };
 }
 

@@ -3,6 +3,7 @@ import { ChevronDown, FileText, Folder, Plus, X } from "lucide-react";
 import {
   buildModelChoice,
   createPendingAttachmentFromFile,
+  defaultMachine,
   EMPTY_PROJECT_CONTEXT,
   runtimeCatalogs,
   strictestMode,
@@ -11,6 +12,7 @@ import {
   type ProjectHomes,
   type ThreadId,
 } from "@bosun/client-core";
+import { AddRepositoryDialog, canAddRepository } from "./AddRepositoryDialog.tsx";
 import { ChoiceSelect, type ChoiceOption } from "./FormControls.tsx";
 import { useModalFocus } from "./useModalFocus.ts";
 
@@ -23,19 +25,18 @@ export function NewProjectDialog({
   onClose,
   onOpenProject,
   onCreated,
-  onAddFolder,
 }: {
   source: BosunDataSource;
   homes: ProjectHomes;
   onClose: () => void;
   onOpenProject: (key: string) => void;
   onCreated: (threadId: ThreadId) => void;
-  onAddFolder: () => void;
 }) {
-  const machines = source.machines().filter(m => m.online);
+  const all = source.machines();
+  const machines = all.filter(m => m.online);
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
-  const [machineId, setMachineId] = useState(() => (machines.find(m => m.isLocal) ?? machines[0])?.id ?? "");
+  const [machineId, setMachineId] = useState(() => defaultMachine([], machines)?.id ?? "");
   const [folderId, setFolderId] = useState<string | null>(null);
   const [files, setFiles] = useState<PendingAttachment[]>([]);
   const [note, setNote] = useState<string | null>(null);
@@ -48,12 +49,13 @@ export function NewProjectDialog({
   const [error, setError] = useState<string | null>(null);
 
   const [discarding, setDiscarding] = useState(false);
+  const [adding, setAdding] = useState(false);
   const dialog = useRef<HTMLFormElement>(null);
   useModalFocus(dialog);
 
   const dirty = Boolean(name.trim() || goal.trim() || folderId || files.length > 0);
   const dismiss = () => {
-    if (busy) return;
+    if (busy || adding) return;
     if (dirty) setDiscarding(true);
     else onClose();
   };
@@ -67,7 +69,8 @@ export function NewProjectDialog({
 
   const machine = machines.find(m => m.id === machineId);
   const folder = machine?.projects.find(p => p.id === folderId);
-  const existing = folder
+  // Once this dialog created its project, the directory belongs to that one, and a retry has to finish it.
+  const existing = folder && !createdId.current
     ? homes.list.find(h => h.chat && h.members.some(x => x.machineId === machineId && x.projectId === folder.id))
     : undefined;
   const catalog = runtimeCatalogs(machine ?? null)[0];
@@ -134,7 +137,7 @@ export function NewProjectDialog({
         // The browser gives only the name of a folder, so it has to be one that a machine already registered.
         const owner = [machine, ...machines].find(m => m?.projects.some(p => p.name === entry.name));
         if (owner) pickFolder(owner.id, owner.projects.find(p => p.name === entry.name)!.id);
-        else setNote(`“${entry.name}”还没有登记，请先在机器上登记这个目录。`);
+        else setNote(`“${entry.name}”还没有添加，请点“添加仓库…”选择它。`);
       } else {
         const file = item.getAsFile();
         if (file) dropped.push(file);
@@ -152,21 +155,24 @@ export function NewProjectDialog({
   const contextOptions: ChoiceOption[] = [
     ...(source.sendsFiles ? [{ value: "files", label: "添加文件…" }] : []),
     ...(machine?.projects.map(p => ({ value: `folder:${p.id}`, label: p.name })) ?? []),
-    { value: "register", label: "登记新目录…" },
+    ...(canAddRepository(source) ? [{ value: "add", label: "添加仓库…" }] : []),
   ];
   const addContext = (value: string) => {
     setNote(null);
+    setError(null);
     if (value === "files") fileInput.current?.click();
-    else if (value === "register") onAddFolder();
+    else if (value === "add") setAdding(true);
     else setFolderId(value.slice("folder:".length));
   };
 
-  const caption = existing ? `这个目录已经属于项目“${existing.name}”。` : (error ?? blocked ?? note);
+  const caption = error ?? (existing ? `这个目录已经属于项目“${existing.name}”。` : (blocked ?? note));
 
   return (
+    <>
     <div
       className="bosun-modal-backdrop"
       data-testid="new-project-dialog"
+      hidden={adding}
       onMouseDown={e => {
         if (e.target === e.currentTarget) dismiss();
       }}
@@ -236,12 +242,12 @@ export function NewProjectDialog({
               <span className="bosun-form-field__label">
                 上下文<em>可选</em>
               </span>
-              {machine && machines.length > 1 && (
+              {machine && (
                 <ChoiceSelect
                   ariaLabel="机器"
                   testId="new-project-machine"
                   value={machineId}
-                  options={machines.map(m => ({ value: m.id, label: m.name }))}
+                  options={all.map(m => ({ value: m.id, label: m.online ? m.name : `${m.name}（离线）`, disabled: !m.online }))}
                   onChange={id => {
                     setMachineId(id);
                     if (id !== machineId) setFolderId(null);
@@ -345,6 +351,18 @@ export function NewProjectDialog({
         </footer>
       </form>
     </div>
+    {adding && (
+      <AddRepositoryDialog
+        source={source}
+        machineId={machineId}
+        onClose={() => setAdding(false)}
+        onAdded={(owner, id) => {
+          pickFolder(owner, id);
+          setAdding(false);
+        }}
+      />
+    )}
+    </>
   );
 }
 

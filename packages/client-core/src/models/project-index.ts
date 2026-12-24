@@ -49,7 +49,7 @@ function groupBy<T>(items: readonly T[], keyOf: (item: T) => string): Map<string
  * - The same Git remote on different machines is one project, whatever each machine calls it.
  * - Two directories of one remote on the same machine (a monorepo's packages, or two clones) stay apart. Their
  *   names then decide which directory on another machine they belong with.
- * - Directories without a known remote fall back to their name. They never join a project that has a remote.
+ * - A directory without a remote belongs only to the machine that registered it.
  */
 export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
   const projects = new Map<string, LogicalProject>();
@@ -98,7 +98,9 @@ export function buildProjectIndex(machines: readonly Machine[]): ProjectIndex {
     for (const entry of entries) add(`remote:${remote}`, displayName, entry);
   }
   for (const [name, entries] of groupBy(withoutRemote, e => normalizeName(e.name))) {
-    addNamed(`project:${name}`, entries);
+    for (const entry of entries) {
+      add(entries.length === 1 ? `project:${name}` : memberKey(entry.machineId, entry.projectId), entry.name, entry);
+    }
   }
 
   const registered = [...projects.values()];

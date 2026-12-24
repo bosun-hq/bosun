@@ -17,15 +17,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use bosun_client_core::bosun_crypto::{b64u, ed25519_verify, random_bytes};
+use bosun_client_core::bosun_crypto::{b64u, ed25519_verify, random_bytes, thread_id_of};
 use bosun_client_core::bosun_protocol::{
-    CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, PermissionMode, RelayAuthChallenge,
+    WorkspaceMode,    CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, PermissionMode, RelayAuthChallenge,
     RelayAuthMode, RuntimeId, build_command, build_discovery, create_device, join_request,
     open_command, open_grant, relay_auth_digest,
 };
 use bosun_client_core::{
     ActionOutcome, AuthState, ClientAction, ClientEngine, ConnectionState,
     EncryptedFileCredentialStore, LiveEngineConfig, LocalStore, ScheduleWakeInput, WakeJobView,
+    CreateThreadRequest,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -61,6 +62,7 @@ struct MockLocalDaemonState {
     received_ops: Vec<String>,
     disc_seq: u64,
     claude_remaining: f64,
+    cleanup_after: String,
 }
 
 impl MockLocalDaemonState {
@@ -77,6 +79,7 @@ impl MockLocalDaemonState {
             received_ops: Vec::new(),
             disc_seq: 1,
             claude_remaining: 0.42,
+            cleanup_after: "2h".into(),
         }
     }
 
@@ -92,6 +95,7 @@ impl MockLocalDaemonState {
             "name": "Local MacBook Pro",
             "os": "macOS",
             "at": now,
+            "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
             "runtimes": [
                 {
                     "id": "claude",
@@ -497,6 +501,16 @@ fn spawn_mock_local_relay(
                                             "reason": "applied",
                                         })
                                     }
+                                    "workspace_cleanup_settings" => {
+                                        guard.cleanup_after = body["after"].as_str().unwrap().into();
+                                        extra_disc = Some(guard.build_disc_envelope());
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": "accepted",
+                                            "disposition": "applied",
+                                        })
+                                    }
                                     "runtime_refresh" => {
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
@@ -504,6 +518,21 @@ fn spawn_mock_local_relay(
                                             "replyTo": env.id,
                                             "outcome": "accepted",
                                             "reason": "applied",
+                                        })
+                                    }
+                                    "thread_create" => {
+                                        let expected = thread_id_of(
+                                            &account_id,
+                                            &machine_id,
+                                            body["nonce"].as_str().unwrap(),
+                                        )
+                                        .unwrap();
+                                        let ok = body["thread"] == expected.as_str();
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": if ok { "accepted" } else { "rejected" },
+                                            "reason": if ok { "applied" } else { "bad_thread_id" },
                                         })
                                     }
                                     _ => json!({
@@ -613,6 +642,25 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
     assert_eq!(codex_rt.limits[0]["window"], "unknown");
     assert!(codex_rt.limits[0]["resetAt"].is_null(), "legacy runtime must NEVER invent resetAt");
 
+    // A new thread is named after the local connection's own account.
+    engine1
+        .dispatch(ClientAction::CreateThread(CreateThreadRequest {
+            machine_id: daemon_device_id.clone(),
+            project_id: Some("prj_local".into()),
+            workspace_mode: WorkspaceMode::MainDir,
+            runtime: RuntimeId::Claude,
+            model: None,
+            permission_mode: PermissionMode::AutoEdit,
+            title: None,
+            initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
+            successor: None,
+        }))
+        .await
+        .expect("the local daemon accepts the thread id");
+
     // RefreshUsage dispatches real signed `quota_refresh` and updates structured limits from new discovery
     engine1
         .dispatch(ClientAction::RefreshUsage {
@@ -635,6 +683,22 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
         .await,
         "quota_refresh must propagate updated real window remaining value"
     );
+
+    // The saved cleanup delay reaches the daemon and the machine view reports what it holds.
+    let cleanup = || {
+        let st = engine1.state();
+        st.machines.iter().find(|m| m.id == daemon_device_id).unwrap().workspace_cleanup.clone()
+    };
+    assert_eq!(cleanup().as_deref(), Some("2h"));
+    engine1
+        .dispatch(ClientAction::SetWorkspaceCleanup {
+            machine_id: daemon_device_id.clone(),
+            after: "6h".into(),
+        })
+        .await
+        .expect("set workspace cleanup");
+    assert_eq!(daemon_state.lock().unwrap().cleanup_after, "6h");
+    assert_eq!(cleanup().as_deref(), Some("6h"));
 
     // Verify Track 2: Real Wake/Cron CRUD over local-relay.sock
     let created1 = match engine1

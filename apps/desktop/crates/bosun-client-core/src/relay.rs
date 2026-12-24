@@ -211,7 +211,12 @@ pub enum RelayWireMessage {
         device: String,
         online: Vec<String>,
         meta_resume: bool,
+        /// The account has thread deletion enabled, so blob exchanges must name their thread.
+        thread_delete: bool,
     },
+    /// Reply to a `blob_put` / `blob_commit` exchange (`id` starts with `blob:`), passed through
+    /// untyped: a `rejected` reply must keep its `id` so the waiting upload can be failed.
+    BlobReply(Value),
     Devs {
         entries: Vec<Value>,
         head: Option<u64>,
@@ -312,6 +317,8 @@ pub enum RelayWireMessage {
     Error {
         code: String,
         message: String,
+        /// The command this error answers.
+        id: Option<String>,
     },
     Unknown(Value),
 }
@@ -326,6 +333,7 @@ pub enum RelayEvent {
         device: String,
         online: Vec<String>,
         meta_resume: bool,
+        thread_delete: bool,
     },
     Message(RelayWireMessage),
     Disconnected {
@@ -333,6 +341,9 @@ pub enum RelayEvent {
         next_retry_ms: u64,
     },
 }
+
+/// Exchange ids for blob storage requests; replies carrying one bypass typed parsing.
+pub const BLOB_EXCHANGE_ID_PREFIX: &str = "blob:";
 
 /// Parses a JSON text frame from the relay into a typed `RelayWireMessage`.
 pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
@@ -342,6 +353,14 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
         .get("t")
         .and_then(Value::as_str)
         .ok_or_else(|| RelayError::Protocol("Relay message missing 't' field".into()))?;
+
+    if val
+        .get("id")
+        .and_then(Value::as_str)
+        .is_some_and(|id| id.starts_with(BLOB_EXCHANGE_ID_PREFIX))
+    {
+        return Ok(RelayWireMessage::BlobReply(val));
+    }
 
     match msg_type {
         "challenge" => {
@@ -369,10 +388,15 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 .get("metaResume")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let thread_delete = val
+                .get("threadDelete")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             Ok(RelayWireMessage::Welcome {
                 device,
                 online,
                 meta_resume,
+                thread_delete,
             })
         }
         "dev" => Ok(RelayWireMessage::Devs {
@@ -704,7 +728,8 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 .and_then(Value::as_str)
                 .unwrap_or(&code)
                 .to_owned();
-            Ok(RelayWireMessage::Error { code, message })
+            let id = val.get("id").and_then(Value::as_str).map(str::to_owned);
+            Ok(RelayWireMessage::Error { code, message, id })
         }
         _ => Ok(RelayWireMessage::Unknown(val)),
     }
@@ -887,7 +912,12 @@ impl RelayHandle {
     pub async fn submit_command(&self, envelope: &CommandEnvelope) -> Result<(), RelayError> {
         let env = serde_json::to_value(envelope)
             .map_err(|e| RelayError::Protocol(e.to_string()))?;
-        self.send(RelayOutbound::Raw(env)).await
+        self.submit_command_raw(env).await
+    }
+
+    /// Sends a signed envelope that was already serialized, for example to repeat it after a reconnect.
+    pub async fn submit_command_raw(&self, envelope: Value) -> Result<(), RelayError> {
+        self.send(RelayOutbound::Raw(envelope)).await
     }
 
     pub async fn acknowledge(&self, id: impl Into<String>) -> Result<(), RelayError> {
@@ -934,12 +964,26 @@ impl RelayClient {
                 attempt = attempt.saturating_add(1);
                 let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
 
-                match run_single_session(&config, &mut out_rx, &ev_tx, &mut shut_rx).await {
+                let mut established = false;
+                match run_single_session(
+                    &config,
+                    &mut out_rx,
+                    &ev_tx,
+                    &mut shut_rx,
+                    &mut established,
+                )
+                .await
+                {
                     Ok(()) => {
                         // Clean shutdown requested.
                         break;
                     }
                     Err(err) => {
+                        if established {
+                            // A session that authenticated ends the failure streak: restart the
+                            // backoff instead of penalising every later drop with the max delay.
+                            attempt = 1;
+                        }
                         let delay = config.backoff.delay_for_attempt(attempt);
                         warn!(%err, attempt, retry_ms = delay.as_millis() as u64, "relay disconnected");
                         let _ = ev_tx
@@ -977,7 +1021,7 @@ impl RelayClient {
             .map_err(|_| RelayError::Transport("Connection timed out".into()))?
             .map_err(|e| RelayError::Transport(e.to_string()))?;
 
-        let (device, online, meta_resume) = perform_handshake(&config, &mut ws).await?;
+        let (device, online, meta_resume, thread_delete) = perform_handshake(&config, &mut ws).await?;
 
         let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(128);
         let (ev_tx, ev_rx) = mpsc::channel::<RelayEvent>(256);
@@ -988,6 +1032,7 @@ impl RelayClient {
                 device: device.clone(),
                 online: online.clone(),
                 meta_resume,
+                thread_delete,
             })
             .await;
 
@@ -1020,6 +1065,7 @@ async fn run_single_session(
     out_rx: &mut mpsc::Receiver<RelayOutbound>,
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
+    established: &mut bool,
 ) -> Result<(), RelayError> {
     let url = config.validate_url()?;
     let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
@@ -1027,12 +1073,14 @@ async fn run_single_session(
         .map_err(|_| RelayError::Transport("Connection timed out".into()))?
         .map_err(|e| RelayError::Transport(e.to_string()))?;
 
-    let (device, online, meta_resume) = perform_handshake(config, &mut ws).await?;
+    let (device, online, meta_resume, thread_delete) = perform_handshake(config, &mut ws).await?;
+    *established = true;
     let _ = ev_tx
         .send(RelayEvent::Connected {
             device,
             online,
             meta_resume,
+            thread_delete,
         })
         .await;
 
@@ -1044,7 +1092,7 @@ async fn run_single_session(
 async fn perform_handshake<S>(
     config: &RelayClientConfig,
     ws: &mut tokio_tungstenite::WebSocketStream<S>,
-) -> Result<(String, Vec<String>, bool), RelayError>
+) -> Result<(String, Vec<String>, bool, bool), RelayError>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
@@ -1078,7 +1126,8 @@ where
             device,
             online,
             meta_resume,
-        } => Ok((device, online, meta_resume)),
+            thread_delete,
+        } => Ok((device, online, meta_resume, thread_delete)),
         RelayWireMessage::Challenge(challenge) => {
             let auth = relay_auth_response(&config.account_id, &config.identity, &challenge)
                 .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
@@ -1093,8 +1142,9 @@ where
                     device,
                     online,
                     meta_resume,
-                } => Ok((device, online, meta_resume)),
-                RelayWireMessage::Error { code, message } => {
+                    thread_delete,
+                } => Ok((device, online, meta_resume, thread_delete)),
+                RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
                 other => Err(RelayError::AuthFailed(format!(
@@ -1102,7 +1152,7 @@ where
                 ))),
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             Err(RelayError::AuthFailed(format!("{code}: {message}")))
         }
         other => Err(RelayError::Protocol(format!(
@@ -1270,8 +1320,23 @@ async fn read_ndjson_line<R>(
 where
     R: tokio::io::AsyncRead + Unpin,
 {
+    let mut partial: Vec<u8> = Vec::with_capacity(256);
+    read_ndjson_line_resumable(reader, &mut partial, timeout).await
+}
+
+/// Cancel-safe NDJSON line read: bytes consumed for a still-incomplete frame are kept in
+/// `partial`, and the only suspension point (`fill_buf`) consumes nothing, so dropping this
+/// future (e.g. inside `tokio::select!`) and calling it again resumes the same frame intact.
+#[cfg(unix)]
+async fn read_ndjson_line_resumable<R>(
+    reader: &mut BufReader<R>,
+    partial: &mut Vec<u8>,
+    timeout: Duration,
+) -> Result<String, RelayError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     let fut = async {
-        let mut buf: Vec<u8> = Vec::with_capacity(256);
         loop {
             let chunk = reader
                 .fill_buf()
@@ -1283,25 +1348,26 @@ where
                 ));
             }
             if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
-                if buf.len() + pos > MAX_LOCAL_RELAY_LINE_BYTES {
+                if partial.len() + pos > MAX_LOCAL_RELAY_LINE_BYTES {
                     return Err(RelayError::Protocol(
                         "Local relay frame exceeded 2 MiB limit".into(),
                     ));
                 }
-                buf.extend_from_slice(&chunk[..pos]);
+                partial.extend_from_slice(&chunk[..pos]);
                 reader.consume(pos + 1);
-                if buf.last() == Some(&b'\r') {
-                    buf.pop();
+                let mut line = std::mem::take(partial);
+                if line.last() == Some(&b'\r') {
+                    line.pop();
                 }
-                return String::from_utf8(buf)
+                return String::from_utf8(line)
                     .map_err(|_| RelayError::Protocol("Local relay frame is not valid UTF-8".into()));
             }
-            if buf.len() + chunk.len() > MAX_LOCAL_RELAY_LINE_BYTES {
+            if partial.len() + chunk.len() > MAX_LOCAL_RELAY_LINE_BYTES {
                 return Err(RelayError::Protocol(
                     "Local relay frame exceeded 2 MiB limit".into(),
                 ));
             }
-            buf.extend_from_slice(chunk);
+            partial.extend_from_slice(chunk);
             let consumed = chunk.len();
             reader.consume(consumed);
         }
@@ -1549,6 +1615,7 @@ pub fn spawn_local_unix_relay(
             attempt = attempt.saturating_add(1);
             let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
 
+            let mut established = false;
             match run_single_local_unix_session(
                 &socket_path,
                 &account_id,
@@ -1557,11 +1624,15 @@ pub fn spawn_local_unix_relay(
                 &mut out_rx,
                 &ev_tx,
                 &mut shut_rx,
+                &mut established,
             )
             .await
             {
                 Ok(()) => break,
                 Err(err) => {
+                    if established {
+                        attempt = 1;
+                    }
                     let delay = backoff.delay_for_attempt(attempt);
                     warn!(%err, attempt, retry_ms = delay.as_millis() as u64, "local relay disconnected");
                     let _ = ev_tx
@@ -1597,6 +1668,7 @@ async fn run_single_local_unix_session(
     out_rx: &mut mpsc::Receiver<RelayOutbound>,
     ev_tx: &mpsc::Sender<RelayEvent>,
     shut_rx: &mut watch::Receiver<bool>,
+    established: &mut bool,
 ) -> Result<(), RelayError> {
     let (std_stream, verified_path, inode, uid) =
         editor::connect_verified_local_relay_stream(Some(socket_path))
@@ -1625,6 +1697,7 @@ async fn run_single_local_unix_session(
             device,
             online,
             meta_resume,
+            ..
         } => (device, online, meta_resume),
         RelayWireMessage::Challenge(challenge) => {
             let auth = relay_auth_response(account_id, identity, &challenge)
@@ -1638,8 +1711,9 @@ async fn run_single_local_unix_session(
                     device,
                     online,
                     meta_resume,
+                    ..
                 } => (device, online, meta_resume),
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     return Err(RelayError::AuthFailed(format!("{code}: {message}")));
                 }
                 other => {
@@ -1649,7 +1723,7 @@ async fn run_single_local_unix_session(
                 }
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             return Err(RelayError::AuthFailed(format!("{code}: {message}")));
         }
         other => {
@@ -1659,15 +1733,21 @@ async fn run_single_local_unix_session(
         }
     };
 
+    *established = true;
     let _ = ev_tx
         .send(RelayEvent::Connected {
             device,
             online,
             meta_resume,
+            // The local daemon socket has no blob storage behind it.
+            thread_delete: false,
         })
         .await;
 
     // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
+    // `partial_line` outlives each `select!` round so a read cancelled by another branch never
+    // loses the bytes it already consumed from a frame spanning several socket reads.
+    let mut partial_line: Vec<u8> = Vec::new();
     loop {
         tokio::select! {
             _ = shut_rx.changed() => {
@@ -1686,7 +1766,11 @@ async fn run_single_local_unix_session(
                 let text = msg.to_wire_json()?;
                 write_ndjson_line(&mut write_half, &text).await?;
             }
-            maybe_line = read_ndjson_line(&mut reader, Duration::from_secs(3600)) => {
+            maybe_line = read_ndjson_line_resumable(
+                &mut reader,
+                &mut partial_line,
+                Duration::from_secs(3600),
+            ) => {
                 let line = maybe_line?;
                 if line.trim().is_empty() {
                     continue;
@@ -1768,7 +1852,7 @@ pub(crate) async fn connect_raw_auth_ws(
                 .map_err(|e| RelayError::Transport(e.to_string()))?;
             match read_next_wire_msg(&mut ws, timeout).await? {
                 RelayWireMessage::Welcome { device, .. } if device == member_id => Ok(ws),
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
                 other => Err(RelayError::AuthFailed(format!(
@@ -1776,7 +1860,7 @@ pub(crate) async fn connect_raw_auth_ws(
                 ))),
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             Err(RelayError::AuthFailed(format!("{code}: {message}")))
         }
         other => Err(RelayError::Protocol(format!(
@@ -2550,4 +2634,39 @@ pub async fn recover_joined_device_ws(
     Err(RelayError::Protocol(
         "Failed to join device after repeated sequence conflicts".into(),
     ))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resumable_ndjson_read_survives_cancellation_mid_frame() {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        // Tiny buffer forces the frame to span several `fill_buf` rounds.
+        let mut reader = BufReader::with_capacity(8, rx);
+        let mut partial = Vec::new();
+
+        tx.write_all(b"{\"t\":\"hel").await.unwrap();
+        // Dropped while the frame is still incomplete, exactly as `tokio::select!` drops the
+        // read when the outbound or shutdown branch wins the race.
+        let cancelled = tokio::time::timeout(
+            Duration::from_millis(50),
+            read_ndjson_line_resumable(&mut reader, &mut partial, Duration::from_secs(5)),
+        )
+        .await;
+        assert!(cancelled.is_err(), "incomplete frame must still be pending");
+        assert!(!partial.is_empty(), "consumed bytes must be retained, not dropped");
+
+        tx.write_all(b"lo\"}\r\n{\"t\":\"next\"}\n").await.unwrap();
+        let first = read_ndjson_line_resumable(&mut reader, &mut partial, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(first, "{\"t\":\"hello\"}");
+        let second = read_ndjson_line_resumable(&mut reader, &mut partial, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(second, "{\"t\":\"next\"}");
+        assert!(partial.is_empty());
+    }
 }

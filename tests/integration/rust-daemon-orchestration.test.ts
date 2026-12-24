@@ -35,13 +35,19 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     expect(source.liveAgents()).toEqual([]);
     expect(took).toBeLessThan(3000);
 
-    // The same work is asked again, and an answer given now is the one the agent gets.
+    // Nothing runs a second time by itself. The user sees why it stopped, and the conversation goes on when they write.
     source.release("go");
+    const asked = source.prompts().length;
     source.start();
-    const again = await source.waitFor(asking, r => waiting(r) && r.item !== before.item, "approval after the restart");
+    for (const thread of [busy, asking]) await source.waitFor(thread, r => r.data.code === "server_restarted", "notice");
+    await Bun.sleep(1000);
+    expect(source.prompts().length).toBe(asked);
+    await source.send(busy, "go on");
+    await source.waitFor(busy, r => r.kind === "assistant_message" && r.data.text === "ok: go on", "a new message");
+    await source.send(asking, "Continue where you left off.");
+    const again = await source.waitFor(asking, r => waiting(r) && r.item !== before.item, "a new approval");
     expect(await source.decide(asking, again)).toMatchObject({ outcome: "accepted" });
     await source.waitFor(asking, r => r.kind === "assistant_message" && r.data.text === "decided accept", "answer reaches Codex");
-    await source.waitFor(busy, r => r.kind === "assistant_message" && r.data.text === "finished", "the running turn is taken up again");
     expect(source.decisions()).toEqual(["accept"]);
     const opened = source.events().filter(e => e.event.startsWith("thread/"));
     expect(opened.map(e => e.event).sort()).toEqual(["thread/resume", "thread/resume", "thread/start", "thread/start"]);

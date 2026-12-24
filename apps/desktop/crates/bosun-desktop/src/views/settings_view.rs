@@ -985,10 +985,19 @@ impl BosunApp {
                                 if let Some(s) =
                                     this.custom_usage_sources.iter_mut().find(|x| x.id == id_ref)
                                 {
+                                    // No fetcher is wired for custom sources yet: never
+                                    // present a fabricated balance as a refreshed value.
                                     s.last_refreshed = "刚刚".into();
-                                    s.summary = "余额 $42.80 · 刚刚刷新".into();
+                                    s.summary = match s.balance_usd {
+                                        Some(balance) => format!("余额 ${balance:.2} · 示例数据"),
+                                        None => "尚未接入用量查询，暂无数据".into(),
+                                    };
                                 }
-                                this.set_local_toast(NoticeTone::Info, "已刷新用量来源", cx);
+                                this.set_local_toast(
+                                    NoticeTone::Info,
+                                    "自定义用量来源暂未接入实时查询",
+                                    cx,
+                                );
                             }),
                         ))
                         .child(secondary_button(

@@ -566,7 +566,7 @@ export class BlobService {
       Response.json({ code }, { status, headers: { "Cache-Control": "no-store" } });
     if (this.stopping.signal.aborted) return jsonError(503, "unavailable");
     if (req.method !== "POST") return jsonError(405, "method_not_allowed");
-    if (!this.opts.objects.betterUpload || !authenticateDevice) return jsonError(404, "storage_unavailable");
+    if (!authenticateDevice) return jsonError(404, "storage_unavailable");
 
     const rawBody = await readBoundedRequestBytes(req, MAX_UPLOAD_CONTROL_BYTES);
     if (!rawBody) return jsonError(413, "too_large");

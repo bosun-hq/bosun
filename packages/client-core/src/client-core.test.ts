@@ -1111,6 +1111,104 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     }
   });
 
+  test("DesktopBridgeDataSource sends queue edits, decline reasons, secret declines and cleanup settings, and surfaces refusals", async () => {
+    const dispatched: Record<string, unknown>[] = [];
+    let refusal: string | null = null;
+    const srv = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (new URL(req.url).pathname !== "/api/desktop/action") return Response.json({ ok: true });
+        dispatched.push((await req.json()) as Record<string, unknown>);
+        return refusal
+          ? Response.json({ ok: false, error: refusal }, { status: 400 })
+          : Response.json({ ok: true, outcome: {} });
+      },
+    });
+    const summary = {
+      id: "thr_1", title: "Actions", machineId: "dev_m1", machineName: "Workstation", projectName: "bosun", runtime: "codex",
+      model: "", permissionMode: "auto_edit", workspaceMode: "worktree", badge: "done", unreadCount: 0,
+      pendingAttentionCount: 0, pinned: false, archived: false, preview: "", updatedAtMs: 1,
+    };
+    const machine = { id: "dev_m1", name: "Workstation", platform: "macOS", online: true, isLocal: true, lastSeenMs: 1, runtimes: [] };
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: `http://127.0.0.1:${srv.port}`, token: "tok_test", client: "bosun-desktop" },
+      {
+        state: {
+          connectionState: { kind: "connected" },
+          authState: { kind: "local_only" },
+          machines: [{ ...machine, workspaceCleanup: "6h" }, { ...machine, id: "dev_m2", workspaceCleanup: "bogus" }],
+          projects: [],
+          threads: [summary],
+          attention: [],
+          subtasks: [],
+          usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+        },
+        threadDetails: {
+          thr_1: {
+            summary,
+            timeline: [
+              {
+                kind: "question_card", id: "itm_1", request_id: "req_1", prompt: "Database?", multi_select: false, options: [],
+                questions: [
+                  { id: "db", prompt: "Database?", allowOther: false, options: [{ label: "SQLite" }] },
+                  { id: "notes", prompt: "Anything else?", allowOther: true, options: [] },
+                ],
+                selected: [], answered: false, ts_ms: 1,
+              },
+              { kind: "question_card", id: "itm_2", request_id: "req_2", prompt: "Skip?", options: [], selected: [], answered: true, skipped: true, ts_ms: 1 },
+            ],
+            isRunning: false,
+            queuedMessages: [],
+            contextUsedTokens: 0,
+            contextLimitTokens: 1,
+          },
+        },
+      },
+    );
+    try {
+      const questions = bridge.thread("thr_1")!.items.flatMap(i => (i.kind === "question" ? [i] : []));
+      expect(questions[0]?.questions.map(q => [q.id, q.allowOther])).toEqual([["db", false], ["notes", true]]);
+      expect(questions.map(q => q.state)).toEqual(["waiting", "skipped"]);
+      expect(bridge.machines().map(m => m.workspaceCleanup)).toEqual(["6h", undefined]);
+      await bridge.editQueued("thr_1", "itm_q", "Edited");
+      const receipt = await bridge.approve("thr_1", "apr_1", "decline", "Use trash instead");
+      expect(receipt.feedback).toBe("Use trash instead");
+      await bridge.approve("thr_1", "apr_2", "decline");
+      await bridge.declineSecret("thr_1", "sec_1");
+      await bridge.setWorkspaceCleanup("dev_m1", "1h");
+      await bridge.addFolder("dev_m1", "f".repeat(24));
+      await bridge.addDiscovered("dev_m1", "cand_x");
+      await bridge.cloneProject("dev_m1", { folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" });
+      await expect(bridge.browseFolders("dev_m1", { folder: "f".repeat(24), child: 2 })).rejects.toMatchObject({ code: "invalid" });
+      expect(dispatched).toEqual([
+        { kind: "editQueued", threadId: "thr_1", queuedId: "itm_q", text: "Edited" },
+        { kind: "approve", threadId: "thr_1", requestId: "apr_1", decision: "decline", feedback: "Use trash instead" },
+        { kind: "approve", threadId: "thr_1", requestId: "apr_2", decision: "decline" },
+        { kind: "declineSecret", threadId: "thr_1", requestId: "sec_1" },
+        { kind: "setWorkspaceCleanup", machineId: "dev_m1", after: "1h" },
+        { kind: "addFolder", machineId: "dev_m1", folder: "f".repeat(24) },
+        { kind: "addDiscovered", machineId: "dev_m1", candidate: "cand_x" },
+        { kind: "cloneProject", machineId: "dev_m1", folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" },
+        { kind: "browseFolders", machineId: "dev_m1", folder: "f".repeat(24), child: 2 },
+      ]);
+      dispatched.length = 0;
+      const answer = { db: { selected: ["SQLite"], other: null }, notes: { selected: [], other: "Keep it small" } };
+      await bridge.answerQuestion("thr_1", "req_1", answer);
+      await bridge.answerQuestion("thr_1", "req_2", null);
+      expect(dispatched).toEqual([
+        { kind: "answerQuestion", threadId: "thr_1", requestId: "req_1", answers: answer },
+        { kind: "answerQuestion", threadId: "thr_1", requestId: "req_2", skip: true },
+      ]);
+      refusal = "unsupported_op";
+      await expect(bridge.declineSecret("thr_1", "sec_1")).rejects.toThrow("unsupported_op");
+      await expect(bridge.editQueued("thr_1", "itm_q", "Late")).rejects.toThrow("unsupported_op");
+    } finally {
+      bridge.close();
+      srv.stop(true);
+    }
+  });
+
   test("DesktopBridgeDataSource.usage() filters range/runtime honestly and never fabricates splits or machine-filtered totals", () => {
     const daily = Array.from({ length: 10 }, (_, idx) => ({
       date: `2026-12-${String(10 + idx).padStart(2, "0")}`,
@@ -1895,6 +1993,46 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       "refreshUsage",
       "refreshRuntimes",
     ]);
+    bridge.close();
+  });
+
+  test("DesktopBridgeDataSource hands files over with every kind of message and keeps the daemon's reason", async () => {
+    const actions: Record<string, unknown>[] = [];
+    let refuse: { error: string; code?: string } | null = null;
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41999", token: "tok", client: "bosun-desktop" },
+      undefined,
+      {
+        fetchImpl: async (_url, init) => {
+          actions.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return refuse
+            ? new Response(JSON.stringify({ ok: false, ...refuse }), { status: 400 })
+            : new Response(JSON.stringify({ ok: true, outcome: { threadId: "thr_new" } }), { status: 200 });
+        },
+      },
+    );
+    const file = { id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, blob: new Blob(["hi"]) } as never;
+    const wire = [{ id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, data: "aGk" }];
+    expect(bridge.sendsFiles).toBe(true);
+    await bridge.sendMessage("thr_1", "one", [file]);
+    await bridge.steer("thr_1", "two", [file]);
+    await bridge.queueMessage("thr_1", "three", [file]);
+    expect(actions.map(a => [a.kind, a.attachments])).toEqual([["sendMessage", wire], ["steer", wire], ["queueMessage", wire]]);
+
+    actions.length = 0;
+    const base = { machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit" } as const;
+    expect(await bridge.createThread({ ...base, text: "看附件", attachments: [file] })).toBe("thr_new");
+    expect(actions).toMatchObject([
+      { kind: "createThread", title: "看附件", text: "" },
+      { kind: "sendMessage", threadId: "thr_new", text: "看附件", attachments: wire },
+    ]);
+
+    refuse = { error: "command rejected: stale_run", code: "stale_run" };
+    await expect(bridge.steer("thr_1", "late")).rejects.toMatchObject({ code: "stale_run", message: expect.stringContaining("没有正在运行") });
+    refuse = { error: "command rejected: conflict", code: "conflict" };
+    await expect(bridge.setProjectContext("thr_1", { rev: 0, goal: "", rules: "", decisions: [] })).rejects.toMatchObject({ code: "conflict" });
+    refuse = { error: "Attachment upload failed (quota): full" };
+    await expect(bridge.sendMessage("thr_1", "x", [file])).rejects.toThrow("附件存储已满");
     bridge.close();
   });
 

@@ -92,6 +92,17 @@ impl Commands {
         let _ = self.ledger.checkpoint_truncate();
     }
 
+    /// Waits for the commands of these conversations.
+    pub(crate) async fn settled(&self, threads: impl Iterator<Item = &str>) {
+        let tails: Vec<Tail> = {
+            let all = self.lanes.tails.lock().unwrap();
+            threads.filter_map(|thread| all.get(thread).cloned()).collect()
+        };
+        for mut tail in tails {
+            let _ = tail.changed().await;
+        }
+    }
+
     /// Waits for commands that are running, so that a stop does not leave their outcome open.
     pub(crate) async fn finish(&self, limit: Duration) {
         if tokio::time::timeout(limit, self.lanes.idle()).await.is_err() {
@@ -124,7 +135,7 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
             "thread_create" | "thread_fork" | "thread_fork_seed_settle" | "thread_delete" | "thread_settings"
                 | "thread_runtime_switch" | "send" | "queue_edit" | "approve" | "answer" | "interrupt"
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
-                | "permission_mode_set" | "pr.merge" | "pr.checkout"
+                | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move"
         );
     let keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
     (in_lane && !keys.is_empty()).then_some(keys)
@@ -221,6 +232,10 @@ pub(crate) async fn receive(
             return;
         }
     };
+
+    if refused.is_none() && sender.role == DeviceRole::Client && op != "thread_move" {
+        crate::thread_move::client_command(shared, &body);
+    }
 
     match lane_keys(&op, &body) {
         Some(keys) => {
@@ -321,7 +336,7 @@ fn settle_interrupted(
     let mut extra = Map::new();
     match op {
         // These recognize work they already did.
-        "thread_create" | "thread_delete" | "task_spawn" | "task_ack" | "task_cancel" => return false,
+        "thread_create" | "thread_delete" | "thread_move" | "project_clone" | "task_spawn" | "task_ack" | "task_cancel" => return false,
         op if is_secret_op(op) => return false,
         "send" => {
             let thread = body["thread"].as_str().unwrap_or_default();

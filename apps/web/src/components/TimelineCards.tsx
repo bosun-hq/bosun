@@ -277,6 +277,24 @@ function ActionCardHeader({
   );
 }
 
+function SubmitError({ testId, message }: { testId: string; message: string }) {
+  return (
+    <div
+      data-testid={testId}
+      role="alert"
+      style={{
+        fontSize: 12,
+        color: "var(--danger-fg)",
+        padding: "6px 10px",
+        borderRadius: 8,
+        background: "var(--danger-bg)",
+      }}
+    >
+      {message}
+    </div>
+  );
+}
+
 export function ApprovalCard({
   item,
   highlighted,
@@ -289,6 +307,7 @@ export function ApprovalCard({
   const [busy, setBusy] = useState(false);
   const [declining, setDeclining] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const typeIcon =
     item.type === "file_change" ? <FileCode2 size={16} strokeWidth={1.8} /> :
@@ -305,10 +324,13 @@ export function ApprovalCard({
   const submit = async (decision: ApprovalDecision, note?: string) => {
     if (busy) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       await onApprove(item.id, decision, note);
       setDeclining(false);
       setFeedback("");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
     } finally {
       setBusy(false);
     }
@@ -489,6 +511,10 @@ export function ApprovalCard({
           </div>
         )}
 
+        {submitError && pending && (
+          <SubmitError testId={`approval-error:${item.id}`} message={submitError} />
+        )}
+
         {declining && pending && (
           <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
             <input
@@ -601,6 +627,7 @@ export function QuestionCard({
   });
   const [others, setOthers] = useState<Record<string, string>>({});
   const [busy, setBusy] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const toggle = (qId: string, label: string, multi: boolean) => {
     setSelections(prev => {
@@ -613,21 +640,29 @@ export function QuestionCard({
     });
   };
 
-  const submit = async () => {
+  const send = async (answer: QuestionAnswer | null) => {
+    if (busy) return;
     setBusy(true);
+    setSubmitError(null);
     try {
-      const answer: QuestionAnswer = {};
-      for (const q of item.questions) {
-        const otherVal = (others[q.id] ?? "").trim();
-        answer[q.id] = {
-          selected: selections[q.id] ?? [],
-          other: otherVal ? otherVal : null,
-        };
-      }
       await onAnswer(item.id, answer);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
     } finally {
       setBusy(false);
     }
+  };
+
+  const submit = () => {
+    const answer: QuestionAnswer = {};
+    for (const q of item.questions) {
+      const otherVal = (others[q.id] ?? "").trim();
+      answer[q.id] = {
+        selected: selections[q.id] ?? [],
+        other: otherVal ? otherVal : null,
+      };
+    }
+    return send(answer);
   };
 
   const waiting = item.state === "waiting";
@@ -711,6 +746,9 @@ export function QuestionCard({
             </div>
           );
         })}
+        {submitError && waiting && (
+          <SubmitError testId={`question-error:${item.id}`} message={submitError} />
+        )}
         {item.resolution && (
           <div style={{ fontSize: 12, color: "var(--description)" }}>{item.resolution}</div>
         )}
@@ -731,7 +769,7 @@ export function QuestionCard({
             type="button"
             className="btn btn--ghost btn--sm"
             disabled={busy}
-            onClick={() => void onAnswer(item.id, null)}
+            onClick={() => void send(null)}
           >
             跳过
           </button>
@@ -1071,18 +1109,7 @@ export function PlanReviewCard({
         )}
 
         {submitError && waiting && (
-          <div
-            data-testid={`plan-error:${item.id}`}
-            style={{
-              fontSize: 12,
-              color: "var(--danger-fg)",
-              padding: "6px 10px",
-              borderRadius: 8,
-              background: "var(--danger-bg)",
-            }}
-          >
-            {submitError}
-          </div>
+          <SubmitError testId={`plan-error:${item.id}`} message={submitError} />
         )}
 
         {revising && waiting && (
@@ -1202,6 +1229,8 @@ export function SecretCard({
   const defaultDelivery: SecretDelivery = item.consumer ? "use" : item.login ? "runtime_login" : "file";
   const [delivery, setDelivery] = useState<SecretDelivery>(defaultDelivery);
   const [busy, setBusy] = useState(false);
+  // Why the machine (or the local core) refused the last attempt. The card stays waiting.
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   useEffect(() => {
     return () => {
@@ -1216,10 +1245,27 @@ export function SecretCard({
     const raw = secretValue;
     if (!raw.trim() || busy) return;
     setBusy(true);
+    setSubmitError(null);
     try {
       await onProvide(item.id, raw, delivery);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
     } finally {
       setSecretValue("");
+      setBusy(false);
+    }
+  };
+
+  const handleDecline = async () => {
+    if (busy) return;
+    setSecretValue("");
+    setBusy(true);
+    setSubmitError(null);
+    try {
+      await onDecline(item.id);
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : "提交失败，请重试");
+    } finally {
       setBusy(false);
     }
   };
@@ -1239,7 +1285,13 @@ export function SecretCard({
         contextMono
         status={
           <span className={`badge ${waiting ? "badge--warning" : item.state === "saved" ? "badge--success" : "badge--neutral"}`}>
-            {waiting ? "待提供" : item.state === "saved" ? "已加密送达" : "已拒绝"}
+            {waiting
+              ? "待提供"
+              : item.state === "saved"
+                ? "已加密送达"
+                : item.state === "deleted"
+                  ? "已删除"
+                  : "已拒绝"}
           </span>
         }
       />
@@ -1321,9 +1373,14 @@ export function SecretCard({
             </>
           )}
 
+          {submitError && waiting && (
+            <SubmitError testId={`secret-error:${item.id}`} message={submitError} />
+          )}
+
           {item.resolution && (
             <div style={{ fontSize: 12, color: "var(--description)" }}>{item.resolution}</div>
           )}
+
         </div>
 
         {waiting && (
@@ -1340,10 +1397,8 @@ export function SecretCard({
               type="button"
               className="btn btn--ghost btn--sm"
               disabled={busy}
-              onClick={async () => {
-                setSecretValue("");
-                await onDecline(item.id);
-              }}
+              data-testid={`secret-decline:${item.id}`}
+              onClick={() => void handleDecline()}
             >
               拒绝
             </button>
