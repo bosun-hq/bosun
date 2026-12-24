@@ -2423,6 +2423,7 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["--model", "claude-sonnet-4-6"]));
 
         let extras = RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::High),
             fast: None,
             extra_env: HashMap::from([("BOSUN_TASK_CLI".into(), "/usr/local/bin/bosun".into())]),
@@ -2653,6 +2654,7 @@ printf '{{"type":"result","result":"all done","session_id":"claude_int_1","is_er
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::High),
             fast: None,
             extra_env: HashMap::from([("BOSUN_THREAD_ID".into(), "thr_c_int".into())]),
@@ -3115,6 +3117,7 @@ printf '{{"type":"result","subtype":"success","is_error":false,"session_id":"ses
             mode: PermissionMode::ReadOnly,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: None,
             fast: None,
             extra_env: HashMap::new(),

@@ -1183,6 +1183,9 @@ async fn handle_interrupt(
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
 
+    if let Some(run) = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone()) {
+        shared.stopped_runs.lock().unwrap().insert(run);
+    }
     let _ = shared.interactions.cancel_thread(&thread, "interrupted");
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {

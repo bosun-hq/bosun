@@ -332,3 +332,50 @@ async fn requests_bosun_cannot_show_are_answered_and_explained() {
     assert_eq!(f.answer("q2"), json!({ "success": false, "contentItems": [] }));
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_turn_records_its_usage_files_questions_and_subagents() {
+    let mut f = Fixture::new("read_only",
+        r#"*'"method":"thread/start"'*) reply '{"thread":{"id":"native"},"model":"gpt-x"}';;
+        *'"method":"turn/start"'*) begin
+          item started '{"type":"fileChange","id":"f","status":"inProgress","changes":[]}'
+          note item/fileChange/patchUpdated '"itemId":"f","changes":[{"path":"a","kind":{"type":"add"},"diff":"x"}]'
+          item completed '{"type":"fileChange","id":"f","status":"completed","changes":[{"path":"a","kind":{"type":"add"},"diff":"x"}]}'
+          item completed '{"type":"collabAgentToolCall","id":"c","tool":"spawnAgent","status":"completed","senderThreadId":"native","receiverThreadIds":["kid"],"prompt":"Look"}'
+          printf '{"method":"item/completed","params":{"threadId":"kid","turnId":"k","item":{"type":"agentMessage","id":"km","text":"KID"}}}\n'
+          item completed '{"type":"agentMessage","id":"m","text":"Done","questions":[{"title":"Next?","options":["Yes"]}]}'
+          note thread/compacted '"x":1'
+          note thread/tokenUsage/updated '"tokenUsage":{"total":{"inputTokens":9,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":1},"last":{"inputTokens":9,"cachedInputTokens":2,"outputTokens":3,"reasoningOutputTokens":1},"modelContextWindow":100}'
+          finish completed;;"#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    let usage = f.of_kind("usage").pop().unwrap();
+    assert_eq!((&usage.data["model"], &usage.data["input"], &usage.data["output"]), (&json!("gpt-x"), &json!(9), &json!(3)));
+    let files = f.of_kind("file_change");
+    assert_eq!(files.iter().map(|r| r.data["changes"].as_array().unwrap().len()).collect::<Vec<_>>(), [0, 1, 1]);
+    let question = f.of_kind("question").pop().unwrap();
+    assert_eq!((question.status.as_str(), &question.data["delivery"]), ("completed", &json!("follow_up")));
+    let cards = f.of_kind("subagent");
+    assert_eq!(cards.last().unwrap().data["result"], "KID");
+    assert!(cards.iter().all(|c| c.item == "codex:child:kid" && c.data["title"] == "Look"));
+    assert_eq!(f.of_kind("compaction").len(), 1);
+    assert!(f.of_kind("assistant_message").iter().all(|m| m.data["text"] != "KID"));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_while_codex_starts_keeps_the_message_from_running() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"thread/start"'*) echo x > "$dir/starting"; sleep 1; reply '{{"thread":{{"id":"native"}}}}';;
+        *'"method":"turn/start"'*) {SAY};;"#
+    )).await;
+    f.send("go").await;
+    f.wait(|f| f.tmp.path().join("starting").exists().then_some(())).await;
+    let thread = f.thread.clone();
+    let reply = f.command(json!({ "op": "interrupt", "thread": thread })).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.wait(|f| (!f.trace("thread/start").is_empty() && f.daemon.queue_store.depth(&f.thread).unwrap() == 0).then_some(())).await;
+    assert_eq!(f.of_kind("run").last().unwrap().status, "interrupted");
+    assert!(f.trace("turn/start").is_empty());
+    f.daemon.shutdown().await;
+}

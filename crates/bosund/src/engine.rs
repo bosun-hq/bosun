@@ -92,7 +92,7 @@ use crate::runtimes::discovery::{
 };
 use crate::runtimes::{
     AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
-    RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest,
+    RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest, TurnResult,
 };
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
@@ -631,6 +631,7 @@ pub async fn start_daemon(
                 .map(|(cmd_id, spawn)| ((spawn.target.clone(), cmd_id), spawn))
                 .collect(),
         ),
+        stopped_runs: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
@@ -1388,6 +1389,8 @@ pub(crate) struct EngineShared {
     pub(crate) incoming_target_tasks: Mutex<HashMap<String, IncomingTargetTask>>,
     /// Parent-side pending remote `task_spawn` commands keyed by `(target_machine, spawn_command_id)`.
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
+    /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
+    pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
         Option<
@@ -3775,6 +3778,9 @@ struct ActiveRunGuard {
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
+        if let Ok(mut stopped) = self.shared.stopped_runs.lock() {
+            stopped.remove(&self.run_id);
+        }
         if let Ok(mut threads) = self.shared.threads.lock() {
             if let Some(st) = threads.get_mut(&self.thread_id) {
                 if st.active_run.as_deref() == Some(self.run_id.as_str()) {
@@ -4589,6 +4595,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 fast,
                 extra_env,
                 task_mcp: task_mcp_cfg,
+                message_item: payload["item"].as_str().map(str::to_owned),
             });
 
             if let Some(ref mat) = materialized {
@@ -5704,6 +5711,48 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 checklist = Some(plan);
                             }
                         }
+                        TurnEvent::Item { item, kind, status, data, native } => {
+                            if has_thread_key {
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item,
+                                        kind,
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status,
+                                        data,
+                                        native,
+                                    },
+                                );
+                            }
+                        }
+                        TurnEvent::FileChangeUpdated { call_id, changes: raw } => {
+                            let Some(TrackedToolCall {
+                                item_id,
+                                kind: TrackedToolKind::FileChange { changes, name, orig_input },
+                                ..
+                            }) = tool_calls.get_mut(&call_id)
+                            else {
+                                continue;
+                            };
+                            *orig_input = json!({ "changes": raw });
+                            *changes = normalize_file_changes_value(orig_input, name, None);
+                            if has_thread_key {
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item: item_id.clone(),
+                                        kind: "file_change".to_owned(),
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status: "running".to_owned(),
+                                        data: json!({ "changes": changes }),
+                                        native: None,
+                                    },
+                                );
+                            }
+                        }
                         TurnEvent::CompactionCompleted => {
                             if !has_thread_key {
                                 continue;
@@ -6327,9 +6376,14 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 },
                 model: model.clone(),
             };
-            let mut res = adapter
-                .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
-                .await;
+            // A stop during a cold start found no turn to interrupt.
+            let mut res = if self.shared.stopped_runs.lock().unwrap().contains(&run_id) {
+                Ok(TurnResult { text: String::new(), native_session_id: None, interrupted: true })
+            } else {
+                adapter
+                    .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
+                    .await
+            };
             // The provider refused before the turn ran, so sending it again can't repeat work.
             if let Err(AdapterError::SessionLost(_, reason)) = res {
                 let _ = self.shared.events.clear_native_session(thread_id);

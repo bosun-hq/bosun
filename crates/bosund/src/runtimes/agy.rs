@@ -3119,6 +3119,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::High),
             fast: None,
             extra_env: HashMap::from([("BOSUN_TASK_CLI".into(), "/bin/bosun".into())]),

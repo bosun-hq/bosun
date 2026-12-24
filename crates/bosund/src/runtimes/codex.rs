@@ -4,6 +4,7 @@
 
 mod approvals;
 mod failure;
+mod turn_items;
 
 use chrono::Utc;
 use serde_json::{json, Map, Value};
@@ -1792,6 +1793,8 @@ struct CodexProcess {
     turn_gen: Arc<AtomicU64>,
     /// Counts `turn/start` requests, so a late message of an earlier turn can't reach a new one.
     dispatches: Arc<AtomicU64>,
+    /// The model picked for the next turn, for its usage record.
+    turn_model: Arc<StdMutex<Option<String>>>,
     /// The native error behind the last failed turn, for `send_turn` to classify.
     turn_error: Arc<StdMutex<Option<Value>>>,
     interrupt_requested: Arc<AtomicBool>,
@@ -1851,6 +1854,8 @@ impl CodexProcess {
         let reader_interrupt = Arc::clone(&interrupt_requested);
         let dispatches = Arc::new(AtomicU64::new(0));
         let reader_dispatches = Arc::clone(&dispatches);
+        let turn_model = Arc::new(StdMutex::new(None::<String>));
+        let reader_turn_model = Arc::clone(&turn_model);
         let turn_error = Arc::new(StdMutex::new(None::<Value>));
         let reader_turn_error = Arc::clone(&turn_error);
         let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1872,6 +1877,10 @@ impl CodexProcess {
             let mut line = Vec::new();
             let mut routing = TurnRouting::default();
             let mut warnings: HashSet<String> = HashSet::new();
+            let mut subagents = turn_items::Subagents::default();
+            let mut usage = turn_items::UsageMeter::default();
+            // `thread/compacted` can stand in for a compaction item, or repeat it.
+            let (mut compacted, mut compaction_noted) = (false, false);
             let mut open_requests: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
@@ -1891,6 +1900,12 @@ impl CodexProcess {
 
                 if frame.get("method").is_none() {
                     if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+                        // Only `thread/start` and `thread/resume` name a thread and its model.
+                        if let (Some(_), Some(model)) =
+                            (frame["result"]["thread"]["id"].as_str(), frame["result"]["model"].as_str())
+                        {
+                            usage.model = Some(model.to_owned());
+                        }
                         if let Some(turn) = frame["result"]["turn"]["id"].as_str() {
                             routing.started(Some(turn), reader_dispatches.load(Ordering::SeqCst));
                         }
@@ -1917,17 +1932,28 @@ impl CodexProcess {
                 let method = frame["method"].as_str().unwrap_or_default().to_owned();
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
 
+                let own_thread =
+                    reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let foreign = params["threadId"].as_str().zip(own_thread.as_deref())
+                    .is_some_and(|(thread, own)| thread != own);
                 if frame.get("id").is_none() {
                     // A subagent runs in a thread of its own on the same connection. Its turns and
                     // messages must not end or enter this thread's turn.
-                    let foreign = {
-                        let own = reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner());
-                        params["threadId"]
-                            .as_str()
-                            .zip(own.as_deref())
-                            .is_some_and(|(thread, own)| thread != own)
-                    };
-                    if foreign || !routing.accepts(&method, &params, reader_dispatches.load(Ordering::SeqCst)) {
+                    if method == "thread/tokenUsage/updated"
+                        && own_thread.as_deref().is_none_or(|own| params["threadId"] == own)
+                    {
+                        // Also the total that a resumed thread repeats before its first turn.
+                        usage.observe(&params["tokenUsage"]);
+                    }
+                    if foreign {
+                        let event = own_thread.as_deref()
+                            .and_then(|own| subagents.foreign(own, &method, &params));
+                        if let (Some(event), Some(tx)) = (event, reader_turn.lock().await.as_ref()) {
+                            let _ = tx.send(event);
+                        }
+                        continue;
+                    }
+                    if !routing.accepts(&method, &params, reader_dispatches.load(Ordering::SeqCst)) {
                         continue;
                     }
                     // The app-server can repeat one warning under two methods.
@@ -1953,6 +1979,11 @@ impl CodexProcess {
                 // Track fileChange patch snapshots for subsequent `item/fileChange/requestApproval`.
                 match method.as_str() {
                     "turn/started" => {
+                        usage.begin();
+                        if let Some(model) = reader_turn_model.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                            usage.model = Some(model);
+                        }
+                        (compacted, compaction_noted) = (false, false);
                         reasoning_started_at_ms.clear();
                         started_tool_items.clear();
                         native_turn_id = params
@@ -2119,11 +2150,6 @@ impl CodexProcess {
                     } else {
                         None
                     };
-                    let child = {
-                        let own = reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner());
-                        params["threadId"].as_str().zip(own.as_deref())
-                            .is_some_and(|(thread, own)| thread != own)
-                    };
                     open_requests.retain(|_, tx: &mut oneshot::Sender<()>| !tx.is_closed());
                     let (withdraw, withdrawn) = oneshot::channel();
                     open_requests.insert(req_id.to_string(), withdraw);
@@ -2144,7 +2170,7 @@ impl CodexProcess {
                         Arc::clone(&reader_task_mcp_registration),
                         matches_live_task_call,
                         external_mcp,
-                        child,
+                        foreign,
                         withdrawn,
                     ));
                     continue;
@@ -2168,6 +2194,46 @@ impl CodexProcess {
                     continue;
                 }
                 let mut events = parse_codex_notifications(&method, &params);
+                let own = own_thread.as_deref().unwrap_or_default();
+                match method.as_str() {
+                    "item/started" | "item/completed" => {
+                        let completed = method == "item/completed";
+                        if let Some(cards) = subagents.item(own, &params, completed) {
+                            events = cards;
+                        }
+                        if completed && params["item"]["type"] == "agentMessage" {
+                            events.extend(turn_items::follow_up_questions(own, &params, &runtime_gen));
+                        }
+                        compacted |= completed && params["item"]["type"] == "contextCompaction";
+                    }
+                    "item/fileChange/patchUpdated" => {
+                        if let Some(call_id) = params["itemId"].as_str() {
+                            events.push(TurnEvent::FileChangeUpdated {
+                                call_id: call_id.to_owned(),
+                                changes: params["changes"].clone(),
+                            });
+                        }
+                    }
+                    "thread/compacted" => compaction_noted = true,
+                    "model/rerouted" => {
+                        if let Some(model) = params["toModel"].as_str() {
+                            usage.model = Some(model.to_owned());
+                        }
+                    }
+                    "turn/completed" => {
+                        if compaction_noted && !compacted {
+                            events.insert(0, TurnEvent::CompactionCompleted);
+                        }
+                        let turn = params["turn"]["id"].as_str().unwrap_or("turn");
+                        if let Some(record) = usage.finish(turn, own) {
+                            events.insert(0, record);
+                        }
+                        if matches!(params["turn"]["status"].as_str(), Some("interrupted" | "cancelled")) {
+                            events.splice(0..0, subagents.interrupted(own));
+                        }
+                    }
+                    _ => {}
+                }
 
                 // Track reasoning start timestamps and started tool calls so `item/completed`
                 // can backfill `duration_ms` and synthesize missing `ToolCallStarted` when a
@@ -2296,6 +2362,7 @@ impl CodexProcess {
             active_turn_tx,
             turn_gen,
             dispatches,
+            turn_model,
             turn_error,
             interrupt_requested,
             task_mcp_registration,
@@ -2743,6 +2810,7 @@ impl RuntimeAdapter for CodexAdapter {
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
                 proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                *proc.turn_model.lock().unwrap_or_else(|e| e.into_inner()) = req.model.clone();
                 let interrupt_flag = Arc::clone(&proc.interrupt_requested);
                 // Save the session before the turn runs, so it survives a daemon crash.
                 if let Some(ref outer) = events_tx {
@@ -2757,6 +2825,9 @@ impl RuntimeAdapter for CodexAdapter {
                     "approvalPolicy": approval_policy,
                     "sandboxPolicy": sandbox_policy,
                 });
+                if let Some(ref item) = extras.message_item {
+                    params["clientUserMessageId"] = json!(item);
+                }
                 if let Some(ref model) = req.model {
                     params["model"] = json!(model);
                 }
@@ -3270,6 +3341,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::Xhigh),
             fast: Some(true),
             extra_env: HashMap::from([("BOSUN_HOME".into(), home.path().display().to_string())]),
@@ -3797,6 +3869,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: None,
             fast: None,
             extra_env: HashMap::new(),

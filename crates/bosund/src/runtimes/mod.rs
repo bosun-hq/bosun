@@ -169,7 +169,21 @@ pub enum TurnEvent {
         text: Option<String>,
         steps: Vec<Value>,
     },
+    /// The files of a running change, once Codex knows more of them.
+    FileChangeUpdated {
+        call_id: String,
+        changes: Value,
+    },
     CompactionCompleted,
+    /// A record the adapter builds whole. The same `item` updates it.
+    Item {
+        item: String,
+        #[serde(rename = "item_kind")]
+        kind: String,
+        status: String,
+        data: Value,
+        native: Option<Value>,
+    },
     ApprovalRequested {
         item_id: String,
         request_id: String,
@@ -283,6 +297,8 @@ pub struct RuntimeSessionExtras {
     pub fast: Option<bool>,
     pub extra_env: HashMap<String, String>,
     pub task_mcp: Option<TaskMcpEndpointConfig>,
+    /// The user message of the next turn, so a runtime that keeps IDs can name it in its log.
+    pub message_item: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
