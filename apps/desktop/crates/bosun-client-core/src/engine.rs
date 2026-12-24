@@ -8027,6 +8027,23 @@ fn title_from_message(text: &str) -> String {
     text.trim().chars().take(48).collect()
 }
 
+fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str) {
+    let title = title_from_message(first_message);
+    if title.is_empty() {
+        return;
+    }
+    if let Some(detail) = d.thread_details.get_mut(thread_id)
+        && detail.summary.title == thread_id
+    {
+        detail.summary.title = title.clone();
+    }
+    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
+        && sum.title == thread_id
+    {
+        sum.title = title;
+    }
+}
+
 fn shown_thread_title(d: &EngineData, thread_id: &str) -> Option<String> {
     d.thread_meta_states
         .get(thread_id)
@@ -8772,6 +8789,10 @@ fn apply_verified_record_body(
         if d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
+    }
+
+    if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
+        title_unnamed_thread(d, thread_id, data["text"].as_str().unwrap_or_default());
     }
 
     match kind {
@@ -9557,23 +9578,16 @@ fn apply_verified_record_body(
                 attachments: vec![],
                 ts_ms: ts,
             };
-            let first_title = Some(title_from_message(&text)).filter(|title| !title.is_empty());
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
                 }
-                if let Some(title) = first_title.as_ref().filter(|_| detail.summary.title == thread_id) {
-                    detail.summary.title = title.clone();
-                }
                 detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                 detail.summary.preview = text.chars().take(90).collect();
             }
             if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
-                if let Some(title) = first_title.filter(|_| sum.title == thread_id) {
-                    sum.title = title;
-                }
                 sum.updated_at_ms = sum.updated_at_ms.max(ts);
                 sum.preview = text.chars().take(90).collect();
             }
