@@ -37,6 +37,33 @@ export interface WakeRunRecord {
   error?: string;
 }
 
+/**
+ * Formats a Wake schedule timestamp in the job's configured IANA timezone (24-hour `HH:mm`),
+ * falling back safely to the host timezone only when the timezone string is missing or invalid.
+ */
+export function formatWakeTimeInTimezone(tsMs: number, timezone?: string): string {
+  const date = new Date(tsMs);
+  if (!Number.isFinite(date.getTime())) return "—";
+  const tz = timezone?.trim();
+  if (tz) {
+    try {
+      return new Intl.DateTimeFormat("zh-CN", {
+        timeZone: tz,
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+      }).format(date);
+    } catch {
+      // Invalid IANA timezone string from remote payload: degrade safely without throwing.
+    }
+  }
+  return new Intl.DateTimeFormat("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    hourCycle: "h23",
+  }).format(date);
+}
+
 export interface WakeJobRecord {
   id: string;
   accountId: string;

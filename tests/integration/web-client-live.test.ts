@@ -110,6 +110,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
     });
 
     try {
+      await relay.ready;
       const httpOrigin = `http://127.0.0.1:${relay.port}`;
       const wsUrl = `ws://127.0.0.1:${relay.port}/ws`;
 

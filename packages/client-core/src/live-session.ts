@@ -692,6 +692,8 @@ export class WebLiveSession implements BosunDataSource {
   private automationConnectionEpoch = 0;
   private readonly automationHydratedEpoch = new Map<MachineId, number>();
   private readonly automationHydrationInFlight = new Set<MachineId>();
+  private readonly wakeRefreshInFlight = new Map<MachineId, Promise<void>>();
+  private readonly wakeMutationGenByMachine = new Map<MachineId, number>();
 
   constructor(options: WebLiveSessionOptions) {
     const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
@@ -3187,6 +3189,8 @@ export class WebLiveSession implements BosunDataSource {
     this.watchOutcomesById.clear();
     this.automationHydratedEpoch.clear();
     this.automationHydrationInFlight.clear();
+    this.wakeRefreshInFlight.clear();
+    this.wakeMutationGenByMachine.clear();
   }
 
   private pruneInactiveAutomationMachines(): void {
@@ -3209,6 +3213,7 @@ export class WebLiveSession implements BosunDataSource {
             }
           }
           this.automationHydratedEpoch.delete(machineId);
+          this.wakeMutationGenByMachine.delete(machineId);
           changed = true;
         }
       }
@@ -3466,12 +3471,17 @@ export class WebLiveSession implements BosunDataSource {
     });
   }
 
+  private bumpWakeMutationGen(machineId: MachineId): void {
+    this.wakeMutationGenByMachine.set(machineId, (this.wakeMutationGenByMachine.get(machineId) ?? 0) + 1);
+  }
+
   private async hydrateSingleMachineAutomation(
     machineId: MachineId,
     epoch: number,
     strict: boolean,
   ): Promise<void> {
     if (this.closed || !this.device || !this.list.isActive(machineId)) return;
+    const wakeStartGen = this.wakeMutationGenByMachine.get(machineId) ?? 0;
     const queries: Array<{
       op: string;
       field: string;
@@ -3480,7 +3490,10 @@ export class WebLiveSession implements BosunDataSource {
       {
         op: "wake_list",
         field: "jobs",
-        apply: rows => this.replaceMachineSlice(this.wakeJobsByMachine, this.wakeOwnerMachine, machineId, rows as WakeJobRecord[]),
+        apply: rows => {
+          if ((this.wakeMutationGenByMachine.get(machineId) ?? 0) !== wakeStartGen) return;
+          this.replaceMachineSlice(this.wakeJobsByMachine, this.wakeOwnerMachine, machineId, rows as WakeJobRecord[]);
+        },
       },
       {
         op: "webhook_list",
@@ -3571,6 +3584,71 @@ export class WebLiveSession implements BosunDataSource {
     return this.flattenMachineRecords(this.wakeJobsByMachine);
   }
 
+  private refreshSingleMachineWakeJobs(machineId: MachineId): Promise<void> {
+    if (this.closed || !this.device || this.state !== "connected" || !this.devsSynced) {
+      return Promise.resolve();
+    }
+    if (!this.list.isActive(machineId) || this.machinesMap.get(machineId)?.online !== true) {
+      return Promise.resolve();
+    }
+    const existing = this.wakeRefreshInFlight.get(machineId);
+    if (existing) return existing;
+    if (this.automationHydrationInFlight.has(machineId)) {
+      return Promise.resolve();
+    }
+
+    const epoch = this.automationConnectionEpoch;
+    const startMutGen = this.wakeMutationGenByMachine.get(machineId) ?? 0;
+    const task = (async () => {
+      const { result } = await this.signDispatchAndAwaitAck(
+        machineId,
+        { op: "wake_list" },
+        undefined,
+        { persistOutbox: false },
+      );
+      const rows = this.requireAckRecordArray<WakeJobRecord>(result, "jobs", "wake_list");
+      if (this.closed || this.automationConnectionEpoch !== epoch || !this.list.isActive(machineId)) {
+        return;
+      }
+      if ((this.wakeMutationGenByMachine.get(machineId) ?? 0) !== startMutGen) {
+        return;
+      }
+      const prevJson = JSON.stringify(this.wakeJobsByMachine.get(machineId) ?? []);
+      this.replaceMachineSlice(this.wakeJobsByMachine, this.wakeOwnerMachine, machineId, rows);
+      const nextJson = JSON.stringify(this.wakeJobsByMachine.get(machineId) ?? []);
+      if (prevJson !== nextJson) {
+        this.emit({ type: "automation" });
+      }
+    })();
+
+    this.wakeRefreshInFlight.set(machineId, task);
+    return task.finally(() => {
+      if (this.wakeRefreshInFlight.get(machineId) === task) {
+        this.wakeRefreshInFlight.delete(machineId);
+      }
+    });
+  }
+
+  /**
+   * Reconciles authoritative Wake jobs via read-only `wake_list` only (`persistOutbox: false`).
+   * Coalesces concurrent refreshes per machine, never refreshes unrelated automation lists,
+   * never enqueues persistent outbox records, and never runs local Wake execution.
+   */
+  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+    if (this.closed || !this.device || this.state !== "connected" || !this.devsSynced) {
+      return;
+    }
+    if (machineId !== undefined) {
+      await this.refreshSingleMachineWakeJobs(machineId);
+      return;
+    }
+    const targets = [...this.machinesMap.values()]
+      .filter(m => m.online && this.list.isActive(m.id))
+      .map(m => m.id);
+    if (targets.length === 0) return;
+    await Promise.allSettled(targets.map(id => this.refreshSingleMachineWakeJobs(id)));
+  }
+
   async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
     const target = this.assertActiveTargetMachine(input.machineId, "wake_schedule");
     const { result } = await this.signDispatchAndAwaitAck(
@@ -3598,6 +3676,7 @@ export class WebLiveSession implements BosunDataSource {
       input.threadId,
     );
     const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_schedule");
+    this.bumpWakeMutationGen(target);
     this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
     this.emit({ type: "automation" });
     return job;
@@ -3608,6 +3687,7 @@ export class WebLiveSession implements BosunDataSource {
     const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
     const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_pause", jobId }, owned?.record.threadId);
     const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_pause");
+    this.bumpWakeMutationGen(target);
     this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
     this.emit({ type: "automation" });
   }
@@ -3617,6 +3697,7 @@ export class WebLiveSession implements BosunDataSource {
     const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
     const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_resume", jobId }, owned?.record.threadId);
     const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_resume");
+    this.bumpWakeMutationGen(target);
     this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
     this.emit({ type: "automation" });
   }
@@ -3626,6 +3707,7 @@ export class WebLiveSession implements BosunDataSource {
     const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
     const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_cancel", jobId }, owned?.record.threadId);
     const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_cancel");
+    this.bumpWakeMutationGen(target);
     this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
     this.emit({ type: "automation" });
   }
@@ -3635,6 +3717,7 @@ export class WebLiveSession implements BosunDataSource {
     const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
     const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_delete", jobId }, owned?.record.threadId);
     this.requireAckDeleted(result, "wake_delete");
+    this.bumpWakeMutationGen(target);
     this.removeMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, jobId);
     this.emit({ type: "automation" });
   }
@@ -3727,6 +3810,7 @@ export class WebLiveSession implements BosunDataSource {
       throw new ProtocolError("invalid_ack", "webhook_ingest 确认响应缺少有效的 result 字段");
     }
     if (ingestResult.status === "accepted" && ingestResult.wakeJob && typeof ingestResult.wakeJob.id === "string") {
+      this.bumpWakeMutationGen(target);
       this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, ingestResult.wakeJob);
     }
     let watchOutcome: WatchEventOutcomeRecord | undefined;

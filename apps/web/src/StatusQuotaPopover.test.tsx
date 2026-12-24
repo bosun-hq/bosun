@@ -15,6 +15,8 @@ import {
 import { ProtocolError } from "@bosun/protocol";
 import { App } from "./App.tsx";
 import { DesktopStatusBar } from "./components/DesktopChrome.tsx";
+import { UsageTab } from "./screens/UsageTab.tsx";
+import { PreferencesProvider } from "./state/preferences.tsx";
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -579,5 +581,71 @@ describe("Desktop StatusBar runtime usage popover (verbatim origin/main parity)"
     // Usage page opens directly on the "额度" (`limits`) tab, matching origin/main `s.showUsageLimits()`!
     const limitsTab = screen.getByTestId("usage-tab:limits");
     expect(limitsTab).toHaveAttribute("aria-selected", "true");
+  });
+
+  it("catches rejected refreshUsage errors in App desktop UsageBar and standalone/mobile UsageTab without unhandled rejections", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+
+    try {
+      // 1. Desktop App UsageBar manual refresh (`App.tsx` controller + `UsageBarActions`)
+      setViewport(1440, 900);
+      const demoDesktop = new DemoDataSource(() => NOW);
+      const desktopRefresh = vi.fn(async () => {
+        throw new ProtocolError("disconnected", "未连接中继");
+      });
+      const desktopSource: BosunDataSource = Object.assign(
+        Object.create(Object.getPrototypeOf(demoDesktop)),
+        demoDesktop,
+        { refreshUsage: desktopRefresh },
+      );
+
+      const { unmount: unmountDesktop } = render(<App initialSource={desktopSource} />);
+      fireEvent.click(screen.getByTestId("status-quota"));
+      fireEvent.click(screen.getByTestId("quota-usage"));
+      const desktopRefreshBtn = screen.getByTestId("usage-refresh");
+      fireEvent.click(desktopRefreshBtn);
+      await waitFor(() => {
+        expect(desktopRefresh).toHaveBeenCalledTimes(1);
+        expect(desktopRefreshBtn).not.toBeDisabled();
+      });
+      unmountDesktop();
+      demoDesktop.close();
+
+      // 2. Standalone / mobile UsageTab manual refresh (`UsageTab.tsx` `handleRefresh`)
+      setViewport(390, 844);
+      const demoMobile = new DemoDataSource(() => NOW);
+      const mobileRefresh = vi.fn(async () => {
+        throw new Error("desktop bridge refresh failed (503)");
+      });
+      const mobileSource: BosunDataSource = Object.assign(
+        Object.create(Object.getPrototypeOf(demoMobile)),
+        demoMobile,
+        { refreshUsage: mobileRefresh },
+      );
+
+      const { unmount: unmountMobile } = render(
+        <PreferencesProvider>
+          <UsageTab source={mobileSource} />
+        </PreferencesProvider>,
+      );
+      const mobileRefreshBtn = screen.getByRole("button", { name: "刷新用量" });
+      fireEvent.click(mobileRefreshBtn);
+      await waitFor(() => {
+        expect(mobileRefresh).toHaveBeenCalledTimes(1);
+        expect(mobileRefreshBtn).not.toBeDisabled();
+      });
+      unmountMobile();
+      demoMobile.close();
+
+      // Flush microtask queue so any stray unhandled rejection would fire before assertion
+      await new Promise(r => setTimeout(r, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
   });
 });

@@ -665,6 +665,7 @@ export interface BosunDataSource {
 
   // P0 (1)-(4) & P1 (5), (8): Wake, Cron, Webhooks, Plan Lifecycle, Child Decisions, Delivery Watches, Browser Sharing
   wakeJobs?(): WakeJobRecord[];
+  refreshWakeJobs?(machineId?: MachineId): Promise<void>;
   scheduleWake?(input: ScheduleWakeInput): Promise<WakeJobRecord>;
   pauseWake?(jobId: string): Promise<void>;
   resumeWake?(jobId: string): Promise<void>;

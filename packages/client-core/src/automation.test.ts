@@ -16,8 +16,10 @@ import { b64u, resultCommandId } from "@bosun/protocol";
 import {
   buildGlobalInboxItems,
   DemoDataSource,
+  formatWakeTimeInTimezone,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
+  nextShanghaiWeekdayNineAmMs,
   resolveAuthorizedSubtaskChild,
   saveDeviceKeys,
   WebLiveSession,
@@ -472,6 +474,17 @@ describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
                 const updated = { ...job, state: "paused" as const, updatedAtMs: Date.now() };
                 store.jobs = store.jobs.map(j => (j.id === job.id ? updated : j));
                 deliverResult(target, msg.id, { job: updated });
+              } else if (op === "wake_cancel") {
+                const job = store.jobs.find(j => j.id === body.jobId)!;
+                const { nextRunAtMs: _drop, ...rest } = job;
+                const updated: WakeJobRecord = {
+                  ...rest,
+                  state: "cancelled",
+                  revision: job.revision + 1,
+                  updatedAtMs: Date.now(),
+                };
+                store.jobs = store.jobs.map(j => (j.id === job.id ? updated : j));
+                deliverResult(target, msg.id, { job: updated });
               } else if (op === "plan_lifecycle_confirm") {
                 const plan = store.plans.find(p => p.id === body.planId)!;
                 const alreadyConfirmed = plan.confirmedExecutions >= 1;
@@ -859,7 +872,102 @@ describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
       await expect(session.deleteWake("wake_b_1")).rejects.toMatchObject({ code: "invalid_ack" });
       expect(session.wakeJobs().some(j => j.id === "wake_b_1")).toBe(true);
 
-      // 5. Reconnect (`welcome` -> `devs_end`) re-hydrates per-machine authoritative slices cleanly!
+      // 5. Targeted Wake reconciliation (`refreshWakeJobs`) uses ONLY `wake_list`, coalesces concurrent calls,
+      // never persists read ops to outbox, reflects machine-side firings & remote cancellations, and never
+      // lets an older in-flight `wake_list` overwrite a newer same-client mutation ACK!
+      ackOverride = null;
+      receivedCmds.length = 0;
+
+      // Simulate machine-side firing on Machine A (`wake_a_1` -> completed) and remote cancel on Machine B (`wake_b_1` -> cancelled)
+      const { nextRunAtMs: _dropA, ...baseJobA } = machineRecords[machineA.device]!.jobs[0]!;
+      machineRecords[machineA.device]!.jobs = [
+        {
+          ...baseJobA,
+          state: "completed",
+          lastFiredAtMs: now + 30_000,
+          revision: 3,
+          updatedAtMs: now + 30_000,
+        },
+      ];
+      const { nextRunAtMs: _dropB, ...baseJobB } = machineRecords[machineB.device]!.jobs[0]!;
+      machineRecords[machineB.device]!.jobs = [
+        {
+          ...baseJobB,
+          state: "cancelled",
+          revision: 4,
+          updatedAtMs: now + 35_000,
+        },
+      ];
+
+      // Concurrent `refreshWakeJobs()` calls coalesce into ONE `wake_list` per online machine and NEVER touch persistent outbox!
+      let outboxEnqueueCount = 0;
+      const origEnqueue = localStore.enqueue.bind(localStore);
+      localStore.enqueue = async cmd => {
+        outboxEnqueueCount += 1;
+        return origEnqueue(cmd);
+      };
+      await Promise.all([session.refreshWakeJobs(), session.refreshWakeJobs(), session.refreshWakeJobs()]);
+      expect(receivedCmds.every(c => c.op === "wake_list")).toBe(true);
+      expect(receivedCmds.filter(c => c.to === machineA.device)).toHaveLength(1);
+      expect(receivedCmds.filter(c => c.to === machineB.device)).toHaveLength(1);
+      expect(outboxEnqueueCount).toBe(0);
+      expect(await localStore.pendingCommands()).toHaveLength(0);
+      localStore.enqueue = origEnqueue;
+      expect(session.wakeJobs().find(j => j.id === "wake_a_1")?.state).toBe("completed");
+      expect(session.wakeJobs().find(j => j.id === "wake_a_1")?.lastFiredAtMs).toBe(now + 30_000);
+      expect(session.wakeJobs().find(j => j.id === "wake_b_1")?.state).toBe("cancelled");
+
+      // Stale in-flight `wake_list` must NEVER revert a newer same-client `cancelWake` ACK!
+      const liveJobA: WakeJobRecord = {
+        ...machineRecords[machineA.device]!.jobs[0]!,
+        id: "wake_race_1",
+        state: "scheduled",
+        nextRunAtMs: now + 60_000,
+        revision: 1,
+      };
+      machineRecords[machineA.device]!.jobs = [liveJobA];
+      await session.refreshWakeJobs(machineA.device);
+      expect(session.wakeJobs().find(j => j.id === "wake_race_1")?.state).toBe("scheduled");
+
+      // Hold the next `wake_list` ACK until AFTER `cancelWake` has already succeeded
+      let releaseStaleWakeList: (() => void) | null = null;
+      const origSend = activeSocket!.send.bind(activeSocket!);
+      activeSocket!.send = (raw: string) => {
+        const msg = JSON.parse(raw) as Record<string, unknown>;
+        if (msg.t === "cmd" && typeof msg.to === "string" && msg.to === machineA.device && typeof msg.id === "string") {
+          const opened = openCommand(msg, { list, me: machineA });
+          if ((opened.body as Record<string, unknown>).op === "wake_list") {
+            const cmdId = msg.id;
+            const staleSnapshot = [{ ...liveJobA }]; // stale `scheduled` snapshot
+            releaseStaleWakeList = () => deliverResult(machineA, cmdId, { jobs: staleSnapshot });
+            return;
+          }
+        }
+        origSend(raw);
+      };
+
+      const staleRefreshPromise = session.refreshWakeJobs(machineA.device);
+      await new Promise(r => setTimeout(r, 10));
+      // User cancels the job while `wake_list` is still in flight
+      await session.cancelWake("wake_race_1");
+      expect(session.wakeJobs().find(j => j.id === "wake_race_1")?.state).toBe("cancelled");
+      // Now the stale `wake_list` response arrives late -> MUST NOT revert to `scheduled`!
+      releaseStaleWakeList!();
+      await staleRefreshPromise;
+      expect(session.wakeJobs().find(j => j.id === "wake_race_1")?.state).toBe("cancelled");
+      activeSocket!.send = origSend;
+
+      // Restore Machine A's canonical job before reconnect test
+      machineRecords[machineA.device]!.jobs = [
+        {
+          ...machineRecords[machineA.device]!.jobs[0]!,
+          id: "wake_a_1",
+          state: "scheduled",
+          revision: 5,
+        },
+      ];
+
+      // 6. Reconnect (`welcome` -> `devs_end`) re-hydrates per-machine authoritative slices cleanly!
       ackOverride = null;
       machineRecords[machineB.device]!.jobs = [
         {
@@ -898,6 +1006,18 @@ describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
       expect(session.wakeJobs().map(j => j.id).sort()).toEqual(["wake_a_1", "wake_b_2"]);
       // Old owner mapping for removed wake_b_1 cleaned up so mutating it fails closed!
       await expect(session.pauseWake("wake_b_1")).rejects.toMatchObject({ code: "unknown_target_machine" });
+
+      // 7. Offline `refreshWakeJobs()` is a no-op with zero outbox writes
+      outboxEnqueueCount = 0;
+      localStore.enqueue = async cmd => {
+        outboxEnqueueCount += 1;
+        return origEnqueue(cmd);
+      };
+      activeSocket!.onclose?.();
+      await session.refreshWakeJobs();
+      expect(outboxEnqueueCount).toBe(0);
+      expect(await localStore.pendingCommands()).toHaveLength(0);
+      localStore.enqueue = origEnqueue;
     } finally {
       session.close();
     }
@@ -937,5 +1057,44 @@ describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
     if (!unavailable.ok) expect(unavailable.reason).toBe("unavailable");
 
     demo.close();
+  });
+
+  it("formats Wake timestamps strictly in job timezone and seeds demo weekday 09:00 Asia/Shanghai accurately", () => {
+    // 2026-12-25T01:00:00Z == 09:00 Asia/Shanghai == 01:00 UTC == 17:00 America/Los_Angeles (PST)
+    const targetUtc = Date.UTC(2026, 11, 25, 1, 0, 0);
+    expect(formatWakeTimeInTimezone(targetUtc, "Asia/Shanghai")).toBe("09:00");
+    expect(formatWakeTimeInTimezone(targetUtc, "UTC")).toBe("01:00");
+    expect(formatWakeTimeInTimezone(targetUtc, "America/Los_Angeles")).toBe("17:00");
+    // Midnight in Asia/Shanghai (16:00 UTC) must format as 00:00 (h23), never 24:00
+    expect(formatWakeTimeInTimezone(Date.UTC(2026, 11, 24, 16, 0, 0), "Asia/Shanghai")).toBe("00:00");
+    // Invalid timezone degrades safely without throwing
+    expect(formatWakeTimeInTimezone(targetUtc, "Invalid/Timezone")).toMatch(/^\d{2}:\d{2}$/);
+
+    // Verify demo weekday 09:00 Shanghai calculation across afternoon (where old `t + 8h` yielded midnight!),
+    // Friday post-09:00 -> Monday 09:00, weekend -> Monday 09:00, and weekday pre-09:00 -> same-day 09:00
+    const cases: Array<{ nowUtc: number; expectedUtc: number }> = [
+      // Thu 2026-12-24 16:38 Asia/Shanghai (08:38Z) -> Fri 2026-12-25 09:00 Asia/Shanghai (01:00Z)
+      { nowUtc: Date.UTC(2026, 11, 24, 8, 38), expectedUtc: Date.UTC(2026, 11, 25, 1, 0) },
+      // Fri 2026-12-25 10:00 Asia/Shanghai (02:00Z) -> Mon 2026-12-28 09:00 Asia/Shanghai (01:00Z)
+      { nowUtc: Date.UTC(2026, 11, 25, 2, 0), expectedUtc: Date.UTC(2026, 11, 28, 1, 0) },
+      // Sat 2026-12-26 12:00 Asia/Shanghai (04:00Z) -> Mon 2026-12-28 09:00 Asia/Shanghai (01:00Z)
+      { nowUtc: Date.UTC(2026, 11, 26, 4, 0), expectedUtc: Date.UTC(2026, 11, 28, 1, 0) },
+      // Tue 2026-12-29 08:15 Asia/Shanghai (00:15Z) -> Tue 2026-12-29 09:00 Asia/Shanghai (01:00Z)
+      { nowUtc: Date.UTC(2026, 11, 29, 0, 15), expectedUtc: Date.UTC(2026, 11, 29, 1, 0) },
+    ];
+    for (const c of cases) {
+      const nextMs = nextShanghaiWeekdayNineAmMs(c.nowUtc);
+      expect(nextMs).toBe(c.expectedUtc);
+      expect(nextMs).toBeGreaterThan(c.nowUtc);
+      expect(formatWakeTimeInTimezone(nextMs, "Asia/Shanghai")).toBe("09:00");
+
+      const demo = new DemoDataSource(() => c.nowUtc);
+      const cronJob = demo.wakeJobs().find(j => j.id === "wake_nightly_audit")!;
+      expect(cronJob.cronExpr).toBe("0 9 * * 1-5");
+      expect(cronJob.timezone).toBe("Asia/Shanghai");
+      expect(cronJob.nextRunAtMs).toBe(c.expectedUtc);
+      expect(formatWakeTimeInTimezone(cronJob.nextRunAtMs!, cronJob.timezone)).toBe("09:00");
+      demo.close();
+    }
   });
 });

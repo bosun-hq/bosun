@@ -98,6 +98,43 @@ function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineI
   return buckets;
 }
 
+function nextWeekdayTimeAtFixedOffset(
+  nowMs: number,
+  utcOffsetMinutes: number,
+  hour: number,
+  minute: number,
+): number {
+  const offsetMs = utcOffsetMinutes * MINUTE;
+  const localNowMs = nowMs + offsetMs;
+  const localDate = new Date(localNowMs);
+  let candidateLocalMs = Date.UTC(
+    localDate.getUTCFullYear(),
+    localDate.getUTCMonth(),
+    localDate.getUTCDate(),
+    hour,
+    minute,
+    0,
+    0,
+  );
+  if (candidateLocalMs <= localNowMs) {
+    candidateLocalMs += DAY;
+  }
+  while (true) {
+    const dow = new Date(candidateLocalMs).getUTCDay();
+    if (dow !== 0 && dow !== 6) break;
+    candidateLocalMs += DAY;
+  }
+  return candidateLocalMs - offsetMs;
+}
+
+/**
+ * Computes the next weekday 09:00 Asia/Shanghai (UTC+8) strictly after `nowMs`.
+ * Exported for deterministic regression testing of demo Wake fixtures.
+ */
+export function nextShanghaiWeekdayNineAmMs(nowMs: number): number {
+  return nextWeekdayTimeAtFixedOffset(nowMs, 8 * 60, 9, 0);
+}
+
 export class DemoDataSource implements BosunDataSource {
   readonly mode = "demo" as const;
   readonly accountId = "acc_demo_bosun_01j9x7m4p2";
@@ -383,7 +420,7 @@ export class DemoDataSource implements BosunDataSource {
         state: "scheduled",
         timezone: "Asia/Shanghai",
         cronExpr: "0 9 * * 1-5",
-        nextRunAtMs: t + 8 * HOUR,
+        nextRunAtMs: nextShanghaiWeekdayNineAmMs(t),
         misfirePolicy: "coalesce_once",
         retryCount: 0,
         maxRetries: 2,

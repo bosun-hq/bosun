@@ -319,7 +319,11 @@ export function UsageBarActions({
         aria-label="刷新"
         title="刷新"
         disabled={controller.refreshing}
-        onClick={() => void controller.onRefresh()}
+        onClick={() => {
+          void Promise.resolve(controller.onRefresh()).catch(() => {
+            // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
+          });
+        }}
       >
         <RefreshCw size={15} strokeWidth={1.8} className={controller.refreshing ? "bosun-spin" : undefined} />
       </button>
@@ -1041,12 +1045,18 @@ export function UsageTab({
 
   const handleRefresh = async () => {
     if (controller) {
-      await controller.onRefresh();
+      try {
+        await controller.onRefresh();
+      } catch {
+        // Avoid unhandled rejections when manual usage refresh fails offline or over HTTP.
+      }
       return;
     }
     setLocalRefreshing(true);
     try {
       await source.refreshUsage();
+    } catch {
+      // Handled via connection/status state without unhandled promise rejections.
     } finally {
       setLocalRefreshing(false);
     }

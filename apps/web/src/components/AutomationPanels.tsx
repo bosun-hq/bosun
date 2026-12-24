@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Bell,
   CalendarClock,
@@ -24,17 +24,278 @@ import {
 import {
   buildGlobalInboxItems,
   formatRelativeTime,
+  formatWakeTimeInTimezone,
   type BosunDataSource,
   type BrowserShareScope,
   type BrowserShareSessionRecord,
   type GlobalInboxCategory,
   type GlobalInboxItem,
+  type MachineId,
   type PlanLifecycleRecord,
   type ThreadId,
   type WakeAction,
+  type WakeJobRecord,
   type WakeKind,
 } from "@bosun/client-core";
 import { EmptyState, SegmentedControl, StatusDot } from "./Primitives.tsx";
+
+const WAKE_RECONCILE_COALESCE_MS = 1_000;
+const WAKE_DUE_GRACE_MS = 500;
+const WAKE_POST_DUE_BACKOFF_MS = [2_000, 5_000] as const;
+const WAKE_VISIBLE_POLL_MS = 15_000;
+const MAX_TIMEOUT_DELAY_MS = 2_000_000_000;
+
+function isDocumentVisible(): boolean {
+  return typeof document === "undefined" || document.visibilityState !== "hidden";
+}
+
+/**
+ * Bounded, coalesced authoritative `wake_list` reconciler active ONLY while a Wake surface is mounted
+ * and visible: reconciles on mount/connect, foreground return (`visibilitychange`/`focus`), shortly after
+ * due times (with bounded follow-up backoff), and on a chained visible interval to catch remote cancellations.
+ * Never mutates jobs locally, never persists outbox reads, and never invokes unrelated RPCs.
+ */
+function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRecord[]): void {
+  const [, setSourceRev] = useState(0);
+  const [connected, setConnected] = useState(() => source.connection() === "connected");
+  const [visibleEpoch, setVisibleEpoch] = useState(0);
+  const [dueCheckEpoch, setDueCheckEpoch] = useState(0);
+
+  const inFlightRef = useRef(false);
+  const lastCompletedAtRef = useRef(0);
+  const queuedDueRef = useRef<{ queued: boolean; machineId?: MachineId }>({ queued: false });
+  const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dueTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dueAttemptsRef = useRef<Map<string, number>>(new Map());
+  const disposedRef = useRef(false);
+
+  useEffect(() => {
+    setConnected(source.connection() === "connected");
+    return source.subscribe(ev => {
+      setConnected(source.connection() === "connected");
+      if (ev.type === "automation" || ev.type === "connection" || ev.type === "machines") {
+        setSourceRev(v => v + 1);
+      }
+    });
+  }, [source]);
+
+  const clearTimers = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (dueTimerRef.current !== null) {
+      clearTimeout(dueTimerRef.current);
+      dueTimerRef.current = null;
+    }
+  }, []);
+
+  const triggerRef = useRef<(reason: "mount" | "foreground" | "due" | "poll", targetMachineId?: MachineId) => void>(
+    () => {},
+  );
+
+  const schedulePoll = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+    if (
+      disposedRef.current ||
+      !isDocumentVisible() ||
+      source.connection() !== "connected" ||
+      typeof source.refreshWakeJobs !== "function"
+    ) {
+      return;
+    }
+    pollTimerRef.current = setTimeout(() => {
+      pollTimerRef.current = null;
+      triggerRef.current("poll");
+    }, WAKE_VISIBLE_POLL_MS);
+  }, [source]);
+
+  const trigger = useCallback(
+    (reason: "mount" | "foreground" | "due" | "poll", targetMachineId?: MachineId) => {
+      if (
+        disposedRef.current ||
+        !isDocumentVisible() ||
+        source.connection() !== "connected" ||
+        typeof source.refreshWakeJobs !== "function"
+      ) {
+        return;
+      }
+      const now = Date.now();
+      if (inFlightRef.current) {
+        if (reason === "due") {
+          if (!queuedDueRef.current.queued) {
+            queuedDueRef.current =
+              targetMachineId !== undefined ? { queued: true, machineId: targetMachineId } : { queued: true };
+          } else if (queuedDueRef.current.machineId !== targetMachineId) {
+            queuedDueRef.current = { queued: true };
+          }
+        }
+        return;
+      }
+      if (
+        reason !== "due" &&
+        lastCompletedAtRef.current > 0 &&
+        now - lastCompletedAtRef.current < WAKE_RECONCILE_COALESCE_MS
+      ) {
+        schedulePoll();
+        return;
+      }
+      if (pollTimerRef.current !== null) {
+        clearTimeout(pollTimerRef.current);
+        pollTimerRef.current = null;
+      }
+      inFlightRef.current = true;
+      void Promise.resolve(source.refreshWakeJobs(targetMachineId))
+        .catch(() => {
+          // Non-fatal: next foreground/due/visible tick can reconcile once reachable.
+        })
+        .finally(() => {
+          inFlightRef.current = false;
+          lastCompletedAtRef.current = Date.now();
+          if (disposedRef.current) return;
+          if (queuedDueRef.current.queued) {
+            const nextTarget = queuedDueRef.current.machineId;
+            queuedDueRef.current = { queued: false };
+            triggerRef.current("due", nextTarget);
+            return;
+          }
+          if (reason === "due") {
+            setDueCheckEpoch(v => v + 1);
+          }
+          schedulePoll();
+        });
+    },
+    [source, schedulePoll],
+  );
+  triggerRef.current = trigger;
+
+  // 1. Visible mount, connection recovery, and foreground (`visibilitychange` / `focus`) reconciliation
+  useEffect(() => {
+    disposedRef.current = false;
+    lastCompletedAtRef.current = 0;
+    queuedDueRef.current = { queued: false };
+    dueAttemptsRef.current.clear();
+
+    if (!connected || typeof source.refreshWakeJobs !== "function") {
+      clearTimers();
+      return () => {
+        disposedRef.current = true;
+        clearTimers();
+      };
+    }
+
+    if (isDocumentVisible()) {
+      trigger("mount");
+    }
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        queuedDueRef.current = { queued: false };
+        clearTimers();
+        return;
+      }
+      if (document.visibilityState === "visible") {
+        setVisibleEpoch(v => v + 1);
+        trigger("foreground");
+      }
+    };
+
+    const onFocus = () => {
+      if (isDocumentVisible()) {
+        trigger("foreground");
+      }
+    };
+
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibilityChange);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("focus", onFocus);
+    }
+
+    return () => {
+      disposedRef.current = true;
+      queuedDueRef.current = { queued: false };
+      clearTimers();
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibilityChange);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("focus", onFocus);
+      }
+    };
+  }, [source, connected, trigger, clearTimers]);
+
+  // 2. Post-due reconciliation timer (bounded backoff if daemon firing lags behind due timestamp)
+  const dueSignature = jobs
+    .filter(j => j.state === "scheduled" || j.state === "running")
+    .map(j => `${j.id}:${j.machineId}:${j.state}:${j.revision}:${j.nextRunAtMs ?? ""}`)
+    .join("|");
+
+  useEffect(() => {
+    if (dueTimerRef.current !== null) {
+      clearTimeout(dueTimerRef.current);
+      dueTimerRef.current = null;
+    }
+    if (!connected || typeof source.refreshWakeJobs !== "function" || !isDocumentVisible()) {
+      return;
+    }
+
+    const activeKeys = new Set<string>();
+    const now = Date.now();
+    let best: { delayMs: number; machineId: MachineId; dueKey: string; incrementAttempt: boolean } | null = null;
+
+    for (const job of jobs) {
+      if (job.state !== "scheduled" && job.state !== "running") continue;
+      const dueKey = `${job.id}:${job.revision}:${job.nextRunAtMs ?? ""}:${job.state}`;
+      activeKeys.add(dueKey);
+
+      if (job.state === "scheduled" && typeof job.nextRunAtMs === "number" && job.nextRunAtMs > now) {
+        const delayMs = Math.min(Math.max(0, job.nextRunAtMs - now) + WAKE_DUE_GRACE_MS, MAX_TIMEOUT_DELAY_MS);
+        if (!best || delayMs < best.delayMs) {
+          best = { delayMs, machineId: job.machineId, dueKey, incrementAttempt: false };
+        }
+      } else if (
+        job.state === "running" ||
+        (job.state === "scheduled" && typeof job.nextRunAtMs === "number" && job.nextRunAtMs <= now)
+      ) {
+        const attempts = dueAttemptsRef.current.get(dueKey) ?? 0;
+        if (attempts < WAKE_POST_DUE_BACKOFF_MS.length) {
+          const delayMs = WAKE_POST_DUE_BACKOFF_MS[attempts]!;
+          if (!best || delayMs < best.delayMs) {
+            best = { delayMs, machineId: job.machineId, dueKey, incrementAttempt: true };
+          }
+        }
+      }
+    }
+
+    for (const key of dueAttemptsRef.current.keys()) {
+      if (!activeKeys.has(key)) {
+        dueAttemptsRef.current.delete(key);
+      }
+    }
+
+    if (!best) return;
+    const chosen = best;
+    dueTimerRef.current = setTimeout(() => {
+      dueTimerRef.current = null;
+      if (chosen.incrementAttempt) {
+        dueAttemptsRef.current.set(chosen.dueKey, (dueAttemptsRef.current.get(chosen.dueKey) ?? 0) + 1);
+      }
+      trigger("due", chosen.machineId);
+    }, chosen.delayMs);
+
+    return () => {
+      if (dueTimerRef.current !== null) {
+        clearTimeout(dueTimerRef.current);
+        dueTimerRef.current = null;
+      }
+    };
+  }, [source, connected, dueSignature, visibleEpoch, dueCheckEpoch, trigger]);
+}
 
 // ---------------------------------------------------------------------------
 // P1 (6): Global Task Center & Unified Inbox
@@ -55,6 +316,8 @@ export function GlobalInboxPanel({
   const [inboxError, setInboxError] = useState<string | null>(null);
 
   const machines = source.machines();
+  const wakeJobs = source.wakeJobs?.() ?? [];
+  useWakeListReconciler(source, wakeJobs);
   const allItems = useMemo(
     () =>
       buildGlobalInboxItems({
@@ -64,9 +327,9 @@ export function GlobalInboxPanel({
         plans: source.planLifecycles?.() ?? [],
         childDecisions: source.childDecisions?.() ?? [],
         deliveryWatches: source.deliveryWatches?.() ?? [],
-        wakeJobs: source.wakeJobs?.() ?? [],
+        wakeJobs,
       }),
-    [source, source.threads(), source.attentionItems(), source.subtasks(), source.planLifecycles?.(), source.childDecisions?.(), source.deliveryWatches?.(), source.wakeJobs?.()],
+    [source, source.threads(), source.attentionItems(), source.subtasks(), source.planLifecycles?.(), source.childDecisions?.(), source.deliveryWatches?.(), wakeJobs],
   );
 
   const machineScoped = useMemo(
@@ -793,6 +1056,7 @@ export function WakeAndWebhookPanel({
   onOpenThread: (threadId: ThreadId) => void;
 }) {
   const jobs = source.wakeJobs?.() ?? [];
+  useWakeListReconciler(source, jobs);
   const webhooks = source.webhookBindings?.() ?? [];
   const allThreads = source.threads();
   const topThreads = allThreads.filter(t => !t.parentThreadId);
@@ -1060,20 +1324,26 @@ export function WakeAndWebhookPanel({
                     ? "success"
                     : "neutral";
             return (
-              <article key={job.id} className="surface-card bosun-auto-card" data-testid={`wake-card:${job.id}`}>
+              <article key={job.id} className="surface-card bosun-auto-card bosun-wake-card" data-testid={`wake-card:${job.id}`}>
                 <div className="bosun-auto-card__head">
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                  <div className="bosun-wake-card__content" data-testid={`wake-content:${job.id}`}>
+                    <div className="bosun-wake-card__badges">
                       <span className={`badge badge--${tone}`} data-testid={`wake-state:${job.id}`}>
                         {job.state === "waiting_online"
                           ? "等待在线"
                           : job.state === "scheduled"
                             ? "已排程"
-                            : job.state === "paused"
-                              ? "已暂停"
-                              : job.state === "cancelled"
-                                ? "已取消"
-                                : job.state}
+                            : job.state === "running"
+                              ? "执行中"
+                              : job.state === "paused"
+                                ? "已暂停"
+                                : job.state === "completed"
+                                  ? "已完成"
+                                  : job.state === "cancelled"
+                                    ? "已取消"
+                                    : job.state === "exhausted"
+                                      ? "重试耗尽"
+                                      : job.state}
                       </span>
                       <span
                         className={`badge badge--${(job.action ?? "notify_only") === "continue_thread" ? "info" : "neutral"}`}
@@ -1081,27 +1351,34 @@ export function WakeAndWebhookPanel({
                       >
                         {(job.action ?? "notify_only") === "continue_thread" ? "自动续跑" : "仅提醒"}
                       </span>
-                      <span className="mono" style={{ fontSize: 11.5, color: "var(--helper)" }}>
+                      <span className="mono bosun-wake-card__schedule">
                         {job.cronExpr ? `cron ${job.cronExpr}` : job.kind} · {job.timezone}
                       </span>
                     </div>
-                    <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)", marginTop: 5 }}>
+                    <div className="bosun-wake-card__title">
                       {job.title}
                     </div>
                     {(job.action ?? "notify_only") === "continue_thread" && job.continuationPrompt && (
                       <div
                         data-testid={`wake-prompt-preview:${job.id}`}
-                        style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 3, lineHeight: 1.4 }}
+                        className="bosun-wake-card__prompt"
                       >
                         续跑指令：{job.continuationPrompt}
                       </div>
                     )}
-                    <div style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
+                    <div className="bosun-wake-card__meta">
                       目标机器：{machineName} · 离线策略：恢复在线合并补跑一次
-                      {job.nextRunAtMs ? ` · 下次触发 ${new Date(job.nextRunAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })}` : ""}
+                      {job.state !== "completed" &&
+                      job.state !== "cancelled" &&
+                      job.state !== "exhausted" &&
+                      job.nextRunAtMs
+                        ? ` · 下次触发 ${formatWakeTimeInTimezone(job.nextRunAtMs, job.timezone)}`
+                        : job.lastFiredAtMs
+                          ? ` · 上次触发 ${formatWakeTimeInTimezone(job.lastFiredAtMs, job.timezone)}`
+                          : ""}
                     </div>
                   </div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <div className="bosun-wake-card__actions" data-testid={`wake-actions:${job.id}`}>
                     <button type="button" className="btn btn--secondary btn--sm" onClick={() => onOpenThread(job.threadId)}>
                       会话
                     </button>

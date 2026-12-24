@@ -4,8 +4,9 @@ import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
-import { DemoDataSource } from "@bosun/client-core";
+import { DemoDataSource, type BosunDataSource, type DataEvent, type MachineId, type WakeJobRecord } from "@bosun/client-core";
 import { App } from "./App.tsx";
+import { WakeAndWebhookPanel } from "./components/AutomationPanels.tsx";
 import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -879,5 +880,228 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     unmountB();
     baseA.close();
     baseB.close();
+  });
+
+  it("displays Wake schedules strictly in job timezone (demo weekday 09:00 Shanghai never midnight) and reconciles Wake list when visible, on foreground, after due times, and on remote cancellation", async () => {
+    // 1. Demo weekday 09:00 Shanghai at 16:38 Shanghai (08:38Z) MUST render 09:00, never 00:00
+    const afternoonUtc = Date.UTC(2026, 11, 24, 8, 38);
+    const demo = new DemoDataSource(() => afternoonUtc);
+    const { unmount: unmountDemo } = render(<WakeAndWebhookPanel source={demo} onOpenThread={() => {}} />);
+    const nightlyCard = screen.getByTestId("wake-card:wake_nightly_audit");
+    expect(nightlyCard).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+    expect(nightlyCard).toHaveTextContent("下次触发 09:00");
+    expect(nightlyCard).not.toHaveTextContent("下次触发 00:00");
+    unmountDemo();
+    demo.close();
+
+    // 1b. Narrow-screen responsive Wake card CSS & markup (390x812 & 320x568):
+    // content uses full width above a separate wrapping actions row ONLY at <=639px, leaving desktop unchanged.
+    const css = readFileSync(resolve(HERE, "styles/app.css"), "utf8");
+    const wakeNarrowMatch = css.match(
+      /@media\s*\(max-width:\s*639px\)\s*\{[\s\S]*?\.bosun-wake-card\s+\.bosun-auto-card__head\s*\{[\s\S]*?\}\s*\}/,
+    );
+    expect(wakeNarrowMatch).not.toBeNull();
+    const wakeNarrowCss = wakeNarrowMatch![0];
+    expect(wakeNarrowCss).toContain("flex-direction: column;");
+    expect(wakeNarrowCss).toContain(".bosun-wake-card__content");
+    expect(wakeNarrowCss).toContain("width: 100%;");
+    expect(wakeNarrowCss).toContain(".bosun-wake-card__actions");
+    expect(wakeNarrowCss).toContain("border-top: 1px solid var(--hairline);");
+    expect(wakeNarrowCss).toContain("flex-wrap: wrap;");
+
+    for (const [w, h] of [
+      [390, 812],
+      [320, 568],
+    ] as const) {
+      setViewport(w, h);
+      const narrowDemo = new DemoDataSource(() => afternoonUtc);
+      const { unmount: unmountNarrow } = render(<WakeAndWebhookPanel source={narrowDemo} onOpenThread={() => {}} />);
+      const card = screen.getByTestId("wake-card:wake_nightly_audit");
+      expect(card).toHaveClass("bosun-wake-card");
+      const content = screen.getByTestId("wake-content:wake_nightly_audit");
+      const actions = screen.getByTestId("wake-actions:wake_nightly_audit");
+      expect(content).toHaveClass("bosun-wake-card__content");
+      expect(content).toHaveTextContent("每日 KV Cache 吞吐与显存回归巡检");
+      expect(content).toHaveTextContent("cron 0 9 * * 1-5 · Asia/Shanghai");
+      expect(content).toHaveTextContent("下次触发 09:00");
+      expect(actions).toHaveClass("bosun-wake-card__actions");
+      expect(within(actions).getAllByRole("button")).toHaveLength(4);
+      expect(within(actions).getByRole("button", { name: "会话" })).toBeInTheDocument();
+      expect(within(actions).getByTestId("wake-pause:wake_nightly_audit")).toBeInTheDocument();
+      expect(within(actions).getByTestId("wake-cancel:wake_nightly_audit")).toBeInTheDocument();
+      expect(within(actions).getByTestId("wake-delete:wake_nightly_audit")).toBeInTheDocument();
+      unmountNarrow();
+      narrowDemo.close();
+    }
+    setViewport(1440, 900);
+
+    // 2. Live reconciliation lifecycle with fake timers (visible mount, foreground burst coalescing,
+    // hidden suppression, post-due machine firing, remote cancellation, and zero unrelated RPCs)
+    vi.useFakeTimers();
+    const origVisibility = Object.getOwnPropertyDescriptor(document, "visibilityState");
+    let visState: DocumentVisibilityState = "visible";
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => visState,
+    });
+
+    try {
+      const baseTime = Date.UTC(2026, 11, 25, 0, 59, 57); // 08:59:57 Asia/Shanghai (3s before 09:00)
+      vi.setSystemTime(baseTime);
+
+      const dueAtMs = Date.UTC(2026, 11, 25, 1, 0, 0); // 09:00:00 Shanghai / 01:00 UTC / 17:00 LA
+      let currentJobs: WakeJobRecord[] = [
+        {
+          id: "wake_sh",
+          accountId: "acc_live",
+          threadId: "thr_web_push",
+          machineId: "dev_macbook_pro",
+          title: "上海时区到期测试",
+          kind: "at",
+          state: "scheduled",
+          timezone: "Asia/Shanghai",
+          nextRunAtMs: dueAtMs,
+          misfirePolicy: "coalesce_once",
+          retryCount: 0,
+          maxRetries: 3,
+          minIntervalMs: 60_000,
+          revision: 1,
+          idempotencyKey: "k_sh",
+          permissionMode: "auto_edit",
+          createdAtMs: baseTime - 60_000,
+          updatedAtMs: baseTime - 10_000,
+        },
+        {
+          id: "wake_la",
+          accountId: "acc_live",
+          threadId: "thr_kv_cache",
+          machineId: "dev_gpu_box_01",
+          title: "美西时区远端取消测试",
+          kind: "at",
+          state: "scheduled",
+          timezone: "America/Los_Angeles",
+          nextRunAtMs: dueAtMs + 60 * 60_000, // 02:00 UTC = 18:00 PST
+          misfirePolicy: "coalesce_once",
+          retryCount: 0,
+          maxRetries: 3,
+          minIntervalMs: 60_000,
+          revision: 1,
+          idempotencyKey: "k_la",
+          permissionMode: "auto_edit",
+          createdAtMs: baseTime - 60_000,
+          updatedAtMs: baseTime - 10_000,
+        },
+      ];
+
+      const listeners = new Set<(ev: DataEvent) => void>();
+      const emit = (ev: DataEvent) => {
+        for (const fn of listeners) fn(ev);
+      };
+
+      const refreshCalls: Array<MachineId | undefined> = [];
+      let nextRemoteJobs: WakeJobRecord[] | null = null;
+      const stubDemo = new DemoDataSource(() => baseTime);
+      const liveSource: BosunDataSource = Object.assign(
+        Object.create(Object.getPrototypeOf(stubDemo)),
+        stubDemo,
+        {
+          subscribe: (fn: (ev: DataEvent) => void) => {
+            listeners.add(fn);
+            return () => listeners.delete(fn);
+          },
+          wakeJobs: () => currentJobs.map(j => ({ ...j })),
+          refreshWakeJobs: vi.fn(async (machineId?: MachineId) => {
+            refreshCalls.push(machineId);
+            if (nextRemoteJobs) {
+              currentJobs = nextRemoteJobs;
+              nextRemoteJobs = null;
+              emit({ type: "automation" });
+            }
+          }),
+        },
+      );
+
+      const { unmount } = render(<WakeAndWebhookPanel source={liveSource} onOpenThread={() => {}} />);
+
+      // Verify each job displays strictly in its own IANA timezone
+      expect(screen.getByTestId("wake-card:wake_sh")).toHaveTextContent("下次触发 09:00");
+      expect(screen.getByTestId("wake-card:wake_la")).toHaveTextContent("下次触发 18:00");
+
+      // Mount triggers exactly ONE wake_list reconciliation
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(refreshCalls).toEqual([undefined]);
+
+      // Burst visibilitychange + focus right after mount is coalesced (0 extra calls)
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+      });
+      expect(refreshCalls).toHaveLength(1);
+
+      // Advance past dueAtMs (3000ms) + due grace (500ms): machine fires `wake_sh` -> completed + lastFiredAtMs
+      const { nextRunAtMs: _dropSh, ...shBase } = currentJobs[0]!;
+      nextRemoteJobs = [
+        {
+          ...shBase,
+          state: "completed",
+          lastFiredAtMs: dueAtMs,
+          revision: 2,
+        },
+        currentJobs[1]!,
+      ];
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_500);
+      });
+      expect(refreshCalls).toEqual([undefined, "dev_macbook_pro"]);
+      expect(screen.getByTestId("wake-state:wake_sh")).toHaveTextContent("已完成");
+      expect(screen.getByTestId("wake-card:wake_sh")).toHaveTextContent("上次触发 09:00");
+
+      // Hide tab -> NO background polling while hidden (even over 60 seconds!)
+      visState = "hidden";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(refreshCalls).toHaveLength(2);
+
+      // Return to foreground with remote cancellation of `wake_la`; burst visibilitychange + focus coalesces into ONE call!
+      const { nextRunAtMs: _dropLa, ...laBase } = currentJobs[1]!;
+      nextRemoteJobs = [
+        currentJobs[0]!,
+        {
+          ...laBase,
+          state: "cancelled",
+          revision: 3,
+        },
+      ];
+      visState = "visible";
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("focus"));
+        await Promise.resolve();
+      });
+      expect(refreshCalls).toHaveLength(3);
+      expect(screen.getByTestId("wake-state:wake_la")).toHaveTextContent("已取消");
+
+      // Bounded visible periodic refresh catches another remote change after 15s, then stops completely on unmount
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(refreshCalls).toHaveLength(4);
+
+      unmount();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(refreshCalls).toHaveLength(4);
+      stubDemo.close();
+    } finally {
+      if (origVisibility) Object.defineProperty(document, "visibilityState", origVisibility);
+      else Reflect.deleteProperty(document, "visibilityState");
+      vi.useRealTimers();
+    }
   });
 });
