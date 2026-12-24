@@ -14447,6 +14447,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{{"id":%s,"result":{{"serverInfo":{{"name":"fixture"}}}}}}\n' "$id" ;;
     *'"method":"thread/start"'*) printf '{{"id":%s,"result":{{"thread":{{"id":"native_fixture"}}}}}}\n' "$id" ;;
     *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{{}}}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       case "$line" in
         *plain-decline*) turn=plain; request=902 ;;
@@ -15181,6 +15182,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"id":%s,"result":{"serverInfo":{"version":"0.177.4"}}}\n' "$id";;
     *'"method":"thread/start"'*) printf '{"id":%s,"result":{"thread":{"id":"native-m04"}}}\n' "$id";;
     *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id";;
+    *'"method":"account/read"'*) printf '{"id":%s,"result":{"account":null}}\n' "$id";;
     *'"method":"turn/interrupt"'*) echo INTERRUPTED >> trace; exit 99;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" >> trace
