@@ -1199,7 +1199,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
           if (single) approvalDiffs = [single];
         }
-        const rawType = String(raw.type ?? raw.tool ?? "").toLowerCase();
+        const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
           rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
             ? "file_change"
@@ -1208,6 +1208,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        const command = formatApprovalCommand(raw, approvalDiffs);
+        const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
         items.push({
           kind: "approval",
           id: requestId,
@@ -1215,10 +1217,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           bindDigest: String(raw.bind ?? requestId),
           type: approvalType,
           who: `${summary.location.runtime} · ${summary.location.machineName}`,
-          cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : summary.location.project,
-          command: formatApprovalCommand(raw, approvalDiffs),
-          reason: String(raw.reason ?? raw.title ?? ""),
+          cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+          command,
+          ...(raw.command_complete === true && raw.approval_type === "command" && raw.command === command
+            ? { commandComplete: true as const }
+            : {}),
+          reason: String(raw.reason ?? (raw.title !== command ? raw.title : undefined) ?? ""),
           state,
+          ...(hosts.length > 0 ? { hosts } : {}),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {

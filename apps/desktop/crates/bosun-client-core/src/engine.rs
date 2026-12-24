@@ -10598,6 +10598,15 @@ fn apply_verified_record_body(
             };
             let changes = extract_file_change_entries(&data);
             let combined_diff = combine_file_change_diffs(&changes, data.get("diff").and_then(Value::as_str));
+            let data_text = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let approval_type = data_text("type");
+            let is_command = approval_type.as_deref() == Some("command");
+            let command = approval_command_text(&data);
             let view = TimelineItemView::ApprovalRequest {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
@@ -10608,16 +10617,20 @@ fn apply_verified_record_body(
                     .and_then(Value::as_str)
                     .unwrap_or("command")
                     .to_owned(),
-                title: ["title", "command", "path"]
-                    .iter()
-                    .find_map(|key| data.get(*key).and_then(Value::as_str).filter(|text| !text.is_empty()))
-                    .unwrap_or("待审批操作")
-                    .to_owned(),
-                command: data
-                    .get("command")
-                    .or_else(|| data.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                title: data_text("title")
+                    .or_else(|| command.clone())
+                    .or_else(|| data_text("path"))
+                    .unwrap_or_else(|| "待审批操作".to_owned()),
+                command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
+                command: command.or_else(|| if is_command { None } else { data_text("path") }),
+                cwd: data_text("cwd").or_else(|| {
+                    data.pointer("/action/cwd")
+                        .and_then(Value::as_str)
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(str::to_owned)
+                }),
+                hosts: approval_hosts(&data),
+                approval_type,
                 reason: data
                     .get("reason")
                     .and_then(Value::as_str)
@@ -11426,6 +11439,54 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
         }
     }
     (add, del)
+}
+
+/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+fn approval_command_text(data: &Value) -> Option<String> {
+    let format = |value: &Value| -> Option<String> {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Array(argv) => argv
+                .iter()
+                .map(|part| part.as_str().map_or_else(|| part.to_string(), str::to_owned))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::Object(object) => object.get("shell")?.as_str()?.to_owned(),
+            _ => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    };
+    data.get("command")
+        .and_then(format)
+        .or_else(|| data.pointer("/action/command").and_then(format))
+}
+
+fn approval_hosts(data: &Value) -> Vec<String> {
+    data.get("hosts")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether approving grants something the command text does not show.
+/// Mirrors `isCompleteCommandApproval` in `packages/client-core/src/models/diff-parser.ts`.
+fn approval_asks_for_more(data: &Value) -> bool {
+    let is_set = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    };
+    is_set(data.get("hosts"))
+        || is_set(data.get("changes"))
+        || is_set(data.get("diffs"))
+        || ["env", "additionalPermissions", "network"]
+            .iter()
+            .any(|key| is_set(data.pointer(&format!("/action/{key}"))))
 }
 
 fn extract_file_change_entries(data: &Value) -> Vec<FileChangeEntryView> {

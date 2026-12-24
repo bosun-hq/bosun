@@ -458,8 +458,18 @@ pub enum TimelineItemView {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
         tool: String,
+        /// The daemon's `data.type` (`kind` is the serde tag of this enum).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval_type: Option<String>,
         title: String,
         command: Option<String>,
+        /// `command` is everything being approved: no hidden arguments, environment or extra permissions.
+        #[serde(default)]
+        command_complete: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        hosts: Vec<String>,
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
