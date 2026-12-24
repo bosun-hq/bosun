@@ -2,6 +2,7 @@
 //! 5-minute idle release, transparent `thread/resume`, live tool/diff/rate-limit/context events,
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
+mod approvals;
 mod failure;
 
 use chrono::Utc;
@@ -1018,14 +1019,18 @@ fn codex_approval_outcome(
     }
 }
 
-fn map_codex_decision(choice: ApprovalChoice, cancelled: bool) -> &'static str {
-    if cancelled {
-        return "decline";
-    }
-    match choice {
-        ApprovalChoice::ApproveOnce => "accept",
-        ApprovalChoice::ApproveSession => "acceptForSession",
-        ApprovalChoice::Decline | ApprovalChoice::Cancel => "decline",
+fn notify_unsupported_input(events: Option<&mpsc::UnboundedSender<TurnEvent>>, secret: bool) {
+    let (code, text) = if secret {
+        ("native_secret_unsupported", "Ask for credentials through Bosun's request_secret tool.")
+    } else {
+        ("mcp_elicitation_unsupported", "Bosun cancelled an MCP input request it cannot display.")
+    };
+    if let Some(tx) = events {
+        let _ = tx.send(TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+        });
     }
 }
 
@@ -1274,6 +1279,8 @@ async fn handle_codex_server_request(
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
     matches_live_task_call: bool,
     external_mcp: Option<ExternalMcpClaim>,
+    child: bool,
+    withdrawn: oneshot::Receiver<()>,
 ) {
     let stdin = Arc::clone(&rpc.stdin);
     let (interaction_ctx, mode_override) = {
@@ -1289,501 +1296,54 @@ async fn handle_codex_server_request(
         .or_else(|| interaction_ctx.as_ref().map(|c| c.mode))
         .unwrap_or(fallback_mode);
     let events_tx = active_turn_tx.lock().await.clone();
+    let mut withdrawn = Some(withdrawn);
+    let mut approvals = || approvals::ApprovalRequests {
+        rpc: Arc::clone(&rpc),
+        req_id: req_id.clone(),
+        thread_id: thread_id.clone(),
+        cwd: cwd.clone(),
+        runtime_gen: runtime_gen.clone(),
+        mode: live_mode,
+        interaction: interaction_ctx.clone(),
+        events: events_tx.clone(),
+        req_turn_gen,
+        turn_gen: Arc::clone(&turn_gen),
+        child,
+        withdrawn: withdrawn.take().expect("one request"),
+    };
 
     match method.as_str() {
-        "item/commandExecution/requestApproval" => {
-            if live_mode == PermissionMode::FullAccess {
-                write_codex_reply(
-                    &stdin,
-                    &json!({ "id": req_id, "result": { "decision": "acceptForSession" } }),
-                )
-                .await;
-                return;
+        "item/commandExecution/requestApproval" => approvals().command(params).await,
+        "item/fileChange/requestApproval" => approvals().file_change(params, &patches).await,
+        "item/permissions/requestApproval" => approvals().permissions(params).await,
+        "item/tool/call" => {
+            // Bosun registers no client tools. Tell the model, and let the turn go on.
+            if let Some(tx) = events_tx.as_ref() {
+                let call_id = params["callId"].as_str().or_else(|| params["itemId"].as_str())
+                    .map_or_else(|| new_interaction_id("call"), str::to_owned);
+                let name = params["tool"].as_str().unwrap_or("tool").to_owned();
+                let _ = tx.send(TurnEvent::ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    kind: params["namespace"].as_str().unwrap_or("codex").to_owned(),
+                    input: sanitize_bosun_mcp_tool_input(&params["arguments"]),
+                });
+                let _ = tx.send(TurnEvent::ToolCallCompleted {
+                    call_id,
+                    name,
+                    output: json!("Codex requested an unregistered client tool"),
+                    is_error: true,
+                    diff: None,
+                });
             }
-            let raw_cmd = params.get("command").cloned().unwrap_or(Value::Null);
-            let req_cwd = params
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.clone());
-            let cwd_str = req_cwd.to_string_lossy().into_owned();
-
-            let (mut policy_action, summary, normalized_cmd) = match &raw_cmd {
-                Value::Array(arr) => {
-                    let argv: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let summary = argv.join(" ");
-                    let pa = ApprovalPolicyAction::command("Bash", argv.clone());
-                    (pa, summary, json!(argv))
-                }
-                Value::String(s) => {
-                    let pa = ApprovalPolicyAction {
-                        kind: Some(ActionKind::Command),
-                        tool: "Bash".to_owned(),
-                        shell_segments: parse_shell_command_segments(s),
-                        ..Default::default()
-                    };
-                    (pa, s.clone(), json!({ "shell": s }))
-                }
-                _ => {
-                    let pa = ApprovalPolicyAction {
-                        kind: Some(ActionKind::Command),
-                        tool: "Bash".to_owned(),
-                        ..Default::default()
-                    };
-                    (pa, "command".to_owned(), Value::Null)
-                }
-            };
-
-            let action = json!({
-                "command": normalized_cmd,
-                "cwd": cwd_str,
-                "env": params.get("env").cloned().unwrap_or(Value::Null),
-                "additionalPermissions": params.get("additionalPermissions").cloned().unwrap_or(Value::Null),
-                "network": params.get("networkApprovalContext").cloned().unwrap_or(Value::Null),
-                "environmentId": params.get("environmentId").cloned().unwrap_or(Value::Null),
-                "policyAmendment": params.get("proposedExecpolicyAmendment").cloned().unwrap_or(Value::Null),
-                "networkPolicyAmendments": params.get("proposedNetworkPolicyAmendments").cloned().unwrap_or(Value::Null),
-            });
-
-            let Some(ctx) = interaction_ctx else {
-                let effective = mode_override.unwrap_or(fallback_mode);
-                let decision = if effective == PermissionMode::FullAccess {
-                    "accept"
-                } else {
-                    "decline"
-                };
-                write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": decision } })).await;
-                return;
-            };
-
-            let exact_key = compute_exact_action_key(
-                ctx.project_id.as_deref(),
-                Some(&cwd_str),
-                Some("codex"),
-                ApprovalType::Command,
-                &action,
-            )
-            .ok();
-            policy_action.exact_action_key = exact_key.clone();
-
-            let eval_ctx = PolicyEvalContext {
-                project: ctx.project_id.clone(),
-                thread: Some(thread_id.clone()),
-                runtime_gen: Some(runtime_gen.clone()),
-            };
-            let effective_mode = mode_override
-                .or_else(|| ctx.permissions.thread_mode(&thread_id))
-                .unwrap_or(ctx.mode);
-
-            match ctx
-                .permissions
-                .evaluate(effective_mode, &policy_action, &eval_ctx)
-            {
-                RuleEffect::Allow => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "accept" } })).await;
-                }
-                RuleEffect::Deny => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "decline" } })).await;
-                }
-                RuleEffect::Ask => {
-                    let apr_id = new_interaction_id("apr");
-                    let item_id = new_interaction_id("itm");
-                    let choices = vec![
-                        ApprovalChoice::ApproveOnce,
-                        ApprovalChoice::ApproveSession,
-                        ApprovalChoice::Decline,
-                        ApprovalChoice::Cancel,
-                    ];
-                    let mut scopes = vec![ApprovalScope::Once, ApprovalScope::Session];
-                    if ctx.project_id.is_some() {
-                        scopes.push(ApprovalScope::Project);
-                    }
-                    scopes.push(ApprovalScope::Machine);
-
-                    let native = json!({
-                        "provider": "codex",
-                        "thread": thread_id,
-                        "item": params.get("itemId").cloned().unwrap_or(Value::Null),
-                        "requestId": req_id,
-                    });
-                    // Bind the optional Bosun follow-up to the exact native approval.
-                    // The command rule key above does not include presentation metadata.
-                    let mut action = action;
-                    let supports_feedback = params["itemId"].as_str().is_some_and(|id| !id.is_empty());
-                    if supports_feedback {
-                        action["declineFeedback"] = json!(NATIVE_DECLINE_FEEDBACK);
-                    }
-                    let details = PendingApprovalDetails {
-                        item_id: item_id.clone(),
-                        run_id: None,
-                        approval_type: ApprovalType::Command,
-                        action_kind: Some(ActionKind::Command),
-                        tool: Some("Bash".to_owned()),
-                        action: action.clone(),
-                        choices: choices.clone(),
-                        scopes: scopes.clone(),
-                        native: native.clone(),
-                        runtime_gen: runtime_gen.clone(),
-                        project: ctx.project_id.clone(),
-                        workspace: Some(cwd_str.clone()),
-                        runtime: Some("codex".to_owned()),
-                        reason: params.get("reason").and_then(Value::as_str).map(str::to_owned),
-                        title: None,
-                        cwd: Some(cwd_str.clone()),
-                        path: None,
-                        command: Some(normalized_cmd.clone()),
-                        changes: None,
-                        plan_hash: None,
-                        plan_modes: Vec::new(),
-                        exact_action_key: exact_key,
-                        profile: None,
-                    };
-                    let bind = compute_bind_digest(&details.bind_input(&apr_id))
-                        .unwrap_or_else(|_| sha256_b64u(&apr_id));
-
-                    if turn_gen.load(Ordering::SeqCst) != req_turn_gen {
-                        write_codex_reply(
-                            &stdin,
-                            &json!({ "id": req_id, "result": { "decision": "decline" } }),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let rx = ctx.broker.register_approval(
-                        thread_id,
-                        apr_id.clone(),
-                        bind.clone(),
-                        details,
-                    );
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalRequested {
-                            item_id: item_id.clone(),
-                            request_id: apr_id.clone(),
-                            bind,
-                            approval_type: "command".to_owned(),
-                            tool: "Bash".to_owned(),
-                            summary: summary.chars().take(200).collect(),
-                            detail: json!({
-                                "command": normalized_cmd,
-                                "cwd": cwd_str,
-                                "action": action,
-                                "native": native,
-                                "choices": choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                                "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            }),
-                        });
-                    }
-                    let resolution = rx.await.ok();
-                    let (codex_decision, event_decision) = match resolution.as_ref() {
-                        Some(res) => (
-                            map_codex_decision(res.decision, res.cancelled),
-                            if res.cancelled {
-                                "cancel".to_owned()
-                            } else {
-                                res.decision.as_str().to_owned()
-                            },
-                        ),
-                        None => ("decline", "cancel".to_owned()),
-                    };
-                    if let Some(ref tx) = events_tx {
-                        let feedback_resolution = resolution.filter(|_| {
-                            supports_feedback && turn_gen.load(Ordering::SeqCst) == req_turn_gen
-                        });
-                        // Publish before replying: a runtime may finish immediately on decline.
-                        let _ = tx.send(codex_approval_outcome(
-                            item_id, apr_id, event_decision, feedback_resolution,
-                        ));
-                    }
-                    write_codex_reply(
-                        &stdin,
-                        &json!({ "id": req_id, "result": { "decision": codex_decision } }),
-                    )
-                    .await;
-                }
-            }
-        }
-        "item/fileChange/requestApproval" => {
-            if matches!(
-                live_mode,
-                PermissionMode::FullAccess | PermissionMode::Auto | PermissionMode::AutoEdit
-            ) {
-                write_codex_reply(
-                    &stdin,
-                    &json!({ "id": req_id, "result": { "decision": "accept" } }),
-                )
-                .await;
-                return;
-            }
-            let native_item_id = params.get("itemId").and_then(Value::as_str);
-            let changes_val = match params.get("changes").filter(|v| v.is_array()) {
-                Some(c) => c.clone(),
-                None => {
-                    if let Some(id_str) = native_item_id {
-                        patches
-                            .lock()
-                            .await
-                            .get(id_str)
-                            .cloned()
-                            .unwrap_or_else(|| json!([]))
-                    } else {
-                        json!([])
-                    }
-                }
-            };
-
-            let Some(ctx) = interaction_ctx else {
-                let effective = mode_override.unwrap_or(fallback_mode);
-                let decision = if matches!(
-                    effective,
-                    PermissionMode::Auto | PermissionMode::AutoEdit | PermissionMode::FullAccess
-                ) {
-                    "accept"
-                } else {
-                    "decline"
-                };
-                write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": decision } })).await;
-                return;
-            };
-
-            let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
-            let cwd_str = cwd.to_string_lossy().into_owned();
-            let mut canonical_paths = Vec::new();
-            let mut lexical_paths = Vec::new();
-            let mut outside_project = false;
-            let mut protected_edit = false;
-            let mut path_targets_unknown = false;
-            let mut all_add = true;
-            let mut any_delete = false;
-            let mut bound_changes = Vec::new();
-
-            if let Some(arr) = changes_val.as_array() {
-                if arr.is_empty() {
-                    path_targets_unknown = true;
-                    all_add = false;
-                }
-                for entry in arr {
-                    let raw_path = entry.get("path").and_then(Value::as_str).unwrap_or("");
-                    let diff = entry.get("diff").and_then(Value::as_str).unwrap_or("");
-                    let kind_str = entry
-                        .pointer("/kind/type")
-                        .or_else(|| entry.get("kind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("update");
-                    if kind_str != "add" {
-                        all_add = false;
-                    }
-                    if kind_str == "delete" {
-                        any_delete = true;
-                    }
-                    let cls = classify_approval_path(&project_root, raw_path);
-                    if cls.outside_project {
-                        outside_project = true;
-                    }
-                    if cls.protected_path || cls.regular_file_or_new != Some(true) {
-                        protected_edit = true;
-                    }
-                    if !cls.resolved || cls.canonical.is_none() {
-                        path_targets_unknown = true;
-                    }
-                    if let Some(c) = cls.canonical {
-                        canonical_paths.push(c);
-                    }
-                    if let Some(l) = cls.lexical {
-                        lexical_paths.push(l);
-                    }
-                    bound_changes.push(json!({
-                        "path": raw_path,
-                        "kind": kind_str,
-                        "diffSha256": sha256_b64u(diff),
-                    }));
-                }
-            } else {
-                path_targets_unknown = true;
-                all_add = false;
-            }
-
-            let rule_tool = if any_delete {
-                "Delete"
-            } else if all_add {
-                "Write"
-            } else {
-                "Edit"
-            };
-            let action_kind = if all_add {
-                ActionKind::Create
-            } else {
-                ActionKind::Edit
-            };
-            let action = json!({
-                "changes": bound_changes,
-                "grantRoot": params.get("grantRoot").cloned().unwrap_or(Value::Null),
-            });
-            let exact_key = compute_exact_action_key(
-                ctx.project_id.as_deref(),
-                Some(&cwd_str),
-                Some("codex"),
-                ApprovalType::FileChange,
-                &action,
-            )
-            .ok();
-
-            let policy_action = ApprovalPolicyAction {
-                kind: Some(action_kind),
-                tool: rule_tool.to_owned(),
-                paths: canonical_paths,
-                lexical_paths,
-                outside_project,
-                path_targets_unknown,
-                protected_edit,
-                exact_action_key: exact_key.clone(),
-                ..Default::default()
-            };
-
-            let eval_ctx = PolicyEvalContext {
-                project: ctx.project_id.clone(),
-                thread: Some(thread_id.clone()),
-                runtime_gen: Some(runtime_gen.clone()),
-            };
-            let effective_mode = mode_override
-                .or_else(|| ctx.permissions.thread_mode(&thread_id))
-                .unwrap_or(ctx.mode);
-
-            match ctx
-                .permissions
-                .evaluate(effective_mode, &policy_action, &eval_ctx)
-            {
-                RuleEffect::Allow => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "accept" } })).await;
-                }
-                RuleEffect::Deny => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "decline" } })).await;
-                }
-                RuleEffect::Ask => {
-                    let apr_id = new_interaction_id("apr");
-                    let item_id = new_interaction_id("itm");
-                    let eligible = !protected_edit && !outside_project;
-                    let mut choices = vec![
-                        ApprovalChoice::ApproveOnce,
-                        ApprovalChoice::Decline,
-                        ApprovalChoice::Cancel,
-                    ];
-                    let mut scopes = vec![ApprovalScope::Once];
-                    if eligible {
-                        choices.insert(1, ApprovalChoice::ApproveSession);
-                        scopes.push(ApprovalScope::Session);
-                        if ctx.project_id.is_some() {
-                            scopes.push(ApprovalScope::Project);
-                        }
-                        scopes.push(ApprovalScope::Machine);
-                    }
-                    let combined_diff = combine_codex_changes_diff(Some(&changes_val));
-                    let summary = changes_val
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|c| c.get("path"))
-                        .and_then(Value::as_str)
-                        .map(|p| format!("{rule_tool} {p}"))
-                        .unwrap_or_else(|| "fileChange".to_owned());
-
-                    let native = json!({
-                        "provider": "codex",
-                        "thread": thread_id,
-                        "item": params.get("itemId").cloned().unwrap_or(Value::Null),
-                        "requestId": req_id,
-                    });
-                    let details = PendingApprovalDetails {
-                        item_id: item_id.clone(),
-                        run_id: None,
-                        approval_type: ApprovalType::FileChange,
-                        action_kind: Some(action_kind),
-                        tool: Some(rule_tool.to_owned()),
-                        action: action.clone(),
-                        choices: choices.clone(),
-                        scopes: scopes.clone(),
-                        native: native.clone(),
-                        runtime_gen: runtime_gen.clone(),
-                        project: ctx.project_id.clone(),
-                        workspace: Some(cwd_str.clone()),
-                        runtime: Some("codex".to_owned()),
-                        reason: params.get("reason").and_then(Value::as_str).map(str::to_owned),
-                        title: None,
-                        cwd: Some(cwd_str),
-                        path: None,
-                        command: None,
-                        changes: Some(changes_val.clone()),
-                        plan_hash: None,
-                        plan_modes: Vec::new(),
-                        exact_action_key: exact_key,
-                        profile: None,
-                    };
-                    let bind = compute_bind_digest(&details.bind_input(&apr_id))
-                        .unwrap_or_else(|_| sha256_b64u(&apr_id));
-
-                    if turn_gen.load(Ordering::SeqCst) != req_turn_gen {
-                        write_codex_reply(
-                            &stdin,
-                            &json!({ "id": req_id, "result": { "decision": "decline" } }),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let rx = ctx.broker.register_approval(
-                        thread_id,
-                        apr_id.clone(),
-                        bind.clone(),
-                        details,
-                    );
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalRequested {
-                            item_id: item_id.clone(),
-                            request_id: apr_id.clone(),
-                            bind,
-                            approval_type: "file_change".to_owned(),
-                            tool: rule_tool.to_owned(),
-                            summary,
-                            detail: json!({
-                                "changes": changes_val,
-                                "diff": combined_diff,
-                                "action": action,
-                                "native": native,
-                                "choices": choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                                "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            }),
-                        });
-                    }
-                    let (codex_decision, event_decision) = match rx.await {
-                        Ok(res) => (
-                            map_codex_decision(res.decision, res.cancelled),
-                            if res.cancelled {
-                                "cancel".to_owned()
-                            } else {
-                                res.decision.as_str().to_owned()
-                            },
-                        ),
-                        Err(_) => ("decline", "cancel".to_owned()),
-                    };
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalResolved {
-                            item_id,
-                            request_id: apr_id,
-                            decision: event_decision,
-                        });
-                    }
-                    write_codex_reply(
-                        &stdin,
-                        &json!({ "id": req_id, "result": { "decision": codex_decision } }),
-                    )
-                    .await;
-                }
-            }
+            write_codex_reply(&stdin, &json!({
+                "id": req_id,
+                "result": { "success": false, "contentItems": [] },
+            })).await;
         }
         "item/tool/requestUserInput" => {
             if is_native_secret_prompt(&params) {
+                notify_unsupported_input(events_tx.as_ref(), true);
                 write_codex_reply(
                     &stdin,
                     &json!({
@@ -1821,6 +1381,7 @@ async fn handle_codex_server_request(
                 return;
             }
 
+            let asked_in = thread_id.clone();
             let rx = ctx.broker.register_question(
                 thread_id,
                 item_id.clone(),
@@ -1838,8 +1399,16 @@ async fn handle_codex_server_request(
                 });
             }
 
-            let reply = match rx.await {
-                Ok(res) if !res.decline && !res.cancelled => {
+            let withdrawn = withdrawn.take().expect("one request");
+            let answer = tokio::select! {
+                answer = rx => answer.ok(),
+                Ok(()) = withdrawn => {
+                    ctx.broker.cancel_question(&asked_in, &q_req_id);
+                    None
+                }
+            };
+            let reply = match answer {
+                Some(res) if !res.decline && !res.cancelled => {
                     if let Some(ref tx) = events_tx {
                         let _ = tx.send(TurnEvent::QuestionResolved {
                             item_id,
@@ -1897,6 +1466,7 @@ async fn handle_codex_server_request(
                 && tool_name.is_some_and(crate::task_mcp::is_bosun_task_tool);
 
             if !is_valid_bosun_elicitation && external_mcp.is_none() {
+                notify_unsupported_input(events_tx.as_ref(), is_native_secret_prompt(&params));
                 reply_mcp_elicitation(&stdin, &req_id, "cancel").await;
                 return;
             }
@@ -2080,6 +1650,10 @@ async fn handle_codex_server_request(
                         ctx.broker.cancel_approval(&thread_id, &apr_id, "mcp_call_ended");
                         None
                     }
+                    Ok(()) = withdrawn.take().expect("one request") => {
+                        ctx.broker.cancel_approval(&thread_id, &apr_id, "resolved_elsewhere");
+                        None
+                    }
                     result = rx => result.ok(),
                 };
                 resolution.filter(|_| {
@@ -2088,7 +1662,13 @@ async fn handle_codex_server_request(
                         && turn_gen.load(Ordering::SeqCst) == req_turn_gen
                 })
             } else {
-                rx.await.ok()
+                tokio::select! {
+                    Ok(()) = withdrawn.take().expect("one request") => {
+                        ctx.broker.cancel_approval(&thread_id, &apr_id, "resolved_elsewhere");
+                        None
+                    }
+                    result = rx => result.ok(),
+                }
             };
             let (elicit_action, event_decision) = match resolution.as_ref() {
                 Some(res) if !res.cancelled && res.decision.is_approved() => {
@@ -2292,6 +1872,7 @@ impl CodexProcess {
             let mut line = Vec::new();
             let mut routing = TurnRouting::default();
             let mut warnings: HashSet<String> = HashSet::new();
+            let mut open_requests: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
@@ -2355,6 +1936,14 @@ impl CodexProcess {
                     {
                         continue;
                     }
+                }
+
+                if method == "serverRequest/resolved" {
+                    // Answered by Bosun already, or ended by Codex itself.
+                    if let Some(withdraw) = open_requests.remove(&params["requestId"].to_string()) {
+                        let _ = withdraw.send(());
+                    }
+                    continue;
                 }
 
                 if method == "turn/started" || method.starts_with("item/") {
@@ -2530,6 +2119,14 @@ impl CodexProcess {
                     } else {
                         None
                     };
+                    let child = {
+                        let own = reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner());
+                        params["threadId"].as_str().zip(own.as_deref())
+                            .is_some_and(|(thread, own)| thread != own)
+                    };
+                    open_requests.retain(|_, tx: &mut oneshot::Sender<()>| !tx.is_closed());
+                    let (withdraw, withdrawn) = oneshot::channel();
+                    open_requests.insert(req_id.to_string(), withdraw);
                     tokio::spawn(handle_codex_server_request(
                         req_id,
                         method,
@@ -2547,6 +2144,8 @@ impl CodexProcess {
                         Arc::clone(&reader_task_mcp_registration),
                         matches_live_task_call,
                         external_mcp,
+                        child,
+                        withdrawn,
                     ));
                     continue;
                 }

@@ -1978,6 +1978,15 @@ impl InteractionBroker {
         let _ = entry.tx.send(resolution);
     }
 
+    /// Closes a question that its runtime no longer waits for. The waiting side must be gone already.
+    pub(crate) fn cancel_question(&self, thread: &str, request_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.questions.get(request_id).is_some_and(|entry| entry.thread == thread) {
+            guard.questions.remove(request_id);
+            guard.mark_question_resolved(request_id.to_owned());
+        }
+    }
+
     /// Cancels all pending approvals and questions for `thread`, unblocking every waiter.
     pub fn cancel_thread(&self, thread: &str, reason: &str) -> CancelledThreadInteractions {
         let mut cancelled = CancelledThreadInteractions::default();

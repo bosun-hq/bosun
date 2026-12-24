@@ -231,3 +231,104 @@ async fn a_checklist_is_one_item_that_closes_with_the_turn() {
     assert_eq!(plans[2].data["steps"][0]["status"], "completed");
     f.daemon.shutdown().await;
 }
+
+impl Fixture {
+    async fn card(&self) -> RecordBody {
+        self.wait(|f| f.of_kind("approval_request").pop().filter(|r| r.status == "waiting")).await
+    }
+
+    async fn approve(&mut self, card: &RecordBody, decision: &str) {
+        let thread = self.thread.clone();
+        let reply = self.command(json!({
+            "op": "approve", "thread": thread, "request": card.data["request"], "bind": card.data["bind"],
+            "decision": decision, "scope": "once",
+        })).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+    }
+
+    /// Codex's answer to its request `id`.
+    fn answer(&self, id: &str) -> Value {
+        std::fs::read_to_string(self.tmp.path().join("trace")).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .find(|frame| frame["id"] == id)
+            .unwrap_or_else(|| panic!("no answer to {id}"))["result"].clone()
+    }
+}
+
+/// `ask_line` runs in the turn, and the turn ends with the answer.
+fn asking(ask_line: &str) -> String {
+    format!(r#"*'"method":"turn/start"'*) begin; {ask_line};; *'"id":"q1"'*) finish completed;;"#)
+}
+
+#[tokio::test]
+async fn an_edit_outside_the_project_asks_even_when_edits_are_automatic() {
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/fileChange/requestApproval '"itemId":"f1","changes":[{"path":"/etc/hosts","kind":{"type":"update","move_path":null},"diff":"+x"}]'"#
+    )).await;
+    f.send("go").await;
+    let card = f.card().await;
+    assert_eq!(card.data["type"], "file_change");
+    assert_eq!(card.data["scope"], json!(["once"]));
+    f.approve(&card, "decline").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "decline" }));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn network_access_and_extra_permissions_have_cards_of_their_own() {
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/commandExecution/requestApproval '"itemId":"c1","kind":"command","command":"curl x","cwd":"/p","networkApprovalContext":{"host":"example.com","protocol":"https"},"availableDecisions":["accept","cancel"]'"#
+    )).await;
+    f.send("go").await;
+    let card = f.card().await;
+    assert_eq!(card.data["type"], "network");
+    assert_eq!(card.data["action"]["hosts"], json!(["example.com"]));
+    assert_eq!(card.data["choices"], json!(["approve_once", "decline", "cancel"]));
+    f.approve(&card, "cancel").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "cancel" }));
+    f.daemon.shutdown().await;
+
+    let mut f = Fixture::new("auto_edit", &asking(
+        r#"ask q1 item/permissions/requestApproval '"itemId":"p1","cwd":"/p","permissions":{"network":{"enabled":true},"fileSystem":null}'"#
+    )).await;
+    f.send("go").await;
+    let card = f.card().await;
+    assert_eq!(card.data["type"], "permissions");
+    f.approve(&card, "approve_once").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "permissions": { "network": { "enabled": true } }, "scope": "turn" }));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_request_that_codex_withdraws_closes_its_card_during_the_turn() {
+    let mut f = Fixture::new("auto_edit",
+        r#"*'"method":"turn/start"'*) begin
+          ask q1 item/commandExecution/requestApproval '"itemId":"c1","command":"make","cwd":"/p"'
+          note serverRequest/resolved '"requestId":"q1"';;"#).await;
+    f.send("go").await;
+    let card = f.wait(|f| f.of_kind("approval_request").pop().filter(|r| r.status != "waiting")).await;
+    assert_eq!(card.status, "cancelled");
+    assert!(f.of_kind("run").iter().all(|r| r.status == "running"));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn requests_bosun_cannot_show_are_answered_and_explained() {
+    let mut f = Fixture::new("auto_edit",
+        r#"*'"method":"turn/start"'*) begin
+          ask q1 mcpServer/elicitation/request '"serverName":"x","mode":"form","message":"Your name?","requestedSchema":{"type":"object","properties":{"n":{"type":"string"}}}'
+          ask q2 item/tool/call '"callId":"t1","tool":"lookup","arguments":{}'
+          ask q3 item/unknown/request '"x":1';;
+        *'"id":"q'[123]'"'*) echo x >> "$dir/answers"; [ $(wc -l < "$dir/answers") -lt 3 ] || finish completed;;"#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    f.wait(|f| f.of_kind("notice").into_iter().find(|n| n.data["code"] == "mcp_elicitation_unsupported")).await;
+    let tool = f.of_kind("tool_call").pop().unwrap();
+    assert_eq!((tool.status.as_str(), &tool.data["name"]), ("failed", &json!("lookup")));
+    assert_eq!(f.answer("q1")["action"], "cancel");
+    assert_eq!(f.answer("q2"), json!({ "success": false, "contentItems": [] }));
+    f.daemon.shutdown().await;
+}
