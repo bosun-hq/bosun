@@ -449,13 +449,29 @@ export class WebAccountClient {
     });
   }
 
-  async verifyEmailOtp(email: string, otp: string, signal?: AbortSignal): Promise<AccountLookupResult> {
+  async verifyEmailOtp(
+    email: string,
+    otp: string,
+    signal?: AbortSignal,
+    onOtpConsumed?: () => void,
+  ): Promise<AccountLookupResult> {
     await this.jsonRequest("/api/auth/sign-in/email-otp", {
       method: "POST",
       body: JSON.stringify({ email: email.trim(), otp: otp.trim() }),
       ...(signal ? { signal } : {}),
     });
+    onOtpConsumed?.();
     return this.lookupAccount(signal);
+  }
+
+  /** Reads the verified mailbox bound to the current browser session cookie (returns `null` when signed out). */
+  async lookupSessionEmail(signal?: AbortSignal): Promise<string | null> {
+    const data = await this.jsonRequest<{ user?: { email?: unknown } } | null>("/api/auth/get-session", {
+      method: "GET",
+      ...(signal ? { signal } : {}),
+    });
+    const email = typeof data?.user?.email === "string" ? data.user.email.trim() : "";
+    return email || null;
   }
 
   async lookupAccount(signal?: AbortSignal): Promise<AccountLookupResult> {

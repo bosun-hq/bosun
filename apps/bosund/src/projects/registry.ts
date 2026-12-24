@@ -40,8 +40,8 @@ export interface ProjectRegistry {
   pinLegacyTerminalProject?(id: string): Promise<void | "busy">;
   withTerminalProject?(id: string, operation: (directory: TerminalDirectory) => void): boolean;
   list?(): readonly (Project & { name?: string; remote?: string | null; dirty?: boolean; source?: ProjectRecord["source"] })[];
-  refreshLegacyProjects?(): Promise<void>;
-  refreshProjectDirtyStates?(options?: { concurrency?: number; timeoutMs?: number }): Promise<boolean>;
+  refreshLegacyProjects?(options?: { shouldStop?: () => boolean }): Promise<void>;
+  refreshProjectDirtyStates?(options?: { concurrency?: number; timeoutMs?: number; shouldStop?: () => boolean }): Promise<boolean>;
   watchChanges?(onChange: () => void): () => void;
   suggestions?(options?: { requireGit?: boolean }): Promise<ProjectCandidate[]>;
   addCandidate?(path: string, authorize: () => void): Promise<{ id: string; duplicate: boolean } | null>;
@@ -622,14 +622,18 @@ export class FileProjectRegistry implements ProjectRegistry {
   }
 
   /** Older CLI registrations contained just id and path. Recover their repository keys in place. */
-  async refreshLegacyProjects(): Promise<void> {
+  async refreshLegacyProjects(options: { shouldStop?: () => boolean } = {}): Promise<void> {
+    if (options.shouldStop?.()) return;
     await Promise.all(this.list().filter(project => project.addedAt === null && project.remote === null).map(async project => {
+      if (options.shouldStop?.()) return;
       if ((await this.folderAccess(project.path)).status !== "ready") return;
-      const run: Runner = (argv, options) => this.run(argv, { ...options, background: { root: project.path, queue: true, log: this.log } });
+      if (options.shouldStop?.()) return;
+      const run: Runner = (argv, runOpts) => this.run(argv, { ...runOpts, background: { root: project.path, queue: true, log: this.log } });
       const git = await readGit(project.path, run, this.env).catch(error => {
         if (!(error instanceof BackgroundExecDeferred) && !(error instanceof CommandError && error.code === "unavailable")) throw error;
         return null;
       });
+      if (options.shouldStop?.()) return;
       if (git?.remote) await this.update(project.id, { remote: git.remote, branch: git.branch }, project);
     }));
   }
@@ -638,8 +642,9 @@ export class FileProjectRegistry implements ProjectRegistry {
    * Refreshes git dirty state for registered projects with bounded concurrency and timeout so inventory
    * refresh stays responsive and never blocks startup or triggers folder access prompts.
    */
-  async refreshProjectDirtyStates(options: { concurrency?: number; timeoutMs?: number } = {}): Promise<boolean> {
+  async refreshProjectDirtyStates(options: { concurrency?: number; timeoutMs?: number; shouldStop?: () => boolean } = {}): Promise<boolean> {
     return this.dirtyRefreshTask ??= (async () => {
+      if (options.shouldStop?.()) return false;
       const projects = this.list();
       if (!projects.length) return false;
       const concurrency = Math.max(1, Math.min(8, options.concurrency ?? 4));
@@ -647,16 +652,18 @@ export class FileProjectRegistry implements ProjectRegistry {
       let cursor = 0;
       let anyChanged = false;
       const worker = async () => {
-        while (cursor < projects.length) {
+        while (cursor < projects.length && !options.shouldStop?.()) {
           const project = projects[cursor++]!;
           try {
             if ((await this.folderAccess(project.path)).status !== "ready") continue;
+            if (options.shouldStop?.()) return;
             const run: Runner = (argv, runOpts) => this.run(argv, {
               ...runOpts,
               timeoutMs: Math.min(runOpts?.timeoutMs ?? timeoutMs, timeoutMs),
               background: { root: project.path, queue: true, log: this.log },
             });
             const dirty = await readGitDirty(project.path, run, this.env);
+            if (options.shouldStop?.()) return;
             if (typeof dirty === "boolean") {
               if (dirty !== project.dirty) {
                 const updated = this.update(project.id, { dirty }, project);

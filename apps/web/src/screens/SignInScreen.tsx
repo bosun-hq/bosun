@@ -17,21 +17,28 @@ import {
 } from "lucide-react";
 import {
   AccountHttpError,
+  clearActiveOtpRetryCooldown,
   clearActivePendingOtp,
   clearAllPendingOtp,
+  clearOtpRetryCooldown,
   createAccountLocalStore,
   createPendingOtpRecord,
   DEFAULT_RELAY_URL,
   DesktopBridgeDataSource,
   IndexedDbLocalStore,
   loadDeviceKeys,
+  loadOtpRetryCooldown,
   loadPendingOtp,
+  normalizePendingOtpEmail,
   normalizePendingOtpRelayUrl,
+  OTP_RETRY_COOLDOWN_STORAGE_KEY,
   prepareAccountLocalStore,
   recoverySyncSlotFor,
   remainingCooldownSeconds,
+  remainingRetryCooldownSeconds,
   retirePendingOtp,
   saveDeviceKeys,
+  saveOtpRetryCooldown,
   savePendingOtp,
   savePersistedWebSession,
   subscribePendingOtpCrossTab,
@@ -45,6 +52,7 @@ import {
   type DesktopPairingStarted,
   type DeviceKeyStore,
   type FetchLike,
+  type OtpRetryCooldownRecord,
   type PendingOtpRecord,
   type RecoverySyncKeyStore,
   type SecondaryPairingHandle,
@@ -199,18 +207,35 @@ export function SignInScreen({
   }
   const initialPending = initialPendingRef.current;
 
-  const [urlInput, setUrlInput] = useState(() =>
-    initialPending && normalizePendingOtpRelayUrl(initialServerUrl) !== initialPending.relayUrl
-      ? initialPending.relayUrl
-      : initialServerUrl,
-  );
+  // Restore any active short-lived 429 retry deadline on the email step (never fabricates a pending OTP).
+  const initialRetryCooldownRef = useRef<OtpRetryCooldownRecord | null | undefined>(undefined);
+  if (initialRetryCooldownRef.current === undefined) {
+    initialRetryCooldownRef.current = !desktopBridge && !initialPending ? loadOtpRetryCooldown() : null;
+  }
+  const initialRetryCooldown = initialRetryCooldownRef.current;
+
+  const [urlInput, setUrlInput] = useState(() => {
+    if (initialPending && normalizePendingOtpRelayUrl(initialServerUrl) !== initialPending.relayUrl) {
+      return initialPending.relayUrl;
+    }
+    if (initialRetryCooldown && normalizePendingOtpRelayUrl(initialServerUrl) !== initialRetryCooldown.relayUrl) {
+      return initialRetryCooldown.relayUrl;
+    }
+    return initialServerUrl;
+  });
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [email, setEmail] = useState(() => initialPending?.email ?? "");
+  const [email, setEmail] = useState(() => initialPending?.email ?? initialRetryCooldown?.email ?? "");
   const [otp, setOtp] = useState("");
   const [step, setStep] = useState<"email" | "otp" | "existing-account">(() =>
     initialPending ? "otp" : "email",
   );
   const [pendingOtp, setPendingOtp] = useState<PendingOtpRecord | null>(() => initialPending);
+  const [desktopSendCooldown, setDesktopSendCooldown] = useState<OtpRetryCooldownRecord | null>(null);
+  const [verifiedSessionRetry, setVerifiedSessionRetry] = useState<{
+    email: string;
+    relayUrl: string;
+    accountId?: string | null;
+  } | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [existingCtx, setExistingCtx] = useState<ExistingAccountContext | null>(null);
   const [passphrase, setPassphrase] = useState("");
@@ -234,6 +259,40 @@ export function SignInScreen({
   const authStoreRef = useRef<WebLocalStore | null>(null);
 
   const resendCooldownSec = pendingOtp ? remainingCooldownSeconds(pendingOtp, nowMs) : 0;
+
+  const activeEmailRetryCooldown = useMemo<OtpRetryCooldownRecord | null>(() => {
+    if (step !== "email") return null;
+    const normalizedEmail = normalizePendingOtpEmail(email);
+    const normalizedRelay = normalizePendingOtpRelayUrl(urlInput);
+    if (!normalizedEmail || !normalizedRelay) return null;
+    if (desktopBridge) {
+      if (
+        desktopSendCooldown &&
+        desktopSendCooldown.email === normalizedEmail &&
+        desktopSendCooldown.relayUrl === normalizedRelay &&
+        nowMs < desktopSendCooldown.cooldownUntilMs
+      ) {
+        return desktopSendCooldown;
+      }
+      return null;
+    }
+    return loadOtpRetryCooldown({ email: normalizedEmail, relayUrl: normalizedRelay, now: nowMs });
+  }, [step, email, urlInput, desktopBridge, desktopSendCooldown, nowMs]);
+
+  const emailSendCooldownSec = activeEmailRetryCooldown
+    ? remainingRetryCooldownSeconds(activeEmailRetryCooldown, nowMs)
+    : 0;
+
+  const canRetryVerifiedSession = useMemo(() => {
+    if (desktopBridge || step !== "email" || !verifiedSessionRetry) return false;
+    const normalizedEmail = normalizePendingOtpEmail(email);
+    const normalizedRelay = normalizePendingOtpRelayUrl(urlInput);
+    return (
+      Boolean(normalizedEmail) &&
+      normalizedEmail === normalizePendingOtpEmail(verifiedSessionRetry.email) &&
+      normalizedRelay === normalizePendingOtpRelayUrl(verifiedSessionRetry.relayUrl)
+    );
+  }, [desktopBridge, step, verifiedSessionRetry, email, urlInput]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -289,6 +348,38 @@ export function SignInScreen({
       if (id !== null) window.clearInterval(id);
     };
   }, [step, pendingOtp, desktopBridge]);
+
+  // Timestamp-driven retry ticker & cross-tab sync for persisted 429 retry deadlines on the email step.
+  useEffect(() => {
+    if (step !== "email") return;
+    const syncClock = () => {
+      const currentNow = Date.now();
+      setNowMs(currentNow);
+      if (desktopBridge) {
+        setDesktopSendCooldown(prev => (prev && currentNow >= prev.cooldownUntilMs ? null : prev));
+      }
+    };
+    const onVisibility = () => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        syncClock();
+      }
+    };
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === null || event.key === OTP_RETRY_COOLDOWN_STORAGE_KEY) {
+        syncClock();
+      }
+    };
+    window.addEventListener("focus", syncClock);
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("storage", onStorage);
+    const id = activeEmailRetryCooldown ? window.setInterval(syncClock, 1000) : null;
+    return () => {
+      window.removeEventListener("focus", syncClock);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("storage", onStorage);
+      if (id !== null) window.clearInterval(id);
+    };
+  }, [step, desktopBridge, activeEmailRetryCooldown?.email, activeEmailRetryCooldown?.cooldownUntilMs]);
 
   // Cross-tab synchronization for resend cooldown & completed login clears.
   useEffect(() => {
@@ -430,6 +521,8 @@ export function SignInScreen({
       clearAllPendingOtp();
       clearPendingDeviceAuthHint();
       setPendingOtp(null);
+      setDesktopSendCooldown(null);
+      setVerifiedSessionRetry(null);
       onAuthenticated(session, {
         relayUrl: params.socketUrl,
         accountId: params.accountId,
@@ -457,6 +550,7 @@ export function SignInScreen({
       savePendingDeviceAuthHint(relay);
     }
     setPendingOtp(null);
+    setVerifiedSessionRetry(null);
     setExistingCtx(ctx);
     const hasPrimaryAlt = ctx.sponsorReachable || ctx.sponsorOnline || (!desktopBridge && ctx.hasPassphraseVault);
     setManualRecoveryOpen(!hasPrimaryAlt);
@@ -533,7 +627,7 @@ export function SignInScreen({
     userInteractedRef.current = true;
     clearPendingDeviceAuthHint();
     const trimmedEmail = email.trim();
-    if (!trimmedEmail) return;
+    if (!trimmedEmail || emailSendCooldownSec > 0) return;
     if (!EMAIL_PATTERN.test(trimmedEmail)) {
       setErrorMsg("请输入有效的邮箱地址");
       emailInputRef.current?.focus({ preventScroll: true });
@@ -541,6 +635,7 @@ export function SignInScreen({
     }
     const validated = validatedServerOrError();
     if (!validated) return;
+    setVerifiedSessionRetry(null);
 
     // If this mailbox already has an active cooldown in local metadata, jump directly back to the OTP
     // step with the exact remaining countdown instead of triggering a redundant send / 429.
@@ -574,25 +669,39 @@ export function SignInScreen({
         await client.sendEmailOtp(trimmedEmail);
       }
       const nextRec = createPendingOtpRecord({ email: trimmedEmail, relayUrl: validated.socketUrl });
-      if (!desktopBridge) savePendingOtp(nextRec);
+      if (!desktopBridge) {
+        clearOtpRetryCooldown({ email: trimmedEmail, relayUrl: validated.socketUrl });
+        savePendingOtp(nextRec);
+      }
+      setDesktopSendCooldown(null);
       setPendingOtp(nextRec);
       setNowMs(Date.now());
       setStep("otp");
       setOtp("");
     } catch (err) {
       if (err instanceof AccountHttpError && err.status === 429) {
-        const waitSec = err.retryAfterSeconds ?? 60;
-        const cooled = createPendingOtpRecord({
-          email: trimmedEmail,
-          relayUrl: validated.socketUrl,
-          cooldownSeconds: waitSec,
-        });
-        if (!desktopBridge) savePendingOtp(cooled);
-        setPendingOtp(cooled);
-        setNowMs(Date.now());
-        setStep("otp");
-        setOtp("");
-        setErrorMsg(`验证码已发送，请 ${waitSec} 秒后再重新发送。`);
+        const waitSec = Math.max(1, err.retryAfterSeconds ?? 60);
+        const nowAt = Date.now();
+        // Do NOT fabricate a pending OTP or enter the OTP step on a 429 from email: a prior code
+        // may already have been consumed. Persist only a short-lived scoped retry deadline so the
+        // countdown survives reload while still allowing the user to switch to another email.
+        if (desktopBridge) {
+          setDesktopSendCooldown({
+            v: 1,
+            email: normalizePendingOtpEmail(trimmedEmail),
+            relayUrl: normalizePendingOtpRelayUrl(validated.socketUrl),
+            cooldownUntilMs: nowAt + waitSec * 1000,
+          });
+        } else {
+          saveOtpRetryCooldown({
+            email: trimmedEmail,
+            relayUrl: validated.socketUrl,
+            cooldownSeconds: waitSec,
+            now: nowAt,
+          });
+        }
+        setNowMs(nowAt);
+        setErrorMsg(`发送过于频繁，请 ${waitSec} 秒后再重新发送验证码。`);
       } else {
         setErrorMsg(err instanceof Error ? err.message : "验证码发送失败，请检查网络或服务地址设置。");
       }
@@ -660,6 +769,185 @@ export function SignInScreen({
     setStep("otp");
   };
 
+  const completeVerifiedWebSignIn = async (
+    client: WebAccountClient,
+    validatedSocketUrl: string,
+    submittedEmail: string,
+    lookup: AccountLookupResult,
+  ) => {
+    const resolvedEmail = lookup.email ?? submittedEmail;
+    const loginIdentity = resolvedEmail.trim().toLowerCase();
+    const recoverySync = getRecoverySync();
+    const keyStore = getKeyStore();
+
+    // 1. Brand-new account OR interrupted first-device registration for this identity:
+    //    resume or create atomically via protected staged journal and enter workspace directly.
+    const hasStaged = await client.hasStagedFirstDevice(recoverySync, loginIdentity, lookup.accountId);
+    if (!lookup.accountId || hasStaged) {
+      const enrolled = await client.completeFirstDeviceDirectly({
+        recoverySync,
+        loginIdentity,
+        expectedAccountId: lookup.accountId,
+        onDeviceReady: async device => {
+          await keyStore.clear?.();
+          await saveDeviceKeys(keyStore, device);
+        },
+      });
+      try {
+        await openAndVerifySession({
+          socketUrl: client.socketUrl,
+          accountId: enrolled.accountId,
+          deviceId: enrolled.device.device,
+          email: resolvedEmail,
+          initialDeviceEntries: enrolled.list.entries,
+        });
+      } finally {
+        enrolled.device.sign.seed.fill(0);
+        enrolled.device.box.secretKey.fill(0);
+      }
+      return;
+    }
+
+    // 2. Existing account on this browser: reuse active enrolled device keys if still valid.
+    try {
+      const existingDevice = await loadDeviceKeys(keyStore, true);
+      try {
+        await openAndVerifySession({
+          socketUrl: client.socketUrl,
+          accountId: lookup.accountId,
+          deviceId: existingDevice.device,
+          email: resolvedEmail,
+        });
+        return;
+      } finally {
+        existingDevice.sign.seed.fill(0);
+        existingDevice.box.secretKey.fill(0);
+      }
+    } catch {
+      // Active device keys missing (e.g., after explicit sign-out) or rotated/revoked.
+    }
+
+    // 3. Existing account re-login via isolated client-side encrypted recovery-sync store:
+    //    enrolls a fresh device on the EXACT SAME accountId and enters workspace directly.
+    const syncSlot = recoverySyncSlotFor(lookup.accountId);
+    const syncedRecoveryCode = await recoverySync.get(syncSlot);
+    if (syncedRecoveryCode) {
+      try {
+        const recovered = await client.recoverDeviceWithRecoveryCode({
+          accountId: lookup.accountId,
+          recoveryCode: syncedRecoveryCode,
+          recoverySync,
+        });
+        try {
+          await keyStore.clear?.();
+          await saveDeviceKeys(keyStore, recovered.device);
+          await openAndVerifySession({
+            socketUrl: client.socketUrl,
+            accountId: recovered.accountId,
+            deviceId: recovered.device.device,
+            email: resolvedEmail,
+            initialDeviceEntries: recovered.list.entries,
+          });
+          return;
+        } finally {
+          recovered.device.sign.seed.fill(0);
+          recovered.device.box.secretKey.fill(0);
+        }
+      } catch (err) {
+        const code = err instanceof ProtocolError ? err.code : "";
+        if (STALE_RECOVERY_CODES.has(code)) {
+          await recoverySync.delete(syncSlot).catch(() => {});
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    // 4. Cross-device / non-managed legacy account with no local keys or recovery-sync slot:
+    //    retire the consumed OTP for this identity and offer ONLY real account-preserving
+    //    authorization options.
+    enterExistingAccountFallback(
+      {
+        accountId: lookup.accountId,
+        email: resolvedEmail,
+        sponsorOnline: lookup.sponsorOnline,
+        sponsorReachable: lookup.sponsorReachable,
+        pairV1: lookup.pairV1,
+        hasPassphraseVault: lookup.hasPassphraseVault,
+      },
+      { relayUrl: validatedSocketUrl, verifiedEmail: submittedEmail },
+    );
+  };
+
+  const handleRetryVerifiedSession = async () => {
+    if (!verifiedSessionRetry || desktopBridge || busy) return;
+    const validated = validatedServerOrError();
+    if (!validated) return;
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const client = new WebAccountClient({
+        relayUrl: validated.socketUrl,
+        allowInsecureLoopback: allowLoopback,
+        ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+        ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
+      });
+      const expectedEmail = normalizePendingOtpEmail(verifiedSessionRetry.email);
+      const lookup = await client.lookupAccount();
+
+      // Strictly confirm the live browser session cookie STILL belongs to the exact verified email
+      // (and accountId if already known) so another tab replacing the cookie can never hijack retry.
+      let verifiedCookieEmail = lookup.email ? normalizePendingOtpEmail(lookup.email) : "";
+      if (!verifiedCookieEmail) {
+        let sessionEmail: string | null = null;
+        try {
+          sessionEmail = await client.lookupSessionEmail();
+        } catch (sessionErr) {
+          setVerifiedSessionRetry(null);
+          if (sessionErr instanceof AccountHttpError && sessionErr.status === 401) {
+            setErrorMsg("登录会话已过期，请重新发送验证码登录。");
+          } else {
+            setErrorMsg("无法确认当前登录会话归属，请重新发送验证码登录。");
+          }
+          return;
+        }
+        if (!sessionEmail) {
+          setVerifiedSessionRetry(null);
+          setErrorMsg("登录会话已过期，请重新发送验证码登录。");
+          return;
+        }
+        verifiedCookieEmail = normalizePendingOtpEmail(sessionEmail);
+      }
+
+      if (verifiedCookieEmail !== expectedEmail) {
+        setVerifiedSessionRetry(null);
+        setErrorMsg("当前浏览器会话已切换至其他邮箱，请重新发送验证码登录。");
+        return;
+      }
+      if (
+        verifiedSessionRetry.accountId !== undefined &&
+        verifiedSessionRetry.accountId !== null &&
+        lookup.accountId !== verifiedSessionRetry.accountId
+      ) {
+        setVerifiedSessionRetry(null);
+        setErrorMsg("当前浏览器会话已变更，请重新发送验证码登录。");
+        return;
+      }
+
+      await completeVerifiedWebSignIn(client, validated.socketUrl, verifiedSessionRetry.email, lookup);
+    } catch (err) {
+      if (err instanceof AccountHttpError && err.status === 401) {
+        setVerifiedSessionRetry(null);
+        setErrorMsg("登录会话已过期，请重新发送验证码登录。");
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "完成登录失败，请稍后重试或重新发送验证码。");
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmedEmail = email.trim();
@@ -671,6 +959,20 @@ export function SignInScreen({
     setBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
+    let otpConsumed = false;
+    let verifiedEmailForRetry = trimmedEmail;
+    let verifiedAccountIdForRetry: string | null | undefined = undefined;
+    const retireConsumedOtp = (resolved?: string) => {
+      otpConsumed = true;
+      if (resolved?.trim()) verifiedEmailForRetry = resolved.trim();
+      if (!desktopBridge) {
+        retirePendingOtp({ email: trimmedEmail, relayUrl: validated.socketUrl });
+        if (resolved && normalizePendingOtpEmail(resolved) !== normalizePendingOtpEmail(trimmedEmail)) {
+          retirePendingOtp({ email: resolved, relayUrl: validated.socketUrl });
+        }
+      }
+      setPendingOtp(null);
+    };
     try {
       // Packaged Mac native desktop bridge path: Rust core handles resumable first-device staging,
       // Keychain recovery-sync automatic re-login, SQLCipher persistence, and live relay connection.
@@ -695,118 +997,40 @@ export function SignInScreen({
       }
 
       // Standalone browser Web path: email -> verify OTP -> enter workspace directly (ZERO recovery UI).
+      // Retire the pending OTP immediately once `POST /api/auth/sign-in/email-otp` succeeds, even if
+      // the follow-up `GET /v0/accounts` lookup or device enrollment/WebSocket step fails transiently.
       const client = new WebAccountClient({
         relayUrl: validated.socketUrl,
         allowInsecureLoopback: allowLoopback,
         ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
         ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
       });
-      const lookup: AccountLookupResult = await client.verifyEmailOtp(trimmedEmail, trimmedOtp);
+      const lookup: AccountLookupResult = await client.verifyEmailOtp(
+        trimmedEmail,
+        trimmedOtp,
+        undefined,
+        () => retireConsumedOtp(),
+      );
       setOtp("");
       const resolvedEmail = lookup.email ?? trimmedEmail;
-      const loginIdentity = resolvedEmail.trim().toLowerCase();
-      const recoverySync = getRecoverySync();
-      const keyStore = getKeyStore();
-
-      // 1. Brand-new account OR interrupted first-device registration for this identity:
-      //    resume or create atomically via protected staged journal and enter workspace directly.
-      const hasStaged = await client.hasStagedFirstDevice(recoverySync, loginIdentity, lookup.accountId);
-      if (!lookup.accountId || hasStaged) {
-        const enrolled = await client.completeFirstDeviceDirectly({
-          recoverySync,
-          loginIdentity,
-          expectedAccountId: lookup.accountId,
-          onDeviceReady: async device => {
-            await keyStore.clear?.();
-            await saveDeviceKeys(keyStore, device);
-          },
-        });
-        try {
-          await openAndVerifySession({
-            socketUrl: client.socketUrl,
-            accountId: enrolled.accountId,
-            deviceId: enrolled.device.device,
-            email: resolvedEmail,
-            initialDeviceEntries: enrolled.list.entries,
-          });
-        } finally {
-          enrolled.device.sign.seed.fill(0);
-          enrolled.device.box.secretKey.fill(0);
-        }
-        return;
-      }
-
-      // 2. Existing account on this browser: reuse active enrolled device keys if still valid.
-      try {
-        const existingDevice = await loadDeviceKeys(keyStore, true);
-        try {
-          await openAndVerifySession({
-            socketUrl: client.socketUrl,
-            accountId: lookup.accountId,
-            deviceId: existingDevice.device,
-            email: resolvedEmail,
-          });
-          return;
-        } finally {
-          existingDevice.sign.seed.fill(0);
-          existingDevice.box.secretKey.fill(0);
-        }
-      } catch {
-        // Active device keys missing (e.g., after explicit sign-out) or rotated/revoked.
-      }
-
-      // 3. Existing account re-login via isolated client-side encrypted recovery-sync store:
-      //    enrolls a fresh device on the EXACT SAME accountId and enters workspace directly.
-      const syncSlot = recoverySyncSlotFor(lookup.accountId);
-      const syncedRecoveryCode = await recoverySync.get(syncSlot);
-      if (syncedRecoveryCode) {
-        try {
-          const recovered = await client.recoverDeviceWithRecoveryCode({
-            accountId: lookup.accountId,
-            recoveryCode: syncedRecoveryCode,
-            recoverySync,
-          });
-          try {
-            await keyStore.clear?.();
-            await saveDeviceKeys(keyStore, recovered.device);
-            await openAndVerifySession({
-              socketUrl: client.socketUrl,
-              accountId: recovered.accountId,
-              deviceId: recovered.device.device,
-              email: resolvedEmail,
-              initialDeviceEntries: recovered.list.entries,
-            });
-            return;
-          } finally {
-            recovered.device.sign.seed.fill(0);
-            recovered.device.box.secretKey.fill(0);
-          }
-        } catch (err) {
-          const code = err instanceof ProtocolError ? err.code : "";
-          if (STALE_RECOVERY_CODES.has(code)) {
-            await recoverySync.delete(syncSlot).catch(() => {});
-          } else {
-            throw err;
-          }
-        }
-      }
-
-      // 4. Cross-device / non-managed legacy account with no local keys or recovery-sync slot:
-      //    retire the consumed OTP for this identity and offer ONLY real account-preserving
-      //    authorization options.
-      enterExistingAccountFallback(
-        {
-          accountId: lookup.accountId,
-          email: resolvedEmail,
-          sponsorOnline: lookup.sponsorOnline,
-          sponsorReachable: lookup.sponsorReachable,
-          pairV1: lookup.pairV1,
-          hasPassphraseVault: lookup.hasPassphraseVault,
-        },
-        { relayUrl: validated.socketUrl, verifiedEmail: trimmedEmail },
-      );
+      verifiedAccountIdForRetry = lookup.accountId;
+      retireConsumedOtp(resolvedEmail);
+      await completeVerifiedWebSignIn(client, validated.socketUrl, trimmedEmail, lookup);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : "登录验证失败，请重试。");
+      if (otpConsumed) {
+        setOtp("");
+        setEmail(verifiedEmailForRetry);
+        setVerifiedSessionRetry({
+          email: verifiedEmailForRetry,
+          relayUrl: validated.socketUrl,
+          ...(verifiedAccountIdForRetry !== undefined ? { accountId: verifiedAccountIdForRetry } : {}),
+        });
+        setStep("email");
+        const detail = err instanceof Error && err.message ? err.message : "网络连接中断";
+        setErrorMsg(`邮箱已验证，但完成登录失败（${detail}）。请重试完成登录，或重新发送验证码。`);
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : "登录验证失败，请重试。");
+      }
     } finally {
       setBusy(false);
     }
@@ -1044,10 +1268,12 @@ export function SignInScreen({
     }
     if (!desktopBridge) {
       clearActivePendingOtp();
+      clearActiveOtpRetryCooldown();
       clearPendingDeviceAuthHint();
     }
     setDesktopPairing(null);
     setExistingCtx(null);
+    setVerifiedSessionRetry(null);
     setOtp("");
     setPassphrase("");
     setManualRecoveryCode("");
@@ -1062,9 +1288,11 @@ export function SignInScreen({
     step === "otp" ? "输入验证码" : step === "existing-account" ? "授权此设备" : "登录 Bosun";
   const emailSendLabel = busy
     ? "发送中…"
-    : resumablePendingForInput && remainingCooldownSeconds(resumablePendingForInput, nowMs) > 0
-      ? "继续验证"
-      : "发送验证码";
+    : emailSendCooldownSec > 0
+      ? `${emailSendCooldownSec} 秒后重试`
+      : resumablePendingForInput && remainingCooldownSeconds(resumablePendingForInput, nowMs) > 0
+        ? "继续验证"
+        : "发送验证码";
   const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
   const themeToggleLabel = resolvedTheme === "dark" ? "切换浅色模式" : "切换深色模式";
   const pauseToggleLabel = workflowPaused ? "继续动画" : "暂停动画";
@@ -1172,6 +1400,7 @@ export function SignInScreen({
                       value={email}
                       onChange={e => {
                         userInteractedRef.current = true;
+                        if (!desktopBridge) clearActiveOtpRetryCooldown();
                         setEmail(e.target.value);
                         if (errorMsg) setErrorMsg(null);
                       }}
@@ -1199,13 +1428,25 @@ export function SignInScreen({
                     className="btn btn--primary bosun-signin__submit"
                     data-testid="signin-send-otp-btn"
                     aria-busy={busy || undefined}
-                    disabled={busy || !email.trim()}
+                    disabled={busy || !email.trim() || emailSendCooldownSec > 0}
                   >
                     {busy && <Loader2 size={16} strokeWidth={1.8} className="bosun-spin" aria-hidden="true" />}
                     <span>{emailSendLabel}</span>
                   </button>
 
-                  {resumablePendingForInput && (
+                  {canRetryVerifiedSession ? (
+                    <div className="bosun-signin__otp-footer">
+                      <button
+                        type="button"
+                        className="bosun-signin__resume-btn"
+                        data-testid="signin-retry-verified-btn"
+                        disabled={busy}
+                        onClick={() => void handleRetryVerifiedSession()}
+                      >
+                        重试完成登录
+                      </button>
+                    </div>
+                  ) : resumablePendingForInput ? (
                     <div className="bosun-signin__otp-footer">
                       <button
                         type="button"
@@ -1217,7 +1458,7 @@ export function SignInScreen({
                         已有未过期验证码，直接输入
                       </button>
                     </div>
-                  )}
+                  ) : null}
                 </form>
               )}
 
@@ -1553,7 +1794,10 @@ export function SignInScreen({
                         className="field mono bosun-signin__input"
                         data-testid="relay-url-input"
                         value={urlInput}
-                        onChange={e => setUrlInput(e.target.value)}
+                        onChange={e => {
+                          userInteractedRef.current = true;
+                          setUrlInput(e.target.value);
+                        }}
                         placeholder="https://relay.bosun.sh"
                       />
                     </div>

@@ -378,6 +378,7 @@ export class Bosund {
   private readonly settingsKeys: Keyring;
   private maintenance: ReturnType<typeof setInterval> | undefined;
   private privateSend: { id: string; timer: ReturnType<typeof setTimeout> } | undefined;
+  private projectRefresh: Promise<void> | undefined;
 
   private readonly httpUsage: HttpUsage;
   private readonly runtimePrefs: RuntimePreferences;
@@ -721,10 +722,12 @@ export class Bosund {
         ...(opts.openAdapter.permissionModeCap && {
           permissionModeCap: runtime => opts.openAdapter.permissionModeCap?.(runtime),
         }),
-        ...(opts.projects.suggestions && { candidates: async () => (await opts.projects.suggestions!({ requireGit: true }))
+        ...(opts.projects.suggestions && { candidates: async () => this.stopping ? [] : (await opts.projects.suggestions!({ requireGit: true }))
           .filter(candidate => !isScratchHistoryPath(candidate.path, this.scratchRoot)) }),
         ...(opts.projects.refreshProjectDirtyStates && {
-          refreshProjectStates: () => opts.projects.refreshProjectDirtyStates!(),
+          refreshProjectStates: () => this.stopping ? Promise.resolve(false) : opts.projects.refreshProjectDirtyStates!({
+            shouldStop: () => this.stopping,
+          }),
         }),
         registeredPaths: () => opts.projects.list?.().map(project => project.path) ?? [],
         pickedPaths: () => opts.projects.pickedHistoryPaths?.() ??
@@ -1253,6 +1256,17 @@ export class Bosund {
     await this.t3Publication;
     await this.workspaces.stop();
     await this.prs.stop();
+    if (this.projectRefresh) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          this.projectRefresh,
+          new Promise<void>(resolve => { timer = setTimeout(resolve, 500); timer.unref(); }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     if (!revoked) for (const rt of this.threads.values()) await rt.close().catch(() => {});
     await Promise.all(this.retiring.values());
     await terminalShutdown;
@@ -1318,25 +1332,45 @@ export class Bosund {
   }
 
   private refreshRuntimeInventory(): void {
-    const refreshProjects = () => this.inventory?.refreshProjects().then(() => this.publishInventory())
-      .catch(error => this.log(`project discovery refresh failed code=${inventoryFailureCode(error)}`));
+    if (this.stopping) return;
+    const refreshProjects = () => {
+      if (this.stopping) return Promise.resolve();
+      return (this.inventory?.refreshProjects() ?? Promise.resolve())
+        .then(() => { if (!this.stopping) this.publishInventory(); })
+        .catch(error => this.log(`project discovery refresh failed code=${inventoryFailureCode(error)}`));
+    };
+    const trackProjectRefresh = (task: Promise<void>) => {
+      const prev = this.projectRefresh;
+      const combined = prev ? Promise.allSettled([prev, task]).then(() => {}) : task;
+      const tracked = combined.finally(() => {
+        if (this.projectRefresh === tracked) this.projectRefresh = undefined;
+      });
+      this.projectRefresh = tracked;
+    };
     if (this.inventory && this.opts.projects.refreshLegacyProjects) {
       // Run legacy remote migration before dirty-state probing so both never contend for the
       // same checkout's single background-exec slot in exec.ts.
-      void this.opts.projects.refreshLegacyProjects()
-        .then(() => this.publishInventory())
-        .catch(error => this.log(`project inventory refresh failed code=${inventoryFailureCode(error)}`))
-        .finally(() => { void refreshProjects(); });
-    } else {
-      void refreshProjects();
+      trackProjectRefresh(
+        this.opts.projects.refreshLegacyProjects({ shouldStop: () => this.stopping })
+          .then(() => { if (!this.stopping) this.publishInventory(); })
+          .catch(error => this.log(`project inventory refresh failed code=${inventoryFailureCode(error)}`))
+          .then(() => refreshProjects()),
+      );
+    } else if (this.inventory) {
+      trackProjectRefresh(refreshProjects());
     }
     void this.inventory?.refresh(() => this.publishInventory()).then(() => {
+      if (this.stopping) return;
       this.publishRuntimeScan();
       this.refreshRuntimeQuota();
     })
       .catch(error => this.log(`runtime inventory refresh failed code=${inventoryFailureCode(error)}`));
-    void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => this.publishInventory()).catch(() => this.log("usage source refresh failed"));
-    void this.inventory?.refreshUsage().then(() => this.publishInventory())
+    void this.httpUsage.refresh(this.now(), this.runtimePrefs.snapshot().disabled).then(() => {
+      if (!this.stopping) this.publishInventory();
+    }).catch(() => this.log("usage source refresh failed"));
+    void this.inventory?.refreshUsage().then(() => {
+      if (!this.stopping) this.publishInventory();
+    })
       .catch(error => this.log(`local usage scan failed code=${inventoryFailureCode(error)}`));
   }
 
@@ -1456,14 +1490,14 @@ export class Bosund {
     this.identityReady = false;
     this.grantAfter = undefined;
     this.enqueue(async () => {
-      if (session !== this.session) return;
+      if (this.stopping || session !== this.session) return;
       try {
         await this.syncDevices(session);
       } catch (error) {
         this.failDeviceSync(session, error);
         return;
       }
-      if (session !== this.session) return;
+      if (this.stopping || session !== this.session) return;
       this.identityReady = true;
       if (this.grantFirst) {
         const { list, account } = this.opts.identity;
@@ -1477,7 +1511,7 @@ export class Bosund {
       this.applyRevocations();
       this.recoverProjectRetirement();
       await this.recoverWritableThreads();
-      if (session !== this.session || !this.identityReady) return;
+      if (this.stopping || session !== this.session || !this.identityReady) return;
       if (push) this.push?.connect();
       this.uplink.onSession();
       this.resumeThreadDeletions();
@@ -1503,7 +1537,7 @@ export class Bosund {
       this.publishT3();
       this.flushTaskAdmission();
       await this.resumePreparedThreads(session, prepared);
-      if (session === this.session && this.identityReady) this.prs.start();
+      if (!this.stopping && session === this.session && this.identityReady) this.prs.start();
     });
   }
 

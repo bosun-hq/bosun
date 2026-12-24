@@ -938,6 +938,8 @@ struct EngineData {
     /// `(account_id, relay_url)` last reconciled on this session to prevent redundant probes.
     local_machine_reconciled_key: Option<(String, String)>,
     local_machine_reconcile_in_flight: bool,
+    /// Deduplication key for local-daemon startup/pairing/conflict notices on this session.
+    local_machine_last_notice_key: Option<String>,
     /// Authoritative running `run` item ID per thread so intermediate completed assistant
     /// commentary never clears `is_running` before the run reaches a terminal state.
     active_run_items: HashMap<String, String>,
@@ -1040,6 +1042,7 @@ impl ClientEngine {
                 bundled_cli_bin: None,
                 local_machine_reconciled_key: None,
                 local_machine_reconcile_in_flight: false,
+                local_machine_last_notice_key: None,
                 active_run_items: HashMap::new(),
                 wake_jobs_by_machine: HashMap::new(),
                 wake_owner_machine: HashMap::new(),
@@ -1330,7 +1333,7 @@ impl ClientEngine {
                 keep_awake_when_running: true,
                 preferred_editor,
                 installed_editors,
-                local_daemon_running: local_status.running || discovery.daemon_running,
+                local_daemon_running: local_status.running,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
@@ -1397,6 +1400,7 @@ impl ClientEngine {
             bundled_cli_bin: config.bundled_cli_bin,
             local_machine_reconciled_key: None,
             local_machine_reconcile_in_flight: false,
+            local_machine_last_notice_key: None,
             active_run_items: HashMap::new(),
             wake_jobs_by_machine: HashMap::new(),
             wake_owner_machine: HashMap::new(),
@@ -3994,6 +3998,7 @@ impl ClientEngine {
                 d.local_machine_device_id = None;
                 d.local_machine_reconciled_key = None;
                 d.local_machine_reconcile_in_flight = false;
+                d.local_machine_last_notice_key = None;
                 d.active_run_items.clear();
                 d.wake_jobs_by_machine.clear();
                 d.wake_owner_machine.clear();
@@ -4685,6 +4690,7 @@ impl ClientEngine {
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
+            d.local_machine_last_notice_key = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
@@ -4811,6 +4817,7 @@ impl ClientEngine {
             d.local_machine_device_id = None;
             d.local_machine_reconciled_key = None;
             d.local_machine_reconcile_in_flight = false;
+            d.local_machine_last_notice_key = None;
             d.active_run_items.clear();
             d.wake_jobs_by_machine.clear();
             d.wake_owner_machine.clear();
@@ -5009,97 +5016,257 @@ impl ClientEngine {
                 None
             };
 
-            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
-                match &existing_outcome {
-                    LocalMachineReconcileOutcome::ReusedExisting { device_id } => {
-                        if !status.running
-                            && let Some(cli) =
+            let apply_existing_outcome = |existing_outcome: LocalMachineReconcileOutcome,
+                                          st: &editor::LocalDaemonStatus,
+                                          allow_start: bool| {
+                let engine = self.clone();
+                let account_id = account_id.clone();
+                let ws_url = ws_url.clone();
+                let cli_override = cli_override.clone();
+                let daemon_home_override = daemon_home_override.clone();
+                let socket_dir_override = socket_dir_override.clone();
+                let relay_handle_opt = relay_handle_opt.clone();
+                let st_running = st.running;
+                async move {
+                    let inspect_again = || {
+                        editor::inspect_local_daemon(
+                            socket_dir_override.as_deref(),
+                            daemon_home_override.as_deref(),
+                        )
+                    };
+                    match &existing_outcome {
+                        LocalMachineReconcileOutcome::ReusedExisting { device_id } => {
+                            let (running_now, start_failure): (
+                                bool,
+                                Option<(&'static str, String, String)>,
+                            ) = if st_running {
+                                (true, None)
+                            } else if !allow_start {
+                                (
+                                    false,
+                                    Some((
+                                        "reused_start_failed",
+                                        "本机运行服务未运行".to_owned(),
+                                        "已识别本机配对身份，但本机运行服务未处于运行状态。请在设置中重试启动，或在终端执行 bosun daemon。".to_owned(),
+                                    )),
+                                )
+                            } else if let Some(cli) =
                                 editor::locate_bundled_bosun_cli(cli_override.as_deref())
-                        {
-                            let _ = editor::start_bundled_bosun_daemon(
-                                &cli,
-                                daemon_home_override.as_deref(),
-                                socket_dir_override.as_deref(),
-                            );
-                        }
-                        let _ = self.mutate(|d| {
-                            d.local_machine_device_id = Some(device_id.clone());
-                            d.local_machine_reconciled_key =
-                                Some((account_id.clone(), ws_url.clone()));
-                            d.state.settings.local_daemon_running = true;
-                            for m in &mut d.state.machines {
-                                if m.id == *device_id {
-                                    m.is_local = true;
+                            {
+                                match editor::start_bundled_bosun_daemon(
+                                    &cli,
+                                    daemon_home_override.as_deref(),
+                                    socket_dir_override.as_deref(),
+                                ) {
+                                    Ok(mut child_opt) => {
+                                        let deadline =
+                                            tokio::time::Instant::now() + Duration::from_secs(3);
+                                        let mut started_ok = false;
+                                        loop {
+                                            if inspect_again().running {
+                                                started_ok = true;
+                                                break;
+                                            }
+                                            if let Some(child) = child_opt.as_mut()
+                                                && matches!(child.try_wait(), Ok(Some(_)))
+                                            {
+                                                started_ok = inspect_again().running;
+                                                break;
+                                            }
+                                            if tokio::time::Instant::now() >= deadline {
+                                                break;
+                                            }
+                                            tokio::time::sleep(Duration::from_millis(100)).await;
+                                        }
+                                        if started_ok {
+                                            (true, None)
+                                        } else {
+                                            (
+                                                false,
+                                                Some((
+                                                    "reused_start_failed",
+                                                    "本机运行服务启动失败".to_owned(),
+                                                    "已识别本机配对身份，但未能拉起运行服务。请在设置中重试启动，或在终端执行 bosun daemon。".to_owned(),
+                                                )),
+                                            )
+                                        }
+                                    }
+                                    Err(err) => (
+                                        false,
+                                        Some((
+                                            "reused_start_failed",
+                                            "本机运行服务启动失败".to_owned(),
+                                            format!(
+                                                "已识别本机配对身份，但启动运行服务失败（{err}）。请在设置中重试启动，或在终端执行 bosun daemon。"
+                                            ),
+                                        )),
+                                    ),
                                 }
+                            } else {
+                                (
+                                    false,
+                                    Some((
+                                        "reused_cli_unavailable",
+                                        "本机运行服务未运行".to_owned(),
+                                        "已识别本机配对身份，但未找到内置 bosun 程序。请重新安装 Bosun 应用或在终端执行 bosun daemon。".to_owned(),
+                                    )),
+                                )
+                            };
+
+                            let _ = engine.mutate(|d| {
+                                d.local_machine_device_id = Some(device_id.clone());
+                                d.state.settings.local_daemon_running = running_now;
+                                if running_now {
+                                    d.local_machine_reconciled_key =
+                                        Some((account_id.clone(), ws_url.clone()));
+                                    d.local_machine_last_notice_key = None;
+                                } else if let Some((key, title, detail)) = start_failure.as_ref() {
+                                    push_dedup_local_machine_notice(
+                                        d,
+                                        key,
+                                        NoticeTone::Warning,
+                                        title.clone(),
+                                        Some(detail.clone()),
+                                    );
+                                }
+                                for m in &mut d.state.machines {
+                                    m.is_local = m.id == *device_id;
+                                }
+                                Ok(())
+                            });
+                            if let Some(rh) = relay_handle_opt {
+                                let _ = rh.subscribe_discovery_after(account_id, None).await;
                             }
-                            Ok(())
-                        });
-                        if let Some(rh) = relay_handle_opt {
-                            let _ = rh.subscribe_discovery_after(account_id, None).await;
                         }
+                        LocalMachineReconcileOutcome::RefusedForeignAccount { .. } => {
+                            let _ = engine.mutate(|d| {
+                                d.local_machine_device_id = None;
+                                for m in &mut d.state.machines {
+                                    m.is_local = false;
+                                }
+                                d.local_machine_reconciled_key =
+                                    Some((account_id.clone(), ws_url.clone()));
+                                d.state.settings.local_daemon_running = st_running;
+                                push_dedup_local_machine_notice(
+                                    d,
+                                    "foreign_account",
+                                    NoticeTone::Warning,
+                                    "本机运行服务已绑定至其他账号或服务".into(),
+                                    Some("已保留原有本机配置，未覆盖或重新配对。".into()),
+                                );
+                                Ok(())
+                            });
+                        }
+                        LocalMachineReconcileOutcome::RefusedRevoked { device_id } => {
+                            let _ = engine.mutate(|d| {
+                                d.local_machine_device_id = None;
+                                for m in &mut d.state.machines {
+                                    m.is_local = false;
+                                }
+                                d.local_machine_reconciled_key =
+                                    Some((account_id.clone(), ws_url.clone()));
+                                d.state.settings.local_daemon_running = st_running;
+                                push_dedup_local_machine_notice(
+                                    d,
+                                    &format!("revoked:{device_id}"),
+                                    NoticeTone::Warning,
+                                    "本机运行服务已被撤权".into(),
+                                    Some(format!(
+                                        "设备 {device_id} 已被移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。"
+                                    )),
+                                );
+                                Ok(())
+                            });
+                        }
+                        LocalMachineReconcileOutcome::PreservedLocalOnly { .. } => {
+                            let _ = engine.mutate(|d| {
+                                d.local_machine_device_id = None;
+                                for m in &mut d.state.machines {
+                                    m.is_local = false;
+                                }
+                                d.local_machine_reconciled_key =
+                                    Some((account_id.clone(), ws_url.clone()));
+                                d.state.settings.local_daemon_running = st_running;
+                                d.local_machine_last_notice_key = None;
+                                Ok(())
+                            });
+                        }
+                        _ => {}
                     }
-                    LocalMachineReconcileOutcome::RefusedForeignAccount { .. } => {
-                        let _ = self.mutate(|d| {
-                            d.local_machine_reconciled_key =
-                                Some((account_id.clone(), ws_url.clone()));
-                            push_toast(
-                                &mut d.state,
-                                NoticeTone::Warning,
-                                "本机运行服务已绑定至其他账号或服务".into(),
-                                Some("已保留原有本机配置，未覆盖或重新配对。".into()),
-                            );
-                            Ok(())
-                        });
-                    }
-                    LocalMachineReconcileOutcome::RefusedRevoked { device_id } => {
-                        let _ = self.mutate(|d| {
-                            d.local_machine_reconciled_key =
-                                Some((account_id.clone(), ws_url.clone()));
-                            push_toast(
-                                &mut d.state,
-                                NoticeTone::Warning,
-                                "本机运行服务已被撤权".into(),
-                                Some(format!(
-                                    "设备 {device_id} 已被移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。"
-                                )),
-                            );
-                            Ok(())
-                        });
-                    }
-                    LocalMachineReconcileOutcome::PreservedLocalOnly { .. } => {
-                        let _ = self.mutate(|d| {
-                            d.local_machine_reconciled_key =
-                                Some((account_id.clone(), ws_url.clone()));
-                            Ok(())
-                        });
-                    }
-                    _ => {}
+                    existing_outcome
                 }
-                return Ok(existing_outcome);
+            };
+
+            if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
+                return Ok(apply_existing_outcome(existing_outcome, &status, true).await);
             }
 
             // Clean fresh Mac (unpaired, not local-only): ensure bundled standalone TS CLI daemon
             // is running and exposes `pair.sock`, then re-inspect BEFORE pairing.
             let Some(sock_dir) = editor::resolve_local_socket_dir(socket_dir_override.as_deref())
             else {
+                let _ = self.mutate(|d| {
+                    d.state.settings.local_daemon_running = status.running;
+                    push_dedup_local_machine_notice(
+                        d,
+                        "socket_dir_unavailable",
+                        NoticeTone::Warning,
+                        "无法初始化本机运行服务".into(),
+                        Some("未能解析本机安全通信目录，请检查系统权限或在终端执行 bosun join。".into()),
+                    );
+                    Ok(())
+                });
                 return Ok(LocalMachineReconcileOutcome::CliUnavailable);
             };
             let pair_sock = sock_dir.join("pair.sock");
 
             if !status.running || !pair_sock.exists() {
+                let mut spawned_child: Option<std::process::Child> = None;
                 if !status.running {
                     let Some(cli) = editor::locate_bundled_bosun_cli(cli_override.as_deref())
                     else {
+                        let _ = self.mutate(|d| {
+                            d.state.settings.local_daemon_running = false;
+                            push_dedup_local_machine_notice(
+                                d,
+                                "cli_unavailable",
+                                NoticeTone::Warning,
+                                "未找到本机运行服务".into(),
+                                Some("未检测到内置 bosun 程序，无法自动连接本机。请重新安装应用或使用命令行接入此电脑。".into()),
+                            );
+                            Ok(())
+                        });
                         return Ok(LocalMachineReconcileOutcome::CliUnavailable);
                     };
-                    let _ = editor::start_bundled_bosun_daemon(
+                    match editor::start_bundled_bosun_daemon(
                         &cli,
                         daemon_home_override.as_deref(),
                         socket_dir_override.as_deref(),
-                    )?;
+                    ) {
+                        Ok(child_opt) => {
+                            spawned_child = child_opt;
+                        }
+                        Err(err) => {
+                            let _ = self.mutate(|d| {
+                                d.state.settings.local_daemon_running = false;
+                                push_dedup_local_machine_notice(
+                                    d,
+                                    "daemon_start_failed",
+                                    NoticeTone::Warning,
+                                    "本机运行服务启动失败".into(),
+                                    Some(format!(
+                                        "启动内置 bosun 服务失败（{err}）。请检查权限后重试，或在终端运行 bosun daemon。"
+                                    )),
+                                );
+                                Ok(())
+                            });
+                            return Err(EngineError::Editor(err));
+                        }
+                    }
                 }
 
-                // Wait (bounded 8s) for `pair.sock` or `local-relay.sock` to appear.
+                // Wait (bounded 8s) for `pair.sock` or `local-relay.sock` to appear, exiting early
+                // if the spawned process terminates immediately.
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
                 while tokio::time::Instant::now() < deadline {
                     if pair_sock.exists() {
@@ -5109,34 +5276,35 @@ impl ClientEngine {
                     if status.paired || status.local_mode {
                         break;
                     }
+                    if let Some(child) = spawned_child.as_mut()
+                        && matches!(child.try_wait(), Ok(Some(_)))
+                    {
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
             }
 
             // Mandatory re-check BEFORE opening `pair.sock` (guards against a stopped daemon on disk
-            // that turned out to be already paired to this or another account).
+            // that turned out to be already paired to this or another account, or revoked/local-only).
             status = inspect_now();
             if let Some(existing_outcome) = classify_existing(&status, &trusted_list) {
-                if let LocalMachineReconcileOutcome::ReusedExisting { ref device_id } =
-                    existing_outcome
-                {
-                    let _ = self.mutate(|d| {
-                        d.local_machine_device_id = Some(device_id.clone());
-                        d.local_machine_reconciled_key =
-                            Some((account_id.clone(), ws_url.clone()));
-                        d.state.settings.local_daemon_running = true;
-                        for m in &mut d.state.machines {
-                            if m.id == *device_id {
-                                m.is_local = true;
-                            }
-                        }
-                        Ok(())
-                    });
-                }
-                return Ok(existing_outcome);
+                return Ok(apply_existing_outcome(existing_outcome, &status, false).await);
             }
 
             if !pair_sock.exists() {
+                let running_now = status.running;
+                let _ = self.mutate(|d| {
+                    d.state.settings.local_daemon_running = running_now;
+                    push_dedup_local_machine_notice(
+                        d,
+                        "pair_socket_unavailable",
+                        NoticeTone::Warning,
+                        "本机配对通道未就绪".into(),
+                        Some("本机运行服务未在预期时间内就绪，请检查日志后在设置中重试，或在终端执行 bosun join。".into()),
+                    );
+                    Ok(())
+                });
                 return Ok(LocalMachineReconcileOutcome::CliUnavailable);
             }
 
@@ -5158,11 +5326,10 @@ impl ClientEngine {
                         d.local_machine_device_id = Some(machine_id.clone());
                         d.local_machine_reconciled_key =
                             Some((account_id.clone(), ws_url.clone()));
+                        d.local_machine_last_notice_key = None;
                         d.state.settings.local_daemon_running = true;
                         for m in &mut d.state.machines {
-                            if m.id == machine_id {
-                                m.is_local = true;
-                            }
+                            m.is_local = m.id == machine_id;
                         }
                         Ok(())
                     });
@@ -5175,20 +5342,39 @@ impl ClientEngine {
                 }
                 Err(RelayError::Protocol(code)) if code == "revoked" => {
                     let dev = status.device_id.unwrap_or_default();
+                    let running_now = inspect_now().running;
                     let _ = self.mutate(|d| {
                         d.local_machine_reconciled_key =
                             Some((account_id.clone(), ws_url.clone()));
-                        push_toast(
-                            &mut d.state,
+                        d.state.settings.local_daemon_running = running_now;
+                        push_dedup_local_machine_notice(
+                            d,
+                            &format!("revoked:{dev}"),
                             NoticeTone::Warning,
                             "本机运行服务已被撤权".into(),
-                            Some("该设备已被账号移除，未自动接管。".into()),
+                            Some("该设备已被账号移除，未自动接管。如需重新加入请先在终端执行 bosun sign-out。".into()),
                         );
                         Ok(())
                     });
                     Ok(LocalMachineReconcileOutcome::RefusedRevoked { device_id: dev })
                 }
-                Err(err) => Err(EngineError::Relay(err)),
+                Err(err) => {
+                    let running_now = inspect_now().running;
+                    let _ = self.mutate(|d| {
+                        d.state.settings.local_daemon_running = running_now;
+                        push_dedup_local_machine_notice(
+                            d,
+                            "pair_failed",
+                            NoticeTone::Warning,
+                            "本机自动接入未完成".into(),
+                            Some(format!(
+                                "未能完成本机安全配对（{err}）。请确认网络连接正常后重试，或在终端执行 bosun join。"
+                            )),
+                        );
+                        Ok(())
+                    });
+                    Err(EngineError::Relay(err))
+                }
             }
         }
     }
@@ -9568,6 +9754,21 @@ fn push_toast(state: &mut AppState, tone: NoticeTone, title: String, detail: Opt
     if state.toasts.len() > 8 {
         state.toasts.remove(0);
     }
+}
+
+fn push_dedup_local_machine_notice(
+    d: &mut EngineData,
+    key: &str,
+    tone: NoticeTone,
+    title: String,
+    detail: Option<String>,
+) {
+    if d.local_machine_last_notice_key.as_deref() == Some(key) {
+        return;
+    }
+    d.local_machine_last_notice_key = Some(key.to_owned());
+    d.state.toasts.retain(|t| t.title != title);
+    push_toast(&mut d.state, tone, title, detail);
 }
 
 fn now_ms() -> i64 {

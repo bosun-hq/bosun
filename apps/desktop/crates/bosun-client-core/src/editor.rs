@@ -758,18 +758,32 @@ fn read_owner_daemon_state_readonly(home: &Path) -> Option<DiskDaemonState> {
         return None;
     }
 
-    let mut device_id = read_owner_file(&home.join("editor-machine-id"), 128)
-        .map(|s| s.trim().to_owned())
-        .filter(|id| bosun_crypto::is_device_id(id));
-    if device_id.is_none()
-        && let Some(key_json) = read_owner_file(&home.join("machine-key.json"), 16 * 1024)
+    let mut device_id: Option<String> = None;
+    if let Some(key_json) = read_owner_file(&home.join("machine-key.json"), 16 * 1024)
         && let Ok(parsed) = serde_json::from_str::<Value>(&key_json)
     {
-        device_id = parsed
+        let role_ok = parsed
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role == "machine");
+        let candidate = parsed
             .get("device")
             .and_then(Value::as_str)
-            .filter(|id| bosun_crypto::is_device_id(id))
-            .map(str::to_owned);
+            .filter(|id| bosun_crypto::is_device_id(id));
+        let sign_ok = match parsed.get("sign") {
+            Some(sign_val) => sign_val
+                .as_str()
+                .and_then(|s| bosun_crypto::from_b64u_fixed::<32>(s).ok())
+                .is_some_and(|mut seed| {
+                    let pk = bosun_crypto::ed25519_public_key(&seed);
+                    seed.fill(0);
+                    candidate == Some(bosun_crypto::device_id_of(&pk).as_str())
+                }),
+            None => true,
+        };
+        if role_ok && sign_ok {
+            device_id = candidate.map(str::to_owned);
+        }
     }
 
     let mut account_id: Option<String> = None;

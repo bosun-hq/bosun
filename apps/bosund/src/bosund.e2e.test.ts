@@ -1685,3 +1685,74 @@ test("signed send.notAfter: expiring during a slow adapter open prevents both fr
   await Bun.sleep(30);
   expect(f.adapters.flatMap(a => a.starts)).toEqual([]);
 });
+
+test("stop() prevents starting project scans after shutdown begins and stays bounded if an in-flight scan hangs", async () => {
+  f = await fixture();
+  const fakeInventory = {
+    refreshRuntimes: async () => [],
+    inventory: () => [],
+    rateLimits: () => [],
+    quotaSink: () => () => {},
+    accountFor: () => "",
+  };
+
+  // 1. If stop() begins while refreshLegacyProjects is in flight, follow-up dirty scans & candidate
+  //    suggestions MUST NOT start after legacy refresh resolves.
+  const legacyStarted = Promise.withResolvers<void>();
+  const releaseLegacy = Promise.withResolvers<void>();
+  let dirtyCalls = 0;
+  let suggestionCalls = 0;
+  let observedStopTrue = false;
+  const firstRun = await f.bosund({
+    discovery: { name: "fixture-stop-guard", inventory: fakeInventory },
+    projects: {
+      resolve: id => (id === f.project.id ? f.project : undefined),
+      list: () => [f.project],
+      refreshLegacyProjects: async opts => {
+        legacyStarted.resolve();
+        await releaseLegacy.promise;
+        observedStopTrue = opts?.shouldStop?.() === true;
+      },
+      refreshProjectDirtyStates: async () => {
+        dirtyCalls += 1;
+        return false;
+      },
+      suggestions: async () => {
+        suggestionCalls += 1;
+        return [];
+      },
+    },
+  });
+  await legacyStarted.promise;
+  const stopping = firstRun.bosund.stop();
+  releaseLegacy.resolve();
+  await stopping;
+  await Bun.sleep(20);
+  expect(observedStopTrue).toBe(true);
+  expect(dirtyCalls).toBe(0);
+  expect(suggestionCalls).toBe(0);
+
+  // 2. If an already-started project scan never resolves, stop() remains bounded (~500ms) instead of hanging.
+  const hungStarted = Promise.withResolvers<void>();
+  const secondRun = await f.bosund({
+    discovery: { name: "fixture-stop-bounded", inventory: fakeInventory },
+    projects: {
+      resolve: id => (id === f.project.id ? f.project : undefined),
+      list: () => [f.project],
+      refreshLegacyProjects: async () => {
+        hungStarted.resolve();
+        await new Promise<void>(() => {});
+      },
+      refreshProjectDirtyStates: async () => {
+        dirtyCalls += 1;
+        return false;
+      },
+    },
+  });
+  await hungStarted.promise;
+  const t0 = performance.now();
+  await secondRun.bosund.stop();
+  const elapsedMs = performance.now() - t0;
+  expect(elapsedMs).toBeLessThan(1_800);
+  expect(dirtyCalls).toBe(0);
+});

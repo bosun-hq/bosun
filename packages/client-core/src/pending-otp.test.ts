@@ -1,19 +1,26 @@
 import { describe, expect, test } from "bun:test";
 import { ProtocolError } from "@bosun/protocol";
 import {
+  clearActiveOtpRetryCooldown,
   clearActivePendingOtp,
+  clearAllOtpRetryCooldowns,
   clearAllPendingOtp,
+  clearOtpRetryCooldown,
   createPendingOtpRecord,
   isPendingOtpExpired,
+  loadOtpRetryCooldown,
   loadPendingOtp,
   normalizePendingOtpEmail,
   normalizePendingOtpRelayUrl,
   OTP_EXPIRY_TTL_MS,
   OTP_RESEND_COOLDOWN_MS,
+  OTP_RETRY_COOLDOWN_STORAGE_KEY,
   PENDING_OTP_STORAGE_KEY,
   remainingCooldownSeconds,
   remainingExpirySeconds,
+  remainingRetryCooldownSeconds,
   retirePendingOtp,
+  saveOtpRetryCooldown,
   savePendingOtp,
   subscribePendingOtpCrossTab,
   updatePendingOtpCooldown,
@@ -465,5 +472,136 @@ describe("AccountHttpError & WebAccountClient Retry-After parsing", () => {
     // Retiring the last remaining entry removes the storage key completely.
     retirePendingOtp({ email: "bob@example.test", relayUrl: relayA, storage, now: t0 + 5_000 });
     expect(storage.getItem(PENDING_OTP_STORAGE_KEY)).toBeNull();
+  });
+
+  test("persists short-lived scoped 429 retry cooldown separately from pending OTP without secrets", () => {
+    const storage = new MockStorage();
+    const t0 = 1_750_000_000_000;
+    const relay = "wss://relay.bosun.sh/ws";
+
+    const saved = saveOtpRetryCooldown({
+      email: "  Alice@Example.Test ",
+      relayUrl: relay,
+      cooldownSeconds: 42,
+      now: t0,
+      storage,
+    });
+    expect(saved).toEqual({
+      v: 1,
+      email: "alice@example.test",
+      relayUrl: "https://relay.bosun.sh",
+      cooldownUntilMs: t0 + 42_000,
+    });
+    // Must NEVER fabricate a pending OTP entry.
+    expect(storage.getItem(PENDING_OTP_STORAGE_KEY)).toBeNull();
+    expect(loadPendingOtp({ relayUrl: relay, now: t0, storage })).toBeNull();
+
+    // Restores across reload with exact remaining seconds and relay scoping.
+    const restored = loadOtpRetryCooldown({ relayUrl: "https://relay.bosun.sh/", now: t0 + 12_200, storage });
+    expect(restored).toEqual(saved);
+    expect(remainingRetryCooldownSeconds(restored!, t0 + 12_200)).toBe(30);
+    expect(loadOtpRetryCooldown({ relayUrl: "wss://other.bosun.sh", now: t0 + 12_200, storage })).toBeNull();
+
+    // Changing email away clears activeEmail without erasing Alice's deadline if she switches back.
+    clearActiveOtpRetryCooldown(storage, t0 + 15_000);
+    expect(loadOtpRetryCooldown({ relayUrl: relay, now: t0 + 15_000, storage })).toBeNull();
+    expect(loadOtpRetryCooldown({ email: "alice@example.test", relayUrl: relay, now: t0 + 15_000, storage })).toEqual(saved);
+    expect(loadOtpRetryCooldown({ email: "bob@example.test", relayUrl: relay, now: t0 + 15_000, storage })).toBeNull();
+
+    // Tampered extra fields (e.g. otp/token) are stripped and rewritten cleanly.
+    storage.setItem(
+      OTP_RETRY_COOLDOWN_STORAGE_KEY,
+      JSON.stringify({
+        v: 1,
+        activeEmail: "alice@example.test",
+        byEmail: { "alice@example.test": { ...saved, otp: "123456", token: "secret" } },
+      }),
+    );
+    const sanitized = loadOtpRetryCooldown({ relayUrl: relay, now: t0 + 20_000, storage });
+    expect(sanitized).toEqual(saved);
+    const rewritten = storage.getItem(OTP_RETRY_COOLDOWN_STORAGE_KEY)!;
+    expect(rewritten).not.toContain("123456");
+    expect(rewritten).not.toContain("secret");
+
+    // Auto-prunes at expiry deadline.
+    expect(loadOtpRetryCooldown({ relayUrl: relay, now: t0 + 42_000, storage })).toBeNull();
+    expect(storage.getItem(OTP_RETRY_COOLDOWN_STORAGE_KEY)).toBeNull();
+
+    // clearOtpRetryCooldown clears only matching identity/relay, and clearAllPendingOtp wipes both keys.
+    saveOtpRetryCooldown({ email: "a@example.test", relayUrl: relay, cooldownSeconds: 30, now: t0, storage });
+    saveOtpRetryCooldown({ email: "b@example.test", relayUrl: relay, cooldownSeconds: 30, now: t0, storage });
+    clearOtpRetryCooldown({ email: "a@example.test", relayUrl: "wss://other.bosun.sh", now: t0, storage });
+    expect(loadOtpRetryCooldown({ email: "a@example.test", relayUrl: relay, now: t0 + 1_000, storage })).not.toBeNull();
+    clearOtpRetryCooldown({ email: "a@example.test", relayUrl: relay, now: t0 + 1_000, storage });
+    expect(loadOtpRetryCooldown({ email: "a@example.test", relayUrl: relay, now: t0 + 1_000, storage })).toBeNull();
+    expect(loadOtpRetryCooldown({ email: "b@example.test", relayUrl: relay, now: t0 + 1_000, storage })).not.toBeNull();
+
+    clearAllPendingOtp(storage);
+    expect(storage.getItem(OTP_RETRY_COOLDOWN_STORAGE_KEY)).toBeNull();
+    clearAllOtpRetryCooldowns(storage);
+  });
+
+  test("WebAccountClient.verifyEmailOtp fires onOtpConsumed after POST sign-in even if GET /v0/accounts fails, but not on invalid POST", async () => {
+    // 1. Invalid OTP (POST 400): onOtpConsumed MUST NOT fire, GET /v0/accounts MUST NOT run.
+    let consumedOnInvalid = 0;
+    let lookupCallsOnInvalid = 0;
+    const invalidClient = new WebAccountClient({
+      relayUrl: "ws://127.0.0.1:8787",
+      fetchImpl: async input => {
+        const url = String(input);
+        if (url.includes("/api/auth/sign-in/email-otp")) {
+          return Response.json({ message: "Invalid OTP" }, { status: 400 });
+        }
+        lookupCallsOnInvalid += 1;
+        return Response.json({}, { status: 200 });
+      },
+    });
+    await expect(
+      invalidClient.verifyEmailOtp("alice@example.test", "000000", undefined, () => {
+        consumedOnInvalid += 1;
+      }),
+    ).rejects.toBeInstanceOf(AccountHttpError);
+    expect(consumedOnInvalid).toBe(0);
+    expect(lookupCallsOnInvalid).toBe(0);
+
+    // 2. Valid OTP (POST 200) followed by GET /v0/accounts 503: onOtpConsumed MUST fire immediately after POST.
+    let consumedOnLookupFail = 0;
+    const lookupFailClient = new WebAccountClient({
+      relayUrl: "ws://127.0.0.1:8787",
+      fetchImpl: async input => {
+        const url = String(input);
+        if (url.includes("/api/auth/sign-in/email-otp")) {
+          return Response.json({ user: { email: "alice@example.test" } }, { status: 200 });
+        }
+        if (url.endsWith("/v0/accounts")) {
+          return Response.json({ message: "Temporary account outage" }, { status: 503 });
+        }
+        return Response.json({ error: "not_found" }, { status: 404 });
+      },
+    });
+    await expect(
+      lookupFailClient.verifyEmailOtp("alice@example.test", "654321", undefined, () => {
+        consumedOnLookupFail += 1;
+      }),
+    ).rejects.toBeInstanceOf(AccountHttpError);
+    expect(consumedOnLookupFail).toBe(1);
+
+    // 3. lookupSessionEmail returns verified mailbox or null when signed out.
+    const sessionClient = new WebAccountClient({
+      relayUrl: "ws://127.0.0.1:8787",
+      fetchImpl: async input => {
+        if (String(input).endsWith("/api/auth/get-session")) {
+          return Response.json({ user: { email: "  Alice@Example.Test " } }, { status: 200 });
+        }
+        return Response.json(null, { status: 200 });
+      },
+    });
+    expect(await sessionClient.lookupSessionEmail()).toBe("Alice@Example.Test");
+
+    const signedOutClient = new WebAccountClient({
+      relayUrl: "ws://127.0.0.1:8787",
+      fetchImpl: async () => Response.json(null, { status: 200 }),
+    });
+    expect(await signedOutClient.lookupSessionEmail()).toBeNull();
   });
 });

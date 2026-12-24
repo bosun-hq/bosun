@@ -19,12 +19,12 @@ use bosun_client_core::bosun_protocol::{
     join_request, relay_auth_digest,
 };
 use bosun_client_core::editor::{
-    bundled_helper_manifest_path, is_app_bundle_helper_cli, locate_bundled_bosun_cli,
-    should_skip_launchd_for_daemon,
+    bundled_helper_manifest_path, inspect_local_daemon, is_app_bundle_helper_cli,
+    locate_bundled_bosun_cli, should_skip_launchd_for_daemon,
 };
 use bosun_client_core::{
     AuthState, ClientAction, ClientEngine, EncryptedFileCredentialStore, LiveEngineConfig,
-    LocalMachineReconcileOutcome, MemoryCredentialStore, TimelineItemView,
+    LocalMachineReconcileOutcome, MemoryCredentialStore, NoticeTone, TimelineItemView,
     resolve_default_service_endpoints,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -1441,5 +1441,382 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
     .expect("restarted Mac app surfaces exact reused local machine");
 
     restarted.disconnect_relay();
+    srv_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reused_stopped_daemon_failed_start_dedup_notices_post_start_conflict_and_offline_safety() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let cli_machine = create_device(DeviceRole::Machine);
+    let web_client = create_device(DeviceRole::Client);
+    let mac_client = create_device(DeviceRole::Client);
+
+    let bundle =
+        create_local_identity_bundle(&cli_machine, Some(web_client.clone()), 1_765_000_000_000)
+            .unwrap();
+    let account_id = bundle.account.clone();
+    let mut list = DeviceList::new(&account_id).unwrap();
+    for e in &bundle.entries {
+        list.append(e).unwrap();
+    }
+    let add_mac = build_add_entry(
+        &list,
+        &web_client.device,
+        &web_client.sign_seed,
+        &join_request(&mac_client, &account_id),
+        1_765_000_000_100,
+    )
+    .unwrap();
+    list.append(&add_mac).unwrap();
+
+    let k1_commit = list
+        .entries()
+        .iter()
+        .find(|e| e.get("op").and_then(Value::as_str) == Some("key"))
+        .and_then(|e| e.get("commit").and_then(Value::as_str))
+        .unwrap()
+        .to_owned();
+    let mac_k1_grant = build_grant(
+        &CommittedKey {
+            account: account_id.clone(),
+            scope: account_id.clone(),
+            key: "k1".into(),
+            secret: bundle.account_key_secret,
+            from_epoch: 0,
+            commit: k1_commit,
+            authority: None,
+        },
+        &mac_client.device,
+        &mac_client.box_public,
+        &web_client,
+        &list,
+    )
+    .unwrap();
+    let mut all_grants = bundle.grants.clone();
+    all_grants.push(mac_k1_grant);
+
+    let local_hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "MacBook-Pro.local".into());
+    let disc_env = build_discovery(
+        &account_id,
+        &cli_machine,
+        1,
+        "k1",
+        &bundle.account_key_secret,
+        &json!({
+            "name": local_hostname,
+            "os": "macOS",
+            "at": 1_765_000_001_000_i64,
+            "runtimes": [{ "id": "codex", "installed": true, "login": "logged_in", "healthy": true }],
+            "projects": [],
+        }),
+        None,
+    )
+    .unwrap();
+
+    let relay_state = Arc::new(Mutex::new(SharedRelayState {
+        account_id: account_id.clone(),
+        entries: list.entries().to_vec(),
+        grants: all_grants,
+        discoveries: HashMap::from([(
+            cli_machine.device.clone(),
+            serde_json::to_value(&disc_env).unwrap(),
+        )]),
+        online: vec![],
+    }));
+    let (http_origin, ws_url, srv_handle) = start_shared_mock_relay(relay_state.clone()).await;
+
+    // Helper script that exits non-zero immediately to simulate a failed daemon start.
+    let scripts_dir = TempDirGuard::new("bsn_fail_cli");
+    let failing_cli = scripts_dir.0.join("bosun");
+    std::fs::write(&failing_cli, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&failing_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Stopped reused daemon whose start fails: MUST report local_daemon_running=false and deduplicate warning toast.
+    let stopped_home = TempDirGuard::new("bsn_reused_fail_hm");
+    let stopped_sock = TempDirGuard::new("bsn_reused_fail_sk");
+    write_cli_paired_daemon_home(&stopped_home.0, &cli_machine.device, &account_id, &ws_url);
+
+    let app_data = TempDirGuard::new("bsn_reused_fail_app");
+    let key_file = app_data.0.join("cred.key");
+    std::fs::write(&key_file, [55u8; 32]).unwrap();
+    let creds = Arc::new(
+        EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap(),
+    );
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(app_data.0.clone()),
+        credentials: creds.clone(),
+        account_id: Some(account_id.clone()),
+        email: Some("owner@example.test".into()),
+        device_identity: Some(mac_client.clone()),
+        relay_url: ws_url.clone(),
+        account_url: http_origin.clone(),
+        local_daemon_home: Some(stopped_home.0.clone()),
+        local_socket_dir: Some(stopped_sock.0.clone()),
+        bundled_cli_bin: Some(failing_cli.clone()),
+        local_machine_auto_provision: false,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(
+        !engine.state().settings.local_daemon_running,
+        "isolated stopped daemon home must not inherit host daemon running status"
+    );
+    engine
+        .dispatch(ClientAction::ConnectLiveRelay {
+            relay_url: ws_url.clone(),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !engine.state().machines.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("machine discovered");
+
+    let t0 = tokio::time::Instant::now();
+    let first_outcome = engine.reconcile_local_machine().await.unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "failed child exit must terminate start poll promptly"
+    );
+    assert_eq!(
+        first_outcome,
+        LocalMachineReconcileOutcome::ReusedExisting {
+            device_id: cli_machine.device.clone()
+        }
+    );
+    let st_after_first = engine.state();
+    assert!(
+        !st_after_first.settings.local_daemon_running,
+        "reused daemon MUST NOT falsely show local_daemon_running=true on failed start"
+    );
+    let warn_count_1 = st_after_first
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
+        .count();
+    assert_eq!(warn_count_1, 1, "must surface actionable startup failure notice");
+
+    // Re-running reconcile while still failing must deduplicate the identical failure notice.
+    let second_outcome = engine.reconcile_local_machine().await.unwrap();
+    assert_eq!(second_outcome, first_outcome);
+    let st_after_second = engine.state();
+    assert!(!st_after_second.settings.local_daemon_running);
+    let warn_count_2 = st_after_second
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("启动失败"))
+        .count();
+    assert_eq!(warn_count_2, 1, "identical failure notices must be deduplicated");
+    engine.disconnect_relay();
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // 2. Offline cold restart NEVER identifies an offline machine by display name before verified reconciliation.
+    let empty_home = TempDirGuard::new("bsn_offline_empty_hm");
+    let empty_sock = TempDirGuard::new("bsn_offline_empty_sk");
+    let offline_engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(app_data.0.clone()),
+        credentials: creds.clone(),
+        account_id: Some(account_id.clone()),
+        email: Some("owner@example.test".into()),
+        device_identity: Some(mac_client.clone()),
+        relay_url: ws_url.clone(),
+        account_url: http_origin.clone(),
+        local_daemon_home: Some(empty_home.0.clone()),
+        local_socket_dir: Some(empty_sock.0.clone()),
+        bundled_cli_bin: Some(failing_cli.clone()),
+        local_machine_auto_provision: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let cached_machines = offline_engine.state().machines;
+    assert_eq!(cached_machines.len(), 1);
+    assert!(
+        !cached_machines[0].is_local,
+        "offline cached machine matching hostname MUST NOT be marked is_local without verified reconciliation"
+    );
+    drop(offline_engine);
+
+    // 3. Offline inspect_local_daemon refuses unverified editor-machine-id alone or mismatched machine-key.json sign seed.
+    let unverified_home = TempDirGuard::new("bsn_unverified_hm");
+    std::fs::write(unverified_home.0.join("editor-machine-id"), &cli_machine.device).unwrap();
+    std::fs::set_permissions(
+        unverified_home.0.join("editor-machine-id"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let unverified_status = inspect_local_daemon(Some(&empty_sock.0), Some(&unverified_home.0));
+    assert_eq!(
+        unverified_status.device_id, None,
+        "plain editor-machine-id without machine-key.json must not identify an offline device"
+    );
+
+    let wrong_signer = create_device(DeviceRole::Machine);
+    std::fs::write(
+        unverified_home.0.join("machine-key.json"),
+        json!({
+            "v": 0,
+            "t": "device_key",
+            "role": "machine",
+            "device": cli_machine.device,
+            "sign": b64u(&wrong_signer.sign_seed),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        unverified_home.0.join("machine-key.json"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    let tampered_status = inspect_local_daemon(Some(&empty_sock.0), Some(&unverified_home.0));
+    assert_eq!(
+        tampered_status.device_id, None,
+        "machine-key.json whose sign seed disagrees with device ID must be rejected"
+    );
+
+    // 4. Clean Mac startup failure surfaces actionable deduplicated notice and exits early on child crash.
+    let clean_home = TempDirGuard::new("bsn_clean_fail_hm");
+    let clean_sock = TempDirGuard::new("bsn_clean_fail_sk");
+    let clean_engine = ClientEngine::new_live(LiveEngineConfig {
+        credentials: Arc::new(MemoryCredentialStore::new()),
+        account_id: Some(account_id.clone()),
+        email: Some("owner@example.test".into()),
+        device_identity: Some(mac_client.clone()),
+        relay_url: ws_url.clone(),
+        account_url: http_origin.clone(),
+        local_daemon_home: Some(clean_home.0.clone()),
+        local_socket_dir: Some(clean_sock.0.clone()),
+        bundled_cli_bin: Some(failing_cli.clone()),
+        local_machine_auto_provision: false,
+        ..Default::default()
+    })
+    .unwrap();
+    clean_engine
+        .dispatch(ClientAction::ConnectLiveRelay {
+            relay_url: ws_url.clone(),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let t1 = tokio::time::Instant::now();
+    assert_eq!(
+        clean_engine.reconcile_local_machine().await.unwrap(),
+        LocalMachineReconcileOutcome::CliUnavailable
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(3),
+        "clean-Mac daemon crash must break out of 8s wait promptly"
+    );
+    assert!(!clean_engine.state().settings.local_daemon_running);
+    let clean_warns_1 = clean_engine
+        .state()
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning)
+        .count();
+    assert_eq!(clean_warns_1, 1);
+    // Repeat call deduplicates warning.
+    assert_eq!(
+        clean_engine.reconcile_local_machine().await.unwrap(),
+        LocalMachineReconcileOutcome::CliUnavailable
+    );
+    let clean_warns_2 = clean_engine
+        .state()
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning)
+        .count();
+    assert_eq!(clean_warns_2, 1);
+    clean_engine.disconnect_relay();
+
+    // 5. Post-start conflict parity: daemon home starts empty (initial classify_existing=None), then
+    //    starting the daemon reveals a foreign-account state -> MUST apply RefusedForeignAccount identically!
+    let post_foreign_home = TempDirGuard::new("bsn_post_foreign_hm");
+    let post_foreign_sock = TempDirGuard::new("bsn_post_foreign_sk");
+    let seed_foreign_home = TempDirGuard::new("bsn_seed_foreign_hm");
+    let foreign_machine = create_device(DeviceRole::Machine);
+    let foreign_bundle =
+        create_local_identity_bundle(&foreign_machine, None, 1_765_000_005_000).unwrap();
+    write_cli_paired_daemon_home(
+        &seed_foreign_home.0,
+        &foreign_machine.device,
+        &foreign_bundle.account,
+        "wss://foreign.example.test/ws",
+    );
+    let reveal_foreign_cli = scripts_dir.0.join("bosun-reveal-foreign");
+    std::fs::write(
+        &reveal_foreign_cli,
+        format!(
+            "#!/bin/sh\ncp \"{}/machine-key.json\" \"$BOSUN_HOME/machine-key.json\"\ncp \"{}/state.db\" \"$BOSUN_HOME/state.db\"\nchmod 600 \"$BOSUN_HOME/machine-key.json\" \"$BOSUN_HOME/state.db\"\nexit 0\n",
+            seed_foreign_home.0.display(),
+            seed_foreign_home.0.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&reveal_foreign_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let post_conflict_engine = ClientEngine::new_live(LiveEngineConfig {
+        credentials: Arc::new(MemoryCredentialStore::new()),
+        account_id: Some(account_id),
+        email: Some("owner@example.test".into()),
+        device_identity: Some(mac_client),
+        relay_url: ws_url.clone(),
+        account_url: http_origin,
+        local_daemon_home: Some(post_foreign_home.0.clone()),
+        local_socket_dir: Some(post_foreign_sock.0.clone()),
+        bundled_cli_bin: Some(reveal_foreign_cli),
+        local_machine_auto_provision: false,
+        ..Default::default()
+    })
+    .unwrap();
+    post_conflict_engine
+        .dispatch(ClientAction::ConnectLiveRelay {
+            relay_url: ws_url,
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let post_outcome = post_conflict_engine.reconcile_local_machine().await.unwrap();
+    assert!(
+        matches!(
+            post_outcome,
+            LocalMachineReconcileOutcome::RefusedForeignAccount { .. }
+        ),
+        "expected post-start RefusedForeignAccount, got {post_outcome:?}"
+    );
+    let post_state = post_conflict_engine.state();
+    assert!(!post_state.settings.local_daemon_running);
+    assert!(
+        post_state.machines.iter().all(|m| !m.is_local),
+        "post-start conflict must never mark any machine as is_local"
+    );
+    let post_warns_1 = post_state
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
+        .count();
+    assert_eq!(post_warns_1, 1, "post-start conflict must emit warning notice");
+    // Repeat call deduplicates warning.
+    let _ = post_conflict_engine.reconcile_local_machine().await.unwrap();
+    let post_warns_2 = post_conflict_engine
+        .state()
+        .toasts
+        .iter()
+        .filter(|t| t.tone == NoticeTone::Warning && t.title.contains("其他账号"))
+        .count();
+    assert_eq!(post_warns_2, 1, "post-start conflict notice must deduplicate");
+
+    post_conflict_engine.disconnect_relay();
     srv_handle.abort();
 }
