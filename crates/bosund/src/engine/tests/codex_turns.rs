@@ -379,3 +379,39 @@ async fn a_stop_while_codex_starts_keeps_the_message_from_running() {
     assert!(f.trace("turn/start").is_empty());
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn unset_fields_and_receipts_do_not_hide_what_a_tool_returned() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin
+          item completed '{"type":"mcpToolCall","id":"a","status":"failed","server":"docs","tool":"find","arguments":{},"result":null,"error":{"message":"boom"}}'
+          item completed '{"type":"mcpToolCall","id":"b","status":"completed","server":"bosun","tool":"task_status","arguments":{},"result":{"content":[{"type":"text","text":"{}"},{"type":"text","text":"bosun-result-receipt:aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}]},"error":null}'
+          item completed '{"type":"fileChange","id":"c","status":"completed","changes":[{"path":"a.txt","kind":{"type":"update","move_path":"b.txt"},"diff":"+x"}]}'
+          note thread/tokenUsage/updated '"tokenUsage":{"total":{"inputTokens":20,"cachedInputTokens":0,"outputTokens":4,"reasoningOutputTokens":0},"last":{"inputTokens":10,"cachedInputTokens":0,"outputTokens":2,"reasoningOutputTokens":0}}'
+          finish completed;;"#).await;
+    f.send("go").await;
+    let run = f.ended(1).await;
+    assert_eq!((&run.data["trigger"], &run.data["steerSemantics"]), (&json!("user"), &json!("same_turn")));
+    let tools: Vec<_> = f.of_kind("tool_call").into_iter().filter(|r| r.status != "running").collect();
+    assert_eq!((tools[0].status.as_str(), &tools[0].data["error"]["message"]), ("failed", &json!("boom")));
+    assert_eq!(tools[1].data["output"], json!({ "content": [{ "type": "text", "text": "{}" }] }));
+    let change = &f.of_kind("file_change").pop().unwrap().data["changes"][0];
+    assert_eq!((&change["kind"], &change["movePath"]), (&json!("update"), &json!("b.txt")));
+    let usage = f.of_kind("usage").pop().unwrap();
+    assert_eq!((&usage.data["input"], &usage.data["basis"]), (&json!(20), &json!("turn_delta")));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn thinking_in_the_middle_of_a_message_does_not_repeat_its_beginning() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin
+          note item/agentMessage/delta '"itemId":"m","delta":"Hi "'
+          note item/reasoning/summaryTextDelta '"itemId":"r","summaryIndex":0,"delta":"think"'
+          note item/agentMessage/delta '"itemId":"m","delta":"there"'
+          item completed '{"type":"agentMessage","id":"m","text":"Hi there"}'
+          finish completed;;"#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    let messages: Vec<_> = f.of_kind("assistant_message").into_iter().filter(|r| r.status == "completed").collect();
+    assert_eq!(messages.iter().map(|r| r.data["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Hi there"]);
+    f.daemon.shutdown().await;
+}

@@ -236,6 +236,10 @@ pub(super) struct UsageMeter {
 }
 
 impl UsageMeter {
+    pub(super) fn start_at_zero(&mut self) {
+        self.total = Some([0; 4]);
+    }
+
     pub(super) fn begin(&mut self) {
         self.baseline = self.total;
         self.usage = None;
@@ -368,5 +372,12 @@ mod tests {
         assert_eq!(card(&meter.finish("t2", "own").unwrap()).2["input"], 5);
         meter.begin();
         assert!(meter.finish("t3", "own").is_none());
+
+        // All of a new thread's total belongs to its first turn.
+        let mut meter = UsageMeter::default();
+        meter.start_at_zero();
+        meter.begin();
+        meter.observe(&json!({ "total": counts(20), "last": counts(10) }));
+        assert_eq!(card(&meter.finish("t1", "own").unwrap()).2["input"], 20);
     }
 }

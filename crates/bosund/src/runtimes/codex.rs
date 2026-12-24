@@ -268,6 +268,29 @@ fn sanitize_bosun_mcp_tool_input(raw: &Value) -> Value {
     sanitize_bosun_mcp_entry(raw)
 }
 
+/// Codex writes an unset field as `null`, which must not hide the field that is set.
+fn without_nulls(item: &Value) -> Value {
+    let mut item = item.clone();
+    if let Some(fields) = item.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    item
+}
+
+/// Codex names the kind of a change `{"type":"update","move_path":null}`. The record holds the name.
+fn codex_file_changes(item: &Value) -> Value {
+    let mut changes = item.get("changes").cloned().unwrap_or_else(|| json!([]));
+    for change in changes.as_array_mut().into_iter().flatten() {
+        let Some(kind) = change["kind"]["type"].as_str().map(str::to_owned) else { continue };
+        let moved = change["kind"]["move_path"].as_str().map(str::to_owned);
+        change["kind"] = json!(kind);
+        if let Some(moved) = moved {
+            change["movePath"] = json!(moved);
+        }
+    }
+    changes
+}
+
 fn is_codex_image_gen_extension(item: &Value) -> bool {
     let is_ext = matches!(
         item.get("type").and_then(Value::as_str),
@@ -289,6 +312,7 @@ fn codex_image_gen_prompt(item: &Value) -> Option<String> {
 }
 
 fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<TurnEvent> {
+    let item = &without_nulls(item);
     let call_id = codex_item_id(params, item)?;
     let item_type = item.get("type").and_then(Value::as_str)?;
     if matches!(item_type, "imageGeneration" | "imageGenerationCall")
@@ -337,7 +361,7 @@ fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<
             name: "fileChange".to_owned(),
             kind: "file_change".to_owned(),
             input: json!({
-                "changes": item.get("changes").cloned().unwrap_or_else(|| json!([])),
+                "changes": codex_file_changes(item),
             }),
         }),
         "mcpToolCall" | "dynamicToolCall" | "functionCallOutput" => {
@@ -404,6 +428,7 @@ fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<
 }
 
 fn parse_codex_item_completed_with_params(params: &Value, item: &Value) -> Option<TurnEvent> {
+    let item = &without_nulls(item);
     let call_id = codex_item_id(params, item)?;
     let item_type = item.get("type").and_then(Value::as_str)?;
     let status = item.get("status").and_then(Value::as_str);
@@ -517,7 +542,7 @@ fn parse_codex_item_completed_with_params(params: &Value, item: &Value) -> Optio
                 call_id,
                 name: "fileChange".to_owned(),
                 output: json!({
-                    "changes": item.get("changes").cloned().unwrap_or_else(|| json!([])),
+                    "changes": codex_file_changes(item),
                 }),
                 is_error,
                 diff,
@@ -1795,6 +1820,8 @@ struct CodexProcess {
     dispatches: Arc<AtomicU64>,
     /// The model picked for the next turn, for its usage record.
     turn_model: Arc<StdMutex<Option<String>>>,
+    /// The thread is being created here, so it has used nothing yet.
+    new_thread: Arc<AtomicBool>,
     /// The native error behind the last failed turn, for `send_turn` to classify.
     turn_error: Arc<StdMutex<Option<Value>>>,
     interrupt_requested: Arc<AtomicBool>,
@@ -1856,6 +1883,8 @@ impl CodexProcess {
         let reader_dispatches = Arc::clone(&dispatches);
         let turn_model = Arc::new(StdMutex::new(None::<String>));
         let reader_turn_model = Arc::clone(&turn_model);
+        let new_thread = Arc::new(AtomicBool::new(false));
+        let reader_new_thread = Arc::clone(&new_thread);
         let turn_error = Arc::new(StdMutex::new(None::<Value>));
         let reader_turn_error = Arc::clone(&turn_error);
         let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -1905,6 +1934,11 @@ impl CodexProcess {
                             (frame["result"]["thread"]["id"].as_str(), frame["result"]["model"].as_str())
                         {
                             usage.model = Some(model.to_owned());
+                        }
+                        if frame["result"]["thread"]["id"].is_string()
+                            && reader_new_thread.swap(false, Ordering::SeqCst)
+                        {
+                            usage.start_at_zero();
                         }
                         if let Some(turn) = frame["result"]["turn"]["id"].as_str() {
                             routing.started(Some(turn), reader_dispatches.load(Ordering::SeqCst));
@@ -2363,6 +2397,7 @@ impl CodexProcess {
             turn_gen,
             dispatches,
             turn_model,
+            new_thread,
             turn_error,
             interrupt_requested,
             task_mcp_registration,
@@ -2627,6 +2662,7 @@ impl RuntimeAdapter for CodexAdapter {
                 if !open_config.is_empty() {
                     params["config"] = Value::Object(open_config);
                 }
+                proc.new_thread.store(true, Ordering::SeqCst);
                 let res = match proc.request("thread/start", params).await {
                     Ok(res) => res,
                     Err(err) => {

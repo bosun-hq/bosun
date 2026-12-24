@@ -4513,6 +4513,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
             let has_thread_key = thread_meta.is_some();
             let run_id = gen_id("run");
             let run_started_at = Utc::now().timestamp_millis();
+            let run_trigger = match payload["delivery"].as_str() {
+                Some("queue" | "steer") => "queue",
+                _ => "user",
+            };
+            let steer_semantics = if runtime == RuntimeId::Codex { "same_turn" } else { "truncate_reply" };
 
             {
                 let mut threads = self.shared.threads.lock().unwrap();
@@ -4538,6 +4543,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         data: json!({
                             "runtime": runtime.as_str(),
                             "model": model,
+                            "trigger": run_trigger,
+                            "steerSemantics": steer_semantics,
                             "startedAt": run_started_at,
                         }),
                         native: None,
@@ -4761,6 +4768,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "error": message,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
                                     "startedAt": run_started_at,
                                     "endedAt": Utc::now().timestamp_millis(),
                                     "failure": failure,
@@ -4840,6 +4849,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
             };
             let turn_account = stream_turn_account.clone();
             let forwarder = tokio::spawn(async move {
+                // Codex ends each message itself, with its whole text. Closing one early because other
+                // work came in between would leave its beginning on screen as a second message.
+                let names_messages = runtime == RuntimeId::Codex;
                 let mut active_assistant: Option<ActiveAssistantSegment> = None;
                 let mut emitted_any_assistant = false;
                 let mut last_assistant_text = String::new();
@@ -4964,7 +4976,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             item_id: native_id,
                             started_at_ms,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -4990,7 +5002,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         }
                         ref reasoning @ (TurnEvent::ReasoningDelta { ref text }
                         | TurnEvent::ReasoningItemDelta { ref text, .. }) => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5124,7 +5136,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             );
                         }
                         TurnEvent::ToolCall { name, input } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5166,7 +5178,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             kind,
                             input,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5327,11 +5339,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         TurnEvent::ToolCallCompleted {
                             call_id,
                             name,
-                            output,
+                            mut output,
                             is_error,
                             diff,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5354,6 +5366,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     &stream_run,
                                     &output,
                                 );
+                                without_task_status_receipt(&mut output);
                             }
                             if !has_thread_key {
                                 continue;
@@ -5822,7 +5835,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             summary,
                             detail,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -6082,7 +6095,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             bind,
                             questions,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -6412,11 +6425,14 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     res_attempt,
                 );
             }
+            let header = (is_child_thread && result_delivery.is_none())
+                .then(|| crate::runtime_handoff::provenance_header(
+                    payload["from"].as_str(), parent_thread.as_deref(), item.via == QueueVia::Agent,
+                ))
+                .flatten();
             let turn_request = |context: Option<&String>| TurnRequest {
-                prompt: match context {
-                    Some(prefix) => format!("{prefix}\n{prompt}"),
-                    None => prompt.clone(),
-                },
+                prompt: [context, header.as_ref(), Some(&prompt)]
+                    .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 model: model.clone(),
             };
             // A stop during a cold start found no turn to interrupt.
@@ -6544,6 +6560,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "interrupted": turn.interrupted,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
                                     "startedAt": run_started_at,
                                     "endedAt": Utc::now().timestamp_millis(),
                                 }),
@@ -6676,6 +6694,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "error": failure.message,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
                                     "startedAt": run_started_at,
                                     "endedAt": Utc::now().timestamp_millis(),
                                     "failure": failure,
@@ -9172,6 +9192,14 @@ fn extract_receipt_tokens_from_value(val: &Value, out: &mut Vec<String>) {
             }
         }
         _ => {}
+    }
+}
+
+/// The receipt is between the runtime and Bosun, so the visible tool result leaves it out.
+fn without_task_status_receipt(output: &mut Value) {
+    let blocks = if output.is_array() { Some(output) } else { output.get_mut("content") };
+    if let Some(blocks) = blocks.and_then(Value::as_array_mut) {
+        blocks.retain(|b| !b["text"].as_str().is_some_and(|t| t.starts_with("bosun-result-receipt:")));
     }
 }
 
@@ -22675,7 +22703,7 @@ done
                     prompt: req.prompt.clone(),
                     mode: recorded_mode,
                 });
-                if req.prompt.starts_with(HANG_UNTIL_SHUTDOWN)
+                if req.prompt.contains(HANG_UNTIL_SHUTDOWN)
                     && self.turns.lock().unwrap().iter().filter(|t| t.prompt == req.prompt).count() == 1
                 {
                     while self.is_alive().await {
@@ -23770,7 +23798,7 @@ done
             [
                 "[result of tsk_done]\nDONE-WHILE-AWAY",
                 "[result of tsk_lost] (failed)\nBosun restarted before the subtask started.",
-                "[result of tsk_running]\nWAKE_CONT_DONE:HANG_ONCE",
+                &format!("[result of tsk_running]\nWAKE_CONT_DONE:[from the parent agent in {parent}]\nHANG_ONCE"),
             ]
         );
         assert_eq!(latest_item(&daemon, &parent, "itm_tsk_lost").unwrap().status, "failed");

@@ -314,6 +314,15 @@ pub(crate) fn excerpt(records: &[RecordBody], source: &str, target: &str, scratc
     format!("{prefix}{}{CLOSE}", selected.join(","))
 }
 
+/// Tells a subtask's runtime who wrote a message (docs/protocol.md §8.3).
+pub(crate) fn provenance_header(from: Option<&str>, parent: Option<&str>, by_agent: bool) -> Option<String> {
+    if by_agent {
+        Some(format!("[from the parent agent in {}]", from.or(parent)?))
+    } else {
+        Some(format!("[from the user via {}]", from?))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -537,5 +546,12 @@ mod tests {
         records.push(item("3", "assistant_message", json!({"text":"最近回复"})));
         let out = excerpt(&records, "codex", "agy", false);
         assert_eq!(lines(&out), ["User: 最近消息", "Assistant: 最近回复"]);
+    }
+
+    #[test]
+    fn a_subtask_is_told_who_wrote_to_it() {
+        assert_eq!(provenance_header(None, Some("thr_p"), true).unwrap(), "[from the parent agent in thr_p]");
+        assert_eq!(provenance_header(Some("dev_a"), Some("thr_p"), false).unwrap(), "[from the user via dev_a]");
+        assert_eq!(provenance_header(None, Some("thr_p"), false), None);
     }
 }
