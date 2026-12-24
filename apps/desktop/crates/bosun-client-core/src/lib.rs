@@ -9,18 +9,21 @@ pub mod demo;
 pub mod editor;
 pub mod engine;
 pub mod formatting;
+pub mod live_records;
 pub mod local_store;
 pub mod pairing;
 pub mod power;
 pub mod private_ws;
 pub mod relay;
+mod secret_answer;
 pub mod state;
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, PasskeyInfo, default_service_endpoints,
-    normalize_service_endpoints, resolve_default_service_endpoints,
+    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
+    OAuthProvider, PasskeyInfo, default_service_endpoints, normalize_service_endpoints,
+    oauth_state_from_poll_secret, resolve_default_service_endpoints,
 };
 pub use artifact_host::{
     ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
@@ -72,7 +75,7 @@ pub use state::{
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
-    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
+    RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
     ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
     WakeJobView, WakeRunView, visible_runtimes,

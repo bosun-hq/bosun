@@ -272,6 +272,20 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
     expect(screen.getByTestId("artifact-preview-error")).toHaveTextContent("完整性校验失败");
     fireEvent.click(screen.getByTestId("artifact-preview-retry"));
     expect(retrySpy).toHaveBeenCalledTimes(1);
+
+    // Opening in the system browser verifies the content first: a refusal is shown, not swallowed.
+    const openSpy = vi.fn().mockRejectedValueOnce(new Error("产物内容完整性校验失败，已阻止显示")).mockResolvedValue(undefined);
+    rerender(<ArtifactPreviewPane item={baseArt} onOpenExternal={openSpy} onClose={() => {}} />);
+    expect(screen.queryByTestId("artifact-external-error")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("artifact-pane-external"));
+    await waitFor(() => {
+      expect(screen.getByTestId("artifact-external-error")).toHaveTextContent("完整性校验失败");
+    });
+    fireEvent.click(screen.getByTestId("artifact-pane-external"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("artifact-external-error")).not.toBeInTheDocument();
+    });
+    expect(openSpy).toHaveBeenCalledTimes(2);
     unmount();
 
     // 2. Account isolation: switching source with different `accountId` clears open right-pane artifact tabs

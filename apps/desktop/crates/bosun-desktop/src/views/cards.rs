@@ -206,6 +206,8 @@ impl BosunApp {
                 entry,
                 byte_len,
                 preview_url,
+                version,
+                deleted,
                 ..
             } => self.render_artifact_card(
                 thread_id,
@@ -215,6 +217,8 @@ impl BosunApp {
                 entry.as_deref(),
                 *byte_len,
                 preview_url.as_deref(),
+                *version,
+                *deleted,
                 theme,
                 cx,
             ),
@@ -1370,6 +1374,8 @@ impl BosunApp {
         let is_pending = status == SecretRequestStatus::Pending;
         let tid = thread_id.to_owned();
         let req = request_id.to_owned();
+        let tid_decline = thread_id.to_owned();
+        let req_decline = request_id.to_owned();
 
         let badge = match status {
             SecretRequestStatus::Pending => {
@@ -1380,6 +1386,9 @@ impl BosunApp {
             }
             SecretRequestStatus::Cancelled => {
                 status_badge("已取消", theme.fill, theme.hairline, theme.description)
+            }
+            SecretRequestStatus::Deleted => {
+                status_badge("已删除", theme.fill, theme.hairline, theme.description)
             }
         };
 
@@ -1437,7 +1446,7 @@ impl BosunApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(theme.description)
-                            .child("默认采用 use 一次性投递：仅注入当前目标机器进程环境变量，提交后立即从客户端内存清零，不写入本地缓存与日志。"),
+                            .child("密钥加密后只发送给目标机器，并按该请求提供的最小暴露方式投递（use 优先，其次运行时登录，最后文件）；本客户端不保存明文，也不写入本地缓存与日志。"),
                     )
                     .when(is_pending, |el| {
                         el.child(
@@ -1451,6 +1460,19 @@ impl BosunApp {
                                         .flex_1()
                                         .child(Input::new(&self.secret_input).mask_toggle()),
                                 )
+                                .child(secondary_button(
+                                    ElementId::Name(format!("secret-decline-{request_id}").into()),
+                                    "拒绝",
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.decline_secret_for_request(
+                                            tid_decline.clone(),
+                                            req_decline.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
                                 .child(primary_button(
                                     ElementId::Name(format!("secret-submit-{request_id}").into()),
                                     "加密提交",
@@ -1691,6 +1713,8 @@ impl BosunApp {
         entry: Option<&str>,
         byte_len: u64,
         preview_url: Option<&str>,
+        version: u64,
+        deleted: bool,
         theme: &BosunTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1698,6 +1722,7 @@ impl BosunApp {
             ArtifactKind::Html => "HTML",
             ArtifactKind::Site => "Site",
             ArtifactKind::Markdown => "Markdown",
+            ArtifactKind::Text => "Text",
             ArtifactKind::Json => "JSON",
             ArtifactKind::Image => "Image",
             ArtifactKind::Pdf => "PDF",
@@ -1756,7 +1781,11 @@ impl BosunApp {
                                 )
                             })
                             .child("·")
-                            .child("v1 · 127.0.0.1 沙盒预览"),
+                            .child(if deleted {
+                                format!("v{version} · 已删除")
+                            } else {
+                                format!("v{version} · 127.0.0.1 沙盒预览")
+                            }),
                     )
                     .when_some(preview_url, |el, url| {
                         el.child(
@@ -1769,21 +1798,23 @@ impl BosunApp {
                         )
                     }),
             )
-            .child(
-                primary_button(
-                    ElementId::Name(format!("artifact-open-{artifact_id}").into()),
-                    "在浏览器中打开",
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
-                    }),
+            .when(!deleted, |el| {
+                el.child(
+                    primary_button(
+                        ElementId::Name(format!("artifact-open-{artifact_id}").into()),
+                        "在浏览器中打开",
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
+                        }),
+                    )
+                    .child(lucide_icon(
+                        IconName::ExternalLink,
+                        px(13.),
+                        theme.primary_foreground,
+                    )),
                 )
-                .child(lucide_icon(
-                    IconName::ExternalLink,
-                    px(13.),
-                    theme.primary_foreground,
-                )),
-            )
+            })
             .into_any_element()
     }
 

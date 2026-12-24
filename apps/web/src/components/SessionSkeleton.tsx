@@ -38,30 +38,30 @@ export function SessionCheckSkeleton({
       <div
         className="bosun-boot-skeleton bosun-boot-skeleton--auth"
         data-testid="auth-checking"
-        data-layout="workflow-left"
+        data-layout="poster-left"
         aria-busy="true"
       >
-        <div className="bosun-boot-skeleton__auth-shell">
-          <header className="bosun-boot-skeleton__auth-header" aria-hidden="true">
-            <div className="bosun-signin__wordmark">
-              <BosunMark size={26} />
-              <span>Bosun</span>
+        <div className="bosun-signin__shell">
+          <aside className="bosun-poster" data-testid="auth-checking-workflow" aria-hidden="true">
+            <div className="bosun-poster__top">
+              <div className="bosun-poster__wordmark">
+                <BosunMark size={22} />
+                <span>Bosun</span>
+              </div>
             </div>
-            <div className="bosun-skeleton bosun-sk-avatar" />
-          </header>
+          </aside>
 
-          <main className="bosun-boot-skeleton__auth-main">
-            <div className="bosun-boot-skeleton__auth-panel">
+          <div className="bosun-signin__pane">
+            <header className="bosun-signin__header" aria-hidden="true" />
+            <main className="bosun-signin__main">
               <div className="bosun-boot-skeleton__auth-col">
                 <div className="bosun-boot-skeleton__auth-heading" aria-hidden="true">
-                  <div className="bosun-skeleton bosun-sk-h6 bosun-sk-w32" />
+                  <div className="bosun-skeleton bosun-sk-h7 bosun-sk-w32" />
                   <div className="bosun-skeleton bosun-sk-h35 bosun-sk-w80" />
-                  <div className="bosun-skeleton bosun-sk-h35 bosun-sk-w48" />
                 </div>
                 <div className="bosun-boot-skeleton__auth-form" aria-hidden="true">
                   <div className="bosun-skeleton bosun-sk-h3 bosun-sk-w16" />
-                  <div className="bosun-skeleton bosun-sk-h10 bosun-sk-wfull bosun-sk-field" />
-                  <div className="bosun-skeleton bosun-sk-h10 bosun-sk-wfull bosun-sk-pill" />
+                  <div className="bosun-skeleton bosun-sk-h12 bosun-sk-wfull" />
                 </div>
                 {slowPhase !== "initial" && (
                   <div
@@ -88,29 +88,8 @@ export function SessionCheckSkeleton({
                   </div>
                 )}
               </div>
-            </div>
-
-            <aside
-              className="bosun-boot-skeleton__auth-visual"
-              data-testid="auth-checking-workflow"
-              aria-hidden="true"
-            >
-              <div className="bosun-boot-skeleton__wf-diagram">
-                <div className="bosun-skeleton bosun-boot-skeleton__wf-node" />
-                <div className="bosun-boot-skeleton__wf-cards">
-                  <div className="bosun-skeleton bosun-boot-skeleton__wf-card" />
-                  <div className="bosun-skeleton bosun-boot-skeleton__wf-card" />
-                  <div className="bosun-skeleton bosun-boot-skeleton__wf-card" />
-                </div>
-                <div className="bosun-boot-skeleton__wf-tail">
-                  <div className="bosun-skeleton bosun-boot-skeleton__wf-node" />
-                  <div className="bosun-skeleton bosun-boot-skeleton__wf-node" />
-                </div>
-              </div>
-            </aside>
-          </main>
-
-          <div className="bosun-boot-skeleton__auth-bottom" aria-hidden="true" />
+            </main>
+          </div>
         </div>
         <span className="sr-only" role="status">
           正在检查登录状态

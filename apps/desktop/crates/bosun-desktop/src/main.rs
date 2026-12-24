@@ -65,7 +65,8 @@ fn main() {
         match DesktopWebHost::start(&bridge, dist_dir) {
             Ok(host) => {
                 if config.print_web_url {
-                    println!("BOSUN_DESKTOP_WEB_URL={}", host.base_url());
+                    // A single-use link: the bare origin serves no bridge without it.
+                    println!("BOSUN_DESKTOP_WEB_URL={}", host.mint_bootstrap_url());
                 }
                 Some(host)
             }
@@ -81,7 +82,8 @@ fn main() {
         match DesktopWebHost::start(&bridge, dist_dir) {
             Ok(host) => {
                 if config.print_web_url {
-                    println!("BOSUN_DESKTOP_WEB_URL={}", host.base_url());
+                    // A single-use link: the bare origin serves no bridge without it.
+                    println!("BOSUN_DESKTOP_WEB_URL={}", host.mint_bootstrap_url());
                 }
                 Some(host)
             }

@@ -1,17 +1,22 @@
 //! End-to-end Rust desktop direct login, interrupted first-device resume, ghost-device cleanup,
-//! and strict sign-out verification against an isolated in-process loopback account + relay server.
+//! strict sign-out verification, and browser OAuth (GitHub / Google) sign-in against an isolated
+//! in-process loopback account + relay server.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use bosun_client_core::bosun_crypto::{b64u, ed25519_verify, from_b64u_fixed, random_bytes};
+use bosun_client_core::bosun_crypto::{
+    b64u, ed25519_verify, from_b64u_fixed, random_bytes, sha256,
+};
 use bosun_client_core::bosun_protocol::{
     DeviceList, DeviceRole, RelayAuthChallenge, RelayAuthMode, build_add_entry, create_device,
     device_from_secrets, join_request, parse_grant, relay_auth_digest,
 };
 use bosun_client_core::{
-    ActionOutcome, AuthState, ClientAction, ClientEngine, CredentialError, CredentialKey,
-    CredentialStore, EngineError, LiveEngineConfig, MemoryCredentialStore, load_recovery_sync,
+    ActionOutcome, ArtifactHostError, AuthState, ClientAction, ClientEngine, CredentialError,
+    CredentialKey, CredentialStore, EngineError, LiveEngineConfig, MemoryCredentialStore,
+    NATIVE_OAUTH_TTL_MS, OAuthProvider, load_recovery_sync, oauth_state_from_poll_secret,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -27,6 +32,44 @@ struct MockServerState {
     grants: Vec<Value>,
     post_accounts_calls: usize,
     drop_ws_once: bool,
+    /// Body of `GET /v0/auth/providers`; `None` answers 404.
+    auth_providers: Option<Value>,
+    /// Finished browser authorizations keyed by OAuth `state`; the first poll that finds one consumes it.
+    oauth_results: HashMap<String, MockOAuthResult>,
+    /// Every `POST /v0/auth/oauth/poll` the server accepted for processing.
+    oauth_polls: Vec<MockOAuthPoll>,
+    /// Polls turned away with 403 because their `Origin` was missing or not the service origin.
+    oauth_forbidden_polls: usize,
+    /// Answers the next poll with this status line instead of looking the state up.
+    oauth_poll_status_once: Option<&'static str>,
+    /// Holds every poll back this long before it is processed (lets tests act mid-request).
+    oauth_poll_delay_ms: u64,
+    /// `Cookie` headers presented to `GET /v0/accounts`.
+    account_lookup_cookies: Vec<String>,
+    sign_out_calls: usize,
+}
+
+enum MockOAuthResult {
+    Ok { user_id: &'static str, email: &'static str },
+    Error(&'static str),
+    Expired,
+}
+
+struct MockOAuthPoll {
+    poll_secret: String,
+    /// State the server derives from the secret, the way `oauthStateFromPollSecret` does.
+    state: String,
+}
+
+const MOCK_OAUTH_COOKIE: &str = "better-auth.session_token=mock_oauth_session_tok";
+
+/// Server-side derivation written out independently of the client helper:
+/// `b64url(sha256(utf8("bosun/oauth-state/v1") || raw32))`.
+fn mock_server_oauth_state(poll_secret: &str) -> Option<String> {
+    let raw = from_b64u_fixed::<32>(poll_secret).ok()?;
+    let mut input = b"bosun/oauth-state/v1".to_vec();
+    input.extend_from_slice(&raw);
+    Some(b64u(&sha256(&input)))
 }
 
 async fn start_mock_account_relay(
@@ -37,11 +80,13 @@ async fn start_mock_account_relay(
     let http_origin = format!("http://127.0.0.1:{}", addr.port());
     let ws_url = format!("ws://127.0.0.1:{}/ws", addr.port());
     let ws_url_for_task = ws_url.clone();
+    let http_origin_for_task = http_origin.clone();
 
     let handle = tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
             let state = state.clone();
             let ws_url = ws_url_for_task.clone();
+            let http_origin = http_origin_for_task.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 16 * 1024];
                 let mut n_total = 0usize;
@@ -68,6 +113,8 @@ async fn start_mock_account_relay(
                 let mut is_ws = false;
                 let mut ws_key = String::new();
                 let mut content_len = 0usize;
+                let mut origin_header: Option<String> = None;
+                let mut cookie_header: Option<String> = None;
                 for line in lines {
                     if let Some((k, v)) = line.split_once(':') {
                         let kl = k.trim().to_ascii_lowercase();
@@ -78,6 +125,10 @@ async fn start_mock_account_relay(
                             ws_key = vt.to_owned();
                         } else if kl == "content-length" {
                             content_len = vt.parse().unwrap_or(0);
+                        } else if kl == "origin" {
+                            origin_header = Some(vt.to_owned());
+                        } else if kl == "cookie" {
+                            cookie_header = Some(vt.to_owned());
                         }
                     }
                 }
@@ -127,8 +178,57 @@ async fn start_mock_account_relay(
                         "Set-Cookie: better-auth.session_token=mock_session_tok; Path=/; HttpOnly; SameSite=Lax\r\n",
                         json!({ "user": { "email": "mac-test@example.test" } }).to_string(),
                     ),
-                    ("POST", "/api/auth/sign-out") => ("200 OK", "", json!({ "success": true }).to_string()),
+                    ("POST", "/api/auth/sign-out") => {
+                        state.lock().unwrap().sign_out_calls += 1;
+                        ("200 OK", "", json!({ "success": true }).to_string())
+                    }
+                    ("GET", "/v0/auth/providers") => match state.lock().unwrap().auth_providers.clone() {
+                        Some(providers) => ("200 OK", "", providers.to_string()),
+                        None => ("404 Not Found", "", json!({ "error": "not_found" }).to_string()),
+                    },
+                    // Mirrors `handleNativeOAuthPoll`: allowlisted Origin first, then the entry stored
+                    // under the state derived from the secret, consumed on the first non-pending answer.
+                    ("POST", "/v0/auth/oauth/poll") => {
+                        let delay_ms = state.lock().unwrap().oauth_poll_delay_ms;
+                        if delay_ms > 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                        }
+                        let mut st = state.lock().unwrap();
+                        let poll_secret = serde_json::from_slice::<Value>(&body)
+                            .ok()
+                            .and_then(|v| v.get("pollSecret").and_then(Value::as_str).map(str::to_owned));
+                        let derived = poll_secret.as_deref().and_then(mock_server_oauth_state);
+                        if origin_header.as_deref() != Some(http_origin.as_str()) {
+                            st.oauth_forbidden_polls += 1;
+                            ("403 Forbidden", "", json!({ "error": "forbidden" }).to_string())
+                        } else if let (Some(poll_secret), Some(oauth_state)) = (poll_secret, derived) {
+                            st.oauth_polls.push(MockOAuthPoll { poll_secret, state: oauth_state.clone() });
+                            if let Some(status) = st.oauth_poll_status_once.take() {
+                                (status, "", json!({ "error": "throttled" }).to_string())
+                            } else {
+                                match st.oauth_results.remove(&oauth_state) {
+                                    None => ("202 Accepted", "", json!({ "status": "pending" }).to_string()),
+                                    Some(MockOAuthResult::Expired) => {
+                                        ("410 Gone", "", json!({ "error": "expired" }).to_string())
+                                    }
+                                    Some(MockOAuthResult::Error(code)) => {
+                                        ("400 Bad Request", "", json!({ "error": code }).to_string())
+                                    }
+                                    Some(MockOAuthResult::Ok { user_id, email }) => (
+                                        "200 OK",
+                                        "Set-Cookie: better-auth.session_token=mock_oauth_session_tok; Path=/; HttpOnly; SameSite=Lax\r\n",
+                                        json!({ "status": "ok", "user": { "id": user_id, "email": email } }).to_string(),
+                                    ),
+                                }
+                            }
+                        } else {
+                            ("400 Bad Request", "", json!({ "error": "invalid" }).to_string())
+                        }
+                    }
                     ("GET", "/v0/accounts") => {
+                        if let Some(cookie) = cookie_header.clone() {
+                            state.lock().unwrap().account_lookup_cookies.push(cookie);
+                        }
                         let acc = state.lock().unwrap().account_id.clone();
                         let payload = match acc {
                             Some(id) => json!({
@@ -687,6 +787,425 @@ async fn native_sign_in_fails_closed_before_bind_resumes_after_drop_and_cleans_g
         matches!(engine.state().auth_state, AuthState::SignedOut),
         "in-memory workspace must STILL tear down to SignedOut even if credential cleanup errors"
     );
+
+    engine.disconnect_relay();
+    server_handle.abort();
+}
+
+// ---------------------------------------------------------------------------
+// Browser OAuth (GitHub / Google) sign-in
+// ---------------------------------------------------------------------------
+
+fn oauth_error_code(err: &EngineError) -> &str {
+    match err {
+        EngineError::OAuthSignIn { code, .. } => code,
+        other => panic!("expected OAuthSignIn error, got {other:?}"),
+    }
+}
+
+fn oauth_test_engine(
+    http_origin: &str,
+    ws_url: &str,
+) -> (ClientEngine, Arc<Mutex<Vec<String>>>, tempfile::TempDir) {
+    let temp_dir = tempfile::tempdir().expect("temp data dir");
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(temp_dir.path().to_path_buf()),
+        credentials: Arc::new(MemoryCredentialStore::new()),
+        relay_url: ws_url.to_owned(),
+        account_url: http_origin.to_owned(),
+        ..LiveEngineConfig::default()
+    })
+    .expect("create live engine");
+    // Never launch a real browser from tests: record what would have been opened instead.
+    let opened = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = opened.clone();
+    engine.set_oauth_browser_opener(move |url| {
+        sink.lock().unwrap().push(url.to_owned());
+        Ok(())
+    });
+    (engine, opened, temp_dir)
+}
+
+async fn start_oauth(engine: &ClientEngine, http_origin: &str, provider: &str) -> ActionOutcome {
+    engine
+        .dispatch(ClientAction::StartOAuthSignIn {
+            service_url: http_origin.to_owned(),
+            provider: provider.to_owned(),
+        })
+        .await
+        .unwrap_or_else(|err| panic!("start {provider} OAuth sign-in: {err}"))
+}
+
+/// Splits a recorded start URL into `(provider, state)` after checking its origin and path.
+fn parse_start_url(url: &str, http_origin: &str) -> (String, String) {
+    let prefix = format!("{http_origin}/v0/auth/oauth/start?");
+    let query = url
+        .strip_prefix(&prefix)
+        .unwrap_or_else(|| panic!("start URL {url} must begin with {prefix}"));
+    let pairs: Vec<(&str, &str)> = query.split('&').filter_map(|kv| kv.split_once('=')).collect();
+    assert_eq!(pairs.len(), 2, "start URL carries exactly provider and state: {url}");
+    assert_eq!(pairs[0].0, "provider");
+    assert_eq!(pairs[1].0, "state");
+    (pairs[0].1.to_owned(), pairs[1].1.to_owned())
+}
+
+#[test]
+fn oauth_state_derivation_matches_the_account_service() {
+    // Vectors computed outside Rust with the server's formula
+    // (`b64u(sha256(utf8("bosun/oauth-state/v1") || raw))`, see `oauthStateFromPollSecret`):
+    //   bun -e 'const {createHash}=require("node:crypto"); const raw=Uint8Array.from({length:32},(_,i)=>i);
+    //     console.log(createHash("sha256").update("bosun/oauth-state/v1").update(raw).digest("base64url"))'
+    let sequential: [u8; 32] = std::array::from_fn(|i| i as u8);
+    assert_eq!(b64u(&sequential), "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8");
+    assert_eq!(
+        oauth_state_from_poll_secret(&sequential),
+        "2OigqpqOhDpmUkk1xWGzJz9ybNjLZV3jY-XzfAAeF6k"
+    );
+    let sevens = [7u8; 32];
+    assert_eq!(b64u(&sevens), "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc");
+    assert_eq!(
+        oauth_state_from_poll_secret(&sevens),
+        "dzt0FG0oxP61tIWKBxKGB5viAXdVXGYF-rrlkQBJYuc"
+    );
+    // The mock account server below derives the state the same independent way.
+    assert_eq!(
+        mock_server_oauth_state(&b64u(&sevens)).as_deref(),
+        Some("dzt0FG0oxP61tIWKBxKGB5viAXdVXGYF-rrlkQBJYuc")
+    );
+
+    assert_eq!(OAuthProvider::parse("github"), Some(OAuthProvider::Github));
+    assert_eq!(OAuthProvider::parse("google"), Some(OAuthProvider::Google));
+    for rejected in ["", "GitHub", " google", "gitlab", "apple", "github,google"] {
+        assert_eq!(OAuthProvider::parse(rejected), None, "{rejected:?} must be rejected");
+    }
+}
+
+#[tokio::test]
+async fn oauth_sign_in_polls_until_authorized_then_completes_like_email_sign_in() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true, "google": false, "passkey": true })),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+
+    // Provider discovery reflects the server.
+    let providers = engine
+        .dispatch(ClientAction::FetchAuthProviders { service_url: http_origin.clone() })
+        .await
+        .expect("auth providers never fail");
+    assert!(matches!(
+        providers,
+        ActionOutcome::AuthProviders { email: true, github: true, google: false }
+    ));
+
+    // Unknown providers are rejected before any network or browser activity.
+    for bad in ["gitlab", "GitHub", ""] {
+        let err = engine
+            .dispatch(ClientAction::StartOAuthSignIn {
+                service_url: http_origin.clone(),
+                provider: bad.into(),
+            })
+            .await
+            .expect_err("unsupported provider must be rejected");
+        assert_eq!(oauth_error_code(&err), "invalid_provider");
+    }
+    // A provider the server has not configured never opens the browser.
+    let err = engine
+        .dispatch(ClientAction::StartOAuthSignIn {
+            service_url: http_origin.clone(),
+            provider: "google".into(),
+        })
+        .await
+        .expect_err("google is disabled on this server");
+    assert_eq!(oauth_error_code(&err), "provider_unavailable");
+    assert!(err.to_string().contains("google sign-in is not enabled on this server"));
+    assert!(opened.lock().unwrap().is_empty(), "no browser launch for rejected starts");
+
+    // Start: browser opens on the start URL carrying only the derived state.
+    let before_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let started = start_oauth(&engine, &http_origin, "github").await;
+    let after_ms = chrono::Utc::now().timestamp_millis() as u64;
+    match started {
+        ActionOutcome::OAuthStarted { provider, expires_at_ms } => {
+            assert_eq!(provider, OAuthProvider::Github);
+            assert!(expires_at_ms >= before_ms + NATIVE_OAUTH_TTL_MS);
+            assert!(expires_at_ms <= after_ms + NATIVE_OAUTH_TTL_MS);
+        }
+        other => panic!("expected OAuthStarted, got {other:?}"),
+    }
+    let start_url = opened.lock().unwrap().last().cloned().expect("browser opened once");
+    assert_eq!(opened.lock().unwrap().len(), 1);
+    let (provider, oauth_state) = parse_start_url(&start_url, &http_origin);
+    assert_eq!(provider, "github");
+    assert_eq!(oauth_state.len(), 43, "state is an unpadded base64url SHA-256");
+
+    // Not authorized yet: one POST, answered 202.
+    let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("poll while pending");
+    assert!(matches!(outcome, ActionOutcome::OAuthPending));
+    {
+        let st = server_state.lock().unwrap();
+        assert_eq!(st.oauth_forbidden_polls, 0, "poll must carry the service origin as Origin");
+        assert_eq!(st.oauth_polls.len(), 1);
+        let poll = &st.oauth_polls[0];
+        assert_eq!(poll.state, oauth_state, "server derives the browser's state from the poll secret");
+        assert_ne!(poll.poll_secret, oauth_state);
+        assert!(!start_url.contains(&poll.poll_secret), "the poll secret never goes through the browser");
+    }
+
+    // Reopen launches the very same URL again.
+    let reopened = engine.dispatch(ClientAction::ReopenOAuthSignIn).await.expect("reopen");
+    assert!(matches!(reopened, ActionOutcome::Ok));
+    assert_eq!(*opened.lock().unwrap(), vec![start_url.clone(), start_url.clone()]);
+
+    // Throttling says nothing about the attempt: it stays alive and reads as pending.
+    server_state.lock().unwrap().oauth_poll_status_once = Some("429 Too Many Requests");
+    let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("throttled poll");
+    assert!(matches!(outcome, ActionOutcome::OAuthPending));
+
+    // The user finishes in the browser: the next poll gets the session and completes sign-in.
+    server_state.lock().unwrap().oauth_results.insert(
+        oauth_state.clone(),
+        MockOAuthResult::Ok { user_id: "user_oauth_1", email: "OAuth-User@example.test" },
+    );
+    let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("authorized poll signs in");
+    let bound_account_id = server_state.lock().unwrap().account_id.clone().expect("first device bound");
+    match outcome {
+        ActionOutcome::SignedIn { account_id, email } => {
+            assert_eq!(account_id, bound_account_id);
+            assert_eq!(email, "OAuth-User@example.test");
+        }
+        other => panic!("expected SignedIn, got {other:?}"),
+    }
+    match engine.state().auth_state {
+        AuthState::SignedIn { account_id, .. } => assert_eq!(account_id, bound_account_id),
+        other => panic!("expected SignedIn, got {other:?}"),
+    }
+    {
+        let st = server_state.lock().unwrap();
+        assert_eq!(st.post_accounts_calls, 1, "fresh account binds its first device exactly once");
+        assert_eq!(st.oauth_polls.len(), 3);
+        assert!(st.oauth_polls.iter().all(|p| p.state == oauth_state));
+        assert_eq!(
+            st.account_lookup_cookies,
+            vec![MOCK_OAUTH_COOKIE.to_owned()],
+            "the cookie issued by the poll authenticates the account lookup"
+        );
+        assert_eq!(st.sign_out_calls, 1, "the HTTP session is released after device sign-in, as for email");
+    }
+
+    // The attempt is spent.
+    let err = engine
+        .dispatch(ClientAction::PollOAuthSignIn)
+        .await
+        .expect_err("no attempt left after sign-in");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+
+    engine.disconnect_relay();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn oauth_sign_in_expiry_cancellation_replacement_and_server_failures() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true, "google": true, "passkey": true })),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+    let poll_count = || server_state.lock().unwrap().oauth_polls.len();
+
+    // Nothing pending: poll and reopen fail, cancel is a no-op.
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("nothing to poll");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+    let err = engine.dispatch(ClientAction::ReopenOAuthSignIn).await.expect_err("nothing to reopen");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+    assert!(matches!(
+        engine.dispatch(ClientAction::CancelOAuthSignIn).await.expect("idempotent cancel"),
+        ActionOutcome::Ok
+    ));
+
+    // Cancel drops the attempt; a result arriving later is never picked up.
+    start_oauth(&engine, &http_origin, "github").await;
+    let (_, cancelled_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    for _ in 0..2 {
+        assert!(matches!(
+            engine.dispatch(ClientAction::CancelOAuthSignIn).await.expect("cancel"),
+            ActionOutcome::Ok
+        ));
+    }
+    server_state.lock().unwrap().oauth_results.insert(
+        cancelled_state.clone(),
+        MockOAuthResult::Ok { user_id: "user_oauth_2", email: "late@example.test" },
+    );
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("cancelled attempt");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+    assert_eq!(poll_count(), 0, "a cancelled attempt is never polled");
+
+    // Expiry: the attempt is dropped locally without asking the server.
+    start_oauth(&engine, &http_origin, "google").await;
+    engine.expire_pending_oauth_sign_in_for_tests();
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("expired attempt");
+    assert_eq!(oauth_error_code(&err), "expired");
+    assert!(err.to_string().contains("login request expired"), "{err}");
+    assert_eq!(poll_count(), 0);
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("expired attempt was cleared");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+
+    start_oauth(&engine, &http_origin, "google").await;
+    engine.expire_pending_oauth_sign_in_for_tests();
+    let opened_before = opened.lock().unwrap().len();
+    let err = engine.dispatch(ClientAction::ReopenOAuthSignIn).await.expect_err("expired attempt cannot reopen");
+    assert_eq!(oauth_error_code(&err), "expired");
+    assert_eq!(opened.lock().unwrap().len(), opened_before, "no browser launch for an expired attempt");
+
+    // A second start replaces the first: only the new secret is ever polled.
+    start_oauth(&engine, &http_origin, "github").await;
+    let (first_provider, first_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    let started = start_oauth(&engine, &http_origin, "google").await;
+    assert!(matches!(
+        started,
+        ActionOutcome::OAuthStarted { provider: OAuthProvider::Google, .. }
+    ));
+    let (second_provider, second_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    assert_eq!((first_provider.as_str(), second_provider.as_str()), ("github", "google"));
+    assert_ne!(first_state, second_state, "every attempt has a fresh secret");
+    server_state.lock().unwrap().oauth_results.insert(
+        first_state.clone(),
+        MockOAuthResult::Ok { user_id: "user_oauth_3", email: "superseded@example.test" },
+    );
+    assert!(matches!(
+        engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("poll replacement attempt"),
+        ActionOutcome::OAuthPending
+    ));
+    assert_eq!(server_state.lock().unwrap().oauth_polls.last().unwrap().state, second_state);
+
+    // Final server answers keep their code visible and end the attempt.
+    server_state
+        .lock()
+        .unwrap()
+        .oauth_results
+        .insert(second_state.clone(), MockOAuthResult::Error("oauth_failed"));
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("authorization failed");
+    assert_eq!(oauth_error_code(&err), "oauth_failed");
+    assert!(err.to_string().contains("oauth_failed"), "{err}");
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("failed attempt was cleared");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+
+    for (result, expected_code) in [
+        (MockOAuthResult::Error("account_disabled"), "account_disabled"),
+        (MockOAuthResult::Expired, "expired"),
+        (MockOAuthResult::Error("some_new_code"), "some_new_code"),
+    ] {
+        start_oauth(&engine, &http_origin, "github").await;
+        let (_, oauth_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+        server_state.lock().unwrap().oauth_results.insert(oauth_state, result);
+        let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("server rejected sign-in");
+        assert_eq!(oauth_error_code(&err), expected_code);
+        assert!(err.to_string().contains(expected_code), "{err}");
+        let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("attempt was cleared");
+        assert_eq!(oauth_error_code(&err), "no_pending");
+    }
+
+    // A browser that cannot be launched leaves no attempt behind.
+    engine.set_oauth_browser_opener(|_| Err(ArtifactHostError::BrowserLaunchFailed("no display".into())));
+    let err = engine
+        .dispatch(ClientAction::StartOAuthSignIn {
+            service_url: http_origin.clone(),
+            provider: "github".into(),
+        })
+        .await
+        .expect_err("browser launch failure surfaces");
+    assert!(matches!(err, EngineError::ArtifactHost(ArtifactHostError::BrowserLaunchFailed(_))));
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("failed start left nothing pending");
+    assert_eq!(oauth_error_code(&err), "no_pending");
+
+    // Provider discovery: a server without the route blocks OAuth starts and reads as email-only.
+    server_state.lock().unwrap().auth_providers = None;
+    let opened_before = opened.lock().unwrap().len();
+    let err = engine
+        .dispatch(ClientAction::StartOAuthSignIn {
+            service_url: http_origin.clone(),
+            provider: "github".into(),
+        })
+        .await
+        .expect_err("providers lookup failed");
+    assert!(matches!(err, EngineError::AccountHttp(_)), "{err:?}");
+    assert_eq!(opened.lock().unwrap().len(), opened_before);
+    for service_url in [http_origin.as_str(), "http://127.0.0.1:1", "not a url"] {
+        let providers = engine
+            .dispatch(ClientAction::FetchAuthProviders { service_url: service_url.into() })
+            .await
+            .expect("auth providers never fail");
+        assert!(
+            matches!(providers, ActionOutcome::AuthProviders { email: true, github: false, google: false }),
+            "{service_url}: {providers:?}"
+        );
+    }
+
+    {
+        let st = server_state.lock().unwrap();
+        assert_eq!(st.oauth_forbidden_polls, 0);
+        assert_eq!(st.post_accounts_calls, 0, "no failed or abandoned attempt ever touched the account");
+        assert!(st.account_lookup_cookies.is_empty());
+    }
+    assert!(!matches!(engine.state().auth_state, AuthState::SignedIn { .. }));
+
+    engine.disconnect_relay();
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn oauth_poll_is_single_flight_and_a_cancel_mid_request_never_signs_in() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true, "google": true })),
+        oauth_poll_delay_ms: 400,
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+
+    // While one poll is on the wire, a second one answers "pending" without a second request.
+    start_oauth(&engine, &http_origin, "github").await;
+    let slow_poll = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.dispatch(ClientAction::PollOAuthSignIn).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(matches!(
+        engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("overlapping poll"),
+        ActionOutcome::OAuthPending
+    ));
+    assert!(matches!(
+        slow_poll.await.expect("join").expect("first poll"),
+        ActionOutcome::OAuthPending
+    ));
+    assert_eq!(server_state.lock().unwrap().oauth_polls.len(), 1);
+
+    // Cancelled while the server is answering "ok": the issued session is revoked, nobody is signed in.
+    let (_, oauth_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    server_state.lock().unwrap().oauth_results.insert(
+        oauth_state,
+        MockOAuthResult::Ok { user_id: "user_oauth_4", email: "cancelled@example.test" },
+    );
+    let slow_poll = tokio::spawn({
+        let engine = engine.clone();
+        async move { engine.dispatch(ClientAction::PollOAuthSignIn).await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    engine.dispatch(ClientAction::CancelOAuthSignIn).await.expect("cancel mid-request");
+    let err = slow_poll.await.expect("join").expect_err("cancelled attempt must not sign in");
+    assert_eq!(oauth_error_code(&err), "cancelled");
+    {
+        let st = server_state.lock().unwrap();
+        assert_eq!(st.oauth_polls.len(), 2);
+        assert_eq!(st.sign_out_calls, 1, "the session handed to a cancelled attempt is revoked");
+        assert_eq!(st.post_accounts_calls, 0);
+        assert!(st.account_lookup_cookies.is_empty());
+    }
+    assert!(!matches!(engine.state().auth_state, AuthState::SignedIn { .. }));
+    let err = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect_err("nothing pending");
+    assert_eq!(oauth_error_code(&err), "no_pending");
 
     engine.disconnect_relay();
     server_handle.abort();

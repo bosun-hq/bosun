@@ -243,6 +243,39 @@ pub enum SecretRequestStatus {
     Pending,
     Submitted,
     Cancelled,
+    /// The stored secret was deleted on the machine after it had been provided.
+    Deleted,
+}
+
+/// How a provided secret is handed to the runtime on the target machine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretDelivery {
+    /// Kept in the daemon's protected memory and attached to requests for the declared consumer.
+    Use,
+    /// Piped once into the runtime's own login command.
+    RuntimeLogin,
+    /// Written to an owner-only file on the machine for the agent to read.
+    File,
+}
+
+impl SecretDelivery {
+    pub fn as_wire(self) -> &'static str {
+        match self {
+            Self::Use => "use",
+            Self::RuntimeLogin => "runtime_login",
+            Self::File => "file",
+        }
+    }
+
+    pub fn from_wire(raw: &str) -> Option<Self> {
+        match raw {
+            "use" => Some(Self::Use),
+            "runtime_login" => Some(Self::RuntimeLogin),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -325,6 +358,10 @@ pub struct FileChangeEntryView {
     pub diff: String,
     pub additions: u32,
     pub deletions: u32,
+}
+
+fn default_artifact_version() -> u64 {
+    1
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -439,6 +476,21 @@ pub enum TimelineItemView {
         env_name: String,
         description: String,
         status: SecretRequestStatus,
+        /// Page where the user can create the requested credential, when the agent named one.
+        #[serde(default)]
+        url: Option<String>,
+        /// Host the secret may be attached to (`use` delivery is offered only when set).
+        #[serde(default)]
+        consumer_host: Option<String>,
+        /// Runtime whose login command may receive it (`runtime_login` is offered only when set).
+        #[serde(default)]
+        login_runtime: Option<String>,
+        /// How long the machine keeps a provided secret before deleting it.
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+        /// Delivery the machine recorded once the secret was provided.
+        #[serde(default)]
+        delivered_mode: Option<SecretDelivery>,
         ts_ms: i64,
     },
     SubtaskCard {
@@ -465,6 +517,11 @@ pub enum TimelineItemView {
         entry: Option<String>,
         byte_len: u64,
         preview_url: Option<String>,
+        #[serde(default = "default_artifact_version")]
+        version: u64,
+        /// The artifact was deleted; only its title and kind remain.
+        #[serde(default)]
+        deleted: bool,
         ts_ms: i64,
     },
     Notice {

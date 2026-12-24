@@ -386,23 +386,34 @@ impl BosunApp {
         let keep_awake_active = state.settings.keep_awake_when_running;
         let settings_runtime_machine_id = selected_machine_id.clone();
 
-        let custom_usage_sources = vec![CustomUsageSource {
-            id: "src_demo_relay".into(),
-            host: "api.anthropic-relay.local".into(),
-            runtime: RuntimeId::Claude,
-            kind_label: "中转站".into(),
-            summary: "余额 $42.80 · 2 分钟前刷新".into(),
-            balance_usd: Some(42.80),
-            last_refreshed: "2 分钟前".into(),
-            error: None,
-        }];
+        // Sample rows exist only for the interactive demo: these two settings lists are local
+        // UI state that is not backed by the engine yet, so a real (live) session must never
+        // show a fabricated usage source balance or MCP policies that nothing enforces.
+        let custom_usage_sources = if config.demo {
+            vec![CustomUsageSource {
+                id: "src_demo_relay".into(),
+                host: "api.anthropic-relay.local".into(),
+                runtime: RuntimeId::Claude,
+                kind_label: "中转站".into(),
+                summary: "余额 $42.80 · 2 分钟前刷新".into(),
+                balance_usd: Some(42.80),
+                last_refreshed: "2 分钟前".into(),
+                error: None,
+            }]
+        } else {
+            Vec::new()
+        };
 
-        let mcp_policies = vec![
-            ("filesystem", "read_file", 0),
-            ("filesystem", "write_file", 1),
-            ("github", "create_pull_request", 1),
-            ("postgres", "execute_ddl", 2),
-        ];
+        let mcp_policies = if config.demo {
+            vec![
+                ("filesystem", "read_file", 0),
+                ("filesystem", "write_file", 1),
+                ("github", "create_pull_request", 1),
+                ("postgres", "execute_ddl", 2),
+            ]
+        } else {
+            Vec::new()
+        };
 
         #[cfg(target_os = "macos")]
         let (web_view, ui_shell_mode) = {
@@ -410,7 +421,7 @@ impl BosunApp {
                 eprintln!("Bosun Desktop requires the local Web UI host on macOS.");
                 std::process::exit(1);
             };
-            match attach_desktop_webview(window, &host.base_url(), SHARED_WEB_TOP_INSET_PX) {
+            match attach_desktop_webview(window, &host.mint_bootstrap_url(), SHARED_WEB_TOP_INSET_PX) {
                 Ok(wv) => (Some(wv), UiShellMode::Web),
                 Err(err) => {
                     eprintln!("Bosun Desktop failed to attach native macOS WKWebView: {err}");
@@ -428,7 +439,7 @@ impl BosunApp {
             });
             if requested_mode == UiShellMode::Web {
                 if let Some(host) = &web_host {
-                    match attach_desktop_webview(window, &host.base_url(), SHARED_WEB_TOP_INSET_PX)
+                    match attach_desktop_webview(window, &host.mint_bootstrap_url(), SHARED_WEB_TOP_INSET_PX)
                     {
                         Ok(wv) => (Some(wv), UiShellMode::Web),
                         Err(err) => {
@@ -574,17 +585,24 @@ impl BosunApp {
         }
         let fallback = self.current_draft_machine().and_then(|machine| {
             let visible = visible_runtimes(machine);
-            if visible.iter().any(|rt| rt.id == self.draft_runtime) {
-                None
-            } else {
-                visible.first().map(|first| {
-                    let model = first
-                        .default_model
-                        .clone()
-                        .or_else(|| first.models.first().map(|m| m.id.clone()));
-                    (first.id, model)
-                })
-            }
+            // Keep the current runtime when it is still visible, but replace a draft model the
+            // runtime does not advertise (e.g. the startup placeholder used before any machine
+            // inventory arrived) so `thread_create` never carries a stale model id.
+            let target = match visible.iter().find(|rt| rt.id == self.draft_runtime) {
+                Some(rt)
+                    if rt.models.is_empty()
+                        || rt.models.iter().any(|m| m.id == self.draft_model) =>
+                {
+                    return None;
+                }
+                Some(rt) => *rt,
+                None => *visible.first()?,
+            };
+            let model = target
+                .default_model
+                .clone()
+                .or_else(|| target.models.first().map(|m| m.id.clone()));
+            Some((target.id, model))
         });
         if let Some((rt_id, model)) = fallback {
             self.draft_runtime = rt_id;
@@ -804,16 +822,35 @@ impl BosunApp {
             .into_iter()
             .map(|req_id| (req_id, ApprovalDecision::AllowOnce))
             .collect();
-        let count = decisions.len();
-        self.bridge.dispatch(ClientAction::DecideApprovalsBatch {
-            thread_id,
-            decisions,
-        });
-        self.set_local_toast(
-            NoticeTone::Success,
-            format!("已逐项签名并批准 {count} 条待处理审批"),
-            cx,
-        );
+        let rx = self
+            .bridge
+            .dispatch_for_result(ClientAction::DecideApprovalsBatch {
+                thread_id,
+                decisions,
+            });
+        // Only claim success once the engine (and, in live mode, the daemon) accepted them.
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(ActionOutcome::ApprovalBatchSigned { count, .. }) => {
+                        app.set_local_toast(
+                            NoticeTone::Success,
+                            format!("已逐项签名并批准 {count} 条待处理审批"),
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        app.set_local_toast(
+                            NoticeTone::Error,
+                            format!("批量审批未完成：{err}"),
+                            cx,
+                        );
+                    }
+                    _ => {}
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn open_artifact_in_browser(
@@ -858,23 +895,70 @@ impl BosunApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let raw = self.secret_input.read(cx).value().to_string();
-        if raw.trim().is_empty() {
+        let value = Zeroizing::new(self.secret_input.read(cx).value().to_string());
+        if value.trim().is_empty() {
             self.set_local_toast(NoticeTone::Warning, "请输入密钥内容", cx);
             return;
         }
-        let value = Zeroizing::new(raw);
         self.clear_secret_input(window, cx);
-        self.bridge.dispatch(ClientAction::SubmitSecret {
+        let rx = self.bridge.dispatch_for_result(ClientAction::SubmitSecret {
             thread_id,
             request_id,
             value,
+            // The engine picks the least exposing delivery the request offers.
+            delivery: None,
         });
-        self.set_local_toast(
-            NoticeTone::Success,
-            "密钥已端到端加密投递至目标机器并从本地内存清零",
-            cx,
-        );
+        // Never announce delivery before the engine reports the outcome.
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_local_toast(NoticeTone::Success, "密钥已提交", cx);
+                    }
+                    Err(err) => {
+                        app.set_local_toast(
+                            NoticeTone::Error,
+                            format!("密钥提交失败：{err}"),
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn decline_secret_for_request(
+        &mut self,
+        thread_id: String,
+        request_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // A value typed into the card is dropped as soon as the user refuses the request.
+        self.clear_secret_input(window, cx);
+        let rx = self.bridge.dispatch_for_result(ClientAction::DeclineSecret {
+            thread_id,
+            request_id,
+        });
+        // The card only changes once the engine reports the machine's answer.
+        cx.spawn(async move |this, cx| {
+            if let Ok(res) = rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(_) => {
+                        app.set_local_toast(NoticeTone::Info, "已拒绝提供密钥", cx);
+                    }
+                    Err(err) => {
+                        app.set_local_toast(
+                            NoticeTone::Error,
+                            format!("拒绝密钥请求失败：{err}"),
+                            cx,
+                        );
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn open_path_in_editor(&mut self, editor: EditorId, path: &str, cx: &mut Context<Self>) {
@@ -965,7 +1049,7 @@ impl BosunApp {
         if mode == UiShellMode::Web {
             if self.web_view.is_none() {
                 if let Some(host) = &self.web_host {
-                    match attach_desktop_webview(window, &host.base_url(), SHARED_WEB_TOP_INSET_PX)
+                    match attach_desktop_webview(window, &host.mint_bootstrap_url(), SHARED_WEB_TOP_INSET_PX)
                     {
                         Ok(wv) => {
                             self.web_view = Some(wv);
@@ -1205,8 +1289,12 @@ impl Render for BosunApp {
                                         .text_color(theme.helper)
                                         .child(lucide_icon(IconName::X, px(13.), theme.helper))
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.local_toast = None;
-                                            if let Some(last) = this.state.toasts.last() {
+                                            // The local toast is rendered in front of engine
+                                            // toasts: dismiss only the one on screen so an
+                                            // unseen engine notice is not discarded with it.
+                                            if this.local_toast.take().is_none()
+                                                && let Some(last) = this.state.toasts.last()
+                                            {
                                                 this.bridge.dispatch(ClientAction::DismissToast {
                                                     toast_id: last.id.clone(),
                                                 });

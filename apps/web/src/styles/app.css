@@ -2503,6 +2503,16 @@ a:focus-visible,
   border-radius: 10px;
 }
 
+.bosun-artifact-pane__notice {
+  flex-shrink: 0;
+  padding: 6px 12px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--danger);
+  background: var(--danger-bg);
+  border-bottom: 1px solid var(--danger-border);
+}
+
 .bosun-artifact-pane__body {
   flex: 1 1 auto;
   min-height: 0;
@@ -9021,120 +9031,6 @@ button.settings-row:hover {
   overflow-y: auto;
 }
 
-.bosun-boot-skeleton__auth-shell {
-  --bosun-signin-gutter: clamp(32px, 5vw, 84px);
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  max-width: 1680px;
-  margin: 0 auto;
-  min-height: 100%;
-  min-height: 100dvh;
-}
-
-.bosun-boot-skeleton__auth-header,
-.bosun-boot-skeleton__auth-bottom {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  padding-inline: var(--bosun-signin-gutter);
-  min-height: 80px;
-}
-
-.bosun-boot-skeleton__auth-header {
-  padding-top: var(--safe-top);
-}
-
-.bosun-boot-skeleton__auth-bottom {
-  padding-bottom: var(--safe-bottom);
-}
-
-.bosun-boot-skeleton__auth-main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(312px, 372px);
-  align-items: center;
-  gap: clamp(40px, 6vw, 112px);
-  padding: 24px var(--bosun-signin-gutter) 56px;
-  flex: 1 1 auto;
-}
-
-.bosun-boot-skeleton__auth-panel {
-  grid-column: 2;
-  grid-row: 1;
-  min-width: 0;
-  width: 100%;
-}
-
-.bosun-boot-skeleton__auth-col {
-  width: 100%;
-  max-width: 372px;
-  display: flex;
-  flex-direction: column;
-  gap: 20px;
-}
-
-.bosun-boot-skeleton__auth-heading {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 8px;
-}
-
-.bosun-boot-skeleton__auth-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-}
-
-.bosun-boot-skeleton__auth-visual {
-  grid-column: 1;
-  grid-row: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  min-height: 0;
-}
-
-.bosun-boot-skeleton__wf-diagram {
-  width: 100%;
-  max-width: 784px;
-  min-height: 360px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: clamp(16px, 3vw, 56px);
-  padding: 20px;
-}
-
-.bosun-boot-skeleton__wf-node {
-  width: 56px;
-  height: 56px;
-  border-radius: 16px;
-  flex-shrink: 0;
-}
-
-.bosun-boot-skeleton__wf-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 32px;
-  flex: 0 1 208px;
-  min-width: 140px;
-}
-
-.bosun-boot-skeleton__wf-card {
-  width: 100%;
-  height: 72px;
-  border-radius: 16px;
-}
-
-.bosun-boot-skeleton__wf-tail {
-  display: flex;
-  align-items: center;
-  gap: clamp(16px, 2.5vw, 56px);
-  flex-shrink: 0;
-}
-
 .bosun-boot-skeleton__slow--left {
   align-items: flex-start;
   text-align: left;
@@ -9328,7 +9224,20 @@ button.settings-row:hover {
   gap: 8px;
 }
 
-/* ---- Shared Sign-In Screen (`SignInScreen.tsx` & `SignInWorkflowGraphic.tsx`) ---- */
+/* ---- Shared Sign-In Screen (`SignInScreen.tsx` & `SignInPoster.tsx`) ---- */
+.bosun-signin,
+.bosun-boot-skeleton--auth {
+  /* The poster is ink-on-dark in both themes; these are the dark theme's own surface and text
+     values, named locally so the poster does not flip with the page. */
+  --poster-bg: #1d1d1c;
+  --poster-border: transparent;
+  --poster-ink: #f6f0ec;
+  --poster-muted: #ab9e9a;
+  --poster-rule: #ffdcc629;
+  --poster-flag: #d9a441;
+  --poster-eye: #1d1d1c;
+}
+
 .bosun-signin {
   min-height: 100%;
   min-height: 100dvh;
@@ -9337,297 +9246,958 @@ button.settings-row:hover {
   overflow-y: auto;
 }
 
+:root[data-theme="dark"] .bosun-signin,
+:root[data-theme="dark"] .bosun-boot-skeleton--auth {
+  --poster-bg: #161616;
+  --poster-border: var(--hairline);
+  --poster-eye: #161616;
+}
+
 .bosun-signin__shell {
-  --bosun-signin-gutter: clamp(32px, 5vw, 84px);
-  display: flex;
-  flex-direction: column;
+  display: grid;
+  grid-template-columns: minmax(0, clamp(420px, 46vw, 680px)) minmax(0, 1fr);
+  gap: 12px;
+  box-sizing: border-box;
   width: 100%;
   max-width: 1680px;
   margin: 0 auto;
   min-height: 100%;
   min-height: 100dvh;
-  background: var(--bg);
+  padding: calc(12px + var(--safe-top)) 12px calc(12px + var(--safe-bottom));
 }
 
-.bosun-signin__header,
-.bosun-signin__bottom {
+/* ---- Poster ---- */
+.bosun-poster {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 24px;
+  min-width: 0;
+  box-sizing: border-box;
+  padding: 32px;
+  border-radius: 20px;
+  border: 1px solid var(--poster-border);
+  background: var(--poster-bg);
+  color: var(--poster-ink);
+  overflow: hidden;
+}
+
+.bosun-poster__top,
+.bosun-poster__foot {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding-inline: var(--bosun-signin-gutter);
-  min-height: 80px;
+  gap: 12px;
 }
 
-.bosun-signin__header {
-  padding-top: var(--safe-top);
-}
-
-.bosun-signin__bottom {
-  justify-content: flex-start;
-  padding-bottom: var(--safe-bottom);
-}
-
-.bosun-signin__wordmark {
+.bosun-poster__wordmark {
+  --title: var(--poster-ink);
+  --bg: var(--poster-bg);
+  --warning: var(--poster-flag);
   display: flex;
   align-items: center;
-  gap: 4px;
-  margin-left: -6px;
-  color: var(--title);
+  gap: 6px;
   font-size: 16px;
   line-height: 24px;
   font-weight: 600;
-  letter-spacing: -0.04em;
+  letter-spacing: -0.02em;
 }
 
-.bosun-signin__header-actions {
+.bosun-poster__tagline,
+.bosun-poster__foot-text {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--poster-muted);
+}
+
+.bosun-poster__figure {
   display: flex;
-  align-items: center;
-  margin-right: -12px;
-}
-
-.bosun-signin__icon-btn {
-  color: var(--subtitle);
-}
-
-.bosun-signin__icon-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__pause-btn {
-  color: var(--description);
-  margin-left: -12px;
-}
-
-/* Desktop wide layout: animated workflow illustration on LEFT, flat login form on RIGHT. */
-.bosun-signin__main {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(312px, 372px);
-  align-items: center;
-  gap: clamp(40px, 6vw, 112px);
-  padding: 24px var(--bosun-signin-gutter) 56px;
-  flex: 1 1 auto;
-}
-
-.bosun-signin__visual {
-  grid-column: 1;
-  grid-row: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+  align-items: stretch;
   min-width: 0;
-  min-height: 0;
 }
 
-.bosun-signin__visual > .bosun-wf {
-  width: 100%;
-  height: auto;
-  max-width: 840px;
+.bosun-poster__flags {
+  flex: none;
+  display: block;
+  height: clamp(264px, 46vh, 400px);
+  aspect-ratio: 260 / 400;
   overflow: visible;
 }
 
-.bosun-wf__paper {
-  fill: var(--surface-strong);
-  stroke: var(--border);
-  stroke-width: 1;
-  filter: drop-shadow(0 2px 1.5px var(--hairline));
+.bosun-poster__mast {
+  fill: var(--poster-ink);
+  transform-box: fill-box;
+  transform-origin: 50% 100%;
+  animation: bosun-poster-mast 600ms var(--ease-out) both;
 }
 
-.bosun-wf__text {
-  fill: var(--title);
-  font-family: var(--font-sans);
-  font-size: 14px;
-  font-weight: 500;
+.bosun-poster__unfurl {
+  transform-box: fill-box;
+  transform-origin: 0 50%;
+  animation: bosun-poster-unfurl 800ms var(--ease-out) both;
 }
 
-.bosun-wf__caption {
-  fill: var(--subtitle);
-  font-size: 13px;
+.bosun-poster__eye {
+  fill: var(--poster-eye);
 }
 
-.bosun-wf__sub {
-  fill: var(--description);
-  font-size: 12px;
-  font-weight: 400;
-}
-
-.bosun-wf[data-reduced-motion="true"] .bosun-wf__anim {
-  display: none;
-}
-
-.bosun-wf[data-reduced-motion="true"] .bosun-wf__done {
-  opacity: 1 !important;
-}
-
-.bosun-signin__panel {
-  grid-column: 2;
-  grid-row: 1;
+.bosun-poster__labels {
+  position: relative;
+  flex: 1 1 0;
   min-width: 0;
-  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.bosun-poster__label {
+  position: absolute;
+  left: 16px;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transform: translateY(-50%);
+  animation: bosun-poster-label 500ms var(--ease-out) both;
+}
+
+.bosun-poster__label-title {
+  font-size: 16px;
+  line-height: 22px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.bosun-poster__label-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--poster-muted);
+  white-space: nowrap;
+}
+
+.bosun-poster__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--success);
+  animation: bosun-poster-dot 9s ease-in-out infinite;
+}
+
+.bosun-poster__status {
+  position: relative;
+  display: inline-grid;
+  color: var(--poster-ink);
+}
+
+.bosun-poster__status > span {
+  grid-area: 1 / 1;
+}
+
+.bosun-poster__status-run {
+  opacity: 0;
+  animation: bosun-poster-run 9s ease-in-out infinite;
+}
+
+.bosun-poster__status-done {
+  animation: bosun-poster-done 9s ease-in-out infinite;
+}
+
+.bosun-poster__bottom,
+.bosun-poster__copy {
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-poster__bottom {
+  gap: 16px;
+}
+
+.bosun-poster__copy {
+  gap: 8px;
+}
+
+.bosun-poster__headline {
+  margin: 0;
+  font-size: 30px;
+  line-height: 40px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
+}
+
+.bosun-poster__line-mask {
+  display: block;
+  overflow: hidden;
+}
+
+.bosun-poster__line {
+  display: block;
+  animation: bosun-poster-line 700ms var(--ease-out) both;
+}
+
+.bosun-poster__lede {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--poster-muted);
+  animation: bosun-signin-rise 500ms var(--ease-out) 1050ms both;
+}
+
+.bosun-poster__foot {
+  min-height: 28px;
+  padding-top: 16px;
+  border-top: 1px solid var(--poster-rule);
+}
+
+.bosun-poster__pause {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  margin: -6px -6px -6px 0;
+  border-radius: 8px;
+  color: var(--poster-muted);
+  transition: background-color 100ms var(--ease-out), color 100ms var(--ease-out);
+}
+
+.bosun-poster__pause:hover {
+  background: #ffdbc917;
+  color: var(--poster-ink);
+}
+
+.bosun-poster__pause:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--poster-bg), 0 0 0 4px var(--poster-ink);
+}
+
+.bosun-poster[data-paused="true"] .bosun-poster__dot,
+.bosun-poster[data-paused="true"] .bosun-poster__status-run,
+.bosun-poster[data-paused="true"] .bosun-poster__status-done {
+  animation-play-state: paused;
+}
+
+@keyframes bosun-poster-mast {
+  from { transform: scaleY(0); }
+  to { transform: none; }
+}
+
+@keyframes bosun-poster-unfurl {
+  from { transform: scaleX(0); }
+  to { transform: none; }
+}
+
+@keyframes bosun-poster-label {
+  from { opacity: 0; transform: translate(-10px, -50%); }
+  to { opacity: 1; transform: translate(0, -50%); }
+}
+
+@keyframes bosun-poster-line {
+  from { transform: translateY(110%); }
+  to { transform: none; }
+}
+
+@keyframes bosun-poster-run {
+  0%, 42% { opacity: 1; transform: none; }
+  48%, 94% { opacity: 0; transform: translateY(-5px); }
+  100% { opacity: 1; transform: none; }
+}
+
+@keyframes bosun-poster-done {
+  0%, 42% { opacity: 0; transform: translateY(5px); }
+  48%, 94% { opacity: 1; transform: none; }
+  100% { opacity: 0; transform: translateY(5px); }
+}
+
+@keyframes bosun-poster-dot {
+  0%, 42% { background: var(--poster-dot); }
+  48%, 94% { background: var(--success); }
+  100% { background: var(--poster-dot); }
+}
+
+@keyframes bosun-signin-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+
+@keyframes bosun-signin-pulse {
+  from { opacity: 1; }
+  50% { opacity: 0.35; }
+  to { opacity: 1; }
+}
+
+/* ---- Form pane ---- */
+.bosun-signin__pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.bosun-signin__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 4px;
+}
+
+.bosun-signin__back,
+.bosun-signin__icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--subtitle);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 100ms var(--ease-out), color 100ms var(--ease-out);
+}
+
+.bosun-signin__back {
+  padding: 0 10px 0 8px;
+}
+
+.bosun-signin__icon-btn {
+  width: 32px;
+}
+
+.bosun-signin__back:hover,
+.bosun-signin__icon-btn:hover {
+  background: var(--tertiary-hover);
+  color: var(--title);
+}
+
+.bosun-signin__main {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: clamp(40px, 13vh, 104px) 24px 24px;
 }
 
 .bosun-signin__col {
   width: 100%;
-  max-width: 372px;
+  max-width: 400px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  gap: 28px;
+  animation: bosun-signin-rise 400ms var(--ease-out) both;
 }
 
 .bosun-signin__heading-group {
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
   gap: 8px;
-  max-width: 100%;
 }
 
 .bosun-signin__title {
   margin: 0;
-  font-size: 20px;
-  line-height: 28px;
-  font-weight: 500;
   color: var(--title);
-  text-wrap: balance;
+  font-size: 28px;
+  line-height: 36px;
+  font-weight: 500;
+  letter-spacing: -0.01em;
 }
 
-.bosun-signin__subtitle {
+.bosun-signin__subtitle,
+.bosun-signin__recipient {
   margin: 0;
-  max-width: 340px;
-  font-size: 14px;
-  line-height: 20px;
   color: var(--description);
-  line-break: strict;
-  text-wrap: pretty;
+  font-size: 15px;
+  line-height: 22px;
 }
 
 .bosun-signin__recipient {
-  margin: 0;
-  max-width: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  justify-content: flex-start;
-  text-align: left;
-  gap: 4px 6px;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--description);
+  gap: 6px;
 }
 
 .bosun-signin__recipient-email {
-  color: var(--title);
-  font-weight: 500;
-  overflow-wrap: anywhere;
-}
-
-.bosun-signin__change-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  min-height: 32px;
-  padding: 6px 4px;
-  margin: -6px -4px;
-  border-radius: 4px;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--subtitle);
-  text-decoration: underline;
-  text-decoration-color: var(--border);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 3px;
-  flex: none;
-  transition: color 100ms var(--ease-out), text-decoration-color 100ms var(--ease-out);
-}
-
-.bosun-signin__change-btn:hover:not(:disabled) {
-  color: var(--title);
-  text-decoration-color: currentColor;
-}
-
-.bosun-signin__change-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__change-btn:disabled {
-  opacity: 1;
-  color: var(--text-disabled);
-  text-decoration: none;
-  cursor: default;
-}
-
-.bosun-signin__notice {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 8px 12px;
-  border-radius: 12px;
-  border: 1px solid var(--warning-border);
-  background: var(--warning-bg);
-  color: var(--warning-fg);
-  font-size: 13px;
-  line-height: 20px;
-}
-
-.bosun-signin__notice-text {
-  flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+  color: var(--title);
+  font-size: 14px;
 }
 
-.bosun-signin__notice-btn {
-  flex-shrink: 0;
+.bosun-signin__methods,
+.bosun-signin__stack {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 
 .bosun-signin__form {
   display: flex;
   flex-direction: column;
-  gap: 16px;
-}
-
-.bosun-signin__stack {
-  display: flex;
-  flex-direction: column;
   gap: 12px;
 }
 
-.bosun-signin__field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  min-width: 0;
-}
-
-.bosun-signin__field-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.bosun-signin__methods > .bosun-signin__form {
   gap: 8px;
 }
 
 .bosun-signin__label {
+  color: var(--subtitle);
   font-size: 13px;
-  line-height: 20px;
+  line-height: 18px;
   font-weight: 500;
+}
+
+.bosun-signin__card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--hairline);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-default);
+  overflow: hidden;
+}
+
+.bosun-signin__card--pad {
+  gap: 16px;
+  padding: 20px;
+}
+
+.bosun-signin__card-text {
+  margin: 0;
+  color: var(--subtitle);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__provider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  min-height: 52px;
+  padding: 0 16px 0 18px;
+  color: var(--title);
+  font-size: 15px;
+  font-weight: 500;
+  text-align: left;
+  transition: background-color 100ms var(--ease-out);
+}
+
+.bosun-signin__provider + .bosun-signin__provider {
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-signin__provider > svg {
+  flex: none;
+  color: var(--description);
+}
+
+.bosun-signin__provider:hover:not(:disabled) {
+  background: var(--tertiary-hover);
+}
+
+.bosun-signin__provider:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 2px var(--focus-ink);
+}
+
+.bosun-signin__provider:disabled {
+  color: var(--description);
+  cursor: default;
+}
+
+.bosun-signin__divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--description);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.bosun-signin__divider::before,
+.bosun-signin__divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--hairline);
+}
+
+.bosun-signin__email-box {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 56px;
+  box-sizing: border-box;
+  padding: 0 8px 0 18px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  box-shadow: var(--shadow-default);
+  transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
+}
+
+.bosun-signin__email-box:hover {
+  border-color: var(--input-border-hover);
+}
+
+.bosun-signin__email-box:focus-within {
+  border-color: var(--focus-ink);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
+}
+
+.bosun-signin__email-box[data-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.bosun-signin__email-box[data-invalid="true"]:focus-within {
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--danger);
+}
+
+.bosun-signin__email-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 40px;
+  border: 0;
+  background: transparent;
+  color: var(--title);
+  font-size: 15px;
+  outline: none;
+}
+
+.bosun-signin__email-input::placeholder {
+  color: var(--helper);
+}
+
+.bosun-signin__send,
+.bosun-signin__submit {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 100ms var(--ease-out), color 100ms var(--ease-out);
+}
+
+.bosun-signin__send {
+  flex: none;
+  height: 40px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+
+.bosun-signin__submit {
+  width: 100%;
+  min-height: 48px;
+  padding: 0 20px;
+  font-size: 15px;
+}
+
+.bosun-signin__submit--grow {
+  flex: 1 1 auto;
+  width: auto;
+}
+
+.bosun-signin__send:hover:not(:disabled),
+.bosun-signin__submit:hover:not(:disabled) {
+  background: var(--primary-hover);
+}
+
+.bosun-signin__send:active:not(:disabled),
+.bosun-signin__submit:active:not(:disabled) {
+  background: var(--primary-pressed);
+}
+
+.bosun-signin__send:disabled,
+.bosun-signin__submit:disabled {
+  background: var(--fill);
+  color: var(--description);
+  box-shadow: inset 0 0 0 1px var(--hairline);
+  cursor: default;
+}
+
+.bosun-signin__send[aria-busy="true"]:disabled,
+.bosun-signin__submit[aria-busy="true"]:disabled {
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: none;
+  opacity: 0.72;
+}
+
+.bosun-signin__secondary-btn,
+.bosun-signin__ghost-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 40px;
+  padding: 0 16px;
+  border-radius: 999px;
+  color: var(--body);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  text-decoration: none;
+  transition: background-color 100ms var(--ease-out), border-color 100ms var(--ease-out);
+}
+
+.bosun-signin__secondary-btn {
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.bosun-signin__secondary-btn:hover:not(:disabled) {
+  border-color: var(--input-border-hover);
+  background: var(--tertiary-hover);
+}
+
+.bosun-signin__ghost-btn {
+  padding: 0 14px;
   color: var(--subtitle);
 }
 
-.bosun-signin__input {
-  min-height: 40px;
-  height: 40px;
-  padding: 0 12px;
-  border-radius: 8px;
-  border-color: var(--input-border);
-  background: var(--surface-medium);
-  font-size: 14px;
-  line-height: 20px;
-  transition: border-color 100ms var(--ease-out), box-shadow 100ms var(--ease-out);
+.bosun-signin__ghost-btn:hover:not(:disabled) {
+  background: var(--tertiary-hover);
+  color: var(--title);
 }
 
-.bosun-signin__input:hover:not(:disabled):not(:focus) {
+.bosun-signin__secondary-btn:disabled,
+.bosun-signin__ghost-btn:disabled {
+  color: var(--description);
+  cursor: default;
+}
+
+.bosun-signin__link-btn {
+  position: relative;
+  padding: 0;
+  color: var(--subtitle);
+  font-size: inherit;
+  line-height: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  transition: color 100ms var(--ease-out);
+}
+
+.bosun-signin__link-btn:hover:not(:disabled) {
+  color: var(--title);
+}
+
+.bosun-signin__link-btn:disabled {
+  color: var(--description);
+  text-decoration: none;
+  cursor: default;
+}
+
+.bosun-signin__link-btn--row {
+  align-self: flex-start;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__send:focus-visible,
+.bosun-signin__submit:focus-visible,
+.bosun-signin__secondary-btn:focus-visible,
+.bosun-signin__ghost-btn:focus-visible,
+.bosun-signin__back:focus-visible,
+.bosun-signin__icon-btn:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
+}
+
+.bosun-signin__link-btn:focus-visible {
+  outline: 2px solid var(--focus-ink);
+  outline-offset: 3px;
+  border-radius: 4px;
+}
+
+/* One real input (autofill, paste, screen readers) laid over six drawn cells. */
+.bosun-signin__otp {
+  position: relative;
+}
+
+.bosun-signin__otp-input {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  border: 0;
+  background: transparent;
+  color: transparent;
+  caret-color: transparent;
+  font-size: 16px;
+  opacity: 0;
+  cursor: text;
+}
+
+.bosun-signin__otp-cells {
+  display: flex;
+  gap: 8px;
+}
+
+.bosun-signin__otp-cell {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 64px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--title);
+  font-size: 24px;
+  font-weight: 500;
+  transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
+}
+
+.bosun-signin__otp:focus-within .bosun-signin__otp-cell[data-active="true"] {
+  border-color: var(--focus-ink);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
+}
+
+.bosun-signin__otp[data-invalid="true"] .bosun-signin__otp-cell {
+  border-color: var(--danger);
+}
+
+.bosun-signin__otp-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px 12px;
+  color: var(--description);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__hint,
+.bosun-signin__note {
+  margin: 0;
+  color: var(--description);
+}
+
+.bosun-signin__note {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.bosun-signin__stack > .bosun-signin__note {
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__sas {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 96px;
+  border-radius: 12px;
+  background: var(--bg-medium);
+  color: var(--title);
+  font-size: 44px;
+  font-weight: 500;
+  letter-spacing: 0.08em;
+}
+
+.bosun-signin__wait,
+.bosun-signin__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.bosun-signin__wait {
+  justify-content: space-between;
+}
+
+.bosun-signin__actions--end {
+  justify-content: flex-end;
+}
+
+.bosun-signin__wait-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--subtitle);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__pulse,
+.bosun-signin__dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+}
+
+.bosun-signin__pulse {
+  background: var(--subtitle);
+  animation: bosun-signin-pulse 1.6s ease-in-out infinite;
+}
+
+.bosun-signin__dot {
+  background: var(--success);
+}
+
+.bosun-signin__countdown {
+  color: var(--description);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.bosun-signin__rule {
+  height: 1px;
+  background: var(--hairline);
+}
+
+.bosun-signin__device {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+}
+
+.bosun-signin__device > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--description);
+}
+
+.bosun-signin__device-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.bosun-signin__device-title {
+  color: var(--title);
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 500;
+}
+
+.bosun-signin__device-sub {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--description);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__error,
+.bosun-signin__status {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__error {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  color: var(--danger);
+}
+
+.bosun-signin__error > svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+.bosun-signin__status {
+  color: var(--subtitle);
+}
+
+.bosun-signin__notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 12px 16px;
+  border: 1px solid var(--warning-border);
+  border-radius: 12px;
+  background: var(--warning-bg);
+  color: var(--warning-fg);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.bosun-signin__notice-text {
+  flex: 1 1 200px;
+  min-width: 0;
+}
+
+.bosun-signin__footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  padding: 0 24px 4px;
+}
+
+.bosun-signin__server-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 8px;
+  min-height: 36px;
+  color: var(--description);
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.bosun-signin__server-host {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  color: var(--subtitle);
+}
+
+.bosun-signin__server-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+  max-width: 400px;
+  font-size: 13px;
+  line-height: 18px;
+}
+
+.bosun-signin__server-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bosun-signin__input {
+  width: 100%;
+  min-height: 44px;
+  box-sizing: border-box;
+  padding: 0 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--title);
+  font-size: 14px;
+  transition: border-color 120ms var(--ease-out), box-shadow 120ms var(--ease-out);
+}
+
+.bosun-signin__input:hover:not(:focus) {
   border-color: var(--input-border-hover);
 }
 
@@ -9635,427 +10205,155 @@ button.settings-row:hover {
 .bosun-signin__input:focus-visible {
   outline: none;
   border-color: var(--focus-ink);
-  box-shadow: 0 0 0 1px var(--focus-ink);
+  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
 }
 
-.bosun-signin__input[aria-invalid="true"],
-.bosun-signin__input[aria-invalid="true"]:hover {
-  border-color: var(--danger);
+/* Session-check skeleton reuses the sign-in shell so the two never drift apart. */
+.bosun-boot-skeleton--auth .bosun-poster {
+  min-height: 320px;
 }
 
-.bosun-signin__input[aria-invalid="true"]:focus,
-.bosun-signin__input[aria-invalid="true"]:focus-visible {
-  border-color: var(--danger);
-  box-shadow: 0 0 0 1px var(--danger);
-}
-
-.bosun-signin__otp-input {
-  height: 48px;
-  min-height: 48px;
-  padding: 0 14px;
-  text-align: center;
-  font-size: 22px;
-  line-height: 28px;
-  font-weight: 500;
-  letter-spacing: 0.34em;
-  text-indent: 0.34em;
-}
-
-.bosun-signin__otp-input::placeholder {
-  font-size: 22px;
-  font-weight: 400;
-  letter-spacing: 0.34em;
-  text-indent: 0.34em;
-  color: var(--helper);
-}
-
-.bosun-signin__submit {
+.bosun-boot-skeleton__auth-col {
   width: 100%;
-  min-height: 40px;
-  height: 40px;
-  padding: 0 16px;
-  border: 1px solid transparent;
-  font-size: 14px;
-  line-height: 20px;
-  font-weight: 500;
-  transition: background-color 120ms var(--ease-out), color 120ms var(--ease-out), border-color 120ms var(--ease-out);
-}
-
-.bosun-signin__submit:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__submit:disabled {
-  opacity: 1;
-  background: var(--fill-weak);
-  border-color: var(--hairline);
-  color: var(--helper);
-  cursor: default;
-}
-
-.bosun-signin__submit[aria-busy="true"]:disabled {
-  background: var(--fill);
-  border-color: transparent;
-  color: var(--subtitle);
-}
-
-.bosun-signin__secondary-btn {
-  min-height: 40px;
-  height: 40px;
-}
-
-.bosun-signin__secondary-btn.btn--sm {
-  min-height: 36px;
-  height: 36px;
-}
-
-.bosun-signin__secondary-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__action-row {
-  display: flex;
-  gap: 8px;
-}
-
-.bosun-signin__action-grow {
-  flex: 1 1 auto;
-  width: auto;
-}
-
-.bosun-signin__otp-footer {
+  max-width: 400px;
   display: flex;
   flex-direction: column;
-  align-items: flex-start;
-  gap: 2px;
-  min-height: 32px;
-  text-align: left;
+  gap: 28px;
 }
 
-.bosun-signin__resend-btn,
-.bosun-signin__resume-btn {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-start;
-  min-height: 32px;
-  padding: 6px 8px;
-  margin: -4px -8px;
-  border-radius: 6px;
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  color: var(--title);
-  text-decoration: underline;
-  text-decoration-color: var(--border);
-  text-decoration-thickness: 1px;
-  text-underline-offset: 4px;
-  transition: color 100ms var(--ease-out), text-decoration-color 100ms var(--ease-out);
-}
-
-.bosun-signin__resend-btn:hover:not(:disabled),
-.bosun-signin__resume-btn:hover:not(:disabled) {
-  color: var(--title);
-  text-decoration-color: currentColor;
-}
-
-.bosun-signin__resend-btn:focus-visible,
-.bosun-signin__resume-btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__resend-btn:disabled {
-  opacity: 1;
-  font-weight: 400;
-  color: var(--description);
-  text-decoration: none;
-  cursor: default;
-}
-
-.bosun-signin__resume-btn:disabled {
-  opacity: 1;
-  color: var(--text-disabled);
-  text-decoration: none;
-  cursor: default;
-}
-
-.bosun-signin__otp-hint {
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--description);
-}
-
-.bosun-signin__existing {
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.bosun-signin__existing-desc {
-  margin: 0;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--description);
-  line-break: strict;
-}
-
-.bosun-signin__panel-note {
-  padding: 12px;
-  border-radius: 12px;
-  background: var(--fill-weak);
-  border: 1px solid var(--hairline);
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--description);
-}
-
-.bosun-signin__sas-panel {
-  padding: 16px 12px;
-  border-radius: 12px;
-  background: var(--fill-weak);
-  border: 1px solid var(--hairline);
-  text-align: center;
-}
-
-.bosun-signin__sas-label {
-  font-size: 12px;
-  line-height: 16px;
-  color: var(--description);
-}
-
-.bosun-signin__sas-code {
-  margin-top: 4px;
-  font-size: 24px;
-  line-height: 32px;
-  font-weight: 500;
-  letter-spacing: 0.2em;
-  text-indent: 0.2em;
-  color: var(--title);
-}
-
-.bosun-signin__disclosure {
-  display: inline-flex;
-  align-items: center;
-  align-self: flex-start;
-  gap: 6px;
-  min-height: 32px;
-  padding: 6px 4px;
-  margin: -6px -4px;
-  border-radius: 6px;
-  color: var(--subtitle);
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  transition: color 100ms var(--ease-out);
-}
-
-.bosun-signin__disclosure:hover:not(:disabled) {
-  color: var(--title);
-}
-
-.bosun-signin__disclosure:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__error {
-  margin: 0;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--danger);
-  overflow-wrap: anywhere;
-}
-
-.bosun-signin__status {
-  margin: 0;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--description);
-  overflow-wrap: anywhere;
-}
-
-.bosun-signin__meta {
+.bosun-boot-skeleton__auth-heading,
+.bosun-boot-skeleton__auth-form {
   display: flex;
   flex-direction: column;
   align-items: flex-start;
   gap: 12px;
-  width: 100%;
 }
 
-.bosun-signin__advanced-toggle {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: flex-start;
-  gap: 4px;
-  min-height: 32px;
-  padding: 6px 8px;
-  margin-left: -8px;
-  border-radius: 6px;
-  color: var(--description);
-  font-size: 13px;
-  line-height: 20px;
-  font-weight: 400;
-  transition: color 100ms var(--ease-out);
-}
-
-.bosun-signin__advanced-toggle:hover {
-  color: var(--title);
-}
-
-.bosun-signin__advanced-toggle:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__advanced-panel {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 14px;
-  border-radius: 12px;
-  background: var(--surface);
-  border: 1px solid var(--hairline);
-}
-
-.bosun-signin__reset-server {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  min-height: 24px;
-  padding: 2px 4px;
-  margin: -2px -4px;
-  border-radius: 4px;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 500;
-  color: var(--subtitle);
-  text-decoration: underline;
-  text-decoration-color: var(--border);
-  text-underline-offset: 3px;
-  transition: color 100ms var(--ease-out), text-decoration-color 100ms var(--ease-out);
-}
-
-.bosun-signin__reset-server:hover {
-  color: var(--title);
-  text-decoration-color: currentColor;
-}
-
-.bosun-signin__reset-server:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--surface), 0 0 0 4px var(--focus-ink);
-}
-
-.bosun-signin__privacy-note {
-  margin: 0;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--description);
-  line-break: strict;
-}
-
-.bosun-signin__native-return {
-  width: 100%;
-}
-
-.bosun-signin__native-return:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--bg), 0 0 0 4px var(--focus-ink);
-}
-
-@media (max-width: 1119px) {
-  .bosun-signin__shell,
-  .bosun-boot-skeleton__auth-shell {
-    --bosun-signin-gutter: 36px;
+/* Narrow windows and phones: the poster becomes a full-bleed band and the form a sheet over it. */
+@media (max-width: 899px) {
+  .bosun-signin,
+  .bosun-boot-skeleton--auth {
+    background: var(--poster-bg);
   }
 
-  .bosun-signin__main,
-  .bosun-boot-skeleton__auth-main {
-    grid-template-columns: minmax(0, 1fr) 320px;
-    gap: 32px;
-  }
-}
-
-@media (max-width: 959px) {
-  .bosun-signin__shell,
-  .bosun-boot-skeleton__auth-shell {
-    --bosun-signin-gutter: 28px;
+  .bosun-signin__shell {
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    padding: 0;
   }
 
-  .bosun-signin__main,
-  .bosun-boot-skeleton__auth-main {
-    grid-template-columns: minmax(0, 372px);
-    justify-content: center;
-    padding-bottom: calc(56px + var(--safe-bottom));
+  .bosun-poster {
+    position: relative;
+    flex: none;
+    min-height: 312px;
+    padding: calc(20px + var(--safe-top)) 24px 56px;
+    border: 0;
+    border-radius: 0;
   }
 
-  .bosun-signin__panel,
-  .bosun-boot-skeleton__auth-panel {
-    grid-column: 1;
-    grid-row: 1;
-  }
-
-  .bosun-signin__visual,
-  .bosun-signin__pause-btn,
-  .bosun-signin__bottom,
-  .bosun-boot-skeleton__auth-visual,
-  .bosun-boot-skeleton__auth-bottom {
+  .bosun-poster__tagline,
+  .bosun-poster__labels,
+  .bosun-poster__lede,
+  .bosun-poster__foot {
     display: none;
   }
-}
 
-@media (max-width: 639px) {
+  .bosun-poster__figure {
+    position: absolute;
+    top: calc(24px + var(--safe-top));
+    right: 20px;
+  }
+
+  .bosun-poster__flags {
+    height: 236px;
+  }
+
+  .bosun-poster__headline {
+    max-width: calc(100% - 164px);
+    font-size: 24px;
+    line-height: 32px;
+  }
+
+  .bosun-signin__pane {
+    flex: 1 1 auto;
+    margin-top: -28px;
+    padding-bottom: var(--safe-bottom);
+    border-radius: 28px 28px 0 0;
+    background: var(--bg);
+  }
+
+  .bosun-signin__header {
+    min-height: 0;
+    padding: 12px 12px 0;
+  }
+
+  .bosun-signin__header > span:empty {
+    display: none;
+  }
+
+  .bosun-signin__header:not(:has(.bosun-signin__back)) {
+    position: absolute;
+    top: 14px;
+    right: 4px;
+    z-index: 1;
+  }
+
+  .bosun-signin__main {
+    padding: 28px 24px 24px;
+  }
+
+  .bosun-signin__col {
+    max-width: 440px;
+    gap: 24px;
+  }
+
+  .bosun-signin__heading-group {
+    padding-right: 36px;
+  }
+
+  .bosun-signin__email-input,
   .bosun-signin__input {
     font-size: 16px;
-  }
-
-  .bosun-signin__otp-input {
-    font-size: 22px;
-  }
-}
-
-@media (max-width: 540px) {
-  .bosun-signin__shell,
-  .bosun-boot-skeleton__auth-shell {
-    --bosun-signin-gutter: 24px;
-  }
-
-  .bosun-signin__header,
-  .bosun-boot-skeleton__auth-header {
-    min-height: 64px;
-  }
-
-  .bosun-signin__main,
-  .bosun-boot-skeleton__auth-main {
-    padding-block: 24px calc(72px + var(--safe-bottom));
   }
 }
 
 @media (max-width: 359px) {
-  .bosun-signin__shell,
-  .bosun-boot-skeleton__auth-shell {
-    --bosun-signin-gutter: 20px;
+  .bosun-signin__main {
+    padding-inline: 16px;
+  }
+
+  .bosun-poster__flags {
+    height: 176px;
+  }
+
+  .bosun-poster__headline {
+    max-width: calc(100% - 128px);
+    font-size: 22px;
+    line-height: 30px;
+  }
+
+  .bosun-signin__sas {
+    font-size: 36px;
   }
 }
 
 @media (pointer: coarse) {
-  .bosun-signin__submit,
-  .bosun-signin__secondary-btn {
-    min-height: 42px;
-    height: 42px;
-  }
-
-  .bosun-signin__change-btn::after,
-  .bosun-signin__resend-btn::after,
-  .bosun-signin__resume-btn::after,
-  .bosun-signin__advanced-toggle::after {
+  .bosun-signin__link-btn::after {
     content: "";
     position: absolute;
-    inset: -6px -6px;
+    inset: -12px -8px;
+  }
+
+  .bosun-signin__back,
+  .bosun-signin__icon-btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+
+  .bosun-signin__secondary-btn,
+  .bosun-signin__ghost-btn {
+    min-height: 44px;
   }
 }
 
@@ -10066,18 +10364,20 @@ button.settings-row:hover {
     animation: none;
   }
 
-  .bosun-wf__anim {
-    display: none;
-  }
-
-  .bosun-wf__done {
-    opacity: 1 !important;
-  }
-
-  .bosun-signin__pause-btn {
-    display: none;
+  .bosun-poster__mast,
+  .bosun-poster__unfurl,
+  .bosun-poster__label,
+  .bosun-poster__line,
+  .bosun-poster__lede,
+  .bosun-poster__dot,
+  .bosun-poster__status-run,
+  .bosun-poster__status-done,
+  .bosun-signin__col,
+  .bosun-signin__pulse {
+    animation: none;
   }
 }
+
 
 @media (forced-colors: active) {
   .composer-box--focused,
@@ -10089,16 +10389,17 @@ button.settings-row:hover {
   .bosun-orch-textarea:focus-visible,
   .segmented__btn:focus-visible,
   .bosun-signin__icon-btn:focus-visible,
+  .bosun-signin__back:focus-visible,
   .bosun-signin__input:focus-visible,
+  .bosun-signin__email-box:focus-within,
+  .bosun-signin__otp:focus-within .bosun-signin__otp-cell[data-active="true"],
+  .bosun-signin__provider:focus-visible,
+  .bosun-signin__send:focus-visible,
   .bosun-signin__submit:focus-visible,
   .bosun-signin__secondary-btn:focus-visible,
-  .bosun-signin__change-btn:focus-visible,
-  .bosun-signin__resend-btn:focus-visible,
-  .bosun-signin__resume-btn:focus-visible,
-  .bosun-signin__advanced-toggle:focus-visible,
-  .bosun-signin__reset-server:focus-visible,
-  .bosun-signin__disclosure:focus-visible,
-  .bosun-signin__native-return:focus-visible,
+  .bosun-signin__ghost-btn:focus-visible,
+  .bosun-signin__link-btn:focus-visible,
+  .bosun-poster__pause:focus-visible,
   .bosun-inline-action:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
