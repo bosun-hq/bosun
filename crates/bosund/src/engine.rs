@@ -78,9 +78,11 @@ use crate::protocol::{
     TaskState, MAX_ENVELOPE_BYTES,
 };
 use crate::prs::MachinePreferencesStore;
+use crate::push;
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
 use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
+use crate::run_progress::RunProgress;
 use crate::runtimes::agy::{
     agy_version_is_supported, fetch_agy_quota, filter_current_quota_groups, AgyQuotaOutcome,
 };
@@ -589,6 +591,8 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(HashMap::new()),
+        run_progress: RunProgress::default(),
+        push: push::Push::default(),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
@@ -1124,7 +1128,7 @@ fn is_reconcilable_active(kind: &str, status: &str) -> bool {
             && matches!(
                 kind,
                 "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
-                    | "assistant_message" | "reasoning"
+                    | "assistant_message" | "reasoning" | "run_progress"
             )
 }
 
@@ -1353,6 +1357,8 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
+    pub(crate) run_progress: RunProgress,
+    pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
@@ -2539,11 +2545,17 @@ impl EngineShared {
 
         let now = Utc::now().timestamp_millis();
         let mut reconciled = 0usize;
-        for payload in latest_by_item.into_iter().flatten() {
+        // The run settles last, and ends its progress.
+        let (runs, others): (Vec<_>, Vec<_>) =
+            latest_by_item.into_iter().flatten().partition(|payload| {
+                serde_json::from_str::<RecordHeaderPeek>(payload).is_ok_and(|peek| peek.kind == "run")
+            });
+        for payload in others.into_iter().chain(runs) {
             let Ok(latest) = serde_json::from_str::<RecordBody>(&payload) else {
                 continue;
             };
             match latest.kind.as_str() {
+                "run_progress" => self.run_progress.restore(thread_id, latest),
                 "approval_request" => {
                     let req_id = latest
                         .data
@@ -2663,6 +2675,22 @@ impl EngineShared {
     }
 
     pub(crate) fn emit_thread_record_locked(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        body: &RecordBody,
+    ) -> Result<crate::protocol::RecordEnvelope, String> {
+        if let Some(ended) = self.run_progress.before(thread_id, body) {
+            self.append_thread_record(thread_id, state, &ended)?;
+        }
+        let env = self.append_thread_record(thread_id, state, body)?;
+        if let Some(changed) = self.run_progress.after(thread_id, body) {
+            self.append_thread_record(thread_id, state, &changed)?;
+        }
+        Ok(env)
+    }
+
+    fn append_thread_record(
         &self,
         thread_id: &str,
         state: &mut ThreadRuntimeState,
@@ -7663,6 +7691,8 @@ async fn run_in_process_engine(
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(DISCOVERY_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh_interval.tick().await;
+
+    push::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -15136,12 +15166,12 @@ done
             daemon.shared.emit_thread_record(&desc.thread, &rec).unwrap();
         }
 
-        // Wait for local-relay.db to commit seq 5 before simulating restart hydration.
+        // Wait for local-relay.db to commit seq 7 before simulating restart hydration.
         let broker = daemon.broker.as_ref().expect("broker");
         let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !broker
             .thread_head_info(&bundle.account, &desc.thread)
-            .is_some_and(|(ep, sq, _, _)| ep == 0 && sq == 5)
+            .is_some_and(|(ep, sq, _, _)| ep == 0 && sq == 7)
         {
             assert!(tokio::time::Instant::now() < commit_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -15290,7 +15320,7 @@ done
             .unwrap()
             .secret;
 
-        // 2. Append seq 2..6 (including two waiting approvals & one running command) while relay is live.
+        // 2. Append seq 2..8 (including two waiting approvals & one running command) while relay is live.
         let now = Utc::now().timestamp_millis();
         for rec in [
             RecordBody {
@@ -15358,16 +15388,16 @@ done
             daemon.shared.emit_thread_record(&desc.thread, &rec).unwrap();
         }
 
-        // Wait until local-relay.db has committed seq 6 and capture original seq 1..6 hashes.
+        // Wait until local-relay.db has committed seq 8 and capture original seq 1..8 hashes.
         let broker = daemon.broker.as_ref().expect("broker");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let synced_seq6_hash = loop {
+        let synced_seq8_hash = loop {
             if let Some((ep, sq, hash, _)) = broker.thread_head_info(&bundle.account, &desc.thread) {
-                if ep == 0 && sq == 6 {
+                if ep == 0 && sq == 8 {
                     break hash;
                 }
             }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for relay seq 6");
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for relay seq 8");
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let orig_prefix_hashes: Vec<(u64, String)> = daemon
@@ -15378,11 +15408,11 @@ done
             .into_iter()
             .map(|r| (r.seq, r.record_hash))
             .collect();
-        assert_eq!(orig_prefix_hashes.len(), 6);
-        assert_eq!(orig_prefix_hashes[5].1, synced_seq6_hash);
+        assert_eq!(orig_prefix_hashes.len(), 8);
+        assert_eq!(orig_prefix_hashes[7].1, synced_seq8_hash);
 
-        // 3. Simulate the exact split: detach relay_tx, then write seq 7..9 (legacy bare cancel +
-        // turn finish) and seq 10..11 (prior startup orphan reconciliation) to eventlog only!
+        // 3. Simulate the exact split: detach relay_tx, then write seq 9..12 (legacy bare cancel +
+        // turn finish) and seq 13..14 (prior startup orphan reconciliation) to eventlog only!
         *daemon.shared.relay_tx.lock().unwrap() = None;
         for rec in [
             RecordBody {
@@ -15429,8 +15459,8 @@ done
                 .shared
                 .reconcile_orphaned_thread_items(&desc.thread, "daemon_restarted", true);
         assert_eq!(pre_reconciled, 2, "expected itm_apr_div_1 and itm_cmd_div_2 reconciled in eventlog");
-        assert_eq!(daemon.shared.events.head(&desc.thread).unwrap().unwrap().seq, 11);
-        assert_eq!(broker.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 6);
+        assert_eq!(daemon.shared.events.head(&desc.thread).unwrap().unwrap().seq, 14);
+        assert_eq!(broker.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 8);
 
         // Record mailbox count before restart to verify replay emits records ONLY (zero commands).
         let mailbox_before = broker.mailbox_count_for_test();
@@ -15439,21 +15469,21 @@ done
         let daemon_sign_pub = daemon.identity.sign_public;
         daemon.shutdown().await;
 
-        // 4. Restart a fresh daemon on the SAME directory: startup MUST prove the seq 6 prefix
-        // hash match, replay seq 7..11 onto local-relay.db with per-record commit/ack, leave
-        // seq 1..6 hashes untouched, and replay ZERO commands!
+        // 4. Restart a fresh daemon on the SAME directory: startup MUST prove the seq 8 prefix
+        // hash match, replay seq 9..14 onto local-relay.db with per-record commit/ack, leave
+        // seq 1..8 hashes untouched, and replay ZERO commands!
         let daemon2 = start_test_daemon(dir.path()).await;
         let broker2 = daemon2.broker.as_ref().expect("broker2");
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
         let relay_head_after = loop {
             if let Some((ep, sq, hash, _)) = broker2.thread_head_info(&bundle.account, &desc.thread) {
-                if ep == 0 && sq == 11 {
+                if ep == 0 && sq == 14 {
                     break (ep, sq, hash);
                 }
             }
             assert!(
                 tokio::time::Instant::now() < deadline2,
-                "timed out waiting for diverged tail seq 7..11 to sync into local-relay.db (current: {:?})",
+                "timed out waiting for diverged tail seq 9..14 to sync into local-relay.db (current: {:?})",
                 broker2.thread_head_info(&bundle.account, &desc.thread)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -15464,13 +15494,13 @@ done
             "tail replay must replay records only and never enqueue/replay commands"
         );
         let ev_head_after = daemon2.shared.events.head(&desc.thread).unwrap().unwrap();
-        assert_eq!((ev_head_after.epoch, ev_head_after.seq), (0, 11));
+        assert_eq!((ev_head_after.epoch, ev_head_after.seq), (0, 14));
         assert_eq!(
             ev_head_after.record_hash, relay_head_after.2,
             "eventlog head hash must match local-relay.db head hash after resync"
         );
 
-        // 5. Authenticate a fresh client and subscribe to verify contiguous signed chain seq 1..11!
+        // 5. Authenticate a fresh client and subscribe to verify contiguous signed chain seq 1..14!
         let mut client2 = broker2.open_in_process_client();
         client2
             .send_json(&json!({
@@ -15525,9 +15555,9 @@ done
             }
         }
         assert!(!saw_cmd_during_sub, "no command envelopes may be replayed");
-        assert_eq!(received.len(), 11, "client must receive all 11 contiguous records");
+        assert_eq!(received.len(), 14, "client must receive all 14 contiguous records");
 
-        // Verify hash-chain continuity across ALL seq 1..11 and exact preservation of seq 1..6 hashes!
+        // Verify hash-chain continuity across ALL seq 1..14 and exact preservation of seq 1..8 hashes!
         let mut expected_prev = genesis_hash();
         let mut latest_by_item: HashMap<String, RecordBody> = HashMap::new();
         for (idx, (env, body, hash)) in received.iter().enumerate() {
@@ -15535,7 +15565,7 @@ done
             assert_eq!(env.epoch, 0);
             assert_eq!(env.seq, expected_seq);
             assert_eq!(env.prev, b64u(&expected_prev), "prev hash broken at seq {expected_seq}");
-            if idx < 6 {
+            if idx < 8 {
                 assert_eq!(
                     b64u(hash),
                     orig_prefix_hashes[idx].1,
@@ -15567,8 +15597,8 @@ done
         let daemon3 = start_test_daemon(dir.path()).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let broker3 = daemon3.broker.as_ref().expect("broker3");
-        assert_eq!(broker3.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 11);
-        assert_eq!(daemon3.shared.events.head(&desc.thread).unwrap().unwrap().seq, 11);
+        assert_eq!(broker3.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 14);
+        assert_eq!(daemon3.shared.events.head(&desc.thread).unwrap().unwrap().seq, 14);
         daemon3.shutdown().await;
     }
 

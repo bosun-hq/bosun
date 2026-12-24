@@ -142,6 +142,8 @@ impl EngineShared {
         if let Err(err) = self.events.erase_thread(thread) {
             error!(%thread, error = %err, "failed to erase a deleted thread");
         }
+        self.run_progress.forget(thread);
+        self.push_changed();
     }
 
     pub(crate) fn local_list(&self) -> Option<DeviceList> {

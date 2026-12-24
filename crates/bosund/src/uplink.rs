@@ -79,6 +79,7 @@ impl EngineShared {
 
     /// The previous relay session ended or a new one is still loading keys.
     pub(crate) fn uplink_pause(&self) {
+        self.push_disconnect();
         *self.uplink.session.lock().unwrap() = Session::default();
     }
 
@@ -100,6 +101,11 @@ impl EngineShared {
         for thread in threads {
             self.uplink_start_thread(&thread);
         }
+        self.push_connect();
+    }
+
+    pub(crate) fn uplink_is_stopped(&self, thread: &str) -> bool {
+        self.uplink.session.lock().unwrap().threads.get(thread).is_some_and(|sending| sending.stopped)
     }
 
     /// Grants the relay has not confirmed yet, in the order they were made.
@@ -209,6 +215,7 @@ impl EngineShared {
                 };
                 self.uplink_settle_one(thread);
                 self.uplink_confirm(thread, at);
+                self.push_confirmed(thread, at);
                 self.uplink_pump(thread);
                 self.continue_deletion(thread);
             }
@@ -230,7 +237,7 @@ impl EngineShared {
                     }
                 }
             }
-            _ => {}
+            _ => self.push_on_message(msg),
         }
     }
 

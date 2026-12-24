@@ -1,5 +1,5 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
-// `WAIT` never ends, `LARGE n` answers with n characters, and every other prompt is echoed.
+// `WAIT` never ends, `ASK` wants a command approved, `LARGE n` answers with n characters, and every other prompt is echoed.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -11,6 +11,7 @@ const send = (message: object) => process.stdout.write(JSON.stringify(message) +
 let thread = "";
 let active: { id: string; stopped: boolean } | undefined;
 let turns = 0;
+let answered = () => {};
 
 async function turn(prompt: string, live: NonNullable<typeof active>) {
   const item = { type: "agentMessage", id: `msg_${crypto.randomUUID()}`, text: "" };
@@ -26,6 +27,10 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
     send({ method: "item/agentMessage/delta", params: { ...at, itemId: item.id, delta: piece } });
     await Bun.sleep(gap);
   }
+  if (prompt.includes("ASK")) {
+    send({ id: 900, method: "item/commandExecution/requestApproval", params: { ...at, itemId: "cmd_1", command: "make deploy", cwd: process.cwd() } });
+    await new Promise<void>(resolve => { answered = resolve; });
+  }
   while (prompt.includes("WAIT") && !live.stopped) await Bun.sleep(10);
   if (!live.stopped) send({ method: "item/completed", params: { ...at, item: { ...item, text } } });
   active = undefined;
@@ -34,6 +39,7 @@ async function turn(prompt: string, live: NonNullable<typeof active>) {
 
 for await (const line of createInterface({ input: process.stdin })) {
   const { id, method, params } = JSON.parse(line);
+  if (id === 900 && method === undefined) { answered(); continue; }
   const reply = (result: unknown) => send({ id, result });
   switch (method) {
     case "thread/start":

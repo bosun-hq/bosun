@@ -3,7 +3,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import type { RecordBody } from "@bosun/protocol";
+import { signActivityKey, type PushDelivery } from "@bosun/identity";
+import { b64u, type RecordBody } from "@bosun/protocol";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
 
@@ -127,6 +128,31 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     relayDb(daemon, db => db.run(`INSERT INTO devlist (${Object.keys(forgotten)}) VALUES (${Object.keys(forgotten).map(() => "?")})`, Object.values(forgotten)));
     daemon.start();
     await client.waitFor(thread, reply("ok: waits"), "reply once the list is back", 15_000);
+  }, 60_000);
+
+  test("phones hear about work, questions and the end of it", async () => {
+    const delivered: PushDelivery[] = [];
+    daemon = await Daemon.create({ push: {
+      capabilities: { apns: true, fcm: false, web: false }, deliver: async delivery => { delivered.push(delivery); return "accepted"; },
+    } });
+    const { client, account } = daemon.fx;
+    const key = b64u(client.keys.box.publicKey);
+    client.ws!.send(JSON.stringify({ v: 0, t: "push_register", notification: "11", update: "33",
+      activity: { token: "22", ...signActivityKey(account, client.keys, key, Date.now()) } }));
+    daemon.start();
+    const thread = await daemon.createThread(client, { mode: "approval_required" });
+    await daemon.send(client, thread, "ASK");
+    const card = await client.waitFor(thread, body => body.kind === "approval_request" && body.status === "waiting", "approval", 15_000);
+    await until(() => delivered.some(one => one.kind === "approval"), 5000, "notification");
+    await until(() => delivered.some(one => one.kind === "activity" && one.event === "update"), 5000, "activity");
+    const { request, bind } = card.data;
+    expect(await client.call({ op: "approve", thread, item: card.item, request, bind, decision: "approve_once", scope: "once" })).toMatchObject({ outcome: "accepted" });
+    await client.waitFor(thread, reply("ok: ASK"), "reply", 15_000);
+    await until(() => delivered.some(one => one.kind === "activity" && one.event === "end"), 10_000, "end of the activity");
+    expect(delivered.filter(one => one.kind === "approval")).toHaveLength(1);
+    const progress = client.bodies(thread).filter(body => body.kind === "run_progress").map(body => [body.status, body.data.waitingFor]);
+    expect(progress).toEqual([["running", undefined], ["waiting", "approval"], ["running", undefined], ["completed", undefined]]);
+    expect(client.alerts).toEqual([]);
   }, 60_000);
 
   test("threads from before pairing appear in the account and stay in sync", async () => {
