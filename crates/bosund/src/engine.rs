@@ -6690,7 +6690,7 @@ impl EngineTurnDispatcher {
                                         kind: "error".to_owned(),
                                         run: Some(stream_run.clone()),
                                         ts: Utc::now().timestamp_millis(),
-                                        status: "completed".to_owned(),
+                                        status: "failed".to_owned(),
                                         data: json!({
                                             "class": class,
                                             "retryable": true,

@@ -222,6 +222,24 @@ async fn a_restarted_daemon_resumes_the_session_of_a_turn_it_did_not_see_end() {
 }
 
 #[tokio::test]
+async fn a_reconnect_of_codex_is_an_error_that_says_it_goes_on() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"turn/start"'*) begin
+          note error '"willRetry":true,"error":{{"message":"Reconnecting... waiting for network","codexErrorInfo":{{"responseStreamDisconnected":{{"httpStatusCode":null}}}}}}'
+          item completed '{{"type":"agentMessage","id":"m","text":"ANSWER"}}'; finish completed;;"#
+    )).await;
+    f.send("go").await;
+    assert_eq!(f.ended(1).await.status, "completed");
+    let errors = f.of_kind("error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].status, "failed");
+    assert_eq!(errors[0].data, json!({
+        "class": "transport_error", "retryable": true, "willRetry": true, "message": "Reconnecting... waiting for network",
+    }));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_usage_limit_is_on_the_run_and_never_a_separate_error() {
     let mut f = Fixture::new("read_only",
         r#"*'"method":"turn/start"'*) begin; finish failed '{"message":"limit","codexErrorInfo":"usageLimitExceeded"}';;
