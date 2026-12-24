@@ -920,7 +920,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
     ) -> Result<QueueAck, StoreError> {
-        self.enqueue_with_hold(thread_id, payload_json, via, false)
+        self.enqueue_with_hold(thread_id, payload_json, via, false, None)
     }
 
     pub(crate) fn enqueue_with_hold(
@@ -929,6 +929,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
         held: bool,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -940,9 +941,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?9, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -970,6 +971,7 @@ impl QueueStore {
         thread_id: &str,
         payload_json: &str,
         via: QueueVia,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -986,9 +988,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?8, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -1430,6 +1432,13 @@ impl QueueStore {
              WHERE status = 'delivering'",
             params![ts],
         )?;
+        // The process may have stopped before it published the message, so its turn publishes it.
+        tx.execute(
+            "UPDATE message_queue
+             SET payload_json = json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run')
+             WHERE status = 'queued' AND json_extract(payload_json, '$.signedQueue') = 0",
+            [],
+        )?;
         let threads = {
             let mut stmt = tx.prepare(
                 "SELECT DISTINCT thread_id FROM message_queue
@@ -1467,6 +1476,23 @@ impl QueueStore {
             .query_map(params![thread_id], Self::map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((rev, items))
+    }
+
+    /// Finds the message `item`, also after it ran or was cancelled.
+    pub(crate) fn find_message(&self, thread_id: &str, item: &str) -> Result<Option<QueueItem>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue
+                 WHERE dedup_key = ?2
+                    OR (thread_id = ?1 AND status IN ('queued', 'delivering') AND json_extract(payload_json, '$.item') = ?2)",
+                params![thread_id, item],
+                Self::map_row,
+            )
+            .optional()?)
     }
 
     pub fn depth(&self, thread_id: &str) -> Result<usize, StoreError> {

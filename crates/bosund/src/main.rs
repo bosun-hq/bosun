@@ -1640,7 +1640,7 @@ async fn cmd_task(
             let q = QueueStore::open(&paths.queue_db)?;
             let payload = serde_json::to_string(&json!({ "text": text }))?;
             let ack = if steer {
-                q.enqueue_at_head(&thread, &payload, QueueVia::User)?
+                q.enqueue_at_head(&thread, &payload, QueueVia::User, None)?
             } else {
                 q.enqueue(&thread, &payload, QueueVia::User)?
             };

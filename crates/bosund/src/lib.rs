@@ -68,6 +68,7 @@ mod task_attachments;
 mod task_carry;
 mod task_pause;
 mod peer_commands;
+mod repeats;
 mod task_actions;
 mod task_followup;
 mod task_peers;
