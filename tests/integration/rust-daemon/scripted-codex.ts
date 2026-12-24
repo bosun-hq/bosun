@@ -86,7 +86,8 @@ if (import.meta.main) {
       send({ method: "item/completed", params: { threadId: thread, turnId: id, item } });
     };
     log({ event: "turn", thread, prompt, from });
-    const script = work.split("\n").find(line => line.startsWith("RUN "));
+    // Context from an earlier attempt comes first and may quote its script.
+    const script = work.split("\n").findLast(line => line.startsWith("RUN "));
     let steps: Step[] = [{ say: "ok: " + prompt }];
     if (script) steps = JSON.parse(script.slice(4));
     let error: object | undefined;

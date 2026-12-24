@@ -19,7 +19,9 @@ use crate::engine::EngineShared;
 use crate::identity_ext::{open_grant, DeviceList};
 use crate::protocol::{RecordBody, RecordEnvelope, MAX_ENVELOPE_BYTES};
 use crate::secrets::tool_result;
+use crate::task_carry::Entry;
 use crate::task_outcome::cut_utf8;
+use crate::thread_ops::HandoffBoundary;
 use crate::upgrade::RemoteUpgradeSocket;
 
 pub(crate) const RECALL_TOOLS: [&str; 3] = ["bosun_thread_read", "bosun_search", "bosun_thread_list"];
@@ -160,7 +162,7 @@ fn parse(tool: &str, args: &Value) -> Option<Call> {
 }
 
 /// Hides what looks like a credential, and the bindings that approve something.
-fn screen(text: &str, binds: &HashSet<String>) -> String {
+pub(crate) fn screen(text: &str, binds: &HashSet<String>) -> String {
     static CREDENTIAL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new_many(&[
             r"-----BEGIN [^-]*PRIVATE KEY-----(?s:.*?)(?:-----END [^-]*PRIVATE KEY-----|\z)",
@@ -480,13 +482,23 @@ impl<'a> Remote<'a> {
         }
     }
 
-    /// Reads a whole thread. Every record must follow the one before it, up to the relay's head.
     async fn history(&mut self, thread: &str, ring: &Ring) -> Result<Option<History>, Denial> {
+        let mut history = History::default();
+        self.records(thread, ring, |_, body| history.add(body)).await?;
+        Ok((history.seen > 0).then_some(history))
+    }
+
+    /// Reads a whole thread. Every record must follow the one before it, up to the relay's head.
+    async fn records(
+        &mut self,
+        thread: &str,
+        ring: &Ring,
+        mut add: impl FnMut(HandoffBoundary, RecordBody),
+    ) -> Result<(), Denial> {
         self.ask(&json!({ "v": 0, "t": "sub", "thread": thread, "epoch": 0, "after": 0 })).await?;
         let writer = self.list.get(&ring.writer).ok_or("unavailable")?.sign;
-        let mut history = History::default();
         let (mut epoch, mut seq, mut hash) = (0, 0, [0; 32]);
-        let mut bytes = 0;
+        let (mut count, mut bytes) = (0, 0);
         loop {
             let message = self.next().await?;
             if message["thread"] != thread {
@@ -501,24 +513,42 @@ impl<'a> Remote<'a> {
                 if !follows
                     || record.author != ring.writer
                     || record.prev != crate::crypto::b64u(&hash)
-                    || history.seen >= MAX_REMOTE_RECORDS
+                    || count >= MAX_REMOTE_RECORDS
                     || bytes > MAX_REMOTE_BYTES
                 {
                     return Err("unavailable");
                 }
                 let (body, next) = crate::crypto::open_record(&record, &writer, key).map_err(|_| "unavailable")?;
                 (epoch, seq, hash) = (record.epoch, record.seq, next);
-                history.add(body);
+                count += 1;
+                add(HandoffBoundary { epoch, seq, hash: crate::crypto::b64u(&hash) }, body);
             } else if message["t"] == "page_end" && message["more"] != true {
-                if history.seen == 0 {
-                    return Ok(None);
+                if count == 0 {
+                    return Ok(());
                 }
                 let head = &message["head"];
                 let is_whole = head["epoch"] == epoch && head["seq"] == seq && head["hash"] == crate::crypto::b64u(&hash);
-                return if is_whole { Ok(Some(history)) } else { Err("unavailable") };
+                return if is_whole { Ok(()) } else { Err("unavailable") };
             }
         }
     }
+}
+
+/// All records of a thread that `writer` writes on another machine, opened with the key this machine has.
+pub(crate) async fn read_remote_records(
+    shared: &EngineShared,
+    thread: &str,
+    writer: &str,
+    (key, secret): (&str, [u8; 32]),
+) -> Result<Vec<Entry>, Denial> {
+    let ring = Ring { writer: writer.to_owned(), keys: HashMap::from([(key.to_owned(), secret)]) };
+    let mut entries = Vec::new();
+    let read = async {
+        let mut remote = Remote::connect(shared).await?.ok_or("unavailable")?;
+        remote.records(thread, &ring, |at, body| entries.push(Entry { at, body: Some(body) })).await
+    };
+    tokio::time::timeout(REMOTE_TIMEOUT, read).await.map_err(|_| "unavailable")??;
+    Ok(entries)
 }
 
 impl EngineShared {

@@ -1265,6 +1265,8 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) profile: Option<String>,
     #[serde(default)]
     pub(crate) context: Option<crate::project_context::ProjectContext>,
+    #[serde(default)]
+    pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) text: String,
     pub(crate) child_key: ChildThreadKeyMaterial,
     pub(crate) spawn_digest: String,
@@ -5113,6 +5115,9 @@ impl EngineTurnDispatcher {
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut carried =
+                payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
+            let carried_text = carried.as_ref().and_then(crate::task_carry::Carried::prompt);
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let stream_compacted = Arc::clone(&compacted);
@@ -5198,6 +5203,9 @@ impl EngineTurnDispatcher {
                     };
                     if !matches!(ev, TurnEvent::Failed { .. }) {
                         stream_results.accept(&stream_run);
+                        if let Some(carried) = carried.take() {
+                            carried.accept(&stream_shared, &stream_tid, &stream_run);
+                        }
                     }
                     match ev {
                         TurnEvent::SessionStarted { native_session_id } => {
@@ -6756,12 +6764,13 @@ impl EngineTurnDispatcher {
             // The runtime has the message already, if it kept the conversation.
             let goes_on = payload["continues"] == true
                 && self.shared.events.get_thread(thread_id).is_ok_and(|row| row.is_some_and(|row| row.native_session_id.is_some()));
+            let carried_text = carried_text.filter(|_| !goes_on);
             let (header, prompt) =
                 if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
             let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -24191,6 +24200,7 @@ done
             base: None,
             profile: None,
             context: None,
+            handoff: None,
             text: "remote work".into(),
             child_key: ChildThreadKeyMaterial {
                 thread: "thr_in".into(), nonce: "n".into(), key_id: "k1".into(), secret: [7; 32],

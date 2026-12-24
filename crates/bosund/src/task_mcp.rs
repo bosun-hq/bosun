@@ -1533,6 +1533,9 @@ pub(crate) struct PreparedSpawnEntry {
     /// Passages captured in the parent's thread that the child may read.
     #[serde(default)]
     pub(crate) refs: Vec<String>,
+    /// Context from the paused attempt before this one.
+    #[serde(default)]
+    pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) not_after_ms: Option<i64>,
     pub(crate) raw_peers: Vec<String>,
     pub(crate) raw_deps: Vec<String>,
@@ -2252,6 +2255,7 @@ async fn handle_spawn_batch(
             returns,
             refs,
             not_after_ms,
+            handoff: None,
             raw_peers,
             raw_deps,
             resolved_peers: Vec::new(),

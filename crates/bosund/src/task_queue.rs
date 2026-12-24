@@ -23,6 +23,7 @@ use crate::protocol::{
 };
 use crate::task_outcome::{self, Contract};
 use crate::task_mcp::{next_attempt_id, PreparedSpawnEntry};
+use crate::task_carry;
 use crate::task_refs;
 use crate::task_store;
 use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime};
@@ -375,6 +376,9 @@ fn send_local(
     if let Some(ref schema) = e.returns {
         task_outcome::put_contract(shared, &e.attempt_id, &Contract::new(schema.clone()));
     }
+    if let Some(ref handoff) = e.handoff {
+        task_carry::put(shared, &e.attempt_id, handoff);
+    }
     task_refs::share(shared, &e.child_thread, e.refs.iter().filter_map(|id| Some((id.clone(), shared.stored_ref(id)?))));
     // The child's first message, so an opened child thread shows what it was asked.
     let _ = shared.emit_thread_record(
@@ -487,6 +491,9 @@ fn send_remote(
     if let Some(ref schema) = e.returns {
         wire.insert("returns".into(), schema.clone());
     }
+    if let Some(ref handoff) = e.handoff {
+        wire.insert("handoff".into(), json!(handoff));
+    }
 
     // An older daemon does not know the field.
     let knows_context = shared
@@ -554,6 +561,7 @@ fn delegation_of(shared: &EngineShared, orch: &Orchestrator, task: &SubtaskRecor
             base: None,
             returns: None,
             refs: Vec::new(),
+            handoff: None,
             not_after_ms: None,
             raw_peers: Vec::new(),
             raw_deps: Vec::new(),
@@ -602,6 +610,8 @@ pub(crate) fn next_attempt(
         }
         e.is_local = target == shared.identity.device;
         e.target = target;
+        // The user let the context go to the first machine only.
+        e.handoff = None;
     }
     if change.project.is_some() || change.model.is_some() {
         e.project_id = change.project.unwrap_or_else(|| e.project_id.clone());

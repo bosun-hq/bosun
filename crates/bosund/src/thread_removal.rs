@@ -51,6 +51,7 @@ pub(crate) fn forget_tasks(shared: &EngineShared, orch: &Orchestrator, thread: &
             (task_store::DELEGATION, &task.task_id),
             (task_store::STAGED, &task.task_id),
             (task_store::CONTRACT, &task.attempt_id),
+            (task_store::HANDOFF, &task.attempt_id),
             (task_store::RESULT_PENDING, &task.attempt_id),
         ] {
             if let Err(err) = shared.task_store.remove(kind, id) {
