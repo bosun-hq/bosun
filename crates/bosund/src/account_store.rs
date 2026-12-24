@@ -332,16 +332,44 @@ impl EventStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn put_deletion(&self, deletion: &Deletion) -> Result<(), StoreError> {
-        self.change(
-            "INSERT OR IGNORE INTO thread_deletions (thread_id, account, remote, nonce) VALUES (?1, ?2, ?3, ?4)",
-            params![
-                deletion.thread,
-                deletion.account,
-                deletion.route == DirectRouteTarget::Remote,
-                deletion.nonce
-            ],
-        )
+    pub(crate) fn put_deletions(&self, deletions: &[Deletion]) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for deletion in deletions {
+            tx.execute(
+                "INSERT OR IGNORE INTO thread_deletions (thread_id, account, remote, nonce) VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    deletion.thread,
+                    deletion.account,
+                    deletion.route == DirectRouteTarget::Remote,
+                    deletion.nonce
+                ],
+            )?;
+        }
+        Ok(tx.commit()?)
+    }
+
+    pub(crate) fn was_deleted(&self, thread: &str) -> Result<bool, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT EXISTS (SELECT 1 FROM thread_deletions WHERE thread_id = ?1)",
+            params![thread],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// The threads of the subtasks that a thread started on other machines, with their machines.
+    /// Every attempt had a card.
+    pub(crate) fn children_elsewhere(&self, thread: &str, here: &str) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(payload_json, '$.data.childThread'), json_extract(payload_json, '$.data.target.machine')
+             FROM records WHERE thread_id = ?1 AND instr(payload_json, 'childThread') > 0
+               AND json_extract(payload_json, '$.kind') = 'task'
+               AND json_type(payload_json, '$.data.childThread') = 'text'
+               AND json_extract(payload_json, '$.data.target.machine') <> ?2",
+        )?;
+        let rows = stmt.query_map(params![thread, here], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn save_deletion_marker(&self, thread: &str, marker: &str) -> Result<(), StoreError> {

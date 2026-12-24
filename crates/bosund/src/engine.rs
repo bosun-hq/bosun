@@ -510,6 +510,7 @@ pub async fn start_daemon(
         Some(Arc::clone(&permissions)),
     ));
     let mcp = Arc::new(McpManager::open(&paths.home, &identity.device)?);
+    mcp.register_server(crate::recall::registration());
     let artifacts = Arc::new(
         ArtifactStore::open(paths.home.join("artifacts.json"))
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
@@ -740,6 +741,7 @@ pub async fn start_daemon(
         }
     }
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
+    crate::thread_removal::resume(&shared, &queue_engine);
     // A person decides whether to go on with an interrupted turn. A subtask has nobody to ask.
     let subtasks: std::collections::HashSet<String> = shared
         .current_orchestrator()
@@ -1265,6 +1267,10 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) profile: Option<String>,
     #[serde(default)]
     pub(crate) context: Option<crate::project_context::ProjectContext>,
+    #[serde(default)]
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    #[serde(default)]
+    pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) text: String,
     pub(crate) child_key: ChildThreadKeyMaterial,
     pub(crate) spawn_digest: String,
@@ -2872,7 +2878,7 @@ impl EngineShared {
         }
         let described = self.limits.describe(thread_id, body);
         let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
-        for record in self.limit_records(thread_id, state.parent_thread.is_some(), body) {
+        for record in self.limit_records(thread_id, state.task_id.as_deref(), body) {
             self.append_thread_record(thread_id, state, &record)?;
         }
         if let Some(changed) = self.run_progress.after(thread_id, body) {
@@ -3269,6 +3275,7 @@ fn task_card_record(
         TaskState::Queued => "pending",
         TaskState::WaitingApproval
         | TaskState::WaitingInput
+        | TaskState::Paused
         | TaskState::PendingPolicy
         | TaskState::Blocked
         | TaskState::BlockedFailed => "waiting",
@@ -3507,6 +3514,7 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
     let Some(orch) = shared.current_orchestrator() else {
         return;
     };
+    crate::task_pause::recover(shared, &orch);
     let settled = orch.settle_after_restart(|child_thread| {
         // An unreadable queue must not make a task look dead.
         shared
@@ -4521,7 +4529,7 @@ impl EngineTurnDispatcher {
             if !crate::thread_move::may_run(&self.shared, thread_id) {
                 return DispatchOutcome::RetryLater("thread_held".into());
             }
-            let payload: Value = match serde_json::from_str(&item.payload_json) {
+            let mut payload: Value = match serde_json::from_str(&item.payload_json) {
                 Ok(v) => v,
                 Err(err) => return DispatchOutcome::Failed(format!("invalid queue payload: {err}")),
             };
@@ -4555,6 +4563,7 @@ impl EngineTurnDispatcher {
             if results.withdraw_consumed() {
                 return DispatchOutcome::Delivered;
             }
+            crate::task_attachments::adopt(&self.shared, thread_id, &mut payload).await;
             let attachments: Vec<BlobReference> = payload
                 .get("attachments")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -5109,37 +5118,7 @@ impl EngineTurnDispatcher {
             }
 
             if let Some(ref tid) = task_id {
-                if let Some(orch) = self.shared.current_orchestrator() {
-                    if let Some(task) = orch.get_task(tid) {
-                        orch.set_child_run(tid, &run_id);
-                        if task.state == TaskState::Accepted {
-                            if let Ok(updated) = orch.transition_task(tid, TaskState::Running) {
-                                emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                if updated.source_machine != self.shared.identity.device {
-                                    let child_route = self.shared.thread_route(thread_id);
-                                    let ack = json!({
-                                        "op": "task_ack",
-                                        "task": updated.task_id,
-                                        "attempt": updated.attempt_id,
-                                        "state": "running",
-                                        "run": run_id,
-                                    });
-                                    self.shared.settle_incoming_task(
-                                        &updated.attempt_id,
-                                        TaskState::Running,
-                                        &ack,
-                                    );
-                                    self.shared.send_task_ack_to_source(
-                                        child_route,
-                                        &updated.source_machine,
-                                        &ack,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.shared.task_wait_notify.notify_waiters();
-                }
+                task_outcome::begin_turn(&self.shared, tid, &run_id);
             }
 
             results.join_waiting();
@@ -5151,6 +5130,9 @@ impl EngineTurnDispatcher {
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );
             let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut carried =
+                payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
+            let carried_text = carried.as_ref().and_then(crate::task_carry::Carried::prompt);
 
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let stream_compacted = Arc::clone(&compacted);
@@ -5236,6 +5218,9 @@ impl EngineTurnDispatcher {
                     };
                     if !matches!(ev, TurnEvent::Failed { .. }) {
                         stream_results.accept(&stream_run);
+                        if let Some(carried) = carried.take() {
+                            carried.accept(&stream_shared, &stream_tid, &stream_run);
+                        }
                     }
                     match ev {
                         TurnEvent::SessionStarted { native_session_id } => {
@@ -6794,12 +6779,13 @@ impl EngineTurnDispatcher {
             // The runtime has the message already, if it kept the conversation.
             let goes_on = payload["continues"] == true
                 && self.shared.events.get_thread(thread_id).is_ok_and(|row| row.is_some_and(|row| row.native_session_id.is_some()));
+            let carried_text = carried_text.filter(|_| !goes_on);
             let (header, prompt) =
                 if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
             let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
                 prompt: self.shared.seed_prompt(
                     thread_id, payload["item"].as_str(), &run_id,
-                    [history.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
                         .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
                 ),
                 model: model.clone(),
@@ -9103,7 +9089,7 @@ fn apply_account_setting_envelope(
     }
     let next_hlc = (wall, n, dev.to_owned());
     if thread_limit::is_limit_setting(field) {
-        return shared.limits.apply_setting(next_hlc, &body["value"]);
+        return shared.limits.apply_setting(field, next_hlc, &body["value"]);
     }
     {
         let mut cur = shared.s3_setting_hlc.lock().unwrap();
@@ -10625,6 +10611,7 @@ fn build_discovery_inventory_with_extras(
         },
         "taskUserRetry": true,
         "pauseActions": true,
+        "taskRefCopies": true,
         "threadFork": true,
         "developmentPortPreviews": true,
         "prCheckoutRefusalDetails": true,
@@ -12360,6 +12347,7 @@ pub(crate) mod tests {
             "taskProfileChildren",
             "taskUserRetry",
             "pauseActions",
+            "taskRefCopies",
             "threadFork",
             "developmentPortPreviews",
             "prCheckoutRefusalDetails",
@@ -12846,6 +12834,14 @@ pub(crate) mod tests {
         assert_eq!(treopen.as_object().unwrap().len(), 7);
 
         // 10. thread_delete (STRICT closed 7-key accepted reply, then 6-key rejected reply on repeat!)
+        // The cancelled task's result starts a turn in the parent, and a busy thread is not deleted.
+        for _ in 0..200 {
+            let running = daemon.shared.threads.lock().unwrap()[&desc.thread].active_run.is_some();
+            if !running && daemon.queue_store.list_pending(&desc.thread).unwrap().1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let td_ok = call_client_cmd(
             &mut client,
             &bundle,
@@ -24259,6 +24255,8 @@ done
             base: None,
             profile: None,
             context: None,
+            attachments: Vec::new(),
+            handoff: None,
             text: "remote work".into(),
             child_key: ChildThreadKeyMaterial {
                 thread: "thr_in".into(), nonce: "n".into(), key_id: "k1".into(), secret: [7; 32],

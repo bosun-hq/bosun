@@ -1085,7 +1085,7 @@ fn blob_json(reference: &BlobReference) -> Value {
 
 /// Stores an attachment again for another thread, or for none. The person's own storage has no
 /// such limit, so those stay as they are, and so does one that can't be read any more.
-async fn copy_blob(
+pub(crate) async fn copy_blob(
     shared: &EngineShared,
     attachment: &Value,
     from: Option<&str>,

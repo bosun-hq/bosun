@@ -4,12 +4,13 @@ use serde_json::{json, Value};
 use tracing::error;
 
 use crate::crypto::command_digest;
-use crate::engine::{deliver_task_result_to_parent, EngineShared};
+use crate::engine::{deliver_task_result_to_parent, emit_task_card_if_tracked, EngineShared};
 use crate::orchestration::{Orchestrator, SharedPlan, SubtaskRecord, TaskPhase};
 use crate::protocol::{PermissionMode, RecordBody, RuntimeId, RuntimeModel, TaskState, MAX_ENVELOPE_BYTES};
+use crate::task_carry;
 use crate::task_mcp::{start_attempt, stop_attempt, TargetChecks};
 use crate::task_queue::{self, AttemptChange, Delegation, FAILED_START_LIMIT};
-use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime, ReassignDestination};
+use crate::thread_ops::{permission_mode_wire_str, profile_for_runtime, ParsedTaskRetry, ReassignDestination};
 
 const RETRY_LIMIT: u32 = 3;
 
@@ -37,9 +38,16 @@ fn default_model(shared: &EngineShared, target: &str, runtime: RuntimeId) -> Opt
 
 /// The exact work another attempt would repeat. The user's client signs its digest.
 fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> Option<Value> {
+    base_action(shared, task, d).filter(|action| !action["model"].is_null())
+}
+
+/// Its model is missing when none was named and the target publishes no default.
+fn base_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> Option<Value> {
     let e = &d.entry;
     if !e.resolved_deps.is_empty()
+        || e.handoff.is_some()
         || !e.refs.is_empty()
+        || !e.attachments.is_empty()
         || !e.resolved_peers.is_empty()
         || d.sent_text.as_ref().is_some_and(|sent| *sent != e.text)
     {
@@ -50,7 +58,7 @@ fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> 
     if is_worktree != base.is_some() {
         return None;
     }
-    let model = e.model.clone().or_else(|| default_model(shared, &e.target, e.runtime))?;
+    let model = e.model.clone().or_else(|| default_model(shared, &e.target, e.runtime));
     let profile = profile_for_runtime(e.runtime);
     let version = if profile.is_some() { 2 } else { 1 };
     let mut action = json!({
@@ -78,6 +86,43 @@ fn retry_action(shared: &EngineShared, task: &SubtaskRecord, d: &Delegation) -> 
         action["profile"] = json!(profile);
     }
     Some(action)
+}
+
+/// The same work on the machine and runtime that the user picked. The runtime keeps a model that was
+/// named for it, and any other gets its default.
+fn moved_action(shared: &EngineShared, mut action: Value, to: &ReassignDestination) -> Option<Value> {
+    if action["runtime"] != to.runtime.as_str() || action["modelSource"] != "sent" {
+        action["model"] = json!(default_model(shared, &to.target, to.runtime)?);
+        action["modelSource"] = json!("default");
+    }
+    let profile = profile_for_runtime(to.runtime);
+    let version = if profile.is_some() { 2 } else { 1 };
+    for (key, value) in [
+        ("v", json!(version)),
+        ("orchestrationVersion", json!(version)),
+        ("target", json!(to.target)),
+        ("project", json!(to.project)),
+        ("runtime", json!(to.runtime.as_str())),
+        ("workspace", json!("shared")),
+        ("base", Value::Null),
+    ] {
+        action[key] = value;
+    }
+    match profile {
+        Some(profile) => action["profile"] = json!(profile),
+        None => drop(action.as_object_mut()?.remove("profile")),
+    }
+    Some(action)
+}
+
+/// Whether the card offers to run the task elsewhere: it waits for its limit, or its machine is gone.
+fn can_move(task: &SubtaskRecord, d: &Delegation, limit: Option<&Value>) -> bool {
+    let is_stuck = match task.state {
+        TaskState::Paused => limit.is_some_and(|limit| limit["dispatch"].is_null()),
+        TaskState::Failed => task.reason.as_deref() == Some("target_revoked"),
+        _ => false,
+    };
+    is_stuck && d.user_retries < RETRY_LIMIT && d.failed_starts < FAILED_START_LIMIT
 }
 
 fn can_retry(task: &SubtaskRecord, d: &Delegation) -> bool {
@@ -111,9 +156,28 @@ pub(crate) fn add_context(shared: &EngineShared, task: &SubtaskRecord, card: &mu
     if text.len() > MAX_ENVELOPE_BYTES / 4 {
         return;
     }
-    card["contextSent"] = json!({ "text": text, "refs": crate::task_refs::to_json(&d.entry.refs), "attachments": [], "parentHistory": false });
+    let attachments: Vec<&str> = d.entry.attachments.iter().map(|meta| meta.id.as_str()).collect();
+    card["contextSent"] = json!({ "text": text, "refs": crate::task_refs::to_json(&d.entry.refs), "attachments": attachments, "parentHistory": false });
     if d.sent_text.is_none() {
         card["contextSent"]["unsent"] = json!(true);
+    }
+    let limit = shared.current_orchestrator().and_then(|orch| task_carry::pause_of(&orch, task));
+    if can_move(task, &d, limit.as_ref()) {
+        if let Some(mut action) = base_action(shared, task, &d) {
+            if action["model"].is_null() {
+                action["model"] = json!("default");
+            }
+            card["reassign"] = json!({
+                "used": d.user_retries,
+                "limit": RETRY_LIMIT,
+                "mode": permission_mode_wire_str(task.mode),
+                "action": action,
+            });
+            if let Some(reason) = limit.as_ref().map(|limit| &limit["noCarry"]).filter(|reason| !reason.is_null()) {
+                card["reassign"]["noCarry"] = reason.clone();
+            }
+        }
+        return;
     }
     if !can_retry(task, &d) {
         return;
@@ -179,30 +243,56 @@ pub(crate) async fn cancel(
     Ok(stopped)
 }
 
-/// The user runs an ended subtask again, on its machine or on the one named by `to`.
+/// The user runs an ended subtask again, on its machine or on the one named by `to`. A paused one can
+/// only move, and may give the new attempt its context.
 pub(crate) async fn retry(
     shared: &EngineShared,
     orch: &Orchestrator,
     task: &SubtaskRecord,
-    action: &str,
-    mode: PermissionMode,
-    to: Option<&ReassignDestination>,
+    command: &ParsedTaskRetry,
 ) -> Result<SubtaskRecord, Refusal> {
-    if !task.state.is_ended() {
+    let to = command.to.as_ref();
+    let limit = task_carry::pause_of(orch, task);
+    if !task.state.is_ended() && (limit.is_none() || to.is_none()) {
         return Err("busy");
     }
     if matches!(task.state, TaskState::Done | TaskState::Declined) {
         return Err("closed");
     }
-    if let Some(d) = task_queue::delegation(shared, &task.task_id) {
+    if limit.as_ref().is_some_and(|limit| !limit["dispatch"].is_null()) {
+        return Err("dispatch_unknown");
+    }
+    if let (Some(carry), Some(to)) = (&command.carry, to) {
+        task_carry::check(task, limit.as_ref(), carry, &to.target)?;
+    }
+    let delegation = task_queue::delegation(shared, &task.task_id);
+    let mut moved_model = None;
+    if let Some(ref d) = delegation {
         if d.failed_starts >= FAILED_START_LIMIT {
             return Err("breaker_open");
         }
         if d.user_retries >= RETRY_LIMIT {
             return Err("retry_limit");
         }
-        let offered = retry_action(shared, task, &d).and_then(|offer| command_digest(&offer).ok());
-        if offered.is_some_and(|offered| offered != action) {
+        if to.is_some_and(|to| to.target == task.target_machine && to.runtime == task.runtime) {
+            return Err("same_runtime");
+        }
+        let offered = match to {
+            None => retry_action(shared, task, d),
+            Some(to) => {
+                let base = base_action(shared, task, d);
+                if base.is_none() && limit.is_some() {
+                    return Err("bind_mismatch");
+                }
+                let action = base.map(|base| moved_action(shared, base, to).ok_or("runtime_unavailable")).transpose()?;
+                moved_model = action.as_ref().and_then(|action| action["model"].as_str().map(str::to_owned));
+                action
+            }
+        };
+        let offered = offered.and_then(|offer| command_digest(&offer).ok());
+        if offered.is_some_and(|offered| offered != command.action) {
+            // The user decides again on what the card says now.
+            emit_task_card_if_tracked(shared, orch, task);
             return Err("bind_mismatch");
         }
     }
@@ -214,6 +304,7 @@ pub(crate) async fn retry(
         target: to.map(|to| to.target.clone()),
         project: to.map(|to| to.project.clone()),
         runtime: to.map(|to| to.runtime),
+        model: moved_model,
         by_user: true,
         ..Default::default()
     };
@@ -223,7 +314,7 @@ pub(crate) async fn retry(
     let resolved = TargetChecks::new(shared, orch, parent_project)
         .resolve(&entry.target, &entry.project_id, entry.runtime, entry.model.as_deref())
         .map_err(|(code, _)| code)?;
-    for cap in [mode, parent_mode, resolved.cap] {
+    for cap in [command.mode, parent_mode, resolved.cap] {
         entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
     }
     if entry.profile.is_some() {
@@ -237,5 +328,23 @@ pub(crate) async fn retry(
     entry.target_trusted_auto_accept = resolved.trusted;
     entry.target_cap = resolved.cap;
     entry.has_peer_inventory = resolved.has_peer_inventory;
+    if to.is_some() {
+        entry.workspace = entry.workspace.as_ref().map(|_| "shared".to_owned());
+        entry.base = None;
+    }
+    if let (Some(carry), Some(d)) = (&command.carry, &delegation) {
+        let machines = [&task.target_machine, &next.entry.target];
+        if !machines.iter().all(|machine| task_carry::is_supported_on(shared, machine)) {
+            return Err("unsupported_target");
+        }
+        next.entry.handoff = Some(task_carry::take(shared, task, d, carry).await?);
+        // The pause may have ended while the thread was read.
+        if orch.get_task(&task.task_id).is_none_or(|now| now.state != task.state || now.attempt_id != task.attempt_id) {
+            return Err("closed");
+        }
+    }
+    if !task_queue::can_admit(shared, orch, &task.root_thread, 1) {
+        return Err("queue_full");
+    }
     start_attempt(shared, orch, task, next, "reassigned").await.map_err(|(code, _)| code)
 }
