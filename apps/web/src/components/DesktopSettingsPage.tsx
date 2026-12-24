@@ -1189,17 +1189,13 @@ export function DesktopSettingsPage({
                     <SettingSection title="工作区">
                       <SettingRow
                         label="自动清理隔离工作区"
-                        detail={
-                          isDesktopBridge
-                            ? "桌面桥接模式下由各机器守护进程策略管理。"
-                            : "自动清理已完成线程留下的隔离工作树。"
-                        }
+                        detail="自动清理已完成线程留下的隔离工作树。"
                         last
                       >
                         <ChoiceSelect<WorkspaceCleanupAfter>
                           ariaLabel="自动清理隔离工作区"
                           testId="settings-workspace-cleanup"
-                          disabled={isDesktopBridge || !activeMachine.online || cleanupBusyId === activeMachine.id}
+                          disabled={!activeMachine.online || cleanupBusyId === activeMachine.id}
                           value={activeMachine.workspaceCleanup ?? "24h"}
                           options={CLEANUP_CHOICES}
                           onChange={val => void handleCleanupChange(activeMachine.id, val)}
@@ -1317,7 +1313,7 @@ export function DesktopSettingsPage({
                       <ChoiceSelect<WorkspaceCleanupAfter>
                         ariaLabel={`${m.name} 自动清理隔离工作区`}
                         testId={`settings-project-cleanup:${m.id}`}
-                        disabled={isDesktopBridge || !m.online || cleanupBusyId === m.id}
+                        disabled={!m.online || cleanupBusyId === m.id}
                         value={m.workspaceCleanup ?? "24h"}
                         options={CLEANUP_CHOICES}
                         onChange={val => void handleCleanupChange(m.id, val)}

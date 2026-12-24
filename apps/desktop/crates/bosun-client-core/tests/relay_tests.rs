@@ -2240,11 +2240,14 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         }),
         native: None,
     };
-    // Records 1-4 arrive on subscribe; the daemon publishes the rest after a command.
+    let mut wake = user_message("itm_wake", "pending", "Scheduled check");
+    wake.data["origin"] = json!("agent");
+    // Records 1-5 arrive on subscribe; the daemon publishes the rest after a command.
     let bodies = [
         approval,
         question("itm_question", "req_1"),
         question("itm_optional", "req_2"),
+        wake,
         user_message("itm_q0", "pending", "Queued on another device"),
         user_message("itm_q0", "completed", "Queued on another device"),
         user_message("itm_q1", "pending", "Edited"),
@@ -2287,7 +2290,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let frame: Value = serde_json::from_str(text.as_str()).unwrap();
             if frame["t"] == "sub" && frame["thread"] == srv_thread {
-                for record in &records[..4] {
+                for record in &records[..5] {
                     ws.send(Message::Text(record.to_string().into())).await.unwrap();
                 }
             }
@@ -2303,7 +2306,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
             let published = match (body["op"].as_str().unwrap(), body["text"].as_str()) {
                 ("send", _) => {
                     reply["item"] = json!("itm_q1");
-                    &records[4..5]
+                    &records[5..6]
                 }
                 ("queue_edit", Some("Too late")) => {
                     reply["outcome"] = json!("rejected");
@@ -2320,8 +2323,8 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
                     reply["reason"] = json!("unsupported_op");
                     &[][..]
                 }
-                ("queue_edit", Some(_)) => &records[5..6],
-                ("queue_edit", None) if body["cancel"] == true => &records[6..7],
+                ("queue_edit", Some(_)) => &records[6..7],
+                ("queue_edit", None) if body["cancel"] == true => &records[7..8],
                 _ => &[][..],
             };
             for record in published {
@@ -2372,6 +2375,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
     assert_eq!(queue(), [("itm_q0".to_owned(), "Queued on another device".to_owned())]);
     let in_timeline = |id: &str| detail().unwrap().timeline.iter().any(|it| it.id() == id);
     assert!(!in_timeline("itm_q0"));
+    assert!(in_timeline("itm_wake"));
 
     // Queueing adopts the daemon's item ID; a dispatched message moves to the timeline.
     engine.queue_message(&thread_id, "Draft", vec![]).await.unwrap();

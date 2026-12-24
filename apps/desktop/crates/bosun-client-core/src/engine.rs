@@ -9518,9 +9518,11 @@ fn apply_verified_record_body(
                 .unwrap_or_default()
                 .to_owned();
             // `pending`/`waiting` messages are still in the daemon's queue, not in the conversation.
-            let queued = matches!(status, "pending" | "waiting");
+            // Agent-origin ones (wakes, subtask results) are not the user's to edit or remove.
+            let from_user = data.get("origin").and_then(Value::as_str) != Some("agent");
+            let queued = from_user && matches!(status, "pending" | "waiting");
             // Removed or expired before it was ever sent.
-            let withdrawn = status == "cancelled" && data.get("queue").is_some();
+            let withdrawn = from_user && status == "cancelled" && data.get("queue").is_some();
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if queued {
                     let attachment_count = data
