@@ -36,5 +36,6 @@ pub mod terminal;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;
+mod uplink;
 pub mod usage_history;
 pub mod wake;

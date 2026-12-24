@@ -101,7 +101,7 @@ use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
 use crate::thread_ops::{
-    build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
+    PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
     materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
@@ -554,6 +554,7 @@ pub async fn start_daemon(
         automation_store: Arc::clone(&automation_store),
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
+        uplink: Default::default(),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -1059,6 +1060,15 @@ pub(crate) struct ThreadRuntimeState {
     pub(crate) route: DirectRouteTarget,
 }
 
+impl ThreadRuntimeState {
+    /// The main chat of its project. Every header is derived from the previous one, so the role stays.
+    pub(crate) fn is_project_chat(&self) -> bool {
+        self.last_header
+            .as_ref()
+            .is_some_and(|header| header.data["role"] == PROJECT_CHAT_ROLE)
+    }
+}
+
 /// Minimal borrowed header peek for scanning persisted `RecordBody` JSON without allocating
 /// full `serde_json::Value` DOMs for large `data` payloads (assistant text, diffs, tool outputs).
 #[derive(serde::Deserialize)]
@@ -1279,6 +1289,7 @@ pub(crate) struct EngineShared {
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
     pub(crate) task_store: Arc<TaskStore>,
+    pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -2310,11 +2321,7 @@ impl EngineShared {
                             if let Ok(grants) =
                                 build_thread_grant(&committed, &session.list, &self.identity)
                             {
-                                for grant in grants {
-                                    if let Ok(raw) = serde_json::to_string(&grant) {
-                                        session.send_raw_envelope(self, raw);
-                                    }
-                                }
+                                session.send_thread_grants(self, &grants);
                                 self.incoming_tasks_threads
                                     .lock()
                                     .unwrap()
@@ -2344,11 +2351,7 @@ impl EngineShared {
             .map_err(|_| "unavailable")?;
             let grants = build_thread_grant(&committed, &session.list, &self.identity)
                 .map_err(|_| "unavailable")?;
-            for grant in grants {
-                if let Ok(raw) = serde_json::to_string(&grant) {
-                    session.send_raw_envelope(self, raw);
-                }
-            }
+            session.send_thread_grants(self, &grants);
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -2464,33 +2467,31 @@ impl EngineShared {
                 }
             }
         }
-        let Ok(records) = self.events.read_records(thread_id, epoch, 0, 4096) else {
-            return 0;
-        };
-        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs.
-        let mut latest_by_item: Vec<(usize, bool)> = Vec::new();
+        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs, and
+        // keep the payloads of items whose latest record is still active.
+        let mut latest_by_item: Vec<Option<String>> = Vec::new();
         let mut idx_by_item: HashMap<String, usize> = HashMap::new();
-        for (row_idx, stored) in records.iter().enumerate() {
-            let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
-                continue;
+        for page in self.events.record_pages(thread_id, epoch) {
+            let Ok(page) = page else {
+                return 0;
             };
-            let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
-            if let Some(&slot) = idx_by_item.get(peek.item.as_ref()) {
-                latest_by_item[slot] = (row_idx, active);
-            } else {
-                idx_by_item.insert(peek.item.into_owned(), latest_by_item.len());
-                latest_by_item.push((row_idx, active));
+            for stored in page {
+                let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
+                    continue;
+                };
+                let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
+                let slot = *idx_by_item.entry(peek.item.into_owned()).or_insert_with(|| {
+                    latest_by_item.push(None);
+                    latest_by_item.len() - 1
+                });
+                latest_by_item[slot] = active.then_some(stored.payload_json);
             }
         }
 
         let now = Utc::now().timestamp_millis();
         let mut reconciled = 0usize;
-        for (row_idx, active) in latest_by_item {
-            if !active {
-                continue;
-            }
-            let Ok(latest) = serde_json::from_str::<RecordBody>(&records[row_idx].payload_json)
-            else {
+        for payload in latest_by_item.into_iter().flatten() {
+            let Ok(latest) = serde_json::from_str::<RecordBody>(&payload) else {
                 continue;
             };
             match latest.kind.as_str() {
@@ -2616,23 +2617,27 @@ impl EngineShared {
         let payload_json =
             serde_json::to_string(body).map_err(|e| format!("serialize record body failed: {e}"))?;
         let hash_b64 = b64u(&hash);
+        let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
+        let synced = state.route == DirectRouteTarget::Remote;
         self.events
-            .append_record(
+            .append_record_with_envelope(
                 thread_id,
                 state.runtime,
                 epoch,
                 next_seq,
                 &hash_b64,
                 &payload_json,
+                synced.then_some(raw.as_str()),
             )
             .map_err(|e| format!("event store append failed: {e}"))?;
 
         state.seq = next_seq;
         state.last_hash = hash;
 
-        let route = state.route;
-        if let Ok(raw) = serde_json::to_string(&env) {
-            self.send_raw_envelope_on(route, raw);
+        if synced {
+            self.uplink_pump(thread_id);
+        } else {
+            self.send_raw_envelope_on(state.route, raw);
         }
 
         Ok(env)
@@ -2809,10 +2814,9 @@ pub(crate) fn provision_child_thread_for_subtask(
             })?;
             // The account relay must commit the writer's self-grant before it
             // accepts genesis. Use the same ordered route as the child's records.
+            shared.keep_thread_grants(child_route, &grants);
             for grant in &grants {
-                if let Ok(raw) = serde_json::to_string(grant) {
-                    shared.send_raw_envelope_on(child_route, raw);
-                }
+                shared.send_raw_envelope_on(child_route, grant.to_string());
             }
         }
     }
@@ -4491,6 +4495,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     runtime_gen: "gen_1".to_owned(),
                     project_id: project_id.clone(),
                     is_child: is_child_thread,
+                    project_chat: thread_meta.as_ref().is_some_and(ThreadRuntimeState::is_project_chat),
                     depth: active_depth,
                     task_id: task_id.clone(),
                     attempt_id: active_attempt_id.clone(),
@@ -6522,6 +6527,13 @@ impl EngineSession {
         None
     }
 
+    pub(crate) fn send_thread_grants(&self, shared: &EngineShared, grants: &[Value]) {
+        shared.keep_thread_grants(self.route, grants);
+        for grant in grants {
+            self.send_raw_envelope(shared, grant.to_string());
+        }
+    }
+
     pub(crate) fn send_raw_envelope(&self, _shared: &EngineShared, raw: String) {
         let _ = self.relay_tx.send(raw);
     }
@@ -7003,6 +7015,15 @@ pub(crate) async fn resync_diverged_eventlog_to_relay_async(
         };
     }
 
+    // Sealing the tail again gives it new hashes, so envelopes and positions kept from a previous
+    // account connection no longer describe this log.
+    if let Err(err) = shared.events.forget_uplink(thread_id) {
+        warn!(thread = %thread_id, error = %err, "failed to reset uplink state before replay");
+        return ResyncOutcome::Refused {
+            reason: "uplink_reset_failed",
+        };
+    }
+
     // 4. Replay record-by-record (NEVER commands), requiring explicit relay commit ack per record.
     let mut prev = initial_prev;
     let mut last_acked_seq = start_after_seq;
@@ -7455,6 +7476,7 @@ async fn run_in_process_engine(
                 ?outcome,
                 "skipping startup backfill/reconciliation for thread with unresolved relay divergence"
             );
+            wake_pending_queue(&shared, &tid);
             continue;
         }
         backfill_missing_workspace_record(&shared, &tid);
@@ -7467,6 +7489,7 @@ async fn run_in_process_engine(
             );
         }
         resume_thread_tasks(&shared, &tid);
+        wake_pending_queue(&shared, &tid);
     }
 
     // 4. Publish initial local discovery as soon as local account key is unlocked.
@@ -7584,6 +7607,7 @@ async fn run_in_process_engine(
                     prev.shutdown().await;
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
+                shared.uplink_pause();
                 *shared.remote_relay_url.lock().unwrap() = None;
                 *shared.remote_live_relay_url.lock().unwrap() = None;
                 if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
@@ -7704,8 +7728,10 @@ async fn run_in_process_engine(
                 if let Some(val) = maybe_remote {
                     if let Some(ref mut rs) = remote_session {
                         let msg_type = val.get("t").and_then(Value::as_str).unwrap_or_default();
+                        shared.uplink_on_message(&val);
                         match msg_type {
                             "welcome" => {
+                                shared.uplink_pause();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
                                 remote_sync = RemoteSyncState::default();
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
@@ -7757,6 +7783,18 @@ async fn run_in_process_engine(
                                     // Device presence alone does not imply a usable
                                     // writer. Hold both mailbox and live commands
                                     // until the final grant page has been applied.
+                                    // Unconfirmed grants go first: they hold keys of threads whose
+                                    // records are still waiting here.
+                                    for raw in shared.pending_grants() {
+                                        if let Ok(grant) = serde_json::from_str::<Value>(&raw) {
+                                            handle_inbound_message(
+                                                rs, &shared, &queue_engine, &grant,
+                                                DirectRouteTarget::Remote,
+                                            ).await;
+                                        }
+                                        shared.send_raw_envelope_on(DirectRouteTarget::Remote, raw);
+                                    }
+                                    shared.uplink_resume();
                                     if !std::mem::replace(&mut resent_task_outcomes, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
                                     }
@@ -8475,9 +8513,13 @@ fn apply_opened_grant(
     } else if is_thread_id(&opened.scope) {
         let mut backfill_workspace: Option<(String, String, String)> = None;
         let mut hydrated_new_thread = false;
+        let mut joined_account = false;
         {
             let mut threads = shared.threads.lock().unwrap();
             if let Some(existing) = threads.get_mut(&opened.scope) {
+                joined_account = route == DirectRouteTarget::Remote
+                    && existing.route != route
+                    && existing.active_run.is_none();
                 existing.key_id = opened.key;
                 existing.thread_key = opened.secret;
                 existing.route = route;
@@ -8511,10 +8553,14 @@ fn apply_opened_grant(
                 let mut has_workspace_record = false;
                 let mut hydrated_clean_at: Option<(u64, u64)> = None;
 
-                if let Ok(records) = shared.events.read_records(&opened.scope, epoch, 0, 4096) {
-                    let full_epoch_scanned = records.len() < 4096;
+                {
+                    let mut full_epoch_scanned = true;
                     let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    for stored in records {
+                    let records = shared.events.record_pages(&opened.scope, epoch).map_while(|page| {
+                        full_epoch_scanned = page.is_ok();
+                        page.ok()
+                    });
+                    for stored in records.flatten() {
                         // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
                         // for assistant/tool/command/file_change records during hydration.
                         let Ok(peek) =
@@ -8733,7 +8779,8 @@ fn apply_opened_grant(
                 None => true,
             }
         } else {
-            false
+            // The uplink sends an account thread's records in order whenever the relay can take them.
+            route == DirectRouteTarget::Remote
         };
         if let Some((tid, branch, base_commit)) = backfill_workspace {
             if relay_aligned {
@@ -8759,7 +8806,7 @@ fn apply_opened_grant(
                 }
             }
         }
-        if hydrated_new_thread && relay_aligned {
+        if (hydrated_new_thread || joined_account) && relay_aligned {
             let reconciled =
                 shared.reconcile_orphaned_thread_items(&opened.scope, "daemon_restarted", true);
             if reconciled > 0 {
@@ -8771,15 +8818,29 @@ fn apply_opened_grant(
             }
             resume_thread_tasks(shared, &opened.scope);
         }
-        if hydrated_new_thread {
-            if let Some(queue) = shared.current_queue_engine() {
-                if shared.queue_store.list_pending(&opened.scope).is_ok_and(|(_, pending)| {
-                    pending.iter().any(|item| !item.held)
-                }) {
-                    queue.wake_pump(&opened.scope);
-                }
-            }
+        if route == DirectRouteTarget::Remote && (hydrated_new_thread || joined_account) {
+            shared.uplink_start_thread(&opened.scope);
         }
+        // While the local session is still starting, `run_in_process_engine` first replays records the
+        // local relay missed. A turn writing at the same time would break the thread's record chain.
+        if hydrated_new_thread
+            && (route == DirectRouteTarget::Remote || shared.relay_tx.lock().unwrap().is_some())
+        {
+            wake_pending_queue(shared, &opened.scope);
+        }
+    }
+}
+
+fn wake_pending_queue(shared: &EngineShared, thread_id: &str) {
+    let Some(queue) = shared.current_queue_engine() else {
+        return;
+    };
+    if shared
+        .queue_store
+        .list_pending(thread_id)
+        .is_ok_and(|(_, pending)| pending.iter().any(|item| !item.held))
+    {
+        queue.wake_pump(thread_id);
     }
 }
 
@@ -9877,6 +9938,7 @@ fn build_discovery_inventory_with_extras(
         "worktreeWorkspace": true,
         "workspaceAttach": true,
         "scratchThreads": true,
+        "projectChat": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -11483,6 +11545,7 @@ mod tests {
             "worktreeWorkspace",
             "workspaceAttach",
             "scratchThreads",
+            "projectChat",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -14119,6 +14182,9 @@ done
         let shared = &daemon.shared;
         *shared.remote_relay_tx.lock().unwrap() = shared.relay_tx.lock().unwrap().clone();
         shared.threads.lock().unwrap().get_mut(tid).unwrap().route = DirectRouteTarget::Remote;
+        let head = daemon.events.head(tid).unwrap().unwrap();
+        daemon.events.confirm_uplink(tid, (head.epoch, head.seq)).unwrap();
+        shared.uplink_resume();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -14503,6 +14569,72 @@ done
         assert_eq!(records[1].status, "failed");
         assert_eq!(records[1].run, records[0].run);
         assert_eq!(records[1].data["error"], records[0].data["message"]);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_chat_keeps_its_role_and_settings_across_changes_and_a_long_history() {
+        let dir = tempdir().unwrap();
+        let daemon = start_test_daemon(dir.path()).await;
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let commands = [
+            json!({
+                "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce, "project": null,
+                "role": "project", "title": "Bosun", "runtime": "codex", "mode": "approval_required",
+            }),
+            json!({ "op": "thread_settings", "thread": desc.thread, "mode": "read_only" }),
+            json!({
+                "op": "thread_runtime_switch", "thread": desc.thread, "expectedRuntimeEpoch": 0,
+                "runtime": "claude",
+            }),
+        ];
+        for (n, body) in commands.iter().enumerate() {
+            let id = format!("cmd_role_{n}");
+            let device = &daemon.identity;
+            let cmd = build_command(&bundle.client, &device.device, &device.box_public, &id, body, None, None);
+            client.send_json(&serde_json::to_value(cmd.unwrap()).unwrap()).unwrap();
+            let reply = result_command_id(&bundle.client.device, &device.device, &id).unwrap();
+            let msg = recv_matching(&mut client, |m| m["t"] == "cmd" && m["id"] == reply.as_str()).await;
+            let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
+            let result: Value = open_command(&env, &device.sign_public, &bundle.client).unwrap();
+            assert_eq!(result["outcome"], "accepted", "{body}");
+        }
+        let note = |n: usize| RecordBody {
+            item: format!("itm_{n}"),
+            kind: "assistant_message".into(),
+            run: None,
+            ts: 1,
+            status: "completed".into(),
+            data: json!({ "text": "x" }),
+            native: None,
+        };
+        for n in 0..4_100 {
+            daemon.shared.emit_thread_record(&desc.thread, &note(n)).unwrap();
+        }
+        let mut header = daemon.shared.threads.lock().unwrap()[&desc.thread].last_header.clone().unwrap();
+        header.data["mode"] = json!("auto_edit");
+        daemon.shared.emit_thread_record(&desc.thread, &header).unwrap();
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(state) = daemon.shared.threads.lock().unwrap().get(&desc.thread).cloned() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restored project chat");
+        assert!(state.is_project_chat());
+        assert_eq!(state.last_header.unwrap().data["title"], "Bosun");
+        assert_eq!(state.runtime, RuntimeId::Claude);
+        assert_eq!(state.mode, PermissionMode::AutoEdit);
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let guidance = |project_chat| mcp.ensure_thread_endpoint(&desc.thread, false, project_chat).guidance;
+        assert!(guidance(true).contains("main chat") && guidance(true).starts_with(&guidance(false)));
         daemon.shutdown().await;
     }
 
@@ -15791,6 +15923,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -15864,6 +15997,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some("prj_1".into()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -16515,6 +16649,7 @@ done
                 mode: PermissionMode::ApprovalRequired, runtime_gen: "gen_fixture".into(),
                 project_id: None,
                 is_child: false,
+                project_chat: false,
                 depth: 0, task_id: None, attempt_id: None,
             });
             let body = json!({
@@ -18910,6 +19045,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19312,6 +19448,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19486,6 +19623,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19649,6 +19787,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20066,6 +20205,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20188,6 +20328,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20652,6 +20793,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20927,6 +21069,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: crate::task_mcp::MAX_NESTED_SUBTASK_DEPTH,
             task_id: Some("tsk_nested".into()),
             attempt_id: Some("tsk_nested.a1".into()),
@@ -21025,6 +21168,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21113,6 +21257,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21440,6 +21585,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: 1,
             task_id: Some("tsk_depth1".into()),
             attempt_id: Some("tsk_depth1.a1".into()),
@@ -21893,6 +22039,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -23155,6 +23302,166 @@ done
         wait_for_daemon_thread_ready(&daemon, &parent).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(results().len(), 3);
+        daemon.shutdown().await;
+    }
+
+    /// The account relay's rules for one thread: a pinned writer grant and a gapless hash chain.
+    #[derive(Default)]
+    struct StrictRelay {
+        grants: Vec<Value>,
+        log: Vec<(Value, String)>,
+        lose_replies: bool,
+    }
+
+    impl StrictRelay {
+        fn head(&self) -> Value {
+            self.log.last().map_or(Value::Null, |(rec, hash)| json!({ "epoch": 0, "seq": rec["seq"], "hash": hash }))
+        }
+
+        fn receive(&mut self, raw: &str) -> Option<Value> {
+            let msg: Value = serde_json::from_str(raw).unwrap();
+            let reply = match msg["t"].as_str().unwrap() {
+                "grant" => {
+                    self.grants.push(msg.clone());
+                    json!({ "v": 0, "t": "granted", "scope": msg["scope"], "key": msg["key"], "to": msg["to"] })
+                }
+                "rec" => {
+                    let env: RecordEnvelope = serde_json::from_value(msg.clone()).unwrap();
+                    let at = |t: &str| json!({ "v": 0, "t": t, "thread": env.thread, "epoch": env.epoch, "seq": env.seq });
+                    let prev = self.log.last().map_or(b64u(&genesis_hash()), |(_, hash)| hash.clone());
+                    if env.seq == self.log.len() as u64 + 1 && env.prev == prev {
+                        let sig = from_b64u_fixed::<64>(&env.sig).unwrap();
+                        let hash = crate::crypto::record_hash(
+                            &env.header(),
+                            &crate::crypto::from_b64u(&env.ct).unwrap(),
+                            &sig,
+                        )
+                        .unwrap();
+                        let reply = at("appended");
+                        self.log.push((msg, b64u(&hash)));
+                        reply
+                    } else {
+                        let mut reply = at("rejected");
+                        reply["code"] = json!("seq_conflict");
+                        reply["head"] = self.head();
+                        reply
+                    }
+                }
+                _ => return None,
+            };
+            (!self.lose_replies).then_some(reply)
+        }
+
+        /// Handles everything in flight until both sides are quiet.
+        fn settle(&mut self, shared: &EngineShared, wire: &mut mpsc::UnboundedReceiver<String>) {
+            while let Ok(raw) = wire.try_recv() {
+                if let Some(reply) = self.receive(&raw) {
+                    shared.uplink_on_message(&reply);
+                }
+            }
+        }
+
+        fn assert_holds(&self, daemon: &RunningDaemon, thread: &str) {
+            let local: Vec<String> = daemon
+                .events
+                .read_records(thread, 0, 0, 1000)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.record_hash)
+                .collect();
+            assert_eq!(self.log.iter().map(|(_, hash)| hash.clone()).collect::<Vec<_>>(), local);
+            assert!(daemon.events.outbox_after(thread, (0, 0), 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn records_the_relay_missed_are_sent_after_reconnect_and_restart() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let thread = desc.thread.clone();
+        let created = call_client_cmd(&mut client, &bundle, &daemon, "cmd_uplink", json!({
+            "op": "thread_create", "thread": thread, "nonce": desc.nonce,
+            "runtime": "codex", "mode": "read_only", "project": null,
+        })).await;
+        assert_eq!(created["outcome"], "accepted");
+        let note = |n: usize| RecordBody {
+            item: format!("ntc_{n}"),
+            kind: "notice".into(),
+            run: None,
+            ts: 1,
+            status: "completed".into(),
+            data: json!({ "n": n }),
+            native: None,
+        };
+        let connect = |daemon: &RunningDaemon| {
+            let (tx, wire) = mpsc::unbounded_channel();
+            *daemon.shared.remote_relay_tx.lock().unwrap() = Some(tx);
+            daemon.shared.uplink_resume();
+            wire
+        };
+
+        // The thread joins the account with one record only the local relay has, then writes more
+        // than one window of records offline.
+        let mut relay = StrictRelay::default();
+        daemon.shared.threads.lock().unwrap().get_mut(&thread).unwrap().route = DirectRouteTarget::Remote;
+        for n in 0..40 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 41);
+        relay.assert_holds(&daemon, &thread);
+
+        // Confirmations are lost with the connection: the relay's copy is recognised, not repeated.
+        relay.lose_replies = true;
+        for n in 40..43 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        relay.settle(&daemon.shared, &mut wire);
+        relay.lose_replies = false;
+        // These never leave the machine.
+        drop(wire);
+        for n in 43..46 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        let sealed = daemon.events.head(&thread).unwrap().unwrap();
+        drop(client);
+        let mut cfg = daemon.shared.config.lock().unwrap().clone();
+        cfg.live_relay = Some("wss://relay.invalid".into());
+        save_config(&daemon.paths, &cfg).unwrap();
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(tmp.path()).await;
+        wait_for_daemon_thread_ready(&daemon, &thread).await;
+        daemon.shared.threads.lock().unwrap().get_mut(&thread).unwrap().route = DirectRouteTarget::Remote;
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 47);
+        relay.assert_holds(&daemon, &thread);
+        assert_eq!(daemon.events.head(&thread).unwrap().unwrap(), sealed);
+
+        // An older build left records without envelopes. The relay never saw them, so they are
+        // sealed again, and the live chain continues from the new hash.
+        daemon.shared.uplink_pause();
+        for n in 46..49 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        daemon.events.clear_outbox(&thread).unwrap();
+        let mut wire = connect(&daemon);
+        daemon.shared.emit_thread_record(&thread, &note(49)).unwrap();
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 51);
+        relay.assert_holds(&daemon, &thread);
+
+        // A relay with a different history gets nothing more.
+        relay.log.last_mut().unwrap().1 = b64u(&[9u8; 32]);
+        daemon.shared.emit_thread_record(&thread, &note(50)).unwrap();
+        daemon.shared.emit_thread_record(&thread, &note(51)).unwrap();
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 51);
+        assert_eq!(daemon.events.outbox_after(&thread, (0, 0), 10).unwrap().len(), 2);
         daemon.shutdown().await;
     }
 }
