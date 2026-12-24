@@ -160,16 +160,18 @@ import {
   incomingTaskAttention,
   isIncomingTasksHeader,
   readIncomingTask,
-  spawnTexts,
   taskDecideCommand,
   type IncomingTask,
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
+import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
 import {
+  isOutcomeUnknown,
   MOVE_COMMAND_TIMEOUT_MS,
+  ThreadCreatedError,
   threadMovedError,
   ThreadMover,
   type MoveJob,
@@ -296,11 +298,6 @@ interface PendingOutboundMeta {
   threadId: ThreadId;
   update: MetaUpdate;
   inFlightDigest?: string;
-}
-
-/** Title of a thread that was never named. Every client derives the same one from the first message. */
-function titleFromMessage(text: string): string {
-  return [...text.trim()].slice(0, 48).join("");
 }
 
 function newStreamItem(itemId: string, startedAt: number, base: string): StreamItemState {
@@ -949,7 +946,6 @@ export class WebLiveSession implements BosunDataSource {
   /** The threads in which machines keep the tasks sent to them, with the newest record of each request. */
   private readonly incomingRecords = new Map<ThreadId, Map<string, RecordBody>>();
   /** The full texts of dispatched subtasks, by the machine that sent them and the attempt. */
-  private readonly spawnedTexts = new Map<string, string>();
   /** Approval reasons that name a machine this session does not know yet. */
   private readonly unnamedReasons: { threadId: ThreadId; itemId: string; raw: string }[] = [];
   private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
@@ -1025,6 +1021,8 @@ export class WebLiveSession implements BosunDataSource {
     }
   >();
   private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
+  /** The last answer of `threads()`, with the chains it was made from. */
+  private listed: { heads: readonly ThreadSummary[]; threads: ThreadSummary[] } | null = null;
   private pushWebSupported = false;
   private pushVapidPublicKey: string | undefined;
   private registeredWebPush: WebPushRegistrationPayload | null = null;
@@ -1268,10 +1266,12 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   threads(): ThreadSummary[] {
-    return this.mover
-      .chains()
-      .heads.filter(t => !this.incomingRecords.has(t.id))
-      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const { heads } = this.mover.chains();
+    if (this.listed?.heads !== heads) {
+      const threads = heads.filter(t => !this.incomingRecords.has(t.id)).sort((a, b) => b.updatedAt - a.updatedAt);
+      this.listed = { heads, threads };
+    }
+    return this.listed.threads;
   }
 
   isThreadDeleted(threadId: ThreadId): boolean {
@@ -1291,8 +1291,7 @@ export class WebLiveSession implements BosunDataSource {
       const location = this.threadsMap.get(threadId)?.summary.location;
       if (!location || location.machineRemoved) continue;
       for (const body of records.values()) {
-        const fullText = this.spawnedTexts.get(`${String(body.data.source)}:${String(body.data.attempt)}`);
-        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf, fullText });
+        const task = readIncomingTask(body, { threadId, target: location.machineId }, { machines, nameOf: this.machineNameOf });
         if (task?.state === "pending") out.push(task);
       }
     }
@@ -1489,6 +1488,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private emit(event: DataEvent): void {
+    this.mover.threadsChanged();
     if (event.type === "threads" || event.type === "machines" || event.type === "connection") this.mover.scheduleRecovery();
     for (const listener of this.listeners) {
       try {
@@ -2105,7 +2105,7 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
-    if (type === "expired" && typeof msg.id === "string") await this.settleWaitingMessage(msg.id, true);
+    if (type === "expired" && typeof msg.id === "string") await this.settleWaitingMessage(msg.id, "failed");
   }
 
   /** Shows a message as waiting once the relay keeps it for a machine that is offline. */
@@ -2122,11 +2122,12 @@ export class WebLiveSession implements BosunDataSource {
     return true;
   }
 
-  private async settleWaitingMessage(id: string, failed: boolean): Promise<void> {
+  /** Without a `problem` the message is done, and it goes from the list. */
+  private async settleWaitingMessage(id: string, problem?: "failed" | "unknown"): Promise<void> {
     const message = this.waiting.find(w => w.id === id);
     if (!message) return;
-    this.waiting = failed
-      ? this.waiting.map(w => (w === message ? { ...w, failed: true } : w))
+    this.waiting = problem
+      ? this.waiting.map(w => (w === message ? { ...w, [problem]: true } : w))
       : this.waiting.filter(w => w !== message);
     await this.saveWaiting(message.threadId);
   }
@@ -2135,10 +2136,10 @@ export class WebLiveSession implements BosunDataSource {
   private async forwardWaitingMessage(id: string, to: ThreadId): Promise<void> {
     const message = this.waiting.find(w => w.id === id);
     // Files were sealed for the old thread and are not kept here.
-    if (!message || message.files > 0 || !this.threadsMap.has(to)) return this.settleWaitingMessage(id, true);
-    await this.settleWaitingMessage(id, false);
-    void this.sendMessage(to, message.text).catch(async () => {
-      this.waiting.push({ ...message, threadId: to, failed: true });
+    if (!message || message.files > 0 || !this.mover.carriesOn(message.threadId, to)) return this.settleWaitingMessage(id, "failed");
+    await this.settleWaitingMessage(id);
+    void this.sendMessage(to, message.text).catch(async (err: unknown) => {
+      this.waiting.push({ ...message, threadId: to, ...(isOutcomeUnknown(err) ? { unknown: true } : { failed: true }) });
       await this.saveWaiting(to);
     });
   }
@@ -2153,7 +2154,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   async dismissWaitingMessage(_threadId: ThreadId, id: string): Promise<void> {
-    await this.settleWaitingMessage(id, false);
+    await this.settleWaitingMessage(id);
   }
 
   /** A device entry can make held-back grants, records and metadata verifiable. */
@@ -3375,7 +3376,9 @@ export class WebLiveSession implements BosunDataSource {
       await this.localStore.acknowledge(body.replyTo);
       const moved = body.outcome === "rejected" ? threadMovedError(body) : undefined;
       if (moved) await this.forwardWaitingMessage(body.replyTo, moved.to);
-      else await this.settleWaitingMessage(body.replyTo, body.outcome !== "accepted");
+      else {
+        await this.settleWaitingMessage(body.replyTo, body.outcome === "accepted" ? undefined : body.outcome === "rejected" ? "failed" : "unknown");
+      }
       if (!waiter) return;
       this.pendingCommands.delete(body.replyTo);
       clearTimeout(waiter.timer);
@@ -3521,7 +3524,6 @@ export class WebLiveSession implements BosunDataSource {
       this.incomingRecords.set(threadId, records);
       if (body.kind === "task_request" && this.admitItemPosition(threadId, body.item, pos, first)) records.set(body.item, body);
     }
-    for (const { attempt, text } of spawnTexts(body)) this.spawnedTexts.set(`${writerId}:${attempt}`, text);
     if (body.kind === "task_request") return;
     if (body.kind === "thread") {
       const shown = this.headerPositions.get(threadId);
@@ -4376,6 +4378,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
+    assertAttachmentsFit(input.attachments);
     const descriptor = input.id ?? newThread(this.accountId, input.machineId);
     const isProfileRuntime = input.runtimeId === "agy";
     const mode: PermissionMode = isProfileRuntime
@@ -4401,6 +4404,7 @@ export class WebLiveSession implements BosunDataSource {
       ...((input.role || input.home) && input.title ? { title: input.title } : {}),
       ...(context ? { context: { goal: context.goal, rules: context.rules, decisions: context.decisions } } : {}),
       ...(input.continues ? { continues: input.continues } : {}),
+      ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread, {
       ...(ackTimeoutMs ? { ackTimeoutMs } : {}),
@@ -4442,10 +4446,13 @@ export class WebLiveSession implements BosunDataSource {
       });
       this.emit({ type: "threads" });
     }
-    await this.followThread(descriptor.thread);
-
-    if (input.text.trim() || input.attachments?.length) {
-      await this.sendMessage(descriptor.thread, input.text, input.attachments);
+    try {
+      await this.followThread(descriptor.thread);
+      if (input.text.trim() || input.attachments?.length) {
+        await this.sendMessage(descriptor.thread, input.text, input.attachments);
+      }
+    } catch (err) {
+      throw new ThreadCreatedError(descriptor.thread, err);
     }
     return descriptor.thread;
   }

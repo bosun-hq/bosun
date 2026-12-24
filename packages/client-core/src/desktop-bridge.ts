@@ -1,3 +1,4 @@
+import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
@@ -25,8 +26,10 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
 import {
+  ThreadCreatedError,
   threadMovedError,
   ThreadMover,
   type MoveJob,
@@ -325,7 +328,7 @@ interface RustAppState {
     createdAtMs: number;
   }[];
   subtasks: RustSubtaskView[];
-  incomingTasks?: { threadId: string; machineId: string; record: RecordBody; fullText?: string }[];
+  incomingTasks?: { threadId: string; machineId: string; record: RecordBody }[];
   wakeJobs?: WakeJobRecord[];
   usage: {
     totalTokens: number;
@@ -410,8 +413,8 @@ export interface BridgeSnapshotPayload {
   buildInfo?: { client?: string; webDistDir?: string };
 }
 
-/** Largest single attachment the Rust core will seal (`MAX_BLOB_PLAINTEXT_BYTES`). */
-const MAX_BRIDGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+/** The Rust core sends no more with one message. */
+const MAX_BRIDGE_ATTACHMENTS = 16;
 /** All attachments of one message must fit the loopback host's request limit once base64url-encoded. */
 const MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
@@ -432,6 +435,7 @@ interface BridgeAttachmentPayload {
 async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
   const out: BridgeAttachmentPayload[] = [];
   let total = 0;
+  if ((attachments?.length ?? 0) > MAX_BRIDGE_ATTACHMENTS) throw new ProtocolError("too_many", ATTACHMENT_ERROR_TEXT.too_many!);
   for (const att of attachments ?? []) {
     let bytes: Uint8Array | null = null;
     if (att.blob) bytes = new Uint8Array(await att.blob.arrayBuffer());
@@ -441,7 +445,7 @@ async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promi
       continue;
     }
     total += bytes.byteLength;
-    if (bytes.byteLength > MAX_BRIDGE_ATTACHMENT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
+    if (bytes.byteLength > MAX_BLOB_PLAINTEXT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
       throw new ProtocolError("too_large", `附件超过 64 MB，无法发送：${att.name}`);
     }
     out.push({ id: att.id, name: att.name, mime: att.mime, bytes: bytes.byteLength, data: b64u(bytes) });
@@ -699,6 +703,18 @@ function saveMoveJobs(jobs: readonly MoveJob[]): void {
   }
 }
 
+interface SnapshotIndex {
+  snapshot: BridgeSnapshotPayload | null;
+  machines: ReadonlyMap<string, { online?: boolean; presenceUnknown?: boolean }>;
+  removedMachines: ReadonlySet<string>;
+  deletedThreads: ReadonlySet<string>;
+  /** By machine and project, and by project alone for one its own machine does not list. */
+  projectPaths: Map<string, string>;
+  /** The thread that sent off the subtask a thread works on. */
+  parents: Map<string, string>;
+  threads: Map<ThreadId, ThreadSummary>;
+}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -712,6 +728,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  private indexed: SnapshotIndex | null = null;
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
@@ -917,6 +934,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private emit(event: DataEvent): void {
+    this.mover?.threadsChanged();
     if (event.type === "threads") this.mover?.scheduleRecovery();
     for (const listener of this.listeners) {
       try {
@@ -1101,7 +1119,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private mapThreadSummary(t: RustThreadSummary, detail?: RustThreadDetail): ThreadSummary {
     const rtId = normalizeRuntimeId(t.runtime);
     const rtInfo = runtimeMeta(rtId);
-    const machineRemoved = this.snapshot?.state.removedMachineIds?.includes(t.machineId) ?? false;
+    const index = this.index();
+    const machine = index.machines.get(t.machineId);
+    const machineRemoved = index.removedMachines.has(t.machineId);
     const waiting = new Set<WaitingKind>();
     if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
@@ -1123,14 +1143,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const derivedParent =
       (typeof t.parentThreadId === "string" && t.parentThreadId.trim() && t.parentThreadId !== t.id
         ? t.parentThreadId.trim()
-        : undefined) ??
-      (this.snapshot?.state.subtasks ?? []).find(
-        sub => sub.childThreadId === t.id && sub.threadId && sub.threadId !== t.id,
-      )?.threadId;
+        : undefined) ?? index.parents.get(t.id);
     const projectPath = t.projectId
-      ? ((this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId && p.machineId === t.machineId)?.path ??
-          (this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId)?.path ??
-          "")
+      ? (index.projectPaths.get(`${t.machineId}\n${t.projectId}`) ?? index.projectPaths.get(t.projectId) ?? "")
       : "";
     const projectContext = readProjectContext(t.projectContext);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
@@ -1173,7 +1188,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       archived: t.archived,
       pinned: t.pinned,
       // Nobody can tell whether a run on a machine that can't be reached goes on.
-      running: Boolean(detail?.isRunning) && !this.snapshot?.state.machines?.some(m => m.id === t.machineId && !m.online && !m.presenceUnknown),
+      running: Boolean(detail?.isRunning) && !(machine && !machine.online && !machine.presenceUnknown),
       lastPreview: t.preview,
     };
   }
@@ -1183,9 +1198,38 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private allThreads(): ThreadSummary[] {
-    if (!this.snapshot) return [];
-    const details = this.snapshot.threadDetails ?? {};
-    return (this.snapshot.state.threads ?? []).map(t => this.mapThreadSummary(t, details[t.id]));
+    return [...this.index().threads.values()];
+  }
+
+  /** What each thread is looked up in. It belongs to one snapshot, which never changes. */
+  private index(): SnapshotIndex {
+    if (this.indexed && this.indexed.snapshot === this.snapshot) return this.indexed;
+    const state = this.snapshot?.state;
+    const byId = <T extends { id: string }>(rows: readonly T[] | undefined) => {
+      const out = new Map<string, T>();
+      for (const row of rows ?? []) if (!out.has(row.id)) out.set(row.id, row);
+      return out;
+    };
+    const index: SnapshotIndex = {
+      snapshot: this.snapshot,
+      machines: byId(state?.machines),
+      removedMachines: new Set(state?.removedMachineIds),
+      deletedThreads: new Set(state?.deletedThreadIds),
+      projectPaths: new Map(),
+      parents: new Map(),
+      threads: new Map(),
+    };
+    for (const { id, machineId, path } of state?.projects ?? []) {
+      for (const key of [`${machineId}\n${id}`, id]) if (!index.projectPaths.has(key)) index.projectPaths.set(key, path);
+    }
+    for (const { childThreadId: child, threadId } of state?.subtasks ?? []) {
+      if (child && threadId && threadId !== child && !index.parents.has(child)) index.parents.set(child, threadId);
+    }
+    this.indexed = index;
+    for (const t of state?.threads ?? []) {
+      index.threads.set(t.id, this.mapThreadSummary(t, this.snapshot?.threadDetails?.[t.id]));
+    }
+    return index;
   }
 
   private mapSubtaskView(sub: RustSubtaskView): SubtaskItem {
@@ -1238,7 +1282,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   isThreadDeleted(threadId: ThreadId): boolean {
-    return this.snapshot?.state.deletedThreadIds?.includes(threadId) ?? false;
+    return this.index().deletedThreads.has(threadId);
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
@@ -1692,8 +1736,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const machines = this.machines();
     return state.incomingTasks
       .filter(entry => !state.removedMachineIds?.includes(entry.machineId))
-      .flatMap(({ threadId, machineId, record, fullText }) => {
-        const task = readIncomingTask(record, { threadId, target: machineId }, { machines, nameOf: this.machineNameOf, fullText });
+      .flatMap(({ threadId, machineId, record }) => {
+        const task = readIncomingTask(record, { threadId, target: machineId }, { machines, nameOf: this.machineNameOf });
         return task?.state === "pending" ? [task] : [];
       })
       .sort((a, b) => b.ts - a.ts);
@@ -2033,7 +2077,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     if (own.length === 0) return own;
     const items = this.thread(threadId)?.items ?? [];
     // A machine that closed the thread refuses whatever still waited for it.
-    const closed = this.allThreads().find(t => t.id === threadId)?.move?.state === "moved";
+    const closed = this.index().threads.get(threadId)?.move?.state === "moved";
     return own
       .filter(w => !items.some(i => i.kind === "user" && i.ts >= w.sentAt && i.md === w.text))
       .map(w => (closed ? { ...w, failed: true } : w));
@@ -2291,8 +2335,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
     // Reads the files first, so a file that is too large does not leave an empty thread behind.
+    assertAttachmentsFit(input.attachments);
     const files = await bridgeAttachmentPayload(input.attachments);
-    const title = input.role || input.home || files.length ? input.title || input.text.trim().slice(0, 60) : "";
+    const title = input.title || titleFromMessage(input.text);
     const context = input.context && { goal: input.context.goal, rules: input.context.rules, decisions: input.context.decisions };
     const outcome = await this.dispatchAction({
       kind: "createThread",
@@ -2306,14 +2351,20 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(input.home ? { home: input.home } : {}),
       ...(title ? { title } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-      text: files.length ? "" : input.text,
+      text: "",
       ...(input.id && input.continues
-        ? { successor: { nonce: input.id.nonce, continues: input.continues, ...(context ? { context } : {}) } }
+        ? { successor: { nonce: input.id.nonce, continues: input.continues, expiresAt: input.expiresAt, ...(context ? { context } : {}) } }
         : {}),
     });
     const threadId = String(outcome.threadId ?? "");
-    // Files are sealed for one thread, so they go with its first message once it exists.
-    if (files.length) await this.deliver("sendMessage", threadId, input.text, files);
+    // Sent apart, so that a message that fails still tells which thread was created.
+    if (files.length || input.text.trim()) {
+      try {
+        await this.deliver("sendMessage", threadId, input.text, files);
+      } catch (err) {
+        throw new ThreadCreatedError(threadId, err);
+      }
+    }
     return threadId;
   }
 

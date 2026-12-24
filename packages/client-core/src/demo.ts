@@ -1755,6 +1755,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   private emit(event: DataEvent): void {
+    this.mover.threadsChanged();
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1794,7 +1795,7 @@ export function deriveWebPushCekAndNonce(
   }
 
   threads(): ThreadSummary[] {
-    return this.mover.chains().heads
+    return [...this.mover.chains().heads]
       .sort(
         (a, b) =>
           Number(Boolean(a.parentThreadId)) - Number(Boolean(b.parentThreadId)) ||

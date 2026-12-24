@@ -549,6 +549,16 @@ describe("what a device shows after a restart", () => {
     expect([refused?.text, others.length]).toEqual(["第二条", 0]);
     await restarted.dismissWaitingMessage(h.thread, refused!.id);
     expect(restarted.waitingMessages(h.thread)).toEqual([]);
+
+    // The machine cannot tell whether this one arrived.
+    h.broadcast({ v: 0, t: "presence", device: h.machine.device, online: false });
+    await restarted.sendMessage(h.thread, "第三条");
+    h.reply(commands.at(-1)!, { outcome: "indeterminate", reason: "delivery_unknown" });
+    await until(() => restarted.waitingMessages(h.thread)[0]?.unknown === true);
+    const [unsure] = restarted.waitingMessages(h.thread);
+    expect(unsure).not.toHaveProperty("failed");
+    await restarted.dismissWaitingMessage(h.thread, unsure!.id);
+    expect(restarted.waitingMessages(h.thread)).toEqual([]);
   });
 
   test("directory commands carry handles and an expiry, and are not sent again after a reconnect", async () => {

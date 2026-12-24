@@ -21,7 +21,7 @@ export interface IncomingTask {
   /** `auto` covers every mode that does not ask for each action, full access included: the target does not say which. */
   mode: "read_only" | "approval_required" | "auto";
   text: string;
-  /** False when the target sent only the beginning and this device cannot find the rest. */
+  /** False when the target sent only the beginning. Such a task can only be declined. */
   textComplete: boolean;
   /** Decided once: the target never remembers a decision about a task with its own permission profile. */
   onceOnly: boolean;
@@ -45,19 +45,9 @@ export function isIncomingTasksHeader(data: Record<string, unknown>): boolean {
 }
 
 /**
- * The target cuts the text at 1024 bytes without saying so, and never inside a character. A shorter text is whole.
+ * The target cuts the preview at 1024 bytes without saying so, and never inside a character. A shorter text is whole.
  */
 const PREVIEW_CUT_FROM_BYTES = 1021;
-
-/** The texts of the subtasks that a spawn approval on the source machine lists. */
-export function spawnTexts(body: RecordBody): { attempt: string; text: string }[] {
-  if (body.kind !== "approval_request") return [];
-  const object = (value: unknown): Record<string, unknown> =>
-    value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
-  const input = object(object(body.data.action).input);
-  const entries = Array.isArray(input.tasks) ? input.tasks.map(object) : [input];
-  return entries.flatMap(e => (typeof e.attempt === "string" && typeof e.text === "string" ? [{ attempt: e.attempt, text: e.text }] : []));
-}
 
 interface ParsedRequest {
   record: ReturnType<typeof parseTaskRequest>;
@@ -83,7 +73,7 @@ function parse(body: RecordBody): ParsedRequest | undefined {
 export function readIncomingTask(
   body: RecordBody,
   owner: { threadId: ThreadId; target: MachineId },
-  context: { machines: readonly Machine[]; nameOf: MachineNameOf; fullText?: string | undefined; now?: number },
+  context: { machines: readonly Machine[]; nameOf: MachineNameOf; now?: number },
 ): IncomingTask | undefined {
   const parsed = parse(body);
   if (!parsed) return undefined;
@@ -95,7 +85,6 @@ export function readIncomingTask(
   const runtime: RuntimeLabel = runtimeMeta(runtimeId).label;
   const permissionMode: PermissionMode = data.mode === "auto" ? "auto_edit" : data.mode;
   const whole = new TextEncoder().encode(data.textPreview).length < PREVIEW_CUT_FROM_BYTES;
-  const full = !whole && context.fullText?.startsWith(data.textPreview) ? context.fullText : undefined;
   const targetName = target?.name ?? context.nameOf(owner.target) ?? "未知的机器";
   const state: IncomingTaskState =
     record.status === "completed"
@@ -126,8 +115,8 @@ export function readIncomingTask(
       permissionMode,
     },
     mode: data.mode,
-    text: full ?? data.textPreview,
-    textComplete: whole || full !== undefined,
+    text: data.text ?? data.textPreview,
+    textComplete: whole || data.text !== undefined,
     onceOnly: data.profile !== undefined || unsupported,
     unsupported,
     expiresAt: data.expiresAt,

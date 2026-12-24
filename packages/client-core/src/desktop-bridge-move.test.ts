@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { DesktopBridgeDataSource } from "./index.ts";
+import { DesktopBridgeDataSource, ThreadCreatedError } from "./index.ts";
 
 type Row = Record<string, unknown> & { id: string };
 
@@ -72,6 +72,7 @@ test("the desktop app moves a thread with the ID that both machines were told", 
   const { successor } = actions.find(a => a.kind === "createThread")!;
   expect(successor).toMatchObject({ continues: { thread: OLD, package: { blob: "b" } } });
   expect(successor.nonce).toHaveLength(22);
+  expect(successor.expiresAt).toBeGreaterThan(Date.now());
   expect(bridge.threads().map(t => [t.id, t.earlier?.map(e => e.id)])).toEqual([[result.threadId, [OLD]]]);
 });
 
@@ -85,12 +86,51 @@ test("the desktop app does not ask a machine it cannot reach", async () => {
 test("the desktop app sends a message again only after a refusal that names the next thread", async () => {
   let refusal: { code: string; to?: string } = { code: "closed", to: "thr_next" };
   const { actions, threads } = open({ refuse: a => (a.kind === "sendMessage" && a.threadId === OLD ? refusal : undefined) });
-  threads.push({ ...threads[0]!, id: "thr_next", machineId: "dev_b", continues: OLD });
+  threads.push({ ...threads[0]!, id: "thr_next", machineId: "dev_b", continues: OLD }, { ...threads[0]!, id: "thr_other" });
   await bridge.markThreadRead!(OLD); // Any action brings the new snapshot.
   await bridge.sendMessage(OLD, "继续");
   expect(actions.filter(a => a.kind === "sendMessage").map(a => a.threadId)).toEqual([OLD, "thr_next"]);
 
+  refusal = { code: "closed", to: "thr_other" };
+  await expect(bridge.sendMessage(OLD, "密码")).rejects.toMatchObject({ code: "closed" });
+  expect(actions.filter(a => a.kind === "sendMessage")).toHaveLength(3);
+
   refusal = { code: "delivery_unknown" };
   await expect(bridge.sendMessage(OLD, "再来")).rejects.toMatchObject({ code: "delivery_unknown" });
-  expect(actions.filter(a => a.kind === "sendMessage")).toHaveLength(3);
+  expect(actions.filter(a => a.kind === "sendMessage")).toHaveLength(4);
+});
+
+test("the desktop app names the thread whose first message failed", async () => {
+  const { actions } = open({ refuse: a => (a.kind === "sendMessage" ? { code: "busy" } : undefined) });
+  const create = { ...input, workspaceMode: "scratch" as const, text: "开始" };
+  const failure = await bridge.createThread(create).catch((err: unknown) => err);
+  expect(failure).toBeInstanceOf(ThreadCreatedError);
+  expect(failure).toMatchObject({ code: "busy", mayHaveArrived: false });
+  expect(actions.map(a => [a.kind, a.text])).toEqual([["createThread", ""], ["sendMessage", "开始"]]);
+  const file = { id: "a", name: "a", mime: "", kind: "file", bytes: 1, status: "pending" } as const;
+  await expect(bridge.createThread({ ...create, attachments: Array(17).fill(file) })).rejects.toMatchObject({ code: "too_many" });
+  expect(actions).toHaveLength(2);
+});
+
+test("a thread list is read once for each snapshot, however many rows ask", async () => {
+  const { threads } = open();
+  threads.push(...Array.from({ length: 300 }, (_, i) => ({ ...threads[0]!, id: `thr_${i}` })));
+  await bridge.markThreadRead!(OLD);
+  const inner = bridge as unknown as { mapThreadSummary(...args: unknown[]): unknown };
+  const map = inner.mapThreadSummary.bind(bridge);
+  let mapped = 0;
+  inner.mapThreadSummary = (...args) => {
+    mapped += 1;
+    return map(...args);
+  };
+  const list = bridge.threads();
+  expect(list).toHaveLength(301);
+  for (const t of list) bridge.threadMove!(t.id);
+  await Bun.sleep(1);
+  for (const t of bridge.threads()) bridge.threadMove!(t.id);
+  expect(mapped).toBe(301);
+
+  threads[0]!.title = "新名称";
+  await bridge.markThreadRead!(OLD);
+  expect(bridge.threads().find(t => t.id === OLD)!.title).toBe("新名称");
 });

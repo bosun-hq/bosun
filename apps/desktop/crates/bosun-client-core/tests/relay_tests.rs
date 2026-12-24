@@ -809,6 +809,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             successor: Some(SuccessorRequest {
                 nonce: "A".repeat(22),
                 continues: json!({ "thread": "thr_old", "history": "User:\nhi" }),
+                expires_at: 1_900_000_000_000,
                 context: None,
             }),
         }))
@@ -882,6 +883,7 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
     // The ID was chosen before, because the old machine had to name it.
     assert_eq!(agy_cmd["nonce"], "A".repeat(22));
     assert_eq!(agy_cmd["continues"], json!({ "thread": "thr_old", "history": "User:\nhi" }));
+    assert_eq!(agy_cmd["expiresAt"], json!(1_900_000_000_000_u64));
     let approved_cmd = ops
         .iter()
         .find(|v| v["op"] == "approve" && v["request"] == "pln_ok_1")

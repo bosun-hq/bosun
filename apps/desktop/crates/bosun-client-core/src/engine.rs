@@ -175,6 +175,8 @@ pub struct SuccessorRequest {
     pub nonce: String,
     /// `{thread, history, package?}`, sent as it is.
     pub continues: Value,
+    /// The machine creates nothing after this time (Unix ms).
+    pub expires_at: u64,
     /// The project context for a main chat.
     #[serde(default)]
     pub context: Option<Value>,
@@ -1727,7 +1729,6 @@ struct EngineData {
     /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
     record_titles: HashMap<String, String>,
     /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
-    spawned_texts: HashMap<(String, String), String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
@@ -1893,7 +1894,6 @@ impl ClientEngine {
                 pending_cmd_acks: HashMap::new(),
                 deferred_meta: HashMap::new(),
                 record_titles: HashMap::new(),
-                spawned_texts: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
                 ended: Default::default(),
@@ -2267,7 +2267,6 @@ impl ClientEngine {
             pending_cmd_acks: HashMap::new(),
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
-            spawned_texts: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
             ended: Default::default(),
@@ -3760,6 +3759,7 @@ impl ClientEngine {
                     if let Some(successor) = &req.successor {
                         timeout = MOVE_TIMEOUT;
                         body.insert("continues".into(), successor.continues.clone());
+                        body.insert("expiresAt".into(), json!(successor.expires_at));
                         if let Some(context) = &successor.context {
                             body.insert("context".into(), context.clone());
                         }
@@ -6722,7 +6722,6 @@ impl ClientEngine {
             d.state.active_thread = None;
             d.state.subtasks.clear();
             d.state.incoming_tasks.clear();
-            d.spawned_texts.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
@@ -11297,17 +11296,10 @@ fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
 
 /// Keeps the newest record of one request. The clients read it, so they check it in one place.
 fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
-    let full_text = body
-        .pointer("/data/attempt")
-        .and_then(Value::as_str)
-        .zip(body.pointer("/data/source").and_then(Value::as_str))
-        .and_then(|(attempt, source)| d.spawned_texts.get(&(source.to_owned(), attempt.to_owned())))
-        .cloned();
     let view = IncomingTaskView {
         thread_id: thread_id.to_owned(),
         machine_id: machine_id.to_owned(),
         record: body.clone(),
-        full_text,
     };
     let slot = d
         .state
@@ -11317,32 +11309,6 @@ fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, b
     match slot {
         Some(slot) => *slot = view,
         None => d.state.incoming_tasks.push(view),
-    }
-}
-
-/// Remembers the whole text of each subtask a spawn approval lists. The target of a task gets only its beginning.
-fn remember_spawned_texts(d: &mut EngineData, writer_id: &str, data: &Value) {
-    let Some(input) = data.pointer("/action/input") else {
-        return;
-    };
-    let entries = match input.get("tasks").and_then(Value::as_array) {
-        Some(tasks) => tasks.iter().collect(),
-        None => vec![input],
-    };
-    for entry in entries {
-        let (Some(attempt), Some(text)) = (
-            entry.get("attempt").and_then(Value::as_str),
-            entry.get("text").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        for task in &mut d.state.incoming_tasks {
-            if task.record["data"]["source"] == writer_id && task.record["data"]["attempt"] == attempt {
-                task.full_text = Some(text.to_owned());
-            }
-        }
-        d.spawned_texts
-            .insert((writer_id.to_owned(), attempt.to_owned()), text.to_owned());
     }
 }
 
@@ -12049,7 +12015,6 @@ fn apply_verified_record_body(
             }
         }
         "approval_request" => {
-            remember_spawned_texts(d, writer_id, &data);
             let request_id = data
                 .get("request")
                 .and_then(Value::as_str)

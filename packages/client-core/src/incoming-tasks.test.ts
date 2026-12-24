@@ -13,7 +13,6 @@ import {
   projectSource,
   readIncomingTask,
   rejectionText,
-  spawnTexts,
   taskDecideCommand,
   WebLiveSession,
   workTaskInput,
@@ -41,13 +40,7 @@ function request(data: Record<string, unknown> = {}, status = "pending"): Record
     },
   } as RecordBody;
 }
-const spawnApproval = (text: string): RecordBody =>
-  ({
-    item: "itm_a", kind: "approval_request", ts: 1, status: "completed",
-    data: { action: { input: { tasks: [{ task: "tsk_0", attempt: "tsk_0.a1", text: "别的" }, { task: "tsk_1", attempt: "tsk_1.a1", text }] } } },
-  }) as unknown as RecordBody;
-const read = (body: RecordBody, fullText?: string) =>
-  readIncomingTask(body, { threadId: "thr_in", target: "dev_target" }, { machines: MACHINES, nameOf, fullText })!;
+const read = (body: RecordBody) => readIncomingTask(body, { threadId: "thr_in", target: "dev_target" }, { machines: MACHINES, nameOf })!;
 
 const HEADER = {
   item: "itm_thread", kind: "thread", ts: 1, status: "completed",
@@ -73,12 +66,11 @@ describe("a task from another machine", () => {
     expect(cut.textComplete).toBe(false);
     expect(incomingTaskBlock(cut, true)).toMatchObject({ decline: true, reason: expect.stringContaining("看不到全文") });
 
-    const [, spawned] = spawnTexts(spawnApproval(whole));
-    const full = read(request({ textPreview: preview }), spawned!.text);
+    const full = read(request({ textPreview: preview, text: whole }));
     expect(full).toMatchObject({ text: whole, textComplete: true });
     expect(incomingTaskBlock(full, true)).toBeUndefined();
-    // A text that does not begin like the request belongs to something else.
-    expect(read(request({ textPreview: preview }), "别的".repeat(400)).textComplete).toBe(false);
+    // A record whose text does not begin like its preview is damaged.
+    expect(read(request({ textPreview: preview, text: "别的".repeat(400) }))).toBeUndefined();
   });
 
   test("is blocked offline, after its end, and for a profile this client does not know", () => {
@@ -151,8 +143,15 @@ describe("data sources", () => {
     expect(sent).toEqual([["dev_target", expect.objectContaining({ op: "task_decide", remember: true }), undefined, { persistOutbox: false }]]);
 
     write(request({ textPreview: "改".repeat(341) }), 3);
+    // What the source machine says its task is does not count: only the target knows what it would run.
+    inner.threadsMap.set("thr_src", inner.emptySnapshot("thr_src", "dev_source"));
+    inner.projectRecord(inner.threadsMap.get("thr_src"), {
+      item: "itm_a", kind: "approval_request", ts: 1, status: "completed",
+      data: { action: { input: { tasks: [{ task: "tsk_1", attempt: "tsk_1.a1", text: "改".repeat(500) }] } } },
+    } as unknown as RecordBody, { epoch: 0, seq: 1 }, { epoch: 0, seq: 1 }, "dev_source");
     await expect(session.decideIncomingTask("thr_in:req_1", "accept", false)).rejects.toMatchObject({ code: "not_sent" });
     expect(sent).toHaveLength(1);
+    inner.threadsMap.delete("thr_src");
     write(request({ decision: "accept", decidedBy: "dev_x", at: 1 }, "completed"), 4);
     expect(session.incomingTasks()).toEqual([]);
     expect(session.attentionItems()).toEqual([]);

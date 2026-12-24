@@ -989,9 +989,6 @@ pub struct IncomingTaskView {
     pub machine_id: String,
     /// The newest `task_request` record, as the machine wrote it.
     pub record: serde_json::Value,
-    /// The whole task, when this device has the approval that lists it. The record holds only its beginning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_text: Option<String>,
 }
 
 /// Top-level immutable snapshot of the Bosun Desktop client state.
