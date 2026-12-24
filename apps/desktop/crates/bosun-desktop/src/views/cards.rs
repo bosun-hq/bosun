@@ -206,6 +206,8 @@ impl BosunApp {
                 entry,
                 byte_len,
                 preview_url,
+                version,
+                deleted,
                 ..
             } => self.render_artifact_card(
                 thread_id,
@@ -215,6 +217,8 @@ impl BosunApp {
                 entry.as_deref(),
                 *byte_len,
                 preview_url.as_deref(),
+                *version,
+                *deleted,
                 theme,
                 cx,
             ),
@@ -1709,6 +1713,8 @@ impl BosunApp {
         entry: Option<&str>,
         byte_len: u64,
         preview_url: Option<&str>,
+        version: u64,
+        deleted: bool,
         theme: &BosunTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1775,7 +1781,11 @@ impl BosunApp {
                                 )
                             })
                             .child("·")
-                            .child("v1 · 127.0.0.1 沙盒预览"),
+                            .child(if deleted {
+                                format!("v{version} · 已删除")
+                            } else {
+                                format!("v{version} · 127.0.0.1 沙盒预览")
+                            }),
                     )
                     .when_some(preview_url, |el, url| {
                         el.child(
@@ -1788,21 +1798,23 @@ impl BosunApp {
                         )
                     }),
             )
-            .child(
-                primary_button(
-                    ElementId::Name(format!("artifact-open-{artifact_id}").into()),
-                    "在浏览器中打开",
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
-                    }),
+            .when(!deleted, |el| {
+                el.child(
+                    primary_button(
+                        ElementId::Name(format!("artifact-open-{artifact_id}").into()),
+                        "在浏览器中打开",
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.open_artifact_in_browser(tid.clone(), aid.clone(), cx);
+                        }),
+                    )
+                    .child(lucide_icon(
+                        IconName::ExternalLink,
+                        px(13.),
+                        theme.primary_foreground,
+                    )),
                 )
-                .child(lucide_icon(
-                    IconName::ExternalLink,
-                    px(13.),
-                    theme.primary_foreground,
-                )),
-            )
+            })
             .into_any_element()
     }
 
