@@ -1,4 +1,4 @@
-import { sealBox, sha256 } from "@bosun/crypto";
+import { canonicalBytes, sealBox, sha256 } from "@bosun/crypto";
 import {
   BlobIntegrityError,
   BlobNetworkError,
@@ -136,6 +136,7 @@ import type {
   RuntimeId,
   RuntimeLabel,
   SecretDelivery,
+  SecretItem,
   SubtaskItem,
   SubtaskPhase,
   SubtaskState,
@@ -742,16 +743,25 @@ function recordBodyToTimelineItem(
         ? "waiting"
         : rawStatus === "completed"
           ? "saved"
-          : rawStatus === "deleted"
+          : rawStatus === "deleted" || (rawStatus === "cancelled" && data.reason === "deleted")
             ? "deleted"
             : "declined";
+      const resolution = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : {};
+      const deliveredMode = resolution.delivery;
       return {
         kind: "secret",
         id: body.item,
+        ...(typeof data.request === "string" ? { requestId: data.request } : {}),
+        ...(typeof data.bind === "string" ? { bindDigest: data.bind } : {}),
         machine: machineName,
         runtime: runtimeLabel,
         label: typeof data.label === "string" ? data.label : typeof data.env === "string" ? data.env : "SECRET",
-        reason: typeof data.reason === "string" ? data.reason : typeof data.description === "string" ? data.description : "",
+        // A cancelled record carries its cancellation code in `reason`, not why the agent asked.
+        reason: typeof data.reason === "string" && rawStatus !== "cancelled"
+          ? data.reason
+          : typeof data.description === "string" ? data.description : "",
         ...(typeof data.url === "string" ? { url: data.url } : {}),
         consumer: data.consumer && typeof data.consumer === "object"
           ? { kind: "http", host: String((data.consumer as Record<string, unknown>).host ?? machineName) }
@@ -759,8 +769,13 @@ function recordBodyToTimelineItem(
         login: data.login && typeof data.login === "object"
           ? { runtime: String((data.login as Record<string, unknown>).runtime ?? "") }
           : null,
-        ttlHours: typeof data.ttlHours === "number" ? data.ttlHours : 2,
+        ttlHours: typeof data.ttlSec === "number" && data.ttlSec > 0
+          ? Math.max(0.01, Math.round(data.ttlSec / 36) / 100)
+          : 2,
         state: st,
+        ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
+          ? { deliveredMode }
+          : {}),
         ts,
       };
     }
@@ -4109,26 +4124,37 @@ export class WebLiveSession implements BosunDataSource {
     this.emit({ type: "threads" });
   }
 
+  /** What every answer to a secret request must repeat; the machine rejects one without it. */
+  private secretAnswer(threadId: ThreadId, itemId: string) {
+    const item = this.threadsMap.get(threadId)?.items.find((i): i is SecretItem =>
+      i.kind === "secret" && (i.id === itemId || i.requestId === itemId),
+    );
+    if (!item?.requestId || !item.bindDigest) {
+      throw new ProtocolError("unknown_request", "未找到待处理的密钥请求");
+    }
+    return { thread: threadId, item: item.id, request: item.requestId, bind: item.bindDigest, origin: "user" };
+  }
+
   async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
+    const answer = this.secretAnswer(threadId, itemId);
     const target = this.writerOf(threadId);
     const recipient = this.list.requireActive(target, "machine");
-    const plaintext = new TextEncoder().encode(value);
+    // Sealed together with the request and its binding, so the value cannot be moved to another request.
+    const plaintext = canonicalBytes({ request: answer.request, bind: answer.bind, value });
     try {
       const sealed = sealBox(recipient.box, plaintext);
-      await this.signDispatchAndAwaitAck(target, {
-        op: "secret_provide",
-        thread: threadId,
-        item: itemId,
-        delivery,
-        sealed: b64u(sealed),
-      }, threadId);
+      await this.signDispatchAndAwaitAck(target, { op: "secret_provide", ...answer, delivery, sealed: b64u(sealed) }, threadId);
     } finally {
       plaintext.fill(0);
     }
   }
 
   async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
-    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "secret_decline", thread: threadId, item: itemId }, threadId);
+    await this.signDispatchAndAwaitAck(
+      this.writerOf(threadId),
+      { op: "secret_decline", ...this.secretAnswer(threadId, itemId) },
+      threadId,
+    );
   }
 
   async replyToSubtask(subtaskId: string, text: string): Promise<void> {

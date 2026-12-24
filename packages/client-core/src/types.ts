@@ -398,6 +398,8 @@ export type SecretDelivery = "use" | "runtime_login" | "file";
 export interface SecretItem {
   kind: "secret";
   id: string;
+  requestId?: string;
+  bindDigest?: string;
   machine: string;
   runtime: RuntimeLabel;
   label: string;

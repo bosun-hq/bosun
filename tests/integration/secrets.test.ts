@@ -10,7 +10,8 @@ import { FakeRuntimeAdapter } from "../../apps/bosund/src/adapters/fake.ts";
 import type { AdapterConfig } from "../../apps/bosund/src/adapters/types.ts";
 import type { RuntimeLogin } from "../../apps/bosund/src/secrets/delivery.ts";
 import { localhostTls } from "../../apps/bosund/src/secrets/localhost-tls.fixture.ts";
-import { fixture, TestClient, until } from "../../apps/bosund/src/testing/e2e.ts";
+import { fixture, relayUrl, TestClient, until } from "../../apps/bosund/src/testing/e2e.ts";
+import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, WebLiveSession, type SecretItem } from "../../packages/client-core/src/index.ts";
 
 const credential = "bosun-fixture-j7kC9nXq2";
 const args = {
@@ -226,6 +227,70 @@ test("runtime login uses the adapter command and a new generation revokes a held
     await f.cleanup();
   }
 }, 15_000);
+
+test("the web client's answers to a secret request are accepted by the daemon", async () => {
+  const f = await fixture({ signedRelay: true, secondClient: true });
+  let web: WebLiveSession | undefined;
+  try {
+    const adapters: SecretAdapter[] = [];
+    await f.bosund({
+      secretTestOptions: { verifyMemoryProtection: async () => true },
+      openAdapter: async (_, config) => {
+        const adapter = new SecretAdapter(config);
+        adapters.push(adapter);
+        return adapter;
+      },
+    });
+    const thread = await f.createThread();
+    await f.client.call({ op: "send", thread, text: "hold", delivery: "new" });
+    const adapter = adapters[0]!;
+
+    const keyStore = new MemoryDeviceKeyStore();
+    await saveDeviceKeys(keyStore, f.peer);
+    web = new WebLiveSession({
+      relayUrl: relayUrl(f.relay.port!),
+      accountId: f.account,
+      keyStore,
+      localStore: new MemoryLocalStore(),
+      allowInsecureLoopback: true,
+    });
+    await web.start();
+    await web.waitForAuth(5_000);
+    const session = web;
+    const cards = () => (session.thread(thread)?.items ?? []).filter((i): i is SecretItem => i.kind === "secret");
+    const asked = async (input: unknown) => {
+      const before = cards().length;
+      const result = adapter.call("request_secret", input);
+      await until(() => cards().length === before + 1 && cards().at(-1)!.state === "waiting", 5000, "secret card");
+      return { result, id: cards().at(-1)!.id };
+    };
+    const card = (id: string) => cards().find(c => c.id === id)!;
+
+    const used = await asked({ ...args, ttlSec: 1800 });
+    expect(card(used.id)).toMatchObject({ consumer: { kind: "http", host: args.consumer.host }, login: null, ttlHours: 0.5 });
+    // Not offered: the machine's refusal reaches the person and the request stays open.
+    await expect(session.provideSecret(thread, used.id, credential, "runtime_login")).rejects.toThrow();
+    expect(card(used.id).state).toBe("waiting");
+    await session.provideSecret(thread, used.id, credential, "use");
+    expect(await used.result).toMatchObject({ content: [{ text: expect.stringContaining('"delivery":"use"') }] });
+    await until(() => card(used.id).state === "saved", 5000, "saved card");
+    expect(card(used.id).deliveredMode).toBe("use");
+
+    const value = 'line "one"\n密钥';
+    const file = await asked({ label: args.label, reason: args.reason });
+    await session.provideSecret(thread, file.id, value, "file");
+    const { path } = JSON.parse((await file.result).content[0].text) as { path: string };
+    expect(await Bun.file(path).text()).toBe(value);
+
+    const refused = await asked(args);
+    await session.declineSecret(thread, refused.id);
+    expect(await refused.result).toMatchObject({ isError: true, content: [{ text: "declined by user" }] });
+    await until(() => card(refused.id).state === "declined", 5000, "declined card");
+  } finally {
+    web?.close();
+    await f.cleanup();
+  }
+}, 20_000);
 
 test("Claude cancels native secret prompts and gives the agent the Bosun tool name", async () => {
   const f = await fixture();
