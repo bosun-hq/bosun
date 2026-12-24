@@ -3691,9 +3691,25 @@ pub struct RunFailure {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<Option<i64>>,
+    /// Names this failure in the `error` record, for a client that translates it.
+    #[serde(skip)]
+    pub code: Option<&'static str>,
 }
 
 impl RunFailure {
+    pub fn with_code(self, code: &'static str) -> Self {
+        Self { code: Some(code), ..self }
+    }
+
+    /// The data of the `error` record that shows this failure in the thread.
+    pub fn error_data(&self) -> Value {
+        let mut data = json!({ "class": self.class.as_str(), "retryable": self.retryable, "message": self.message });
+        if let Some(code) = self.code {
+            data["code"] = json!(code);
+        }
+        data
+    }
+
     pub fn generic(class: FailureClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -3702,6 +3718,7 @@ impl RunFailure {
             window: None,
             account: None,
             reset_at: None,
+            code: None,
         }
     }
 
@@ -3719,6 +3736,7 @@ impl RunFailure {
             window: Some(window),
             account: Some(account.into()),
             reset_at: Some(reset_at),
+            code: None,
         }
     }
 
@@ -5663,7 +5681,8 @@ pub fn materialize_attachments(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }
@@ -5796,7 +5815,8 @@ pub(crate) async fn materialize_attachments_with_scope(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }

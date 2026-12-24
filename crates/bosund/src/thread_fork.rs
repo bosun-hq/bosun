@@ -199,7 +199,7 @@ pub(crate) fn admit(
     if source.runtime_epoch != command.expected_runtime_epoch {
         return Err("stale_runtime");
     }
-    if shared.config.lock().unwrap().disabled_runtimes.iter().any(|name| name == source.runtime.as_str()) {
+    if shared.config.lock().unwrap().runtimes_off().iter().any(|name| name == source.runtime.as_str()) {
         return Err("runtime_unavailable");
     }
     let mode = canonical_permission_mode(command.mode);

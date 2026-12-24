@@ -104,7 +104,7 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
 ];
 
 /// Offered only to a child whose parent asked for a structured result.
-const RESULT_TOOL: &str = "submit_task_result";
+pub(crate) const RESULT_TOOL: &str = "submit_task_result";
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
     BOSUN_TASK_TOOLS.contains(&name) || PROJECT_TOOLS.contains(&name) || name == RESULT_TOOL
@@ -1242,7 +1242,7 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
         };
         (
             name,
-            cfg.disabled_runtimes.clone(),
+            cfg.runtimes_off(),
             cfg.trusted_auto_accept,
         )
     };
@@ -1913,7 +1913,7 @@ impl<'a> TargetChecks<'a> {
                 if self.local_reject {
                     return Err(("policy_rejected", "Local machine policy rejects subtask spawns"));
                 }
-                if self.config.disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+                if self.config.runtimes_off().iter().any(|d| d == runtime.as_str()) {
                     return Err(("runtime_unavailable", "target runtime is disabled"));
                 }
                 let Some(pid) = resolve_local_project_id(shared, project_raw) else {
