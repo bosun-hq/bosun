@@ -920,7 +920,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         .sendMessage(threadId, "This offline send must never silently replay on reconnect")
         .then(() => null, e => e as Error);
       expect(offlineErr).not.toBeNull();
-      expect(offlineErr?.message).toContain("无法发送");
+      expect((offlineErr as { code?: string } | null)?.code).toBe("offline");
       expect(await localStore.pendingCommands()).toHaveLength(0);
 
       // Reconnect a fresh session backed by the SAME localStore -> ONLY the 6 read-only discovery
