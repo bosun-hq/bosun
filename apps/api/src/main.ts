@@ -1,6 +1,7 @@
 import { decodeRelayAccessKey } from "@bosun/crypto";
 import { isAccountId } from "@bosun/identity";
 import { isRelayLoopback } from "@bosun/protocol";
+import { parseBootstrapEmail } from "./accounts.ts";
 import { envSetting, readSecretSetting } from "./config-env.ts";
 import { parseWebOriginsEnv } from "./cors.ts";
 import { startPostgresAccount } from "./postgres-account.ts";
@@ -38,6 +39,9 @@ if (!dev && (!origin || !secret || !databaseUrl)) {
 if (registration !== "closed" && registration !== "invite" && registration !== "open") {
   throw new Error("BOSUN_API_REGISTRATION must be closed, invite or open");
 }
+const bootstrapEmail = parseBootstrapEmail(
+  envSetting(Bun.env, "BOSUN_API_BOOTSTRAP_EMAIL", "BOSUN_ACCOUNT_BOOTSTRAP_EMAIL"),
+);
 const pgPoolMode = parsePostgresPoolMode(
   envSetting(Bun.env, "BOSUN_API_PG_POOL_MODE", "BOSUN_ACCOUNT_PG_POOL_MODE"),
 );
@@ -154,6 +158,7 @@ try {
     ...(origin && secret ? {
       accountAuth: {
         origin, secret, registration, stagingFixedOtp,
+        ...(bootstrapEmail !== undefined && { bootstrapEmail }),
         ...(webOrigins.length > 0 && { webOrigins }),
         ...(testerOtp && { testerOtp }),
         ...(sendEmail ? { sendEmail } : {}),

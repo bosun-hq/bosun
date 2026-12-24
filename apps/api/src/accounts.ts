@@ -32,6 +32,8 @@ export interface AccountOptions {
   webOrigins?: readonly string[];
   secret: string;
   registration?: Registration;
+  /** Optional normalized email restricted to claim the initial admin slot before any admin exists. */
+  bootstrapEmail?: string;
   sendEmail?: EmailSender;
   stagingFixedOtp?: boolean;
   testerOtp?: StagingOtpConfig;
@@ -79,6 +81,43 @@ const CLIENT_IP_HEADER = "x-bosun-relay-client-ip";
 export const LOGIN_METHODS_PATH = "/v0/account/login-methods";
 const LOGIN_FRESH_SECONDS = 300;
 const VALID_EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export function parseBootstrapEmail(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  }
+  const trimmed = raw.trim();
+  if (trimmed === "") return undefined;
+  const normalized = trimmed.toLowerCase();
+  if (
+    normalized.length > 254 ||
+    /[\u0000-\u0020\u007f,;<>"'`\\()]/.test(normalized) ||
+    !VALID_EMAIL.test(normalized)
+  ) {
+    throw new Error("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  }
+  const parts = normalized.split("@");
+  if (parts.length !== 2) {
+    throw new Error("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  }
+  const [local, domain] = parts as [string, string];
+  if (
+    !local ||
+    local.length > 64 ||
+    local.startsWith(".") ||
+    local.endsWith(".") ||
+    local.includes("..") ||
+    !domain ||
+    domain.startsWith(".") ||
+    domain.endsWith(".") ||
+    domain.includes("..") ||
+    domain.split(".").some(label => label.length === 0)
+  ) {
+    throw new Error("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  }
+  return normalized;
+}
 const invalidOtp = () => APIError.from("BAD_REQUEST", { code: "INVALID_OTP", message: "Invalid OTP" });
 const testerReauthError = "tester_reauth_unavailable";
 const testerSensitiveAuthPaths = new Set([
@@ -108,6 +147,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     throw new Error("Fixed email OTP requires a staging account origin");
   }
   const registration = options.registration ?? "invite";
+  const bootstrapEmail = parseBootstrapEmail(options.bootstrapEmail);
   const sqlite = store instanceof Store ? store : undefined;
   const pg = store instanceof Store ? undefined : pgAccountDb(store.db, registration);
   const url = new URL(options.origin);
@@ -133,8 +173,12 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     ).get(email.toLowerCase());
 
   const hasAdmin = () => pg ? pg.hasAdmin() : !!sqlite!.db.query("SELECT 1 FROM relay_admin").get();
-  const signupAllowed = async (email: string) => !(await hasAdmin()) || registration === "open" ||
-    (registration === "invite" && await invite(email));
+  const signupAllowed = async (email: string) => {
+    if (!(await hasAdmin())) {
+      return bootstrapEmail === undefined || email.trim().toLowerCase() === bootstrapEmail;
+    }
+    return registration === "open" || (registration === "invite" && await invite(email));
+  };
   const otpRecipients = new RateWindow(3);
   const testerOtp = options.stagingFixedOtp ? options.testerOtp : undefined;
   const fixedCode = testerOtp?.code;
@@ -186,7 +230,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     secret: options.secret,
     database: store instanceof Store
       ? drizzleAdapter(drizzle(store.db), { provider: "sqlite", schema: sqliteAuthSchema })
-      : pgAuthAdapter(store.db),
+      : pgAuthAdapter(store.db, bootstrapEmail),
     telemetry: { enabled: false },
     logger: { disabled: true },
     rateLimit: { enabled: options.rateLimit ?? true },
@@ -311,13 +355,18 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
           }
           return randomEmailOtp(fixedCode);
         },
-        async sendVerificationOTP({ email, otp, type }) {
+        async sendVerificationOTP({ email, otp, type }, ctx) {
           if ((type !== "sign-in" && type !== "change-email") || isFixtureEmail(email)) return;
           if (type === "sign-in" && fixtureOnly) return;
           if (!options.sendEmail) throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" });
           if (type === "sign-in") {
             const user = await findUser(email);
-            if (user ? (await webAccount(user.id))?.disabled : !(await signupAllowed(email))) return;
+            if (user ? (await webAccount(user.id))?.disabled : !(await signupAllowed(email))) {
+              await ctx?.context.internalAdapter
+                .deleteVerificationByIdentifier(`sign-in-otp-${email.toLowerCase()}`)
+                .catch(() => {});
+              return;
+            }
           }
           try { await options.sendEmail({ email, otp }); }
           catch { throw new APIError("SERVICE_UNAVAILABLE", { message: "Email sign-in unavailable" }); }
@@ -354,9 +403,18 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
         closed: "1",
         invite: "(NEW.emailVerified != 1 OR NOT EXISTS (SELECT 1 FROM relay_invites WHERE email = lower(NEW.email)))",
       }[registration];
+      db.run("CREATE TEMP TABLE IF NOT EXISTS relay_bootstrap_policy (email TEXT PRIMARY KEY NOT NULL)");
+      db.run("DELETE FROM relay_bootstrap_policy");
+      if (bootstrapEmail !== undefined) {
+        db.query("INSERT INTO relay_bootstrap_policy (email) VALUES (?)").run(bootstrapEmail);
+      }
       db.run(`CREATE TEMP TRIGGER relay_user_registration BEFORE INSERT ON "user"
         WHEN (EXISTS (SELECT 1 FROM relay_admin) AND ${guard})
-          OR (NOT EXISTS (SELECT 1 FROM relay_admin) AND NEW.emailVerified != 1)
+          OR (NOT EXISTS (SELECT 1 FROM relay_admin) AND (
+            NEW.emailVerified != 1
+            OR (EXISTS (SELECT 1 FROM relay_bootstrap_policy)
+              AND NOT EXISTS (SELECT 1 FROM relay_bootstrap_policy WHERE email = lower(NEW.email)))
+          ))
         BEGIN SELECT RAISE(ABORT, 'Registration unavailable'); END`);
       db.run(`CREATE TEMP TRIGGER relay_first_admin AFTER INSERT ON "user"
         BEGIN INSERT OR IGNORE INTO relay_admin VALUES (1, NEW.id); END`);
