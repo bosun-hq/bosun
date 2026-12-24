@@ -16,6 +16,7 @@ import {
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import type { FetchLike } from "./web-account.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
@@ -183,6 +184,7 @@ interface RustMachineView {
   lastSeenMs: number;
   permissionCap?: string | null;
   supportsProjectChat?: boolean;
+  supportsProjectContext?: boolean;
   usage?: unknown;
   runtimes: RustRuntimeStatus[];
 }
@@ -221,6 +223,9 @@ interface RustThreadSummary {
   updatedAtMs: number;
   role?: string;
   createdAtMs?: number;
+  homeThreadId?: string;
+  projectContext?: unknown;
+  result?: { summary: string; ts: number };
 }
 
 interface RustSubtaskView {
@@ -722,6 +727,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     let data: {
       ok?: boolean;
       error?: string;
+      code?: string;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
     } | null = null;
@@ -729,6 +735,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       data = (await resp.json()) as {
         ok?: boolean;
         error?: string;
+        code?: string;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
       };
@@ -737,7 +744,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
     if (!resp.ok || data?.ok === false) {
       throw new ProtocolError(
-        resp.status === 401 || resp.status === 403 ? "unauthorized" : "internal",
+        resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal"),
         data?.error || `Desktop bridge action failed (${resp.status})`,
       );
     }
@@ -793,6 +800,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
+        ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
@@ -904,9 +912,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           (this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId)?.path ??
           "")
       : "";
+    const projectContext = readProjectContext(t.projectContext);
+    const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
+      ...(projectContext ? { projectContext } : {}),
+      ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
       ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
       title: t.title,
@@ -1316,6 +1329,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(previewHtml ? { previewHtml } : {}),
           ts,
         });
+      } else if (kind === "thread_result") {
+        items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
       } else if (kind === "notice") {
         const toneRaw = String(raw.tone ?? "info");
         const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
@@ -1847,10 +1862,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(input.model ? { model: input.model } : {}),
       permissionMode: input.permissionMode,
       ...(input.role ? { role: input.role } : {}),
-      ...(input.role && input.title ? { title: input.title } : {}),
+      ...(input.home ? { home: input.home } : {}),
+      ...((input.role || input.home) && input.title ? { title: input.title } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
       text: input.text,
     });
     return String(outcome.threadId ?? "");
+  }
+
+  async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
+    await this.dispatchAction({ kind: "setProjectContext", threadId: chatId, context });
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {

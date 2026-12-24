@@ -58,6 +58,9 @@ async fn demo_engine_full_interactive_flow() {
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Should fail".into()),
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
         })
         .await
         .unwrap_err();
@@ -236,6 +239,9 @@ async fn demo_engine_full_interactive_flow() {
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Track 3 Smoke Thread".into()),
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
         })
         .await
         .unwrap();
@@ -296,4 +302,42 @@ async fn demo_engine_full_interactive_flow() {
         classify_paste(&huge_paste),
         PasteClassification::Attachment { ref mime_type, .. } if mime_type == "text/plain"
     ));
+}
+
+#[tokio::test]
+async fn project_context_is_saved_on_the_version_it_was_based_on() {
+    let engine = ClientEngine::new_demo();
+    let machine_id = engine.state().machines[0].id.clone();
+    let chat = engine
+        .create_thread(CreateThreadRequest {
+            machine_id,
+            project_id: None,
+            workspace_mode: WorkspaceMode::Scratch,
+            runtime: RuntimeId::Claude,
+            model: None,
+            permission_mode: PermissionMode::AutoEdit,
+            title: Some("接口性能".into()),
+            initial_prompt: Some(String::new()),
+            effort: None,
+            role: Some("project".into()),
+            home: None,
+        })
+        .await
+        .unwrap();
+    let save = |rev: u64, goal: &str| {
+        engine.dispatch(ClientAction::SetProjectContext {
+            thread_id: chat.clone(),
+            context: serde_json::json!({ "rev": rev, "goal": goal, "rules": "", "decisions": [] }),
+        })
+    };
+    save(0, "降到 200 毫秒").await.unwrap();
+    let stale = save(0, "旧的修改").await.unwrap_err();
+    assert!(matches!(stale, EngineError::CommandRejected(ref r) if r == "conflict"));
+
+    let summary = engine.all_thread_details()[&chat].summary.clone();
+    let wire = serde_json::to_value(&summary).unwrap();
+    assert_eq!(wire["role"], "project");
+    assert_eq!(wire["title"], "接口性能");
+    assert_eq!(wire["projectContext"]["rev"], 1);
+    assert_eq!(wire["projectContext"]["goal"], "降到 200 毫秒");
 }

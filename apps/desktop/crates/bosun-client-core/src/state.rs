@@ -121,6 +121,12 @@ pub struct MachineView {
     pub presence_unknown: bool,
     pub is_local: bool,
     pub active_runs: u32,
+    /// The daemon keeps main chats for projects.
+    #[serde(default)]
+    pub supports_project_chat: bool,
+    /// The daemon keeps the goal, rules and decisions that a project's threads share.
+    #[serde(default)]
+    pub supports_project_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_cap: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +169,36 @@ pub enum ThreadBadge {
     Failed,
 }
 
+/// How a thread ended, in its agent's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadResultView {
+    pub summary: String,
+    pub ts: i64,
+}
+
+/// A thread's place in a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadProjectView {
+    /// `"project"` marks a project's main chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    /// The main chat of the project in which the user opened this thread.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home_thread_id: Option<String>,
+    /// The thread whose agent started this one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at_ms: Option<i64>,
+    /// `{rev, goal, rules, decisions}` as the daemon recorded it. Only a main chat has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_context: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<ThreadResultView>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ThreadSummaryView {
@@ -191,6 +227,8 @@ pub struct ThreadSummaryView {
     pub archived: bool,
     pub preview: String,
     pub updated_at_ms: i64,
+    #[serde(flatten)]
+    pub project: ThreadProjectView,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -444,6 +482,11 @@ pub enum TimelineItemView {
         text: String,
         ts_ms: i64,
     },
+    ThreadResult {
+        id: String,
+        markdown: String,
+        ts_ms: i64,
+    },
 }
 
 impl TimelineItemView {
@@ -461,14 +504,17 @@ impl TimelineItemView {
             | Self::SubtaskCard { id, .. }
             | Self::SubagentCard { id, .. }
             | Self::ArtifactCard { id, .. }
-            | Self::Notice { id, .. } => id,
+            | Self::Notice { id, .. }
+            | Self::ThreadResult { id, .. } => id,
         }
     }
 
     pub fn searchable_text(&self) -> String {
         match self {
             Self::UserMessage { text, .. } => text.clone(),
-            Self::AssistantMessage { markdown, .. } => markdown.clone(),
+            Self::AssistantMessage { markdown, .. } | Self::ThreadResult { markdown, .. } => {
+                markdown.clone()
+            }
             Self::Reasoning { summary, text, .. } => format!("{summary} {text}"),
             Self::ToolCall {
                 tool,

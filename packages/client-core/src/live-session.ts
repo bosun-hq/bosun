@@ -317,6 +317,12 @@ function parseSubtaskState(raw: unknown): SubtaskState {
     case "cancelled":
     case "paused":
       return raw;
+    case "stalled":
+    case "cancelling":
+      return "running";
+    case "declined":
+    case "not_started":
+      return "failed";
     default:
       return "queued";
   }

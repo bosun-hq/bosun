@@ -73,7 +73,7 @@ pub use state::{
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView, QuotaBarView,
     RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
     WakeJobView, WakeRunView, visible_runtimes,
 };

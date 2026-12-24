@@ -614,6 +614,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Live Auto Plan Thread".into()),
             initial_prompt: Some("Draft plan for local cache".into()),
+            effort: None,
+            role: None,
+            home: None,
         }))
         .await
         .unwrap();
@@ -799,6 +802,9 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Agy Profile Thread".into()),
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
         }))
         .await
         .unwrap();

@@ -21,7 +21,7 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, ScheduleWakeInput, ThemeMode,
+    EngineError, PendingAttachment, PlanDecision, ScheduleWakeInput, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -595,6 +595,15 @@ enum DesktopBridgeAction {
         #[serde(rename = "permissionMode")]
         permission_mode: Option<PermissionMode>,
         text: String,
+        effort: Option<String>,
+        role: Option<String>,
+        home: Option<String>,
+        title: Option<String>,
+    },
+    SetProjectContext {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        context: Value,
     },
     SetThreadPermissionMode {
         #[serde(rename = "threadId")]
@@ -938,6 +947,10 @@ async fn handle_bridge_action(
             model,
             permission_mode,
             text,
+            effort,
+            role,
+            home,
+            title,
         } => {
             let rt = parse_runtime_id(&runtime_id);
             let effective_mode = if rt == RuntimeId::Agy {
@@ -952,9 +965,15 @@ async fn handle_bridge_action(
                 runtime: rt,
                 model,
                 permission_mode: effective_mode,
-                title: None,
+                title,
                 initial_prompt: Some(text),
+                effort,
+                role,
+                home,
             })
+        }
+        DesktopBridgeAction::SetProjectContext { thread_id, context } => {
+            ClientAction::SetProjectContext { thread_id, context }
         }
         DesktopBridgeAction::SetThreadPermissionMode { thread_id, mode } => {
             ClientAction::SetThreadPermissionMode { thread_id, mode }
@@ -1199,12 +1218,11 @@ async fn handle_bridge_action(
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
-            write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({ "ok": false, "error": err.to_string() }),
-            )
+            let mut body = json!({ "ok": false, "error": err.to_string() });
+            if let EngineError::CommandRejected(reason) = &err {
+                body["code"] = json!(reason);
+            }
+            write_json_response(stream, 400, "Bad Request", &body)
             .await
         }
     }

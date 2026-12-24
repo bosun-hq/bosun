@@ -159,7 +159,9 @@ export function NewThreadScreen({
       ? `要在 ${home?.name ?? activeProject!.name} 里做什么？`
       : "想做什么？";
 
-  const contextNote = inProject
+  const contextNote = chatUnsupported
+    ? `${activeMachine!.name} 上的 Bosun 版本还不支持项目对话，升级后才能发送。`
+    : inProject
     ? "会带上项目的目标、规则和决定，不带其他线程的对话。"
     : home?.chat && activeMachine
       ? `${activeMachine.name} 上的 Bosun 版本还不支持项目上下文，这个线程不会带上它。`

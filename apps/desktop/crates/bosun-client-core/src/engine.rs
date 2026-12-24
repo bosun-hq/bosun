@@ -66,7 +66,7 @@ use crate::state::{
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretRequestStatus,
     SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
-    ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
+    ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
     WakeJobView, visible_runtimes,
 };
 
@@ -119,6 +119,14 @@ pub struct CreateThreadRequest {
     pub permission_mode: PermissionMode,
     pub title: Option<String>,
     pub initial_prompt: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// `"project"` starts a project's main chat.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// The main chat of the project that the thread belongs to.
+    #[serde(default)]
+    pub home: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +202,11 @@ pub enum ClientAction {
         thread_id: String,
     },
     CreateThread(CreateThreadRequest),
+    /// Replaces what a project's threads share. `context.rev` names the version it was based on.
+    SetProjectContext {
+        thread_id: String,
+        context: Value,
+    },
     DecideApproval {
         thread_id: String,
         request_id: String,
@@ -408,6 +421,10 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .finish(),
             Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::SetProjectContext { thread_id, .. } => f
+                .debug_struct("SetProjectContext")
+                .field("thread_id", thread_id)
+                .finish(),
             Self::DecideApproval {
                 thread_id,
                 request_id,
@@ -2059,7 +2076,14 @@ impl ClientEngine {
                 let ts = now_ms();
                 let initial_prompt = req.initial_prompt.clone();
 
-                let (engine_mode, account_id, relay_handle_opt, validated_machine_model, machine_cap) = {
+                let (
+                    engine_mode,
+                    account_id,
+                    relay_handle_opt,
+                    validated_machine_model,
+                    machine_cap,
+                    remote_context,
+                ) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let machine = d
                         .state
@@ -2089,12 +2113,26 @@ impl ClientEngine {
                     let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
                         .or(rt.permission_cap)
                         .or(machine.permission_cap);
+                    // Another machine cannot read the main chat, so the thread takes a copy along.
+                    let remote_context = req
+                        .home
+                        .as_deref()
+                        .and_then(|home| d.state.threads.iter().find(|t| t.id == home))
+                        .filter(|home| home.machine_id != req.machine_id)
+                        .and_then(|home| home.project.project_context.clone())
+                        .map(|mut context| {
+                            if let Some(fields) = context.as_object_mut() {
+                                fields.remove("rev");
+                            }
+                            context
+                        });
                     (
                         d.mode,
                         account_id,
                         d.relay_handle.clone(),
                         (machine, model),
                         cap,
+                        remote_context,
                     )
                 };
 
@@ -2147,6 +2185,23 @@ impl ClientEngine {
                         && !m.trim().is_empty()
                     {
                         body.insert("model".into(), json!(m));
+                    }
+                    let title = req
+                        .title
+                        .as_ref()
+                        .filter(|_| req.role.is_some() || req.home.is_some());
+                    for (key, value) in [
+                        ("effort", req.effort.as_ref()),
+                        ("role", req.role.as_ref()),
+                        ("home", req.home.as_ref()),
+                        ("title", title),
+                    ] {
+                        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                            body.insert(key.into(), json!(value));
+                        }
+                    }
+                    if let Some(context) = remote_context {
+                        body.insert("context".into(), context);
                     }
                     self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
                         .await?;
@@ -2209,7 +2264,7 @@ impl ClientEngine {
                         runtime: req.runtime,
                         runtime_epoch: 0,
                         model,
-                        effort: None,
+                        effort: req.effort.clone(),
                         fast: false,
                         permission_mode: effective_mode,
                         workspace_mode: if is_scratch {
@@ -2226,6 +2281,12 @@ impl ClientEngine {
                         archived: false,
                         preview: String::new(),
                         updated_at_ms: ts,
+                        project: ThreadProjectView {
+                            role: req.role.clone(),
+                            home_thread_id: req.home.clone(),
+                            created_at_ms: Some(ts),
+                            ..ThreadProjectView::default()
+                        },
                     };
 
                     let detail = ThreadDetailView {
@@ -2262,6 +2323,66 @@ impl ClientEngine {
                 }
 
                 Ok(ActionOutcome::ThreadCreated { thread_id })
+            }
+
+            ClientAction::SetProjectContext {
+                thread_id,
+                mut context,
+            } => {
+                let rev = context
+                    .get("rev")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| EngineError::InvalidInput("project context has no rev".into()))?;
+                let stored_rev = |summary: &ThreadSummaryView| {
+                    summary
+                        .project
+                        .project_context
+                        .as_ref()
+                        .and_then(|c| c.get("rev"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                let (mode, machine_id, current_rev) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        stored_rev(&detail.summary),
+                    )
+                };
+                if mode == EngineMode::Live {
+                    // Not kept for a later retry: by then the text it replaces may have changed.
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &json!({
+                            "op": "project_context_set",
+                            "thread": thread_id,
+                            "rev": rev,
+                            "goal": context.get("goal"),
+                            "rules": context.get("rules"),
+                            "decisions": context.get("decisions"),
+                        }),
+                        false,
+                    )
+                    .await?;
+                } else if rev != current_rev {
+                    return Err(EngineError::CommandRejected("conflict".into()));
+                }
+                // The record follows the receipt. Until then this shows what was just accepted.
+                context["rev"] = json!(rev + 1);
+                self.mutate(|d| {
+                    update_thread_summary(d, &thread_id, |summary| {
+                        if stored_rev(summary) <= rev {
+                            summary.project.project_context = Some(context.clone());
+                        }
+                    });
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
             }
 
             ClientAction::DecideApproval {
@@ -7054,6 +7175,9 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         presence_unknown: false,
         is_local,
         active_runs,
+        supports_project_chat: inventory.get("projectChat").and_then(Value::as_bool) == Some(true),
+        supports_project_context: inventory.get("projectContext").and_then(Value::as_bool)
+            == Some(true),
         permission_cap: machine_cap,
         usage: machine_usage,
         runtimes,
@@ -7365,6 +7489,10 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             },
             "branch": summary.branch,
             "updatedAtMs": summary.updated_at_ms,
+            "role": summary.project.role,
+            "home": summary.project.home_thread_id,
+            "parentThread": summary.project.parent_thread_id,
+            "createdAt": summary.project.created_at_ms,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -8206,7 +8334,7 @@ fn restore_verified_state_from_store(
             Some("scratch") => WorkspaceMode::Scratch,
             _ => WorkspaceMode::Worktree,
         };
-        let summary = ThreadSummaryView {
+        let mut summary = ThreadSummaryView {
             id: tid.clone(),
             title,
             machine_id: writer_id.clone(),
@@ -8263,7 +8391,9 @@ fn restore_verified_state_from_store(
                 .get("updatedAtMs")
                 .and_then(Value::as_i64)
                 .unwrap_or_else(now_ms),
+            project: ThreadProjectView::default(),
         };
+        read_thread_identity(&mut summary, &stored.header);
         d.state.threads.push(summary.clone());
         d.thread_details.insert(
             tid.clone(),
@@ -8392,6 +8522,42 @@ fn restore_verified_state_from_store(
     Ok(())
 }
 
+fn update_thread_summary(
+    d: &mut EngineData,
+    thread_id: &str,
+    mut change: impl FnMut(&mut ThreadSummaryView),
+) {
+    if let Some(detail) = d.thread_details.get_mut(thread_id) {
+        change(&mut detail.summary);
+    }
+    if let Some(summary) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+        change(summary);
+    }
+}
+
+/// Reads a thread's place in a project from its record, or from the header kept on this device.
+fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
+    let other_thread = |pointer: &str| {
+        header
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != summary.id)
+            .map(str::to_owned)
+    };
+    let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
+    let home = other_thread("/home");
+    let project = &mut summary.project;
+    project.parent_thread_id = parent.or(project.parent_thread_id.take());
+    project.home_thread_id = home.or(project.home_thread_id.take());
+    if header.get("role").and_then(Value::as_str) == Some("project") {
+        project.role = Some("project".into());
+    }
+    if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
+        project.created_at_ms = Some(created);
+    }
+}
+
 fn apply_verified_record_body(
     d: &mut EngineData,
     thread_id: &str,
@@ -8462,6 +8628,7 @@ fn apply_verified_record_body(
             archived: false,
             preview: String::new(),
             updated_at_ms: ts,
+            project: ThreadProjectView::default(),
         };
         d.state.threads.insert(0, summary.clone());
         d.thread_details.insert(
@@ -8484,7 +8651,36 @@ fn apply_verified_record_body(
     }
 
     match kind {
+        "project_context" => {
+            if data.get("rev").and_then(Value::as_u64).is_some() {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.project_context = Some(data.clone());
+                });
+            }
+        }
+        "thread_result" => {
+            let text = data.get("summary").and_then(Value::as_str).unwrap_or_default().trim();
+            if !text.is_empty() {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.result = Some(ThreadResultView {
+                        summary: text.to_owned(),
+                        ts,
+                    });
+                    summary.updated_at_ms = summary.updated_at_ms.max(ts);
+                });
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    // A thread that was continued and finished again shows its result at the end.
+                    detail.timeline.retain(|item| item.id() != item_id);
+                    detail.timeline.push(TimelineItemView::ThreadResult {
+                        id: item_id.clone(),
+                        markdown: text.to_owned(),
+                        ts_ms: ts,
+                    });
+                }
+            }
+        }
         "thread" => {
+            update_thread_summary(d, thread_id, |summary| read_thread_identity(summary, &data));
             let rt_opt = data
                 .get("runtime")
                 .and_then(Value::as_str)
@@ -8859,11 +9055,11 @@ fn apply_verified_record_body(
                 .and_then(|n| n.parse::<u32>().ok())
                 .unwrap_or(1);
             let task_status = match data.get("state").and_then(Value::as_str).unwrap_or(status) {
-                "running" => SubtaskStatus::Running,
+                "running" | "stalled" | "cancelling" => SubtaskStatus::Running,
                 "waiting_input" | "waiting_approval" => SubtaskStatus::WaitingInput,
                 "done" | "completed" => SubtaskStatus::Completed,
                 "cancelled" => SubtaskStatus::Cancelled,
-                "failed" => SubtaskStatus::Failed,
+                "failed" | "declined" | "not_started" => SubtaskStatus::Failed,
                 _ => SubtaskStatus::Queued,
             };
             // The daemon nests the target and the result. Older cards kept them flat.

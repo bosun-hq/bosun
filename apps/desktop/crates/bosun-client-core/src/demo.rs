@@ -9,8 +9,8 @@ use crate::state::{
     AppState, ApprovalStatus, AttentionItem, AttentionKind, AuthState, ConnectionState,
     MachineView, ModelOptionView, NoticeTone, PlanReviewStatus, ProjectView, QuestionOption,
     QueuedMessageView, QuotaBarView, RuntimeStatusView, SecretRequestStatus, SettingsView,
-    SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView,
-    TimelineItemView, UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView,
+    SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView, ThreadProjectView,
+    ThreadSummaryView, TimelineItemView, UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView,
     WaitingKind,
 };
 
@@ -32,6 +32,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             presence_unknown: false,
             is_local: true,
             active_runs: 1,
+            supports_project_chat: true,
+            supports_project_context: true,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             last_seen_ms: DEMO_BASE_TS,
@@ -166,6 +168,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             presence_unknown: false,
             is_local: false,
             active_runs: 0,
+            supports_project_chat: true,
+            supports_project_context: true,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
@@ -283,6 +287,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Awaiting approval for cargo test and benchmark report ready".into(),
         updated_at_ms: DEMO_BASE_TS,
+        project: ThreadProjectView::default(),
     };
 
     let thr1_detail = ThreadDetailView {
@@ -487,6 +492,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Streaming virtualized timeline layout for 390px iOS Safari viewport...".into(),
         updated_at_ms: DEMO_BASE_TS - 5_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr2_detail = ThreadDetailView {
@@ -539,6 +545,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Verified trigram and 2-char CJK short-gram queries complete in < 4ms.".into(),
         updated_at_ms: DEMO_BASE_TS - 3_600_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr3_detail = ThreadDetailView {
@@ -591,6 +598,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: true,
         preview: "Archived notes on deprecating nsh-core bindings.".into(),
         updated_at_ms: DEMO_BASE_TS - 86_400_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr4_detail = ThreadDetailView {

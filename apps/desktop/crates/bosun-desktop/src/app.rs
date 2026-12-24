@@ -740,6 +740,9 @@ impl BosunApp {
                 permission_mode: effective_permission_mode,
                 title: None,
                 initial_prompt: Some(text),
+                effort: None,
+                role: None,
+                home: None,
             };
             let rx = self
                 .bridge
