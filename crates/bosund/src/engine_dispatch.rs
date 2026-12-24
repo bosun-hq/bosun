@@ -2654,7 +2654,10 @@ async fn handle_pr_or_github_command(
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
         "pr.diff" => prs::handle_pr_diff(body, &cwd).await,
         "pr.merge" => prs::handle_pr_merge(body, &cwd).await,
-        "pr.checkout" => prs::handle_pr_checkout(body, &cwd).await,
+        "pr.checkout" => match shared.checkout_refusal(thread_opt.as_deref(), &cwd) {
+            Some(code) => Err(code),
+            None => prs::handle_pr_checkout(body, &cwd).await,
+        },
         "github.preview" | "github.previewPage" => prs::handle_github_preview(body, &cwd).await,
         _ => Err("unsupported_op"),
     };
