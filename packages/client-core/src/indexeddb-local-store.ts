@@ -95,6 +95,8 @@ export interface WebLocalStore extends CachedStoreBridge, IdentitySettingsStore,
     cursor: StoredCursor | null;
     records: StoredTimelineRow[];
   }>;
+  /** Highest frame number recorded per `thread:author:boot`. */
+  frameMarks(): Promise<Map<string, number>>;
   clearAll(): Promise<void>;
 }
 
@@ -142,6 +144,10 @@ function settingCompositeKey(account: string | null, key: string): string {
 
 function recordCompositeKey(threadId: string, itemId: string): string {
   return `${threadId}::${itemId}`;
+}
+
+function frameMarksOf(tracks: Iterable<FrameBootTrack>): Map<string, number> {
+  return new Map([...tracks].map(track => [`${track.thread}:${track.author}:${track.boot}`, track.lastN]));
 }
 
 function frameCompositeKey(thread: string, author: string, boot: string): string {
@@ -341,6 +347,10 @@ export class MemoryLocalStore implements WebLocalStore {
       status: "failed",
       lastError: error,
     });
+  }
+
+  async frameMarks(): Promise<Map<string, number>> {
+    return frameMarksOf(this.frames.values());
   }
 
   async clearAll(): Promise<void> {
@@ -653,6 +663,11 @@ export class IndexedDbLocalStore implements WebLocalStore {
       status: "failed",
       lastError: error,
     });
+  }
+
+  async frameMarks(): Promise<Map<string, number>> {
+    if (this.fallback) return this.fallback.frameMarks();
+    return frameMarksOf(await txGetAll<FrameBootTrack>(await this.db(), STORES.frames));
   }
 
   async clearAll(): Promise<void> {

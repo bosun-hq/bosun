@@ -757,7 +757,10 @@ struct StreamItemBuffer {
     /// Complete text through delta `next - 1`, from delta 0 or from a `delta_snapshot`.
     text: String,
     next: u64,
-    /// Deltas past a missing one. They stay hidden until the gap closes.
+    /// Text the item already showed when this buffer started, or a longer durable prefix. It is used until `text`
+    /// reaches further.
+    base: String,
+    /// Deltas past a missing one. They are shown after a "…" until the gap closes.
     ahead: BTreeMap<u64, String>,
     /// Text of deltas without an index.
     fallback: String,
@@ -765,10 +768,11 @@ struct StreamItemBuffer {
 }
 
 impl StreamItemBuffer {
-    fn new(item_id: &str, started_at: i64) -> Self {
+    fn new(item_id: &str, started_at: i64, base: String) -> Self {
         Self {
             item_id: item_id.to_owned(),
             started_at,
+            base,
             ..Default::default()
         }
     }
@@ -802,8 +806,32 @@ impl StreamItemBuffer {
         }
     }
 
+    /// A durable record carries text up to some delta, without saying which one. Deltas received before it are
+    /// treated as part of it, so nothing is shown twice.
+    fn push_durable(&mut self, text: &str) {
+        if text.len() > self.text.len() && text.len() > self.base.len() {
+            self.base = text.to_owned();
+            self.ahead.clear();
+        }
+    }
+
+    /// A device that joins mid-reply keeps following it. The "…" marks text it has not received yet.
     fn assembled(&self) -> String {
-        format!("{}{}", self.text, self.fallback)
+        let mut out = if self.text.len() >= self.base.len() {
+            self.text.clone()
+        } else {
+            self.base.clone()
+        };
+        let mut next = self.next;
+        for (idx, piece) in &self.ahead {
+            if *idx != next {
+                out.push('…');
+            }
+            out.push_str(piece);
+            next = idx.saturating_add(1);
+        }
+        out.push_str(&self.fallback);
+        out
     }
 }
 
@@ -2148,7 +2176,11 @@ impl ClientEngine {
                         .unwrap_or_else(|| "default".into());
                     let account_id = match &d.state.auth_state {
                         AuthState::SignedIn { account_id, .. } => account_id.clone(),
-                        _ => "acc_local_0000000000000000000000".into(),
+                        // The daemon derives the thread id from the account of the local connection.
+                        _ => d
+                            .local_direct_account_id
+                            .clone()
+                            .unwrap_or_else(|| "acc_local_0000000000000000000000".into()),
                     };
                     let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
                         .or(rt.permission_cap)
@@ -2246,7 +2278,7 @@ impl ClientEngine {
                         .or_else(|| {
                             req.initial_prompt
                                 .as_deref()
-                                .map(|p| p.chars().take(60).collect::<String>())
+                                .map(title_from_message)
                         })
                         .unwrap_or_else(|| {
                             format!("New {} thread", req.runtime.metadata().display_name)
@@ -6483,7 +6515,18 @@ impl ClientEngine {
                             let _ = store.acknowledge_command(&id);
                         }
                     }
-                    RelayWireMessage::Error { code, message } => {
+                    // The relay refused one command and stored nothing.
+                    RelayWireMessage::Error { code, id: Some(id), .. } => {
+                        if let Ok(store_guard) = self.inner.store.lock()
+                            && let Some(store) = store_guard.as_ref()
+                        {
+                            let _ = store.acknowledge_command(&id);
+                        }
+                        if let Some(pending) = d.pending_cmd_acks.remove(&id) {
+                            let _ = pending.waiter.send(Err(CommandFailure::Rejected(code)));
+                        }
+                    }
+                    RelayWireMessage::Error { code, message, id: None } => {
                         push_toast(&mut d.state, NoticeTone::Error, code, Some(message));
                     }
                     _ => {}
@@ -7542,15 +7585,6 @@ fn shown_stream_text(timeline: &[TimelineItemView], item_id: &str) -> String {
         .unwrap_or_default()
 }
 
-/// After a gap the assembled prefix can be shorter than what is already shown.
-fn longer_of(assembled: String, shown: String) -> String {
-    if shown.len() > assembled.len() {
-        shown
-    } else {
-        assembled
-    }
-}
-
 /// Strictly verifies & projects an ephemeral `frm` frame envelope (`open_frame` + `accept_frame` replay guard).
 /// Matches `packages/identity/src/records.ts::openThreadFrame` and `crates/bosund/src/engine.rs::emit_thread_frame`.
 fn handle_verified_frame(
@@ -7666,6 +7700,11 @@ fn handle_verified_frame(
         .unwrap_or("text");
     let idx = body.extra.get("idx").and_then(Value::as_u64);
 
+    let shown = d
+        .thread_details
+        .get(&env.thread)
+        .map(|detail| shown_stream_text(&detail.timeline, &item_id))
+        .unwrap_or_default();
     let stream = d.thread_streams.entry(env.thread.clone()).or_default();
     if stream.finalized_items.contains(&item_id) {
         // Final authoritative record for this item already arrived -> drop late/replayed delta!
@@ -7675,10 +7714,10 @@ fn handle_verified_frame(
     if part == "reasoning" {
         let buf = stream
             .reasoning
-            .get_or_insert_with(|| StreamItemBuffer::new(&item_id, body.at));
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer::new(&item_id, body.at);
-        }
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.reasoning.insert(buf);
         match snapshot_through {
             Some(through) => buf.push_snapshot(through, piece),
             None => buf.push(idx, piece),
@@ -7686,7 +7725,6 @@ fn handle_verified_frame(
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
-            let assembled = longer_of(assembled, shown_stream_text(&detail.timeline, &item_id));
             detail.is_running = true;
             detail.streaming_reasoning = (!assembled.is_empty()).then(|| assembled.clone());
             let view = TimelineItemView::Reasoning {
@@ -7706,10 +7744,10 @@ fn handle_verified_frame(
     } else {
         let buf = stream
             .assistant
-            .get_or_insert_with(|| StreamItemBuffer::new(&item_id, body.at));
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer::new(&item_id, body.at);
-        }
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.assistant.insert(buf);
         match snapshot_through {
             Some(through) => buf.push_snapshot(through, piece),
             None => buf.push(idx, piece),
@@ -7717,7 +7755,6 @@ fn handle_verified_frame(
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
-            let assembled = longer_of(assembled, shown_stream_text(&detail.timeline, &item_id));
             detail.is_running = true;
             detail.streaming_text = (!assembled.is_empty()).then(|| assembled.clone());
             let existing_model = detail.timeline.iter().find_map(|it| match it {
@@ -7985,6 +8022,11 @@ fn apply_verified_meta_update(
 }
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
+/// Title of a thread that was never named. Every client derives the same one from the first message.
+fn title_from_message(text: &str) -> String {
+    text.trim().chars().take(48).collect()
+}
+
 fn shown_thread_title(d: &EngineData, thread_id: &str) -> Option<String> {
     d.thread_meta_states
         .get(thread_id)
@@ -8700,7 +8742,8 @@ fn apply_verified_record_body(
             effort: None,
             fast: false,
             permission_mode: default_mode,
-            workspace_mode: WorkspaceMode::Worktree,
+            // A thread in its own worktree also has a `workspace` record.
+            workspace_mode: WorkspaceMode::MainDir,
             branch: None,
             work_status: WorkStatus::InProgress,
             badge: ThreadBadge::Done,
@@ -8891,6 +8934,14 @@ fn apply_verified_record_body(
                     sum.workspace_mode = ws;
                 }
                 sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "workspace" | "workspace_attachment" => {
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                detail.summary.workspace_mode = WorkspaceMode::Worktree;
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.workspace_mode = WorkspaceMode::Worktree;
             }
         }
         "plan_review" => {
@@ -9506,16 +9557,23 @@ fn apply_verified_record_body(
                 attachments: vec![],
                 ts_ms: ts,
             };
+            let first_title = Some(title_from_message(&text)).filter(|title| !title.is_empty());
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
                 }
+                if let Some(title) = first_title.as_ref().filter(|_| detail.summary.title == thread_id) {
+                    detail.summary.title = title.clone();
+                }
                 detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                 detail.summary.preview = text.chars().take(90).collect();
             }
             if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                if let Some(title) = first_title.filter(|_| sum.title == thread_id) {
+                    sum.title = title;
+                }
                 sum.updated_at_ms = sum.updated_at_ms.max(ts);
                 sum.preview = text.chars().take(90).collect();
             }
@@ -9531,10 +9589,15 @@ fn apply_verified_record_body(
             let interrupted = matches!(status, "interrupted" | "cancelled");
             let buffered_text = d
                 .thread_streams
-                .get(thread_id)
-                .and_then(|s| s.assistant.as_ref())
+                .get_mut(thread_id)
+                .and_then(|s| s.assistant.as_mut())
                 .filter(|b| b.item_id == item_id)
-                .map(StreamItemBuffer::assembled);
+                .map(|buf| {
+                    if streaming {
+                        buf.push_durable(&markdown);
+                    }
+                    buf.assembled()
+                });
             if !streaming {
                 let stream = d.thread_streams.entry(thread_id.to_owned()).or_default();
                 stream.finalized_items.insert(item_id.clone());
@@ -9549,13 +9612,14 @@ fn apply_verified_record_body(
             // If this is a `running` placeholder or an `interrupted`/`cancelled` record with empty
             // `text`, preserve the already-buffered streamed text rather than blanking it out.
             // A `running` record can also carry a durable prefix that is behind the live text.
-            let effective_markdown = if streaming {
-                let shown = d
+            let effective_markdown = if let (true, Some(live)) = (streaming, &buffered_text) {
+                live.clone()
+            } else if streaming {
+                let live = d
                     .thread_details
                     .get(thread_id)
                     .map(|detail| shown_stream_text(&detail.timeline, &item_id))
                     .unwrap_or_default();
-                let live = longer_of(buffered_text.unwrap_or_default(), shown);
                 if live.starts_with(&markdown) {
                     live
                 } else {

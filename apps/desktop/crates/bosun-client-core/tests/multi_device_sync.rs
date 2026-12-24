@@ -5,9 +5,9 @@ use std::time::Duration;
 use bosun_client_core::bosun_crypto::{b64u, genesis_hash, random_bytes, thread_id_of};
 use bosun_client_core::bosun_protocol::{
     CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, FrameBody, FrameCounter,
-    Hlc, MetaUpdate, RecordBody, build_add_entry, build_frame, build_meta, build_record,
-    build_thread_grant, commit_thread_key, create_device, create_local_identity_bundle,
-    join_request,
+    Hlc, MetaUpdate, RecordBody, WorkspaceMode, build_add_entry, build_frame, build_meta,
+    build_record, build_thread_grant, commit_thread_key, create_device,
+    create_local_identity_bundle, join_request,
 };
 use bosun_client_core::{
     ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore,
@@ -53,6 +53,8 @@ struct RelayState {
     commands: Vec<Value>,
     /// Commands to receive without an answer. The socket closes after each one.
     drop_commands: usize,
+    /// The relay refuses every command with this code.
+    refuse_commands: Option<&'static str>,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -397,6 +399,8 @@ async fn serve(
                             if relay.drop_commands > 0 {
                                 relay.drop_commands -= 1;
                                 hang_up = true;
+                            } else if let Some(code) = relay.refuse_commands {
+                                out.push(json!({ "v": 0, "t": "error", "code": code, "id": msg["id"] }).to_string());
                             } else {
                                 let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
                                 let reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
@@ -422,9 +426,19 @@ async fn serve(
 async fn a_restart_keeps_the_order_shown_before_it() {
     let mut h = Harness::new().await;
     let task = |state: &str| json!({ "task": "tsk_1", "title": "子任务", "state": state });
-    h.append("m1", "user_message", "completed", json!({ "text": "do it" }));
+    h.append(
+        "m1",
+        "user_message",
+        "completed",
+        json!({ "text": "do it" }),
+    );
     h.append("t1", "task", "running", task("running"));
-    h.append("a1", "assistant_message", "completed", json!({ "text": "started" }));
+    h.append(
+        "a1",
+        "assistant_message",
+        "completed",
+        json!({ "text": "started" }),
+    );
     h.append("t1", "task", "completed", task("done"));
     let engine = h.connect().await;
     wait_until(|| h.items(&engine).len() == 3).await;
@@ -452,7 +466,10 @@ async fn a_rename_on_another_device_survives_a_new_thread_header() {
     );
     wait_until(|| {
         let state = engine.state();
-        state.threads.iter().any(|t| t.id == h.thread && t.model == "opus")
+        state
+            .threads
+            .iter()
+            .any(|t| t.id == h.thread && t.model == "opus")
     })
     .await;
     assert_eq!(h.title(&engine), "在笔记本上改的名字");
@@ -461,14 +478,13 @@ async fn a_rename_on_another_device_survives_a_new_thread_header() {
 }
 
 #[tokio::test]
-async fn joining_mid_reply_never_shows_text_with_a_missing_start() {
+async fn joining_mid_reply_follows_it_and_marks_the_missed_text() {
     let mut h = Harness::new().await;
     h.append("a1", "assistant_message", "running", json!({ "text": "" }));
     let engine = h.connect().await;
     wait_until(|| h.markdown(&engine, "a1").is_some()).await;
     h.delta(5, "world");
-    settle().await;
-    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some(""));
+    wait_until(|| h.markdown(&engine, "a1").as_deref() == Some("…world")).await;
     h.frame(
         "delta_snapshot",
         json!({ "item": "a1", "part": "text", "through": 5, "text": "hello world" }),
@@ -496,8 +512,7 @@ async fn a_reconnect_mid_reply_keeps_the_text_already_shown() {
     wait_until(|| engine.state().connection_state == ConnectionState::Connected).await;
     settle().await;
     h.delta(4, "tail");
-    settle().await;
-    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("hello "));
+    wait_until(|| h.markdown(&engine, "a1").as_deref() == Some("hello …tail")).await;
 }
 
 #[tokio::test]
@@ -505,7 +520,13 @@ async fn metadata_sealed_under_a_later_key_is_applied_once_the_key_arrives() {
     let mut h = Harness::new().await;
     let engine = h.connect().await;
     let thread = h.thread.clone();
-    let pinned = || engine.state().threads.iter().any(|t| t.id == thread && t.pinned);
+    let pinned = || {
+        engine
+            .state()
+            .threads
+            .iter()
+            .any(|t| t.id == thread && t.pinned)
+    };
     settle().await;
     h.rotate();
     h.meta("pinned", json!(true));
@@ -528,4 +549,75 @@ async fn a_command_survives_a_reconnect_under_the_same_id() {
     let commands = h.relay.lock().unwrap().commands.clone();
     assert_eq!(commands.len(), 2);
     assert_eq!(commands[0], commands[1]);
+}
+
+#[tokio::test]
+async fn a_command_the_relay_refuses_fails_at_once_with_its_reason() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    h.relay.lock().unwrap().refuse_commands = Some("mailbox_full");
+    let sent = engine.dispatch(ClientAction::SendMessage {
+        thread_id: h.thread.clone(),
+        text: "hi".into(),
+        attachments: vec![],
+    });
+    let result = tokio::time::timeout(Duration::from_secs(3), sent)
+        .await
+        .expect("the refusal must not wait for the command timeout");
+    assert!(result.unwrap_err().to_string().contains("mailbox_full"));
+}
+
+#[tokio::test]
+async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
+    let mut h = Harness::new().await;
+    {
+        // Start again with a header that has no title.
+        h.relay.lock().unwrap().records.clear();
+        h.seq = 0;
+        h.prev = genesis_hash();
+    }
+    h.append(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({ "runtime": "claude", "mode": "auto_edit", "project": { "id": "prj_1", "name": "bosun" } }),
+    );
+    let engine = h.connect().await;
+    let shown = engine
+        .state()
+        .threads
+        .into_iter()
+        .find(|t| t.id == h.thread);
+    assert_eq!(
+        shown.map(|t| t.workspace_mode),
+        Some(WorkspaceMode::MainDir)
+    );
+    let first = h.append(
+        "u1",
+        "user_message",
+        "completed",
+        json!({ "text": "  你好  " }),
+    );
+    let second = h.append(
+        "u2",
+        "user_message",
+        "completed",
+        json!({ "text": "第二条" }),
+    );
+    let own = h.append(
+        "itm_workspace",
+        "workspace",
+        "completed",
+        json!({ "id": h.thread, "branch": "bosun/x" }),
+    );
+    for raw in [first, second, own] {
+        h.send(&raw);
+    }
+    wait_until(|| {
+        let state = engine.state();
+        let thread = state.threads.iter().find(|t| t.id == h.thread);
+        thread.is_some_and(|t| t.workspace_mode == WorkspaceMode::Worktree)
+    })
+    .await;
+    assert_eq!(h.title(&engine), "你好");
 }

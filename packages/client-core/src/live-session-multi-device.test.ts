@@ -213,6 +213,9 @@ async function createAccountHarness() {
       list.append(entry);
       return entry as unknown as Wire;
     },
+    /** The phone was never given the thread's first key. */
+    forgetFirstKey: () => void grantedKeys.shift(),
+    grantFirst: () => broadcast(grantFor(k1, phone)),
     grantLate: () => broadcast(grantFor(k2, phone)),
     onCommand(handler: typeof onCommand) {
       onCommand = handler;
@@ -295,6 +298,25 @@ describe("record log across devices", () => {
     h.grantLate();
     await until(() => h.items(session).includes("a2"));
     expect(h.items(session)).toEqual(["a1", "a2"]);
+  });
+
+  test("records under a key this device never got do not hide the ones it can read", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "unreadable here"));
+    h.rotate();
+    h.append(h.text("a2", "readable"));
+    h.forgetFirstKey();
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => h.items(session).includes("a2"));
+    h.publish(h.text("a3", "live"));
+    await until(() => h.items(session).includes("a3"));
+    // The hole stays open in the store, so a later key can still fill it.
+    expect((await store.threadState(h.thread)).cursor).toBeNull();
+    h.grantFirst();
+    await until(() => h.items(session).includes("a1"));
+    expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
   });
 
   test("a missing delivery is refetched instead of leaving a hole", async () => {
@@ -386,10 +408,14 @@ describe("record log across devices", () => {
     await until(() => h.items(session).includes("a1"));
     await settle();
     const write = store.applyProjection.bind(store);
-    store.applyProjection = async () => { throw new Error("QuotaExceededError"); };
+    const save = store.setSetting.bind(store);
+    store.applyProjection = store.setSetting = async () => { throw new Error("QuotaExceededError"); };
+    h.broadcast(h.rotate());
     h.publish(h.text("a2", "two"));
+    h.grantLate();
     await until(() => h.items(session).includes("a2"));
     store.applyProjection = write;
+    store.setSetting = save;
     h.publish(h.text("a3", "three"));
     await until(() => h.items(session).includes("a3"));
     session.close();
@@ -416,6 +442,19 @@ describe("what a device shows after a restart", () => {
     expect(after.location).toEqual(before.location);
     expect(after.parentThreadId).toBe("thr_parent");
     expect(after.updatedAt).toBe(ts);
+  });
+
+  test("an unnamed thread shows its first message as title, and its real workspace, on every device", async () => {
+    const h = await createAccountHarness();
+    h.header({ title: "" });
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    expect(session.thread(h.thread)?.summary.location.workspaceMode).toBe("main");
+    h.publish({ item: "u1", kind: "user_message", ts: Date.now(), status: "completed", data: { text: "  你好  " } });
+    h.publish({ item: "u2", kind: "user_message", ts: Date.now(), status: "completed", data: { text: "第二条" } });
+    h.publish({ item: "itm_workspace", kind: "workspace", ts: Date.now(), status: "completed", data: { id: h.thread, owner: h.machine.device, branch: `bosun/${h.thread}`, baseCommit: "a".repeat(40), pinned: false, state: "active", cleanAt: null } });
+    await until(() => session.thread(h.thread)?.summary.location.workspaceMode === "worktree");
+    expect(session.thread(h.thread)?.summary.title).toBe("你好");
   });
 
   test("a queued message sits where it was sent, in the same order on every device", async () => {
@@ -468,7 +507,7 @@ describe("what a device shows after a restart", () => {
 });
 
 describe("streaming text on a second device", () => {
-  test("a device that joins mid-reply never shows text with a missing start", async () => {
+  test("a device that joins mid-reply follows it, and marks the text it missed", async () => {
     const h = await createAccountHarness();
     h.header();
     h.append(h.text("a1", "", "running"));
@@ -476,7 +515,7 @@ describe("streaming text on a second device", () => {
     await until(() => h.items(session).includes("a1"));
     h.delta("a1", 5, "world");
     await settle();
-    expect(h.md(session, "a1")).toBe("");
+    expect(h.md(session, "a1")).toBe("…world");
     h.frame({ kind: "delta_snapshot", item: "a1", part: "text", through: 5, text: "hello world" });
     h.delta("a1", 6, "!");
     await until(() => h.md(session, "a1") === "hello world!");
@@ -514,7 +553,7 @@ describe("streaming text on a second device", () => {
     await settle();
     h.delta("a1", 4, "tail");
     await settle();
-    expect(h.md(session, "a1")).toBe("hello ");
+    expect(h.md(session, "a1")).toBe("hello …tail");
   });
 });
 
@@ -603,6 +642,31 @@ describe("sending while the connection drops", () => {
     await until(() => session.thread(h.thread) !== undefined);
     const error = await session.sendMessage(h.thread, "hi").catch(err => err as Error & { code?: string });
     expect(error).toMatchObject({ code: "delivery_unknown" });
+  });
+
+  test("a command the relay refuses fails at once with its reason and keeps the session", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    h.onCommand((envelope, socket) => socket.push({ v: 0, t: "error", code: "revoked_device", id: envelope.id }));
+    const error = await session.sendMessage(h.thread, "hi").catch(err => err as Error & { code?: string });
+    expect(error).toMatchObject({ code: "revoked_device" });
+    expect(session.connection()).toBe("connected");
+  });
+
+  test("an answer does not wait behind a long catch-up", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store, { commandAckTimeoutMs: 200 });
+    await until(() => session.thread(h.thread) !== undefined);
+    await settle();
+    const write = store.applyProjection.bind(store);
+    store.applyProjection = async batch => { await Bun.sleep(20); await write(batch); };
+    h.onCommand(envelope => h.reply(envelope));
+    for (let n = 0; n < 40; n++) h.publish(h.text(`b${n}`, "backlog"));
+    await session.sendMessage(h.thread, "hi");
   });
 
   test("steering and sending a queued message now name the active run", async () => {
