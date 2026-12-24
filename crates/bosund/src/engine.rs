@@ -594,6 +594,7 @@ pub async fn start_daemon(
         context_usages: Mutex::new(HashMap::new()),
         run_progress: RunProgress::default(),
         limits: Limits::load(&events),
+        s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
         push: push::Push::default(),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
@@ -1361,6 +1362,7 @@ pub(crate) struct EngineShared {
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
     pub(crate) run_progress: RunProgress,
     pub(crate) limits: Limits,
+    pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
@@ -2693,6 +2695,9 @@ impl EngineShared {
         }
         if let Some(changed) = self.run_progress.after(thread_id, body) {
             self.append_thread_record(thread_id, state, &changed)?;
+        }
+        if body.kind == "artifact" && body.status == "cancelled" {
+            self.remove_artifact_files(thread_id, &body.item);
         }
         Ok(env)
     }
@@ -7706,6 +7711,7 @@ async fn run_in_process_engine(
 
     push::spawn(&shared);
     thread_limit::spawn(&shared);
+    crate::s3_deletes::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8653,6 +8659,7 @@ fn apply_account_setting_envelope(
     let setting_val = body.get("value").filter(|v| !v.is_null());
     let changed = shared.user_s3.apply_setting_value(setting_val);
     if changed {
+        shared.retry_s3_deletes();
         info!(
             account = %env.account,
             configured = shared.user_s3.current_config().is_some(),
@@ -10679,6 +10686,7 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
+    mod s3_deletes;
     mod usage_limits;
 
     use super::*;

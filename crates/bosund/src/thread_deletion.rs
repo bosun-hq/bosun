@@ -144,6 +144,7 @@ impl EngineShared {
         }
         self.run_progress.forget(thread);
         self.limits.forget(thread);
+        self.s3_deletes_changed.notify_one();
         self.push_changed();
     }
 

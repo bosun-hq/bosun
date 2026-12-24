@@ -353,6 +353,7 @@ impl EventStore {
         let mut conn = self.conn.lock().unwrap();
         conn.pragma_update(None, "secure_delete", true)?;
         let tx = conn.transaction()?;
+        crate::s3_deletes::queue_in(&tx, thread, None)?;
         for sql in [
             "DELETE FROM uplink_outbox WHERE thread_id = ?1",
             "DELETE FROM uplink_cursor WHERE thread_id = ?1",

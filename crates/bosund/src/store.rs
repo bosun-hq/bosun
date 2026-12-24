@@ -171,6 +171,7 @@ impl EventStore {
              );",
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
+        conn.execute_batch(crate::s3_deletes::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
