@@ -249,6 +249,7 @@ impl RunningDaemon {
         // in-process relay channel so any final cancellation records flush cleanly into
         // `local-relay.db` instead of leaving `eventlog.sqlite` ahead of the relay head.
         let _ = self.interactions.cancel_all("daemon_shutdown");
+        self.shared.end_all_secret_sessions();
         self.queue_engine.shutdown();
         self.supervisor.shutdown_all().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -555,6 +556,7 @@ pub async fn start_daemon(
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
         uplink: Default::default(),
+        secrets: crate::secrets::Secrets::open(&paths.home)?,
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -685,6 +687,16 @@ pub async fn start_daemon(
 
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
     settle_tasks_after_restart(&shared);
+    {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shared.expire_secrets() => {}
+                _ = shutdown.wait_for(|stop| *stop) => {}
+            }
+        });
+    }
 
     // Start LocalRelayBroker unless disabled.
     let identity_notify = Arc::new(Notify::new());
@@ -1083,11 +1095,13 @@ pub struct RecordHeaderPeek<'a> {
 
 #[inline]
 fn is_reconcilable_active(kind: &str, status: &str) -> bool {
-    matches!(status, "waiting" | "running")
-        && matches!(
-            kind,
-            "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
-        )
+    // A provided secret stays usable until it is deleted, and it does not survive a restart.
+    (kind == "secret_request" && matches!(status, "waiting" | "completed"))
+        || matches!(status, "waiting" | "running")
+            && matches!(
+                kind,
+                "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
+            )
 }
 
 #[derive(Debug, Clone)]
@@ -1290,6 +1304,7 @@ pub(crate) struct EngineShared {
     pub(crate) supervisor: Arc<IdleSupervisor>,
     pub(crate) task_store: Arc<TaskStore>,
     pub(crate) uplink: crate::uplink::Uplink,
+    pub(crate) secrets: crate::secrets::Secrets,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -2547,6 +2562,21 @@ impl EngineShared {
                         data: Value::Object(data),
                         native: latest.native,
                     };
+                    if self.emit_thread_record(thread_id, &settled).is_ok() {
+                        reconciled += 1;
+                    }
+                }
+                "secret_request" => {
+                    let mut settled = latest;
+                    // The runtime keeps its own copy of a login.
+                    if settled.data["request"].as_str().is_some_and(|id| self.secrets.is_live(id))
+                        || settled.data["resolution"]["delivery"] == "runtime_login"
+                    {
+                        continue;
+                    }
+                    settled.ts = now;
+                    settled.status = "cancelled".to_owned();
+                    settled.data["reason"] = json!("runtime_restarted");
                     if self.emit_thread_record(thread_id, &settled).is_ok() {
                         reconciled += 1;
                     }
@@ -15978,6 +16008,187 @@ done
                 assert_eq!(summary["error"], "read_only");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn requested_secrets_are_used_as_the_user_decided_and_end_with_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const VALUE: &str = "sk-Test_4f9a8b7c6d5e";
+        let dir = tempdir().unwrap();
+        let daemon = start_test_daemon(dir.path()).await;
+        daemon.shared.secrets.set_memory_protected(true);
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let thread = desc.thread.clone();
+        let created = call_client_cmd(&mut client, &bundle, &daemon, "cmd_new", json!({
+            "op": "thread_create", "thread": thread, "nonce": desc.nonce, "project": null,
+            "runtime": "claude", "mode": "read_only",
+        }))
+        .await;
+        assert_eq!(created["outcome"], "accepted");
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let (endpoint, turn) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: thread.clone(),
+            run_id: "run_1".into(),
+            mode: PermissionMode::ReadOnly,
+            runtime_gen: "gen_1".into(),
+            project_id: None,
+            is_child: false,
+            project_chat: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port = mcp.port();
+        let call = |name: &'static str, args: Value| {
+            let auth = endpoint.auth_header.clone();
+            tokio::spawn(async move {
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": name, "arguments": args },
+                });
+                post_task_mcp(port, &auth, &request).await.1["result"].clone()
+            })
+        };
+        let payload = |result: &Value| -> Value {
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let cards = |daemon: &RunningDaemon| -> Vec<RecordBody> {
+            let mut cards: Vec<RecordBody> = Vec::new();
+            for page in daemon.shared.events.record_pages(&thread, 0) {
+                for stored in page.unwrap() {
+                    assert!(!stored.payload_json.contains(VALUE));
+                    let body: RecordBody = serde_json::from_str(&stored.payload_json).unwrap();
+                    if body.kind == "secret_request" {
+                        cards.retain(|card| card.item != body.item);
+                        cards.push(body);
+                    }
+                }
+            }
+            cards
+        };
+        let waiting = || async {
+            for _ in 0..200 {
+                if let Some(card) = cards(&daemon).pop().filter(|card| card.status == "waiting") {
+                    return card;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("no waiting card");
+        };
+        let command = |op: &str, card: &RecordBody, delivery: Option<&str>| {
+            let data = &card.data;
+            let mut body = json!({
+                "op": op, "thread": thread, "item": card.item, "request": data["request"],
+                "bind": data["bind"], "origin": "user",
+            });
+            if let Some(delivery) = delivery {
+                let plain = json!({ "request": data["request"], "bind": data["bind"], "value": VALUE });
+                let sealed = crate::crypto::seal_box(
+                    &daemon.identity.box_public,
+                    &crate::crypto::canonical_bytes(&plain).unwrap(),
+                )
+                .unwrap();
+                body["sealed"] = json!(b64u(&sealed));
+                body["delivery"] = json!(delivery);
+            }
+            body
+        };
+        let ask = json!({
+            "label": "API key", "reason": "To list models",
+            "consumer": { "kind": "http", "host": "api.example.com", "header": "Authorization", "scheme": "Bearer" },
+        });
+
+        // A file: private, and gone after a delete.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        assert_eq!(card.data["login"], Value::Null);
+        assert_eq!(card.data["target"], daemon.identity.device.as_str());
+        let mut stale = command("secret_provide", &card, Some("file"));
+        stale["bind"] = json!(b64u(&sha256_parts(&[b"other"])));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s1", stale).await;
+        assert_eq!(reply["reason"], "stale_secret");
+        let login = command("secret_provide", &card, Some("runtime_login"));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s2", login).await;
+        assert_eq!(reply["reason"], "delivery_not_offered");
+        let provide = command("secret_provide", &card, Some("file"));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s3", provide.clone()).await;
+        assert_eq!((&reply["disposition"], &reply["item"]), (&json!("applied"), &json!(card.item)), "{reply}");
+        let provided = payload(&result.await.unwrap());
+        assert_eq!(provided["delivery"], "file");
+        let path = PathBuf::from(provided["path"].as_str().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), VALUE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s4", provide).await;
+        assert_eq!(reply["reason"], "already_resolved");
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s5", command("secret_delete", &card, None)).await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(!path.exists());
+        let card = cards(&daemon).pop().unwrap();
+        assert_eq!((card.status.as_str(), &card.data["reason"]), ("cancelled", &json!("deleted")));
+
+        // Declined, and withdrawn when the turn ends.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s6", command("secret_decline", &card, None)).await;
+        assert_eq!(reply["outcome"], "accepted");
+        let result = result.await.unwrap();
+        assert_eq!((&result["isError"], &result["content"][0]["text"]), (&json!(true), &json!("declined by user")));
+
+        // In a request, which never shows the value.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        let provide = command("secret_provide", &card, Some("use"));
+        assert_eq!(call_client_cmd(&mut client, &bundle, &daemon, "cmd_s7", provide).await["outcome"], "accepted");
+        let provided = payload(&result.await.unwrap());
+        assert_eq!(provided.get("path"), None);
+        let (near, mut far) = tokio::io::duplex(4096);
+        *daemon.shared.secrets.test_stream.lock().unwrap() = Some(near);
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+        let fetch = json!({ "request": provided["request"], "method": "GET", "path": "/v1/models" });
+        let reply = payload(&call("secret_fetch", fetch.clone()).await.unwrap());
+        assert_eq!(reply, json!({ "status": 200, "body": "ok" }));
+        let mut sent = String::new();
+        far.read_to_string(&mut sent).await.unwrap();
+        assert!(sent.contains(&format!("Authorization: Bearer {VALUE}\r\n")));
+
+        // Without memory protection only a file is offered. The grant above is still live.
+        daemon.shared.secrets.set_memory_protected(false);
+        let result = call("request_secret", ask);
+        let card = waiting().await;
+        assert_eq!(card.data["consumer"], Value::Null);
+        drop(turn);
+        assert_eq!(result.await.unwrap()["isError"], true);
+        let all = cards(&daemon);
+        assert_eq!(all[3].data["reason"], "interrupted");
+        assert_eq!(all[2].status, "completed");
+
+        // A restarted conversation keeps nothing.
+        let restart = json!({ "op": "session_restart", "thread": thread });
+        assert_eq!(call_client_cmd(&mut client, &bundle, &daemon, "cmd_s8", restart).await["outcome"], "accepted");
+        assert_eq!(cards(&daemon).pop().unwrap().data["reason"], "runtime_restarted");
+        assert_eq!(call("secret_fetch", fetch).await.unwrap()["isError"], true);
+
+        // A daemon that died leaves an open card, which the next one closes.
+        let mut open = card;
+        open.item = "itm_orphan".into();
+        open.data["request"] = json!("sec_orphan");
+        daemon.shared.emit_thread_record(&thread, &open).unwrap();
+        daemon.shutdown().await;
+        let daemon = start_test_daemon(dir.path()).await;
+        for _ in 0..500 {
+            if cards(&daemon).pop().unwrap().status == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card = cards(&daemon).pop().unwrap();
+        assert_eq!((card.item.as_str(), &card.data["reason"]), ("itm_orphan", &json!("runtime_restarted")));
+        daemon.shutdown().await;
     }
 
     #[tokio::test]
