@@ -126,7 +126,7 @@ fn sensitive(line: &str, scratch: bool) -> bool {
     })
 }
 
-fn clean(text: &str, keys: &HashSet<&str>, scratch: bool) -> String {
+pub(crate) fn clean(text: &str, keys: &HashSet<&str>, scratch: bool) -> String {
     // PEM, inline attachments and embedded non-public channels may span
     // multiple lines. A partial redaction of these would expose their bodies.
     let lower = text.to_ascii_lowercase();

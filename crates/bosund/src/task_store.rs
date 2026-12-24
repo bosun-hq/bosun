@@ -24,6 +24,8 @@ pub(crate) const DELEGATION: &str = "delegation";
 pub(crate) const STAGED: &str = "staged";
 /// Schema of the structured result an attempt run here must submit, and its submissions.
 pub(crate) const CONTRACT: &str = "contract";
+/// Context from an earlier attempt that the attempt's first turn here still has to get.
+pub(crate) const HANDOFF: &str = "handoff";
 /// Outbound `task_spawn` whose target has not answered yet.
 pub(crate) const REMOTE_SPAWN: &str = "remote_spawn";
 /// Sealed command for another machine that it has not answered yet, keyed by command id.
@@ -36,6 +38,12 @@ pub(crate) const RESULT_DELIVERED: &str = "result_delivered";
 pub(crate) const RESULT_CONFIRMED: &str = "result_confirmed";
 /// Attempt whose result the parent already read through `task_status`.
 pub(crate) const RESULT_CONSUMED: &str = "result_consumed";
+
+/// How a child's last turn ended while a message for it still waited, keyed by child thread.
+pub(crate) const DEFERRED_END: &str = "deferred_end";
+
+/// What another machine said last about a project's Threads there, keyed by main chat and machine.
+pub(crate) const PROJECT_THREADS: &str = "project_threads";
 
 pub struct TaskStore {
     conn: Mutex<Connection>,

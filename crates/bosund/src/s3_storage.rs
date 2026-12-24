@@ -76,6 +76,8 @@ const DEFAULT_MAX_CONCURRENCY: usize = 3;
 const DEFAULT_MAX_RETRIES: usize = 2;
 const DEFAULT_RETRY_BASE_MS: u64 = 250;
 const DEFAULT_BACKEND_TIMEOUT: Duration = Duration::from_secs(120);
+/// A part of a snapshot has up to 64 MiB.
+const SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(600);
 const S3_CACHE_FILENAME: &str = "s3-storage.json";
 
 const KNOWN_S3_CONFIG_FIELDS: &[&str] = &[
@@ -3668,6 +3670,30 @@ impl DaemonBlobBackend {
             .upload_sealed(reference, &ciphertext, Some(thread), self.timeout)
             .await
             .map(|_| ())
+    }
+
+    /// Stores a part of a snapshot where every device of the account can read it.
+    pub(crate) async fn store_snapshot_part(&self, thread: &str, plaintext: &[u8]) -> Result<BlobReference, S3StorageError> {
+        let (reference, ciphertext) =
+            seal_blob(plaintext).map_err(|err| S3StorageError::IntegrityFailed(err.to_string()))?;
+        if let Some(config) = self.user_s3.active_upload_config() {
+            return UserS3Client::new(config)?.upload_sealed_blob(&reference, &ciphertext, SNAPSHOT_TIMEOUT).await;
+        }
+        self.account_storage()?.upload_sealed(&reference, &ciphertext, Some(thread), SNAPSHOT_TIMEOUT).await
+    }
+
+    pub(crate) async fn download_account_ciphertext(
+        &self,
+        thread: &str,
+        blob: &str,
+        bytes: usize,
+    ) -> Result<Vec<u8>, S3StorageError> {
+        self.account_storage()?.download_ciphertext(blob, bytes, Some(thread), self.timeout).await
+    }
+
+    fn account_storage(&self) -> Result<BetterUploadClient, S3StorageError> {
+        let config = self.better_upload.read().unwrap().clone();
+        BetterUploadClient::new(config.ok_or_else(|| S3StorageError::StorageUnavailable("no account storage".into()))?)
     }
 
     /// Uploads an attachment blob following strict precedence:

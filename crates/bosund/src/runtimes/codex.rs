@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
 use tracing::{debug, warn};
 
 use crate::approvals::{
@@ -1812,6 +1812,30 @@ impl TurnRouting {
     }
 }
 
+/// Items are numbered per native thread.
+fn patch_key(params: &Value, item: &str) -> String {
+    format!("{}/{item}", params["threadId"].as_str().unwrap_or(""))
+}
+
+/// Keeps the patch of each running file change for its `item/fileChange/requestApproval`.
+async fn track_patch(patches: &Mutex<HashMap<String, Value>>, method: &str, params: &Value) {
+    let (item, changes) = match method {
+        "item/started" if params["item"]["type"] == "fileChange" => (&params["item"]["id"], params["item"].get("changes")),
+        "item/fileChange/patchUpdated" => (&params["itemId"], params.get("changes")),
+        "item/completed" if params["item"]["type"] == "fileChange" => (&params["item"]["id"], None),
+        _ => return,
+    };
+    let Some(item) = item.as_str() else {
+        return;
+    };
+    let key = patch_key(params, item);
+    let mut patches = patches.lock().await;
+    match changes {
+        Some(changes) => patches.insert(key, changes.clone()),
+        None => patches.remove(&key),
+    };
+}
+
 struct CodexProcess {
     group: AgentGroupGuard,
     child: Child,
@@ -1827,6 +1851,7 @@ struct CodexProcess {
     /// The native error behind the last failed turn, for `send_turn` to classify.
     turn_error: Arc<StdMutex<Option<Value>>>,
     interrupt_requested: Arc<AtomicBool>,
+    interrupted: Arc<Notify>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
     native_thread_id: Arc<StdMutex<Option<String>>>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -1976,6 +2001,8 @@ impl CodexProcess {
                 let foreign = params["threadId"].as_str().zip(own_thread.as_deref())
                     .is_some_and(|(thread, own)| thread != own);
                 if frame.get("id").is_none() {
+                    // Also the patches of subagents: their approvals name only the item.
+                    track_patch(&reader_patches, &method, &params).await;
                     // A subagent runs in a thread of its own on the same connection. Its turns and
                     // messages must not end or enter this thread's turn.
                     if method == "thread/tokenUsage/updated"
@@ -2015,7 +2042,6 @@ impl CodexProcess {
                     saw_v2_event = true;
                 }
 
-                // Track fileChange patch snapshots for subsequent `item/fileChange/requestApproval`.
                 match method.as_str() {
                     "turn/started" => {
                         usage.begin();
@@ -2100,33 +2126,9 @@ impl CodexProcess {
                                 }
                             }
                         }
-                        if params.pointer("/item/type").and_then(Value::as_str) == Some("fileChange")
-                        {
-                            if let (Some(id_str), Some(changes)) = (
-                                params.pointer("/item/id").and_then(Value::as_str),
-                                params.pointer("/item/changes"),
-                            ) {
-                                reader_patches
-                                    .lock()
-                                    .await
-                                    .insert(id_str.to_owned(), changes.clone());
-                            }
-                        }
-                    }
-                    "item/fileChange/patchUpdated" => {
-                        if let (Some(id_str), Some(changes)) = (
-                            params.get("itemId").and_then(Value::as_str),
-                            params.get("changes"),
-                        ) {
-                            reader_patches
-                                .lock()
-                                .await
-                                .insert(id_str.to_owned(), changes.clone());
-                        }
                     }
                     "item/completed" => {
                         if let Some(id_str) = params.pointer("/item/id").and_then(Value::as_str) {
-                            reader_patches.lock().await.remove(id_str);
                             task_calls.remove(id_str);
                             if external_turn_thread
                                 .as_deref()
@@ -2406,6 +2408,7 @@ impl CodexProcess {
             new_thread,
             turn_error,
             interrupt_requested,
+            interrupted: Arc::new(Notify::new()),
             task_mcp_registration,
             native_thread_id,
             reader_task,
@@ -2470,6 +2473,9 @@ impl CodexProcess {
 
 /// How long a stop waits for a turn that is just starting.
 const START_WAIT: Duration = Duration::from_millis(200);
+
+/// How long Codex has to end a turn that was stopped.
+const STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 struct CodexState {
     process: Option<CodexProcess>,
@@ -2814,7 +2820,7 @@ impl RuntimeAdapter for CodexAdapter {
             }
 
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
-            let (native_tid, bosun_tid, proc_interrupt_flag, rpc, turn_error) = {
+            let (native_tid, bosun_tid, proc_interrupt_flag, interrupted, rpc, turn_error) = {
                 let mut st = self.state.lock().await;
                 let tid = st.thread_id.clone().ok_or_else(|| {
                     AdapterError::Protocol(RuntimeId::Codex, "missing codex threadId".into())
@@ -2859,6 +2865,7 @@ impl RuntimeAdapter for CodexAdapter {
                 proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
                 *proc.turn_model.lock().unwrap_or_else(|e| e.into_inner()) = req.model.clone();
                 let interrupt_flag = Arc::clone(&proc.interrupt_requested);
+                let interrupted = Arc::clone(&proc.interrupted);
                 // Save the session before the turn runs, so it survives a daemon crash.
                 if let Some(ref outer) = events_tx {
                     let _ = outer.send(TurnEvent::SessionStarted { native_session_id: tid.clone() });
@@ -2914,7 +2921,7 @@ impl RuntimeAdapter for CodexAdapter {
                     .as_str()
                     .or_else(|| start_res["turnId"].as_str())
                     .map(str::to_owned);
-                (tid, bosun_tid, interrupt_flag, rpc, turn_error)
+                (tid, bosun_tid, interrupt_flag, interrupted, rpc, turn_error)
             };
 
             let mut accumulated = String::new();
@@ -2923,7 +2930,29 @@ impl RuntimeAdapter for CodexAdapter {
             let mut turn_interrupted = false;
             let mut failed: Option<RunFailure> = None;
 
-            while let Some(mut ev) = tap_rx.recv().await {
+            let stop_ignored = async {
+                while !proc_interrupt_flag.load(Ordering::SeqCst) {
+                    interrupted.notified().await;
+                }
+                tokio::time::sleep(STOP_LIMIT).await;
+            };
+            tokio::pin!(stop_ignored);
+            loop {
+                let ev = tokio::select! {
+                    ev = tap_rx.recv() => ev,
+                    _ = &mut stop_ignored => {
+                        warn!(thread = %bosun_tid, "Codex did not end a stopped turn, ending its process");
+                        turn_interrupted = true;
+                        let process = self.state.lock().await.process.take();
+                        if let Some(process) = process {
+                            let _ = process.shutdown().await;
+                        }
+                        break;
+                    }
+                };
+                let Some(mut ev) = ev else {
+                    break;
+                };
                 if let TurnEvent::Failed { class, retryable, message } = &mut ev {
                     turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
                     let raw = turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -3040,6 +3069,7 @@ impl RuntimeAdapter for CodexAdapter {
             let st = self.state.lock().await;
             if let Some(ref proc) = st.process {
                 proc.interrupt_requested.store(true, Ordering::SeqCst);
+                proc.interrupted.notify_one();
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
             }
             if let Some(ref cfg) = st.config {
@@ -3053,17 +3083,13 @@ impl RuntimeAdapter for CodexAdapter {
                     let _ = ctx.broker.cancel_thread(&cfg.thread_id, "interrupted");
                 }
             }
-            if let (Some(proc), Some(tid), Some(turn_id)) = (
-                st.process.as_ref(),
-                st.thread_id.as_ref(),
-                st.active_turn_id.as_ref(),
-            ) {
-                let _ = proc
-                    .request(
-                        "turn/interrupt",
-                        json!({ "threadId": tid, "turnId": turn_id }),
-                    )
-                    .await;
+            let request = st.process.as_ref().zip(st.thread_id.as_ref()).zip(st.active_turn_id.as_ref()).map(
+                |((proc, thread), turn)| (Arc::clone(&proc.rpc), json!({ "threadId": thread, "turnId": turn })),
+            );
+            // `send_turn` needs the state to end a turn that Codex does not.
+            drop(st);
+            if let Some((rpc, params)) = request {
+                let _ = rpc.request_with_timeout("turn/interrupt", params, STOP_LIMIT).await;
             }
             Ok(())
         })

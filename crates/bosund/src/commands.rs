@@ -158,7 +158,7 @@ fn is_read(op: &str) -> bool {
             op,
             "pr.read" | "pr.detail" | "pr.diff" | "pr.checks" | "pr.mergeTarget"
                 | "github.preview" | "github.previewPage"
-                | "read_ref" | "project_folders" | "project_workspaces" | "scratch_list"
+                | "read_ref" | "project_threads" | "project_folders" | "project_workspaces" | "scratch_list"
                 | "task_handoff_preview"
         )
 }
@@ -176,6 +176,7 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
                 | "thread_runtime_switch" | "send" | "queue_edit" | "approve" | "answer" | "interrupt"
                 | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
                 | "permission_mode_set" | "pr.merge" | "pr.checkout" | "thread_move" | "project_context_set"
+                | "thread_continue_import"
         );
     let mut keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
     // A lane that waits for itself never moves.

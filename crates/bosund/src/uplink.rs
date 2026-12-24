@@ -15,6 +15,7 @@ use crate::crypto::{b64u, build_record, from_b64u_fixed, genesis_hash, random_by
 use crate::engine::EngineShared;
 use crate::protocol::{RecordBody, MAX_ENVELOPE_BYTES};
 use crate::store::{OutboxRecord, StoreError};
+use crate::thread_grants::ThreadKey;
 use crate::upgrade::DirectRouteTarget;
 
 /// Unconfirmed records in flight per thread. It keeps a long backlog within the relay's rate limit.
@@ -103,6 +104,7 @@ impl EngineShared {
         }
         self.push_connect();
         self.blobs_connected();
+        self.snapshots_connected();
     }
 
     pub(crate) fn uplink_is_stopped(&self, thread: &str) -> bool {
@@ -287,6 +289,7 @@ impl EngineShared {
         if at <= head {
             // The relay already had it: its confirmation was lost with the previous session.
             self.uplink_pump(thread);
+            self.continue_deletion(thread);
             return;
         }
         let repeated = self
@@ -347,11 +350,10 @@ impl EngineShared {
         let Some(state) = threads.get_mut(thread) else {
             return Ok(());
         };
-        if state.epoch != from.0 || state.seq <= from.1 {
+        if (state.epoch, state.seq) <= from {
             return Ok(());
         }
-        let stored = self.events.outbox_seqs(thread, from)?;
-        if stored.len() as u64 == state.seq - from.1 {
+        if state.epoch == from.0 && self.events.outbox_seqs(thread, from)?.len() as u64 == state.seq - from.1 {
             return Ok(());
         }
         let mut prev = match from {
@@ -367,72 +369,71 @@ impl EngineShared {
         let broker = self.local_broker.lock().unwrap().clone();
         let mut added = Vec::new();
         let mut resealing = false;
-        let mut after = from.1;
-        while after < state.seq {
-            let records = self.events.read_records(thread, from.0, after, 512)?;
-            if records.is_empty() {
-                return Ok(());
-            }
-            for record in records {
-                if record.seq != after + 1 {
-                    return Ok(());
+        let mut last = from;
+        for epoch in from.0..=state.epoch {
+            let mut after = if epoch == from.0 { from.1 } else { 0 };
+            let stored = self.events.outbox_seqs(thread, (epoch, after))?;
+            let current = ThreadKey { id: state.key_id.clone(), secret: state.thread_key };
+            let key = if epoch == state.epoch { current } else { self.thread_keys.at(thread, epoch).unwrap_or(current) };
+            loop {
+                let records = self.events.read_records(thread, epoch, after, 512)?;
+                if records.is_empty() {
+                    break;
                 }
-                after = record.seq;
-                if !resealing {
-                    let envelope = match stored.contains(&record.seq) {
-                        true => None,
-                        false => match broker
-                            .as_ref()
-                            .and_then(|b| b.record_envelope(thread, record.epoch, record.seq, &record.record_hash))
-                        {
-                            Some(envelope) => Some(envelope),
-                            None => {
-                                resealing = true;
-                                None
-                            }
-                        },
-                    };
-                    if !resealing {
-                        let Ok(hash) = from_b64u_fixed::<32>(&record.record_hash) else {
-                            return Ok(());
-                        };
-                        prev = hash;
-                        if let Some(envelope) = envelope {
-                            added.push((record.record_hash, OutboxRecord { epoch: record.epoch, seq: record.seq, envelope }));
-                        }
-                        continue;
+                for record in records {
+                    if record.seq != after + 1 {
+                        return Ok(());
                     }
+                    after = record.seq;
+                    last = (epoch, after);
+                    if !resealing {
+                        let envelope = match stored.contains(&record.seq) {
+                            true => None,
+                            false => match broker
+                                .as_ref()
+                                .and_then(|b| b.record_envelope(thread, epoch, record.seq, &record.record_hash))
+                            {
+                                Some(envelope) => Some(envelope),
+                                None => {
+                                    resealing = true;
+                                    None
+                                }
+                            },
+                        };
+                        if !resealing {
+                            let Ok(hash) = from_b64u_fixed::<32>(&record.record_hash) else {
+                                return Ok(());
+                            };
+                            prev = hash;
+                            if let Some(envelope) = envelope {
+                                added.push((record.record_hash, OutboxRecord { epoch, seq: record.seq, envelope }));
+                            }
+                            continue;
+                        }
+                    }
+                    let mut body: RecordBody = serde_json::from_str(&record.payload_json)?;
+                    self.use_account_ids(DirectRouteTarget::Remote, &mut body.data);
+                    if body.kind == "snapshot" && record.seq == 1 {
+                        body.data["headHash"] = json!(b64u(&prev));
+                    }
+                    let Ok((envelope, hash)) =
+                        build_record(thread, epoch, record.seq, &prev, &body, &key.id, &key.secret, &self.identity, None)
+                    else {
+                        warn!(%thread, epoch, seq = record.seq, "failed to seal an unsent record");
+                        return Ok(());
+                    };
+                    prev = hash;
+                    let envelope = serde_json::to_string(&envelope)?;
+                    added.push((b64u(&hash), OutboxRecord { epoch, seq: record.seq, envelope }));
                 }
-                let mut body: RecordBody = serde_json::from_str(&record.payload_json)?;
-                self.use_account_ids(DirectRouteTarget::Remote, &mut body.data);
-                let Ok((envelope, hash)) = build_record(
-                    thread,
-                    record.epoch,
-                    record.seq,
-                    &prev,
-                    &body,
-                    &state.key_id,
-                    &state.thread_key,
-                    &self.identity,
-                    None,
-                ) else {
-                    warn!(%thread, seq = record.seq, "failed to seal an unsent record");
-                    return Ok(());
-                };
-                prev = hash;
-                added.push((
-                    b64u(&hash),
-                    OutboxRecord {
-                        epoch: record.epoch,
-                        seq: record.seq,
-                        envelope: serde_json::to_string(&envelope)?,
-                    },
-                ));
             }
+        }
+        if added.is_empty() || last != (state.epoch, state.seq) {
+            return Ok(());
         }
         self.events.put_outbox(thread, &added)?;
         state.last_hash = prev;
-        info!(%thread, records = added.len(), from_seq = from.1, "recovered records the relay never received");
+        info!(%thread, records = added.len(), ?from, "recovered records the relay never received");
         Ok(())
     }
 }

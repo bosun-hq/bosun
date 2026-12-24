@@ -2,7 +2,7 @@
 //! who had one is removed from the account (§11.9).
 
 use chrono::Utc;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Mutex;
 use tracing::{error, info, warn};
@@ -22,25 +22,66 @@ pub(crate) struct ThreadKey {
 
 /// All keys of each thread by the epoch they start in. The state of a thread has the current one.
 #[derive(Default)]
-pub(crate) struct ThreadKeys(Mutex<HashMap<String, BTreeMap<u64, ThreadKey>>>);
+pub(crate) struct ThreadKeys {
+    keys: Mutex<HashMap<String, BTreeMap<u64, ThreadKey>>>,
+    loading: Mutex<Loading>,
+}
+
+/// While the keys of the account's threads arrive, a thread may already have a newer key than the one
+/// that is known, or need a new one. Nothing is written to it before that is clear.
+#[derive(Default)]
+struct Loading {
+    active: bool,
+    /// The keys arrived once since the daemon joined the account.
+    complete: bool,
+    /// Threads opened meanwhile.
+    opened: Vec<String>,
+}
 
 impl ThreadKeys {
     pub(crate) fn add(&self, thread: &str, from_epoch: u64, id: String, secret: [u8; 32]) {
-        self.0.lock().unwrap().entry(thread.to_owned()).or_default().insert(from_epoch, ThreadKey { id, secret });
+        self.keys.lock().unwrap().entry(thread.to_owned()).or_default().insert(from_epoch, ThreadKey { id, secret });
     }
 
     /// The key that records of `epoch` use.
     pub(crate) fn at(&self, thread: &str, epoch: u64) -> Option<ThreadKey> {
-        self.0.lock().unwrap().get(thread)?.range(..=epoch).next_back().map(|(_, key)| key.clone())
+        self.keys.lock().unwrap().get(thread)?.range(..=epoch).next_back().map(|(_, key)| key.clone())
     }
 
     /// A key made for exactly `epoch`: a rotation that was interrupted before its first record.
     fn starting(&self, thread: &str, epoch: u64) -> Option<ThreadKey> {
-        self.0.lock().unwrap().get(thread)?.get(&epoch).cloned()
+        self.keys.lock().unwrap().get(thread)?.get(&epoch).cloned()
     }
 
-    fn all(&self, thread: &str, state: &ThreadRuntimeState) -> BTreeMap<u64, ThreadKey> {
-        let mut keys = self.0.lock().unwrap().get(thread).cloned().unwrap_or_default();
+    pub(crate) fn start_loading(&self) {
+        self.loading.lock().unwrap().active = true;
+    }
+
+    /// Whether the thread has to wait. `finish_loading` returns it.
+    pub(crate) fn defer(&self, thread: &str) -> bool {
+        let mut loading = self.loading.lock().unwrap();
+        if loading.active {
+            loading.opened.push(thread.to_owned());
+        }
+        loading.active
+    }
+
+    pub(crate) fn finish_loading(&self) -> Vec<String> {
+        let mut loading = self.loading.lock().unwrap();
+        (loading.active, loading.complete) = (false, true);
+        std::mem::take(&mut loading.opened)
+    }
+
+    pub(crate) fn has_loaded(&self) -> bool {
+        self.loading.lock().unwrap().complete
+    }
+
+    pub(crate) fn forget_loading(&self) {
+        *self.loading.lock().unwrap() = Loading::default();
+    }
+
+    pub(crate) fn all(&self, thread: &str, state: &ThreadRuntimeState) -> BTreeMap<u64, ThreadKey> {
+        let mut keys = self.keys.lock().unwrap().get(thread).cloned().unwrap_or_default();
         if !keys.values().any(|key| key.id == state.key_id) {
             keys.insert(state.epoch, ThreadKey { id: state.key_id.clone(), secret: state.thread_key });
         }
@@ -54,6 +95,11 @@ pub(crate) fn next_key_id(id: &str) -> String {
 
 /// The record that opens an epoch for a new key. The history stays where it is.
 pub(crate) fn rotation_record(epoch: u64, seq: u64, head: &[u8; 32], items: u64) -> RecordBody {
+    opening_record(epoch, seq, head, items, json!({ "carry": true }), json!({ "inline": [] }))
+}
+
+/// The record that opens the epoch after `epoch`.
+pub(crate) fn opening_record(epoch: u64, seq: u64, head: &[u8; 32], items: u64, state: Value, meta: Value) -> RecordBody {
     RecordBody {
         item: format!("snapshot:{}", epoch + 1),
         kind: "snapshot".to_owned(),
@@ -62,7 +108,7 @@ pub(crate) fn rotation_record(epoch: u64, seq: u64, head: &[u8; 32], items: u64)
         status: "completed".to_owned(),
         data: json!({
             "fromEpoch": epoch, "upToSeq": seq, "headHash": b64u(head), "items": items,
-            "state": { "carry": true }, "meta": { "inline": [] },
+            "state": state, "meta": meta,
         }),
         native: None,
     }
@@ -168,24 +214,23 @@ impl EngineShared {
             };
             // The key is saved before anything is written with it.
             self.grant_missing_clients(session.route, &session.list, &[committed]);
-            let items = self.events.item_count(thread).unwrap_or(0);
-            let opener = rotation_record(state.epoch, state.seq, &state.last_hash, items);
-            let before = state.clone();
-            for (from_epoch, key) in self.thread_keys.all(thread, state) {
-                self.thread_keys.add(thread, from_epoch, key.id, key.secret);
-            }
-            self.thread_keys.add(thread, next_epoch, key.id.clone(), key.secret);
-            state.key_id = key.id;
-            state.thread_key = key.secret;
-            state.epoch = next_epoch;
-            state.seq = 0;
-            match self.emit_thread_record_locked(thread, state, &opener) {
-                Ok(_) => info!(%thread, epoch = next_epoch, "rotated the key of a thread after a device was removed"),
-                Err(err) => {
-                    error!(%thread, error = %err, "failed to rotate the key of a thread");
-                    *state = before;
-                }
+            match self.start_epoch(thread, state, key) {
+                Ok(()) => info!(%thread, epoch = next_epoch, "rotated the key of a thread after a device was removed"),
+                Err(err) => error!(%thread, error = %err, "failed to rotate the key of a thread"),
             }
         }
+    }
+
+    pub(crate) fn start_epoch(&self, thread: &str, state: &mut ThreadRuntimeState, key: ThreadKey) -> Result<(), String> {
+        let items = self.events.item_count(thread).unwrap_or(0);
+        let opener = rotation_record(state.epoch, state.seq, &state.last_hash, items);
+        let before = state.clone();
+        for (from_epoch, key) in self.thread_keys.all(thread, state) {
+            self.thread_keys.add(thread, from_epoch, key.id, key.secret);
+        }
+        (state.epoch, state.seq) = (state.epoch + 1, 0);
+        self.thread_keys.add(thread, state.epoch, key.id.clone(), key.secret);
+        (state.key_id, state.thread_key) = (key.id, key.secret);
+        self.emit_thread_record_locked(thread, state, &opener).map(|_| ()).inspect_err(|_| *state = before)
     }
 }

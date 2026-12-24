@@ -30,13 +30,20 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
   function terminal(args: string[], answers: [RegExp, string][]) {
     let screen = "";
     const left = [...answers];
+    /** Under load Bun can lose what it writes to a terminal, and then the terminal does not echo it. */
+    const type = (term: Bun.Terminal, answer: string) => {
+      if (term.closed) return;
+      const before = screen;
+      term.write(`${answer}\r`);
+      setTimeout(() => { if (screen === before) type(term, answer); }, 1_000);
+    };
     const proc = Bun.spawn([BOSUND, ...args], {
       env: env(),
       terminal: {
         cols: 120, rows: 60,
         data(term, bytes) {
           screen += new TextDecoder().decode(bytes);
-          while (left[0]?.[0].test(screen)) term.write(`${left.shift()![1]}\r`);
+          while (left[0]?.[0].test(screen)) type(term, left.shift()![1]);
         },
       },
     });
@@ -93,6 +100,8 @@ describe.skipIf(!existsSync(BOSUND))("Rust bosund join", () => {
     if (!running) daemon();
     await waitUntil(online, 10_000, "machine online");
     expect(session.machines().map(({ id }) => id)).toEqual([machine.device]);
+    // Only the inventory of the daemon tells which programs it can run.
+    await waitUntil(() => session.machines()[0]!.runtimes.length > 0, 5_000, "inventory");
 
     const again = terminal(["join", "--if-needed"], []);
     expect(await again.proc.exited).toBe(0);

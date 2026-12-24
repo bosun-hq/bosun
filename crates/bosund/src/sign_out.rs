@@ -36,6 +36,7 @@ const FILES: &[&str] = &[
     "bosund.sock",
     "pair.sock",
     "project-add.sock",
+    "native-history.sock",
 ];
 const DATABASES: &[&str] = &[
     "eventlog.sqlite",

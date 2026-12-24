@@ -101,6 +101,13 @@ fn mistakes_in_the_command_line_exit_with_2() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn an_invitation_can_start_with_a_dash() {
+    let joined = Home::new().run(&["join", "--invite", "-bcdefghijklmnopqrstuA", "--relay", "ws://127.0.0.1:1"]);
+    assert_eq!(joined.code, Some(1), "{}", joined.err);
+    assert!(joined.out.contains("Pairing relay: ws://127.0.0.1:1"), "{}", joined.out);
+}
+
+#[test]
 fn service_dry_run_prints_the_unit_and_changes_nothing() {
     let home = Home::new();
     let result = home.run(&["service", "install", "--dry-run", "--bin", "/opt/bosun/bin/bosun"]);

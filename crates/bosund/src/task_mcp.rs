@@ -43,7 +43,7 @@ use crate::protocol::{
 use crate::runtimes::{new_interaction_id, TaskMcpEndpointConfig};
 use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
-    profile_for_runtime,
+    profile_for_runtime, AttachmentMeta,
 };
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
 use crate::recall::{recall_tool_catalog, RECALL_TOOLS};
@@ -899,6 +899,12 @@ fn build_tool_catalog() -> Value {
     let object = |properties: Value, required: Value| {
         json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": false })
     };
+    let refs_schema = json!({
+        "type": "array",
+        "maxItems": 32,
+        "items": object(json!({ "ref": id() }), json!(["ref"])),
+        "description": "References of this thread that the child may read.",
+    });
     let spawn_task_props = json!({
         "target": { "type": "string", "description": "Target machine device ID (from list_targets or orchestration prompt)." },
         "project": { "type": "string", "description": "Registered project ID on target machine." },
@@ -920,11 +926,22 @@ fn build_tool_catalog() -> Value {
                 Use type and properties to describe object fields. If the tool returns invalid_schema, correct the schema before retrying. \
                 Omit returns when no structured result is needed.",
         },
-        "refs": {
+        "refs": refs_schema,
+        "attachments": {
             "type": "array",
             "maxItems": 32,
-            "items": object(json!({ "ref": id() }), json!(["ref"])),
-            "description": "References of this thread that the child may read.",
+            "items": object(
+                json!({
+                    "id": id(),
+                    "name": { "type": "string" },
+                    "mime": { "type": "string" },
+                    "size": { "type": "integer" },
+                    "blob": id(),
+                    "fileKey": { "type": "string" },
+                }),
+                json!([]),
+            ),
+            "description": "Files the user sent in this thread that the child gets too, each named by id or name.",
         },
         "dependsOn": ids("Tasks that must be done before this one starts."),
         "include": { "type": "string", "enum": ["results"], "description": "Add the results of the dependencies to the text." },
@@ -1003,6 +1020,7 @@ fn build_tool_catalog() -> Value {
                         "description": "queue runs after the child's current turn; steer goes into the turn named by expectedRun.",
                     },
                     "expectedRun": { "type": "string", "description": "The child's run from task_status. Needed to steer." },
+                    "refs": refs_schema,
                 }),
                 json!(["task", "text"]),
             ),
@@ -1120,7 +1138,7 @@ async fn execute_bosun_tool(
         "task_status" => handle_task_status(&server.shared, &caller, turn.ended.subscribe(), args).await,
         "send_to_task" => {
             let mode = live_caller_mode(&server.shared, &caller);
-            let reply = match crate::task_followup::send_tool(&server.shared, &caller, mode, &args).await {
+            let reply = match crate::task_followup::send_tool(&server.shared, &caller, turn.ended.subscribe(), mode, &args).await {
                 Ok(reply) => mcp_ok(reply),
                 Err((code, message)) => mcp_err(code, Some(message)),
             };
@@ -1152,7 +1170,11 @@ async fn execute_bosun_tool(
             None,
         ),
         "read_ref" => {
-            let found = crate::task_refs::read_tool(&server.shared, thread_id, &args);
+            let mut ended = turn.ended.subscribe();
+            let found = tokio::select! {
+                found = crate::task_refs::read_tool(&server.shared, thread_id, &args) => found,
+                _ = ended.wait_for(Option::is_some) => Err("cancelled"),
+            };
             (found.map_or_else(|code| mcp_err(code, None), mcp_ok), None)
         }
         _ if SECRET_TOOLS.contains(&tool_name) => {
@@ -1183,7 +1205,7 @@ async fn execute_bosun_tool(
             (reply, None)
         }
         _ if PROJECT_TOOLS.contains(&tool_name) => (
-            match project_context::call_tool(&server.shared, thread_id, &caller.run_id, tool_name, &args) {
+            match project_context::call_tool(&server.shared, thread_id, &caller.run_id, tool_name, &args).await {
                 Ok(reply) => mcp_ok(reply),
                 Err((code, message)) => mcp_err(code, Some(message)),
             },
@@ -1533,6 +1555,15 @@ pub(crate) struct PreparedSpawnEntry {
     /// Passages captured in the parent's thread that the child may read.
     #[serde(default)]
     pub(crate) refs: Vec<String>,
+    /// Files that the child gets with its first message.
+    #[serde(default)]
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    /// The thread they were sent in, while only machines with its key can read them.
+    #[serde(default)]
+    pub(crate) attachments_of: Option<String>,
+    /// Context from the paused attempt before this one.
+    #[serde(default)]
+    pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) not_after_ms: Option<i64>,
     pub(crate) raw_peers: Vec<String>,
     pub(crate) raw_deps: Vec<String>,
@@ -2167,9 +2198,10 @@ async fn handle_spawn_batch(
                 return mcp_err("unsupported_target", Some("this runtime cannot return a structured result"));
             }
         }
-        if obj.get("attachments").and_then(Value::as_array).is_some_and(|list| !list.is_empty()) {
-            return mcp_err("unsupported", Some("attachments cannot be passed to a subtask; put the content or its path in text"));
-        }
+        let attachments = match crate::task_attachments::chosen(shared, &caller.thread_id, obj.get("attachments")) {
+            Ok(attachments) => attachments,
+            Err((code, message)) => return mcp_err(code, Some(&message)),
+        };
         let refs = match crate::task_refs::chosen(shared, &caller.thread_id, obj.get("refs")) {
             Ok(refs) => refs,
             Err(code) => return mcp_err(code, Some("refs must name references captured in this thread")),
@@ -2252,6 +2284,9 @@ async fn handle_spawn_batch(
             returns,
             refs,
             not_after_ms,
+            attachments,
+            attachments_of: Some(caller.thread_id.clone()),
+            handoff: None,
             raw_peers,
             raw_deps,
             resolved_peers: Vec::new(),
@@ -2385,7 +2420,7 @@ async fn handle_spawn_batch(
     }
 
     let now = Utc::now().timestamp_micros();
-    let batch: Vec<Delegation> = prepared
+    let mut batch: Vec<Delegation> = prepared
         .into_iter()
         .enumerate()
         .map(|(i, entry)| Delegation {
@@ -2401,6 +2436,14 @@ async fn handle_spawn_batch(
             chain: task_queue::new_chain(),
         })
         .collect();
+    for d in &mut batch {
+        if let Err((code, message)) = crate::task_attachments::share(shared, d).await {
+            return mcp_err(code, Some(&message));
+        }
+    }
+    if turn_ended.borrow().is_some() {
+        return mcp_err("cancelled", Some("Parent turn ended before child dispatch"));
+    }
     if let Err((code, message)) = task_queue::stage(shared, &orch, &batch) {
         return mcp_err(code, Some(&message));
     }
@@ -2520,7 +2563,7 @@ impl Drop for SpawnApproval<'_> {
 async fn request_daemon_spawn_approval(
     shared: &EngineShared,
     caller: &ActiveTurnBinding,
-    mut turn_ended: watch::Receiver<Option<&'static str>>,
+    turn_ended: watch::Receiver<Option<&'static str>>,
     effective_caller_mode: PermissionMode,
     tool_name: &str,
     single_mode: bool,
@@ -2528,9 +2571,6 @@ async fn request_daemon_spawn_approval(
     batch_profile: Option<&str>,
     reasons: &[String],
 ) -> bool {
-    let apr_id = new_interaction_id("apr");
-    let item_id = new_interaction_id("itm");
-
     let build_entry_json = |e: &PreparedSpawnEntry| -> Value {
         let mut obj = Map::new();
         obj.insert("task".into(), json!(e.task_id));
@@ -2547,6 +2587,12 @@ async fn request_daemon_spawn_approval(
         }
         if let Some(ref ck) = e.client_key {
             obj.insert("clientKey".into(), json!(ck));
+        }
+        if !e.refs.is_empty() {
+            obj.insert("refs".into(), crate::task_refs::to_json(&e.refs));
+        }
+        if !e.attachments.is_empty() {
+            obj.insert("attachments".into(), e.attachments.iter().map(crate::task_attachments::shown).collect());
         }
         if !e.resolved_peers.is_empty() {
             obj.insert("peers".into(), json!(e.resolved_peers));
@@ -2612,17 +2658,35 @@ async fn request_daemon_spawn_approval(
         Value::Object(obj)
     };
 
+    let reason = format!(
+        "Confirmed scope for {} subtask(s): {}",
+        entries.len(),
+        reasons.join(", "),
+    );
+    let title = format!("Bosun 子任务范围授权 ({} 项)", entries.len());
+    request_tool_approval(shared, caller, turn_ended, tool_name, input, Some(reason), Some(title), batch_profile).await
+}
+
+/// Asks the user about one resolved action of a Bosun tool.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_tool_approval(
+    shared: &EngineShared,
+    caller: &ActiveTurnBinding,
+    mut turn_ended: watch::Receiver<Option<&'static str>>,
+    tool_name: &str,
+    input: Value,
+    reason: Option<String>,
+    title: Option<String>,
+    profile: Option<&str>,
+) -> bool {
+    let apr_id = new_interaction_id("apr");
+    let item_id = new_interaction_id("itm");
     let action = json!({
         "server": TASK_MCP_NAME,
         "name": tool_name,
         "input": input,
     });
 
-    let human_reason = format!(
-        "Confirmed scope for {} subtask(s): {}",
-        entries.len(),
-        reasons.join(", "),
-    );
     let details = PendingApprovalDetails {
         item_id: item_id.clone(),
         run_id: Some(caller.run_id.clone()),
@@ -2637,8 +2701,8 @@ async fn request_daemon_spawn_approval(
         project: None,
         workspace: None,
         runtime: None,
-        reason: Some(human_reason),
-        title: Some(format!("Bosun 子任务范围授权 ({} 项)", entries.len())),
+        reason,
+        title,
         cwd: None,
         path: None,
         command: None,
@@ -2646,7 +2710,7 @@ async fn request_daemon_spawn_approval(
         plan_hash: None,
         plan_modes: Vec::new(),
         exact_action_key: None,
-        profile: batch_profile.map(str::to_owned),
+        profile: profile.map(str::to_owned),
     };
 
     let bind = compute_bind_digest(&details.bind_input(&apr_id))
@@ -2747,11 +2811,17 @@ fn format_task_status_entry(shared: &EngineShared, orch: &Orchestrator, t: &crat
             "dependency_failed"
         }
     });
-    if let Some(reason) = blocked_reason.or(t.reason.as_deref()) {
+    if let Some(reason) = blocked_reason.or(t.reason.as_deref()).or(card["reason"].as_str()) {
         entry["reason"] = json!(reason);
     }
     if let Some(ref now) = t.now {
         entry["now"] = json!(now);
+    }
+    if let Some(limit) = card.get("limit") {
+        entry["limit"] = limit.clone();
+        for key in ["window", "resetAt", "resumeAt"] {
+            entry[key] = limit[key].clone();
+        }
     }
     if let Some(run) = meta.and_then(|meta| meta.child_run) {
         entry["run"] = json!(run);
@@ -3070,9 +3140,10 @@ pub(crate) async fn start_attempt(
     shared: &EngineShared,
     orch: &Orchestrator,
     existing: &crate::orchestration::SubtaskRecord,
-    next: Delegation,
+    mut next: Delegation,
     reason: &str,
 ) -> Result<crate::orchestration::SubtaskRecord, (&'static str, String)> {
+    crate::task_attachments::share(shared, &mut next).await?;
     let live = orch.get_task(&existing.task_id);
     if live.as_ref().is_none_or(|t| t.attempt_id != existing.attempt_id) {
         return Err(("busy", "The task already has a newer attempt".to_owned()));
@@ -3104,6 +3175,7 @@ pub(crate) async fn stop_attempt(
     if unsent {
         // Its target never heard of it.
     } else if updated.target_machine == shared.identity.device {
+        shared.cancel_pause(&updated.child_thread);
         let _ = shared.interactions.cancel_thread(&updated.child_thread, "cancelled");
         if let Some((adapter, _)) = shared.supervisor.get_adapter(&updated.child_thread).await {
             if adapter.is_alive().await {

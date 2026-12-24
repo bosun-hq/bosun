@@ -181,10 +181,17 @@ impl ApprovalRequests {
         let changes = match params.get("changes").filter(|v| v.is_array()) {
             Some(changes) => changes.clone(),
             None => match params["itemId"].as_str() {
-                Some(id) => patches.lock().await.get(id).cloned().unwrap_or_else(|| json!([])),
+                Some(id) => {
+                    let key = super::patch_key(&params, id);
+                    patches.lock().await.get(&key).cloned().unwrap_or_else(|| json!([]))
+                }
                 None => json!([]),
             },
         };
+        // Nobody can decide about a change they cannot see.
+        if changes.as_array().is_none_or(Vec::is_empty) {
+            return self.decide("decline").await;
+        }
         let Some(ctx) = self.interaction.clone() else {
             return self.decide("decline").await;
         };
@@ -330,18 +337,20 @@ impl ApprovalRequests {
         if self.turn_gen.load(Ordering::SeqCst) != self.req_turn_gen {
             return self.reply(result(None)).await;
         }
+        // A subagent can outlive the turn that shows its cards.
+        let Some(tx) = self.events.clone().filter(|tx| !tx.is_closed()) else {
+            return self.reply(result(Some(ApprovalChoice::Decline))).await;
+        };
         let answer = ctx.broker.register_approval(&self.thread_id, &request, &bind, details);
-        if let Some(tx) = &self.events {
-            let _ = tx.send(TurnEvent::ApprovalRequested {
-                item_id: item.clone(),
-                request_id: request.clone(),
-                bind,
-                approval_type: card.kind.as_str().to_owned(),
-                tool: card.tool,
-                summary: card.summary,
-                detail,
-            });
-        }
+        let _ = tx.send(TurnEvent::ApprovalRequested {
+            item_id: item.clone(),
+            request_id: request.clone(),
+            bind,
+            approval_type: card.kind.as_str().to_owned(),
+            tool: card.tool,
+            summary: card.summary,
+            detail,
+        });
         let resolution = tokio::select! {
             resolution = answer => resolution.ok(),
             Ok(()) = &mut self.withdrawn => {
@@ -352,12 +361,10 @@ impl ApprovalRequests {
         .filter(|resolution| !resolution.cancelled);
         let choice = resolution.as_ref().map(|r| r.decision);
         // Publish before replying: a runtime may finish immediately on decline.
-        if let Some(tx) = &self.events {
-            let decision = choice.unwrap_or(ApprovalChoice::Cancel).as_str().to_owned();
-            let _ = tx.send(codex_approval_outcome(item, request, decision, resolution.filter(|_| {
-                feedback && self.turn_gen.load(Ordering::SeqCst) == self.req_turn_gen
-            })));
-        }
+        let decision = choice.unwrap_or(ApprovalChoice::Cancel).as_str().to_owned();
+        let _ = tx.send(codex_approval_outcome(item, request, decision, resolution.filter(|_| {
+            feedback && self.turn_gen.load(Ordering::SeqCst) == self.req_turn_gen
+        })));
         self.reply(result(choice)).await;
     }
 }

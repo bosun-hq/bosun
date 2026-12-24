@@ -4407,6 +4407,8 @@ pub struct ManagedMcpServer {
     pub status: McpServerStatus,
     pub tools: Vec<ManagedMcpTool>,
     pub enforces_rules: bool,
+    /// The risk of its tools is known, so nobody can classify them.
+    pub fixed_risk: bool,
     pub oauth: Option<McpOAuthRegistration>,
 }
 
@@ -4581,6 +4583,7 @@ pub fn discover_claude_mcp_file(path: &Path, scope: McpServerScope) -> Vec<Manag
             },
             tools,
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
     }
@@ -4724,6 +4727,7 @@ pub fn discover_codex_mcp_config(path: &Path) -> Vec<ManagedMcpServer> {
             },
             tools: Vec::new(),
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
     }
@@ -4992,6 +4996,7 @@ impl McpManager {
                         McpToolSettingValue::AlwaysAllow
                     }
                     RuleEffect::Deny => McpToolSettingValue::Deny,
+                    _ if server.fixed_risk => McpToolSettingValue::AlwaysAllow,
                     _ => McpToolSettingValue::Ask,
                 };
                 tools.push(McpToolSummary {
@@ -5120,6 +5125,9 @@ impl McpManager {
             return Err("not_found");
         };
         let metadata_risk = tool.metadata_risk;
+        if server.fixed_risk {
+            return if risk == metadata_risk || risk == McpRisk::Unclassified { Ok(()) } else { Err("risk_changed") };
+        }
         let effective = if risk == McpRisk::Unclassified {
             if let Some(map) = guard.classifications.get_mut(server_id) {
                 map.remove(tool_id);
@@ -6216,6 +6224,7 @@ enabled = false
                 metadata_risk: McpRisk::Read,
             }],
             enforces_rules: true,
+            fixed_risk: false,
             oauth: Some(McpOAuthRegistration {
                 issuer: "https://auth.example.com".into(),
                 authorize_url: "https://auth.example.com/oauth/authorize".into(),
@@ -6564,6 +6573,7 @@ enabled = false
                 },
             ],
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
         let ro_id = mcp

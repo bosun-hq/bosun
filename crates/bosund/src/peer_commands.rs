@@ -63,20 +63,27 @@ pub(crate) fn settle(shared: &EngineShared, from: &str, id: &str, result: &Value
         .task_store
         .get::<Outgoing>(task_store::OUTGOING, id)
         .is_ok_and(|command| command.is_some_and(|command| command.to == from));
-    if !sent_to_sender {
-        return;
+    if sent_to_sender {
+        forget(shared, id);
     }
-    forget(shared, id);
-    if let Some(waiter) = shared.peer_answers.lock().unwrap().remove(id) {
-        let _ = waiter.send(result.clone());
+    let mut waiting = shared.peer_answers.lock().unwrap();
+    if waiting.get(id).is_some_and(|waiter| waiter.target == from) {
+        if let Some(waiter) = waiting.remove(id) {
+            let _ = waiter.answer.send(result.clone());
+        }
     }
 }
 
-/// Call before sending the command.
-pub(crate) fn expect_answer(shared: &EngineShared, id: &str) -> oneshot::Receiver<Value> {
-    let (tx, rx) = oneshot::channel();
+pub(crate) struct Waiter {
+    target: String,
+    answer: oneshot::Sender<Value>,
+}
+
+/// Call before sending the command to `target`.
+pub(crate) fn expect_answer(shared: &EngineShared, target: &str, id: &str) -> oneshot::Receiver<Value> {
+    let (answer, rx) = oneshot::channel();
     let mut waiting = shared.peer_answers.lock().unwrap();
-    waiting.retain(|_, waiter| !waiter.is_closed());
-    waiting.insert(id.to_owned(), tx);
+    waiting.retain(|_, waiter| !waiter.answer.is_closed());
+    waiting.insert(id.to_owned(), Waiter { target: target.to_owned(), answer });
     rx
 }

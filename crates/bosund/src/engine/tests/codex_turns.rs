@@ -419,3 +419,64 @@ async fn thinking_in_the_middle_of_a_message_does_not_repeat_its_beginning() {
     assert_eq!(messages.iter().map(|r| r.data["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Hi there"]);
     f.daemon.shutdown().await;
 }
+
+/// Codex's lines for a subagent's file edit `$1`, whose patch is `$2`, with a request `$3` for it.
+const CHILD_EDIT: &str = r#"child() { printf '{"method":"%s","params":{"threadId":"child","turnId":"c1",%s}}\n' "$1" "$2"; }
+          child_edit() { child item/started '"item":{"type":"fileChange","id":"'"$1"'","status":"inProgress","changes":'"$2"'}'
+            printf '{"id":"%s","method":"item/fileChange/requestApproval","params":{"threadId":"child","turnId":"c1","itemId":"%s"}}\n' "$3" "$1"; }"#;
+
+#[tokio::test]
+async fn a_subagents_edit_is_shown_with_its_patch_and_never_without_one() {
+    let mut f = Fixture::new("approval_required", &format!(
+        r#"*'"method":"turn/start"'*) {CHILD_EDIT}
+          begin; child_edit f1 '[{{"path":"/p/a.txt","kind":{{"type":"add"}},"diff":"+hello"}}]' q1;;
+        *'"id":"q1"'*) child_edit f2 '[]' q2;;
+        *'"id":"q2"'*) finish completed;;"#
+    )).await;
+    f.send("go").await;
+    let card = f.card().await;
+    assert_eq!(card.data["type"], "file_change");
+    let shown = card.data.to_string();
+    assert!(shown.contains("a.txt") && shown.contains("+hello"), "{shown}");
+    f.approve(&card, "approve_once").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "accept" }));
+    assert_eq!(f.answer("q2"), json!({ "decision": "decline" }));
+    let cards: std::collections::HashSet<_> = f.of_kind("approval_request").into_iter().map(|r| r.item).collect();
+    assert_eq!(cards.len(), 1);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagent_that_asks_after_the_turn_is_declined_at_once() {
+    let mut f = Fixture::new("approval_required", &format!(
+        r#"*'"method":"turn/start"'*) {CHILD_EDIT}
+          begin; finish completed; sleep 0.5
+          child_edit f1 '[{{"path":"/p/a.txt","kind":{{"type":"add"}},"diff":"+hello"}}]' q1;;"#
+    )).await;
+    f.send("go").await;
+    f.ended(1).await;
+    let trace = f.tmp.path().join("trace");
+    f.wait(|_| std::fs::read_to_string(&trace).unwrap().contains(r#""id":"q1""#).then_some(())).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "decline" }));
+    assert!(f.of_kind("approval_request").is_empty());
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_that_codex_ignores_or_refuses_ends_the_turn_anyway() {
+    for answer in [":", r#"refuse '{"code":-32600,"message":"no"}'"#] {
+        let mut f = Fixture::new("auto_edit", &format!(
+            r#"*'"method":"turn/start"'*) begin; [ "$n" = 1 ] || finish completed;; *'"method":"turn/interrupt"'*) {answer};;"#
+        )).await;
+        f.send("go").await;
+        f.wait(|f| f.tmp.path().join("turns").exists().then_some(())).await;
+        let thread = f.thread.clone();
+        f.command(json!({ "op": "interrupt", "thread": thread })).await;
+        assert_eq!(f.ended(1).await.status, "interrupted");
+        f.send("again").await;
+        assert_eq!(f.ended(2).await.status, "completed");
+        assert_eq!(f.trace("thread/resume").len(), 1);
+        f.daemon.shutdown().await;
+    }
+}
