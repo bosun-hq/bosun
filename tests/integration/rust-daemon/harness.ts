@@ -26,6 +26,7 @@ export class Machine {
     this.project = join(dir, "work");
     this.control = join(dir, "control");
     for (const path of [this.project, this.control, join(dir, "bin"), join(dir, ".codex"), join(dir, "bosun")]) mkdirSync(path, { recursive: true });
+    chmodSync(join(dir, "bosun"), 0o700);
     Bun.spawnSync(["git", "init", "-q"], { cwd: this.project });
     writeFileSync(join(this.project, "README.md"), `# ${name}\n`);
     Bun.spawnSync(["git", "add", "."], { cwd: this.project });

@@ -78,6 +78,7 @@ export class Daemon {
     this.home = join(this.dir, "bosun");
     this.project = join(this.dir, "work");
     for (const path of [this.project, this.home, join(this.dir, "bin"), join(this.dir, ".codex")]) mkdirSync(path, { recursive: true });
+    chmodSync(this.home, 0o700);
     const git = (...args: string[]) => Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd: this.project });
     git("init", "-q", "-b", "main");
     writeFileSync(join(this.project, "README.md"), "# work\n");

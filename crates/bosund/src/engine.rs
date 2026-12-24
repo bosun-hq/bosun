@@ -25,6 +25,7 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
+use crate::agent_session;
 use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
     build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
@@ -645,6 +646,7 @@ pub async fn start_daemon(
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
         scratch_streams: Default::default(),
+        meta_reads: Default::default(),
         runtime_updates: crate::runtime_updates::RuntimeUpdates::open(&paths.home),
         usage_last_scanned_at: Mutex::new(None),
         cached_local_usage: Mutex::new(None),
@@ -1495,6 +1497,7 @@ pub(crate) struct EngineShared {
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
     scratch_streams: ScratchStreams,
+    pub(crate) meta_reads: crate::thread_meta::MetaReads,
     pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
@@ -4971,7 +4974,7 @@ impl EngineTurnDispatcher {
             let bin_path = env::current_exe()
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned));
-            let extra_env = build_agent_task_env_for_runtime(
+            let mut extra_env = build_agent_task_env_for_runtime(
                 runtime,
                 &self.shared.paths.home.to_string_lossy(),
                 thread_id,
@@ -4979,6 +4982,7 @@ impl EngineTurnDispatcher {
                 parent_thread.as_deref(),
                 bin_path.as_deref(),
             );
+            extra_env.insert(agent_session::TOKEN_ENV.to_owned(), agent_session::token(thread_id));
             adapter.set_session_extras(RuntimeSessionExtras {
                 effort,
                 fast,
@@ -10270,9 +10274,11 @@ async fn handle_inbound_message(
         "cmd" => {
             commands::receive(session, shared, queue_engine, msg).await;
         }
+        "meta" | "meta_page_end" | "meta_reset_required" => shared.meta_reads.receive(msg),
         "thread_delete_state" => shared.on_deletion_answer(msg),
         "blob_touched" => shared.on_blobs_renewed(msg["id"].as_str().unwrap_or_default()),
         "queued" | "error" => {
+            shared.meta_reads.receive(msg);
             shared.on_deletion_answer(msg);
             commands::on_mailbox_answer(shared, source, msg);
         }

@@ -39,6 +39,10 @@ impl ThreadKeys {
         self.0.lock().unwrap().get(thread)?.get(&epoch).cloned()
     }
 
+    pub(crate) fn by_id(&self, thread: &str, state: &ThreadRuntimeState, id: &str) -> Option<[u8; 32]> {
+        self.all(thread, state).into_values().find(|key| key.id == id).map(|key| key.secret)
+    }
+
     fn all(&self, thread: &str, state: &ThreadRuntimeState) -> BTreeMap<u64, ThreadKey> {
         let mut keys = self.0.lock().unwrap().get(thread).cloned().unwrap_or_default();
         if !keys.values().any(|key| key.id == state.key_id) {

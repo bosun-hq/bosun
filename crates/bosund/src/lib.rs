@@ -7,6 +7,7 @@ pub const BUILD_COMMIT: Option<&str> = option_env!("BOSUN_BUILD_COMMIT");
 
 mod account_copies;
 mod account_store;
+mod agent_session;
 pub mod approvals;
 pub mod artifacts;
 mod automation_dispatch;
@@ -79,6 +80,7 @@ mod thread_settings;
 mod s3_deletes;
 mod thread_grants;
 mod thread_limit;
+mod thread_meta;
 mod thread_move;
 pub mod thread_ops;
 pub mod tool_images;

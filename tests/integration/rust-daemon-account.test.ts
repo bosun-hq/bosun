@@ -2,11 +2,12 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signActivityKey, type PushDelivery } from "@bosun/identity";
-import { b64u, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
+import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
-import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
+import { Daemon, hasRustDaemon, RUST_BOSUND, until } from "./rust-daemon/account-harness.ts";
 
 let daemon: Daemon;
 afterEach(async () => { await daemon?.cleanup(); });
@@ -190,6 +191,34 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     daemon.start();
     await until(() => renewal() !== undefined, 15_000, "renewal");
     expect(JSON.parse(renewal()!)).toMatchObject({ t: "blob_touch", blobs: [blob] });
+  }, 60_000);
+
+  for (const paired of [true, false]) test(`an agent cannot publish from an archived thread, ${paired ? "with" : "without"} an account`, async () => {
+    daemon = await Daemon.create({ paired });
+    daemon.start();
+    const client = paired ? daemon.fx.client : await daemon.openLocal();
+    const thread = await daemon.createThread(client);
+    writeFileSync(join(daemon.project, "page.html"), "<h1>hi</h1>");
+    const publish = async () => {
+      const cli = Bun.spawn([RUST_BOSUND, "artifact", "push", "page.html"],
+        { cwd: daemon.project, env: { ...daemon.env(), BOSUN_THREAD_ID: thread }, stdout: "pipe", stderr: "pipe" });
+      return await new Response(cli.stdout).text() + await new Response(cli.stderr).text();
+    };
+    let wall = Date.now();
+    const archive = (value: boolean) => {
+      const { device, sign } = client.keys;
+      const { key, secret } = client.keyrings.get(thread)!.current!;
+      const update = { field: "archived" as const, value, hlc: { wall: wall++, n: 0, dev: device } };
+      client.ws!.send(JSON.stringify(buildMeta({ thread, key: { id: key, key: secret }, author: { deviceId: device, signingSeed: sign.seed }, update })));
+    };
+    const refusal = "Archived threads cannot publish artifacts.";
+    archive(true);
+    while (!(await publish()).includes(refusal)) await Bun.sleep(50);
+    archive(false);
+    while ((await publish()).includes(refusal)) await Bun.sleep(50);
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    expect(client.alerts).toEqual([]);
   }, 60_000);
 
   test("a reference to a message is still there after a restart", async () => {
