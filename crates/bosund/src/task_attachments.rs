@@ -82,6 +82,9 @@ pub(crate) async fn share(shared: &EngineShared, d: &mut Delegation) -> Result<(
     for meta in &mut e.attachments {
         let copy = copy_blob(shared, &json!(meta), scope.as_deref(), None).await;
         *meta = copy
+            .ok()
+            // A file that is gone comes back unchanged, and the other machine could not read it.
+            .filter(|copy| scope.is_none() || meta.storage_id.is_some() || copy["blob"] != json!(meta.blob))
             .and_then(|copy| serde_json::from_value(copy).ok())
             .ok_or_else(|| ("attachment_unavailable", format!("{} could not be read or stored", meta.name)))?;
     }
@@ -111,7 +114,7 @@ pub(crate) async fn adopt(shared: &EngineShared, thread: &str, payload: &mut Val
     'copies: for attachment in &mut attachments {
         for wait in [0, 500, 1_000, 2_000] {
             tokio::time::sleep(Duration::from_millis(wait)).await;
-            if let Some(copy) = copy_blob(shared, attachment, from.as_deref(), scope.as_deref()).await {
+            if let Ok(copy) = copy_blob(shared, attachment, from.as_deref(), scope.as_deref()).await {
                 *attachment = copy;
                 continue 'copies;
             }
