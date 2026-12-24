@@ -443,6 +443,17 @@ async fn run_attachment_flow(thread_scoped: bool) {
                         }),
                         native: None,
                     });
+                    if body["text"] == "start a run" {
+                        new_bodies.push(RecordBody {
+                            item: "run_live_1".into(),
+                            kind: "run".into(),
+                            run: Some("run_live_1".into()),
+                            ts: 3_100,
+                            status: "running".into(),
+                            data: json!({}),
+                            native: None,
+                        });
+                    }
                     accepted.clone()
                 }
                 "answer" => {
@@ -755,6 +766,34 @@ async fn run_attachment_flow(thread_scoped: bool) {
     assert_eq!(sent.len(), 3);
     assert!(sent[2].get("attachments").is_none());
     assert_eq!(blob_server.lock().unwrap().frames.len(), frames_before);
+
+    // 5. A steer names the run it is meant for and carries its files. Without a run nothing is uploaded.
+    let steer = || ClientAction::SteerMessage {
+        thread_id: thread_id.clone(),
+        text: "use this one instead".into(),
+        attachments: vec![attachment("steer.txt", "text/plain", b"steered")],
+    };
+    let err = engine.dispatch(steer()).await.unwrap_err();
+    assert!(matches!(err, EngineError::CommandRejected(ref r) if r == "stale_run"));
+    assert_eq!(blob_server.lock().unwrap().frames.len(), frames_before);
+    engine
+        .dispatch(ClientAction::SendMessage {
+            thread_id: thread_id.clone(),
+            text: "start a run".into(),
+            attachments: vec![],
+        })
+        .await
+        .unwrap();
+    wait_until("the running run", || {
+        engine.all_thread_details().get(&thread_id).is_some_and(|d| d.is_running)
+    })
+    .await;
+    engine.dispatch(steer()).await.unwrap();
+    let sent = sends();
+    assert_eq!(sent.len(), 5);
+    assert_eq!(sent[4]["delivery"], "steer");
+    assert_eq!(sent[4]["expectedRun"], "run_live_1");
+    assert_eq!(sent[4]["attachments"][0]["name"], "steer.txt");
 
     server_task.abort();
     drop(engine);

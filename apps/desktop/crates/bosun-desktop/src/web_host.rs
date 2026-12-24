@@ -713,6 +713,8 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         text: String,
+        #[serde(default)]
+        attachments: Vec<BridgeAttachment>,
     },
     QueueMessage {
         #[serde(rename = "threadId")]
@@ -1125,9 +1127,18 @@ async fn handle_bridge_action(
             },
             Err(reason) => return write_invalid_attachment(stream, &reason).await,
         },
-        DesktopBridgeAction::Steer { thread_id, text } => {
-            ClientAction::SteerMessage { thread_id, text }
-        }
+        DesktopBridgeAction::Steer {
+            thread_id,
+            text,
+            attachments,
+        } => match to_pending_attachments(attachments) {
+            Ok(attachments) => ClientAction::SteerMessage {
+                thread_id,
+                text,
+                attachments,
+            },
+            Err(reason) => return write_invalid_attachment(stream, &reason).await,
+        },
         DesktopBridgeAction::QueueMessage {
             thread_id,
             text,
@@ -2700,6 +2711,75 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(approve, DesktopBridgeAction::Approve { feedback: Some(f), .. } if f == "why"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_web_host_starts_a_project_and_reports_a_stale_context_as_conflict() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_project_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let engine = ClientEngine::new_demo();
+        let machine_id = engine.state().machines[0].id.clone();
+        let bridge = RuntimeBridge::new(engine).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |body: Value| {
+                let body = body.to_string();
+                let (status, _, reply) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str::<Value>(&reply).unwrap())
+            };
+            let (status, created) = act(json!({
+                "kind": "createThread", "machineId": machine_id, "workspaceMode": "scratch",
+                "runtimeId": "claude", "role": "project", "title": "接口性能", "text": "",
+            }))
+            .await;
+            assert_eq!(status, 200, "{created}");
+            let chat = created["outcome"]["threadId"].as_str().unwrap().to_owned();
+            let save = |rev: u64| {
+                json!({ "kind": "setProjectContext", "threadId": chat, "context": {
+                    "rev": rev, "goal": "降到 200 毫秒", "rules": "", "decisions": [],
+                } })
+            };
+            let (status, saved) = act(save(0)).await;
+            assert_eq!(status, 200, "{saved}");
+            let thread = saved["snapshot"]["state"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == chat.as_str())
+                .unwrap()
+                .clone();
+            assert_eq!(thread["role"], "project");
+            assert_eq!(thread["title"], "接口性能");
+            assert_eq!(thread["projectContext"]["rev"], 1);
+            assert_eq!(thread["projectContext"]["goal"], "降到 200 毫秒");
+
+            let (status, stale) = act(save(0)).await;
+            assert_eq!(status, 400);
+            assert_eq!(stale["code"], "conflict");
+
+            let (status, child) = act(json!({
+                "kind": "createThread", "machineId": machine_id, "workspaceMode": "scratch",
+                "runtimeId": "claude", "home": chat, "title": "加缓存", "text": "加一层缓存",
+            }))
+            .await;
+            assert_eq!(status, 200, "{child}");
+            assert!(child["snapshot"]["state"]["threads"].as_array().unwrap().iter().any(|t| {
+                t["id"] == child["outcome"]["threadId"] && t["homeThreadId"] == chat.as_str()
+            }));
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

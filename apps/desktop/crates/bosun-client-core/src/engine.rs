@@ -205,6 +205,7 @@ pub enum ClientAction {
     SteerMessage {
         thread_id: String,
         text: String,
+        attachments: Vec<PendingAttachment>,
     },
     QueueMessage {
         thread_id: String,
@@ -442,7 +443,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("text_len", &text.len())
                 .field("attachments", &attachments.len())
                 .finish(),
-            Self::SteerMessage { thread_id, text } => f
+            Self::SteerMessage { thread_id, text, .. } => f
                 .debug_struct("SteerMessage")
                 .field("thread_id", thread_id)
                 .field("text_len", &text.len())
@@ -2822,29 +2823,44 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::SteerMessage { thread_id, text } => {
-                if text.trim().is_empty() {
+            ClientAction::SteerMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                if text.trim().is_empty() && attachments.is_empty() {
                     return Err(EngineError::InvalidInput("Steer text cannot be empty".into()));
                 }
-                let (mode, machine_id) = {
+                let (mode, machine_id, run) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (guard.mode, detail.summary.machine_id.clone())
+                    (
+                        guard.mode,
+                        detail.summary.machine_id.clone(),
+                        guard.active_run_items.get(&thread_id).cloned(),
+                    )
                 };
                 if mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &machine_id,
-                        &json!({
-                            "op": "send",
-                            "thread": thread_id,
-                            "delivery": "steer",
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    // The daemon refuses a steer that does not name the run it is meant for.
+                    let run = run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?;
+                    let refs = self
+                        .upload_live_attachments(&thread_id, attachments)
+                        .await?;
+                    let mut payload = json!({
+                        "op": "send",
+                        "thread": thread_id,
+                        "delivery": "steer",
+                        "expectedRun": run,
+                        "text": text,
+                    });
+                    if !refs.is_empty() {
+                        payload["attachments"] = Value::Array(refs);
+                    }
+                    self.send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
                     // The daemon's verified steer `user_message` record is authoritative.
                     return Ok(ActionOutcome::Ok);
                 }
@@ -3249,6 +3265,7 @@ impl ClientEngine {
                             req.initial_prompt
                                 .as_deref()
                                 .map(title_from_message)
+                                .filter(|t| !t.is_empty())
                         })
                         .unwrap_or_else(|| {
                             format!("New {} thread", req.runtime.metadata().display_name)
@@ -6420,6 +6437,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::SteerMessage {
             thread_id: thread_id.into(),
             text: text.into(),
+            attachments: vec![],
         })
         .await?;
         Ok(())
@@ -10993,7 +11011,8 @@ fn apply_verified_record_body(
             }
         }
         "run" => {
-            let running = status == "running";
+            // A run that waits for an approval is still the run that a steer has to name.
+            let running = matches!(status, "running" | "pending" | "waiting");
             let interrupted = matches!(status, "interrupted" | "cancelled");
             if running {
                 d.active_run_items.insert(

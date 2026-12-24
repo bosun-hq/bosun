@@ -794,7 +794,11 @@ impl BosunApp {
         if detail.is_running {
             if self.steer_while_running && attachments.is_empty() {
                 self.bridge
-                    .dispatch(ClientAction::SteerMessage { thread_id, text });
+                    .dispatch(ClientAction::SteerMessage {
+                        thread_id,
+                        text,
+                        attachments: vec![],
+                    });
             } else {
                 self.bridge.dispatch(ClientAction::QueueMessage {
                     thread_id,

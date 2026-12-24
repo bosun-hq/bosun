@@ -1988,6 +1988,46 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     bridge.close();
   });
 
+  test("DesktopBridgeDataSource hands files over with every kind of message and keeps the daemon's reason", async () => {
+    const actions: Record<string, unknown>[] = [];
+    let refuse: { error: string; code?: string } | null = null;
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41999", token: "tok", client: "bosun-desktop" },
+      undefined,
+      {
+        fetchImpl: async (_url, init) => {
+          actions.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return refuse
+            ? new Response(JSON.stringify({ ok: false, ...refuse }), { status: 400 })
+            : new Response(JSON.stringify({ ok: true, outcome: { threadId: "thr_new" } }), { status: 200 });
+        },
+      },
+    );
+    const file = { id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, blob: new Blob(["hi"]) } as never;
+    const wire = [{ id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, data: "aGk" }];
+    expect(bridge.sendsFiles).toBe(true);
+    await bridge.sendMessage("thr_1", "one", [file]);
+    await bridge.steer("thr_1", "two", [file]);
+    await bridge.queueMessage("thr_1", "three", [file]);
+    expect(actions.map(a => [a.kind, a.attachments])).toEqual([["sendMessage", wire], ["steer", wire], ["queueMessage", wire]]);
+
+    actions.length = 0;
+    const base = { machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit" } as const;
+    expect(await bridge.createThread({ ...base, text: "看附件", attachments: [file] })).toBe("thr_new");
+    expect(actions).toMatchObject([
+      { kind: "createThread", title: "看附件", text: "" },
+      { kind: "sendMessage", threadId: "thr_new", text: "看附件", attachments: wire },
+    ]);
+
+    refuse = { error: "command rejected: stale_run", code: "stale_run" };
+    await expect(bridge.steer("thr_1", "late")).rejects.toMatchObject({ code: "stale_run", message: expect.stringContaining("没有正在运行") });
+    refuse = { error: "command rejected: conflict", code: "conflict" };
+    await expect(bridge.setProjectContext("thr_1", { rev: 0, goal: "", rules: "", decisions: [] })).rejects.toMatchObject({ code: "conflict" });
+    refuse = { error: "Attachment upload failed (quota): full" };
+    await expect(bridge.sendMessage("thr_1", "x", [file])).rejects.toThrow("附件存储已满");
+    bridge.close();
+  });
+
   test("WebLiveSession.createThread sends the files with the first message and declares a project's main chat", async () => {
     const session = new WebLiveSession({
       relayUrl: "ws://127.0.0.1:8787/ws",

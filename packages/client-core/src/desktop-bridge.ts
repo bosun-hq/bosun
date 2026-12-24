@@ -1769,26 +1769,34 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return () => this.listeners.delete(listener);
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const payload = await bridgeAttachmentPayload(attachments);
+  readonly sendsFiles = true;
+
+  private async deliver(
+    kind: "sendMessage" | "steer" | "queueMessage",
+    threadId: ThreadId,
+    text: string,
+    attachments: BridgeAttachmentPayload[],
+  ): Promise<void> {
     try {
-      await this.dispatchAction({ kind: "sendMessage", threadId, text, attachments: payload });
+      await this.dispatchAction({ kind, threadId, text, attachments });
     } catch (err) {
+      if (err instanceof ProtocolError && err.code === "stale_run") {
+        throw new ProtocolError("stale_run", "当前没有正在运行的回复，请直接发送或加入队列。");
+      }
       throw localizeAttachmentError(err);
     }
   }
 
-  async steer(threadId: ThreadId, text: string): Promise<void> {
-    await this.dispatchAction({ kind: "steer", threadId, text });
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.deliver("sendMessage", threadId, text, await bridgeAttachmentPayload(attachments));
+  }
+
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.deliver("steer", threadId, text, await bridgeAttachmentPayload(attachments));
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const payload = await bridgeAttachmentPayload(attachments);
-    try {
-      await this.dispatchAction({ kind: "queueMessage", threadId, text, attachments: payload });
-    } catch (err) {
-      throw localizeAttachmentError(err);
-    }
+    await this.deliver("queueMessage", threadId, text, await bridgeAttachmentPayload(attachments));
   }
 
   async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
@@ -1917,6 +1925,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    // Reads the files first, so a file that is too large does not leave an empty thread behind.
+    const files = await bridgeAttachmentPayload(input.attachments);
+    const title = input.role || input.home || files.length ? input.title || input.text.trim().slice(0, 60) : "";
     const outcome = await this.dispatchAction({
       kind: "createThread",
       machineId: input.machineId,
@@ -1927,11 +1938,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       permissionMode: input.permissionMode,
       ...(input.role ? { role: input.role } : {}),
       ...(input.home ? { home: input.home } : {}),
-      ...((input.role || input.home) && input.title ? { title: input.title } : {}),
+      ...(title ? { title } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
-      text: input.text,
+      text: files.length ? "" : input.text,
     });
-    return String(outcome.threadId ?? "");
+    const threadId = String(outcome.threadId ?? "");
+    // Files are sealed for one thread, so they go with its first message once it exists.
+    if (files.length) await this.deliver("sendMessage", threadId, input.text, files);
+    return threadId;
   }
 
   async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
