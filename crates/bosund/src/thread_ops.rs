@@ -779,6 +779,10 @@ pub struct ParsedThreadCreate {
     pub project_chat: bool,
     /// The thread on another machine that this one takes over.
     pub continues: Option<Continues>,
+    /// The main chat this Thread belongs to.
+    pub home: Option<String>,
+    /// The project's context, for when the main chat is on another machine.
+    pub context: Option<crate::project_context::ProjectContext>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -841,13 +845,26 @@ impl ParsedThreadCreate {
             Some(_) => return Err(ThreadOpError::invalid("role must be project")),
         };
 
+        let home = match map.get("home").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) => Some(read_id(map, "home")?),
+        };
+        if home.as_ref().is_some_and(|home| project_chat || *home == thread || !is_thread_id(home)) {
+            return Err(ThreadOpError::invalid("home must be the main chat of this Thread"));
+        }
+        let context = match map.get("context").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("context requires home")),
+            Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
+        };
+
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
-                "ckpt", "profile", "role", "continues",
+                "ckpt", "profile", "role", "continues", "home", "context",
             ];
-            if project_chat {
+            if project_chat || home.is_some() {
                 allowed.push("title");
             }
             ensure_allowed_keys(map, &allowed)?;
@@ -937,6 +954,8 @@ impl ParsedThreadCreate {
             title,
             project_chat,
             continues,
+            home,
+            context,
         })
     }
 
@@ -6098,6 +6117,23 @@ mod tests {
         assert!(!scratch.project_chat);
         for refused in [json!({ "title": "Bosun" }), json!({ "role": "lead" }), json!({ "role": true })] {
             assert_eq!(create(refused).unwrap_err().code(), "invalid");
+        }
+
+        // A Thread names its main chat, and takes a copy of the context when that is elsewhere.
+        let home = SAMPLE_THREAD.replacen('a', "b", 1);
+        let context = json!({ "goal": "G", "rules": "", "decisions": [] });
+        let opened = create(json!({ "home": home, "title": "加缓存", "context": context })).unwrap();
+        assert_eq!((opened.home.as_deref(), opened.title.as_deref()), (Some(home.as_str()), Some("加缓存")));
+        assert!(opened.context.is_some());
+        for (refused, code) in [
+            (json!({ "home": SAMPLE_THREAD }), "invalid"),
+            (json!({ "home": "prj_1" }), "invalid"),
+            (json!({ "home": home, "role": "project" }), "invalid"),
+            (json!({ "context": context }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G" } }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G".repeat(70_000), "rules": "", "decisions": [] } }), "too_large"),
+        ] {
+            assert_eq!(create(refused).unwrap_err().code(), code);
         }
 
         // Scratch thread forbids workspace/base/extra keys

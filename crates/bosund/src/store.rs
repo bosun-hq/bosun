@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::config::BosunPaths;
 use crate::crypto::{base32_encode, random_bytes};
+use crate::project_context::SeenContext;
 use crate::protocol::{
     QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
     RuntimeQuotaGroup,
@@ -168,7 +169,13 @@ impl EventStore {
                recipient TEXT NOT NULL,
                envelope  TEXT NOT NULL,
                UNIQUE (scope, key_id, recipient)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS project_context_seen (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               session   TEXT NOT NULL,
+               source    TEXT NOT NULL,
+               rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;",
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
         conn.execute_batch(crate::s3_deletes::SCHEMA)?;
@@ -665,6 +672,56 @@ impl EventStore {
                 |r| r.get(0),
             )
             .optional()?)
+    }
+
+    /// Returns the status of the newest stored record of `kind`, across epochs.
+    pub(crate) fn latest_status_of_kind(
+        &self,
+        thread_id: &str,
+        kind: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.status') FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn seen_project_context(&self, thread_id: &str) -> Result<Option<SeenContext>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT session, source, rev FROM project_context_seen WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok(SeenContext { session: r.get(0)?, source: r.get(1)?, rev: r.get(2)? }),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_seen_project_context(
+        &self,
+        thread_id: &str,
+        seen: Option<&SeenContext>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match seen {
+            None => conn.execute("DELETE FROM project_context_seen WHERE thread_id = ?1", params![thread_id])?,
+            Some(seen) => conn.execute(
+                "INSERT OR REPLACE INTO project_context_seen (thread_id, session, source, rev)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, seen.session, seen.source, seen.rev],
+            )?,
+        };
+        Ok(())
     }
 
     /// Returns the stored `record_hash` for a specific `(thread_id, epoch, seq)` row.

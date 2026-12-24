@@ -146,6 +146,7 @@ pub(crate) async fn dispatch_command(
         "approve" => handle_approve(session, shared, sender, cmd_id, body).await,
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
+        "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -488,6 +489,7 @@ pub(crate) fn admit_thread_create(
                 && st.is_project_chat() == parsed.project_chat
                 && st.last_header.as_ref().and_then(|h| h.data["continues"].as_str())
                     == parsed.continues.as_ref().map(|c| c.thread.as_str())
+                && crate::project_context::home_of(st) == parsed.home.as_deref()
             {
                 let mut extra = Map::new();
                 extra.insert("item".into(), json!("itm_thread"));
@@ -771,6 +773,9 @@ fn create_thread(
     if let Some(ref continues) = parsed.continues {
         data.insert("continues".into(), json!(continues.thread));
     }
+    if let Some(ref home) = parsed.home {
+        data.insert("home".into(), json!(home));
+    }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
     }
@@ -839,6 +844,9 @@ fn create_thread(
         warn!(thread = %parsed.thread, error = %err, "failed to emit genesis record");
         shared.threads.lock().unwrap().remove(&parsed.thread);
         return Err("unavailable");
+    }
+    if let Some(ref context) = parsed.context {
+        crate::project_context::save_snapshot(shared, &parsed.thread, context);
     }
 
     match ws_meta {
@@ -1895,6 +1903,9 @@ async fn handle_thread_fork(
         parent: None,
         created_at: now_ms,
     });
+    if let Some(home) = crate::project_context::fork_home(shared, &parsed.source_thread) {
+        genesis.data["home"] = json!(home);
+    }
     if let Some(branch) = branch {
         genesis.data["branch"] = json!(branch);
     }
@@ -1945,6 +1956,8 @@ async fn handle_thread_fork(
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
     shared.announce_fork(&parsed.thread, &fork);
+
+    crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -3604,6 +3617,9 @@ fn launch_admitted_incoming_task(
             route_override: Some(entry.route),
         },
     )?;
+    if let Some(ref context) = entry.context {
+        crate::project_context::save_snapshot(shared, &entry.child_key.thread, context);
+    }
 
     if let Some(path) = worktree {
         crate::task_queue::use_worktree(shared, &entry.child_key.thread, path);
@@ -3873,6 +3889,12 @@ fn handle_canonical_task_spawn(
         Some(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
     };
 
+    let context = match obj.get("context").map(crate::project_context::ProjectContext::parse_snapshot) {
+        None => None,
+        Some(Ok(context)) => Some(context),
+        Some(Err(err)) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    };
+
     let wire_without_ckpt = strip_ckpt_from_body(body);
     let Ok(spawn_digest) = command_digest(&wire_without_ckpt) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
@@ -3938,6 +3960,7 @@ fn handle_canonical_task_spawn(
             workspace: workspace.clone(),
             base: base.clone(),
             profile: profile.clone(),
+            context: context.clone(),
             text: text.to_owned(),
             child_key: child_key.clone(),
             spawn_digest: spawn_digest.clone(),
@@ -4046,6 +4069,7 @@ fn handle_canonical_task_spawn(
         workspace: workspace.clone(),
         base: base.clone(),
         profile: profile.clone(),
+        context: context.clone(),
         text: text.to_owned(),
         child_key: child_key.clone(),
         spawn_digest: spawn_digest.clone(),
