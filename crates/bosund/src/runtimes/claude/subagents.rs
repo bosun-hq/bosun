@@ -14,6 +14,8 @@ const RESULT_LIMIT: usize = 16 * 1024;
 const OUTPUT_LIMIT: usize = 64 * 1024;
 /// Later records of one subagent are dropped; its card keeps updating.
 const INNER_LIMIT: usize = 500;
+/// Later shell commands of one turn have no progress of their own.
+const COMMAND_LIMIT: usize = 64;
 
 fn clip(text: &str, limit: usize) -> &str {
     let mut end = text.len().min(limit);
@@ -46,6 +48,23 @@ pub(super) struct Subagents {
     /// Background work the CLI still waits for.
     background: HashSet<String>,
     any_background: bool,
+    /// Shell commands and monitors by native task: their name, and their progress once in the background.
+    commands: HashMap<String, Command>,
+}
+
+struct Command {
+    name: &'static str,
+    /// The progress item and when it began.
+    shown: Option<(String, i64)>,
+    ended: bool,
+}
+
+fn command_name(task_type: Option<&str>, monitor: bool) -> Option<&'static str> {
+    match task_type? {
+        "monitor_mcp" | "monitor_ws" => Some("Monitor"),
+        "local_bash" => Some(if monitor { "Monitor" } else { "Background command" }),
+        _ => None,
+    }
 }
 
 impl Subagents {
@@ -110,6 +129,70 @@ impl Subagents {
         }
         let Value::Object(data) = data else { unreachable!() };
         Some(self.put(&item, "subagent", "running", data, json!({ "provider": "claude", "item": call })))
+    }
+
+    /// The progress of shell commands and monitors that run in the background.
+    pub(super) fn commands(&mut self, message: &Value, monitor: bool) -> Vec<TurnEvent> {
+        let task = message["task_id"].as_str().unwrap_or("");
+        match message["subtype"].as_str() {
+            Some("background_tasks_changed") => message["tasks"].as_array().into_iter().flatten()
+                .filter(|t| t["ambient"] != true)
+                .filter_map(|t| {
+                    let task = t["task_id"].as_str().filter(|id| !id.is_empty())?;
+                    if !self.commands.contains_key(task) {
+                        self.know(task, command_name(t["task_type"].as_str(), false)?);
+                    }
+                    self.command(task, None)
+                })
+                .collect(),
+            Some("task_started") => {
+                if let Some(name) = command_name(message["task_type"].as_str(), monitor) {
+                    self.know(task, name);
+                }
+                if message["is_backgrounded"] == true { self.command(task, None) } else { None }.into_iter().collect()
+            }
+            Some("task_updated") => {
+                let patch = &message["patch"];
+                let moved = if patch["is_backgrounded"] == true { self.command(task, None) } else { None };
+                let ended = matches!(patch["status"].as_str(), Some("completed" | "failed" | "killed"))
+                    .then(|| patch["end_time"].as_i64().unwrap_or_else(|| chrono::Utc::now().timestamp_millis()))
+                    .and_then(|at| self.command(task, Some(at)));
+                moved.into_iter().chain(ended).collect()
+            }
+            Some("task_notification") if matches!(message["status"].as_str(), Some("completed" | "failed" | "stopped")) =>
+                self.command(task, Some(chrono::Utc::now().timestamp_millis())).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn know(&mut self, task: &str, name: &'static str) {
+        if !task.is_empty() && self.commands.len() < COMMAND_LIMIT {
+            self.commands.entry(task.to_owned()).or_insert(Command { name, shown: None, ended: false });
+        }
+    }
+
+    /// Shows that a command runs in the background, or that it ended.
+    fn command(&mut self, task: &str, ended_at: Option<i64>) -> Option<TurnEvent> {
+        let command = self.commands.get_mut(task).filter(|command| !command.ended)?;
+        let mut data = json!({ "type": "background", "name": command.name });
+        let (item, status) = match (&command.shown, ended_at) {
+            (Some((item, began)), Some(at)) => {
+                data["startedAt"] = json!(began);
+                data["endedAt"] = json!(at.max(*began));
+                (item.clone(), "completed")
+            }
+            (None, None) => {
+                let (item, now) = (new_interaction_id("itm"), chrono::Utc::now().timestamp_millis());
+                data["startedAt"] = json!(now);
+                command.shown = Some((item.clone(), now));
+                (item, "running")
+            }
+            _ => return None,
+        };
+        command.ended = ended_at.is_some();
+        Some(TurnEvent::Item {
+            item, kind: "run_progress".to_owned(), status: status.to_owned(), data, native: None,
+        })
     }
 
     /// `system` messages about background tasks.
@@ -331,6 +414,24 @@ mod tests {
         }
         assert!(agents.system(&json!({ "subtype": "task_started", "task_id": "sh", "task_type": "local_bash" })).is_none());
         assert!(agents.close("completed").is_empty());
+    }
+
+    #[test]
+    fn a_command_shows_progress_only_in_the_background() {
+        let mut agents = Subagents::default();
+        let started = |id: &str, background: bool| json!({ "subtype": "task_started", "task_id": id,
+            "task_type": "local_bash", "is_backgrounded": background });
+        let done = |id: &str| json!({ "subtype": "task_notification", "task_id": id, "status": "completed" });
+        assert!(agents.commands(&started("fg", false), false).is_empty());
+        assert!(agents.commands(&done("fg"), false).is_empty());
+        let running = agents.commands(&started("bg", true), true);
+        let (item, kind, status, data) = view(&running[0]);
+        assert_eq!((kind, status, &data["name"]), ("run_progress", "running", &json!("Monitor")));
+        let listed = json!({ "subtype": "background_tasks_changed", "tasks": [{ "task_id": "bg", "task_type": "local_bash" }] });
+        assert!(agents.commands(&listed, false).is_empty());
+        let ended = agents.commands(&done("bg"), false);
+        assert_eq!((view(&ended[0]).0, view(&ended[0]).2), (item, "completed"));
+        assert!(agents.commands(&done("bg"), false).is_empty());
     }
 
     #[test]

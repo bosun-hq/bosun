@@ -1226,6 +1226,7 @@ pub struct RecordHeaderPeek<'a> {
 fn is_reconcilable_active(kind: &str, status: &str) -> bool {
     // A provided secret stays usable until it is deleted, and it does not survive a restart.
     (kind == "secret_request" && matches!(status, "waiting" | "completed"))
+        || (kind == "run_progress" && status == "pending")
         || matches!(status, "waiting" | "running")
             && matches!(
                 kind,
@@ -2867,7 +2868,7 @@ impl EngineShared {
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
-        if let Some(ended) = self.run_progress.before(thread_id, body) {
+        for ended in self.run_progress.before(thread_id, body) {
             self.append_thread_record(thread_id, state, &ended)?;
         }
         let described = self.limits.describe(thread_id, body);
