@@ -272,6 +272,11 @@ impl QueueEngine {
         self.shutdown.load(Ordering::SeqCst)
     }
 
+    /// Whether no message is being handed to a runtime.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.pumps.lock().unwrap().values().all(|pump| !pump.active.load(Ordering::Acquire))
+    }
+
     fn pump(&self, thread_id: &str) -> Arc<ThreadPump> {
         self.pumps.lock().unwrap().entry(thread_id.to_owned())
             .or_insert_with(|| Arc::new(ThreadPump::new()))

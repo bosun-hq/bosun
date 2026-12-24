@@ -215,6 +215,11 @@ impl EngineShared {
         Some(session)
     }
 
+    /// The session a running turn belongs to. It ends with the thread's runtime.
+    pub(crate) fn live_session(&self, thread: &str) -> Option<(u64, String)> {
+        self.secret_generation(&mut self.secrets.state.lock().unwrap(), thread, true)
+    }
+
     async fn request_secret(&self, thread: &str, run: &str, args: &Value) -> Option<Value> {
         let input = only(args, &["label", "reason", "url", "consumer", "ttlSec"])?;
         let label = bounded_text(input.get("label")?, 256)?;
@@ -609,7 +614,7 @@ pub(crate) fn secret_tool_catalog() -> Vec<Value> {
     ]
 }
 
-fn tool_result(text: &str, is_error: bool) -> Value {
+pub(crate) fn tool_result(text: &str, is_error: bool) -> Value {
     let mut result = json!({ "content": [{ "type": "text", "text": text }] });
     if is_error {
         result["isError"] = json!(true);

@@ -23,6 +23,7 @@ use crate::approvals::{
 };
 use crate::config::user_home;
 use crate::protocol::{LimitWindowKind, PermissionMode, RuntimeId};
+use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     build_unified_diff, ensure_loopback_no_proxy, format_attachment_prompt_suffix,
@@ -1605,6 +1606,7 @@ fn is_claude_auth_error_text(text: &str) -> bool {
 }
 
 struct ClaudeProcess {
+    group: AgentGroupGuard,
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
     stdout_lines: Lines<BufReader<ChildStdout>>,
@@ -1628,6 +1630,7 @@ struct ClaudeState {
 /// Official `claude` (`stream-json`) adapter with idle release + `--resume`, interactive
 /// approvals/questions, tool calls/diffs, live rate-limit/context usage, effort & extra env.
 pub struct ClaudeAdapter {
+    group: AgentGroup,
     state: Mutex<ClaudeState>,
     hooks: Arc<StdMutex<ClaudeHooks>>,
     active_stdin: Arc<Mutex<Option<Arc<Mutex<ChildStdin>>>>>,
@@ -1638,6 +1641,7 @@ pub struct ClaudeAdapter {
 impl ClaudeAdapter {
     pub fn new() -> Self {
         Self {
+            group: AgentGroup::default(),
             state: Mutex::new(ClaudeState {
                 process: None,
                 session_id: None,
@@ -1691,10 +1695,12 @@ impl ClaudeAdapter {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        AgentGroup::prepare(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Claude, e))?;
+        let group = self.group.track(&child);
         let stdin = child
             .stdin
             .take()
@@ -1708,6 +1714,7 @@ impl ClaudeAdapter {
         *self.active_stdin.lock().await = Some(Arc::clone(&stdin));
 
         Ok(ClaudeProcess {
+            group,
             child,
             stdin,
             stdout_lines: BufReader::new(stdout).lines(),
@@ -2361,10 +2368,16 @@ impl RuntimeAdapter for ClaudeAdapter {
             *self.active_stdin.lock().await = None;
             self.alive.store(false, Ordering::SeqCst);
             st.session_id = observed_sid.clone();
+            if !self.interrupt_flag.load(Ordering::SeqCst) {
+                return Err(AdapterError::Protocol(
+                    RuntimeId::Claude,
+                    "Claude stopped before the turn ended".to_owned(),
+                ));
+            }
             Ok(TurnResult {
                 text: accumulated,
                 native_session_id: observed_sid,
-                interrupted: self.interrupt_flag.load(Ordering::SeqCst),
+                interrupted: true,
             })
         })
     }
@@ -2387,13 +2400,13 @@ impl RuntimeAdapter for ClaudeAdapter {
 
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
+            self.group.stop().await;
             *self.active_stdin.lock().await = None;
             let proc = self.state.lock().await.process.take();
             self.alive.store(false, Ordering::SeqCst);
             if let Some(mut p) = proc {
-                drop(p.stdin);
+                p.group.finish();
                 let _ = tokio::time::timeout(Duration::from_secs(2), p.child.wait()).await;
-                let _ = p.child.start_kill();
             }
             Ok(())
         })

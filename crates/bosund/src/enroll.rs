@@ -151,10 +151,7 @@ pub async fn join(paths: BosunPaths, invitation: Invitation, relay: Option<Strin
 async fn join_with(machine: &Enrollment, invitation: Invitation) -> Result<()> {
     let mut terminal = Terminal::default();
     let locator = match invitation {
-        Invitation::Locator(ref locator) => {
-            eprintln!("Warning: --invite exposes the locator in command-line arguments and can expose it in shell history. Prefer --invite-stdin or --invite-file.");
-            Some(locator.clone())
-        }
+        Invitation::Locator(ref locator) => Some(locator.clone()),
         Invitation::Stdin => Some(terminal.read_secret("Invitation locator: ").await?),
         Invitation::File(ref path) => Some(read_invite_file(path)?),
         _ => None,

@@ -153,6 +153,7 @@ dependencies = [
  "libc",
  "qrcodegen",
  "rand",
+ "regex-automata",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

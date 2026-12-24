@@ -30,6 +30,7 @@ hmac = "0.12"
 libc = "0.2"
 qrcodegen = "1"
 rand = "0.8"
+regex-automata = { version = "0.4", default-features = false, features = ["std", "meta", "unicode", "perf"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-pki-types = "1"

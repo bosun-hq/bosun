@@ -4,7 +4,7 @@
 //! written here before it is acted on, and read back once at startup. Each entry is one JSON
 //! document, so a map and its table hold the same shape.
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
@@ -18,8 +18,20 @@ pub(crate) const TASK: &str = "task";
 pub(crate) const PLAN: &str = "plan";
 /// Subtask another machine asked this one to run, keyed by attempt.
 pub(crate) const INCOMING: &str = "incoming";
+/// What a task was asked to do, kept for its later attempts.
+pub(crate) const DELEGATION: &str = "delegation";
+/// Attempt that waits for a dependency or a free slot, keyed by task.
+pub(crate) const STAGED: &str = "staged";
+/// Schema of the structured result an attempt run here must submit, and its submissions.
+pub(crate) const CONTRACT: &str = "contract";
 /// Outbound `task_spawn` whose target has not answered yet.
 pub(crate) const REMOTE_SPAWN: &str = "remote_spawn";
+/// Passage captured in a thread, for agents and clients that were given its id.
+pub(crate) const REFERENCE: &str = "reference";
+/// Sealed command for another machine that it has not answered yet, keyed by command id.
+pub(crate) const OUTGOING: &str = "outgoing";
+/// Answer already given to another machine's command, keyed by sender and command id.
+pub(crate) const ANSWERED: &str = "answered";
 /// Terminal result that still has to reach the parent thread's queue, keyed by attempt.
 pub(crate) const RESULT_PENDING: &str = "result_pending";
 /// Attempt whose result was queued for its parent.
@@ -82,6 +94,16 @@ impl TaskStore {
             params![kind, id],
         )?;
         Ok(())
+    }
+
+    pub(crate) fn get<T: DeserializeOwned>(&self, kind: &str, id: &str) -> Result<Option<T>, StoreError> {
+        let body: Option<String> = self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT body FROM orchestration WHERE kind = ?1 AND id = ?2", params![kind, id], |r| r.get(0))
+            .optional()?;
+        Ok(body.map(|body| serde_json::from_str(&body)).transpose()?)
     }
 
     /// Reads every entry of `kind`. An entry this build cannot read is left in place and reported.
