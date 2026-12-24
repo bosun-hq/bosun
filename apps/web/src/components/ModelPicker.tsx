@@ -10,7 +10,7 @@ import {
   type ModelChoice,
   type RuntimeId,
 } from "@bosun/client-core";
-import { BottomSheet } from "./Primitives.tsx";
+import { BottomSheet, SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
 export interface ModelPickerProps {
@@ -76,6 +76,7 @@ export function ModelPicker({
   useEffect(() => {
     if (openRequest > lastOpenReq.current) {
       lastOpenReq.current = openRequest;
+      if (!machine) return;
       if (catalogs.length === 0) {
         onOpenMachineSettings?.();
         return;
@@ -85,7 +86,7 @@ export function ModelPicker({
       setPendingSwitch(null);
       setOpen(true);
     }
-  }, [openRequest, catalogs, value?.runtimeId, onOpenMachineSettings]);
+  }, [openRequest, machine, catalogs, value?.runtimeId, onOpenMachineSettings]);
 
   // Close desktop popover on outside click / Escape / Alt+1..4 shortcuts
   useEffect(() => {
@@ -205,6 +206,10 @@ export function ModelPicker({
     void applyChoice(nextChoice, false);
   };
 
+  if (!machine) {
+    return null;
+  }
+
   if (catalogs.length === 0) {
     return (
       <div
@@ -232,34 +237,26 @@ export function ModelPicker({
         {/* Top section: Runtime segmented tabs + version/quota/manage meta row */}
         <div className={mobileLayout ? "bosun-model-head bosun-model-head--mobile" : "bosun-model-head"}>
           {catalogs.length > 1 ? (
-            <div
+            <SegmentedControl
               role="tablist"
-              aria-label="运行时"
-              data-testid="model-sheet-runtimes"
-              className="bosun-model-runtimes"
-            >
-              {catalogs.map(c => {
-                const active = c.runtimeId === activeCatalog.runtimeId;
-                return (
-                  <button
-                    key={c.runtimeId}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-testid={`model-runtime:${c.runtimeId}`}
-                    className={`bosun-model-runtime-tab${active ? " bosun-model-runtime-tab--active" : ""}`}
-                    title={c.runtime}
-                    onClick={() => {
-                      setError(null);
-                      setTab(c.runtimeId);
-                    }}
-                  >
-                    <RuntimeLogo runtime={c.runtime} size={13} testId={`model-logo:${c.runtimeId}`} />
-                    <span className="truncate">{c.shortLabel}</span>
-                  </button>
-                );
-              })}
-            </div>
+              size={mobileLayout ? "md" : "sm"}
+              touch={mobileLayout}
+              fullWidth
+              label="运行时"
+              testId="model-sheet-runtimes"
+              value={activeCatalog.runtimeId}
+              onChange={nextId => {
+                setError(null);
+                setTab(nextId);
+              }}
+              items={catalogs.map(c => ({
+                id: c.runtimeId,
+                label: c.shortLabel,
+                title: c.runtime,
+                testId: `model-runtime:${c.runtimeId}`,
+                leading: <RuntimeLogo runtime={c.runtime} size={13} testId={`model-logo:${c.runtimeId}`} />,
+              }))}
+            />
           ) : (
             <div className="bosun-model-single-title" data-testid="model-runtime-title">
               <RuntimeLogo runtime={activeCatalog.runtime} size={14} />
@@ -374,30 +371,21 @@ export function ModelPicker({
             {showEffortBar && selectedModel?.efforts && (
               <div className="bosun-model-effort-wrap">
                 <span className="bosun-model-foot__label">思考强度</span>
-                <div
+                <SegmentedControl
                   role="radiogroup"
-                  aria-label="思考强度"
-                  data-testid="model-sheet-effort"
-                  className="bosun-effort-rail"
-                >
-                  {selectedModel.efforts.map(e => {
-                    const active = currentEffort === e.id;
-                    return (
-                      <button
-                        key={e.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={active}
-                        disabled={busy}
-                        data-testid={`model-effort:${e.id}`}
-                        className={`bosun-effort-btn${active ? " bosun-effort-btn--active" : ""}`}
-                        onClick={() => handleSelectEffort(e.id)}
-                      >
-                        {e.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                  size={mobileLayout ? "md" : "xs"}
+                  touch={mobileLayout}
+                  label="思考强度"
+                  testId="model-sheet-effort"
+                  value={currentEffort ?? selectedModel.efforts[0]!.id}
+                  onChange={nextEffort => void handleSelectEffort(nextEffort)}
+                  items={selectedModel.efforts.map(e => ({
+                    id: e.id,
+                    label: e.label,
+                    disabled: busy,
+                    testId: `model-effort:${e.id}`,
+                  }))}
+                />
               </div>
             )}
 

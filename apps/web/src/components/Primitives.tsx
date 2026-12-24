@@ -1,4 +1,4 @@
-import React, { useEffect } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { X } from "lucide-react";
 import { runtimeMeta } from "@bosun/client-core";
 
@@ -65,52 +65,383 @@ export function RuntimeDot({ runtime, size = 8 }: { runtime: string; size?: numb
 export interface SegmentedItem<T extends string> {
   id: T;
   label: string;
+  count?: number | string;
   leading?: React.ReactNode;
+  testId?: string;
+  ariaLabel?: string;
+  title?: string;
+  disabled?: boolean;
+  grow?: boolean;
 }
 
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function" &&
+    window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  );
+}
+
+/**
+ * Shared Bosun gliding-capsule segmented control:
+ * - Compact recessed capsule rail hugging content (`width: fit-content`) unless `fullWidth` or `equal`.
+ * - Single softly raised pill that positions instantaneously on first paint, resize, orientation,
+ *   count changes, and scroll, and smoothly glides (`200ms`) only on active value transitions.
+ * - Full keyboard navigation (`ArrowLeft`/`ArrowRight`/`Home`/`End`), roving `tabIndex`, ARIA roles,
+ *   reduced-motion compliance, and `>= 44px` touch hit area when `touch` is set without bulky visuals.
+ */
 export function SegmentedControl<T extends string>({
   items,
   value,
   onChange,
   label,
+  role = "tablist",
+  size = "md",
   fullWidth = false,
+  equal = false,
   scrollable = false,
   touch = false,
+  hideCountsWhenTight = false,
   testId,
+  className,
 }: {
   items: readonly SegmentedItem<T>[];
   value: T;
   onChange: (value: T) => void;
   label: string;
+  role?: "tablist" | "radiogroup";
+  size?: "xs" | "sm" | "md";
   fullWidth?: boolean;
+  equal?: boolean;
   scrollable?: boolean;
   touch?: boolean;
+  hideCountsWhenTight?: boolean;
   testId?: string;
+  className?: string;
 }) {
-  return (
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const scrollWrapRef = useRef<HTMLDivElement | null>(null);
+  const btnRefs = useRef(new Map<T, HTMLButtonElement>());
+  const activeValueRef = useRef<T>(value);
+  activeValueRef.current = value;
+  const prevValueRef = useRef<T>(value);
+  const hasMeasuredRef = useRef(false);
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean; animate: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+    animate: false,
+  });
+
+  const itemsSig = items
+    .map(i => `${i.id}:${i.label}:${i.count ?? ""}:${i.disabled ? 1 : 0}`)
+    .join("|");
+  const itemKeysSig = items.map(i => i.id).join("|");
+
+  // Stable across selection changes: NEVER rebinds ResizeObserver/listeners when switching tabs,
+  // and ignores unchanged `(left, width)` geometry so an in-flight glide is NEVER cancelled!
+  const measure = useCallback((shouldAnimate: boolean) => {
+    const btn = btnRefs.current.get(activeValueRef.current);
+    if (!btn || btn.offsetWidth <= 0) {
+      setPill(prev => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
+      return;
+    }
+    const left = btn.offsetLeft;
+    const width = btn.offsetWidth;
+    setPill(prev => {
+      if (prev.ready && prev.left === left && prev.width === width) {
+        return prev;
+      }
+      const animate = shouldAnimate && hasMeasuredRef.current && !prefersReducedMotion();
+      hasMeasuredRef.current = true;
+      return { left, width, ready: true, animate };
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    const valueChanged = prevValueRef.current !== value;
+    prevValueRef.current = value;
+    measure(valueChanged);
+  }, [value, itemsSig, fullWidth, equal, size, touch, measure]);
+
+  useEffect(() => {
+    const onRelayout = () => measure(false);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined") {
+      ro = new ResizeObserver(onRelayout);
+      if (railRef.current) ro.observe(railRef.current);
+      for (const el of btnRefs.current.values()) ro.observe(el);
+    }
+    window.addEventListener("resize", onRelayout);
+    window.addEventListener("orientationchange", onRelayout);
+    const scroller = scrollWrapRef.current;
+    scroller?.addEventListener("scroll", onRelayout, { passive: true });
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", onRelayout);
+      window.removeEventListener("orientationchange", onRelayout);
+      scroller?.removeEventListener("scroll", onRelayout);
+    };
+  }, [itemKeysSig, scrollable, measure]);
+
+  useEffect(() => {
+    let cancelled = false;
+    document.fonts?.ready?.then(() => {
+      if (!cancelled) measure(false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [measure]);
+
+  const itemRole = role === "tablist" ? "tab" : "radio";
+  const enabledItems = items.filter(i => !i.disabled);
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (enabledItems.length <= 1) return;
+    let nextIdx = -1;
+    const curIdx = enabledItems.findIndex(i => i.id === value);
+    if (e.key === "ArrowRight") {
+      nextIdx = curIdx < 0 ? 0 : (curIdx + 1) % enabledItems.length;
+    } else if (e.key === "ArrowLeft") {
+      nextIdx = curIdx < 0 ? enabledItems.length - 1 : (curIdx - 1 + enabledItems.length) % enabledItems.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = enabledItems.length - 1;
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      const target = enabledItems[nextIdx]!;
+      onChange(target.id);
+      requestAnimationFrame(() => btnRefs.current.get(target.id)?.focus());
+    }
+  };
+
+  const rail = (
     <div
-      role="tablist"
+      ref={railRef}
+      role={role}
       aria-label={label}
       data-testid={testId}
-      className={`segmented${fullWidth ? " segmented--full" : ""}${scrollable ? " segmented--scroll" : ""}${touch ? " segmented--touch" : ""}`}
+      onKeyDown={handleKeyDown}
+      className={[
+        "segmented",
+        `segmented--${size}`,
+        fullWidth ? "segmented--full" : "",
+        equal ? "segmented--equal" : "",
+        touch ? "segmented--touch" : "",
+        hideCountsWhenTight ? "segmented--tight-counts" : "",
+        !pill.ready ? "segmented--fallback" : "",
+        className ?? "",
+      ]
+        .filter(Boolean)
+        .join(" ")}
+      style={equal ? { gridTemplateColumns: `repeat(${Math.max(1, items.length)}, minmax(0, 1fr))` } : undefined}
     >
+      <span
+        aria-hidden="true"
+        data-testid={testId ? `${testId}:indicator` : undefined}
+        data-gliding-indicator="true"
+        data-active-id={value}
+        data-animate={pill.animate ? "true" : "false"}
+        className={`segmented__indicator${pill.animate ? " segmented__indicator--animate" : ""}`}
+        style={
+          pill.ready
+            ? {
+                width: `${pill.width}px`,
+                transform: `translate3d(${pill.left}px, 0, 0)`,
+                opacity: 1,
+              }
+            : { opacity: 0 }
+        }
+      />
       {items.map(item => {
         const active = item.id === value;
+        const hasFocusable = items.some(i => i.id === value && !i.disabled);
+        const isFirstEnabled = enabledItems[0]?.id === item.id;
         return (
           <button
             key={item.id}
+            ref={el => {
+              if (el) btnRefs.current.set(item.id, el);
+              else btnRefs.current.delete(item.id);
+            }}
             type="button"
-            role="tab"
-            aria-selected={active}
-            className={`segmented__btn${active ? " segmented__btn--active" : ""}`}
-            onClick={() => onChange(item.id)}
+            role={itemRole}
+            tabIndex={active || (!hasFocusable && isFirstEnabled) ? 0 : -1}
+            aria-selected={itemRole === "tab" ? active : undefined}
+            aria-checked={itemRole === "radio" ? active : undefined}
+            aria-label={item.ariaLabel}
+            title={item.title}
+            disabled={item.disabled}
+            data-testid={item.testId ?? (testId ? `${testId}:${item.id}` : undefined)}
+            className={`segmented__btn${active ? " segmented__btn--active" : ""}${item.grow ? " segmented__btn--grow" : ""}`}
+            onClick={() => {
+              if (!item.disabled) onChange(item.id);
+            }}
           >
             {item.leading}
-            <span>{item.label}</span>
+            <span className="segmented__label truncate">{item.label}</span>
+            {item.count !== undefined && (
+              <span className="segmented__count tabular">{item.count}</span>
+            )}
           </button>
         );
       })}
     </div>
+  );
+
+  if (scrollable) {
+    return (
+      <div
+        ref={scrollWrapRef}
+        className={`segmented-scroll-wrap${touch ? " segmented-scroll-wrap--touch" : ""}`}
+      >
+        {rail}
+      </div>
+    );
+  }
+  return rail;
+}
+
+export interface MobileDockItem<T extends string> {
+  id: T;
+  label: string;
+  icon: React.ReactNode;
+  count?: number;
+}
+
+/**
+ * Slim softly elevated floating phone bottom dock with 4 equal targets, persistent labels,
+ * icon-corner count badges (never shifting labels), and ONE softly gliding tonal active capsule.
+ */
+export function MobileDockNav<T extends string>({
+  items,
+  activeId,
+  onSelect,
+}: {
+  items: readonly MobileDockItem<T>[];
+  activeId: T;
+  onSelect: (id: T) => void;
+}) {
+  const railRef = useRef<HTMLDivElement | null>(null);
+  const btnRefs = useRef(new Map<T, HTMLButtonElement>());
+  const activeIdRef = useRef<T>(activeId);
+  activeIdRef.current = activeId;
+  const prevIdRef = useRef<T>(activeId);
+  const hasMeasuredRef = useRef(false);
+  const [pill, setPill] = useState<{ left: number; width: number; ready: boolean; animate: boolean }>({
+    left: 0,
+    width: 0,
+    ready: false,
+    animate: false,
+  });
+
+  // Stable across tab switches: never rebinds ResizeObserver and ignores unchanged geometry mid-glide!
+  const measure = useCallback((shouldAnimate: boolean) => {
+    const btn = btnRefs.current.get(activeIdRef.current);
+    if (!btn || btn.offsetWidth <= 0) {
+      setPill(prev => (prev.ready ? { ...prev, ready: false, animate: false } : prev));
+      return;
+    }
+    const left = btn.offsetLeft;
+    const width = btn.offsetWidth;
+    setPill(prev => {
+      if (prev.ready && prev.left === left && prev.width === width) {
+        return prev;
+      }
+      const animate = shouldAnimate && hasMeasuredRef.current && !prefersReducedMotion();
+      hasMeasuredRef.current = true;
+      return { left, width, ready: true, animate };
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    const changed = prevIdRef.current !== activeId;
+    prevIdRef.current = activeId;
+    measure(changed);
+  }, [activeId, items.length, measure]);
+
+  useEffect(() => {
+    const onRelayout = () => measure(false);
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== "undefined" && railRef.current) {
+      ro = new ResizeObserver(onRelayout);
+      ro.observe(railRef.current);
+    }
+    window.addEventListener("resize", onRelayout);
+    window.addEventListener("orientationchange", onRelayout);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", onRelayout);
+      window.removeEventListener("orientationchange", onRelayout);
+    };
+  }, [measure]);
+
+  return (
+    <nav className="mobile-dock-wrap" aria-label="底部导航" data-testid="mobile-tabbar">
+      <div
+        ref={railRef}
+        className={`mobile-dock${!pill.ready ? " mobile-dock--fallback" : ""}`}
+        style={{ gridTemplateColumns: `repeat(${Math.max(1, items.length)}, minmax(0, 1fr))` }}
+      >
+        <span
+          aria-hidden="true"
+          data-testid="mobile-tabbar:indicator"
+          data-gliding-indicator="true"
+          data-active-id={activeId}
+          data-animate={pill.animate ? "true" : "false"}
+          className={`mobile-dock__indicator${pill.animate ? " mobile-dock__indicator--animate" : ""}`}
+          style={
+            pill.ready
+              ? {
+                  width: `${pill.width}px`,
+                  transform: `translate3d(${pill.left}px, 0, 0)`,
+                  opacity: 1,
+                }
+              : { opacity: 0 }
+          }
+        />
+        {items.map(item => {
+          const active = item.id === activeId;
+          const badgeText =
+            item.count !== undefined && item.count > 0
+              ? item.count > 99
+                ? "99+"
+                : String(item.count)
+              : null;
+          return (
+            <button
+              key={item.id}
+              ref={el => {
+                if (el) btnRefs.current.set(item.id, el);
+                else btnRefs.current.delete(item.id);
+              }}
+              type="button"
+              data-testid={`tab:${item.id}`}
+              aria-current={active ? "page" : undefined}
+              className={`mobile-dock__item${active ? " mobile-dock__item--active" : ""}`}
+              onClick={() => onSelect(item.id)}
+            >
+              <span className="mobile-dock__icon-wrap">
+                {item.icon}
+                {badgeText && (
+                  <span
+                    className="mobile-dock__badge tabular"
+                    data-testid={`tab-badge:${item.id}`}
+                    aria-label={`${item.count} 项`}
+                  >
+                    {badgeText}
+                  </span>
+                )}
+              </span>
+              <span className="mobile-dock__label">{item.label}</span>
+            </button>
+          );
+        })}
+      </div>
+    </nav>
   );
 }
 
@@ -119,44 +450,67 @@ export function BottomSheet({
   title,
   onClose,
   children,
+  footer,
   testId,
+  backdropTestId,
+  panelTestId,
+  backdropClassName,
+  panelRef,
+  closeOnEscape = true,
 }: {
   open: boolean;
   title: string;
   onClose: () => void;
   children: React.ReactNode;
+  footer?: React.ReactNode;
   testId?: string;
+  backdropTestId?: string;
+  panelTestId?: string;
+  backdropClassName?: string;
+  panelRef?: React.Ref<HTMLDivElement>;
+  closeOnEscape?: boolean;
 }) {
   useEffect(() => {
-    if (!open) return;
+    if (!open || !closeOnEscape) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [open, closeOnEscape, onClose]);
 
   if (!open) return null;
 
   return (
     <div
-      className="sheet-backdrop"
+      className={`sheet-backdrop${backdropClassName ? ` ${backdropClassName}` : ""}`}
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      data-testid={testId}
+      data-testid={backdropTestId ?? testId}
       onClick={e => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="sheet-panel">
+      <div
+        ref={panelRef}
+        className="sheet-panel"
+        data-testid={panelTestId}
+        onClick={e => e.stopPropagation()}
+      >
         <div className="sheet-head">
-          <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600, color: "var(--title)" }}>{title}</h2>
-          <button type="button" className="btn--icon" aria-label="关闭" onClick={onClose}>
-            <X size={18} strokeWidth={1.8} />
+          <h2 className="sheet-head__title">{title}</h2>
+          <button
+            type="button"
+            className="sheet-close-btn"
+            aria-label="关闭"
+            onClick={onClose}
+          >
+            <X size={16} strokeWidth={1.8} aria-hidden="true" />
           </button>
         </div>
         <div className="sheet-body">{children}</div>
+        {footer && <div className="sheet-foot">{footer}</div>}
       </div>
     </div>
   );
@@ -164,32 +518,40 @@ export function BottomSheet({
 
 export function EmptyState({
   icon,
+  title,
   message,
   actionLabel,
+  actionTestId,
   onAction,
+  testId,
+  compact = false,
 }: {
   icon: React.ReactNode;
+  title?: string;
   message: string;
   actionLabel?: string;
+  actionTestId?: string;
   onAction?: () => void;
+  testId?: string;
+  compact?: boolean;
 }) {
   return (
     <div
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        alignItems: "center",
-        justifyContent: "center",
-        gap: 12,
-        padding: "40px 24px",
-        textAlign: "center",
-        color: "var(--description)",
-      }}
+      className={`bosun-empty${compact ? " bosun-empty--compact" : ""}`}
+      data-testid={testId}
     >
-      <div style={{ color: "var(--helper)" }}>{icon}</div>
-      <p style={{ margin: 0, maxWidth: 280, fontSize: 14, color: "var(--description)" }}>{message}</p>
+      <span className="bosun-empty__tile" aria-hidden="true">
+        {icon}
+      </span>
+      {title && <p className="bosun-empty__title">{title}</p>}
+      <p className="bosun-empty__desc">{message}</p>
       {actionLabel && onAction && (
-        <button type="button" className="btn btn--secondary btn--sm" onClick={onAction}>
+        <button
+          type="button"
+          data-testid={actionTestId}
+          className="btn btn--secondary btn--sm bosun-empty__action"
+          onClick={onAction}
+        >
           {actionLabel}
         </button>
       )}

@@ -16,6 +16,7 @@ import {
   type BosunDataSource,
   type DeviceKeyStore,
   type MachineId,
+  type PendingAttachment,
   type RecoverySyncKeyStore,
   type RuntimeLabel,
   type ThreadId,
@@ -39,7 +40,8 @@ import {
   type DesktopSettingsSection,
 } from "./components/DesktopSettingsPage.tsx";
 import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
-import { BosunMark } from "./components/Primitives.tsx";
+import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
+import { BosunMark, MobileDockNav } from "./components/Primitives.tsx";
 import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
 import { SettingsTab, type SettingsSubpage } from "./screens/SettingsTab.tsx";
 import {
@@ -150,7 +152,41 @@ function BosunShell({
 }: BosunAppProps) {
   const windowWidth = useWindowWidth();
   const isDesktop = windowWidth >= 900;
-  const { theme, setTheme } = usePreferences();
+
+  // Hide floating phone dock automatically when soft keyboard shrinks viewport while typing
+  useEffect(() => {
+    if (isDesktop || typeof window === "undefined") {
+      setMobileKeyboardOpen(false);
+      return;
+    }
+    const check = () => {
+      const vv = window.visualViewport;
+      const active = document.activeElement;
+      const editing =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable);
+      const shrunk = vv ? vv.height < window.innerHeight - 120 : false;
+      setMobileKeyboardOpen(Boolean(editing && shrunk));
+    };
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", check);
+    document.addEventListener("focusin", check);
+    document.addEventListener("focusout", check);
+    check();
+    return () => {
+      vv?.removeEventListener("resize", check);
+      document.removeEventListener("focusin", check);
+      document.removeEventListener("focusout", check);
+    };
+  }, [isDesktop]);
+  const {
+    theme,
+    setTheme,
+    notifyShowContentForAccount,
+    isThreadMuted,
+    toggleThreadMuted,
+  } = usePreferences();
 
   const initialDeepLink = useMemo<ParsedDeepLink>(() => {
     if (typeof window === "undefined") return { tab: "threads", threadId: null, itemId: null };
@@ -202,6 +238,14 @@ function BosunShell({
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
   const [creatingThread, setCreatingThread] = useState(false);
+  const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
+  const [newThreadDraft, setNewThreadDraft] = useState("");
+  const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
+  const [threadDrafts, setThreadDrafts] = useState<
+    Record<ThreadId, { text: string; attachments: PendingAttachment[] }>
+  >({});
+  const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
+  const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
   const [desktopSettings, setDesktopSettings] = useState<{
     section: DesktopSettingsSection;
@@ -224,6 +268,7 @@ function BosunShell({
   const [splitOpen, setSplitOpen] = useState(false);
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
   const [history, setHistory] = useState<ThreadId[]>([]);
   const [historyIdx, setHistoryIdx] = useState(-1);
 
@@ -318,8 +363,112 @@ function BosunShell({
     setSplitOpen(false);
     setFindOpen(false);
     setCreatingThread(false);
+    setNewThreadDraft("");
+    setNewThreadAttachments([]);
+    setThreadDrafts({});
+    setInAppBanners([]);
+    seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
   }, []);
+
+  // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
+  const activeIdentityKey = activeSource
+    ? `${activeSource.mode}:${activeSource.accountId ?? ""}:${activeSource.deviceId ?? ""}`
+    : "";
+  const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
+  useEffect(() => {
+    if (prevIdentityKeyRef.current !== activeIdentityKey) {
+      prevIdentityKeyRef.current = activeIdentityKey;
+      setNewThreadDraft("");
+      setNewThreadAttachments([]);
+      setThreadDrafts({});
+      setInAppBanners([]);
+      seenAttentionIdsRef.current = null;
+    }
+  }, [activeIdentityKey]);
+
+  // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute
+  // and `notifyShowContent` privacy setting) without spamming on initial boot or sending plaintext remotely.
+  useEffect(() => {
+    if (!activeSource || !activeIdentityKey) return;
+    const items = activeSource.attentionItems();
+    if (seenAttentionIdsRef.current === null) {
+      seenAttentionIdsRef.current = new Set(items.map(i => i.id));
+      return;
+    }
+    const seen = seenAttentionIdsRef.current;
+    const fresh: LocalNotificationBanner[] = [];
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (isThreadMuted(activeIdentityKey, item.threadId)) continue;
+      const viewingThisThread =
+        !desktopSettings &&
+        !creatingThread &&
+        tab === "threads" &&
+        activeThreadId === item.threadId;
+      if (viewingThisThread) continue;
+      fresh.push({
+        id: item.id,
+        threadId: item.threadId,
+        itemId: item.itemId,
+        title: item.threadTitle || item.title,
+        body: item.subtitle || item.title,
+        ts: item.ts,
+      });
+    }
+    const activeIds = new Set(items.map(i => i.id));
+    setInAppBanners(prev => {
+      const kept = prev.filter(
+        b => activeIds.has(b.id) && !isThreadMuted(activeIdentityKey, b.threadId),
+      );
+      if (fresh.length === 0) {
+        return kept.length === prev.length ? prev : kept;
+      }
+      const next = [...fresh, ...kept];
+      return next.slice(0, 3);
+    });
+  }, [
+    activeSource,
+    activeIdentityKey,
+    tick,
+    isThreadMuted,
+    desktopSettings,
+    creatingThread,
+    tab,
+    activeThreadId,
+  ]);
+
+  const setThreadDraftText = useCallback((threadId: ThreadId, next: string) => {
+    setThreadDrafts(prev => {
+      const cur = prev[threadId] ?? { text: "", attachments: [] };
+      if (!next && cur.attachments.length === 0) {
+        if (!(threadId in prev)) return prev;
+        const copy = { ...prev };
+        delete copy[threadId];
+        return copy;
+      }
+      return { ...prev, [threadId]: { text: next, attachments: cur.attachments } };
+    });
+  }, []);
+
+  const setThreadDraftAttachments = useCallback(
+    (threadId: ThreadId, updater: React.SetStateAction<PendingAttachment[]>) => {
+      setThreadDrafts(prev => {
+        const cur = prev[threadId] ?? { text: "", attachments: [] };
+        const nextAttachments =
+          typeof updater === "function" ? updater(cur.attachments) : updater;
+        if (!cur.text && nextAttachments.length === 0) {
+          if (!(threadId in prev)) return prev;
+          const copy = { ...prev };
+          delete copy[threadId];
+          return copy;
+        }
+        return { ...prev, [threadId]: { text: cur.text, attachments: nextAttachments } };
+      });
+    },
+    [],
+  );
 
   // Explicit Sign-Out: closes live session immediately, clears persisted session + device keys +
   // signed-out account store, and NEVER silently retains an active workspace on cleanup failure.
@@ -447,6 +596,8 @@ function BosunShell({
   // Listen to Service Worker push notification deep-link messages (`/thread/:id?item=:item`)
   useEffect(() => {
     if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const sw = navigator.serviceWorker;
+    if (!sw || typeof sw.addEventListener !== "function") return;
     const onMessage = (event: MessageEvent) => {
       const data = event.data as { type?: string; url?: string } | null;
       if (data?.type === "bosun:navigate" && typeof data.url === "string") {
@@ -459,15 +610,14 @@ function BosunShell({
         setFocusItemId(route.itemId);
       }
     };
-    navigator.serviceWorker.addEventListener("message", onMessage);
-    return () => navigator.serviceWorker.removeEventListener("message", onMessage);
+    sw.addEventListener("message", onMessage);
+    return () => sw.removeEventListener?.("message", onMessage);
   }, []);
 
-  // Desktop global shortcuts (`apps/client/src/data/shortcuts.ts`):
-  // ⌘K search, ⌘N new thread, ⌘, settings, ⌘F find in thread, ⌘⇧A next attention,
-  // ⌘B sidebar toggle, ⌘\ split pane toggle, ⌘J terminal toggle, ⌘W close split pane.
+  // Global shortcuts (`apps/client/src/data/shortcuts.ts`):
+  // ⌘K works on both desktop and mobile; remaining shortcuts apply on desktop shell.
   useEffect(() => {
-    if (!isDesktop || !activeSource) return;
+    if (!activeSource) return;
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
@@ -475,11 +625,16 @@ function BosunShell({
       if (key === "k" && !desktopSettings) {
         e.preventDefault();
         setPaletteOpen(v => !v);
-      } else if (key === "n" && !desktopSettings) {
+        return;
+      }
+      if (!isDesktop) return;
+      if (key === "n") {
         e.preventDefault();
+        setDesktopSettings(null);
         setPaletteOpen(false);
         setTab("threads");
         setCreatingThread(true);
+        setNewThreadFocusSeq(n => n + 1);
       } else if (key === ",") {
         e.preventDefault();
         setPaletteOpen(false);
@@ -640,15 +795,27 @@ function BosunShell({
     }
   };
 
-  const openMachineSettings = (machineId: string) => {
+  const openMachineSettings = (machineId?: string) => {
     if (isDesktop) {
       setPaletteOpen(false);
-      setDesktopSettings({ section: "machines", machineId });
+      setDesktopSettings(machineId ? { section: "machines", machineId } : { section: "machines" });
       return;
     }
     setTab("settings");
     setCreatingThread(false);
-    setSettingsSubpage({ kind: "machine", machineId });
+    setSettingsSubpage(machineId ? { kind: "machine", machineId } : { kind: "root" });
+  };
+
+  const openNewThread = () => {
+    setDesktopSettings(null);
+    setPaletteOpen(false);
+    setFindOpen(false);
+    setTab("threads");
+    setCreatingThread(true);
+    if (!isDesktop) {
+      setActiveThreadId(null);
+    }
+    setNewThreadFocusSeq(n => n + 1);
   };
 
   const navigateDesktop = (route: DesktopRoute) => {
@@ -657,12 +824,11 @@ function BosunShell({
       setDesktopSettings({ section: "chat" });
       return;
     }
-    setDesktopSettings(null);
     if (route === "new") {
-      setTab("threads");
-      setCreatingThread(true);
+      openNewThread();
       return;
     }
+    setDesktopSettings(null);
     setCreatingThread(false);
     setTab(route);
   };
@@ -677,13 +843,32 @@ function BosunShell({
       />
     ) : null;
 
+  const notificationBannersOverlay = (
+    <NotificationBanners
+      banners={inAppBanners}
+      showContent={notifyShowContentForAccount(activeIdentityKey)}
+      onOpen={banner => {
+        setInAppBanners(prev => prev.filter(b => b.id !== banner.id));
+        setDesktopSettings(null);
+        openThread(banner.threadId, banner.itemId);
+      }}
+      onDismiss={id => setInAppBanners(prev => prev.filter(b => b.id !== id))}
+      onMuteThread={threadId => {
+        toggleThreadMuted(activeIdentityKey, threadId);
+        setInAppBanners(prev => prev.filter(b => b.threadId !== threadId));
+      }}
+    />
+  );
+
   if (isDesktop) {
     if (desktopSettings) {
       return (
         <div className="bosun-desktop-app" data-testid="bosun-app-shell">
           <DesktopSettingsPage
             source={source}
+            accountKey={activeIdentityKey}
             initialSection={desktopSettings.section}
+            activeThreadId={activeThreadId}
             {...(desktopSettings.machineId ? { initialMachineId: desktopSettings.machineId } : {})}
             onClose={() => setDesktopSettings(null)}
             onOpenUsage={() => {
@@ -694,6 +879,7 @@ function BosunShell({
             onSwitchToSignIn={() => void handleSignOut()}
             {...(pushEnvOverride ? { pushEnvOverride } : {})}
           />
+          {notificationBannersOverlay}
           {deviceApprovalDialog}
         </div>
       );
@@ -828,10 +1014,15 @@ function BosunShell({
           <div className="bosun-desktop-workspace-row">
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
             <main className="bosun-workspace-card" data-testid="desktop-workspace-card">
-              {desktopRoute === "new" && (
+              {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId)) && (
                 <NewThreadScreen
                   source={source}
                   desktop
+                  draft={newThreadDraft}
+                  onDraftChange={setNewThreadDraft}
+                  attachments={newThreadAttachments}
+                  onAttachmentsChange={setNewThreadAttachments}
+                  focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
                   onOpenMachineSettings={openMachineSettings}
@@ -847,27 +1038,26 @@ function BosunShell({
                   showBackButton={false}
                   desktop
                   findOpen={findOpen}
+                  draft={threadDrafts[effectiveThreadId]?.text ?? ""}
+                  onDraftChange={next => setThreadDraftText(effectiveThreadId, next)}
+                  attachments={threadDrafts[effectiveThreadId]?.attachments ?? []}
+                  onAttachmentsChange={updater => setThreadDraftAttachments(effectiveThreadId, updater)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
                   onOpenThread={id => openThread(id)}
-                  onNewThread={() => navigateDesktop("new")}
+                  onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
                 />
               )}
 
-              {desktopRoute === "threads" && !effectiveThreadId && (
-                <NewThreadScreen
+              {desktopRoute === "tasks" && (
+                <TasksTab
                   source={source}
                   desktop
-                  onBack={() => {}}
-                  onCreated={id => openThread(id)}
-                  onOpenMachineSettings={openMachineSettings}
+                  onOpenThread={id => openThread(id)}
+                  onOpenMachineSettings={() => openMachineSettings()}
                 />
-              )}
-
-              {desktopRoute === "tasks" && (
-                <TasksTab source={source} desktop onOpenThread={id => openThread(id)} />
               )}
 
               {desktopRoute === "usage" && (
@@ -929,35 +1119,60 @@ function BosunShell({
           open={paletteOpen}
           source={source}
           theme={theme}
+          sidebarOpen={sidebarOpen}
+          threadOpen={desktopRoute === "threads" && Boolean(activeThreadSummary)}
+          splitOpen={splitOpen}
+          terminalOpen={terminalOpen}
+          canArchiveCurrent={Boolean(
+            desktopRoute === "threads" &&
+              activeThreadSummary &&
+              !activeThreadSummary.archived &&
+              source.setThreadArchived &&
+              (source.mode === "demo" || source.connection() === "connected"),
+          )}
           onClose={() => setPaletteOpen(false)}
-          onSelectThread={id => openThread(id)}
-          onNewThread={() => navigateDesktop("new")}
+          onSelectThread={(id, itemId) => openThread(id, itemId)}
+          onNewThread={openNewThread}
+          onNextAttention={() => {
+            const next = source.attentionItems()[0];
+            if (next) openThread(next.threadId, next.itemId);
+          }}
+          onOpenMachines={() => {
+            setPaletteOpen(false);
+            setDesktopSettings({ section: "machines" });
+          }}
+          {...(activeThreadSummary && source.setThreadArchived
+            ? {
+                onArchiveCurrent: () => void source.setThreadArchived!(activeThreadSummary.id, true),
+              }
+            : {})}
           onToggleSidebar={() => setSidebarOpen(v => !v)}
-          onToggleDetails={() => setDetailsOpen(v => !v)}
           onToggleTerminal={() => setTerminalOpen(v => !v)}
           onToggleSplit={() => setSplitOpen(v => !v)}
           onSetTheme={setTheme}
           onNavigate={navigateDesktop}
         />
+        {notificationBannersOverlay}
         {deviceApprovalDialog}
       </div>
     );
   }
 
-  // ---- MOBILE SHELL (`< 900px`): responsive 4-tab layout matching `apps/client/src/ui/mobile/` ----
+  // ---- MOBILE SHELL (`< 900px`): responsive 4-tab layout with slim floating rounded dock ----
   const navItems: readonly { id: MainTab; label: string; icon: React.ReactNode; count?: number }[] = [
-    { id: "threads", label: "对话", icon: <MessageSquare size={20} strokeWidth={1.8} />, ...(attentionCount > 0 ? { count: attentionCount } : {}) },
-    { id: "tasks", label: "任务", icon: <ListTodo size={20} strokeWidth={1.8} />, ...(activeTasksCount > 0 ? { count: activeTasksCount } : {}) },
-    { id: "usage", label: "用量", icon: <BarChart3 size={20} strokeWidth={1.8} /> },
-    { id: "settings", label: "设置", icon: <Settings size={20} strokeWidth={1.8} /> },
+    { id: "threads", label: "对话", icon: <MessageSquare size={19} strokeWidth={1.8} />, ...(attentionCount > 0 ? { count: attentionCount } : {}) },
+    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(activeTasksCount > 0 ? { count: activeTasksCount } : {}) },
+    { id: "usage", label: "用量", icon: <BarChart3 size={19} strokeWidth={1.8} /> },
+    { id: "settings", label: "设置", icon: <Settings size={19} strokeWidth={1.8} /> },
   ];
 
   const mobileInDetail =
     (tab === "threads" && (activeThreadId !== null || creatingThread)) ||
     (tab === "settings" && settingsSubpage.kind !== "root");
+  const showMobileDock = !mobileInDetail && !paletteOpen && !mobileKeyboardOpen;
 
   return (
-    <div className="app-shell" data-testid="bosun-app-shell">
+    <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
       <main className="shell-main">
         {tab === "threads" && (
           <>
@@ -967,10 +1182,8 @@ function BosunShell({
                   source={source}
                   activeThreadId={activeThreadId}
                   onSelectThread={openThread}
-                  onNewThread={() => {
-                    setCreatingThread(true);
-                    setActiveThreadId(null);
-                  }}
+                  onNewThread={openNewThread}
+                  onOpenSearch={() => setPaletteOpen(true)}
                 />
               </div>
             )}
@@ -979,6 +1192,11 @@ function BosunShell({
               <div className="shell-detail-pane">
                 <NewThreadScreen
                   source={source}
+                  draft={newThreadDraft}
+                  onDraftChange={setNewThreadDraft}
+                  attachments={newThreadAttachments}
+                  onAttachmentsChange={setNewThreadAttachments}
+                  focusRequest={newThreadFocusSeq}
                   onBack={() => setCreatingThread(false)}
                   onCreated={id => openThread(id)}
                   onOpenMachineSettings={openMachineSettings}
@@ -994,6 +1212,10 @@ function BosunShell({
                   threadId={activeThreadId}
                   focusItemId={focusItemId}
                   showBackButton
+                  draft={threadDrafts[activeThreadId]?.text ?? ""}
+                  onDraftChange={next => setThreadDraftText(activeThreadId, next)}
+                  attachments={threadDrafts[activeThreadId]?.attachments ?? []}
+                  onAttachmentsChange={updater => setThreadDraftAttachments(activeThreadId, updater)}
                   onBack={() => {
                     setActiveThreadId(null);
                     setFocusItemId(null);
@@ -1008,7 +1230,11 @@ function BosunShell({
 
         {tab === "tasks" && (
           <div className="shell-detail-pane">
-            <TasksTab source={source} onOpenThread={id => openThread(id)} />
+            <TasksTab
+              source={source}
+              onOpenThread={id => openThread(id)}
+              onOpenMachineSettings={() => openMachineSettings()}
+            />
           </div>
         )}
 
@@ -1022,7 +1248,9 @@ function BosunShell({
           <div className="shell-detail-pane">
             <SettingsTab
               source={source}
+              accountKey={activeIdentityKey}
               subpage={settingsSubpage}
+              activeThreadId={activeThreadId}
               onNavigate={setSettingsSubpage}
               onSwitchToSignIn={() => void handleSignOut()}
               {...(pushEnvOverride ? { pushEnvOverride } : {})}
@@ -1031,39 +1259,71 @@ function BosunShell({
         )}
       </main>
 
-      {!mobileInDetail && (
-        <nav className="mobile-tabbar" aria-label="底部导航" data-testid="mobile-tabbar">
-          {navItems.map(item => {
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`tab:${item.id}`}
-                aria-current={active ? "page" : undefined}
-                className={`tabbar-item${active ? " tabbar-item--active" : ""}`}
-                onClick={() => {
-                  setTab(item.id);
-                  if (item.id === "threads") {
-                    setCreatingThread(false);
-                    setActiveThreadId(null);
-                  } else if (item.id === "settings") {
-                    setSettingsSubpage({ kind: "root" });
-                  }
-                }}
-              >
-                {item.icon}
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
-                  <span>{item.label}</span>
-                  {item.count !== undefined && (
-                    <span className="tabbar-badge">{item.count}</span>
-                  )}
-                </span>
-              </button>
-            );
-          })}
-        </nav>
+      {showMobileDock && (
+        <MobileDockNav<MainTab>
+          items={navItems}
+          activeId={tab}
+          onSelect={nextTab => {
+            setTab(nextTab);
+            if (nextTab === "threads") {
+              setCreatingThread(false);
+              setActiveThreadId(null);
+            } else if (nextTab === "settings") {
+              setSettingsSubpage({ kind: "root" });
+            }
+          }}
+        />
       )}
+      <CommandPalette
+        open={paletteOpen}
+        source={source}
+        theme={theme}
+        sidebarOpen={false}
+        threadOpen={tab === "threads" && Boolean(activeThreadId) && !creatingThread}
+        splitOpen={false}
+        terminalOpen={false}
+        canArchiveCurrent={Boolean(
+          tab === "threads" &&
+            activeThreadId &&
+            !creatingThread &&
+            source.setThreadArchived &&
+            !source.thread(activeThreadId)?.summary.archived &&
+            (source.mode === "demo" || source.connection() === "connected"),
+        )}
+        isMobile
+        onClose={() => setPaletteOpen(false)}
+        onSelectThread={(id, itemId) => openThread(id, itemId)}
+        onNewThread={openNewThread}
+        onNextAttention={() => {
+          const next = source.attentionItems()[0];
+          if (next) openThread(next.threadId, next.itemId);
+        }}
+        onOpenMachines={() => {
+          setPaletteOpen(false);
+          openMachineSettings();
+        }}
+        {...(activeThreadId && source.setThreadArchived
+          ? {
+              onArchiveCurrent: () => void source.setThreadArchived!(activeThreadId, true),
+            }
+          : {})}
+        onSetTheme={setTheme}
+        onNavigate={route => {
+          setPaletteOpen(false);
+          if (route === "new") {
+            openNewThread();
+            return;
+          }
+          setCreatingThread(false);
+          if (route === "settings") {
+            setSettingsSubpage({ kind: "root" });
+          } else {
+            setActiveThreadId(null);
+          }
+          setTab(route);
+        }}
+      />
+      {notificationBannersOverlay}
       {deviceApprovalDialog}
     </div>
   );

@@ -78,33 +78,21 @@ export function DesktopSegGroup<T extends string>({
   onChange: (next: T) => void;
   role?: "radiogroup" | "tablist";
 }) {
-  const itemRole = role === "tablist" ? "tab" : "radio";
   return (
-    <div
+    <SegmentedControl<T>
       role={role}
-      aria-label={label}
-      data-testid={testId}
-      className="bosun-usage-seggroup"
-    >
-      {options.map(opt => {
-        const active = opt.id === value;
-        return (
-          <button
-            key={opt.id}
-            type="button"
-            role={itemRole}
-            aria-checked={itemRole === "radio" ? active : undefined}
-            aria-selected={itemRole === "tab" ? active : undefined}
-            disabled={opt.disabled}
-            data-testid={opt.testId ?? (testId ? `${testId}:${opt.id}` : undefined)}
-            className={`bosun-usage-seg tabular${active ? " bosun-usage-seg--active" : ""}`}
-            onClick={() => onChange(opt.id)}
-          >
-            {opt.label}
-          </button>
-        );
-      })}
-    </div>
+      size="sm"
+      label={label}
+      {...(testId ? { testId } : {})}
+      value={value}
+      onChange={onChange}
+      items={options.map(opt => ({
+        id: opt.id,
+        label: opt.label,
+        ...(opt.disabled !== undefined ? { disabled: opt.disabled } : {}),
+        ...(opt.testId ? { testId: opt.testId } : {}),
+      }))}
+    />
   );
 }
 

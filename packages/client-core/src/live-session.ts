@@ -96,6 +96,8 @@ export interface WebLiveSessionOptions {
   initialDeviceEntries?: readonly unknown[];
   /** Timeout waiting for real daemon `command_result` acknowledgment (ms). Defaults to 15000. */
   commandAckTimeoutMs?: number;
+  /** Timeout waiting for relay `push_registered` acknowledgment (ms). Defaults to 5000. */
+  pushAckTimeoutMs?: number;
   /** When true, restore fails if persisted device keys are absent instead of generating new ones. */
   requireExistingKeys?: boolean;
 }
@@ -584,6 +586,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly authWaiters: { resolve: () => void; reject: (err: Error) => void }[] = [];
   private blobs: ThreadBlobTransfers;
   private readonly commandAckTimeoutMs: number;
+  private readonly pushAckTimeoutMs: number;
   private readonly pendingCommands = new Map<
     string,
     {
@@ -594,7 +597,15 @@ export class WebLiveSession implements BosunDataSource {
   >();
   private pushWebSupported = false;
   private pushVapidPublicKey: string | undefined;
-  private pendingPushAck: ((ok: boolean) => void) | null = null;
+  private registeredWebPush: WebPushRegistrationPayload | null = null;
+  /** Set when a `push_register_web` times out on the current socket without ACK; cleared only on a fresh `welcome`. */
+  private pushWireTainted = false;
+  private pendingPushAck: {
+    resolve: (ok: boolean) => void;
+    timer: ReturnType<typeof setTimeout>;
+    payload: WebPushRegistrationPayload | null;
+    socket: WebSocket;
+  } | null = null;
 
   constructor(options: WebLiveSessionOptions) {
     const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
@@ -607,6 +618,7 @@ export class WebLiveSession implements BosunDataSource {
     this.fetchImpl = options.fetchImpl;
     this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
+    this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
     this.requireExistingKeys = options.requireExistingKeys ?? false;
     this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
     this.blobs = new ThreadBlobTransfers(
@@ -666,8 +678,20 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  private settlePendingPush(ok: boolean): void {
+    const pending = this.pendingPushAck;
+    if (!pending) return;
+    this.pendingPushAck = null;
+    clearTimeout(pending.timer);
+    if (ok) {
+      this.registeredWebPush = pending.payload;
+    }
+    pending.resolve(ok);
+  }
+
   private failAuth(code: string, message: string): void {
     if (this.authRejectedError) return;
+    this.settlePendingPush(false);
     const err = new ProtocolError(code, message);
     this.authRejectedError = err;
     this.closed = true;
@@ -693,6 +717,7 @@ export class WebLiveSession implements BosunDataSource {
 
   close(): void {
     this.closed = true;
+    this.settlePendingPush(false);
     for (const [id, waiter] of this.pendingCommands.entries()) {
       clearTimeout(waiter.timer);
       void this.localStore.acknowledge(id);
@@ -1104,14 +1129,18 @@ export class WebLiveSession implements BosunDataSource {
     this.socket = ws;
 
     ws.onopen = () => {
-      if (!this.device) return;
+      if (this.socket !== ws || !this.device) return;
       this.sendWire({ v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device });
     };
     ws.onmessage = event => {
-      void this.handleMessage(String(event.data));
+      if (this.socket !== ws) return;
+      void this.handleMessage(String(event.data), ws);
     };
     ws.onclose = event => {
-      if (this.socket === ws) this.socket = null;
+      if (this.socket !== ws) return;
+      this.socket = null;
+      this.pushWireTainted = false;
+      this.settlePendingPush(false);
       this.onlineDevices.clear();
       this.hasPresenceRoster = false;
       this.blobs.disconnect();
@@ -1193,7 +1222,8 @@ export class WebLiveSession implements BosunDataSource {
     return true;
   }
 
-  private async handleMessage(rawText: string): Promise<void> {
+  private async handleMessage(rawText: string, fromSocket?: WebSocket): Promise<void> {
+    if (fromSocket && this.socket !== fromSocket) return;
     let msg: Record<string, unknown>;
     try {
       msg = JSON.parse(rawText) as Record<string, unknown>;
@@ -1211,6 +1241,9 @@ export class WebLiveSession implements BosunDataSource {
 
     if (type === "error") {
       const code = typeof msg.code === "string" ? msg.code : "error";
+      if (this.pendingPushAck) {
+        this.settlePendingPush(false);
+      }
       const fatalAuthCodes = new Set([
         "unauthorized",
         "revoked",
@@ -1232,6 +1265,7 @@ export class WebLiveSession implements BosunDataSource {
 
     if (type === "welcome") {
       this.reconnectAttempt = 0;
+      this.pushWireTainted = false;
       this.devsSynced = false;
       this.metaResumeSupported = msg.metaResume === true;
       this.followedThreads.clear();
@@ -1305,8 +1339,9 @@ export class WebLiveSession implements BosunDataSource {
     }
 
     if (type === "push_registered") {
-      this.pendingPushAck?.(true);
-      this.pendingPushAck = null;
+      if (this.pendingPushAck && (!fromSocket || this.pendingPushAck.socket === fromSocket)) {
+        this.settlePendingPush(true);
+      }
       return;
     }
 
@@ -2814,19 +2849,77 @@ export class WebLiveSession implements BosunDataSource {
     };
   }
 
+  getRegisteredWebPush(): WebPushRegistrationPayload | null {
+    return this.registeredWebPush;
+  }
+
+  isWebPushSessionStale(): boolean {
+    return this.pushWireTainted;
+  }
+
+  /** Establishes a fresh relay connection when a prior push ACK timed out on the old socket. */
+  async reconnectForWebPush(): Promise<boolean> {
+    if (this.closed || !this.device) return false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const prev = this.socket;
+    this.socket = null;
+    this.pushWireTainted = false;
+    this.settlePendingPush(false);
+    if (prev) {
+      try {
+        prev.close(1000, "push_retry_refresh");
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.reconnectAttempt = 0;
+    this.connect();
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => {
+        unsub();
+        resolve(false);
+      }, this.pushAckTimeoutMs);
+      const unsub = this.subscribe(ev => {
+        if (ev.type === "connection" && ev.state === "connected" && !this.pushWireTainted) {
+          clearTimeout(timer);
+          unsub();
+          resolve(true);
+        } else if (ev.type === "auth_error") {
+          clearTimeout(timer);
+          unsub();
+          resolve(false);
+        }
+      });
+    });
+  }
+
   async registerWebPush(subscription: WebPushRegistrationPayload | null): Promise<boolean> {
+    if (this.closed || this.state !== "connected" || this.pushWireTainted || !this.socket) return false;
+    if (subscription !== null && this.authenticatedOnce && !this.pushWebSupported) {
+      return false;
+    }
+    const targetSocket = this.socket;
+    this.settlePendingPush(false);
     const sent = this.sendWire(buildWebPushRegisterMessage(subscription));
     if (!sent) return false;
     return new Promise<boolean>(resolve => {
       const timer = setTimeout(() => {
-        if (this.pendingPushAck) {
-          this.pendingPushAck = null;
-          resolve(true);
+        // Because `push_register_web` / `push_registered` lacks a wire correlation ID, taint this
+        // socket until a fresh WebSocket session connects so a late ACK from this timed-out request
+        // can NEVER falsely settle a later registration attempt.
+        if (this.socket === targetSocket) {
+          this.pushWireTainted = true;
         }
-      }, 3_000);
-      this.pendingPushAck = ok => {
-        clearTimeout(timer);
-        resolve(ok);
+        this.settlePendingPush(false);
+      }, this.pushAckTimeoutMs);
+      this.pendingPushAck = {
+        resolve,
+        timer,
+        payload: subscription,
+        socket: targetSocket,
       };
     });
   }

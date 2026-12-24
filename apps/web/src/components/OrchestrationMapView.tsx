@@ -665,16 +665,21 @@ export function OrchestrationMapView({
   view,
   onViewChange,
   canOrchestrate,
+  orchestrateDisabledReason,
   onOrchestrate,
   onOpenThread,
+  onOpenMachineSettings,
 }: {
   source: BosunDataSource;
   view: TaskBoardViewMode;
   onViewChange: (next: TaskBoardViewMode) => void;
   canOrchestrate: boolean;
+  orchestrateDisabledReason?: string;
   onOrchestrate: () => void;
   onOpenThread: (threadId: ThreadId) => void;
+  onOpenMachineSettings?: () => void;
 }) {
+  const machines = source.machines();
   const threads = source.threads();
   const subtasks = source.subtasks();
   const offline = source.connection() !== "connected";
@@ -787,6 +792,7 @@ export function OrchestrationMapView({
             className="btn btn--primary btn--sm"
             style={{ minHeight: 32, padding: "0 12px" }}
             disabled={!canOrchestrate}
+            title={orchestrateDisabledReason}
             onClick={onOrchestrate}
           >
             <Plus size={14} strokeWidth={2} />
@@ -851,7 +857,24 @@ export function OrchestrationMapView({
       {/* Body: Left-to-right Graph + Right 320px Details Pane */}
       {!graph ? (
         <div data-testid="task-map-empty" className="bosun-task-empty">
-          还没有跨机器任务。派发后会显示在这里。
+          <div>
+            {machines.length === 0
+              ? "还没有已连接的机器，连接机器后即可发起跨机器任务编排。"
+              : !offline && !canOrchestrate
+                ? "当前没有在线且已登记项目的机器，暂无法发起编排。"
+                : "还没有跨机器任务。派发后会显示在这里。"}
+          </div>
+          {!canOrchestrate && !offline && onOpenMachineSettings && (
+            <button
+              type="button"
+              data-testid="tasks-connect-machine-btn"
+              className="btn btn--secondary btn--sm"
+              style={{ marginTop: 12, minHeight: 32, padding: "0 14px" }}
+              onClick={onOpenMachineSettings}
+            >
+              {machines.length === 0 ? "连接机器" : "查看机器设置"}
+            </button>
+          )}
         </div>
       ) : (
         <div className={`bosun-task-map-split${narrow ? " bosun-task-map-split--narrow" : ""}`}>

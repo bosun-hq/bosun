@@ -6,6 +6,7 @@ import {
   Laptop,
   LogOut,
   Palette,
+  RefreshCw,
   Server,
   Share,
   ShieldCheck,
@@ -14,19 +15,19 @@ import {
 import {
   detectWebPushEnvironment,
   runtimeMeta,
-  urlBase64ToUint8Array,
   visibleMachineRuntimes,
-  WebAccountClient,
   type BosunDataSource,
   type Machine,
   type SendKeyPreference,
   type ThemePreference,
+  type ThreadId,
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
 import { RuntimeDot, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { usePreferences } from "../state/preferences.tsx";
+import { useWebPush } from "../state/useWebPush.ts";
 
 export type SettingsSubpage =
   | { kind: "root" }
@@ -228,13 +229,17 @@ export function MachineScreen({
 
 export function SettingsTab({
   source,
+  accountKey,
   subpage,
+  activeThreadId = null,
   onNavigate,
   onSwitchToSignIn,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
+  accountKey: string;
   subpage: SettingsSubpage;
+  activeThreadId?: ThreadId | null;
   onNavigate: (next: SettingsSubpage) => void;
   onSwitchToSignIn: () => void;
   pushEnvOverride?: ReturnType<typeof detectWebPushEnvironment>;
@@ -248,17 +253,27 @@ export function SettingsTab({
     setSendKey,
     relayUrl,
     setRelayUrl,
+    notifyShowContentForAccount,
+    setNotifyShowContentForAccount,
+    mutedThreadsForAccount,
+    isThreadMuted,
+    toggleThreadMuted,
   } = usePreferences();
+  const notifyShowContent = notifyShowContentForAccount(accountKey);
 
-  const [pushEnabled, setPushEnabled] = useState(false);
-  const [pushStatus, setPushStatus] = useState<string | null>(null);
   const [relayDraft, setRelayDraft] = useState(relayUrl);
 
   const machines = source.machines();
+  const threads = source.threads();
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
-  const pushEnv = useMemo(() => pushEnvOverride ?? detectWebPushEnvironment(), [pushEnvOverride]);
+  const push = useWebPush(source, relayUrl, pushEnvOverride);
+  const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
+  const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
+    id,
+    title: threads.find(t => t.id === id)?.title ?? id,
+  }));
 
   if (subpage.kind === "machine") {
     const machine = machines.find(m => m.id === subpage.machineId);
@@ -420,69 +435,31 @@ export function SettingsTab({
   }
 
   if (subpage.kind === "notifications") {
-    const handleTogglePush = async () => {
-      if (pushEnabled) {
-        await source.registerWebPush?.(null);
-        setPushEnabled(false);
-        setPushStatus("已关闭 Web Push 审批推送。");
-        return;
-      }
-
-      if (source.mode === "demo") {
-        await source.registerWebPush?.({
-          endpoint: "https://push.demo.bosun.sh/sub/demo",
-          p256dh: "demo_p256dh",
-          auth: "demo_auth",
-        });
-        setPushEnabled(true);
-        setPushStatus("已开启审批通知提醒。");
-        return;
-      }
-
-      try {
-        if (!pushEnv.supported) {
-          setPushStatus("当前浏览器环境不支持 Web Push。");
-          return;
-        }
-        const permission = await Notification.requestPermission();
-        if (permission !== "granted") {
-          setPushStatus("通知权限未授予，请在系统设置中开启通知权限。");
-          return;
-        }
-        const reg = await navigator.serviceWorker.ready;
-        const client = new WebAccountClient({ relayUrl });
-        const vapidKey = await client.fetchVapidPublicKey();
-        const sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: urlBase64ToUint8Array(vapidKey),
-        });
-        const json = sub.toJSON();
-        if (json.endpoint && json.keys?.p256dh && json.keys?.auth) {
-          await source.registerWebPush?.({
-            endpoint: json.endpoint,
-            p256dh: json.keys.p256dh,
-            auth: json.keys.auth,
-          });
-          setPushEnabled(true);
-          setPushStatus("已开启审批通知提醒（不含对话明文）。");
-        }
-      } catch (err) {
-        setPushStatus(err instanceof Error ? err.message : "订阅 Web Push 失败。");
-      }
-    };
-
     return (
       <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid="settings-notifications-page">
-        <header className="top-header" style={{ paddingLeft: 6 }}>
-          <button type="button" className="btn--icon" aria-label="返回设置" onClick={() => onNavigate({ kind: "root" })}>
-            <ArrowLeft size={20} strokeWidth={1.8} />
+        <header className="top-header" style={{ paddingLeft: 6, justifyContent: "space-between" }}>
+          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <button type="button" className="btn--icon" aria-label="返回设置" onClick={() => onNavigate({ kind: "root" })}>
+              <ArrowLeft size={20} strokeWidth={1.8} />
+            </button>
+            <h1 className="top-header__title">通知与推送</h1>
+          </div>
+          <button
+            type="button"
+            data-testid="web-push-refresh"
+            className="btn btn--ghost btn--sm"
+            style={{ minHeight: 30, padding: "0 10px", fontSize: 12 }}
+            disabled={push.checking || push.pending}
+            onClick={() => void push.refresh()}
+          >
+            <RefreshCw size={12} strokeWidth={1.8} />
+            <span>{push.checking ? "检查中…" : "刷新"}</span>
           </button>
-          <h1 className="top-header__title">通知与推送</h1>
         </header>
 
         <div className="scroll-body" style={{ padding: "16px 16px 32px" }}>
           <div style={{ maxWidth: 680, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
-            {pushEnv.needsIosHomeScreenInstall && (
+            {push.env.needsIosHomeScreenInstall && (
               <div
                 data-testid="ios-pwa-guide"
                 style={{
@@ -505,40 +482,165 @@ export function SettingsTab({
 
             <div className="settings-group">
               <div className="settings-row">
-                <div>
-                  <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--title)" }}>Web Push 审批推送</div>
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--title)" }}>审批通知推送</div>
                   <div style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
-                    仅发送固定泛型提醒，推送服务器无法读取任何对话或命令明文
+                    {!push.transportSupported
+                      ? "当前客户端暂不支持开启网页推送"
+                      : !push.serverSupported
+                        ? "当前服务暂未开启推送通知"
+                        : !push.online
+                          ? "连接已断开，恢复连接后可修改"
+                          : "仅发送固定提醒，不传输任何对话或命令内容"}
                   </div>
                 </div>
                 <button
                   type="button"
                   role="switch"
-                  aria-checked={pushEnabled}
+                  aria-checked={push.enabled}
+                  aria-label="审批通知推送"
                   data-testid="web-push-toggle"
-                  className={pushEnabled ? "btn btn--primary btn--sm" : "btn btn--secondary btn--sm"}
-                  onClick={() => void handleTogglePush()}
+                  disabled={
+                    push.pending ||
+                    !push.transportSupported ||
+                    !push.serverSupported ||
+                    (!push.online && !push.enabled) ||
+                    (source.mode !== "demo" && (!push.env.supported || push.env.permission === "denied"))
+                  }
+                  className={`bosun-toggle${push.enabled ? " bosun-toggle--on" : ""}`}
+                  onClick={() => void push.toggle()}
                 >
-                  {pushEnabled ? "已开启" : "开启"}
+                  <span className="bosun-toggle__thumb" />
                 </button>
               </div>
               <div className="settings-row">
-                <span style={{ color: "var(--title)" }}>浏览器通知权限</span>
-                <span style={{ color: "var(--description)", fontSize: 13 }}>
-                  {pushEnv.permission === "granted"
-                    ? "已允许"
-                    : pushEnv.permission === "denied"
-                      ? "已拒绝"
-                      : pushEnv.permission === "default"
-                        ? "未询问"
-                        : "当前环境不支持"}
-                </span>
+                <span style={{ color: "var(--title)" }}>通知权限</span>
+                <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                  {push.env.permission === "default" && push.env.supported && push.transportSupported && source.mode !== "demo" && (
+                    <button
+                      type="button"
+                      data-testid="notify-permission-btn"
+                      className="btn btn--secondary btn--sm"
+                      style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
+                      disabled={push.pending}
+                      onClick={() => void push.requestPermission()}
+                    >
+                      允许
+                    </button>
+                  )}
+                  <span data-testid="web-push-permission" style={{ color: "var(--description)", fontSize: 13 }}>
+                    {push.env.permission === "granted"
+                      ? "已允许"
+                      : push.env.permission === "denied"
+                        ? "已拒绝"
+                        : push.env.permission === "default"
+                          ? "未询问"
+                          : "当前环境不支持"}
+                  </span>
+                </div>
+              </div>
+              <div className="settings-row">
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--title)" }}>窗口内提醒显示内容</div>
+                  <div style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
+                    仅影响窗口内提醒；推送通知始终不含对话内容
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={notifyShowContent}
+                  aria-label="窗口内提醒显示内容"
+                  data-testid="notify-content-toggle"
+                  className={`bosun-toggle${notifyShowContent ? " bosun-toggle--on" : ""}`}
+                  onClick={() => setNotifyShowContentForAccount(accountKey, !notifyShowContent)}
+                >
+                  <span className="bosun-toggle__thumb" />
+                </button>
               </div>
             </div>
 
-            {pushStatus && (
-              <div style={{ fontSize: 13, color: "var(--subtitle)", padding: "0 4px" }}>{pushStatus}</div>
+            {(push.errorMessage || push.statusMessage) && (
+              <div
+                data-testid={push.errorMessage ? "web-push-error" : "web-push-status"}
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 10,
+                  padding: "10px 12px",
+                  borderRadius: 10,
+                  fontSize: 12.5,
+                  background: push.errorMessage ? "var(--danger-bg)" : "var(--fill-weak)",
+                  border: `1px solid ${push.errorMessage ? "var(--danger-border)" : "var(--hairline)"}`,
+                  color: push.errorMessage ? "var(--danger)" : "var(--subtitle)",
+                }}
+              >
+                <span>{push.errorMessage ?? push.statusMessage}</span>
+                {push.failedAction && (
+                  <button
+                    type="button"
+                    data-testid="web-push-retry"
+                    className="btn btn--secondary btn--sm"
+                    style={{ minHeight: 28, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+                    disabled={push.pending}
+                    onClick={() => void push.retry()}
+                  >
+                    重试
+                  </button>
+                )}
+              </div>
             )}
+
+            {(activeThreadForMute || mutedThreadEntries.length > 0) && (
+              <section>
+                <div className="section-label"><span>静音</span></div>
+                <div className="settings-group">
+                  {activeThreadForMute && (
+                    <div className="settings-row">
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 14.5, fontWeight: 500, color: "var(--title)" }}>静音当前对话</div>
+                        <div className="truncate" style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
+                          {activeThreadForMute.title}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        role="switch"
+                        aria-checked={isThreadMuted(accountKey, activeThreadForMute.id)}
+                        aria-label={`静音「${activeThreadForMute.title}」`}
+                        data-testid="notify-mute-current"
+                        className={`bosun-toggle${isThreadMuted(accountKey, activeThreadForMute.id) ? " bosun-toggle--on" : ""}`}
+                        onClick={() => toggleThreadMuted(accountKey, activeThreadForMute.id)}
+                      >
+                        <span className="bosun-toggle__thumb" />
+                      </button>
+                    </div>
+                  )}
+                  {mutedThreadEntries.map(entry => (
+                    <div key={entry.id} className="settings-row">
+                      <span className="truncate" style={{ fontSize: 14, color: "var(--title)" }}>{entry.title}</span>
+                      <button
+                        type="button"
+                        data-testid={`unmute:${entry.id}`}
+                        className="btn btn--secondary btn--sm"
+                        style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5, flexShrink: 0 }}
+                        onClick={() => toggleThreadMuted(accountKey, entry.id)}
+                      >
+                        取消静音
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </section>
+            )}
+
+            <p
+              data-testid="notify-lockscreen-note"
+              style={{ margin: 0, fontSize: 12.5, lineHeight: 1.55, color: "var(--description)", padding: "0 4px" }}
+            >
+              锁屏预览与勿扰模式由系统通知设置管理，应用内不提供系统锁屏开关。
+            </p>
           </div>
         </div>
       </div>
@@ -663,46 +765,58 @@ export function SettingsTab({
               <span className="tabular">{machines.length}</span>
             </div>
             <div className="settings-group">
-              {machines.map(machine => {
-                const readyCount = visibleMachineRuntimes(machine).length;
-                return (
-                  <button
-                    key={machine.id}
-                    type="button"
-                    className="settings-row"
-                    data-testid={`settings-machine:${machine.id}`}
-                    onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}
-                  >
-                    <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
-                      <div
-                        style={{
-                          width: 34,
-                          height: 34,
-                          borderRadius: 10,
-                          background: machine.online ? "var(--fill)" : "var(--fill-weak)",
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "center",
-                          color: "var(--body)",
-                          flexShrink: 0,
-                        }}
-                      >
-                        {machine.os === "macOS" ? <Laptop size={17} strokeWidth={1.8} /> : <Server size={17} strokeWidth={1.8} />}
-                      </div>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 15, fontWeight: 600, color: "var(--title)" }}>{machine.name}</div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}>
-                          <StatusDot tone={machine.online ? "success" : "neutral"} />
-                          <span>{machine.online ? "在线" : "离线"}</span>
-                          <span>·</span>
-                          <span className="tabular">{readyCount} 个可用运行时</span>
+              {machines.length === 0 ? (
+                <div
+                  data-testid="settings-machines-empty-guide"
+                  style={{ padding: "12px 14px", display: "flex", flexDirection: "column", gap: 4 }}
+                >
+                  <div style={{ fontSize: 14, fontWeight: 500, color: "var(--title)" }}>还没有连接机器</div>
+                  <div style={{ fontSize: 12.5, lineHeight: 1.55, color: "var(--description)" }}>
+                    已登录的客户端不会自动成为执行任务的机器。请在目标机器上安装守护进程与 CLI，运行 <code className="mono">bosun join</code> 并批准配对；配对后可用 <code className="mono">bosun status</code> 查看状态与运行时。
+                  </div>
+                </div>
+              ) : (
+                machines.map(machine => {
+                  const readyCount = visibleMachineRuntimes(machine).length;
+                  return (
+                    <button
+                      key={machine.id}
+                      type="button"
+                      className="settings-row"
+                      data-testid={`settings-machine:${machine.id}`}
+                      onClick={() => onNavigate({ kind: "machine", machineId: machine.id })}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 10, minWidth: 0 }}>
+                        <div
+                          style={{
+                            width: 34,
+                            height: 34,
+                            borderRadius: 10,
+                            background: machine.online ? "var(--fill)" : "var(--fill-weak)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            color: "var(--body)",
+                            flexShrink: 0,
+                          }}
+                        >
+                          {machine.os === "macOS" ? <Laptop size={17} strokeWidth={1.8} /> : <Server size={17} strokeWidth={1.8} />}
+                        </div>
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontSize: 15, fontWeight: 600, color: "var(--title)" }}>{machine.name}</div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--description)" }}>
+                            <StatusDot tone={machine.online ? "success" : "neutral"} />
+                            <span>{machine.online ? "在线" : "离线"}</span>
+                            <span>·</span>
+                            <span className="tabular">{readyCount} 个可用运行时</span>
+                          </div>
                         </div>
                       </div>
-                    </div>
-                    <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
-                  </button>
-                );
-              })}
+                      <ChevronRight size={16} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
+                    </button>
+                  );
+                })
+              )}
             </div>
           </section>
 
@@ -721,7 +835,7 @@ export function SettingsTab({
                   <span>通知与推送</span>
                 </span>
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--description)", fontSize: 13 }}>
-                  <span>{pushEnabled ? "已开启" : "未开启"}</span>
+                  <span>{push.pending ? "处理中…" : push.enabled ? "已开启" : "未开启"}</span>
                   <ChevronRight size={16} strokeWidth={1.8} />
                 </span>
               </button>

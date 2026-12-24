@@ -9,7 +9,7 @@ import {
   Monitor,
   Palette,
   PanelLeft,
-  Search,
+  RefreshCw,
   Share,
   Shield,
   ShieldCheck,
@@ -20,19 +20,20 @@ import {
   detectWebPushEnvironment,
   PERMISSION_MODE_META,
   runtimeMeta,
-  urlBase64ToUint8Array,
   visibleMachineRuntimes,
-  WebAccountClient,
   type BosunDataSource,
   type Machine,
   type SendKeyPreference,
   type ThemePreference,
+  type ThreadId,
   type UsageChartStyle,
   type WorkspaceCleanupAfter,
 } from "@bosun/client-core";
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { usePreferences, type DuringRunPreference } from "../state/preferences.tsx";
+import { useWebPush } from "../state/useWebPush.ts";
 import { isMacDesktopBridge, handleWindowDragDoubleClick, handleWindowDragMouseDown } from "./DesktopChrome.tsx";
+import { ChoiceSelect, SearchInput } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
@@ -174,6 +175,35 @@ function SettingRow({
   );
 }
 
+function SettingToggle({
+  testId,
+  label,
+  checked,
+  disabled = false,
+  onToggle,
+}: {
+  testId: string;
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onToggle: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      data-testid={testId}
+      disabled={disabled}
+      className={`bosun-toggle${checked ? " bosun-toggle--on" : ""}`}
+      onClick={onToggle}
+    >
+      <span className="bosun-toggle__thumb" />
+    </button>
+  );
+}
+
 /** Exact port of `apps/client/src/ui/settings/AppearancePage.tsx` 3-card visual theme picker. */
 function ThemePreviewCards({
   value,
@@ -243,16 +273,20 @@ function ThemePreviewCards({
  */
 export function DesktopSettingsPage({
   source,
+  accountKey,
   initialSection = "chat",
   initialMachineId,
+  activeThreadId = null,
   onClose,
   onOpenUsage,
   onSwitchToSignIn,
   pushEnvOverride,
 }: {
   source: BosunDataSource;
+  accountKey: string;
   initialSection?: DesktopSettingsSection;
   initialMachineId?: string;
+  activeThreadId?: ThreadId | null;
   onClose: () => void;
   onOpenUsage: () => void;
   onSwitchToSignIn: () => void;
@@ -269,13 +303,20 @@ export function DesktopSettingsPage({
     setDuringRun,
     relayUrl,
     setRelayUrl,
+    notifyShowContentForAccount,
+    setNotifyShowContentForAccount,
+    mutedThreadsForAccount,
+    isThreadMuted,
+    toggleThreadMuted,
   } = usePreferences();
+  const notifyShowContent = notifyShowContentForAccount(accountKey);
 
   const machines = source.machines();
+  const threads = source.threads();
   const devices = source.devices();
   const activeDevices = devices.filter(d => d.revokedAt === undefined);
   const removedDevices = devices.filter(d => d.revokedAt !== undefined);
-  const pushEnv = useMemo(() => pushEnvOverride ?? detectWebPushEnvironment(), [pushEnvOverride]);
+  const push = useWebPush(source, relayUrl, pushEnvOverride);
   const macInset = isMacDesktopBridge();
 
   const [section, setSection] = useState<DesktopSettingsSection>(initialSection);
@@ -286,8 +327,6 @@ export function DesktopSettingsPage({
   const [search, setSearch] = useState("");
   const [relayDraft, setRelayDraft] = useState(relayUrl);
   const [relaySavedNote, setRelaySavedNote] = useState(false);
-  const [pushEnabled, setPushEnabled] = useState(false);
-  const [pushStatus, setPushStatus] = useState<string | null>(null);
   const [cleanupBusyId, setCleanupBusyId] = useState<string | null>(null);
   const [cleanupError, setCleanupError] = useState<string | null>(null);
   const [windowWidth, setWindowWidth] = useState<number>(() =>
@@ -319,6 +358,7 @@ export function DesktopSettingsPage({
   // Escape closes Settings; ⌘F focuses the settings search input (matching `SettingsPage.tsx:97-100`).
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         onClose();
@@ -370,56 +410,11 @@ export function DesktopSettingsPage({
     }
   };
 
-  const handleTogglePush = async () => {
-    if (pushEnabled) {
-      await source.registerWebPush?.(null);
-      setPushEnabled(false);
-      setPushStatus("已关闭 Web Push 审批推送。");
-      return;
-    }
-
-    if (source.mode === "demo") {
-      await source.registerWebPush?.({
-        endpoint: "https://push.demo.bosun.sh/sub/demo",
-        p256dh: "demo_p256dh",
-        auth: "demo_auth",
-      });
-      setPushEnabled(true);
-      setPushStatus("已开启审批通知提醒。");
-      return;
-    }
-
-    try {
-      if (!pushEnv.supported) {
-        setPushStatus("当前浏览器环境不支持 Web Push。");
-        return;
-      }
-      const permission = await Notification.requestPermission();
-      if (permission !== "granted") {
-        setPushStatus("通知权限未授予，请在系统设置中开启通知权限。");
-        return;
-      }
-      const reg = await navigator.serviceWorker.ready;
-      const client = new WebAccountClient({ relayUrl });
-      const vapidKey = await client.fetchVapidPublicKey();
-      const sub = await reg.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey: urlBase64ToUint8Array(vapidKey),
-      });
-      const json = sub.toJSON();
-      if (json.endpoint && json.keys?.p256dh && json.keys?.auth) {
-        await source.registerWebPush?.({
-          endpoint: json.endpoint,
-          p256dh: json.keys.p256dh,
-          auth: json.keys.auth,
-        });
-        setPushEnabled(true);
-        setPushStatus("已开启审批通知提醒（不含对话明文）。");
-      }
-    } catch (err) {
-      setPushStatus(err instanceof Error ? err.message : "订阅 Web Push 失败。");
-    }
-  };
+  const activeThreadForMute = activeThreadId ? threads.find(t => t.id === activeThreadId) ?? null : null;
+  const mutedThreadEntries = mutedThreadsForAccount(accountKey).map(id => ({
+    id,
+    title: threads.find(t => t.id === id)?.title ?? id,
+  }));
 
   const shortcutRows = useMemo(
     () => [
@@ -478,22 +473,23 @@ export function DesktopSettingsPage({
             </button>
           </div>
 
-          <div className="bosun-settings-search-wrap">
-            <Search size={15} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-            <input
-              ref={searchInputRef}
-              type="search"
-              data-testid="settings-search"
-              aria-label="搜索设置"
-              placeholder="搜索设置"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-              className="bosun-settings-search-input"
-            />
-            <span className="mono" style={{ fontSize: 11, color: "var(--helper)", flexShrink: 0 }}>
-              ⌘F
-            </span>
-          </div>
+          <SearchInput
+            ref={searchInputRef}
+            variant="pill"
+            className="bosun-settings-search-wrap"
+            testId="settings-search"
+            clearTestId="settings-search-clear"
+            clearLabel="清空设置搜索"
+            ariaLabel="搜索设置"
+            placeholder="搜索设置"
+            value={search}
+            onChange={setSearch}
+            trailing={
+              <span className="mono" style={{ fontSize: 11, color: "var(--helper)", flexShrink: 0 }}>
+                ⌘F
+              </span>
+            }
+          />
 
           <div className="bosun-settings-nav__scroll">
             {nothingListed && (
@@ -651,33 +647,23 @@ export function DesktopSettingsPage({
         {/* Compact width fallback selector (`SettingsPage.tsx:276-290`) */}
         {compact && (
           <div className="bosun-settings-compact-bar">
-            <select
-              aria-label="设置页面"
-              data-testid="settings-section-select"
-              className="bosun-settings-select"
+            <ChoiceSelect<DesktopSettingsPageId>
+              ariaLabel="设置页面"
+              testId="settings-section-select"
+              align="start"
               value={currentPage}
-              onChange={e => setSection(e.target.value as DesktopSettingsPageId)}
-            >
-              {NAVIGATION.map(item => (
-                <option key={item.id} value={item.id}>
-                  {item.label}
-                </option>
-              ))}
-            </select>
+              options={NAVIGATION.map(item => ({ value: item.id, label: item.label }))}
+              onChange={val => setSection(val)}
+            />
             {currentPage === "machines" && machines.length > 0 && (
-              <select
-                aria-label="机器"
-                data-testid="settings-machine-select"
-                className="bosun-settings-select"
+              <ChoiceSelect
+                ariaLabel="机器"
+                testId="settings-machine-select"
+                align="start"
                 value={activeMachine?.id ?? ""}
-                onChange={e => setSelectedMachineId(e.target.value)}
-              >
-                {machines.map(m => (
-                  <option key={m.id} value={m.id}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
+                options={machines.map(m => ({ value: m.id, label: m.name }))}
+                onChange={setSelectedMachineId}
+              />
             )}
           </div>
         )}
@@ -944,7 +930,19 @@ export function DesktopSettingsPage({
             {currentPage === "machines" && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
                 {!activeMachine ? (
-                  <div style={{ fontSize: 13.5, color: "var(--description)" }}>还没有连接机器。</div>
+                  <SettingSection title="连接机器">
+                    <div
+                      data-testid="settings-machines-empty-guide"
+                      style={{ display: "flex", flexDirection: "column", gap: 6, padding: "4px 0" }}
+                    >
+                      <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
+                        还没有连接机器
+                      </div>
+                      <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
+                        已登录的客户端不会自动成为执行任务的机器。请在运行 Agent 的 Mac 或 Linux 机器上安装守护进程与 CLI，执行 <code className="mono">bosun join</code> 并在客户端批准配对；配对后可运行 <code className="mono">bosun status</code> 查看守护进程和已检测到的运行时。
+                      </div>
+                    </div>
+                  </SettingSection>
                 ) : (
                   <>
                     <SettingSection title="状态">
@@ -977,22 +975,14 @@ export function DesktopSettingsPage({
                         }
                         last
                       >
-                        <select
-                          aria-label="自动清理隔离工作区"
-                          data-testid="settings-workspace-cleanup"
-                          className="bosun-settings-select"
+                        <ChoiceSelect<WorkspaceCleanupAfter>
+                          ariaLabel="自动清理隔离工作区"
+                          testId="settings-workspace-cleanup"
                           disabled={isDesktopBridge || !activeMachine.online || cleanupBusyId === activeMachine.id}
                           value={activeMachine.workspaceCleanup ?? "24h"}
-                          onChange={e =>
-                            void handleCleanupChange(activeMachine.id, e.target.value as WorkspaceCleanupAfter)
-                          }
-                        >
-                          {CLEANUP_CHOICES.map(opt => (
-                            <option key={opt.value} value={opt.value}>
-                              {opt.label}
-                            </option>
-                          ))}
-                        </select>
+                          options={CLEANUP_CHOICES}
+                          onChange={val => void handleCleanupChange(activeMachine.id, val)}
+                        />
                       </SettingRow>
                       {cleanupError && (
                         <div style={{ fontSize: 12.5, color: "var(--danger)", paddingTop: 6 }}>
@@ -1024,7 +1014,22 @@ export function DesktopSettingsPage({
                       )}
                     </SettingSection>
 
-                    <SettingSection title={`可用运行时 (${visibleMachineRuntimes(activeMachine).length})`}>
+                    <SettingSection
+                      title={`可用运行时 (${visibleMachineRuntimes(activeMachine).length})`}
+                      action={
+                        visibleMachineRuntimes(activeMachine).length === 0 ? (
+                          <button
+                            type="button"
+                            className="btn btn--ghost btn--sm"
+                            data-testid="settings-open-runtimes"
+                            style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
+                            onClick={() => setSection("runtimes")}
+                          >
+                            查看运行时状态 →
+                          </button>
+                        ) : undefined
+                      }
+                    >
                       {visibleMachineRuntimes(activeMachine).length === 0 ? (
                         <div style={{ fontSize: 13, color: "var(--description)", padding: "8px 0" }}>
                           暂无已开启且已登录的可用运行时。
@@ -1088,21 +1093,14 @@ export function DesktopSettingsPage({
                       detail={m.online ? `${m.os} · 在线` : `${m.os} · 离线`}
                       last={idx === machines.length - 1}
                     >
-                      <select
-                        aria-label={`${m.name} 自动清理隔离工作区`}
-                        className="bosun-settings-select"
+                      <ChoiceSelect<WorkspaceCleanupAfter>
+                        ariaLabel={`${m.name} 自动清理隔离工作区`}
+                        testId={`settings-project-cleanup:${m.id}`}
                         disabled={isDesktopBridge || !m.online || cleanupBusyId === m.id}
                         value={m.workspaceCleanup ?? "24h"}
-                        onChange={e =>
-                          void handleCleanupChange(m.id, e.target.value as WorkspaceCleanupAfter)
-                        }
-                      >
-                        {CLEANUP_CHOICES.map(opt => (
-                          <option key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </option>
-                        ))}
-                      </select>
+                        options={CLEANUP_CHOICES}
+                        onChange={val => void handleCleanupChange(m.id, val)}
+                      />
                     </SettingRow>
                   ))}
                 </SettingSection>
@@ -1203,7 +1201,7 @@ export function DesktopSettingsPage({
 
             {section === "notifications" && (
               <div data-testid="settings-notifications-page" className="bosun-settings-body">
-                {pushEnv.needsIosHomeScreenInstall && (
+                {push.env.needsIosHomeScreenInstall && (
                   <div
                     data-testid="ios-pwa-guide"
                     style={{
@@ -1224,36 +1222,174 @@ export function DesktopSettingsPage({
                   </div>
                 )}
 
-                <SettingSection title="推送通知">
-                  <SettingRow
-                    label="Web Push 审批推送"
-                    detail="仅发送固定泛型提醒，推送服务器无法读取任何对话或命令明文。"
-                  >
+                <SettingSection
+                  title="通知"
+                  action={
                     <button
                       type="button"
-                      role="switch"
-                      aria-checked={pushEnabled}
-                      data-testid="web-push-toggle"
-                      className={pushEnabled ? "btn btn--primary btn--sm" : "btn btn--secondary btn--sm"}
-                      style={{ minHeight: 32 }}
-                      onClick={() => void handleTogglePush()}
+                      data-testid="web-push-refresh"
+                      className="btn btn--ghost btn--sm"
+                      style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
+                      disabled={push.checking || push.pending}
+                      onClick={() => void push.refresh()}
                     >
-                      {pushEnabled ? "已开启" : "开启"}
+                      <RefreshCw size={12} strokeWidth={1.8} />
+                      <span>{push.checking ? "检查中…" : "刷新状态"}</span>
                     </button>
+                  }
+                >
+                  <SettingRow
+                    label="审批通知推送"
+                    detail={
+                      !push.transportSupported
+                        ? "当前桌面客户端由系统通知负责提醒，无需单独开启网页推送。"
+                        : !push.serverSupported
+                          ? "当前服务暂未开启推送通知。"
+                          : !push.online
+                            ? "连接已断开，恢复连接后可修改推送设置。"
+                            : push.env.permission === "denied"
+                              ? "通知权限已被拒绝；请在系统或浏览器设置中允许后点击刷新。"
+                              : push.env.permission === "default" && source.mode !== "demo"
+                                ? "尚未允许系统通知；开启时将请求通知权限。仅发送固定提醒，不含对话或命令内容。"
+                                : "仅发送固定提醒，推送服务无法读取任何对话或命令内容。"
+                    }
+                  >
+                    <div style={{ display: "inline-flex", alignItems: "center", gap: 10 }}>
+                      {push.env.permission === "default" && push.env.supported && push.transportSupported && source.mode !== "demo" && (
+                        <button
+                          type="button"
+                          data-testid="notify-permission-btn"
+                          className="btn btn--secondary btn--sm"
+                          style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
+                          disabled={push.pending}
+                          onClick={() => void push.requestPermission()}
+                        >
+                          允许系统通知
+                        </button>
+                      )}
+                      <SettingToggle
+                        testId="web-push-toggle"
+                        label="审批通知推送"
+                        checked={push.enabled}
+                        disabled={
+                          push.pending ||
+                          !push.transportSupported ||
+                          !push.serverSupported ||
+                          (!push.online && !push.enabled) ||
+                          (source.mode !== "demo" && (!push.env.supported || push.env.permission === "denied"))
+                        }
+                        onToggle={() => void push.toggle()}
+                      />
+                    </div>
                   </SettingRow>
-                  <SettingRow label="浏览器通知权限" last>
-                    <span style={{ fontSize: 13, color: "var(--description)" }}>
-                      {pushEnv.permission === "granted"
+
+                  <SettingRow
+                    label="通知权限"
+                    {...(push.env.permission === "denied"
+                      ? { detail: "已在浏览器或系统设置中拦截通知；修改后点击「刷新状态」。" }
+                      : {})}
+                  >
+                    <span data-testid="web-push-permission" style={{ fontSize: 13, color: "var(--subtitle)" }}>
+                      {push.env.permission === "granted"
                         ? "已允许"
-                        : pushEnv.permission === "denied"
+                        : push.env.permission === "denied"
                           ? "已拒绝"
-                          : pushEnv.permission === "default"
+                          : push.env.permission === "default"
                             ? "未询问"
                             : "当前环境不支持"}
                     </span>
                   </SettingRow>
+
+                  <SettingRow
+                    label="窗口内提醒显示内容"
+                    detail="仅控制本窗口内提醒是否显示摘要；推送通知始终仅发送固定提醒，不传输对话内容。"
+                    last
+                  >
+                    <SettingToggle
+                      testId="notify-content-toggle"
+                      label="窗口内提醒显示内容"
+                      checked={notifyShowContent}
+                      onToggle={() => setNotifyShowContentForAccount(accountKey, !notifyShowContent)}
+                    />
+                  </SettingRow>
                 </SettingSection>
-                {pushStatus && <div style={{ fontSize: 13, color: "var(--subtitle)" }}>{pushStatus}</div>}
+
+                {(push.errorMessage || push.statusMessage) && (
+                  <div
+                    data-testid={push.errorMessage ? "web-push-error" : "web-push-status"}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 12,
+                      padding: "10px 12px",
+                      borderRadius: 10,
+                      fontSize: 12.5,
+                      background: push.errorMessage ? "var(--danger-bg)" : "var(--fill-weak)",
+                      border: `1px solid ${push.errorMessage ? "var(--danger-border)" : "var(--hairline)"}`,
+                      color: push.errorMessage ? "var(--danger)" : "var(--subtitle)",
+                    }}
+                  >
+                    <span>{push.errorMessage ?? push.statusMessage}</span>
+                    {push.failedAction && (
+                      <button
+                        type="button"
+                        data-testid="web-push-retry"
+                        className="btn btn--secondary btn--sm"
+                        style={{ minHeight: 28, padding: "0 10px", fontSize: 12, flexShrink: 0 }}
+                        disabled={push.pending}
+                        onClick={() => void push.retry()}
+                      >
+                        重试
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {(activeThreadForMute || mutedThreadEntries.length > 0) && (
+                  <SettingSection title="静音">
+                    {activeThreadForMute && (
+                      <SettingRow
+                        label="静音当前对话"
+                        detail={activeThreadForMute.title}
+                        last={mutedThreadEntries.length === 0}
+                      >
+                        <SettingToggle
+                          testId="notify-mute-current"
+                          label={`静音「${activeThreadForMute.title}」`}
+                          checked={isThreadMuted(accountKey, activeThreadForMute.id)}
+                          onToggle={() => toggleThreadMuted(accountKey, activeThreadForMute.id)}
+                        />
+                      </SettingRow>
+                    )}
+                    {mutedThreadEntries.map((entry, idx) => (
+                      <SettingRow
+                        key={entry.id}
+                        label={entry.title}
+                        last={idx === mutedThreadEntries.length - 1}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`unmute:${entry.id}`}
+                          className="btn btn--secondary btn--sm"
+                          style={{ minHeight: 30, padding: "0 10px", fontSize: 12.5 }}
+                          onClick={() => toggleThreadMuted(accountKey, entry.id)}
+                        >
+                          取消静音
+                        </button>
+                      </SettingRow>
+                    ))}
+                  </SettingSection>
+                )}
+
+                <SettingSection title="锁屏与系统提醒">
+                  <p
+                    data-testid="notify-lockscreen-note"
+                    style={{ margin: 0, fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}
+                  >
+                    锁屏预览与勿扰模式由系统通知设置管理，应用内不提供系统锁屏开关。
+                  </p>
+                </SettingSection>
               </div>
             )}
 

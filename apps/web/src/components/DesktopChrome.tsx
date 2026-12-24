@@ -39,7 +39,6 @@ import {
 } from "lucide-react";
 import {
   formatBytes,
-  formatClock,
   formatRelativeTime,
   PERMISSION_MODE_META,
   runtimeCatalogs,
@@ -47,7 +46,6 @@ import {
   type BosunDataSource,
   type Machine,
   type SubtaskItem,
-  type ThemePreference,
   type ThreadId,
   type ThreadSnapshot,
   type ThreadSummary,
@@ -55,6 +53,8 @@ import {
   type UnifiedFileDiff,
 } from "@bosun/client-core";
 import { DiffView } from "./DiffView.tsx";
+import { SearchInput } from "./FormControls.tsx";
+import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
 import {
   buildSidebarGroups,
@@ -765,29 +765,18 @@ export function DesktopSidebar({
       {(activeThreads.length > 0 || hasActiveFilter) && (
         <div className="bosun-sidebar-filter" data-testid="sidebar-filter-bar">
           <div className="bosun-sidebar-filter__row">
-            <div className="bosun-sidebar-filter__input-wrap">
-              <Filter size={13} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
-              <input
-                type="text"
-                className="bosun-sidebar-filter__input"
-                data-testid="thread-search"
-                aria-label="筛选任务"
-                placeholder="筛选 ticket、标题、分支…"
-                value={filterText}
-                onChange={e => setFilterText(e.target.value)}
-              />
-              {filterText && (
-                <button
-                  type="button"
-                  className="bosun-sidebar-filter__clear"
-                  data-testid="sidebar-filter-clear"
-                  aria-label="清空筛选"
-                  onClick={() => setFilterText("")}
-                >
-                  <X size={11} strokeWidth={2} />
-                </button>
-              )}
-            </div>
+            <SearchInput
+              variant="compact"
+              className="bosun-sidebar-filter__input-wrap"
+              icon={<Filter size={13} strokeWidth={1.8} />}
+              testId="thread-search"
+              clearTestId="sidebar-filter-clear"
+              clearLabel="清空筛选"
+              ariaLabel="筛选任务"
+              placeholder="筛选 ticket、标题、分支…"
+              value={filterText}
+              onChange={setFilterText}
+            />
             <div ref={filterBtnRef} style={{ position: "relative" }}>
               <button
                 type="button"
@@ -807,24 +796,24 @@ export function DesktopSidebar({
                   <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 6 }}>
                     分组方式
                   </div>
-                  <div className="bosun-effort-rail" role="radiogroup" aria-label="分组方式" style={{ width: "100%", marginBottom: 10 }}>
-                    {(["project", "machine", "status"] as const).map(id => (
-                      <button
-                        key={id}
-                        type="button"
-                        role="radio"
-                        aria-checked={groupBy === id}
-                        data-testid={`sidebar-group-mode:${id}`}
-                        className={`bosun-effort-btn${groupBy === id ? " bosun-effort-btn--active" : ""}`}
-                        style={{ flex: 1 }}
-                        onClick={() => {
-                          setGroupBy(id);
-                          setFilterPopoverOpen(false);
-                        }}
-                      >
-                        {GROUP_MODE_LABEL[id]}
-                      </button>
-                    ))}
+                  <div style={{ marginBottom: 10 }}>
+                    <SegmentedControl<SidebarGroupMode>
+                      role="radiogroup"
+                      size="xs"
+                      fullWidth
+                      label="分组方式"
+                      testId="sidebar-group-mode"
+                      value={groupBy}
+                      onChange={id => {
+                        setGroupBy(id);
+                        setFilterPopoverOpen(false);
+                      }}
+                      items={(["project", "machine", "status"] as const).map(id => ({
+                        id,
+                        label: GROUP_MODE_LABEL[id],
+                        testId: `sidebar-group-mode:${id}`,
+                      }))}
+                    />
                   </div>
                   <div style={{ height: 1, background: "var(--hairline)", margin: "0 0 8px" }} />
                   <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 4 }}>
@@ -900,29 +889,28 @@ export function DesktopSidebar({
             </div>
           )}
 
-          {/* 4-segment status rail (`Sidebar.tsx:637-667`: 全部 shrink-0, 待处理 flex-1, 运行中 flex-1, 待做 shrink-0) */}
-          <div className="bosun-sidebar-status-rail" role="radiogroup" aria-label="按状态筛选">
-            {(["all", "attention", "running", "todo"] as const).map(id => {
+          {/* 4-segment gliding capsule status rail (`Sidebar.tsx:637-667`: 全部 shrink-0, 待处理 flex-1, 运行中 flex-1, 待做 shrink-0) */}
+          <SegmentedControl<SidebarStatusFilter>
+            role="radiogroup"
+            size="xs"
+            fullWidth
+            label="按状态筛选"
+            testId="sidebar-status-rail"
+            className="bosun-sidebar-status-seg"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            items={(["all", "attention", "running", "todo"] as const).map(id => {
               const count = statusCounts[id];
-              const active = statusFilter === id;
-              const grow = id === "attention" || id === "running";
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  role="radio"
-                  aria-checked={active}
-                  aria-label={`${STATUS_FILTER_LABEL[id]}，${count} 个`}
-                  data-testid={`sidebar-status:${id}`}
-                  className={`bosun-sidebar-status-tab${active ? " bosun-sidebar-status-tab--active" : ""}${grow ? " bosun-sidebar-status-tab--grow" : ""}`}
-                  onClick={() => setStatusFilter(id)}
-                >
-                  <span className="truncate">{STATUS_FILTER_LABEL[id]}</span>
-                  {count > 0 && <span className="tabular bosun-sidebar-status-tab__count">{count}</span>}
-                </button>
-              );
+              return {
+                id,
+                label: STATUS_FILTER_LABEL[id],
+                ...(count > 0 ? { count } : {}),
+                ariaLabel: `${STATUS_FILTER_LABEL[id]}，${count} 个`,
+                testId: `sidebar-status:${id}`,
+                grow: id === "attention" || id === "running",
+              };
             })}
-          </div>
+          />
         </div>
       )}
 
@@ -1580,7 +1568,7 @@ export function DesktopTopBar({
               {...(onToggleArchive ? { onToggleArchive } : {})}
             />
           </div>
-        ) : (
+        ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
           <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{routeTitle}</span>
         )}
       </div>
@@ -1869,48 +1857,59 @@ export function DesktopSplitPane({
     [snapshot.items],
   );
 
+  const tabItems = useMemo<SegmentedItem<"files" | "subtasks" | "artifacts">[]>(() => {
+    const items: SegmentedItem<"files" | "subtasks" | "artifacts">[] = [
+      {
+        id: "files",
+        label: "文件与 Diff",
+        leading: <FileCode2 size={12} strokeWidth={1.8} aria-hidden="true" />,
+        ...(diffs.length > 0 ? { count: diffs.length } : {}),
+        testId: "split-pane-tab:files",
+      },
+      {
+        id: "subtasks",
+        label: "子任务",
+        leading: <GitBranch size={12} strokeWidth={1.8} aria-hidden="true" />,
+        ...(subtasks.length > 0 ? { count: subtasks.length } : {}),
+        testId: "split-pane-tab:subtasks",
+      },
+    ];
+    if (artifacts.length > 0) {
+      items.push({
+        id: "artifacts",
+        label: "产物",
+        count: artifacts.length,
+        testId: "split-pane-tab:artifacts",
+      });
+    }
+    return items;
+  }, [diffs.length, subtasks.length, artifacts.length]);
+
+  const effectiveTab: "files" | "subtasks" | "artifacts" =
+    activeTab === "artifacts" && artifacts.length === 0 ? "files" : activeTab;
+
+  useEffect(() => {
+    if (activeTab === "artifacts" && artifacts.length === 0) {
+      setActiveTab("files");
+    }
+  }, [activeTab, artifacts.length]);
+
   return (
     <section
       className={`bosun-split-pane${expanded ? " bosun-split-pane--wide" : ""}`}
       data-testid="desktop-split-pane"
     >
       <div className="bosun-split-pane__head">
-        <div className="bosun-split-pane__tabs" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "files"}
-            className={`bosun-split-tab${activeTab === "files" ? " bosun-split-tab--active" : ""}`}
-            onClick={() => setActiveTab("files")}
-          >
-            <FileCode2 size={13} strokeWidth={1.8} />
-            <span>文件与 Diff</span>
-            {diffs.length > 0 && <span className="tabular" style={{ opacity: 0.7 }}>{diffs.length}</span>}
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "subtasks"}
-            className={`bosun-split-tab${activeTab === "subtasks" ? " bosun-split-tab--active" : ""}`}
-            onClick={() => setActiveTab("subtasks")}
-          >
-            <GitBranch size={13} strokeWidth={1.8} />
-            <span>子任务</span>
-            {subtasks.length > 0 && <span className="tabular" style={{ opacity: 0.7 }}>{subtasks.length}</span>}
-          </button>
-          {artifacts.length > 0 && (
-            <button
-              type="button"
-              role="tab"
-              aria-selected={activeTab === "artifacts"}
-              className={`bosun-split-tab${activeTab === "artifacts" ? " bosun-split-tab--active" : ""}`}
-              onClick={() => setActiveTab("artifacts")}
-            >
-              <span>产物</span>
-              <span className="tabular" style={{ opacity: 0.7 }}>{artifacts.length}</span>
-            </button>
-          )}
-        </div>
+        <SegmentedControl<"files" | "subtasks" | "artifacts">
+          role="tablist"
+          size="xs"
+          scrollable
+          label="右侧分栏视图"
+          testId="split-pane-tabs"
+          value={effectiveTab}
+          onChange={setActiveTab}
+          items={tabItems}
+        />
         <div style={{ display: "inline-flex", gap: 2, flexShrink: 0 }}>
           <button
             type="button"
@@ -1932,7 +1931,7 @@ export function DesktopSplitPane({
       </div>
 
       <div className="bosun-split-pane__body">
-        {activeTab === "files" && (
+        {effectiveTab === "files" && (
           diffs.length > 0 ? (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {diffs.map(d => (
@@ -1954,7 +1953,7 @@ export function DesktopSplitPane({
           )
         )}
 
-        {activeTab === "subtasks" && (
+        {effectiveTab === "subtasks" && (
           subtasks.length === 0 ? (
             <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
               本线程尚无派发子任务。
@@ -1987,7 +1986,7 @@ export function DesktopSplitPane({
           )
         )}
 
-        {activeTab === "artifacts" && (
+        {effectiveTab === "artifacts" && (
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             {artifacts.map(art => (
               <div
@@ -2386,163 +2385,4 @@ export function DesktopStatusBar({
 }
 
 // ---- CommandPalette (`⌘K`, `apps/client/src/ui/Search.tsx`) ----
-
-export function CommandPalette({
-  open,
-  source,
-  theme,
-  onClose,
-  onSelectThread,
-  onNewThread,
-  onToggleSidebar,
-  onToggleDetails,
-  onToggleTerminal,
-  onToggleSplit,
-  onSetTheme,
-  onNavigate,
-}: {
-  open: boolean;
-  source: BosunDataSource;
-  theme: ThemePreference;
-  onClose: () => void;
-  onSelectThread: (threadId: ThreadId) => void;
-  onNewThread: () => void;
-  onToggleSidebar: () => void;
-  onToggleDetails: () => void;
-  onToggleTerminal: () => void;
-  onToggleSplit: () => void;
-  onSetTheme: (mode: ThemePreference) => void;
-  onNavigate: (route: DesktopRoute) => void;
-}) {
-  const [query, setQuery] = useState("");
-  const inputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    requestAnimationFrame(() => inputRef.current?.focus());
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
-    };
-    document.addEventListener("keydown", onKey);
-    return () => document.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
-
-  const threads = source.threads();
-  const q = query.trim().toLowerCase();
-
-  const matchingThreads = useMemo(
-    () =>
-      threads
-        .filter(
-          t =>
-            !q ||
-            t.title.toLowerCase().includes(q) ||
-            t.location.project.toLowerCase().includes(q) ||
-            t.location.machineName.toLowerCase().includes(q) ||
-            (t.lastPreview ?? "").toLowerCase().includes(q),
-        )
-        .slice(0, 8),
-    [threads, q],
-  );
-
-  const actions = useMemo(() => {
-    const all = [
-      { id: "new", label: "新建线程", hint: "⌘N", run: onNewThread },
-      { id: "sidebar", label: "切换侧边栏", hint: "", run: onToggleSidebar },
-      { id: "details", label: "切换线程详情", hint: "", run: onToggleDetails },
-      { id: "terminal", label: "切换终端面板", hint: "", run: onToggleTerminal },
-      { id: "split", label: "切换右侧文件分栏", hint: "", run: onToggleSplit },
-      { id: "tasks", label: "打开任务", hint: "", run: () => onNavigate("tasks") },
-      { id: "usage", label: "打开用量", hint: "", run: () => onNavigate("usage") },
-      { id: "settings", label: "打开设置", hint: "⌘,", run: () => onNavigate("settings") },
-      { id: "theme-dark", label: `外观：深色${theme === "dark" ? "（当前）" : ""}`, hint: "", run: () => onSetTheme("dark") },
-      { id: "theme-light", label: `外观：浅色${theme === "light" ? "（当前）" : ""}`, hint: "", run: () => onSetTheme("light") },
-      { id: "theme-system", label: `外观：跟随系统${theme === "system" ? "（当前）" : ""}`, hint: "", run: () => onSetTheme("system") },
-    ];
-    return q ? all.filter(a => a.label.toLowerCase().includes(q) || a.id.includes(q)) : all;
-  }, [q, theme, onNewThread, onToggleSidebar, onToggleDetails, onToggleTerminal, onToggleSplit, onNavigate, onSetTheme]);
-
-  if (!open) return null;
-
-  return (
-    <div className="bosun-dialog-backdrop" onClick={onClose}>
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label="搜索与命令"
-        data-testid="command-palette"
-        className="bosun-palette"
-        onClick={e => e.stopPropagation()}
-      >
-        <div className="bosun-palette__input-row">
-          <Search size={16} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
-          <input
-            ref={inputRef}
-            type="text"
-            className="bosun-palette__input"
-            data-testid="command-palette-input"
-            placeholder="搜索线程、项目或输入命令…"
-            value={query}
-            onChange={e => setQuery(e.target.value)}
-          />
-          <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>ESC</span>
-        </div>
-
-        <div className="bosun-palette__body">
-          {matchingThreads.length > 0 && (
-            <div style={{ marginBottom: 8 }}>
-              <div className="bosun-palette__group">线程</div>
-              {matchingThreads.map(t => (
-                <button
-                  key={t.id}
-                  type="button"
-                  className="bosun-palette__item"
-                  onClick={() => {
-                    onSelectThread(t.id);
-                    onClose();
-                  }}
-                >
-                  <RuntimeTile runtime={t.location.runtime} status={tileStatusOf(t)} size={16} />
-                  <span className="truncate" style={{ flex: 1, color: "var(--title)" }}>{t.title}</span>
-                  <span style={{ fontSize: 11.5, color: "var(--description)", flexShrink: 0 }}>
-                    {t.location.project} · {formatRelativeTime(t.updatedAt)}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
-
-          {actions.length > 0 && (
-            <div>
-              <div className="bosun-palette__group">命令</div>
-              {actions.map(act => (
-                <button
-                  key={act.id}
-                  type="button"
-                  data-testid={`palette-cmd:${act.id}`}
-                  className="bosun-palette__item"
-                  onClick={() => {
-                    act.run();
-                    onClose();
-                  }}
-                >
-                  <span style={{ flex: 1, color: "var(--title)" }}>{act.label}</span>
-                  {act.hint && (
-                    <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>{act.hint}</span>
-                  )}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {matchingThreads.length === 0 && actions.length === 0 && (
-            <div style={{ padding: "18px 12px", textAlign: "center", fontSize: 13, color: "var(--description)" }}>
-              没有匹配的线程或命令（{formatClock(Date.now())}）
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
+export { CommandPalette, type CommandPaletteProps } from "./CommandPalette.tsx";

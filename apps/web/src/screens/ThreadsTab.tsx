@@ -7,7 +7,6 @@ import {
   MessageSquare,
   Pin,
   Plus,
-  Search,
   Server,
   ShieldAlert,
 } from "lucide-react";
@@ -18,7 +17,8 @@ import {
   type ThreadId,
   type ThreadSummary,
 } from "@bosun/client-core";
-import { EmptyState, StatusDot } from "../components/Primitives.tsx";
+import { SearchInput } from "../components/FormControls.tsx";
+import { EmptyState, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
 import { RuntimeLogo, RuntimeTile } from "../components/RuntimeLogo.tsx";
 
 export function ThreadsTab({
@@ -26,11 +26,13 @@ export function ThreadsTab({
   activeThreadId,
   onSelectThread,
   onNewThread,
+  onOpenSearch,
 }: {
   source: BosunDataSource;
   activeThreadId: ThreadId | null;
   onSelectThread: (threadId: ThreadId, focusItemId?: string) => void;
   onNewThread: () => void;
+  onOpenSearch?: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
@@ -111,52 +113,60 @@ export function ThreadsTab({
         </button>
       </header>
 
-      <div className="scroll-body" style={{ padding: "12px 14px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
-        {/* Search Input + Archived Filter Toggle */}
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <div style={{ position: "relative", flex: 1, minWidth: 0 }}>
-            <Search
-              size={15}
-              strokeWidth={1.8}
-              style={{
-                position: "absolute",
-                left: 12,
-                top: "50%",
-                transform: "translateY(-50%)",
-                color: "var(--helper)",
-                pointerEvents: "none",
-              }}
-            />
-            <input
-              type="search"
-              className="field"
-              data-testid="thread-search"
-              style={{ paddingLeft: 36 }}
-              placeholder={showArchived ? "搜索已归档对话" : "搜索对话、机器或项目"}
+      <div className="scroll-body" style={{ padding: "12px 16px 24px", display: "flex", flexDirection: "column", gap: 16 }}>
+        {/* Unified Search Row: ONE shared SearchInput + aligned local/global SegmentedControl */}
+        <div className="bosun-mobile-search-bar">
+          <div className="bosun-mobile-search-bar__row">
+            <SearchInput
+              variant="mobile"
+              className="bosun-mobile-search-input"
+              testId="thread-search"
+              clearTestId="thread-search-clear"
+              clearLabel="清空搜索"
+              ariaLabel={showArchived ? "筛选已归档对话" : "筛选当前对话"}
+              placeholder={showArchived ? "筛选已归档" : "筛选当前对话"}
               value={query}
-              onChange={e => setQuery(e.target.value)}
+              onChange={setQuery}
             />
+            {onOpenSearch && (
+              <SegmentedControl<"local" | "global">
+                role="tablist"
+                size="sm"
+                touch
+                label="搜索范围"
+                testId="mobile-search-scope"
+                value="local"
+                onChange={next => {
+                  if (next === "global") onOpenSearch();
+                }}
+                items={[
+                  { id: "local", label: "当前", testId: "mobile-search-local" },
+                  { id: "global", label: "全局", testId: "mobile-search-btn", ariaLabel: "打开全局搜索与命令" },
+                ]}
+              />
+            )}
           </div>
           {(archivedCount > 0 || showArchived) && (
-            <button
-              type="button"
-              className={showArchived ? "badge badge--info" : "badge badge--neutral"}
-              data-testid="toggle-archived-threads"
-              aria-pressed={showArchived}
-              onClick={() => setShowArchived(prev => !prev)}
-              style={{
-                height: 36,
-                padding: "0 10px",
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 5,
-                flexShrink: 0,
-                cursor: "pointer",
-              }}
-            >
-              <Archive size={13} strokeWidth={1.8} />
-              <span>{showArchived ? "返回活跃" : `已归档 (${archivedCount})`}</span>
-            </button>
+            <div style={{ display: "flex", alignItems: "center" }}>
+              <button
+                type="button"
+                className={showArchived ? "badge badge--info" : "badge badge--neutral"}
+                data-testid="toggle-archived-threads"
+                aria-pressed={showArchived}
+                onClick={() => setShowArchived(prev => !prev)}
+                style={{
+                  minHeight: 34,
+                  padding: "0 10px",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  cursor: "pointer",
+                }}
+              >
+                <Archive size={13} strokeWidth={1.8} />
+                <span>{showArchived ? "返回活跃对话" : `查看已归档 (${archivedCount})`}</span>
+              </button>
+            </div>
           )}
         </div>
 

@@ -144,10 +144,12 @@ export function TasksTab({
   source,
   desktop = false,
   onOpenThread,
+  onOpenMachineSettings,
 }: {
   source: BosunDataSource;
   desktop?: boolean;
   onOpenThread: (threadId: ThreadId) => void;
+  onOpenMachineSettings?: () => void;
 }) {
   const subtasks = source.subtasks();
   const machines = source.machines();
@@ -162,7 +164,16 @@ export function TasksTab({
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
 
   const offline = source.connection() !== "connected";
-  const canOrchestrate = !offline && orchestratableMachines(machines).length > 0;
+  const hasMachines = machines.length > 0;
+  const eligibleMachineCount = orchestratableMachines(machines).length;
+  const canOrchestrate = !offline && eligibleMachineCount > 0;
+  const orchestrateDisabledReason = offline
+    ? "当前已离线，重新连接后可发起编排。"
+    : !hasMachines
+      ? "还没有已连接的机器，请先连接至少一台机器后再编排任务。"
+      : eligibleMachineCount === 0
+        ? "当前没有在线且已登记项目的机器，请在机器设置中确认。"
+        : undefined;
 
   const threadMachineById = useMemo(
     () => new Map(threads.map(t => [t.id, t.location.machineName])),
@@ -248,8 +259,10 @@ export function TasksTab({
             view={taskView}
             onViewChange={setTaskView}
             canOrchestrate={canOrchestrate}
+            {...(orchestrateDisabledReason ? { orchestrateDisabledReason } : {})}
             onOrchestrate={() => setOrchestratorOpen(true)}
             onOpenThread={onOpenThread}
+            {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
           />
         ) : (
           <div className="bosun-task-board" data-testid="task-board">
@@ -264,6 +277,7 @@ export function TasksTab({
                       className="btn btn--primary btn--sm"
                       style={{ minHeight: 32, padding: "0 12px" }}
                       disabled={!canOrchestrate}
+                      title={orchestrateDisabledReason}
                       onClick={() => setOrchestratorOpen(true)}
                     >
                       <Plus size={14} strokeWidth={2} />
@@ -287,7 +301,24 @@ export function TasksTab({
 
                 {total === 0 ? (
                   <div data-testid="task-board-empty" className="bosun-task-empty">
-                    还没有跨机器任务。
+                    <div>
+                      {!hasMachines
+                        ? "还没有已连接的机器，连接机器后即可发起跨机器任务编排。"
+                        : !offline && eligibleMachineCount === 0
+                          ? "当前没有在线且已登记项目的机器，暂无法发起编排。"
+                          : "还没有跨机器任务。"}
+                    </div>
+                    {!canOrchestrate && !offline && onOpenMachineSettings && (
+                      <button
+                        type="button"
+                        data-testid="tasks-connect-machine-btn"
+                        className="btn btn--secondary btn--sm"
+                        style={{ marginTop: 12, minHeight: 32, padding: "0 14px" }}
+                        onClick={onOpenMachineSettings}
+                      >
+                        {!hasMachines ? "连接机器" : "查看机器设置"}
+                      </button>
+                    )}
                   </div>
                 ) : (
                   <>
@@ -385,21 +416,35 @@ export function TasksTab({
           <SegmentedControl
             label="任务筛选"
             scrollable
+            touch
             testId="tasks-filter-segments"
             value={filter}
             onChange={setFilter}
             items={[
-              { id: "all", label: `全部 (${counts.all})` },
-              { id: "attention", label: `需处理 (${counts.attention})` },
-              { id: "running", label: `执行中 (${counts.running})` },
-              { id: "finished", label: `已结束 (${counts.finished})` },
+              { id: "all", label: "全部", count: counts.all },
+              { id: "attention", label: "需处理", count: counts.attention },
+              { id: "running", label: "执行中", count: counts.running },
+              { id: "finished", label: "已结束", count: counts.finished },
             ]}
           />
 
           {visibleGroups.length === 0 ? (
             <EmptyState
               icon={<ListTodo size={24} strokeWidth={1.8} />}
-              message={subtasks.length === 0 ? "当前没有跨线程派发的子任务。" : "当前筛选条件下没有匹配的子任务。"}
+              message={
+                !hasMachines
+                  ? "还没有已连接的机器，连接机器后即可查看或发起跨机器任务。"
+                  : subtasks.length === 0
+                    ? "当前没有跨线程派发的子任务。"
+                    : "当前筛选条件下没有匹配的子任务。"
+              }
+              {...(!hasMachines && onOpenMachineSettings
+                ? {
+                    actionLabel: "连接机器",
+                    actionTestId: "tasks-connect-machine-btn",
+                    onAction: onOpenMachineSettings,
+                  }
+                : {})}
             />
           ) : (
             visibleGroups.map(group => {

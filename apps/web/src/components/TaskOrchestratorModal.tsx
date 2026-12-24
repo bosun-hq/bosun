@@ -12,6 +12,7 @@ import {
   type RuntimeLabel,
   type ThreadId,
 } from "@bosun/client-core";
+import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 
@@ -215,6 +216,7 @@ export function TaskOrchestratorModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
@@ -530,78 +532,57 @@ export function TaskOrchestratorModal({
                   </label>
 
                   <div className="bosun-orch-grid3">
-                    <label className="bosun-orch-field">
+                    <div className="bosun-orch-field">
                       <span className="bosun-orch-sublabel">主控机器</span>
-                      <select
-                        data-testid="orchestrator-lead-machine"
-                        aria-label="主控机器"
-                        className="bosun-settings-select bosun-settings-select--full"
+                      <ChoiceSelect
+                        testId="orchestrator-lead-machine"
+                        ariaLabel="主控机器"
+                        fullWidth
+                        align="start"
+                        emptyLabel="无可用机器"
                         value={leadMachineId}
                         disabled={Boolean(blockedReason) || submitting || eligibleMachines.length === 0}
-                        onChange={e => handleLeadMachineChange(e.target.value)}
-                      >
-                        {eligibleMachines.length === 0 ? (
-                          <option value="">无可用机器</option>
-                        ) : (
-                          eligibleMachines.map(m => (
-                            <option key={m.id} value={m.id}>
-                              {m.name}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    </label>
+                        options={eligibleMachines.map(m => ({ value: m.id, label: m.name }))}
+                        onChange={handleLeadMachineChange}
+                      />
+                    </div>
 
-                    <label className="bosun-orch-field">
+                    <div className="bosun-orch-field">
                       <span className="bosun-orch-sublabel">主控运行时</span>
-                      <select
-                        data-testid="orchestrator-lead-runtime"
-                        aria-label="主控运行时"
-                        className="bosun-settings-select bosun-settings-select--full"
+                      <ChoiceSelect
+                        testId="orchestrator-lead-runtime"
+                        ariaLabel="主控运行时"
+                        fullWidth
+                        align="start"
+                        emptyLabel="无可用运行时"
                         value={leadRuntimeId}
                         disabled={Boolean(blockedReason) || submitting || leadRuntimes.length === 0}
-                        onChange={e => {
-                          setLeadRuntimeId(e.target.value);
+                        options={leadRuntimes.map(rt => ({ value: rt.id, label: rt.label }))}
+                        onChange={val => {
+                          setLeadRuntimeId(val);
                           setProfileConsentKey(null);
                           setError(null);
                         }}
-                      >
-                        {leadRuntimes.length === 0 ? (
-                          <option value="">无可用运行时</option>
-                        ) : (
-                          leadRuntimes.map(rt => (
-                            <option key={rt.id} value={rt.id}>
-                              {rt.label}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    </label>
+                      />
+                    </div>
 
-                    <label className="bosun-orch-field">
+                    <div className="bosun-orch-field">
                       <span className="bosun-orch-sublabel">主控项目</span>
-                      <select
-                        data-testid="orchestrator-lead-project"
-                        aria-label="主控项目"
-                        className="bosun-settings-select bosun-settings-select--full"
+                      <ChoiceSelect
+                        testId="orchestrator-lead-project"
+                        ariaLabel="主控项目"
+                        fullWidth
+                        align="end"
+                        emptyLabel="无已登记项目"
                         value={leadProjectId}
                         disabled={Boolean(blockedReason) || submitting || leadProjects.length === 0}
-                        onChange={e => {
-                          setLeadProjectId(e.target.value);
+                        options={leadProjects.map(p => ({ value: p.id, label: p.name }))}
+                        onChange={val => {
+                          setLeadProjectId(val);
                           setError(null);
                         }}
-                      >
-                        {leadProjects.length === 0 ? (
-                          <option value="">无已登记项目</option>
-                        ) : (
-                          leadProjects.map(p => (
-                            <option key={p.id} value={p.id}>
-                              {p.name}
-                            </option>
-                          ))
-                        )}
-                      </select>
-                    </label>
+                      />
+                    </div>
                   </div>
                 </section>
 
@@ -668,71 +649,50 @@ export function TaskOrchestratorModal({
                         </div>
 
                         <div className="bosun-orch-grid3">
-                          <label className="bosun-orch-field">
+                          <div className="bosun-orch-field">
                             <span className="bosun-orch-sublabel">目标机器</span>
-                            <select
-                              data-testid={`orchestrator-worker-machine:${idx}`}
-                              aria-label={`子任务 ${idx + 1} 目标机器`}
-                              className="bosun-settings-select bosun-settings-select--full"
+                            <ChoiceSelect
+                              testId={`orchestrator-worker-machine:${idx}`}
+                              ariaLabel={`子任务 ${idx + 1} 目标机器`}
+                              fullWidth
+                              align="start"
+                              emptyLabel="无在线机器"
                               value={worker.machineId}
                               disabled={Boolean(blockedReason) || submitting || onlineMachines.length === 0}
-                              onChange={e => updateWorker(worker.id, { machineId: e.target.value })}
-                            >
-                              {onlineMachines.length === 0 ? (
-                                <option value="">无在线机器</option>
-                              ) : (
-                                onlineMachines.map(m => (
-                                  <option key={m.id} value={m.id}>
-                                    {m.name}
-                                  </option>
-                                ))
-                              )}
-                            </select>
-                          </label>
+                              options={onlineMachines.map(m => ({ value: m.id, label: m.name }))}
+                              onChange={val => updateWorker(worker.id, { machineId: val })}
+                            />
+                          </div>
 
-                          <label className="bosun-orch-field">
+                          <div className="bosun-orch-field">
                             <span className="bosun-orch-sublabel">目标运行时</span>
-                            <select
-                              data-testid={`orchestrator-worker-runtime:${idx}`}
-                              aria-label={`子任务 ${idx + 1} 目标运行时`}
-                              className="bosun-settings-select bosun-settings-select--full"
+                            <ChoiceSelect
+                              testId={`orchestrator-worker-runtime:${idx}`}
+                              ariaLabel={`子任务 ${idx + 1} 目标运行时`}
+                              fullWidth
+                              align="start"
+                              emptyLabel="无可用运行时"
                               value={worker.runtimeId}
                               disabled={Boolean(blockedReason) || submitting || targetRuntimes.length === 0}
-                              onChange={e => updateWorker(worker.id, { runtimeId: e.target.value })}
-                            >
-                              {targetRuntimes.length === 0 ? (
-                                <option value="">无可用运行时</option>
-                              ) : (
-                                targetRuntimes.map(rt => (
-                                  <option key={rt.id} value={rt.id}>
-                                    {rt.label}
-                                  </option>
-                                ))
-                              )}
-                            </select>
-                          </label>
+                              options={targetRuntimes.map(rt => ({ value: rt.id, label: rt.label }))}
+                              onChange={val => updateWorker(worker.id, { runtimeId: val })}
+                            />
+                          </div>
 
-                          <label className="bosun-orch-field">
+                          <div className="bosun-orch-field">
                             <span className="bosun-orch-sublabel">目标项目</span>
-                            <select
-                              data-testid={`orchestrator-worker-project:${idx}`}
-                              aria-label={`子任务 ${idx + 1} 目标项目`}
-                              className="bosun-settings-select bosun-settings-select--full"
+                            <ChoiceSelect
+                              testId={`orchestrator-worker-project:${idx}`}
+                              ariaLabel={`子任务 ${idx + 1} 目标项目`}
+                              fullWidth
+                              align="end"
+                              emptyLabel="无已登记项目"
                               value={worker.projectId}
                               disabled={Boolean(blockedReason) || submitting || targetProjects.length === 0}
-                              onChange={e => updateWorker(worker.id, { projectId: e.target.value })}
-                            >
-                              {targetProjects.length === 0 ? (
-                                <option value="">无已登记项目</option>
-                              ) : (
-                                targetProjects.map(p => (
-                                  <option key={p.id} value={p.id}>
-                                    {p.name}
-                                  </option>
-                                ))
-                              )}
-                            </select>
-                          </label>
+                              options={targetProjects.map(p => ({ value: p.id, label: p.name }))}
+                              onChange={val => updateWorker(worker.id, { projectId: val })}
+                            />
+                          </div>
                         </div>
 
                         <label className="bosun-orch-field">

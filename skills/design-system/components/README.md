@@ -16,7 +16,7 @@ Contracts for shared UI components. Each file follows the same template: purpose
 | [form-field.md](form-field.md) | Label, control, helper and error text; field spacing and validation timing |
 | [switch.md](switch.md) | On/off toggle that applies immediately |
 | [radio-checkbox.md](radio-checkbox.md) | Radio groups and checkboxes, including indeterminate |
-| [segmented-control.md](segmented-control.md) | 2–5 mutually exclusive options that filter or switch a view in place |
+| [segmented-control.md](segmented-control.md) | Unified animated capsule segmented control & horizontal switcher (2–5 peer options, gliding indicator, 44px touch alignment) |
 | [chip-tag.md](chip-tag.md) | Neutral chips for categories, repos, IDs; filter chips; dashed fallback chips |
 | [status-badge.md](status-badge.md) | Status dot + neutral label, and tinted attention badges |
 
@@ -28,7 +28,7 @@ Contracts for shared UI components. Each file follows the same template: purpose
 | [divider.md](divider.md) | Horizontal and vertical 1px separators, labelled "or" divider |
 | [table-list.md](table-list.md) | Data tables and list rows: header, row heights, selection, sorting, pagination, responsive collapse |
 | [accordion.md](accordion.md) | Expandable rows for FAQs, settings groups and details |
-| [tabs.md](tabs.md) | Underline navigation tabs, pill section tabs and fill tabs |
+| [tabs.md](tabs.md) | Unified animated capsule horizontal tabs (reusing `SegmentedControl`) and vertical settings sidebar navigation |
 | [sidebar-navigation.md](sidebar-navigation.md) | App shell: 224px sidebar, icon rail, mobile drawer, top bar, breadcrumbs |
 
 ### Overlays
@@ -86,8 +86,8 @@ Non-interactive containers (card, alert, divider) have no hover or focus state u
 |---|---|---|
 | 24 | 24px | Inline actions inside chips, dense tables |
 | 32 | 32px | Small buttons, toolbar controls, icon buttons in rows and headers, close buttons |
-| 36 | 36px | Menu items, sidebar items, top bar controls |
-| 40 | 40px | Default buttons, inputs, selects, segmented controls |
+| 36 | 36px | Menu items, sidebar items, top bar controls, touch capsule segmented rail (with 44px hit targets) |
+| 40 | 40px | Default buttons, inputs, selects |
 | 48 | 48px | Tab rows, card headers, table rows, large buttons |
 
 Icons: 12px in chips and badges, 16px in rows, buttons and menus, 18px in toasts and 40px buttons, 20–24px in empty states. Touch targets are at least 40×40px on touch devices, even when the visible control is 32px.

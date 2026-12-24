@@ -14,9 +14,12 @@ import {
   type PendingDeviceJoin,
 } from "@bosun/client-core";
 import { App } from "./App.tsx";
+import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
 import { MobileComposer } from "./components/MobileComposer.tsx";
+import { MobileDockNav, SegmentedControl } from "./components/Primitives.tsx";
 import { PlanReviewCard } from "./components/TimelineCards.tsx";
 import { PreferencesProvider } from "./state/preferences.tsx";
+import { useWebPush } from "./state/useWebPush.ts";
 
 function setMobileViewport() {
   Object.defineProperty(window, "innerWidth", { value: 390, writable: true, configurable: true });
@@ -678,7 +681,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("desktop-search-btn"));
     expect(screen.getByTestId("command-palette")).toBeInTheDocument();
     fireEvent.change(screen.getByTestId("command-palette-input"), { target: { value: "深色" } });
-    fireEvent.click(screen.getByTestId("palette-cmd:theme-dark"));
+    fireEvent.click(screen.getByTestId("palette:command:appearance-dark"));
     expect(document.documentElement.dataset.theme).toBe("dark");
 
     demo.close();
@@ -1356,5 +1359,1981 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("task-orchestrator-modal")).not.toBeInTheDocument();
 
     demo.close();
+  });
+
+  it("removes only the inner composer textarea focus outline while giving the rounded composer card a quiet focus treatment across new/existing threads, desktop/mobile, and light/dark themes", () => {
+    const nodeProcess = Reflect.get(globalThis, "process") as {
+      cwd(): string;
+      getBuiltinModule(id: string): {
+        readFileSync(path: string, encoding: string): string;
+        resolve(...paths: string[]): string;
+      };
+    };
+    const fs = nodeProcess.getBuiltinModule("node:fs");
+    const path = nodeProcess.getBuiltinModule("node:path");
+    const appCss = fs.readFileSync(path.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
+    const tokensCss = fs.readFileSync(path.resolve(nodeProcess.cwd(), "src/styles/tokens.css"), "utf8");
+
+    // 1. CSS contract: keep global keyboard focus-visible indicators intact, suppress only inner `.composer-textarea` ring,
+    //    and highlight the outer rounded `.composer-box` surface without changing border width or padding.
+    expect(appCss).toMatch(/button:focus-visible,[\s\S]*textarea:focus-visible,[\s\S]*outline:\s*2px solid var\(--focus\)/);
+    expect(appCss).toMatch(/\.composer-textarea:focus,\s*\.composer-textarea:focus-visible\s*\{\s*outline:\s*none;\s*box-shadow:\s*none;\s*\}/);
+    expect(appCss).toMatch(/\.composer-box--focused,[\s\S]*\.composer-box:has\(\.composer-textarea:focus-visible\)\s*\{[\s\S]*border-color:\s*var\(--composer-focus-border\);[\s\S]*box-shadow:\s*0 0 0 2px var\(--composer-focus-ring\)/);
+
+    const lightBlock = tokensCss.split(':root[data-theme="dark"]')[0] ?? "";
+    const darkBlock = tokensCss.split(':root[data-theme="dark"]')[1] ?? "";
+    expect(lightBlock).toContain("--composer-focus-border:");
+    expect(lightBlock).toContain("--composer-focus-ring:");
+    expect(darkBlock).toContain("--composer-focus-border:");
+    expect(darkBlock).toContain("--composer-focus-ring:");
+
+    // 2. Runtime focus class toggling on both desktop and mobile, across new and existing threads
+    const assertFocusToggle = (expectInitiallyFocused = false) => {
+      const card = screen.getByTestId("composer-card");
+      const textarea = screen.getByTestId("composer-input");
+      if (expectInitiallyFocused) {
+        expect(card).toHaveClass("composer-box--focused");
+        fireEvent.blur(textarea);
+        expect(card).not.toHaveClass("composer-box--focused");
+      } else {
+        expect(card).not.toHaveClass("composer-box--focused");
+      }
+      fireEvent.focus(textarea);
+      expect(card).toHaveClass("composer-box--focused");
+      // Moving focus off the textarea (e.g. to a toolbar button) removes the card editing highlight
+      fireEvent.blur(textarea);
+      expect(card).not.toHaveClass("composer-box--focused");
+    };
+
+    // Desktop: existing thread & new thread (auto-focused on open)
+    setDesktopViewport();
+    const desktopDemo = new DemoDataSource();
+    const { unmount: unmountDesktop } = render(<App initialSource={desktopDemo} />);
+    assertFocusToggle(false);
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
+    assertFocusToggle(true);
+    unmountDesktop();
+    desktopDemo.close();
+
+    // Mobile: existing thread & new thread (auto-focused on open)
+    setMobileViewport();
+    const mobileDemo = new DemoDataSource();
+    const { unmount: unmountMobile } = render(<App initialSource={mobileDemo} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+    assertFocusToggle(false);
+    fireEvent.click(screen.getByTestId("thread-back-btn"));
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
+    assertFocusToggle(true);
+    unmountMobile();
+    mobileDemo.close();
+  });
+
+  it("distinguishes zero machines from attached machines with zero runtimes or empty projects without losing drafts or silently switching to scratch", async () => {
+    const makeSource = (
+      machines: Machine[],
+      connectionState: ReturnType<BosunDataSource["connection"]> = "connected",
+    ) => {
+      const base = new DemoDataSource();
+      const created: Parameters<BosunDataSource["createThread"]>[0][] = [];
+      const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+        connection: () => connectionState,
+        machines: () => machines,
+        threads: () => [],
+        attention: () => [],
+        createThread: async (input: Parameters<BosunDataSource["createThread"]>[0]) => {
+          created.push(input);
+          return "thr_created_zero_check";
+        },
+      });
+      return { base, source, created };
+    };
+
+    // --- Case 0: Distinguish connecting vs offline vs never-connected when machines is empty ---
+    setDesktopViewport();
+    const syncingZero = makeSource([], "connecting");
+    const { unmount: unmountSyncing } = render(<App initialSource={syncingZero.source} />);
+    expect(screen.getByTestId("new-thread-machine-btn")).toHaveTextContent("正在同步机器…");
+    expect(screen.queryByTestId("no-runtime-trigger")).not.toBeInTheDocument();
+    unmountSyncing();
+    syncingZero.base.close();
+
+    const offlineZero = makeSource([], "offline");
+    const { unmount: unmountOfflineZero } = render(<App initialSource={offlineZero.source} />);
+    expect(screen.getByTestId("new-thread-machine-btn")).toHaveTextContent("中继离线 · 连接机器");
+    expect(screen.queryByTestId("no-runtime-trigger")).not.toBeInTheDocument();
+    unmountOfflineZero();
+    offlineZero.base.close();
+
+    // --- Case 1 (Desktop): Signed-in user with ZERO machines ---
+    setDesktopViewport();
+    const zeroDesktop = makeSource([]);
+    const { unmount: unmountZeroDesktop } = render(<App initialSource={zeroDesktop.source} />);
+    const zeroScreen = screen.getByTestId("new-thread-screen");
+    // Minimal composer: hide dummy orange pill, empty project picker, workspace rail, and long technical prose
+    expect(screen.queryByTestId("no-runtime-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("model-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("workspace-mode-segments")).not.toBeInTheDocument();
+    expect(zeroScreen.textContent).not.toContain("bosund");
+    // Auto default mode stays intact
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+
+    // Typing text + adding an attachment keeps Send disabled and preserves BOTH text & attachment on Enter and Cmd+Enter
+    const zeroInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(zeroInput, { target: { value: "需要执行任务" } });
+    fireEvent.paste(zeroInput, {
+      clipboardData: {
+        files: [new File(["hello"], "spec.txt", { type: "text/plain" })],
+        getData: () => "",
+      },
+    });
+    expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
+    expect(screen.getByTestId("send-btn")).toBeDisabled();
+    fireEvent.keyDown(zeroInput, { key: "Enter" });
+    fireEvent.keyDown(zeroInput, { key: "Enter", metaKey: true });
+    expect(zeroDesktop.created).toHaveLength(0);
+    expect(zeroInput.value).toBe("需要执行任务");
+    expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
+
+    // Single concise Connect machine action opens verified in-place guide (`bosun join` / `bosun status`) and preserves draft + attachment
+    const machineBtn = screen.getByTestId("new-thread-machine-btn");
+    expect(machineBtn).toHaveTextContent("连接机器");
+    fireEvent.click(machineBtn);
+    const guide = screen.getByTestId("connect-machine-guide");
+    expect(guide).toHaveTextContent("bosun join");
+    expect(guide).toHaveTextContent("bosun status");
+    expect(guide.textContent).not.toContain("bosund 并登录");
+    fireEvent.click(screen.getByTestId("connect-machine-guide-close"));
+    expect(screen.queryByTestId("connect-machine-guide")).not.toBeInTheDocument();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("需要执行任务");
+    expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
+
+    // Navigating from guide to Settings -> Machines and closing Settings ALSO preserves BOTH draft text AND attachments in memory
+    fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
+    fireEvent.click(screen.getByTestId("connect-machine-open-settings"));
+    expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-machines-empty-guide")).toHaveTextContent("bosun join");
+    fireEvent.click(screen.getByTestId("chat-settings-close"));
+    expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("需要执行任务");
+    expect(screen.getByTestId("attachment-chip:spec.txt")).toBeInTheDocument();
+    unmountZeroDesktop();
+    zeroDesktop.base.close();
+
+    // --- Case 2 (Mobile): Signed-in user with ZERO machines ---
+    setMobileViewport();
+    const zeroMobile = makeSource([]);
+    const { unmount: unmountZeroMobile } = render(<App initialSource={zeroMobile.source} />);
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    const mobileScreen = screen.getByTestId("new-thread-screen");
+    expect(screen.queryByTestId("no-runtime-trigger")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("workspace-mode-segments")).not.toBeInTheDocument();
+    expect(mobileScreen.textContent).not.toContain("bosund");
+    const mobileInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(mobileInput, { target: { value: "移动端草稿" } });
+    fireEvent.paste(mobileInput, {
+      clipboardData: {
+        files: [new File(["mob"], "mobile.txt", { type: "text/plain" })],
+        getData: () => "",
+      },
+    });
+    expect(screen.getByTestId("attachment-chip:mobile.txt")).toBeInTheDocument();
+    expect(screen.getByTestId("send-btn")).toBeDisabled();
+    fireEvent.keyDown(mobileInput, { key: "Enter" });
+    fireEvent.keyDown(mobileInput, { key: "Enter", metaKey: true });
+    expect(zeroMobile.created).toHaveLength(0);
+    expect(mobileInput.value).toBe("移动端草稿");
+    expect(screen.getByTestId("attachment-chip:mobile.txt")).toBeInTheDocument();
+
+    // Clicking Connect machine opens in-place mobile BottomSheet guide and closing keeps draft + attachment intact
+    expect(screen.getByTestId("new-thread-machine-btn")).toHaveTextContent("连接机器");
+    fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
+    const mobileGuide = screen.getByTestId("connect-machine-guide");
+    expect(mobileGuide).toHaveTextContent("bosun join");
+    fireEvent.click(screen.getByTestId("connect-machine-guide-close"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("移动端草稿");
+    expect(screen.getByTestId("attachment-chip:mobile.txt")).toBeInTheDocument();
+
+    // Navigating via guide to Mobile Settings and back to NewThread ALSO preserves text + attachment
+    fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
+    fireEvent.click(screen.getByTestId("connect-machine-open-settings"));
+    expect(screen.getByTestId("settings-tab")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tab:threads"));
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("移动端草稿");
+    expect(screen.getByTestId("attachment-chip:mobile.txt")).toBeInTheDocument();
+    unmountZeroMobile();
+    zeroMobile.base.close();
+
+    // --- Case 3 (Desktop): Attached machine with ZERO usable runtimes -> working orange setup pill + disabled send ---
+    setDesktopViewport();
+    const noRuntimeMachine: Machine = {
+      id: "dev_no_rt",
+      name: "Workstation Mini",
+      os: "macOS",
+      online: true,
+      lastSeen: "刚刚",
+      projects: [],
+      runtimes: [
+        { id: "claude", version: "2.1.48", login: "logged_out", healthy: true, accountCount: 0, limits: [] },
+      ],
+    };
+    const attachedNoRt = makeSource([noRuntimeMachine]);
+    const { unmount: unmountNoRt } = render(<App initialSource={attachedNoRt.source} />);
+    const noRtPill = screen.getByTestId("no-runtime-trigger");
+    expect(noRtPill).toHaveTextContent("去机器页启用或登录");
+    expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "无运行时草稿" } });
+    expect(screen.getByTestId("send-btn")).toBeDisabled();
+    fireEvent.keyDown(screen.getByTestId("composer-input"), { key: "Enter" });
+    expect(attachedNoRt.created).toHaveLength(0);
+    // Clicking orange setup pill navigates to that machine's settings page, and closing restores draft
+    fireEvent.click(noRtPill);
+    expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-machine-crumb")).toHaveTextContent("Workstation Mini");
+    fireEvent.click(screen.getByTestId("chat-settings-close"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("无运行时草稿");
+    unmountNoRt();
+    attachedNoRt.base.close();
+
+    // --- Case 4 (Desktop): Attached machine with usable runtime and ZERO registered projects ---
+    const emptyProjectsMachine: Machine = {
+      id: "dev_empty_proj",
+      name: "Clean Linux Box",
+      os: "Linux",
+      online: true,
+      lastSeen: "刚刚",
+      projects: [],
+      runtimes: [
+        {
+          id: "claude",
+          version: "2.1.48",
+          login: "logged_in",
+          healthy: true,
+          accountCount: 1,
+          limits: [],
+          models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", default: true }],
+        },
+      ],
+    };
+    const emptyProj = makeSource([emptyProjectsMachine]);
+    const { unmount: unmountEmptyProj } = render(<App initialSource={emptyProj.source} />);
+    expect(screen.queryByTestId("no-runtime-trigger")).not.toBeInTheDocument();
+    expect(screen.getByTestId("model-trigger")).toHaveTextContent("Claude Sonnet 4.6");
+    // No misleading empty project picker
+    expect(screen.queryByTestId("new-thread-project-btn")).not.toBeInTheDocument();
+
+    // NEVER silently dispatch a project workspace request to scratch without explicit user intent!
+    const emptyProjInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(emptyProjInput, { target: { value: "项目内重构" } });
+    expect(screen.getByTestId("send-btn")).toBeDisabled();
+    fireEvent.keyDown(emptyProjInput, { key: "Enter" });
+    expect(emptyProj.created).toHaveLength(0);
+    expect(emptyProjInput.value).toBe("项目内重构");
+
+    // Only after explicit opt-in to 临时对话 does Send enable and dispatch as scratch
+    fireEvent.click(screen.getByTestId("new-thread-workspace:scratch"));
+    expect(screen.getByTestId("send-btn")).not.toBeDisabled();
+    fireEvent.click(screen.getByTestId("send-btn"));
+    await waitFor(() => {
+      expect(emptyProj.created).toHaveLength(1);
+    });
+    expect(emptyProj.created[0]?.machineId).toBe("dev_empty_proj");
+    expect(emptyProj.created[0]?.workspaceMode).toBe("scratch");
+    expect(emptyProj.created[0]?.projectId).toBeUndefined();
+    unmountEmptyProj();
+    emptyProj.base.close();
+  });
+
+  it("isolates unsent text and attachments per thread and clears them on send or sign-out", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    render(<App initialSource={demo} />);
+
+    // Attach file + draft text on thread 1 (`thr_web_push`)
+    fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+    const input1 = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input1, { target: { value: "线程一草稿" } });
+    fireEvent.paste(input1, {
+      clipboardData: {
+        files: [new File(["t1"], "thread1.txt", { type: "text/plain" })],
+        getData: () => "",
+      },
+    });
+    expect(screen.getByTestId("attachment-chip:thread1.txt")).toBeInTheDocument();
+
+    // Switch to thread 2 (`thr_kv_cache`) -> thread 1 draft & attachment MUST NOT leak!
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByTestId("attachment-chip:thread1.txt")).not.toBeInTheDocument();
+
+    // Add distinct draft + attachment on thread 2, open Settings and return -> thread 2 preserved
+    const input2 = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input2, { target: { value: "线程二草稿" } });
+    fireEvent.paste(input2, {
+      clipboardData: {
+        files: [new File(["t2"], "thread2.txt", { type: "text/plain" })],
+        getData: () => "",
+      },
+    });
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("chat-settings-close"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("线程二草稿");
+    expect(screen.getByTestId("attachment-chip:thread2.txt")).toBeInTheDocument();
+
+    // Switch back to thread 1 -> thread 1 draft & attachment still intact, thread 2 isolated
+    fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("线程一草稿");
+    expect(screen.getByTestId("attachment-chip:thread1.txt")).toBeInTheDocument();
+    expect(screen.queryByTestId("attachment-chip:thread2.txt")).not.toBeInTheDocument();
+
+    // New thread screen starts clean (neither thread's draft leaks), and its own attachment clears on sign-out
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+    expect(screen.queryByTestId("attachment-chip:thread1.txt")).not.toBeInTheDocument();
+    const newInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(newInput, { target: { value: "新对话草稿" } });
+    fireEvent.paste(newInput, {
+      clipboardData: {
+        files: [new File(["new"], "new-draft.txt", { type: "text/plain" })],
+        getData: () => "",
+      },
+    });
+    expect(screen.getByTestId("attachment-chip:new-draft.txt")).toBeInTheDocument();
+
+    // Send on thread 2 clears thread 2's draft & attachment while leaving thread 1 untouched
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    fireEvent.click(screen.getByTestId("send-btn"));
+    await waitFor(() => {
+      expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("");
+      expect(screen.queryByTestId("attachment-chip:thread2.txt")).not.toBeInTheDocument();
+    });
+
+    // Sign out clears remaining unsent drafts & attachments
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-nav:account"));
+    fireEvent.click(screen.getByTestId("switch-signin-btn"));
+    expect(screen.getByTestId("signin-screen")).toBeInTheDocument();
+
+    demo.close();
+  });
+
+  it("renders compact self-start settings tabs, real notification controls, and reliable Web Push state across remount/retry/unsubscribe/denied/offline/absent", async () => {
+    // 1. Verify compact intrinsic-width self-start CSS contract for Settings tabs (without breaking Usage/Tasks)
+    const nodeProcess = Reflect.get(globalThis, "process") as {
+      cwd(): string;
+      getBuiltinModule(id: string): {
+        readFileSync(path: string, encoding: string): string;
+        resolve(...paths: string[]): string;
+      };
+    };
+    const fs = nodeProcess.getBuiltinModule("node:fs");
+    const path = nodeProcess.getBuiltinModule("node:path");
+    const appCss = fs.readFileSync(path.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
+    expect(appCss).toMatch(/\.bosun-settings-panel \.bosun-usage-seggroup\s*\{[\s\S]*align-self:\s*flex-start;[\s\S]*width:\s*fit-content;[\s\S]*max-width:\s*100%;[\s\S]*overflow-x:\s*auto;/);
+
+    // Save/restore mocked globals safely so zero OS prompts or external requests ever happen
+    const origNotification = Reflect.get(globalThis, "Notification");
+    const origPushManager = Reflect.get(window, "PushManager");
+    const origServiceWorkerDesc = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    let mockPermission: NotificationPermission = "default";
+    let nextRequestPermission: NotificationPermission = "granted";
+    let currentSubscription: {
+      toJSON: () => { endpoint: string; keys: { p256dh: string; auth: string } };
+      unsubscribe: () => Promise<boolean>;
+    } | null = null;
+    let unsubscribedCalls = 0;
+
+    const makeMockSub = () => ({
+      toJSON: () => ({
+        endpoint: "https://push.local.test/sub/1",
+        keys: { p256dh: "mock_p256dh", auth: "mock_auth" },
+      }),
+      unsubscribe: async () => {
+        unsubscribedCalls++;
+        currentSubscription = null;
+        return true;
+      },
+    });
+
+    const MockNotification = {
+      get permission(): NotificationPermission {
+        return mockPermission;
+      },
+      requestPermission: async (): Promise<NotificationPermission> => {
+        mockPermission = nextRequestPermission;
+        return mockPermission;
+      },
+    };
+    Object.defineProperty(globalThis, "Notification", { value: MockNotification, configurable: true, writable: true });
+    Object.defineProperty(window, "PushManager", { value: function PushManager() {}, configurable: true, writable: true });
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        ready: Promise.resolve({
+          pushManager: {
+            getSubscription: async () => currentSubscription,
+            subscribe: async () => {
+              currentSubscription = makeMockSub();
+              return currentSubscription;
+            },
+          },
+        }),
+      },
+    });
+
+    try {
+      setDesktopViewport();
+
+      // 2. Absent `registerWebPush` (e.g. desktop bridge): toggle MUST be disabled and never fake success
+      const baseNoPush = new DemoDataSource();
+      const noPushSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(baseNoPush)), baseNoPush, {
+        mode: "live" as const,
+        registerWebPush: undefined,
+        getWebPushCapability: undefined,
+        getRegisteredWebPush: undefined,
+      });
+      const { unmount: unmountNoPush } = render(<App initialSource={noPushSource} />);
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      fireEvent.click(screen.getByTestId("settings-nav:chat"));
+      fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+      expect(screen.getByTestId("web-push-toggle")).toBeDisabled();
+      expect(screen.getByTestId("notify-lockscreen-note")).toBeInTheDocument();
+      unmountNoPush();
+      baseNoPush.close();
+
+      // 3. Real live-like source with mocked registerWebPush: timeout/false -> retry -> persist across remount -> unsubscribe failure/retry -> denied/refresh -> offline
+      const baseLive = new DemoDataSource();
+      let connState: "connected" | "offline" = "connected";
+      let nextRegisterResult = false;
+      let registeredPayload: { endpoint: string; p256dh: string; auth: string } | null = null;
+      const registerCalls: ({ endpoint: string; p256dh: string; auth: string } | null)[] = [];
+      const livePushSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(baseLive)), baseLive, {
+        mode: "live" as const,
+        connection: () => connState,
+        getWebPushCapability: () => ({ supported: true, vapidPublicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U" }),
+        getRegisteredWebPush: () => registeredPayload,
+        registerWebPush: async (payload: { endpoint: string; p256dh: string; auth: string } | null) => {
+          registerCalls.push(payload);
+          if (connState !== "connected") return false;
+          if (!nextRegisterResult) return false;
+          registeredPayload = payload;
+          return true;
+        },
+      });
+
+      const { unmount: unmountLive } = render(<App initialSource={livePushSource} />);
+      // Open a thread first so per-thread mute row renders in Notifications
+      fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      fireEvent.click(screen.getByTestId("settings-nav:chat"));
+      fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+
+      // Real controls present: compact tabs, permission status, content privacy toggle, current thread mute, lockscreen note
+      expect(screen.getByTestId("settings-tab")).toBeInTheDocument();
+      expect(screen.getByTestId("web-push-permission")).toHaveTextContent("未询问");
+      const contentToggle = screen.getByTestId("notify-content-toggle");
+      expect(contentToggle).toHaveAttribute("aria-checked", "false");
+      fireEvent.click(contentToggle);
+      expect(contentToggle).toHaveAttribute("aria-checked", "true");
+
+      // Per-thread mute toggle works and lists muted thread with unmute button
+      fireEvent.click(screen.getByTestId("notify-mute-current"));
+      expect(screen.getByTestId("notify-mute-current")).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByTestId("unmute:thr_web_push")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("unmute:thr_web_push"));
+      expect(screen.getByTestId("notify-mute-current")).toHaveAttribute("aria-checked", "false");
+
+      // Denied permission -> toggle disabled; changing permission to granted + clicking Refresh updates live state!
+      nextRequestPermission = "denied";
+      fireEvent.click(screen.getByTestId("notify-permission-btn"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-permission")).toHaveTextContent("已拒绝");
+        expect(screen.getByTestId("web-push-toggle")).toBeDisabled();
+      });
+      mockPermission = "granted";
+      fireEvent.click(screen.getByTestId("web-push-refresh"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-permission")).toHaveTextContent("已允许");
+        expect(screen.getByTestId("web-push-toggle")).not.toBeDisabled();
+      });
+
+      // Enable when relay returns false (e.g. ACK timeout/rejected) -> stays OFF with error + Retry
+      nextRegisterResult = false;
+      fireEvent.click(screen.getByTestId("web-push-toggle"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-error")).toBeInTheDocument();
+        expect(screen.getByTestId("web-push-retry")).toBeInTheDocument();
+        expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "false");
+      });
+
+      // Retry when relay confirms -> flips ON cleanly!
+      nextRegisterResult = true;
+      fireEvent.click(screen.getByTestId("web-push-retry"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "true");
+        expect(screen.queryByTestId("web-push-error")).not.toBeInTheDocument();
+      });
+
+      // Close Settings and reopen Notifications (full remount!) -> MUST stay ON (never reset to false!)
+      fireEvent.click(screen.getByTestId("chat-settings-close"));
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      fireEvent.click(screen.getByTestId("settings-nav:chat"));
+      fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+      expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "true");
+
+      // Unsubscribe when offline -> fails honestly, stays ON, offers Retry
+      connState = "offline";
+      fireEvent.click(screen.getByTestId("web-push-toggle"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-error")).toHaveTextContent("连接已断开");
+        expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "true");
+        expect(screen.getByTestId("web-push-retry")).toBeInTheDocument();
+      });
+
+      // Reconnect + retry unsubscribe -> flips OFF and unsubscribes browser PushSubscription!
+      connState = "connected";
+      nextRegisterResult = true;
+      fireEvent.click(screen.getByTestId("web-push-retry"));
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "false");
+        expect(registeredPayload).toBeNull();
+      });
+      expect(unsubscribedCalls).toBeGreaterThanOrEqual(1);
+      expect(registerCalls.some(c => c === null)).toBe(true);
+
+      // Stale ACK timeout -> actionable Retry calls reconnectForWebPush() before succeeding on fresh connection,
+      // and rapid double-clicks are guarded against concurrent mutations!
+      let staleSession = false;
+      let reconnectCalls = 0;
+      let slowResolve: ((ok: boolean) => void) | null = null;
+      let slowCalls = 0;
+      const staleBase = new DemoDataSource();
+      const staleSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(staleBase)), staleBase, {
+        mode: "live" as const,
+        accountId: "acc_push_stale",
+        deviceId: "dev_push_stale",
+        connection: () => "connected" as const,
+        getWebPushCapability: () => ({ supported: true, vapidPublicKey: "BEl62iUYgUivxIkv69yViEuiBIa-Ib9-SkvMeAtA3LFgDzkrxZJjSgSnfckjBJuBkr3qBUYIHBQFLXYp5Nksh8U" }),
+        getRegisteredWebPush: () => null,
+        isWebPushSessionStale: () => staleSession,
+        reconnectForWebPush: async () => {
+          reconnectCalls++;
+          staleSession = false;
+          return true;
+        },
+        registerWebPush: async () => {
+          slowCalls++;
+          if (slowCalls === 1) {
+            return new Promise<boolean>(res => {
+              slowResolve = res;
+            });
+          }
+          return true;
+        },
+      });
+      unmountLive();
+      baseLive.close();
+
+      const { unmount: unmountStale } = render(<App initialSource={staleSource} />);
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      fireEvent.click(screen.getByTestId("settings-nav:chat"));
+      fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+      // Double-click toggle while first attempt is pending -> guarded to 1 call
+      fireEvent.click(screen.getByTestId("web-push-toggle"));
+      fireEvent.click(screen.getByTestId("web-push-toggle"));
+      await waitFor(() => expect(slowCalls).toBe(1));
+      staleSession = true;
+      act(() => {
+        slowResolve?.(false);
+      });
+      await waitFor(() => {
+        expect(screen.getByTestId("web-push-error")).toHaveTextContent("超时");
+        expect(screen.getByTestId("web-push-retry")).toBeInTheDocument();
+      });
+      // Clicking Retry triggers reconnectForWebPush() and then succeeds on the fresh connection
+      fireEvent.click(screen.getByTestId("web-push-retry"));
+      await waitFor(() => {
+        expect(reconnectCalls).toBe(1);
+        expect(screen.getByTestId("web-push-toggle")).toHaveAttribute("aria-checked", "true");
+      });
+      unmountStale();
+      staleBase.close();
+    } finally {
+      Object.defineProperty(globalThis, "Notification", { value: origNotification, configurable: true, writable: true });
+      Object.defineProperty(window, "PushManager", { value: origPushManager, configurable: true, writable: true });
+      if (origServiceWorkerDesc) {
+        Object.defineProperty(navigator, "serviceWorker", origServiceWorkerDesc);
+      } else {
+        Reflect.deleteProperty(navigator, "serviceWorker");
+      }
+    }
+  });
+
+  it("wires notifyShowContent and account-isolated thread mute into real local incoming alerts on desktop and mobile", async () => {
+    const makeAlertSource = (accountId: string) => {
+      const base = new DemoDataSource();
+      const extra: import("@bosun/client-core").AttentionItem[] = [];
+      const listeners = new Set<(ev: import("@bosun/client-core").DataEvent) => void>();
+      const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+        accountId,
+        deviceId: `dev_${accountId}`,
+        attentionItems: () => [...extra, ...base.attentionItems()],
+        subscribe: (fn: (ev: import("@bosun/client-core").DataEvent) => void) => {
+          listeners.add(fn);
+          const unsub = base.subscribe(fn);
+          return () => {
+            listeners.delete(fn);
+            unsub();
+          };
+        },
+      });
+      const pushAlert = (id: string, threadId: string, title: string, subtitle: string) => {
+        extra.unshift({
+          id,
+          threadId,
+          threadTitle: title,
+          machineId: "dev_macbook_pro",
+          machineName: "MacBook Pro",
+          runtime: "Claude Code",
+          kind: "approval",
+          itemId: `itm_${id}`,
+          title,
+          subtitle,
+          ts: Date.now(),
+        });
+        for (const l of listeners) l({ type: "threads" });
+      };
+      return { base, source, pushAlert };
+    };
+
+    // 1. Desktop: default notifyShowContent=false hides title/command plaintext; toggling true reveals locally; muting suppresses!
+    setDesktopViewport();
+    const accA = makeAlertSource("acc_alpha");
+    const { unmount: unmountA } = render(<App initialSource={accA.source} />);
+    // Stay on thr_kv_cache so an alert for thr_web_push arrives on a background thread
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+
+    act(() => {
+      accA.pushAlert("att_secret_1", "thr_web_push", "Secret PR Thread", "rm -rf /sensitive/command");
+    });
+    const banner1 = await screen.findByTestId("notify-banner:att_secret_1");
+    expect(banner1).toHaveTextContent("有新的待处理提醒");
+    expect(banner1.textContent).not.toContain("Secret PR Thread");
+    expect(banner1.textContent).not.toContain("rm -rf /sensitive/command");
+
+    // Enable `notifyShowContent` in Settings -> local banner immediately shows content!
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-nav:chat"));
+    fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+    fireEvent.click(screen.getByTestId("notify-content-toggle"));
+    expect(screen.getByTestId("notify-banner:att_secret_1")).toHaveTextContent("Secret PR Thread");
+    expect(screen.getByTestId("notify-banner:att_secret_1")).toHaveTextContent("rm -rf /sensitive/command");
+
+    // Mute thr_web_push right from the banner -> dismisses & suppresses subsequent alerts for thr_web_push under acc_alpha!
+    fireEvent.click(screen.getByTestId("notify-banner-mute:att_secret_1"));
+    expect(screen.queryByTestId("notify-banner:att_secret_1")).not.toBeInTheDocument();
+    act(() => {
+      accA.pushAlert("att_muted_2", "thr_web_push", "Muted Followup", "should be suppressed");
+    });
+    expect(screen.queryByTestId("notify-banner:att_muted_2")).not.toBeInTheDocument();
+
+    // Unmute in Settings -> subsequent alert for thr_web_push appears again!
+    fireEvent.click(screen.getByTestId("unmute:thr_web_push"));
+    act(() => {
+      accA.pushAlert("att_unmuted_3", "thr_web_push", "Unmuted Alert", "visible again");
+    });
+    expect(await screen.findByTestId("notify-banner:att_unmuted_3")).toHaveTextContent("Unmuted Alert");
+
+    // Re-mute thr_web_push under acc_alpha before switching to acc_beta to test account isolation!
+    fireEvent.click(screen.getByTestId("notify-banner-mute:att_unmuted_3"));
+    unmountA();
+    accA.base.close();
+
+    // 2. Mobile under a DIFFERENT account (`acc_beta`) with NO localStorage reset between accounts:
+    // acc_alpha's mute AND acc_alpha's notifyShowContent opt-in MUST NOT leak to acc_beta!
+    setMobileViewport();
+    const accB = makeAlertSource("acc_beta");
+    const { unmount: unmountB } = render(<App initialSource={accB.source} />);
+    act(() => {
+      accB.pushAlert("att_beta_1", "thr_web_push", "Beta Account Alert", "isolated from alpha mute");
+    });
+    const betaBanner = await screen.findByTestId("notify-banner:att_beta_1");
+    expect(betaBanner).toHaveTextContent("有新的待处理提醒");
+    expect(betaBanner.textContent).not.toContain("Beta Account Alert");
+    expect(betaBanner.textContent).not.toContain("isolated from alpha mute");
+
+    // Account B opts in locally via mobile Settings -> Notifications, and sees its own alert content
+    fireEvent.click(screen.getByTestId("tab:settings"));
+    fireEvent.click(screen.getByTestId("settings-row-notifications"));
+    expect(screen.getByTestId("notify-content-toggle")).toHaveAttribute("aria-checked", "false");
+    fireEvent.click(screen.getByTestId("notify-content-toggle"));
+    expect(screen.getByTestId("notify-banner:att_beta_1")).toHaveTextContent("Beta Account Alert");
+    expect(screen.getByTestId("notify-banner:att_beta_1")).toHaveTextContent("isolated from alpha mute");
+    unmountB();
+    accB.base.close();
+
+    // 3. A third account (`acc_gamma`) on the same device STILL defaults to private with no reset
+    setDesktopViewport();
+    const accC = makeAlertSource("acc_gamma");
+    const { unmount: unmountC } = render(<App initialSource={accC.source} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    act(() => {
+      accC.pushAlert("att_gamma_1", "thr_web_push", "Gamma Private Alert", "secret gamma command");
+    });
+    const gammaBanner = await screen.findByTestId("notify-banner:att_gamma_1");
+    expect(gammaBanner).toHaveTextContent("有新的待处理提醒");
+    expect(gammaBanner.textContent).not.toContain("Gamma Private Alert");
+    expect(gammaBanner.textContent).not.toContain("secret gamma command");
+    unmountC();
+    accC.base.close();
+  });
+
+  it("bounds serviceWorker.ready so an absent or hanging registration recovers instead of hanging forever", async () => {
+    const origNotification = Reflect.get(globalThis, "Notification");
+    const origPushManager = Reflect.get(window, "PushManager");
+    const origSwDesc = Object.getOwnPropertyDescriptor(navigator, "serviceWorker");
+
+    Object.defineProperty(globalThis, "Notification", {
+      value: { permission: "granted", requestPermission: async () => "granted" },
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(window, "PushManager", {
+      value: function PushManager() {},
+      configurable: true,
+      writable: true,
+    });
+    Object.defineProperty(navigator, "serviceWorker", {
+      configurable: true,
+      value: {
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        // Never settles (simulates failed/missing SW registration)
+        ready: new Promise(() => {}),
+      },
+    });
+
+    const base = new DemoDataSource();
+    const hangingSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+      mode: "live" as const,
+      connection: () => "connected" as const,
+      getWebPushCapability: () => ({ supported: true, vapidPublicKey: "BTestKey" }),
+      getRegisteredWebPush: () => null,
+      registerWebPush: async () => true,
+    });
+
+    function Harness() {
+      const push = useWebPush(hangingSource, "https://relay.bosun.test", undefined, 30);
+      return (
+        <div>
+          <span data-testid="sw-checking">{String(push.checking)}</span>
+          <span data-testid="sw-pending">{String(push.pending)}</span>
+          <span data-testid="sw-error">{push.errorMessage ?? ""}</span>
+          <button type="button" data-testid="sw-enable" onClick={() => void push.enable()}>enable</button>
+        </div>
+      );
+    }
+
+    try {
+      const { unmount } = render(<Harness />);
+      await waitFor(() => {
+        expect(screen.getByTestId("sw-checking")).toHaveTextContent("false");
+        expect(screen.getByTestId("sw-error")).toHaveTextContent("后台服务未就绪");
+      });
+      fireEvent.click(screen.getByTestId("sw-enable"));
+      await waitFor(() => {
+        expect(screen.getByTestId("sw-pending")).toHaveTextContent("false");
+        expect(screen.getByTestId("sw-error")).toHaveTextContent("后台服务未就绪");
+      });
+      unmount();
+    } finally {
+      base.close();
+      Object.defineProperty(globalThis, "Notification", { value: origNotification, configurable: true, writable: true });
+      Object.defineProperty(window, "PushManager", { value: origPushManager, configurable: true, writable: true });
+      if (origSwDesc) Object.defineProperty(navigator, "serviceWorker", origSwDesc);
+      else Reflect.deleteProperty(navigator, "serviceWorker");
+    }
+  });
+
+  it("opens and visibly focuses New Thread from sidebar, ⌘N, ⌘K, mobile, already-on-draft, zero threads, and zero machines without losing drafts", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    let createCalls = 0;
+    const origCreate = demo.createThread.bind(demo);
+    demo.createThread = async input => {
+      createCalls++;
+      return origCreate(input);
+    };
+
+    const { unmount } = render(<App initialSource={demo} />);
+    // 1. Sidebar click opens New Thread and focuses composer
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(input);
+
+    // Type draft + attach file, then blur composer
+    fireEvent.change(input, { target: { value: "保留草稿不要丢失" } });
+    const fileInput = screen.getByTestId("mobile-composer").querySelector('input[type="file"]') as HTMLInputElement;
+    const file = new File(["notes"], "draft-plan.txt", { type: "text/plain" });
+    fireEvent.change(fileInput, { target: { files: [file] } });
+    expect(screen.getByTestId("attachment-chip:draft-plan.txt")).toBeInTheDocument();
+    input.blur();
+    expect(document.activeElement).not.toBe(input);
+
+    // 2. Clicking sidebar New Thread AGAIN while ALREADY on draft focuses composer with visible pulse, preserves draft & attachment, never creates duplicates!
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(document.activeElement).toBe(input);
+    expect(screen.getByTestId("composer-card")).toHaveAttribute("data-focus-pulse", "true");
+    expect(input.value).toBe("保留草稿不要丢失");
+    expect(screen.getByTestId("attachment-chip:draft-plan.txt")).toBeInTheDocument();
+    expect(createCalls).toBe(0);
+
+    // 3. ⌘N from inside Settings closes Settings, opens New Thread, preserves draft & focuses composer
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(screen.queryByTestId("chat-settings")).not.toBeInTheDocument();
+    const inputAfterShortcut = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    expect(document.activeElement).toBe(inputAfterShortcut);
+    expect(inputAfterShortcut.value).toBe("保留草稿不要丢失");
+
+    // 4. ⌘K Command Palette -> 新建线程 closes palette and focuses composer
+    inputAfterShortcut.blur();
+    fireEvent.click(screen.getByTestId("desktop-search-btn"));
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("palette:command:new-thread"));
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(screen.getByTestId("composer-input"));
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("保留草稿不要丢失");
+    expect(createCalls).toBe(0);
+    unmount();
+    demo.close();
+
+    // 5. Zero threads AND zero machines: already on NewThreadScreen; clicking sidebar New Thread focuses composer & keeps machine setup actionable
+    const emptyBase = new DemoDataSource();
+    const zeroSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(emptyBase)), emptyBase, {
+      machines: () => [],
+      threads: () => [],
+      attentionItems: () => [],
+      subtasks: () => [],
+    });
+    const { unmount: unmountZero } = render(<App initialSource={zeroSource} />);
+    const zeroInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(zeroInput, { target: { value: "零机器草稿" } });
+    zeroInput.blur();
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(document.activeElement).toBe(zeroInput);
+    expect(screen.getByTestId("composer-card")).toHaveAttribute("data-focus-pulse", "true");
+    expect(zeroInput.value).toBe("零机器草稿");
+    // Machine setup guide remains actionable
+    fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
+    expect(screen.getByTestId("connect-machine-guide")).toBeInTheDocument();
+    unmountZero();
+    emptyBase.close();
+
+    // 6. Mobile: tapping '+' opens New Thread and focuses composer
+    setMobileViewport();
+    const mobileDemo = new DemoDataSource();
+    const { unmount: unmountMobile } = render(<App initialSource={mobileDemo} />);
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(document.activeElement).toBe(screen.getByTestId("composer-input"));
+    unmountMobile();
+    mobileDemo.close();
+  });
+
+  it("restores NSH CommandPalette (populated query, message hit routing, Escape/IME, rerender retention), portaled ChoiceSelect Escape layering, and zero-machine Tasks guidance", async () => {
+    setDesktopViewport();
+    const base = new DemoDataSource();
+    const listeners = new Set<(ev: import("@bosun/client-core").DataEvent) => void>();
+    const liveDemo: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+      subscribe: (fn: (ev: import("@bosun/client-core").DataEvent) => void) => {
+        listeners.add(fn);
+        const unsub = base.subscribe(fn);
+        return () => {
+          listeners.delete(fn);
+          unsub();
+        };
+      },
+    });
+
+    const { unmount } = render(<App initialSource={liveDemo} />);
+
+    // Open ⌘K Command Palette from a focused button -> verify Shift+Tab stays trapped inside modal & Escape restores prior focus!
+    const searchBtn = screen.getByTestId("desktop-search-btn");
+    searchBtn.focus();
+    fireEvent.click(searchBtn);
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    expect(screen.getByTestId("palette-section:recent")).toHaveTextContent("最近线程");
+    expect(screen.getByTestId("palette-section:commands")).toHaveTextContent("命令");
+
+    const searchInput = screen.getByTestId("command-palette-input") as HTMLInputElement;
+    searchInput.focus();
+    // Shift+Tab from the search input MUST stay inside the palette dialog (never escaping to status-connection behind modal!)
+    fireEvent.keyDown(searchInput, { key: "Tab", shiftKey: true });
+    expect(screen.getByTestId("command-palette").contains(document.activeElement)).toBe(true);
+    searchInput.focus();
+
+    // Pressing Escape dismisses the palette AND restores focus to the prior trigger button (never leaving focus on BODY)
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(searchBtn);
+    });
+
+    // Reopen palette to test populated query, message hit routing, IME guard, and rerender preservation
+    fireEvent.click(searchBtn);
+    const searchInputLive = screen.getByTestId("command-palette-input") as HTMLInputElement;
+    searchInputLive.focus();
+    fireEvent.change(searchInputLive, { target: { value: "KV" } });
+
+    // Background source tick rerender MUST preserve both typed query and input focus!
+    act(() => {
+      for (const l of listeners) l({ type: "threads" });
+    });
+    expect((screen.getByTestId("command-palette-input") as HTMLInputElement).value).toBe("KV");
+    expect(document.activeElement).toBe(screen.getByTestId("command-palette-input"));
+
+    // Shows matching threads & real message hits; archive filter lives inside the compact filter popover
+    expect(screen.getByTestId("palette-section:threads")).toHaveTextContent("线程");
+    expect(screen.getByTestId("palette-section:messages")).toBeInTheDocument();
+    expect(screen.getByTestId("palette-filter-toggle")).toBeInTheDocument();
+    const firstMsgHit = screen
+      .getByTestId("palette-section:messages")
+      .querySelector('[data-testid^="match:"]') as HTMLElement | null;
+    expect(firstMsgHit).not.toBeNull();
+
+    // IME composition guard: ArrowDown / Enter / Escape while composing do NOT close or execute
+    fireEvent.compositionStart(searchInputLive);
+    fireEvent.keyDown(searchInputLive, { key: "Enter" });
+    fireEvent.keyDown(searchInputLive, { key: "Escape" });
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    fireEvent.compositionEnd(searchInputLive);
+
+    // Clicking a real message hit navigates directly to that thread and closes palette
+    fireEvent.click(firstMsgHit!);
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(screen.getByTestId("thread-screen")).toBeInTheDocument();
+
+    // Reopen palette: non-matching query shows clean empty message, Clear restores focus, Enter runs selected command
+    fireEvent.click(screen.getByTestId("desktop-search-btn"));
+    const searchInput2 = screen.getByTestId("command-palette-input") as HTMLInputElement;
+    fireEvent.change(searchInput2, { target: { value: "zzzz_no_such_match_999" } });
+    expect(screen.getByTestId("palette-no-messages")).toHaveTextContent("没有匹配的消息");
+    fireEvent.click(screen.getByTestId("search-clear"));
+    expect(searchInput2.value).toBe("");
+    expect(document.activeElement).toBe(searchInput2);
+    fireEvent.change(searchInput2, { target: { value: "打开任务" } });
+    expect(screen.getByTestId("palette:command:tasks")).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(searchInput2, { key: "Enter" });
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-board")).toBeInTheDocument();
+    // Single heading only (no duplicate `任务` title in top bar!)
+    expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
+
+    // Open TaskOrchestratorModal -> ZERO native <select>; ChoiceSelect is portaled to document.body & Escape closes ONLY the dropdown!
+    fireEvent.click(screen.getByTestId("task-board-orchestrate"));
+    expect(screen.getByTestId("task-orchestrator-modal")).toBeInTheDocument();
+    expect(document.querySelectorAll("select").length).toBe(0);
+    const leadMachineCombo = screen.getByTestId("orchestrator-lead-machine");
+    expect(leadMachineCombo).toHaveAttribute("role", "combobox");
+    fireEvent.click(leadMachineCombo);
+    const leadMenu = screen.getByTestId("orchestrator-lead-machine:menu");
+    expect(leadMenu.parentElement).toBe(document.body);
+    // First Escape closes ONLY the ChoiceSelect popover, NOT the TaskOrchestratorModal!
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("orchestrator-lead-machine:menu")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-orchestrator-modal")).toBeInTheDocument();
+    // Second Escape closes the modal cleanly
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("task-orchestrator-modal")).not.toBeInTheDocument();
+
+    // Open Settings -> Machines -> ZERO native <select>; Escape closes ONLY open ChoiceSelect, NOT Settings!
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    fireEvent.click(screen.getByTestId("settings-nav:machines"));
+    expect(document.querySelectorAll("select").length).toBe(0);
+    const cleanupCombo = screen.getByTestId("settings-workspace-cleanup");
+    fireEvent.click(cleanupCombo);
+    const cleanupMenu = screen.getByTestId("settings-workspace-cleanup:menu");
+    expect(cleanupMenu.parentElement).toBe(document.body);
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("settings-workspace-cleanup:menu")).not.toBeInTheDocument();
+    expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
+    // Reopen and pick 6h
+    fireEvent.click(cleanupCombo);
+    fireEvent.click(screen.getByTestId("settings-workspace-cleanup:6h"));
+    expect(screen.getByTestId("settings-workspace-cleanup")).toHaveTextContent("6 小时后");
+    fireEvent.click(screen.getByTestId("chat-settings-close"));
+
+    // Verify CSS hygiene: inner composite & palette inputs + standalone .field/.bosun-orch-textarea use rounded focus ring,
+    // while global button/a/:focus-visible remains intact (no blanket focus suppression)
+    const nodeProcess = Reflect.get(globalThis, "process") as {
+      cwd: () => string;
+      getBuiltinModule: (id: string) => unknown;
+    };
+    const fsMod = nodeProcess.getBuiltinModule("node:fs") as { readFileSync: (p: string, enc: string) => string };
+    const pathMod = nodeProcess.getBuiltinModule("node:path") as { resolve: (...parts: string[]) => string };
+    const css = fsMod.readFileSync(pathMod.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
+    expect(css).toMatch(/\.bosun-composite-field--palette:focus-within\s*\{/);
+    expect(css).toMatch(/\.bosun-composite-input:focus,\s*\.bosun-composite-input:focus-visible\s*\{[^}]*outline:\s*none;/);
+    expect(css).toMatch(/\.field:focus,\s*\.field:focus-visible\s*\{[^}]*outline:\s*none;[^}]*box-shadow:/);
+    expect(css).toMatch(/\.bosun-composite-field:focus-within\s*\{/);
+    expect(css).toMatch(/button:focus-visible,\s*input:focus-visible/);
+    expect(css.indexOf(".bosun-dialog-backdrop.bosun-dialog-backdrop--palette")).toBeGreaterThan(
+      css.indexOf(".bosun-dialog-backdrop {"),
+    );
+    expect(css).toMatch(
+      /\.bosun-dialog-backdrop\.bosun-dialog-backdrop--palette\s*\{[^}]*align-items:\s*flex-start;[^}]*max\(24px,\s*min\(96px,\s*calc\(\(100vh - 520px\) \/ 2\)\)\)/,
+    );
+    unmount();
+    base.close();
+
+    // Zero-machine Tasks view (desktop list + map): single heading, explained disabled button, actionable `连接机器` button
+    const zBase = new DemoDataSource();
+    const zeroTasksSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(zBase)), zBase, {
+      machines: () => [],
+      threads: () => [],
+      subtasks: () => [],
+      attentionItems: () => [],
+    });
+    const { unmount: unmountZeroTasks } = render(<App initialSource={zeroTasksSource} />);
+    fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
+    expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-board-orchestrate")).toBeDisabled();
+    expect(screen.getByTestId("task-board-orchestrate")).toHaveAttribute("title", expect.stringContaining("连接"));
+    expect(screen.getByTestId("task-board-empty")).toHaveTextContent("还没有已连接的机器");
+    // Switch to map view too -> also explains zero machines & keeps `连接机器` actionable
+    fireEvent.click(screen.getByTestId("task-view-map"));
+    expect(screen.getByTestId("task-map-orchestrate")).toBeDisabled();
+    expect(screen.getByTestId("task-map-empty")).toHaveTextContent("还没有已连接的机器");
+    fireEvent.click(screen.getByTestId("tasks-connect-machine-btn"));
+    expect(screen.getByTestId("chat-settings")).toBeInTheDocument();
+    expect(screen.getByTestId("settings-machine-page")).toBeInTheDocument();
+    unmountZeroTasks();
+    zBase.close();
+  });
+
+  it("redesigned single-column search: icon filter popover, nested Escape, machine-scoped projects, in-place stripped-markdown preview, archived/deleted/secret boundaries, and mobile access", async () => {
+    setDesktopViewport();
+    const base = new DemoDataSource();
+    let markReadCalls = 0;
+    const origMarkRead = base.markThreadRead.bind(base);
+    base.markThreadRead = async id => {
+      markReadCalls++;
+      return origMarkRead(id);
+    };
+
+    // Archive one real thread (`thr_web_push`) to test `包含归档` default OFF -> ON toggle
+    const archivedThreadId = base.threads().find(t => t.id !== "thr_kv_cache")!.id;
+    const archivedThreadTitle = base.threads().find(t => t.id === archivedThreadId)!.title;
+    await base.setThreadArchived(archivedThreadId, true);
+
+    // Inject markdown-formatted message, secret item, deleted artifact, active HTML artifact,
+    // and an archived-thread artifact to verify clean stripping & strict security boundaries.
+    const origThread = base.thread.bind(base);
+    const searchSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(base)), base, {
+      thread: (id: string) => {
+        const snap = origThread(id);
+        if (!snap) return snap;
+        if (id === archivedThreadId) {
+          return {
+            ...snap,
+            items: [
+              ...snap.items,
+              {
+                id: "it_art_archived_only",
+                kind: "artifact" as const,
+                ts: Date.now() - 250,
+                title: "归档线程专属产物.md",
+                artifactKind: "markdown" as const,
+                mime: "text/markdown",
+                bytes: 512,
+                version: 1,
+                state: "active" as const,
+                previewText: "ARCHIVED_ARTIFACT_PAYLOAD",
+              },
+            ],
+          };
+        }
+        if (id !== "thr_kv_cache") return snap;
+        return {
+          ...snap,
+          items: [
+            ...snap.items,
+            {
+              id: "it_md_clean",
+              kind: "assistant" as const,
+              ts: Date.now() - 100,
+              md: "## **总结**\n已修复 `kv_cache` 溢出问题，详见 [基准报告](https://example.test/bench)。",
+            },
+            {
+              id: "it_secret_guard",
+              kind: "secret" as const,
+              ts: Date.now() - 500,
+              label: "TOP_SECRET_API_KEY_XYZ987",
+              envName: "TOP_SECRET_API_KEY_XYZ987",
+              description: "SUPER_SENSITIVE_TOKEN_DO_NOT_INDEX",
+              state: "pending" as const,
+            },
+            {
+              id: "it_art_deleted",
+              kind: "artifact" as const,
+              ts: Date.now() - 400,
+              title: "DELETED_ARTIFACT_HIDDEN_999.md",
+              artifactKind: "markdown" as const,
+              mime: "text/markdown",
+              bytes: 128,
+              version: 1,
+              state: "deleted" as const,
+              previewText: "DELETED_ARTIFACT_BODY_SHOULD_NEVER_SHOW",
+            },
+            {
+              id: "it_art_safe_html",
+              kind: "artifact" as const,
+              ts: Date.now() - 300,
+              title: "KV 基准报告",
+              artifactKind: "html" as const,
+              mime: "text/html",
+              bytes: 2048,
+              version: 2,
+              state: "active" as const,
+              previewText: "**吞吐提升** `2.4x`，无 OOM",
+              previewHtml: '<img src="x" data-testid="xss-probe" onerror="window.__xss=1" /><script>window.__xss=2</script>',
+            },
+          ],
+        };
+      },
+    });
+
+    const { unmount } = render(<App initialSource={searchSource} />);
+
+    // Preserve unsent draft in New Thread across search interactions
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    const draftInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(draftInput, { target: { value: "保留草稿：单栏搜索测试" } });
+
+    // Open search palette: calm single-column layout (NO persistent filter strip, NO active chips initially)
+    const searchBtn = screen.getByTestId("desktop-search-btn");
+    searchBtn.focus();
+    fireEvent.click(searchBtn);
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette")).toHaveTextContent("仅搜索当前账号已加载数据");
+    expect(screen.queryByTestId("palette-filter-popover")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("palette-active-chips")).not.toBeInTheDocument();
+
+    // Open Filter Popover via icon button -> open State ChoiceSelect -> Escape unwinds strictly one layer at a time!
+    fireEvent.click(screen.getByTestId("palette-filter-toggle"));
+    expect(screen.getByTestId("palette-filter-popover")).toBeInTheDocument();
+    expect(screen.getByTestId("search-archived")).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(screen.getByTestId("palette-filter-state"));
+    expect(screen.getByTestId("palette-filter-state:menu")).toBeInTheDocument();
+    // 1st Escape: closes ONLY ChoiceSelect dropdown (Filter Popover + Palette stay open)
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("palette-filter-state:menu")).not.toBeInTheDocument();
+    expect(screen.getByTestId("palette-filter-popover")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    // 2nd Escape: closes ONLY Filter Popover (Palette stays open & focus returns to filter toggle)
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(screen.queryByTestId("palette-filter-popover")).not.toBeInTheDocument();
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(screen.getByTestId("palette-filter-toggle"));
+    });
+
+    // Archived thread AND its artifacts are excluded by default, revealed ONLY when `包含归档` is turned ON
+    const paletteInput = screen.getByTestId("command-palette-input") as HTMLInputElement;
+    fireEvent.change(paletteInput, { target: { value: archivedThreadTitle.slice(0, 8) } });
+    expect(screen.queryByTestId(`palette:thread:${archivedThreadId}`)).not.toBeInTheDocument();
+    fireEvent.change(paletteInput, { target: { value: "归档线程专属产物" } });
+    expect(screen.queryByTestId(`palette:artifact:${archivedThreadId}:it_art_archived_only`)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("palette-filter-toggle"));
+    fireEvent.click(screen.getByTestId("search-archived"));
+    expect(screen.getByTestId("palette-active-chips")).toBeInTheDocument();
+    expect(screen.getByTestId("palette-chip:archived")).toHaveTextContent("包含归档");
+    expect(screen.getByTestId(`palette:artifact:${archivedThreadId}:it_art_archived_only`)).toBeInTheDocument();
+    // Clear via active chip × button -> chips strip disappears again!
+    fireEvent.click(screen.getByTestId("palette-chip-remove:archived"));
+    expect(screen.queryByTestId("palette-active-chips")).not.toBeInTheDocument();
+
+    // Same project ID & name (`prj_bosun` / `bosun`) on TWO DIFFERENT machines (`MacBook Pro` vs `build-arm-02`)
+    // MUST BOTH appear under Projects without mixing or disappearing!
+    fireEvent.change(paletteInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("palette-tab:projects"));
+    const macBosunKey = "dev_macbook_pro::id:prj_bosun";
+    const armBosunKey = "dev_build_arm_02::id:prj_bosun";
+    const macBosunRow = screen.getByTestId(`palette:project:${macBosunKey}`);
+    const armBosunRow = screen.getByTestId(`palette:project:${armBosunKey}`);
+    expect(macBosunRow).toHaveTextContent("MacBook Pro");
+    expect(armBosunRow).toHaveTextContent("build-arm-02");
+    // Clicking `MacBook Pro`'s `bosun` project scopes search strictly to that machine+project's sessions
+    fireEvent.click(macBosunRow);
+    expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+    expect(screen.getByTestId("palette-tab:sessions")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("palette-chip:project")).toHaveTextContent("bosun · MacBook Pro");
+    expect(screen.getByTestId("palette-chip:machine")).toHaveTextContent("MacBook Pro");
+    fireEvent.click(screen.getByTestId("palette-chips-reset"));
+    expect(screen.queryByTestId("palette-active-chips")).not.toBeInTheDocument();
+
+    // Security boundaries: secrets and deleted artifacts NEVER appear in results or inline preview
+    fireEvent.click(screen.getByTestId("palette-tab:all"));
+    fireEvent.change(paletteInput, { target: { value: "TOP_SECRET_API_KEY_XYZ987" } });
+    expect(screen.getByTestId("palette-empty")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette").textContent).not.toContain("SUPER_SENSITIVE_TOKEN_DO_NOT_INDEX");
+
+    fireEvent.change(paletteInput, { target: { value: "DELETED_ARTIFACT_HIDDEN_999" } });
+    expect(screen.getByTestId("palette-empty")).toBeInTheDocument();
+    expect(screen.getByTestId("command-palette").textContent).not.toContain("DELETED_ARTIFACT_BODY_SHOULD_NEVER_SHOW");
+
+    // In-place preview strips raw Markdown clutter (`##`, `**`, backticks, link URLs) & NEVER renders raw HTML
+    fireEvent.change(paletteInput, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("palette-tab:sessions"));
+    const kvRow = screen.getByTestId("palette:thread:thr_kv_cache");
+    fireEvent.mouseEnter(kvRow, { clientX: 200, clientY: 220 });
+    expect(kvRow).toHaveAttribute("aria-selected", "true");
+    const inlinePreview = screen.getByTestId("palette-inline-preview");
+    expect(inlinePreview).toHaveTextContent("已修复 kv_cache 溢出问题，详见 基准报告");
+    expect(inlinePreview.textContent).not.toContain("##");
+    expect(inlinePreview.textContent).not.toContain("**");
+    expect(inlinePreview.textContent).not.toContain("https://example.test/bench");
+    expect(markReadCalls).toBe(0);
+
+    // Stationary synthetic mouseenter at the exact same non-zero coordinates does NOT jitter selection away!
+    const otherRow = screen
+      .getByTestId("palette")
+      .querySelector('[data-testid^="palette:thread:"]:not([data-testid="palette:thread:thr_kv_cache"])') as HTMLElement | null;
+    if (otherRow) {
+      fireEvent.mouseEnter(otherRow, { clientX: 200, clientY: 220 });
+      expect(kvRow).toHaveAttribute("aria-selected", "true");
+    }
+
+    // Active HTML artifact inline preview shows clean plain text and zero raw HTML
+    fireEvent.click(screen.getByTestId("palette-tab:artifacts"));
+    const safeArtRow = screen.getByTestId("palette:artifact:thr_kv_cache:it_art_safe_html");
+    fireEvent.mouseEnter(safeArtRow, { clientX: 210, clientY: 260 });
+    expect(screen.getByTestId("palette-preview-excerpt")).toHaveTextContent("吞吐提升 2.4x，无 OOM");
+    expect(screen.getByTestId("palette-preview-excerpt").textContent).not.toContain("**");
+    expect(screen.queryByTestId("xss-probe")).not.toBeInTheDocument();
+    expect(document.querySelector('[data-testid="palette-inline-preview"] script')).toBeNull();
+    expect(markReadCalls).toBe(0);
+
+    // `>` command mode: hover expands command preview in-place WITHOUT changing theme until explicit Open/Enter
+    const initialTheme = document.documentElement.dataset.theme;
+    fireEvent.change(paletteInput, { target: { value: ">" } });
+    expect(screen.queryByTestId("palette-tabs")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("palette-filter-toggle")).not.toBeInTheDocument();
+    const darkCmd = screen.getByTestId("palette:command:appearance-dark");
+    fireEvent.mouseEnter(darkCmd, { clientX: 220, clientY: 280 });
+    expect(darkCmd).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("palette-inline-preview")).toHaveTextContent("深色模式");
+    expect(document.documentElement.dataset.theme).toBe(initialTheme);
+    expect(markReadCalls).toBe(0);
+
+    // Explicit click on inline Open executes command cleanly & preserves unsent draft
+    fireEvent.click(screen.getByTestId("palette-preview-open"));
+    expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("保留草稿：单栏搜索测试");
+
+    // Verify CSS: single-column ~748px max width, results-fitted bounded height, NO persistent two-column split
+    const nodeProcess = Reflect.get(globalThis, "process") as {
+      cwd: () => string;
+      getBuiltinModule: (id: string) => unknown;
+    };
+    const fsMod = nodeProcess.getBuiltinModule("node:fs") as { readFileSync: (p: string, enc: string) => string };
+    const pathMod = nodeProcess.getBuiltinModule("node:path") as { resolve: (...parts: string[]) => string };
+    const css = fsMod.readFileSync(pathMod.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
+    expect(css).toMatch(/\.bosun-palette\s*\{[^}]*width:\s*min\(748px,\s*calc\(100vw - 32px\)\)/);
+    expect(css).toMatch(/\.bosun-palette__body\s*\{[^}]*max-height:\s*min\(472px,\s*calc\(100vh - 196px\)\)/);
+    expect(css).not.toContain(".bosun-palette__split");
+    expect(css).not.toContain(".bosun-palette__preview {");
+
+    unmount();
+    base.close();
+
+    // Mobile (`320 / 375 / 430`px): edge-to-edge phone search view, zero duplicate search headers,
+    // no auto-expanded first row, no Esc/desktop hints, visualViewport keyboard adaptation, bottom-sheet filters,
+    // separate 44px detail affordance, single-tap open, IME, and draft retention!
+    const origVisualViewport = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    const vvListeners = new Map<string, Set<() => void>>();
+    const mockVv = {
+      height: 812,
+      offsetTop: 0,
+      addEventListener: (ev: string, fn: () => void) => {
+        if (!vvListeners.has(ev)) vvListeners.set(ev, new Set());
+        vvListeners.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: () => void) => {
+        vvListeners.get(ev)?.delete(fn);
+      },
+    };
+    Object.defineProperty(window, "visualViewport", { value: mockVv, configurable: true, writable: true });
+
+    try {
+      for (const width of [320, 375, 430]) {
+        Object.defineProperty(window, "innerWidth", { value: width, writable: true, configurable: true });
+        window.dispatchEvent(new Event("resize"));
+        const mobileBase = new DemoDataSource();
+        let mobileMarkRead = 0;
+        const origMobileMark = mobileBase.markThreadRead.bind(mobileBase);
+        mobileBase.markThreadRead = async id => {
+          mobileMarkRead++;
+          return origMobileMark(id);
+        };
+        const { unmount: unmountMob } = render(<App initialSource={mobileBase} />);
+
+        // Thread-list header has ONLY `+` (no duplicate search icon in top header!); quick filter stays intact
+        const headerBtns = screen.getByTestId("threads-tab").querySelectorAll("header button");
+        expect(headerBtns.length).toBe(1);
+        const quickFilter = screen.getByTestId("thread-search") as HTMLInputElement;
+        fireEvent.change(quickFilter, { target: { value: "KV" } });
+        expect(quickFilter.value).toBe("KV");
+
+        // Open full edge-to-edge mobile search view from unified search bar
+        fireEvent.click(screen.getByTestId("mobile-search-btn"));
+        const mDialog = screen.getByTestId("command-palette");
+        expect(mDialog).toHaveClass("bosun-msearch");
+        // Reuses shared Bosun SearchInput (`bosun-composite-field--mobile`), NO bespoke `.bosun-msearch__pill` and NO card squeeze!
+        const mInputEl = screen.getByTestId("command-palette-input");
+        expect(mInputEl).toHaveAttribute("placeholder", "搜索或 > 命令");
+        expect(mInputEl.closest(".bosun-composite-field--mobile")).not.toBeNull();
+        expect(mDialog.querySelector(".bosun-msearch__pill")).toBeNull();
+        expect(mDialog.querySelector(".bosun-msearch__card")).toBeNull();
+        expect(screen.getByTestId("search-close")).toHaveTextContent("取消");
+        // ZERO desktop Esc keycap, ZERO desktop keyboard hints, ZERO auto-expanded first row!
+        expect(mDialog.textContent).not.toContain("↑↓");
+        expect(mDialog.textContent).not.toContain("↵");
+        expect(mDialog.textContent).not.toContain("⌘N");
+        expect(screen.queryByTestId("palette-inline-preview")).not.toBeInTheDocument();
+        expect(screen.queryByTestId("palette-mobile-preview")).not.toBeInTheDocument();
+
+        // Simulate soft keyboard opening via visualViewport resize to short height 360px
+        act(() => {
+          mockVv.height = 360;
+          mockVv.offsetTop = 0;
+          for (const fn of vvListeners.get("resize") ?? []) fn();
+        });
+        expect(mDialog.style.height).toBe("360px");
+
+        // Status uses calm Bosun StatusDot + neutral label (no orange-only text or duplicate corner dots),
+        // separated cleanly from the dedicated full-width Source line (`project · machine`) and tabular timestamp!
+        const kvSource = screen.getByTestId("palette-mobile-source:thread:thr_kv_cache");
+        expect(kvSource).toHaveClass("bosun-msearch__row-source");
+        expect(kvSource.querySelector(".bosun-msearch__source-primary")).not.toBeNull();
+        expect(kvSource.querySelector(".bosun-msearch__source-secondary")).not.toBeNull();
+        const kvStatus = screen.getByTestId("palette-mobile-status:thread:thr_kv_cache");
+        expect(kvStatus).toHaveTextContent(/^待处理/);
+        expect(kvStatus.textContent).not.toContain("(");
+        expect(kvStatus.querySelector(".status-dot--warning")).not.toBeNull();
+        expect(kvStatus.closest(".bosun-msearch__row-foot")).not.toBeNull();
+        expect(screen.getByTestId("palette-mobile-time:thread:thr_kv_cache").textContent?.trim().length).toBeGreaterThan(0);
+        // 1–2 line Chinese titles stay `display: block` (`text-wrap: balance`, NOT `--clamp`) so 1–2 char orphans cannot happen!
+        const kvRowTitle = screen.getByTestId("palette:thread:thr_kv_cache").querySelector(".bosun-msearch__row-title");
+        expect(kvRowTitle).not.toBeNull();
+        expect(kvRowTitle).not.toHaveClass("bosun-msearch__row-title--clamp");
+
+        // Optional detail affordance expands preview on demand WITHOUT opening thread or marking read
+        const detailBtn = screen.getByTestId("palette-mobile-detail:thread:thr_kv_cache");
+        fireEvent.click(detailBtn);
+        expect(screen.getByTestId("palette-mobile-preview")).toBeInTheDocument();
+        expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+        expect(mobileMarkRead).toBe(0);
+        // Collapse again
+        fireEvent.click(detailBtn);
+        expect(screen.queryByTestId("palette-mobile-preview")).not.toBeInTheDocument();
+
+        // Shared Bosun BottomSheet Filter Drawer: NO decorative grabber, shared filter chips & shared switch!
+        fireEvent.click(screen.getByTestId("palette-filter-toggle"));
+        const filterSheet = screen.getByTestId("palette-filter-popover");
+        expect(filterSheet).toHaveClass("sheet-panel");
+        expect(filterSheet.querySelector(".bosun-msearch__sheet-handle")).toBeNull();
+        expect(screen.getByTestId("palette-filter-project:dev_macbook_pro::id:prj_bosun")).toHaveClass("bosun-filter-chip");
+        expect(screen.getByTestId("palette-filter-project:dev_build_arm_02::id:prj_bosun")).toHaveClass("bosun-filter-chip");
+        expect(screen.getByTestId("search-archived")).toHaveClass("bosun-switch");
+        fireEvent.click(screen.getByTestId("palette-filter-state:waiting"));
+        fireEvent.click(screen.getByTestId("palette-filter-done"));
+        expect(screen.queryByTestId("palette-filter-popover")).not.toBeInTheDocument();
+        expect(screen.getByTestId("palette-chip:state")).toHaveTextContent("等你处理");
+        fireEvent.click(screen.getByTestId("palette-chips-reset"));
+        expect(screen.queryByTestId("palette-active-chips")).not.toBeInTheDocument();
+
+        // Category tabs (sessions / messages / artifacts / projects), Escape unwinding from filter BottomSheet,
+        // and project scoping all work cleanly on phone!
+        fireEvent.click(screen.getByTestId("palette-tab:projects"));
+        expect(screen.getByTestId("palette-tab:projects")).toHaveAttribute("aria-selected", "true");
+        const bosunProjectRow = screen.getByTestId("palette:project:dev_macbook_pro::id:prj_bosun");
+        fireEvent.click(bosunProjectRow);
+        expect(screen.getByTestId("palette-tab:sessions")).toHaveAttribute("aria-selected", "true");
+        expect(screen.getByTestId("palette-chip:project")).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId("palette-chips-reset"));
+        fireEvent.click(screen.getByTestId("palette-tab:all"));
+
+        // Escape unwinds mobile filter BottomSheet first without dismissing search
+        fireEvent.click(screen.getByTestId("palette-filter-toggle"));
+        expect(screen.getByTestId("palette-filter-popover")).toBeInTheDocument();
+        fireEvent.keyDown(window, { key: "Escape" });
+        expect(screen.queryByTestId("palette-filter-popover")).not.toBeInTheDocument();
+        expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+
+        // `>` command mode executes real actions (theme dark -> light) cleanly on phone
+        const mInput = screen.getByTestId("command-palette-input") as HTMLInputElement;
+        fireEvent.change(mInput, { target: { value: ">新建" } });
+        expect(screen.getByTestId("palette:command:new-thread")).toBeInTheDocument();
+        fireEvent.click(screen.getByTestId("search-clear"));
+        expect(mInput.value).toBe("");
+
+        // Unmatched query shows ONLY ONE shared EmptyState with recovery action (NEVER duplicate `没有匹配的消息` + `没有匹配的结果`)
+        fireEvent.change(mInput, { target: { value: "zz000" } });
+        expect(screen.getByTestId("palette-empty")).toHaveClass("bosun-empty");
+        expect(screen.getByTestId("palette-empty-clear")).toBeInTheDocument();
+        expect(screen.queryByTestId("palette-no-messages")).not.toBeInTheDocument();
+        fireEvent.compositionStart(mInput);
+        fireEvent.keyDown(mInput, { key: "Enter" });
+        expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+        fireEvent.compositionEnd(mInput);
+        fireEvent.click(screen.getByTestId("palette-empty-clear"));
+        expect(mInput.value).toBe("");
+
+        // Tap a thread row ONCE -> opens that exact thread immediately!
+        fireEvent.click(screen.getByTestId("palette:thread:thr_kv_cache"));
+        expect(screen.queryByTestId("command-palette")).not.toBeInTheDocument();
+        expect(screen.getByTestId("thread-screen")).toBeInTheDocument();
+
+        unmountMob();
+        mobileBase.close();
+      }
+
+      // Verify light and dark semantic design-system tokens exist cleanly in tokens.css
+      const tokensCss = fsMod.readFileSync(pathMod.resolve(nodeProcess.cwd(), "src/styles/tokens.css"), "utf8");
+      const [lightSection, darkSection] = tokensCss.split(':root[data-theme="dark"]');
+      for (const tok of ["--input-border:", "--input-border-hover:", "--focus-ink:", "--surface-medium:", "--divider:"]) {
+        expect(lightSection).toContain(tok);
+        expect(darkSection).toContain(tok);
+      }
+
+      // Verify ALL desktop search inputs (including CommandPalette, sidebar filter, in-thread find, settings search) reuse shared SearchInput
+      setDesktopViewport();
+      const deskCheck = new DemoDataSource();
+      const { unmount: unmountDeskCheck } = render(<App initialSource={deskCheck} />);
+      expect(screen.getByTestId("thread-search").closest(".bosun-composite-field--compact")).not.toBeNull();
+      fireEvent.click(screen.getByTestId("desktop-search-btn"));
+      expect(screen.getByTestId("command-palette-input").closest(".bosun-composite-field--palette")).not.toBeNull();
+      fireEvent.keyDown(window, { key: "Escape" });
+      fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+      expect(screen.getByTestId("settings-search").closest(".bosun-composite-field--pill")).not.toBeNull();
+      fireEvent.click(screen.getByTestId("chat-settings-close"));
+      fireEvent.keyDown(window, { key: "f", metaKey: true });
+      expect(screen.getByTestId("thread-find").closest(".bosun-composite-field--compact")).not.toBeNull();
+      unmountDeskCheck();
+      deskCheck.close();
+
+      // Verify mobile CSS: flat full-width rows (zero card squeeze), single crisp focus border (no double ring),
+      // approved 12:06 capsule SegmentedControl, safe areas, & >= 44px touch targets!
+      expect(css).toMatch(/\.bosun-msearch\s*\{[^}]*env\(safe-area-inset-left/);
+      expect(css).toMatch(/\.bosun-msearch__header\s*\{[^}]*env\(safe-area-inset-top[^}]*16px/);
+      expect(css).toMatch(/\.bosun-msearch__body\s*\{[^}]*env\(safe-area-inset-bottom/);
+      expect(css).toMatch(/\.bosun-composite-field:focus-within\s*\{[^}]*border-color:\s*var\(--focus-ink\);/);
+      expect(css).not.toContain(".bosun-composite-field:has(.bosun-composite-input:focus-visible)");
+      expect(css).toMatch(/\.bosun-composite-field--mobile\s*\{[^}]*height:\s*40px;[^}]*border-radius:\s*9999px;/);
+      expect(css).toMatch(/\.bosun-composite-field--palette\s*\{[^}]*height:\s*48px;/);
+      expect(css).toMatch(/\.segmented--equal\s*\{[^}]*display:\s*grid;/);
+      expect(css).toMatch(/\.segmented--touch\s+\.segmented__btn\s*\{[^}]*min-height:\s*44px;[^}]*height:\s*44px;[^}]*margin:\s*-8px 0;/);
+      expect(css).toMatch(/\.bosun-filter-chip\s*\{[^}]*border-radius:\s*9999px;/);
+      expect(css).toMatch(/\.bosun-msearch__cancel\s*\{[^}]*min-width:\s*44px;/);
+      expect(css).toMatch(/\.bosun-msearch__row-title\s*\{[^}]*display:\s*block;[^}]*font-size:\s*14px;[^}]*text-wrap:\s*balance;[^}]*line-break:\s*strict;/);
+      expect(css).toMatch(/\.bosun-msearch__row-source\s*\{[^}]*display:\s*flex;/);
+      expect(css).toMatch(/\.bosun-msearch__row-foot\s*\{[^}]*display:\s*flex;/);
+      expect(css).toMatch(/\.bosun-msearch__filter-btn\s*\{[^}]*width:\s*40px;[^}]*height:\s*40px;/);
+      expect(css).toMatch(/\.bosun-msearch__detail-btn::after\s*\{[^}]*inset:\s*-8px;/);
+      expect(css).not.toContain(".bosun-msearch__card {");
+      expect(css).not.toContain(".bosun-msearch__pill {");
+      expect(css).not.toContain(".bosun-msearch__sheet-handle {");
+      expect(css).not.toContain(".bosun-msearch__switch {");
+      expect(css).not.toContain(".bosun-split-tab {");
+      expect(css).not.toContain(".bosun-split-pane__tabs {");
+    } finally {
+      if (origVisualViewport) Object.defineProperty(window, "visualViewport", origVisualViewport);
+      else Reflect.deleteProperty(window, "visualViewport");
+      setDesktopViewport();
+    }
+  });
+
+  it("unifies all in-content segmented controls with a gliding capsule pill and renders the floating rounded phone bottom dock cleanly", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    const { unmount } = render(<App initialSource={demo} />);
+
+    // 1. Desktop audited segmented controls all share the gliding capsule indicator (`data-gliding-indicator="true"`)
+    // Sidebar status filter (`radiogroup` + ArrowRight keyboard navigation + roving tabIndex)
+    const statusRail = screen.getByTestId("sidebar-status-rail");
+    expect(screen.getByTestId("sidebar-status-rail:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("sidebar-status-rail:indicator")).toHaveAttribute("data-animate", "false");
+    expect(screen.getByTestId("sidebar-status:all")).toHaveAttribute("tabindex", "0");
+    expect(screen.getByTestId("sidebar-status:attention")).toHaveAttribute("tabindex", "-1");
+    fireEvent.keyDown(statusRail, { key: "ArrowRight" });
+    expect(screen.getByTestId("sidebar-status:attention")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("sidebar-status:attention")).toHaveAttribute("tabindex", "0");
+    fireEvent.keyDown(statusRail, { key: "Home" });
+    expect(screen.getByTestId("sidebar-status:all")).toHaveAttribute("aria-checked", "true");
+
+    // Search palette category tabs share the same gliding indicator
+    fireEvent.click(screen.getByTestId("desktop-search-btn"));
+    expect(screen.getByTestId("palette-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // New Thread desktop workspace rail + ModelPicker provider/effort rails share the same gliding indicator
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    expect(screen.getByTestId("workspace-mode-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    expect(screen.getByTestId("model-sheet-runtimes:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("model-sheet-effort:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Tasks desktop view switch (`列表` / `编排图`)
+    fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
+    expect(screen.getByTestId("task-view-seg:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+
+    // Usage desktop range & view segmented switches
+    fireEvent.click(screen.getByTestId("sidebar-usage-btn"));
+    expect(screen.getByTestId("usage-range-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("usage-view-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+
+    // Settings desktop sub-tabs (incl. Chat -> 通知/锁屏) & preference segments
+    fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
+    expect(screen.getByTestId("settings-tab:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.click(screen.getByTestId("settings-tab:notifications"));
+    expect(screen.getByTestId("settings-tab:notifications")).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByTestId("chat-settings-close"));
+    unmount();
+
+    // 2. Phone floating rounded bottom dock + local/global search scope switch + keyboard auto-hide across 320/375/430
+    const origVv = Object.getOwnPropertyDescriptor(window, "visualViewport");
+    const vvEvents = new Map<string, Set<() => void>>();
+    const vvMock = {
+      height: 844,
+      offsetTop: 0,
+      addEventListener: (ev: string, fn: () => void) => {
+        if (!vvEvents.has(ev)) vvEvents.set(ev, new Set());
+        vvEvents.get(ev)!.add(fn);
+      },
+      removeEventListener: (ev: string, fn: () => void) => {
+        vvEvents.get(ev)?.delete(fn);
+      },
+    };
+    Object.defineProperty(window, "visualViewport", { value: vvMock, configurable: true, writable: true });
+
+    try {
+      setMobileViewport();
+      const { unmount: unmountMob } = render(<App initialSource={demo} />);
+
+      // Floating dock present with 4 equal tabs, gliding tonal capsule, icon-corner badges, and aria-current
+      expect(screen.getByTestId("bosun-app-shell")).toHaveClass("app-shell--has-dock");
+      expect(screen.getByTestId("mobile-tabbar:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+      expect(screen.getByTestId("mobile-tabbar:indicator")).toHaveAttribute("data-active-id", "threads");
+      expect(screen.getByTestId("tab:threads")).toHaveAttribute("aria-current", "page");
+      expect(screen.getByTestId("tab-badge:threads")).toBeInTheDocument();
+
+      // Unified mobile local/global search scope switch uses shared SegmentedControl (`当前` / `全局`, zero duplicate inputs)
+      expect(screen.getByTestId("mobile-search-scope:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+      expect(screen.getByTestId("threads-tab").querySelectorAll('input[role="searchbox"]').length).toBe(1);
+
+      // Opening global search hides floating dock cleanly; cancelling restores dock!
+      fireEvent.click(screen.getByTestId("mobile-search-btn"));
+      expect(screen.getByTestId("command-palette")).toBeInTheDocument();
+      expect(screen.queryByTestId("mobile-tabbar")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("search-close"));
+      expect(screen.getByTestId("mobile-tabbar")).toBeInTheDocument();
+
+      // Focusing local search input when soft keyboard shrinks visualViewport hides dock so fields stay unobstructed
+      const localSearch = screen.getByTestId("thread-search");
+      act(() => {
+        localSearch.focus();
+        vvMock.height = 420;
+        for (const fn of vvEvents.get("resize") ?? []) fn();
+      });
+      expect(screen.queryByTestId("mobile-tabbar")).not.toBeInTheDocument();
+      act(() => {
+        localSearch.blur();
+        vvMock.height = 844;
+        for (const fn of vvEvents.get("resize") ?? []) fn();
+      });
+      expect(screen.getByTestId("mobile-tabbar")).toBeInTheDocument();
+
+      // Switching tabs updates aria-current and gliding indicator active ID, and keeps tasks/settings segmented controls working
+      fireEvent.click(screen.getByTestId("tab:tasks"));
+      expect(screen.getByTestId("tab:tasks")).toHaveAttribute("aria-current", "page");
+      expect(screen.getByTestId("mobile-tabbar:indicator")).toHaveAttribute("data-active-id", "tasks");
+      expect(screen.getByTestId("tasks-filter-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+
+      // Navigating into a thread hides dock; backing out restores dock cleanly
+      fireEvent.click(screen.getByTestId("tab:threads"));
+      fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+      expect(screen.queryByTestId("mobile-tabbar")).not.toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("thread-back-btn"));
+      expect(screen.getByTestId("mobile-tabbar")).toBeInTheDocument();
+
+      // Verify CSS: capsule rail hugging content, gliding pill transition, reduced-motion override, floating dock & bottom scroll reservation
+      const nodeProcess = Reflect.get(globalThis, "process") as {
+        cwd: () => string;
+        getBuiltinModule: (id: string) => unknown;
+      };
+      const fsMod = nodeProcess.getBuiltinModule("node:fs") as { readFileSync: (p: string, enc: string) => string };
+      const pathMod = nodeProcess.getBuiltinModule("node:path") as { resolve: (...parts: string[]) => string };
+      const css = fsMod.readFileSync(pathMod.resolve(nodeProcess.cwd(), "src/styles/app.css"), "utf8");
+      expect(css).toMatch(/\.segmented\s*\{[^}]*width:\s*fit-content;[^}]*padding:\s*3px;[^}]*border-radius:\s*999px;/);
+      expect(css).toMatch(/\.segmented--touch\s*\{[^}]*height:\s*36px;[^}]*margin:\s*4px 0;/);
+      expect(css).toMatch(/\.segmented--touch\s+\.segmented__btn\s*\{[^}]*height:\s*44px;[^}]*margin:\s*-8px 0;/);
+      expect(css).toMatch(/\.segmented__indicator--animate\s*\{[^}]*transition:\s*transform 205ms/);
+      expect(css).toMatch(/\.mobile-dock-wrap\s*\{[^}]*env\(safe-area-inset-left,\s*0px\)[^}]*env\(safe-area-inset-right,\s*0px\)/);
+      expect(css).not.toContain("var(--safe-left)");
+      expect(css).not.toContain("var(--safe-right)");
+      expect(css).not.toContain(".bosun-msearch__rail {");
+      expect(css).not.toContain(".bosun-msearch__tab {");
+      expect(css).not.toContain(".bosun-palette__tabs {");
+      expect(css).not.toContain(".bosun-palette__tab {");
+      expect(css).not.toContain(".bosun-split-tab {");
+      expect(css).toMatch(/\.bosun-msearch__row-title\s*\{[^}]*text-wrap:\s*balance;[^}]*line-break:\s*strict;/);
+      expect(css).toMatch(/\.mobile-dock\s*\{[^}]*border-radius:\s*999px;/);
+      expect(css).toMatch(/\.app-shell--has-dock\s+\.scroll-body\s*\{[^}]*padding-bottom:\s*calc\(86px \+ env\(safe-area-inset-bottom,\s*0px\)\)/);
+      expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.segmented__indicator/);
+
+      unmountMob();
+
+      // 3. Direct geometry verification: instant first paint (`data-animate="false"`), smooth glide on value change (`data-animate="true"`),
+      // ResizeObserver/resize with unchanged geometry MUST NOT cancel an in-flight glide, count width change re-syncs cleanly, and reduced-motion enforcement!
+      const origOffsetLeft = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetLeft");
+      const origOffsetWidth = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth");
+      const origMatchMedia = window.matchMedia;
+      const origRO = globalThis.ResizeObserver;
+      let reducedMotion = false;
+      let widthOfB = 102;
+      let roInstantiations = 0;
+      const roCallbacks: (() => void)[] = [];
+
+      class SpyResizeObserver {
+        constructor(cb: ResizeObserverCallback) {
+          roInstantiations += 1;
+          roCallbacks.push(() => cb([], this as unknown as ResizeObserver));
+        }
+        observe() {}
+        unobserve() {}
+        disconnect() {}
+      }
+      globalThis.ResizeObserver = SpyResizeObserver as unknown as typeof ResizeObserver;
+
+      Object.defineProperty(HTMLElement.prototype, "offsetLeft", {
+        configurable: true,
+        get() {
+          const id = (this as HTMLElement).getAttribute("data-testid") ?? "";
+          if (id.endsWith(":a")) return 3;
+          if (id.endsWith(":b")) return 75;
+          if (id.endsWith(":c")) return 180;
+          return 0;
+        },
+      });
+      Object.defineProperty(HTMLElement.prototype, "offsetWidth", {
+        configurable: true,
+        get() {
+          const id = (this as HTMLElement).getAttribute("data-testid") ?? "";
+          if (id.endsWith(":a")) return 68;
+          if (id.endsWith(":b")) return widthOfB;
+          if (id.endsWith(":c")) return 84;
+          return 0;
+        },
+      });
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("prefers-reduced-motion") ? reducedMotion : false,
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as typeof window.matchMedia;
+
+      function SegHarness() {
+        const [val, setVal] = React.useState<"a" | "b" | "c">("a");
+        const [cnt, setCnt] = React.useState(2);
+        return (
+          <div>
+            <SegmentedControl<"a" | "b" | "c">
+              label="几何测试"
+              testId="geo-seg"
+              value={val}
+              onChange={setVal}
+              items={[
+                { id: "a", label: "全部" },
+                { id: "b", label: "等你处理", count: cnt },
+                { id: "c", label: "运行中" },
+              ]}
+            />
+            <button type="button" data-testid="geo-bump" onClick={() => setCnt(c => c + 1)}>
+              bump
+            </button>
+          </div>
+        );
+      }
+
+      try {
+        const { unmount: unmountGeo } = render(<SegHarness />);
+        const ind = screen.getByTestId("geo-seg:indicator");
+        const initialRoCount = roInstantiations;
+        // First paint: positioned immediately at tab A without flying in
+        expect(ind.style.transform).toBe("translate3d(3px, 0, 0)");
+        expect(ind.style.width).toBe("68px");
+        expect(ind).toHaveAttribute("data-animate", "false");
+
+        // Value change -> smoothly glides & adapts width to tab B WITHOUT rebinding ResizeObserver!
+        fireEvent.click(screen.getByTestId("geo-seg:b"));
+        expect(roInstantiations).toBe(initialRoCount);
+        expect(ind.style.transform).toBe("translate3d(75px, 0, 0)");
+        expect(ind.style.width).toBe("102px");
+        expect(ind).toHaveAttribute("data-animate", "true");
+
+        // Unchanged-geometry ResizeObserver tick mid-glide MUST NOT cancel `data-animate="true"`!
+        act(() => {
+          for (const cb of roCallbacks) cb();
+        });
+        expect(ind).toHaveAttribute("data-animate", "true");
+
+        // Keyboard ArrowRight advances selection cleanly & wraps via roving tabIndex
+        fireEvent.keyDown(screen.getByTestId("geo-seg"), { key: "ArrowRight" });
+        expect(ind.style.transform).toBe("translate3d(180px, 0, 0)");
+        fireEvent.click(screen.getByTestId("geo-seg:b"));
+        expect(ind).toHaveAttribute("data-animate", "true");
+
+        // Actual width change (e.g. count grows from 2 -> 100) re-syncs instantaneously (`data-animate="false"`)
+        widthOfB = 114;
+        fireEvent.click(screen.getByTestId("geo-bump"));
+        expect(ind.style.width).toBe("114px");
+        expect(ind).toHaveAttribute("data-animate", "false");
+
+        // prefers-reduced-motion: reduce -> keeps `data-animate="false"` even when switching tabs!
+        reducedMotion = true;
+        fireEvent.click(screen.getByTestId("geo-seg:c"));
+        expect(ind.style.transform).toBe("translate3d(180px, 0, 0)");
+        expect(ind.style.width).toBe("84px");
+        expect(ind).toHaveAttribute("data-animate", "false");
+
+        unmountGeo();
+
+        // MobileDockNav direct geometry + observer stability check
+        const beforeDockRo = roInstantiations;
+        const { rerender: rerenderDock, unmount: unmountDock } = render(
+          <MobileDockNav<"a" | "b">
+            activeId="a"
+            onSelect={() => {}}
+            items={[
+              { id: "a", label: "对话", icon: <span />, count: 3 },
+              { id: "b", label: "任务", icon: <span /> },
+            ]}
+          />,
+        );
+        const afterDockMountRo = roInstantiations;
+        expect(afterDockMountRo).toBe(beforeDockRo + 1);
+        reducedMotion = false;
+        rerenderDock(
+          <MobileDockNav<"a" | "b">
+            activeId="b"
+            onSelect={() => {}}
+            items={[
+              { id: "a", label: "对话", icon: <span />, count: 3 },
+              { id: "b", label: "任务", icon: <span /> },
+            ]}
+          />,
+        );
+        expect(roInstantiations).toBe(afterDockMountRo);
+        expect(screen.getByTestId("mobile-tabbar:indicator")).toHaveAttribute("data-animate", "true");
+        unmountDock();
+      } finally {
+        globalThis.ResizeObserver = origRO;
+        if (origOffsetLeft) Object.defineProperty(HTMLElement.prototype, "offsetLeft", origOffsetLeft);
+        else Reflect.deleteProperty(HTMLElement.prototype, "offsetLeft");
+        if (origOffsetWidth) Object.defineProperty(HTMLElement.prototype, "offsetWidth", origOffsetWidth);
+        else Reflect.deleteProperty(HTMLElement.prototype, "offsetWidth");
+        window.matchMedia = origMatchMedia;
+      }
+    } finally {
+      if (origVv) Object.defineProperty(window, "visualViewport", origVv);
+      else Reflect.deleteProperty(window, "visualViewport");
+      setDesktopViewport();
+      demo.close();
+    }
+  });
+
+  it("uses shared capsule SegmentedControl in DesktopSplitPane with keyboard navigation, actions, and artifact fallback", () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    const withArtifact = demo.thread("thr_web_push")!;
+    expect(withArtifact.items.some(i => i.kind === "artifact")).toBe(true);
+    const subtasks = demo.subtasks().filter(s => s.parentThreadId === "thr_web_push");
+    let closed = 0;
+    let openedArtifact = "";
+
+    const { rerender, unmount } = render(
+      <DesktopSplitPane
+        snapshot={withArtifact}
+        subtasks={subtasks}
+        onClose={() => {
+          closed += 1;
+        }}
+        onOpenArtifactExternal={id => {
+          openedArtifact = id;
+        }}
+      />,
+    );
+
+    const pane = screen.getByTestId("desktop-split-pane");
+    // Uses shared SegmentedControl (`xs` capsule rail + gliding indicator), zero bespoke `.bosun-split-tab`!
+    const tablist = screen.getByTestId("split-pane-tabs");
+    expect(tablist).toHaveClass("segmented", "segmented--xs");
+    expect(tablist.closest(".segmented-scroll-wrap")).not.toBeNull();
+    expect(pane.querySelector(".bosun-split-tab")).toBeNull();
+    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("split-pane-tab:files")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("split-pane-tab:files").querySelector("svg")).not.toBeNull();
+    expect(screen.getByTestId("split-pane-tab:subtasks").querySelector("svg")).not.toBeNull();
+    expect(screen.getByTestId("split-pane-tab:artifacts")).toBeInTheDocument();
+
+    // Keyboard navigation advances through files -> subtasks -> artifacts
+    fireEvent.keyDown(tablist, { key: "ArrowRight" });
+    expect(screen.getByTestId("split-pane-tab:subtasks")).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(tablist, { key: "End" });
+    expect(screen.getByTestId("split-pane-tab:artifacts")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-active-id", "artifacts");
+
+    // Artifact preview action still works
+    fireEvent.click(screen.getByRole("button", { name: "在系统浏览器预览" }));
+    expect(openedArtifact).not.toBe("");
+
+    // When artifacts vanish on snapshot update while `"artifacts"` is active, selection falls back cleanly to `"files"`!
+    const withoutArtifacts = {
+      ...withArtifact,
+      items: withArtifact.items.filter(i => i.kind !== "artifact"),
+    };
+    rerender(
+      <DesktopSplitPane
+        snapshot={withoutArtifacts}
+        subtasks={subtasks}
+        onClose={() => {
+          closed += 1;
+        }}
+      />,
+    );
+    expect(screen.queryByTestId("split-pane-tab:artifacts")).not.toBeInTheDocument();
+    expect(screen.getByTestId("split-pane-tab:files")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-active-id", "files");
+
+    // Expand width & close buttons remain intact
+    fireEvent.click(screen.getByRole("button", { name: "加宽分栏" }));
+    expect(pane).toHaveClass("bosun-split-pane--wide");
+    fireEvent.click(screen.getByRole("button", { name: "还原分栏宽度" }));
+    expect(pane).not.toHaveClass("bosun-split-pane--wide");
+    fireEvent.click(screen.getByRole("button", { name: "关闭分栏" }));
+    expect(closed).toBe(1);
+
+    unmount();
+    demo.close();
+  });
+
+  it("renders all four 320px/375px recent-thread examples scannably without orphan wrapping or source fragmentation in light and dark", () => {
+    const base = new DemoDataSource();
+    const now = Date.now();
+    const tpl = base.threads()[0]!;
+    const fourThreads = [
+      {
+        ...tpl,
+        id: "thr_sample_1",
+        title: "重构 Web Push 加密管线与移动端审批推送",
+        location: { ...tpl.location, machineId: "dev_macbook_pro", machineName: "MacBook Pro", runtime: "claude" as const, project: "bosun", projectId: "prj_bosun" },
+        waiting: [{ id: "w1", kind: "approval" as const, threadId: "thr_sample_1", threadTitle: "重构 Web Push 加密管线与移动端审批推送", machineId: "dev_macbook_pro", machineName: "MacBook Pro", title: "审批", createdAt: now, itemId: "a1" }],
+        updatedAt: now - 10_000,
+      },
+      {
+        ...tpl,
+        id: "thr_sample_2",
+        title: "排查推理批处理 OOM 与量化精度回退",
+        location: { ...tpl.location, machineId: "dev_gpu_box_01", machineName: "gpu-box-01", runtime: "codex" as const, project: "inference-engine", projectId: "prj_inf" },
+        waiting: [
+          { id: "w2a", kind: "approval" as const, threadId: "thr_sample_2", threadTitle: "排查推理批处理 OOM 与量化精度回退", machineId: "dev_gpu_box_01", machineName: "gpu-box-01", title: "审批1", createdAt: now, itemId: "a2a" },
+          { id: "w2b", kind: "plan" as const, threadId: "thr_sample_2", threadTitle: "排查推理批处理 OOM 与量化精度回退", machineId: "dev_gpu_box_01", machineName: "gpu-box-01", title: "计划", createdAt: now, itemId: "a2b" },
+        ],
+        updatedAt: now - 8 * 60_000,
+      },
+      {
+        ...tpl,
+        id: "thr_sample_3",
+        title: "配置测试环境 VAPID 签名密钥与推送探活",
+        location: { ...tpl.location, machineId: "dev_macbook_pro", machineName: "MacBook Pro", runtime: "agy" as const, project: "design-tokens", projectId: "prj_tokens" },
+        waiting: [{ id: "w3", kind: "approval" as const, threadId: "thr_sample_3", threadTitle: "配置测试环境 VAPID 签名密钥与推送探活", machineId: "dev_macbook_pro", machineName: "MacBook Pro", title: "审批", createdAt: now, itemId: "a3" }],
+        updatedAt: now - 22 * 60_000,
+      },
+      {
+        ...tpl,
+        id: "thr_sample_4",
+        title: "移动端安全区域与统一分段控件校准",
+        location: { ...tpl.location, machineId: "dev_macbook_pro", machineName: "MacBook Pro", runtime: "claude" as const, project: "bosun", projectId: "prj_bosun" },
+        waiting: [],
+        running: false,
+        unread: 0,
+        updatedAt: now - 2 * 3600_000,
+      },
+    ];
+    const source: BosunDataSource = Object.assign(Object.create(base) as BosunDataSource, {
+      threads: () => fourThreads,
+    });
+
+    try {
+      for (const [width, theme] of [[320, "light"], [320, "dark"], [375, "dark"]] as const) {
+        document.documentElement.setAttribute("data-theme", theme);
+        Object.defineProperty(window, "innerWidth", { value: width, writable: true, configurable: true });
+        window.dispatchEvent(new Event("resize"));
+        const { unmount } = render(<App initialSource={source} />);
+        fireEvent.click(screen.getByTestId("mobile-search-btn"));
+
+        // Unified 12:06 capsule SegmentedControl remains untouched
+        expect(screen.getByTestId("palette-tabs")).toHaveClass("segmented", "segmented--sm", "segmented--equal", "segmented--touch");
+
+        // All four examples use balanced non-clamped Body 14 titles + dedicated full-width Source line + dedicated Status/Time footer
+        for (const t of fourThreads) {
+          const row = screen.getByTestId(`palette:thread:${t.id}`);
+          const titleEl = row.querySelector(".bosun-msearch__row-title");
+          expect(titleEl).toHaveTextContent(t.title);
+          expect(titleEl).not.toHaveClass("bosun-msearch__row-title--clamp");
+
+          const srcEl = screen.getByTestId(`palette-mobile-source:thread:${t.id}`);
+          expect(srcEl.querySelector(".bosun-msearch__source-primary")).toHaveTextContent(t.location.project);
+          expect(srcEl.querySelector(".bosun-msearch__source-secondary")).toHaveTextContent(t.location.machineName);
+          // Source sits on its own unobstructed line (NOT sharing a container with status/time)
+          expect(srcEl.querySelector(".bosun-msearch__status")).toBeNull();
+          expect(srcEl.querySelector(".bosun-msearch__sub-time")).toBeNull();
+        }
+
+        // Row 2 has middle-dot separation between `待处理 2` and `8 分钟前` so digits never collide into `28`
+        const row2Foot = screen.getByTestId("palette-mobile-status:thread:thr_sample_2").closest(".bosun-msearch__row-foot");
+        expect(row2Foot).not.toBeNull();
+        expect(row2Foot?.querySelector(".bosun-msearch__meta-sep")).toHaveTextContent("·");
+        expect(screen.getByTestId("palette-mobile-status:thread:thr_sample_2")).toHaveTextContent("待处理 2");
+        expect(screen.getByTestId("palette-mobile-time:thread:thr_sample_2")).toHaveTextContent("8 分钟前");
+
+        // Row 4 keeps consistent footer rhythm with timestamp + right-aligned preview toggle
+        expect(screen.queryByTestId("palette-mobile-status:thread:thr_sample_4")).not.toBeInTheDocument();
+        expect(screen.getByTestId("palette-mobile-time:thread:thr_sample_4")).toHaveTextContent("2 小时前");
+        expect(screen.getByTestId("palette-mobile-detail:thread:thr_sample_4")).toBeInTheDocument();
+
+        unmount();
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+      setDesktopViewport();
+      base.close();
+    }
   });
 });

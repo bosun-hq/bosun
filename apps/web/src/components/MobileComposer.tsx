@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRight,
   ArrowUp,
@@ -177,10 +177,22 @@ export interface MobileComposerProps {
   placeholder?: string;
   /** Accessible label for the round send ActionSlot when starting a new thread (never widens the button). */
   submitLabel?: string;
+  /** Disables submitting a draft (e.g. when no machine or usable runtime is available). */
+  submitDisabled?: boolean;
+  /** Optional externally controlled draft text so navigation never drops unsent text. */
+  draft?: string;
+  onDraftChange?: (next: string) => void;
+  /** Optional externally controlled unsent attachments so navigation never drops pending files. */
+  attachments?: PendingAttachment[];
+  onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   /** Use paperclip icon on desktop NewThread matching `apps/client/src/ui/NewThread.tsx:509`. */
   attachIcon?: "plus" | "paperclip";
   /** Minimum input rows on desktop (NewThread uses taller 64px input). */
   tallInput?: boolean;
+  /** Focus composer input automatically on initial mount (used by NewThread). */
+  autoFocusOnMount?: boolean;
+  /** Monotonic trigger bumped on every "New Thread" click/shortcut/palette action to visibly focus composer even when already on draft. */
+  focusRequest?: number;
   onModelChange: (choice: ModelChoice) => void | Promise<void>;
   onModeChange: (mode: PermissionMode) => void | Promise<void>;
   onSend: (text: string, attachments: PendingAttachment[]) => Promise<void>;
@@ -217,8 +229,15 @@ export function MobileComposer({
   running = false,
   placeholder,
   submitLabel,
+  submitDisabled = false,
+  draft,
+  onDraftChange,
+  attachments: controlledAttachments,
+  onAttachmentsChange,
   attachIcon = "plus",
   tallInput = false,
+  autoFocusOnMount = false,
+  focusRequest = 0,
   onModelChange,
   onModeChange,
   onSend,
@@ -230,21 +249,79 @@ export function MobileComposer({
   onOpenMachineSettings,
 }: MobileComposerProps) {
   const { sendKey, duringRun } = usePreferences();
-  const [text, setText] = useState("");
+  const [internalText, setInternalText] = useState("");
+  const text = draft !== undefined ? draft : internalText;
+  const setText = (next: string) => {
+    if (draft === undefined) setInternalText(next);
+    onDraftChange?.(next);
+  };
   const [cursor, setCursor] = useState<number>(0);
   const [focused, setFocused] = useState(false);
   const [mentions, setMentions] = useState<MentionToken[]>([]);
   const [dismissedTrigger, setDismissedTrigger] = useState<string | null>(null);
   const [highlightIdx, setHighlightIdx] = useState(0);
-  const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
+  const [internalAttachments, setInternalAttachments] = useState<PendingAttachment[]>([]);
+  const attachments = controlledAttachments !== undefined ? controlledAttachments : internalAttachments;
+  const setAttachments: React.Dispatch<React.SetStateAction<PendingAttachment[]>> = next => {
+    if (controlledAttachments === undefined) {
+      setInternalAttachments(next);
+    }
+    onAttachmentsChange?.(next);
+  };
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [modelOpenReq, setModelOpenReq] = useState(0);
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
   const [sending, setSending] = useState(false);
+  const [focusPulse, setFocusPulse] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastFocusRequestRef = useRef<number>(focusRequest);
+
+  const focusComposerInput = (withPulse: boolean) => {
+    const focusNow = () => {
+      const el = textareaRef.current;
+      if (!el) return;
+      el.focus();
+      const end = el.value.length;
+      try {
+        el.setSelectionRange(end, end);
+      } catch {
+        // Ignore selection errors on unsupported environments.
+      }
+      el.scrollIntoView?.({ block: "nearest" });
+    };
+    focusNow();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(focusNow);
+    }
+    if (withPulse) {
+      setFocusPulse(true);
+      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+      pulseTimerRef.current = setTimeout(() => {
+        setFocusPulse(false);
+        pulseTimerRef.current = null;
+      }, 280);
+    }
+  };
+
+  useEffect(() => {
+    if (autoFocusOnMount) {
+      focusComposerInput(false);
+    }
+    return () => {
+      if (pulseTimerRef.current) clearTimeout(pulseTimerRef.current);
+    };
+  }, [autoFocusOnMount]);
+
+  useEffect(() => {
+    if (focusRequest > 0 && focusRequest !== lastFocusRequestRef.current) {
+      lastFocusRequestRef.current = focusRequest;
+      focusComposerInput(true);
+    }
+  }, [focusRequest]);
 
   const catalogs = useMemo(() => runtimeCatalogs(machine), [machine]);
   const hasVisibleRuntimes = catalogs.length > 0;
@@ -315,7 +392,7 @@ export function MobileComposer({
         : "描述任务");
 
   const hasContent = text.trim().length > 0 || attachments.length > 0;
-  const canSubmit = hasContent && !sending;
+  const canSubmit = hasContent && !sending && !submitDisabled;
 
   // Exact original `ActionSlot` mode rule (`apps/client/src/ui/Composer.tsx:533-534`)
   const primaryRunningAction: "queue" | "steer" =
@@ -579,7 +656,12 @@ export function MobileComposer({
             onSelectFile={acceptFile}
           />
 
-          <div className={desktop ? "composer-box composer-box--desktop" : "composer-box"} data-testid="composer-card">
+          <div
+            className={`${desktop ? "composer-box composer-box--desktop" : "composer-box"}${focused ? " composer-box--focused" : ""}${focusPulse ? " composer-box--focus-pulse" : ""}`}
+            data-testid="composer-card"
+            data-focused={focused ? "true" : "false"}
+            data-focus-pulse={focusPulse ? "true" : "false"}
+          >
             <ComposerMentionChips mentions={mentions} onRemove={removeMention} />
 
             {attachments.length > 0 && (
@@ -686,7 +768,7 @@ export function MobileComposer({
                 onSelect={onModeChange}
               />
 
-              {desktop && <div className="composer-toolbar__spacer" />}
+              {(desktop || !machine) && <div className="composer-toolbar__spacer" />}
 
               <ModelPicker
                 machine={machine}

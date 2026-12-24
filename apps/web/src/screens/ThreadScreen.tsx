@@ -4,11 +4,12 @@ import {
   ArchiveRestore,
   ArrowLeft,
   CheckCheck,
+  ChevronLeft,
+  ChevronRight,
   Lock,
   Paperclip,
   Pin,
   PinOff,
-  Search,
   X,
 } from "lucide-react";
 import {
@@ -18,10 +19,12 @@ import {
   type ApprovalItem,
   type BosunDataSource,
   type ModelChoice,
+  type PendingAttachment,
   type SubtaskItem,
   type ThreadId,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
+import { SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
@@ -45,6 +48,10 @@ export function ThreadScreen({
   showBackButton,
   desktop = false,
   findOpen = false,
+  draft,
+  onDraftChange,
+  attachments,
+  onAttachmentsChange,
   onCloseFind,
   onBack,
   onOpenThread,
@@ -58,6 +65,10 @@ export function ThreadScreen({
   showBackButton: boolean;
   desktop?: boolean;
   findOpen?: boolean;
+  draft?: string;
+  onDraftChange?: (next: string) => void;
+  attachments?: PendingAttachment[];
+  onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   onCloseFind?: () => void;
   onBack: () => void;
   onOpenThread?: (threadId: ThreadId) => void;
@@ -278,26 +289,51 @@ export function ThreadScreen({
         </header>
       )}
 
-      {/* Optional in-thread Find bar (`⌘F`) */}
+      {/* Optional in-thread Find bar (`⌘F`, matching `apps/client/src/ui/Search.tsx:96-125`) */}
       {findOpen && (
         <div className="bosun-find-bar" data-testid="thread-find-bar">
-          <Search size={14} strokeWidth={1.8} style={{ color: "var(--helper)", flexShrink: 0 }} />
-          <input
+          <SearchInput
             ref={findInputRef}
-            type="text"
-            className="bosun-find-bar__input"
-            placeholder="在当前对话中查找…"
+            variant="compact"
+            className="bosun-find-bar__field"
+            testId="thread-find"
+            clearTestId="thread-find-clear"
+            clearLabel="清空查找"
+            ariaLabel="在线程中查找"
+            placeholder="在线程中查找"
             value={findQuery}
-            onChange={e => setFindQuery(e.target.value)}
+            onChange={setFindQuery}
             onKeyDown={e => {
-              if (e.key === "Escape") onCloseFind?.();
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Escape") {
+                e.preventDefault();
+                onCloseFind?.();
+              }
             }}
           />
           {findNeedle && (
-            <span className="tabular" style={{ fontSize: 11.5, color: "var(--description)" }}>
-              {visibleItems.length} 项匹配
+            <span className="tabular" style={{ fontSize: 11.5, color: "var(--description)", flexShrink: 0 }}>
+              {visibleItems.length > 0 ? `${visibleItems.length} 项匹配` : "无匹配"}
             </span>
           )}
+          <button
+            type="button"
+            className="bosun-chrome-icon-btn"
+            aria-label="上一条匹配"
+            disabled={!findNeedle || visibleItems.length === 0}
+            onClick={() => scrollRef.current?.scrollBy?.({ top: -180, behavior: "smooth" })}
+          >
+            <ChevronLeft size={14} strokeWidth={1.8} />
+          </button>
+          <button
+            type="button"
+            className="bosun-chrome-icon-btn"
+            aria-label="下一条匹配"
+            disabled={!findNeedle || visibleItems.length === 0}
+            onClick={() => scrollRef.current?.scrollBy?.({ top: 180, behavior: "smooth" })}
+          >
+            <ChevronRight size={14} strokeWidth={1.8} />
+          </button>
           <button
             type="button"
             className="bosun-chrome-icon-btn"
@@ -498,6 +534,10 @@ export function ThreadScreen({
           workspaceMode: summary.location.workspaceMode,
         }}
         running={summary.running}
+        {...(draft !== undefined ? { draft } : {})}
+        {...(onDraftChange ? { onDraftChange } : {})}
+        {...(attachments !== undefined ? { attachments } : {})}
+        {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
         onModelChange={choice => source.setThreadModel(threadId, choice)}
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
         onSend={(text, attachments) => source.sendMessage(threadId, text, attachments)}

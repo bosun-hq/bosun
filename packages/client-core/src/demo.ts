@@ -1720,6 +1720,10 @@ export function deriveWebPushCekAndNonce(
     this.emit({ type: "usage" });
   }
 
+  getWebPushCapability(): { supported: boolean; vapidPublicKey?: string } {
+    return { supported: true };
+  }
+
   async registerWebPush(subscription: WebPushRegistrationPayload | null): Promise<boolean> {
     this.lastWebPushPayload = subscription;
     return true;

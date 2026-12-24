@@ -53,7 +53,8 @@ Short landscape heights (under 500px) also use the drawer pattern, and drawers c
 
 ## Touch and safe areas
 
-- Touch targets ≥ 44 × 44px on touch devices (40px minimum where layout is dense; pad the hit area with a pseudo-element, not by growing the visual).
+- Touch targets ≥ 44 × 44px on touch devices (40px minimum where layout is dense; pad the hit area with a pseudo-element or centered negative margin such as `.segmented--touch .segmented__btn` `height: 44px; margin: -8px 0` inside the `36px` capsule rail, not by inflating the visual track).
+- On phone widths (`320`, `360`, `375`, `390`, `430px`), multi-category horizontal capsule tabs use `equal` grid distribution + `hideCountsWhenTight` (`<= 400px`) so all 5 tabs stay visible without clipping or horizontal page overflow.
 - 8px minimum between adjacent targets.
 - Respect `env(safe-area-inset-*)`: bottom padding on sticky footers, drawers and toast hosts, side insets in landscape.
 - Inputs at 16px font size on iOS or the browser zooms on focus. Either use 16px text in mobile inputs or set the viewport accordingly; never block zoom.

@@ -1,88 +1,73 @@
 # Tabs
 
-Switches between sibling views of the same object or page without leaving the context.
+Switches between sibling views or categories of the same object or page without leaving context.
 
-Choose by behavior: tabs swap panels or routes. A control that filters one list by value is a segmented control or filter chips (see segmented-control.md, chip-tag.md), even if it looks similar.
+**Single horizontal tab standard**: ALL horizontal in-content tabs in Bosun MUST reuse the shared animated capsule `SegmentedControl` primitive (`role="tablist"`, `apps/web/src/components/Primitives.tsx` — see [segmented-control.md](segmented-control.md)). Do not create underline tabs, boxy/soft-rounded tracks, or page-specific tab CSS variants. (Only vertical settings sidebar navigation uses the vertical variant below.)
 
 ## Anatomy
 
-1. **Tab list**: a compact soft-rounded segmented rail (`fill-weak`, `8px` radius, `2px` padding); scrolls horizontally when it overflows.
-2. **Trigger**: label (`font-weight: 500`), optional 14px leading icon, optional count in `text-description`.
-3. **Indicator**: raised `surface-strong` soft-rounded thumb (`6px` radius, `0 1px 2px rgba(0, 0, 0, .06)`) — **unified across all horizontal tabs and segmented controls** (do not mix full-pill tabs and underline tabs on product screens).
+1. **Tab list (capsule rail)**: compact recessed full-capsule rail (`fill-weak`, `1px solid var(--hairline)`, `border-radius: 999px`, `padding: 3px`, `width: fit-content` or `equal` grid on mobile); wraps in `.segmented-scroll-wrap` when scrolling horizontally.
+2. **Trigger**: centered capsule button (`border-radius: 999px`), label (`500` inactive / `600` selected), optional leading icon, optional plain tabular count (`11px`, `text-helper` inactive / `text-description` active).
+3. **Gliding capsule indicator**: ONE raised full-capsule `surface-strong` pill (`top: 3px; bottom: 3px; border-radius: 999px; box-shadow: 0 1px 2px var(--segment-shadow), 0 0 0 0.5px var(--hairline)`) sliding smoothly (`205ms cubic-bezier(0.22, 1, 0.36, 1)`) while adapting width to the active label.
 4. **Panel**: the content for the selected trigger.
 
 ## Variants and sizes
 
-| Variant | Row height | Trigger padding | Gap | Typography | Indicator | Container |
+| Variant | Rail height | Trigger padding | Shell padding | Typography | Indicator | Container |
 |---|---|---|---|---|---|---|
-| **Segmented Tabs (default horizontal)** | 28px compact / 32px standard (36px mobile) | 0 10px (0 12px standard) | 2px, shell padding 2px | Body 12/16 or 13/18, 500 | Raised `surface-strong`, `6px` radius (`8px` for 36px), `0 1px 2px rgba(0,0,0,.06)` | `fill-weak`, `8px` radius (`10px` for 36px) |
+| **Unified Animated Capsule Tabs (all horizontal tabs)** | `xs` 30px actual (`min-height: 28px`, 22px item + 8px chrome) / `sm` 34px actual (`min-height: 32px`, 26px item + 8px chrome) / `md` 36px (`28 + 8`) / `touch` fixed 36px visual rail with centered 44px hit buttons via `margin: -8px 0` | 0 8px / 0 10px / 0 11px (`0 6px` in equal mobile grid) | 3px (+ 1px border) | 11.5–13px, `500` inactive / `600` active | Gliding raised `surface-strong` capsule (`border-radius: 999px`, `0 1px 2px var(--segment-shadow), 0 0 0 0.5px var(--hairline)`) | `fill-weak`, `1px solid var(--hairline)`, `border-radius: 999px` |
 | Vertical (settings sidebar only) | 34–36px items | 0 10px | 2px | Body 13.5/20, 400 / 500 selected | Selected item `fill`, `9px` radius | Transparent, 220–248px column |
 
-- Count after a label: Body 12/16, 500, `text-description`, `tabular-nums`, 6px after the label. Plain number, no pill.
-- Leading icon: 16px, `currentColor`, 6px gap.
-- Underline tabs as a page or card header: 8px vertical and 20px horizontal padding around the 48px row (64px total).
+- Count after a label: `11px`, `500`, `tabular-nums`, `4–5px` gap. Plain number, never a colored pill. Use `hideCountsWhenTight` on narrow equal grids (`<= 400px`) so all 5 tabs remain legible at 320px.
+- Primary phone bottom navigation (`MobileDockNav`) and file editor tabs are distinct navigation chrome and do not use in-content tab strips.
 
 ## States
 
 | Part | Default | Hover | Pressed | Focus-visible | Selected | Disabled |
 |---|---|---|---|---|---|---|
-| Underline label | `text-description` | `text-title` | `text-title` | focus ring around trigger | `text-title` + indicator | `text-disabled` |
-| Pill / fill label | `text-subtitle` (fill: `text-description`) | `text-title`, background `fill-weak` | background `fill-medium` | ring | `text-title` on `fill` | `text-disabled`, no hover |
-| Vertical item | `text-subtitle` | `text-title` on `fill-weak` | `fill-medium` | ring | `text-title` on `fill` | `text-disabled` |
-| Count | `text-description` | same | same | — | same | `text-disabled` |
-
-Selected labels do not change weight; only color and indicator change, so widths stay stable.
+| Capsule tab label | `text-description` (`500`) | `text-subtitle` | `text-title` | focus ring (`0 0 0 2px var(--composer-focus-ring)`) | `text-title` (`600`) + gliding `surface-strong` capsule | `opacity: 0.45` |
+| Vertical item | `text-subtitle` | `text-title` on `fill-weak` | `fill-medium` | focus ring | `text-title` on `fill` | `text-disabled` |
+| Count | `text-helper` | same | same | — | `text-description` | `opacity: 0.45` |
 
 ## Behavior
 
-- **Keyboard**: Tab moves into the list onto the selected trigger; Left / Right (Up / Down for vertical) move between triggers; Home / End jump to the ends. Automatic activation (select on arrow) for cheap panels; manual activation (Enter / Space) when panels load data.
-- Disabled triggers are skipped by arrow keys and cannot activate.
-- **Route tabs**: when each tab is a URL, render links with `aria-current="page"`; browser back/forward must work and each tab keeps its scroll position.
-- **Motion**: the underline slides between triggers in 200ms ease-in-out on pointer selection only. Initial render, keyboard and programmatic changes are immediate. Panels swap without fades longer than 150ms. Respect `prefers-reduced-motion`.
-- **Overflow**: the list scrolls horizontally with the scrollbar hidden; the selected trigger scrolls into view. Never wrap tabs onto two lines.
+- **Keyboard**: roving `tabIndex` (`0` on selected, `-1` on others). `Tab` moves into/out of the list; `ArrowLeft` / `ArrowRight` (`ArrowUp` / `ArrowDown` for vertical) move and select (wrapping at ends); `Home` / `End` jump to first/last enabled tab. Disabled triggers are skipped.
+- **Route tabs**: when each tab is a top-level route link, render `<nav aria-label>` with `aria-current="page"`; don't apply `role="tab"` to links.
+- **Motion, first paint & resize**: the capsule indicator positions immediately (`data-animate="false"`) on initial paint, resize, orientation change, `document.fonts.ready`, count/width changes, and scroll, and glides smoothly (`205ms cubic-bezier(0.22, 1, 0.36, 1)`) on active tab changes. Observers stay bound across selection changes and ignore unchanged `(left, width)` measurements so glides are never cancelled mid-flight. Respect `prefers-reduced-motion: reduce` (instant everywhere).
+- **Overflow**: intrinsically sized rails scroll horizontally inside `.segmented-scroll-wrap` with hidden scrollbar; equal mobile rails (`equal` + `touch` + `hideCountsWhenTight`) keep 4–5 tabs visible simultaneously at 320 / 375 / 430px. Never wrap tab labels onto two lines.
 - Panels that hold media or polling work pause it when hidden.
-- Keep 2–7 tabs. More than 7 means the content needs navigation, not tabs.
 
 ## Accessibility
 
-- In-page tabs: `role="tablist"` (with `aria-label`), `role="tab"` with `aria-selected` and `aria-controls`, `role="tabpanel"` with `aria-labelledby` and `tabindex="0"` when the panel has no focusable content. Roving `tabindex` (selected = 0, others = -1).
-- Route tabs: a `<nav aria-label>` with links; don't apply tab roles to links.
-- Counts are read as part of the name ("Failed 3"); add a visually hidden word if the number alone is ambiguous.
+- In-page horizontal tabs: reuse `SegmentedControl` with `role="tablist"` (`aria-label`), `role="tab"` (`aria-selected`, roving `tabIndex`), decorative indicator (`aria-hidden="true"`), and `>= 44px` touch hit targets when `touch` is set.
+- Counts are read as part of the accessible name ("会话 4").
 
 ## Do / Don't
 
-- Do label tabs with nouns: "Overview", "Logs", "Settings".
-- Do keep one tab style per level: underline for page sections, pill or fill inside a card.
-- Don't use colored count pills or red badges on tabs; plain numbers, and a 6px status dot only for a real alert.
-- Don't use emoji, ALL CAPS labels or gradient indicators.
-- Don't add glow or a shadowed floating "glass" pill behind the selected tab.
-- Don't use tabs as a filter for one list or as step navigation in a wizard.
-- Don't nest underline tabs inside underline tabs.
+- **Do** reuse the single shared `SegmentedControl` capsule component for every horizontal tab bar across search, tasks, usage, settings, and model pickers.
+- **Do** keep labels short nouns ("全部", "会话", "列表", "编排图").
+- **Do** verify initial paint, glide animation, observer stability, resize, reduced motion, and 320/375/430px touch geometry in regression tests.
+- **Don't** revert to boxy/soft-rounded (`8px/6px` or `10px/8px`) tracks, underline tabs, or bespoke tab CSS.
+- **Don't** put colored count pills, gradients, emoji, or ALL CAPS labels on tabs.
+- **Don't** nest horizontal tab strips inside horizontal tab strips.
 
 ## Example
 
-```html
-<div class="tabs" role="tablist" aria-label="Project">
-  <button class="tab" role="tab" id="t-ov" aria-selected="true" aria-controls="p-ov">Overview</button>
-  <button class="tab" role="tab" id="t-logs" aria-selected="false" aria-controls="p-logs" tabindex="-1">
-    Logs <span class="tab__n">128</span>
-  </button>
-  <button class="tab" role="tab" aria-selected="false" tabindex="-1" disabled>Billing</button>
-</div>
-<div class="panel" role="tabpanel" id="p-ov" aria-labelledby="t-ov" tabindex="0">…</div>
-
-<style>
-.tabs { display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 2px;
-  border-radius: 8px; background: var(--fill-weak); overflow-x: auto; scrollbar-width: none; }
-.tab { display: inline-flex; align-items: center; justify-content: center; gap: 5px; flex: none;
-  height: 24px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; cursor: pointer;
-  font: 500 12px/16px var(--font-body); color: var(--text-description); white-space: nowrap;
-  transition: color 100ms ease-out, background-color 150ms ease-out; }
-.tab:hover { color: var(--text-title); }
-.tab[aria-selected="true"] { color: var(--text-title); background: var(--surface-strong); box-shadow: 0 1px 2px rgba(0, 0, 0, .06); }
-.tab:disabled { color: var(--text-disabled); cursor: default; }
-.tab:focus-visible { outline: none;
-  box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--focus); }
-.tab__n { font: 500 12px/16px var(--font-body); color: var(--text-description); font-variant-numeric: tabular-nums; }
-</style>
+```tsx
+<SegmentedControl<TabId>
+  role="tablist"
+  size="sm"
+  touch
+  equal
+  hideCountsWhenTight
+  label="搜索分类"
+  testId="palette-tabs"
+  value={category}
+  onChange={setCategory}
+  items={[
+    { id: "all", label: "全部" },
+    { id: "sessions", label: "会话", count: 4 },
+    { id: "messages", label: "消息" },
+  ]}
+/>
 ```

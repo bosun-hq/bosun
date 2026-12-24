@@ -634,6 +634,10 @@ export interface BosunDataSource {
   setThreadArchived?(threadId: ThreadId, archived: boolean): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
   refreshUsage(): Promise<void>;
+  getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
+  getRegisteredWebPush?(): WebPushRegistrationPayload | null;
+  isWebPushSessionStale?(): boolean;
+  reconnectForWebPush?(): Promise<boolean>;
   registerWebPush?(subscription: WebPushRegistrationPayload | null): Promise<boolean>;
   close?(): void;
 }

@@ -19,7 +19,7 @@
 4. **Design System Fidelity**:
    - Both `apps/web` and `apps/desktop` strictly consume the semantic tokens in `apps/client/theme.json` and rules in `skills/design-system/SKILL.md`, `bosun-uxui/`, and `bosun-motion-ui/`:
      - Warm neutral palette (Light `#fbfaf9` / Dark `#1d1d1c`), 1px hairline borders, `tabular-nums`, zero gradients/glow/emojis.
-     - Unified soft-rounded segmented tabs (`8px/6px` desktop, `10px/8px` touch).
+     - Unified animated capsule tabs & segmented controls (`SegmentedControl`, `border-radius: 999px` recessed `fill-weak` rail with `3px` padding + `1px` border, `xs`/`sm`/`md` `min-height` `28/32/36px` -> `30/34/36px` actual outer height, fixed `36px` touch rail with centered `44px` hit targets, and ONE raised `surface-strong` pill gliding via `transform` + `width` over `205ms cubic-bezier(0.22, 1, 0.36, 1)` on active change with instant first-paint/resize/reduced-motion positioning).
      - Runtime visibility invariant: only runtimes that are `installed && enabled && logged_in && healthy` appear in composer/model pickers and status bar.
      - Paste rule: text `> 400 KB` converts into a `.txt` attachment automatically.
      - Mobile touch targets `>= 44px`, `env(safe-area-inset-bottom)` respected, read-only enabled runtimes in `MachineScreen`.

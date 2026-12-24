@@ -355,11 +355,128 @@ describe("WebAccountClient, Web Push, & Protocol Compatibility", () => {
     const regPromise = session.registerWebPush({ endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" });
     activeSocket!.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
     expect(await regPromise).toBe(true);
+    expect(session.getRegisteredWebPush()).toEqual({ endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" });
     expect(sent.find(m => m.t === "push_register_web")).toEqual({
       v: 0,
       t: "push_register_web",
       subscription: { endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" },
     });
+
+    // Server rejection (`error` frame) MUST settle registerWebPush as `false` and leave prior state intact
+    const rejectedPromise = session.registerWebPush({ endpoint: "https://push.test/bad", p256dh: "k2", auth: "a2" });
+    activeSocket!.onmessage!({ data: JSON.stringify({ v: 0, t: "error", code: "rate_limit" }) });
+    expect(await rejectedPromise).toBe(false);
+    expect(session.getRegisteredWebPush()).toEqual({ endpoint: "https://push.test/1", p256dh: "k1", auth: "a1" });
+
+    // Unsubscribe (`null`) acknowledged by relay clears registered state
+    const unsubPromise = session.registerWebPush(null);
+    activeSocket!.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
+    expect(await unsubPromise).toBe(true);
+    expect(session.getRegisteredWebPush()).toBeNull();
+    session.close();
+  });
+
+  test("returns false on timeout/disconnect/offline and never lets a stale uncorrelated push_registered ACK settle a later request", async () => {
+    const { keys } = createAccount();
+    const device = createDevice("client");
+    const genesis = genesisEntry(keys, joinRequest(device, keys.account), Date.now());
+    const keyStore = new MemoryDeviceKeyStore();
+    await saveDeviceKeys(keyStore, device);
+    const localStore = new MemoryLocalStore();
+
+    interface MockWs {
+      readyState: number;
+      onopen: (() => void) | null;
+      onmessage: ((e: { data: string }) => void) | null;
+      onclose: ((e?: { code?: number; reason?: string }) => void) | null;
+      onerror: (() => void) | null;
+      send(data: string): void;
+      close(): void;
+    }
+
+    const sockets: MockWs[] = [];
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:8787/ws",
+      accountId: keys.account,
+      keyStore,
+      localStore,
+      initialDeviceEntries: [genesis],
+      pushAckTimeoutMs: 35,
+      openSocket: () => {
+        const ws: MockWs = {
+          readyState: 1,
+          onopen: null,
+          onmessage: null,
+          onclose: null,
+          onerror: null,
+          send() {},
+          close() {
+            this.readyState = 3;
+          },
+        };
+        sockets.push(ws);
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    // 1. Offline before start -> false immediately
+    expect(await session.registerWebPush({ endpoint: "https://push.test/off", p256dh: "k", auth: "a" })).toBe(false);
+
+    // 2. Connect socket 0 & verify mid-flight disconnect settles false
+    await session.start();
+    const sock0 = sockets[0]!;
+    sock0.onmessage!({
+      data: JSON.stringify({ v: 0, t: "welcome", pushWeb: true, webPushPublicKey: "BTestVapidKey65Bytes" }),
+    });
+    await new Promise(r => setTimeout(r, 10));
+    const dropped = session.registerWebPush({ endpoint: "https://push.test/drop", p256dh: "k", auth: "a" });
+    sock0.onclose!({ code: 1006, reason: "network_lost" });
+    expect(await dropped).toBe(false);
+    expect(session.getRegisteredWebPush()).toBeNull();
+
+    // 3. Reconnect socket 1: let registration A time out -> immediately retrying B on the same tainted socket MUST fail
+    await new Promise(r => setTimeout(r, 1050));
+    const sock1 = sockets[1]!;
+    expect(sock1).toBeDefined();
+    sock1.onmessage!({
+      data: JSON.stringify({ v: 0, t: "welcome", pushWeb: true, webPushPublicKey: "BTestVapidKey65Bytes" }),
+    });
+    await new Promise(r => setTimeout(r, 10));
+
+    const regA = await session.registerWebPush({ endpoint: "https://push.test/A", p256dh: "kA", auth: "aA" });
+    expect(regA).toBe(false);
+    expect(session.getRegisteredWebPush()).toBeNull();
+
+    // Immediate retry B on the tainted socket MUST return false; a late uncorrelated ACK from A cannot resolve B!
+    const regBOnTainted = session.registerWebPush({ endpoint: "https://push.test/B", p256dh: "kB", auth: "aB" });
+    sock1.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
+    expect(await regBOnTainted).toBe(false);
+    expect(session.getRegisteredWebPush()).toBeNull();
+
+    // 4. Fresh session socket 2: stale socket 1 firing a late push_registered MUST NOT settle request B on socket 2!
+    sock1.onclose!({ code: 1000, reason: "refresh" });
+    await new Promise(r => setTimeout(r, 1050));
+    const sock2 = sockets[2]!;
+    expect(sock2).toBeDefined();
+    sock2.onmessage!({
+      data: JSON.stringify({ v: 0, t: "welcome", pushWeb: true, webPushPublicKey: "BTestVapidKey65Bytes" }),
+    });
+    await new Promise(r => setTimeout(r, 10));
+
+    const regBFresh = session.registerWebPush({ endpoint: "https://push.test/B", p256dh: "kB", auth: "aB" });
+    // Stale ACK delivered on previous socket 1 MUST be ignored
+    sock1.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
+    // Still unsettled until socket 2 itself ACKs -> let it resolve ONLY on sock2!
+    let settledEarly = false;
+    void regBFresh.then(() => {
+      settledEarly = true;
+    });
+    await new Promise(r => setTimeout(r, 10));
+    expect(settledEarly).toBe(false);
+    sock2.onmessage!({ data: JSON.stringify({ v: 0, t: "push_registered" }) });
+    expect(await regBFresh).toBe(true);
+    expect(session.getRegisteredWebPush()).toEqual({ endpoint: "https://push.test/B", p256dh: "kB", auth: "aB" });
+
     session.close();
   });
 });

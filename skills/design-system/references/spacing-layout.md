@@ -33,11 +33,11 @@ Odd values (2, 6, 10, 14px) exist only inside components to optically align text
 | Radius | Use |
 |---|---|
 | 4–6px | Inline code, keyboard hints, tiny focus outlines |
-| 6–8px | Segmented tabs active thumb (`6px`), segmented tabs rail (`8px`), tooltips, small controls |
-| 10–12px | Touch segmented tabs (`10px` rail / `8px` thumb), menus and menu items, alerts, code blocks, row hover |
+| 6–8px | Inputs, tooltips, small controls |
+| 10–12px | Menus and menu items, alerts, code blocks, row hover |
 | 16px | Cards, dialogs |
 | 20–24px | Large panels, workspace surfaces, toasts, mobile sections |
-| pill | Buttons, chips, badges, status |
+| pill (`999px`) | Buttons, unified animated capsule tabs & segmented rails/indicators, chips, badges, status |
 
 ## Page shell
 
@@ -82,7 +82,7 @@ Pick one per page. Do not remove the workspace card's border and shadow per page
 | Button | 40px | 32px (24px for inline row actions) |
 | Input | 40px | 36 or 32px |
 | Menu item | 36px min | 32px |
-| Tabs rail | 44px | 40px |
+| Capsule tabs / segmented rail | `md` 36px outer (`touch`: fixed 36px visual rail, 44px hit targets) | `xs` 30px / `sm` 34px actual outer (`min-height: 28 / 32px`, item `22 / 26px` + `8px` chrome) |
 
 Choose one density per page. Mixing 52px rows with 32px buttons in the same table is fine; mixing two row heights is not.
 

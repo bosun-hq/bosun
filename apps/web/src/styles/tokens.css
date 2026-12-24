@@ -23,9 +23,16 @@
   --destructive: #b9241c;
   --border: #49150031;
   --input: #49150031;
+  --input-border: #49150031;
+  --input-border-hover: #26090071;
+  --divider: #d0c4c0;
   --ring: #2a78d6;
   --focus: #1d4f8f;
+  --focus-ink: #1d1d1c;
+  --composer-focus-border: rgba(29, 79, 143, 0.56);
+  --composer-focus-ring: rgba(29, 79, 143, 0.14);
   --surface: #ffffff;
+  --surface-medium: #ffffff;
   --segment-shadow: #0000000f;
   --surface-strong: #ffffff;
   --title: #161616;
@@ -33,11 +40,16 @@
   --subtitle: #554f4c;
   --description: #7a6f6b;
   --helper: #9f928e;
+  --text-disabled: #c4b7b4;
   --hairline: #60200010;
   --fill-weak: #60000008;
   --fill: #60200010;
   --fill-medium: #661f0019;
   --fill-strong: #58200020;
+  --secondary-hover: #661f0019;
+  --secondary-pressed: #551a0027;
+  --tertiary-hover: #60000008;
+  --tertiary-pressed: #60200010;
   --overlay: #1616162e;
   --success: #00b489;
   --success-bg: #e6f6ef;
@@ -101,6 +113,7 @@
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.04);
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.02);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.1);
   --shadow-modal: 0 12px 32px -4px rgba(0, 0, 0, 0.08), 0 0 1px rgba(0, 0, 0, 0.1);
 }
@@ -127,9 +140,16 @@
   --destructive: #f76e66;
   --border: #ffe8dc38;
   --input: #ffe8dc38;
+  --input-border: #ffe8dc38;
+  --input-border-hover: #ffeae168;
+  --divider: #3e3b3a;
   --ring: #6fb1ff;
   --focus: #6fb1ff;
+  --focus-ink: #faf7f7;
+  --composer-focus-border: rgba(111, 177, 255, 0.58);
+  --composer-focus-ring: rgba(111, 177, 255, 0.18);
   --surface: #242321;
+  --surface-medium: #2b2a29;
   --segment-shadow: #0000000f;
   --surface-strong: #333130;
   --title: #e5dcd9;
@@ -137,11 +157,16 @@
   --subtitle: #d0c4c0;
   --description: #ab9e9a;
   --helper: #877a76;
+  --text-disabled: #615a57;
   --hairline: #ffdcc61f;
   --fill-weak: #ffdbb70f;
   --fill: #ffdbc917;
   --fill-medium: #ffdcc61f;
   --fill-strong: #ffe4d326;
+  --secondary-hover: #ffe4d326;
+  --secondary-pressed: #ffe9d52e;
+  --tertiary-hover: #ffdbc917;
+  --tertiary-pressed: #ffe4d326;
   --overlay: #00000099;
   --success: #00b489;
   --success-bg: #052e24;
@@ -205,6 +230,7 @@
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.2);
+  --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.08);
   --shadow-modal: 0 12px 32px -4px rgba(0, 0, 0, 0.4), 0 0 1px rgba(255, 255, 255, 0.08);
 }
