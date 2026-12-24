@@ -64,7 +64,8 @@ use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
     MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
-    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretRequestStatus,
+    QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
+    SecretRequestStatus,
     SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
     ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
     WakeJobView, visible_runtimes,
@@ -214,8 +215,7 @@ pub enum ClientAction {
     AnswerQuestion {
         thread_id: String,
         request_id: String,
-        selected: Vec<String>,
-        freeform: Option<String>,
+        reply: QuestionReply,
     },
     DecidePlan {
         thread_id: String,
@@ -2480,38 +2480,116 @@ impl ClientEngine {
             ClientAction::AnswerQuestion {
                 thread_id,
                 request_id,
-                selected,
-                freeform,
-            } => self.mutate(|d| {
-                let detail = d
-                    .thread_details
-                    .get_mut(&thread_id)
-                    .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                let mut found = false;
-                for item in &mut detail.timeline {
-                    if let TimelineItemView::QuestionCard {
-                        request_id: rid,
-                        selected: sel,
-                        freeform_answer,
-                        answered,
-                        ..
-                    } = item
-                        && rid == &request_id
-                    {
-                        *sel = selected.clone();
-                        *freeform_answer = freeform.clone();
-                        *answered = true;
-                        found = true;
-                        break;
+                reply,
+            } => {
+                let (mode, machine_id, item_id, bind, answers) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let (item_id, bind, options, first_id) = detail
+                        .timeline
+                        .iter()
+                        .find_map(|item| match item {
+                            TimelineItemView::QuestionCard {
+                                id, request_id: rid, bind, questions, options, ..
+                            } if rid == &request_id => Some((
+                                id.clone(),
+                                bind.clone(),
+                                options,
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                            )),
+                            _ => None,
+                        })
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    // `None` skips the question.
+                    let answers = match reply {
+                        QuestionReply::Skip => None,
+                        QuestionReply::Each(answers) => Some(answers),
+                        QuestionReply::First { selected, freeform } => {
+                            // Native cards pick by option ID; the wire names options by label.
+                            let selected = selected
+                                .into_iter()
+                                .map(|pick| {
+                                    options
+                                        .iter()
+                                        .find(|o| o.id == pick)
+                                        .map_or(pick, |o| o.label.clone())
+                                })
+                                .collect();
+                            Some(BTreeMap::from([(
+                                first_id.unwrap_or("q0").to_owned(),
+                                QuestionAnswer { selected, other: freeform },
+                            )]))
+                        }
+                    };
+                    if answers.as_ref().is_some_and(BTreeMap::is_empty) {
+                        return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                };
+                if mode == EngineMode::Live {
+                    let mut payload = json!({
+                        "op": "answer",
+                        "thread": thread_id,
+                        "item": item_id,
+                        "request": request_id,
+                        "bind": bind.unwrap_or_default(),
+                        "origin": "user",
+                        "answer": {},
+                    });
+                    match &answers {
+                        None => payload["decline"] = json!(true),
+                        Some(answers) => {
+                            for (question, answer) in answers {
+                                let other =
+                                    answer.other.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                                payload["answer"][question] =
+                                    json!({ "selected": answer.selected, "other": other, "note": null });
+                            }
+                        }
+                    }
+                    // Only a daemon `command_result` may mark the question answered.
+                    self.send_live_command_and_await_ack(&machine_id, &payload).await?;
                 }
-                if !found {
-                    return Err(EngineError::RequestNotFound(request_id));
-                }
-                recompute_attention(&mut d.state, &d.thread_details);
-                sync_selected_if_matches(d, &thread_id);
-                Ok(ActionOutcome::Ok)
-            }),
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::QuestionCard {
+                            request_id: rid,
+                            questions,
+                            selected,
+                            freeform_answer,
+                            answered,
+                            skipped,
+                            ..
+                        } = item
+                            && rid == &request_id
+                            // The daemon's resolved record may have arrived before this ACK.
+                            && !*answered
+                        {
+                            *answered = true;
+                            *skipped = answers.is_none();
+                            let first_id =
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str);
+                            if let Some(answer) = answers.as_ref().and_then(|all| match first_id {
+                                Some(id) => all.get(id),
+                                None => all.values().next(),
+                            }) {
+                                *selected = answer.selected.clone();
+                                *freeform_answer = answer.other.clone();
+                            }
+                        }
+                    }
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
 
             ClientAction::DecidePlan {
                 thread_id,
@@ -5683,8 +5761,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::AnswerQuestion {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
-            selected,
-            freeform,
+            reply: QuestionReply::First { selected, freeform },
         })
         .await?;
         Ok(())
@@ -9369,10 +9446,14 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or(&item_id)
                 .to_owned();
-            let first_q = data
-                .get("questions")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first());
+            let questions =
+                data.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let first_q = questions.first();
+            let first_answer = first_q
+                .and_then(|q| q.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| data.get("answer")?.get(id))
+                .and_then(|a| serde_json::from_value::<QuestionAnswer>(a.clone()).ok());
             let prompt = first_q
                 .and_then(|q| q.get("prompt"))
                 .and_then(Value::as_str)
@@ -9402,15 +9483,20 @@ fn apply_verified_record_body(
                         .collect()
                 })
                 .unwrap_or_default();
+            let (selected, freeform_answer) =
+                first_answer.map(|a| (a.selected, a.other)).unwrap_or_default();
             let view = TimelineItemView::QuestionCard {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
+                bind: data.get("bind").and_then(Value::as_str).map(str::to_owned),
                 prompt,
                 multi_select,
                 options,
-                selected: vec![],
-                freeform_answer: None,
+                questions,
+                selected,
+                freeform_answer,
                 answered: status != "waiting",
+                skipped: !matches!(status, "waiting" | "completed"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {

@@ -370,6 +370,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             TimelineItemView::QuestionCard {
                 id: "itm_q1".into(),
                 request_id: "q_artifact_viewer".into(),
+                bind: None,
+                questions: vec![],
+                skipped: false,
                 prompt: "How should GPUI Desktop open HTML/site artifacts when clicked?".into(),
                 multi_select: false,
                 options: vec![

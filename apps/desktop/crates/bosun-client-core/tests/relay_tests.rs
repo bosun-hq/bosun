@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bosun_client_core::{
-    ActionOutcome, ApprovalDecision, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
+    ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
     CreateThreadRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
@@ -2223,9 +2223,28 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         data: json!({ "request": "apr_1", "bind": "bind_1", "tool": "shell", "command": "rm -rf build" }),
         native: None,
     };
-    // Records 1-2 arrive on subscribe; the daemon publishes the rest after a command.
+    let question = |item: &str, request: &str| RecordBody {
+        item: item.into(),
+        kind: "question".into(),
+        run: None,
+        ts: 1_765_000_002_000,
+        status: "waiting".into(),
+        data: json!({
+            "request": request,
+            "bind": "bind_q",
+            "questions": [
+                { "id": "db", "prompt": "Database?", "multiSelect": false, "allowOther": false,
+                  "options": [{ "label": "SQLite" }, { "label": "Postgres" }] },
+                { "id": "notes", "prompt": "Anything else?", "allowOther": true, "options": [] },
+            ],
+        }),
+        native: None,
+    };
+    // Records 1-4 arrive on subscribe; the daemon publishes the rest after a command.
     let bodies = [
         approval,
+        question("itm_question", "req_1"),
+        question("itm_optional", "req_2"),
         user_message("itm_q0", "pending", "Queued on another device"),
         user_message("itm_q0", "completed", "Queued on another device"),
         user_message("itm_q1", "pending", "Edited"),
@@ -2268,7 +2287,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         while let Some(Ok(Message::Text(text))) = ws.next().await {
             let frame: Value = serde_json::from_str(text.as_str()).unwrap();
             if frame["t"] == "sub" && frame["thread"] == srv_thread {
-                for record in &records[..2] {
+                for record in &records[..4] {
                     ws.send(Message::Text(record.to_string().into())).await.unwrap();
                 }
             }
@@ -2284,11 +2303,16 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
             let published = match (body["op"].as_str().unwrap(), body["text"].as_str()) {
                 ("send", _) => {
                     reply["item"] = json!("itm_q1");
-                    &records[2..3]
+                    &records[4..5]
                 }
                 ("queue_edit", Some("Too late")) => {
                     reply["outcome"] = json!("rejected");
                     reply["reason"] = json!("already_dispatched");
+                    &[][..]
+                }
+                ("answer", _) if body["answer"]["db"]["selected"] == json!(["MySQL"]) => {
+                    reply["outcome"] = json!("rejected");
+                    reply["reason"] = json!("invalid_answer");
                     &[][..]
                 }
                 ("secret_decline", _) => {
@@ -2296,8 +2320,8 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
                     reply["reason"] = json!("unsupported_op");
                     &[][..]
                 }
-                ("queue_edit", Some(_)) => &records[3..4],
-                ("queue_edit", None) if body["cancel"] == true => &records[4..5],
+                ("queue_edit", Some(_)) => &records[5..6],
+                ("queue_edit", None) if body["cancel"] == true => &records[6..7],
                 _ => &[][..],
             };
             for record in published {
@@ -2381,6 +2405,58 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         .await
         .unwrap();
 
+    // Questions: a refused answer keeps the card open; an accepted one or a skip closes it.
+    let closed = |request: &str| {
+        detail().unwrap().timeline.iter().find_map(|it| match it {
+            TimelineItemView::QuestionCard { request_id, answered, skipped, .. }
+                if request_id == request =>
+            {
+                Some((*answered, *skipped))
+            }
+            _ => None,
+        })
+    };
+    let answer = |request: &str, pick: &str| ClientAction::AnswerQuestion {
+        thread_id: thread_id.clone(),
+        request_id: request.into(),
+        reply: QuestionReply::Each(BTreeMap::from([
+            ("db".into(), QuestionAnswer { selected: vec![pick.into()], other: Some(" ".into()) }),
+            ("notes".into(), QuestionAnswer { selected: vec![], other: Some("Keep it small".into()) }),
+        ])),
+    };
+    let refused = engine.dispatch(answer("req_1", "MySQL")).await.unwrap_err().to_string();
+    assert!(refused.contains("invalid_answer"), "{refused}");
+    assert_eq!(closed("req_1"), Some((false, false)));
+    engine.dispatch(answer("req_1", "SQLite")).await.unwrap();
+    assert_eq!(closed("req_1"), Some((true, false)));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &json!({
+            "op": "answer", "thread": thread_id, "item": "itm_question", "request": "req_1",
+            "bind": "bind_q", "origin": "user",
+            "answer": {
+                "db": { "selected": ["SQLite"], "other": null, "note": null },
+                "notes": { "selected": [], "other": "Keep it small", "note": null },
+            },
+        })
+    );
+    engine
+        .dispatch(ClientAction::AnswerQuestion {
+            thread_id: thread_id.clone(),
+            request_id: "req_2".into(),
+            reply: QuestionReply::Skip,
+        })
+        .await
+        .unwrap();
+    assert_eq!(closed("req_2"), Some((true, true)));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &json!({
+            "op": "answer", "thread": thread_id, "item": "itm_optional", "request": "req_2",
+            "bind": "bind_q", "origin": "user", "answer": {}, "decline": true,
+        })
+    );
+
     // bosund has no `secret_decline` yet, so its refusal must surface instead of a silent success.
     let unsupported = engine
         .dispatch(ClientAction::DeclineSecret {
@@ -2402,7 +2478,7 @@ async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
         json!({ "op": "queue_edit", "thread": thread_id, "queuedItem": "itm_q1", "text": "Edited" })
     );
     assert_eq!(
-        seen.last().unwrap(),
+        seen.iter().find(|c| c["op"] == "approve").unwrap(),
         &json!({
             "op": "approve", "thread": thread_id, "request": "apr_1", "bind": "bind_1",
             "decision": "decline", "scope": "once", "feedback": "Use trash instead",

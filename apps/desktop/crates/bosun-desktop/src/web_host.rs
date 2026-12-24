@@ -21,7 +21,7 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, ScheduleWakeInput, ThemeMode,
+    PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -551,8 +551,10 @@ enum DesktopBridgeAction {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
-        selected: Vec<String>,
-        freeform: Option<String>,
+        #[serde(default)]
+        answers: BTreeMap<String, QuestionAnswer>,
+        #[serde(default)]
+        skip: bool,
     },
     ReviewPlan {
         #[serde(rename = "threadId")]
@@ -900,13 +902,16 @@ async fn handle_bridge_action(
         DesktopBridgeAction::AnswerQuestion {
             thread_id,
             request_id,
-            selected,
-            freeform,
+            answers,
+            skip,
         } => ClientAction::AnswerQuestion {
             thread_id,
             request_id,
-            selected,
-            freeform,
+            reply: if skip {
+                QuestionReply::Skip
+            } else {
+                QuestionReply::Each(answers)
+            },
         },
         DesktopBridgeAction::ReviewPlan {
             thread_id,
@@ -2131,6 +2136,17 @@ mod tests {
                 })
             })
             .unwrap();
+        let (question_thread, question_request) = details
+            .iter()
+            .find_map(|(tid, d)| {
+                d.timeline.iter().find_map(|it| match it {
+                    TimelineItemView::QuestionCard { request_id, answered: false, .. } => {
+                        Some((tid.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
         let machine_id = engine.state().machines[0].id.clone();
         let bridge = RuntimeBridge::new(engine.clone()).unwrap();
         let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
@@ -2155,6 +2171,9 @@ mod tests {
             assert_eq!(act(edit("Edited from the desktop")).await, 200);
             assert_eq!(act(edit("  ")).await, 400);
             assert_eq!(act(json!({ "kind": "declineSecret", "threadId": secret_thread, "requestId": secret_request })).await, 200);
+            // An answer without content is refused, never taken as a skip.
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request })).await, 400);
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request, "answers": { "q0": { "selected": ["A"], "other": null } } })).await, 200);
             assert_eq!(act(json!({ "kind": "setWorkspaceCleanup", "machineId": machine_id, "after": "6h" })).await, 200);
         });
 
@@ -2164,6 +2183,11 @@ mod tests {
             it,
             TimelineItemView::SecretRequest { request_id, status: SecretRequestStatus::Cancelled, .. }
                 if request_id == &secret_request
+        )));
+        assert!(details[&question_thread].timeline.iter().any(|it| matches!(
+            it,
+            TimelineItemView::QuestionCard { request_id, selected, answered: true, skipped: false, .. }
+                if request_id == &question_request && selected == &["A"]
         )));
         assert_eq!(engine.state().machines[0].workspace_cleanup.as_deref(), Some("6h"));
 

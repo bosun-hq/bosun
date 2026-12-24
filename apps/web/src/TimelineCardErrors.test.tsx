@@ -1,8 +1,8 @@
 import React from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import type { ApprovalItem, SecretItem } from "@bosun/client-core";
-import { ApprovalCard, SecretCard } from "./components/TimelineCards.tsx";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import type { ApprovalItem, QuestionItem, SecretItem } from "@bosun/client-core";
+import { ApprovalCard, QuestionCard, SecretCard } from "./components/TimelineCards.tsx";
 
 afterEach(cleanup);
 
@@ -45,6 +45,31 @@ describe("Refused card actions", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("feedback_unsupported");
     expect(onApprove).toHaveBeenCalledWith("apr_1", "decline", "Use trash instead");
     expect(reason).toHaveValue("Use trash instead");
+  });
+
+  it("shows why skipping a question was refused and lets it be answered", async () => {
+    const question: QuestionItem = {
+      kind: "question",
+      id: "req_1",
+      machine: "Workstation",
+      runtime: "Codex",
+      questions: [
+        { id: "db", header: "DB", prompt: "Database?", multiSelect: false, allowOther: false, options: [{ label: "SQLite" }] },
+      ],
+      state: "waiting",
+      ts: 1,
+    };
+    const onAnswer = vi.fn().mockRejectedValueOnce(new Error("invalid_answer")).mockResolvedValue(undefined);
+    render(<QuestionCard item={question} onAnswer={onAnswer} />);
+    fireEvent.click(screen.getByRole("button", { name: "跳过" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("invalid_answer");
+    fireEvent.click(screen.getByRole("button", { name: "SQLite" }));
+    fireEvent.click(screen.getByRole("button", { name: "提交回答" }));
+    await waitFor(() => expect(screen.queryByRole("alert")).not.toBeInTheDocument());
+    expect(onAnswer.mock.calls).toEqual([
+      ["req_1", null],
+      ["req_1", { db: { selected: ["SQLite"], other: null } }],
+    ]);
   });
 
   it("shows why declining a secret was refused", async () => {

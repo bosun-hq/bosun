@@ -3,7 +3,7 @@
 use bosun_client_core::bosun_protocol::ArtifactKind;
 use bosun_client_core::{
     ApprovalDecision, ApprovalStatus, ClientAction, NoticeTone, PlanDecision, PlanReviewStatus,
-    SecretRequestStatus, SubtaskStatus, TimelineItemView,
+    QuestionReply, SecretRequestStatus, SubtaskStatus, TimelineItemView,
 };
 use gpui::{
     AnyElement, ClipboardItem, Context, ElementId, FontWeight, InteractiveElement, IntoElement,
@@ -1074,8 +1074,10 @@ impl BosunApp {
                                         this.bridge.dispatch(ClientAction::AnswerQuestion {
                                             thread_id: tid_submit.clone(),
                                             request_id: req_submit.clone(),
-                                            selected: picked,
-                                            freeform,
+                                            reply: QuestionReply::First {
+                                                selected: picked,
+                                                freeform,
+                                            },
                                         });
                                     }),
                                 )),

@@ -1125,6 +1125,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
           : Response.json({ ok: true, outcome: {} });
       },
     });
+    const summary = {
+      id: "thr_1", title: "Actions", machineId: "dev_m1", machineName: "Workstation", projectName: "bosun", runtime: "codex",
+      model: "", permissionMode: "auto_edit", workspaceMode: "worktree", badge: "done", unreadCount: 0,
+      pendingAttentionCount: 0, pinned: false, archived: false, preview: "", updatedAtMs: 1,
+    };
     const machine = { id: "dev_m1", name: "Workstation", platform: "macOS", online: true, isLocal: true, lastSeenMs: 1, runtimes: [] };
     const bridge = new DesktopBridgeDataSource(
       { baseUrl: `http://127.0.0.1:${srv.port}`, token: "tok_test", client: "bosun-desktop" },
@@ -1134,15 +1139,37 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
           authState: { kind: "local_only" },
           machines: [{ ...machine, workspaceCleanup: "6h" }, { ...machine, id: "dev_m2", workspaceCleanup: "bogus" }],
           projects: [],
-          threads: [],
+          threads: [summary],
           attention: [],
           subtasks: [],
           usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
         },
-        threadDetails: {},
+        threadDetails: {
+          thr_1: {
+            summary,
+            timeline: [
+              {
+                kind: "question_card", id: "itm_1", request_id: "req_1", prompt: "Database?", multi_select: false, options: [],
+                questions: [
+                  { id: "db", prompt: "Database?", allowOther: false, options: [{ label: "SQLite" }] },
+                  { id: "notes", prompt: "Anything else?", allowOther: true, options: [] },
+                ],
+                selected: [], answered: false, ts_ms: 1,
+              },
+              { kind: "question_card", id: "itm_2", request_id: "req_2", prompt: "Skip?", options: [], selected: [], answered: true, skipped: true, ts_ms: 1 },
+            ],
+            isRunning: false,
+            queuedMessages: [],
+            contextUsedTokens: 0,
+            contextLimitTokens: 1,
+          },
+        },
       },
     );
     try {
+      const questions = bridge.thread("thr_1")!.items.flatMap(i => (i.kind === "question" ? [i] : []));
+      expect(questions[0]?.questions.map(q => [q.id, q.allowOther])).toEqual([["db", false], ["notes", true]]);
+      expect(questions.map(q => q.state)).toEqual(["waiting", "skipped"]);
       expect(bridge.machines().map(m => m.workspaceCleanup)).toEqual(["6h", undefined]);
       await bridge.editQueued("thr_1", "itm_q", "Edited");
       const receipt = await bridge.approve("thr_1", "apr_1", "decline", "Use trash instead");
@@ -1156,6 +1183,14 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
         { kind: "approve", threadId: "thr_1", requestId: "apr_2", decision: "decline" },
         { kind: "declineSecret", threadId: "thr_1", requestId: "sec_1" },
         { kind: "setWorkspaceCleanup", machineId: "dev_m1", after: "1h" },
+      ]);
+      dispatched.length = 0;
+      const answer = { db: { selected: ["SQLite"], other: null }, notes: { selected: [], other: "Keep it small" } };
+      await bridge.answerQuestion("thr_1", "req_1", answer);
+      await bridge.answerQuestion("thr_1", "req_2", null);
+      expect(dispatched).toEqual([
+        { kind: "answerQuestion", threadId: "thr_1", requestId: "req_1", answers: answer },
+        { kind: "answerQuestion", threadId: "thr_1", requestId: "req_2", skip: true },
       ]);
       refusal = "unsupported_op";
       await expect(bridge.declineSecret("thr_1", "sec_1")).rejects.toThrow("unsupported_op");

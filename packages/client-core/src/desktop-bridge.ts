@@ -17,6 +17,7 @@ import {
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
 import type { FetchLike } from "./web-account.ts";
+import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   ApprovalDecision,
@@ -1162,13 +1163,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               ...(o.description ? { description: o.description } : {}),
             }))
           : [];
+        const signedQuestions = parseQuestionPrompts(raw.questions);
         const qItem: QuestionItem = {
           kind: "question",
           id: requestId,
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
-          state: raw.answered ? "answered" : "waiting",
-          questions: [
+          state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
               header: "确认项",
@@ -1736,13 +1738,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
-    const first = answer ? Object.values(answer)[0] : undefined;
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,
       requestId: itemId,
-      selected: first?.selected ?? [],
-      freeform: first?.other ?? null,
+      ...(answer ? { answers: answer } : { skip: true }),
     });
   }
 
