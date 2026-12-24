@@ -246,7 +246,7 @@ jobs:
       - run: bun install --frozen-lockfile
       - name: Install the libraries the GPUI app links against
         timeout-minutes: 10
-        run: bash .github/scripts/install-apt-packages.sh --no-install-recommends libxkbcommon-dev libxkbcommon-x11-dev
+        run: bash .github/scripts/install-apt-packages.sh --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
       - name: Install the pinned Rust toolchain
         run: |
           set -euo pipefail
