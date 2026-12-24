@@ -4,8 +4,10 @@
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 
 use crate::files::StoredRefEntry;
+use crate::protocol::RuntimeId;
 use crate::store::{EventStore, StoreError, StoredRecord};
 use crate::thread_ops::LimitState;
 use crate::upgrade::DirectRouteTarget;
@@ -54,7 +56,40 @@ CREATE TABLE IF NOT EXISTS thread_refs (
   thread_id TEXT NOT NULL,
   record    TEXT NOT NULL,
   root      TEXT
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_history_consent (
+  account TEXT NOT NULL,
+  device  TEXT NOT NULL,
+  enabled INTEGER NOT NULL,
+  PRIMARY KEY (account, device)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_imports (
+  account TEXT NOT NULL,
+  runtime TEXT NOT NULL,
+  session TEXT NOT NULL,
+  import  TEXT NOT NULL,
+  PRIMARY KEY (account, runtime, session)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS native_continuations (
+  thread_id TEXT PRIMARY KEY,
+  state     TEXT NOT NULL
 ) WITHOUT ROWID;";
+
+/// A conversation from outside Bosun that this machine published as a read-only thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NativeImport {
+    pub(crate) runtime: RuntimeId,
+    pub(crate) session: String,
+    pub(crate) thread: String,
+    /// Lines of its file that are published, and what they contained.
+    pub(crate) through: usize,
+    pub(crate) digest: String,
+    pub(crate) records: usize,
+    pub(crate) cwd: Option<PathBuf>,
+    pub(crate) project: Option<String>,
+    /// The proposed project it is listed under, until the person adds one.
+    pub(crate) candidate: Option<String>,
+}
 
 /// Recipients by `(thread, key id)`.
 pub(crate) type GrantedKeys = HashMap<(String, String), HashSet<String>>;
@@ -205,6 +240,49 @@ impl EventStore {
     pub(crate) fn put_fork_seed(&self, thread: &str, seed: Option<&ForkSeed>) -> Result<(), StoreError> {
         let seed = seed.map(serde_json::to_string).transpose()?;
         self.change("UPDATE thread_forks SET seed = ?2 WHERE thread_id = ?1", params![thread, seed])
+    }
+
+    pub(crate) fn allows_native_history(&self, account: &str, device: &str) -> Result<bool, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT enabled FROM native_history_consent WHERE account = ?1 AND device = ?2";
+        Ok(conn.query_row(sql, params![account, device], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    pub(crate) fn allow_native_history(&self, account: &str, device: &str, enabled: bool) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO native_history_consent VALUES (?1, ?2, ?3)", params![account, device, enabled])
+    }
+
+    pub(crate) fn native_imports(&self, account: &str) -> Result<Vec<NativeImport>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT import FROM native_imports WHERE account = ?1")?;
+        let rows = stmt.query_map(params![account], |r| r.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    pub(crate) fn put_native_import(&self, account: &str, import: &NativeImport) -> Result<(), StoreError> {
+        self.change(
+            "INSERT OR REPLACE INTO native_imports VALUES (?1, ?2, ?3, ?4)",
+            params![account, import.runtime.as_str(), import.session, serde_json::to_string(import)?],
+        )
+    }
+
+    /// The Codex session that the first turn of this thread branches off, as JSON.
+    pub(crate) fn native_continuation(&self, thread: &str) -> Result<Option<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT state FROM native_continuations WHERE thread_id = ?1";
+        Ok(conn.query_row(sql, params![thread], |r| r.get(0)).optional()?)
+    }
+
+    pub(crate) fn put_native_continuation(&self, thread: &str, state: &str) -> Result<(), StoreError> {
+        self.change("INSERT OR REPLACE INTO native_continuations VALUES (?1, ?2)", params![thread, state])
+    }
+
+    /// Native sessions that this machine's threads run in.
+    pub(crate) fn own_native_sessions(&self) -> Result<HashSet<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT native_session_id FROM threads WHERE native_session_id IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Whether the runtime answered in this run.
@@ -424,6 +502,7 @@ impl EventStore {
             "DELETE FROM thread_refs WHERE thread_id = ?1 OR substr(ref_id, 1, length(?1) + 1) = ?1 || '/'",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",
             "DELETE FROM thread_forks WHERE thread_id = ?1",
+            "DELETE FROM native_continuations WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

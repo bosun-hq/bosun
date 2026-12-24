@@ -134,6 +134,9 @@ pub(crate) async fn dispatch_command(
     if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
         return thread_move::reject(session, shared, sender, cmd_id, reason, to);
     }
+    if let Some(reason) = crate::native_import::refusal(shared, op, body) {
+        return send_op_rejection(session, shared, sender, cmd_id, op, reason);
+    }
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
@@ -153,6 +156,9 @@ pub(crate) async fn dispatch_command(
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
         }
         "thread_fork" => handle_thread_fork(session, shared, sender, cmd_id, body).await,
+        "thread_continue_import" => {
+            crate::native_import::handle_continue(session, shared, sender, cmd_id, body).await
+        }
         "thread_fork_seed_settle" => {
             handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body).await
         }

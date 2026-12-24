@@ -597,6 +597,7 @@ pub async fn start_daemon(
         secrets: crate::secrets::Secrets::open(&paths.home)?,
         recall: Default::default(),
         moves: Default::default(),
+        native_imports: Default::default(),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -907,6 +908,7 @@ pub async fn start_daemon(
                     warn!(dir = %socket_dir.display(), error = %err, "failed to bind pair.sock");
                 }
             }
+            crate::native_import::serve(&shared, &socket_dir, shutdown_rx.clone());
             match broker.listen_unix_socket(&socket_dir, LOCAL_RELAY_SOCKET, shutdown_rx.clone()) {
                 Ok((p, h)) => (Some(p), Some(h)),
                 Err(err) => {
@@ -1477,6 +1479,7 @@ pub(crate) struct EngineShared {
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
     pub(crate) snapshots: Arc<crate::snapshots::Snapshots>,
+    pub(crate) native_imports: crate::native_import::NativeImports,
     pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     /// What `bosund join` needs to add this machine to an account.
@@ -4880,6 +4883,7 @@ impl EngineTurnDispatcher {
                 );
             }
 
+            let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
             let (adapter, saved_sid) = match self.shared.supervisor.get_adapter(thread_id).await {
                 Some((existing, sid)) if existing.runtime_id() == runtime && handoff.is_none() => (existing, sid),
                 Some((old_adapter, _)) => {
@@ -5007,7 +5011,12 @@ impl EngineTurnDispatcher {
                 if saved_sid.is_none() && handoff.is_none() {
                     handoff = recovered_context();
                 }
-                let mut started = adapter.start_or_resume(session_config(saved_sid)).await;
+                let mut started = match continued {
+                    Ok(()) => adapter.start_or_resume(session_config(saved_sid)).await,
+                    Err(()) => Err(AdapterError::Failed(runtime, RunFailure::generic(
+                        FailureClass::RuntimeUnavailable, false, "无法接上原来的会话。请回到导入的历史，改用“用历史继续”。",
+                    ))),
+                };
                 if let Err(AdapterError::SessionLost(_, reason)) = started {
                     let _ = self.shared.events.clear_native_session(thread_id);
                     if handoff.is_none() {
@@ -7299,6 +7308,10 @@ impl EngineSession {
         }
         let mut inventory =
             build_discovery_inventory_with_extras(&cfg, &runtimes, &projects, now_ms, &extras);
+        if self.route == DirectRouteTarget::Remote {
+            crate::native_import::describe(shared, &self.account, &mut inventory);
+            shared.native_imports.note_account(&self.account, &secret);
+        }
         shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;
@@ -8128,6 +8141,7 @@ async fn run_in_process_engine(
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
     crate::snapshots::spawn(&shared);
+    crate::native_import::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

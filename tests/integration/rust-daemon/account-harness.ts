@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import {
   accountKey, addEntry, type DeviceEntry, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceIdentity, DeviceList, deviceSigner,
-  exportDevice, genesisEntry, joinRequest, keyActiveEntry, revokeEntry, threadIdOf,
+  exportDevice, genesisEntry, joinRequest, keyActiveEntry, Keyring, openDiscovery, revokeEntry, threadIdOf,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
 import { accountStorage } from "./account-storage.ts";
@@ -136,6 +136,23 @@ export class Daemon {
     this.proc?.kill(signal);
     await this.proc?.exited;
     this.proc = undefined;
+  }
+  /** The latest inventory that the machine gave the account. */
+  inventory() {
+    const { account, accountMaterial, client } = this.fx;
+    const accountKeys = new Keyring(account);
+    accountKeys.add(committedAccountKey(account, accountMaterial));
+    const latest = this.received.findLast(text => text.includes('"t":"disc"'));
+    return latest === undefined ? undefined : openDiscovery(JSON.parse(latest), { list: client.list, accountKeys }).inventory;
+  }
+  /** One request on a socket of the daemon that answers once. */
+  async ask(socket: string, request: Json): Promise<Json> {
+    const answers: Json[] = [];
+    const line = await LineSocket.open(join(this.sockets, socket), message => answers.push(message));
+    line.send(JSON.stringify(request));
+    await until(() => answers.length > 0, 5000, `answer on ${socket}`);
+    line.close();
+    return answers[0]!;
   }
   log() { return readFileSync(this.logFile, "utf8"); }
   /** How much of the account's device list the daemon has verified. */

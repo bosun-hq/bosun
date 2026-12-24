@@ -2,9 +2,10 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { openBlob, type BlobReference } from "@bosun/crypto";
-import { buildThreadMeta, openThreadRecord, signActivityKey, stageThreadMetaProofs, type PushDelivery } from "@bosun/identity";
+import { buildThreadMeta, openThreadRecord, readDiscoveredProjects, readNativeImportReport, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
 import {
   b64u, EMPTY_META_CURSOR, matchesForkNotice, parseForkedFrom, sealMetaCheckpointPart, signMetaCheckpoint, SnapshotProjection, stageSnapshot,
   type RecordBody,
@@ -12,6 +13,7 @@ import {
 import { BlobTransfer } from "@bosun/crypto/blob-transfer";
 import { relayUrl } from "../../apps/bosund/src/testing/e2e.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
+import { importProjectChange, projectedContinuation, projectedImport, resolveImportedResume } from "../../apps/client/src/data/t3.ts";
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
 import { liveClient } from "./rust-daemon/live-client.ts";
 
@@ -407,6 +409,143 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("conversations from outside Bosun appear once the person allows it, and can only be read", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    const codex = codexSession(daemon, ["what is this", "a project"]);
+    claudeSession(daemon, ["and in Claude", "the same project"]);
+    codexSession(daemon, ["still open", "yes"], { minutesAgo: 1 });
+    codexSession(daemon, ["from a thread", "of Bosun"], { originator: "Bosun" });
+    daemon.start();
+    await until(() => existsSync(join(daemon.sockets, "native-history.sock")) && daemon.inventory() !== undefined, 15_000, "inventory");
+    expect(daemon.inventory()).toMatchObject({ machineSettings: { nativeImportConsent: false } });
+    expect(daemon.inventory()!.nativeImport).toBeUndefined();
+    const own = { v: 0, account, device: machine.device };
+    const set = (enabled: boolean, by: object = own) => daemon.ask("native-history.sock", { ...by, t: "native_history_set", enabled });
+    expect(await set(true, { ...own, account: "acct_other" })).toEqual({ v: 0, t: "native_history_error", reason: "invalid" });
+    expect(await daemon.ask("native-history.sock", { v: 0, t: "native_history_get" })).toEqual({ ...own, t: "native_history_status", enabled: false });
+    expect(client.keyrings.size).toBe(0);
+
+    expect(await set(true)).toEqual({ ...own, t: "native_history_status", enabled: true });
+    await until(() => client.keyrings.size === 2, 15_000, "imported threads");
+    await until(() => daemon.inventory()!.nativeImport !== undefined, 10_000, "report");
+    expect(daemon.inventory()).toMatchObject({ machineSettings: { nativeImportConsent: true } });
+    expect(readNativeImportReport(daemon.inventory()!.nativeImport)).toMatchObject({
+      groups: [{ project: daemon.projectId, sessions: 2 }], overflow: 0, candidateMatched: 0, skipped: 2, errors: 0,
+    });
+    const said = (thread: string) => client.items(thread).filter(item => item.kind.endsWith("_message")).map(item => item.data.text);
+    const threads = [...client.keyrings.keys()];
+    for (const thread of threads) client.sub(thread);
+    await until(() => threads.every(thread => said(thread).length === 2), 5000, "history");
+    const thread = threads.find(thread => said(thread)[0] === "what is this")!;
+    const other = threads.find(id => id !== thread)!;
+    expect(said(thread)).toEqual(["what is this", "a project"]);
+    expect(said(other)).toEqual(["and in Claude", "the same project"]);
+    const header = client.items(thread).find(item => item.kind === "thread")!;
+    expect(header.data).toMatchObject({ title: "what is this", readOnly: true, group: { kind: "project", id: daemon.projectId } });
+    expect(projectedImport(header, false, machine.device).imported).toBeTruthy();
+    expect(resolveImportedResume(header)).toMatchObject({ session: { provider: "codex", nativeThreadId: codex.id, cwd: daemon.project } });
+    expect(resolveImportedResume(client.items(other).find(item => item.kind === "thread")!)).toMatchObject({ session: { provider: "claude" } });
+    for (const command of [{ op: "send", text: "more", delivery: "new" }, { op: "settings", effort: "low" }]) {
+      expect(await client.call({ ...command, thread })).toMatchObject({ outcome: "rejected", reason: "read_only_thread" });
+    }
+    expect(await client.call({ op: "thread_delete", thread: other, expiresAt: Date.now() + 60_000 }, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted" });
+
+    // The person went on in the terminal.
+    codex.add(["and now", "still the same"]);
+    await daemon.stop();
+    daemon.start();
+    await until(() => said(thread).length === 4, 20_000, "the rest");
+    expect(said(thread)).toEqual(["what is this", "a project", "and now", "still the same"]);
+    await until(() => readNativeImportReport(daemon.inventory()!.nativeImport)?.groups[0]?.sessions === 1, 10_000, "report after a deletion");
+    expect(client.alerts).toEqual([]);
+  }, 90_000);
+
+  test("a conversation from outside Bosun moves to its project when that is added", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    const elsewhere = join(daemon.dir, "elsewhere");
+    mkdirSync(elsewhere);
+    Bun.spawnSync(["git", "init", "-q"], { cwd: elsewhere });
+    codexSession(daemon, ["where am I", "elsewhere"], { cwd: elsewhere });
+    daemon.start();
+    const candidate = () => readDiscoveredProjects(daemon.inventory()?.discovered)?.[0]?.candidate;
+    await until(() => candidate() !== undefined, 20_000, "proposed project");
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 15_000, "imported thread");
+    const [thread] = client.keyrings.keys();
+    client.sub(thread!);
+    await until(() => client.items(thread!).length === 3, 5000, "history");
+    expect(client.items(thread!)[0]!.data.group).toEqual({ kind: "candidate", candidate: candidate() });
+    const added = await client.call({ op: "project_add", candidate: candidate() }, { resultTimeoutMs: 15_000 });
+    expect(added).toMatchObject({ outcome: "accepted" });
+    const change = await client.waitFor(thread!, body => body.data.code === "import_project_changed", "project", 40_000);
+    expect(importProjectChange(change)).toBe(String((added as { project?: string }).project));
+  }, 90_000);
+
+  test("an imported conversation goes on in a new thread that knows its history", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    codexSession(daemon, ["remember the <blue> door", "I will"]);
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 15_000, "imported thread");
+    const [sourceThread] = client.keyrings.keys();
+    const body = { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "context" };
+    // This Codex is not the version whose sessions can be branched.
+    await expect(daemon.createThread(client, { ...body, method: "native" })).rejects.toThrow('"unavailable"');
+    const nonce = b64u(crypto.getRandomValues(new Uint8Array(16)));
+    const thread = threadIdOf({ account, writer: machine.device, nonce });
+    const again = { ...body, thread, nonce };
+    for (let times = 0; times < 2; times++) expect(await client.call(again)).toMatchObject({ outcome: "accepted", thread });
+    await until(() => client.keyrings.has(thread), 5000, "thread key grant");
+    client.sub(thread);
+    expect(await client.call({ ...again, method: "native" })).toMatchObject({ outcome: "rejected", reason: "thread_exists", thread });
+    await until(() => client.items(thread).length > 0, 5000, "header");
+    const header = client.items(thread)[0]!;
+    expect(projectedContinuation(header, thread as never, machine.device as never)).toEqual({ continuedFrom: { threadId: sourceThread, method: "context" } } as never);
+    expect(header.data.mode).toBe("approval_required");
+
+    await daemon.send(client, thread, "which door");
+    await client.waitFor(thread, body => body.kind === "assistant_message" && body.status === "completed", "reply", 15_000);
+    await daemon.send(client, thread, "thanks");
+    await until(() => daemon.prompts().length === 2, 15_000, "second turn");
+    const [first, second] = daemon.prompts();
+    expect(first).toContain("remember the \\u003cblue\\u003e door");
+    expect(first).toContain("historical context only");
+    expect(first).toEndWith("which door");
+    expect(second).toBe("thanks");
+    expect(client.items(thread).filter(item => item.kind === "user_message").map(item => item.data.text)).toEqual(["which door", "thanks"]);
+  }, 90_000);
+
+  test("a Codex session from the terminal goes on natively and stays as it was there", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    writeFileSync(join(daemon.dir, ".codex/version"), "0.172.0");
+    mkdirSync(join(daemon.dir, ".codex/thread-writer-locks"));
+    writeFileSync(join(daemon.dir, ".codex/thread-writer-locks/.coordination.lock"), "");
+    const source = codexSession(daemon, ["from the terminal", "yes"]);
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1 && daemon.log().includes("cached codex model catalog"), 20_000, "import and models");
+    const [sourceThread] = client.keyrings.keys();
+    const before = readFileSync(source.path, "utf8");
+    const thread = await daemon.createThread(client, { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "native" });
+    await daemon.send(client, thread, "go on");
+    await client.waitFor(thread, reply("ok: go on"), "reply", 20_000);
+    const [session] = daemon.nativeThreads();
+    expect(session).not.toBe(source.id);
+    const branch = readFileSync(source.path.replace(source.id, session!), "utf8");
+    expect(JSON.parse(branch.split("\n")[0]!).payload.forked_from_id).toBe(source.id);
+    expect(readFileSync(source.path, "utf8")).toBe(before);
+
+    await daemon.stop();
+    daemon.start();
+    await daemon.send(client, thread, "and on");
+    await client.waitFor(thread, reply("ok: and on"), "reply after a restart", 20_000);
+    expect(daemon.nativeThreads()).toEqual([session!, session!]);
+  }, 90_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
@@ -539,4 +678,44 @@ function relayDb<T>(d: Daemon, use: (db: Database) => T): T {
   using db = new Database(join(d.fx.dir, "relay.db"));
   db.run("PRAGMA busy_timeout = 2000");
   return use(db);
+}
+
+async function allowImports(daemon: Daemon, account: string, device: string) {
+  await until(() => existsSync(join(daemon.sockets, "native-history.sock")), 15_000, "history socket");
+  expect(await daemon.ask("native-history.sock", { v: 0, t: "native_history_set", account, device, enabled: true })).toMatchObject({ enabled: true });
+}
+
+/** Session files as the two programs write them when somebody uses them in a terminal. `said` alternates. */
+function sessionFile(path: string, line: (text: string, fromUser: boolean, at: number) => object, said: string[], minutesAgo = 20, head: object[] = []) {
+  mkdirSync(dirname(path), { recursive: true });
+  const lines = () => (existsSync(path) ? readFileSync(path, "utf8").split("\n").length - 1 : 0);
+  const write = (row: object) => appendFileSync(path, JSON.stringify(row) + "\n");
+  const add = (said: string[]) => {
+    said.forEach((text, n) => { write(line(text, n % 2 === 0, lines())); });
+    const at = new Date(Date.now() - minutesAgo * 60_000);
+    utimesSync(path, at, at);
+  };
+  head.forEach(write);
+  add(said);
+  return { path, add };
+}
+
+function codexSession(daemon: Daemon, said: string[], { cwd = daemon.project, minutesAgo, originator = "codex_cli_rs" }: {
+  cwd?: string; minutesAgo?: number; originator?: string;
+} = {}) {
+  const id = crypto.randomUUID();
+  const timestamp = new Date(Date.now() - 3_600_000).toISOString();
+  const head = { timestamp, ordinal: 0, type: "session_meta", payload: { id, timestamp, cwd, originator, history_mode: "paginated" } };
+  const path = join(daemon.dir, `.codex/sessions/2026/01/02/rollout-2026-01-02T03-04-05-${id}.jsonl`);
+  return { id, ...sessionFile(path, (message, fromUser, ordinal) => ({ timestamp, ordinal, type: "event_msg",
+    payload: { type: fromUser ? "user_message" : "agent_message", message } }), said, minutesAgo, [head]) };
+}
+
+function claudeSession(daemon: Daemon, said: string[]) {
+  const sessionId = crypto.randomUUID();
+  const timestamp = new Date(Date.now() - 3_600_000).toISOString();
+  return sessionFile(join(daemon.dir, `.claude/projects/-work/${sessionId}.jsonl`), (content, fromUser) => {
+    const role = fromUser ? "user" : "assistant";
+    return { type: role, sessionId, cwd: daemon.project, timestamp, entrypoint: "cli", message: { role, content } };
+  }, said);
 }
