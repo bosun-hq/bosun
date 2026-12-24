@@ -3,6 +3,7 @@ import {
   Archive,
   ArchiveRestore,
   ArrowLeft,
+  ArrowLeftRight,
   CheckCheck,
   ChevronLeft,
   ChevronRight,
@@ -33,6 +34,7 @@ import type { ProjectTool } from "./TasksTab.tsx";
 import { ThreadResultCard } from "../components/ThreadResultCard.tsx";
 import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { MachineOfflineNotice } from "../components/MachineOfflineNotice.tsx";
+import { canMoveThread, EarlierPartLink, isThreadMovedOrMoving, ThreadMoveNotice } from "../components/MoveThread.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
@@ -78,6 +80,7 @@ export function ThreadScreen({
   onToggleTerminal,
   onOpenMachineSettings,
   onOpenProjectTool,
+  onMoveThread,
   tabs,
   followNewest = false,
 }: {
@@ -111,6 +114,8 @@ export function ThreadScreen({
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
+  /** Asks for another machine, or goes on with a move that stopped. */
+  onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
   /** Opens at the newest message and follows new ones, unless the user scrolled up to read. */
@@ -200,6 +205,7 @@ export function ThreadScreen({
   }
 
   const { summary, items, queued } = snapshot;
+  const movedOrMoving = isThreadMovedOrMoving(source, summary);
   const openTaskThread = (id: ThreadId, itemId?: string) => {
     if (id === threadId && itemId) jumpToItem(itemId);
     else onOpenThread?.(id, itemId);
@@ -368,7 +374,19 @@ export function ThreadScreen({
                 <CheckCheck size={17} strokeWidth={1.8} />
               </button>
             )}
-            {source.setThreadPinned && (
+            {onMoveThread && canMoveThread(source, summary) && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-move-btn"
+                aria-label="换台机器继续"
+                title="换台机器继续"
+                onClick={() => onMoveThread(threadId)}
+              >
+                <ArrowLeftRight size={17} strokeWidth={1.8} />
+              </button>
+            )}
+            {source.setThreadPinned && !movedOrMoving && (
               <button
                 type="button"
                 className="btn--icon"
@@ -382,7 +400,7 @@ export function ThreadScreen({
                 {summary.pinned ? <PinOff size={17} strokeWidth={1.8} /> : <Pin size={17} strokeWidth={1.8} />}
               </button>
             )}
-            {source.setThreadArchived && (
+            {source.setThreadArchived && !movedOrMoving && (
               <button
                 type="button"
                 className="btn--icon"
@@ -481,6 +499,7 @@ export function ThreadScreen({
         }}
       >
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
+          <EarlierPartLink source={source} thread={summary} empty={items.length === 0} {...(onOpenThread ? { onOpenThread } : {})} />
           {visibleItems.map(item => {
             switch (item.kind) {
               case "user":
@@ -689,9 +708,18 @@ export function ThreadScreen({
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
-      {!summary.location.machineRemoved && <MachineOfflineNotice source={source} threadId={threadId} />}
+      {!summary.location.machineRemoved && (
+        <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
+      )}
 
-      {summary.location.machineRemoved ? (
+      {movedOrMoving ? (
+        <ThreadMoveNotice
+          source={source}
+          threadId={threadId}
+          {...(onOpenThread ? { onOpenThread } : {})}
+          {...(onMoveThread ? { onFinish: () => onMoveThread(threadId, true) } : {})}
+        />
+      ) : summary.location.machineRemoved ? (
         <div className="composer-wrap" role="note" style={{ color: "var(--description)", textAlign: "center" }}>
           运行这个会话的机器已被移除，历史仍可查看，但不能继续发送消息。
         </div>

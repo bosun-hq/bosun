@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import {
   Activity,
   Archive,
+  ArrowLeftRight,
   ArchiveRestore,
   BarChart3,
   Check,
@@ -169,6 +170,7 @@ export function ThreadMenuButton({
   onTogglePin,
   onMarkRead,
   onToggleArchive,
+  onMove,
   onOpenProjectSettings,
   onOpenChange,
 }: {
@@ -180,6 +182,7 @@ export function ThreadMenuButton({
   onTogglePin?: () => void;
   onMarkRead?: () => void;
   onToggleArchive?: () => void;
+  onMove?: () => void;
   onOpenProjectSettings?: () => void;
   onOpenChange?: (open: boolean) => void;
 }) {
@@ -224,7 +227,7 @@ export function ThreadMenuButton({
     }, 450);
   };
 
-  const hasGroup1 = Boolean(onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
+  const hasGroup1 = Boolean(onMove || onFindInThread || (onMarkRead && thread.unread > 0) || onTogglePin || (onToggleArchive && !thread.archived));
 
   return (
     <div ref={ref} style={{ position: "relative", minWidth: 0, display: "inline-flex" }}>
@@ -326,6 +329,22 @@ export function ThreadMenuButton({
             >
               <Check size={14} strokeWidth={1.8} />
               <span>搞定</span>
+            </button>
+          )}
+
+          {onMove && (
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="thread-move-btn"
+              className="bosun-popover-item"
+              onClick={() => {
+                setOpen(false);
+                onMove();
+              }}
+            >
+              <ArrowLeftRight size={14} strokeWidth={1.8} />
+              <span>换台机器继续</span>
             </button>
           )}
 
@@ -1535,6 +1554,7 @@ export function DesktopTopBar({
   onTogglePin,
   onMarkRead,
   onToggleArchive,
+  onMove,
   onToggleDetails,
   onToggleTerminal,
   onToggleSplit,
@@ -1565,6 +1585,7 @@ export function DesktopTopBar({
   onTogglePin?: () => void;
   onMarkRead?: () => void;
   onToggleArchive?: () => void;
+  onMove?: () => void;
   onToggleDetails: () => void;
   onToggleTerminal: () => void;
   onToggleSplit: () => void;
@@ -1651,6 +1672,7 @@ export function DesktopTopBar({
               {...(onTogglePin ? { onTogglePin } : {})}
               {...(onMarkRead ? { onMarkRead } : {})}
               {...(onToggleArchive ? { onToggleArchive } : {})}
+              {...(onMove ? { onMove } : {})}
             />
           </div>
         ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
@@ -1672,6 +1694,7 @@ export function DesktopTopBar({
               {...(onTogglePin ? { onTogglePin } : {})}
               {...(onMarkRead ? { onMarkRead } : {})}
               {...(onToggleArchive ? { onToggleArchive } : {})}
+              {...(onMove ? { onMove } : {})}
             />
           )}
           {activeRoute === "threads" && onAddSessionPane && (

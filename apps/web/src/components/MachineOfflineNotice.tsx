@@ -1,12 +1,14 @@
 import React from "react";
-import { X } from "lucide-react";
+import { ArrowLeftRight, X } from "lucide-react";
 import { formatRelativeTime, isMachineOffline, type BosunDataSource, type ThreadId } from "@bosun/client-core";
+import { canMoveThread, isThreadMovedOrMoving } from "./MoveThread.tsx";
 
 /** Says what still works while the machine of a session is away, and shows the messages that wait for it. */
-export function MachineOfflineNotice({ source, threadId }: { source: BosunDataSource; threadId: ThreadId }) {
+export function MachineOfflineNotice({ source, threadId, onMove }: { source: BosunDataSource; threadId: ThreadId; onMove?: () => void }) {
   const summary = source.thread(threadId)?.summary;
   const machine = source.machines().find(m => m.id === summary?.location.machineId);
-  const offline = isMachineOffline(machine, source.connection() === "connected");
+  // A thread that moved does not wait for its old machine any more.
+  const offline = isMachineOffline(machine, source.connection() === "connected") && !(summary && isThreadMovedOrMoving(source, summary));
   const waiting = source.waitingMessages?.(threadId) ?? [];
   if (!summary || (!offline && waiting.length === 0)) return null;
   const name = machine?.name ?? summary.location.machineName;
@@ -29,6 +31,7 @@ export function MachineOfflineNotice({ source, threadId }: { source: BosunDataSo
         </ul>
       )}
       {offline && (
+        <div className="bosun-offline__row">
         <p role="status">
           <strong>机器离线</strong>
           {machine?.lastSeenAt ? ` · 最后同步 ${formatRelativeTime(machine.lastSeenAt)}` : ""}
@@ -36,6 +39,13 @@ export function MachineOfflineNotice({ source, threadId }: { source: BosunDataSo
             {summary.localChanges ? "改动还在那台机器上。" : ""}新消息会等 {name} 上线后处理。
           </span>
         </p>
+        {onMove && canMoveThread(source, summary) && (
+          <button type="button" className="btn btn--secondary btn--sm" data-testid="offline-move-btn" onClick={onMove}>
+            <ArrowLeftRight size={16} strokeWidth={1.8} aria-hidden="true" />
+            换台机器继续
+          </button>
+        )}
+        </div>
       )}
     </div>
   );
