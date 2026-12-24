@@ -112,6 +112,7 @@ pub(crate) async fn dispatch_command(
             | "task_peer_send"
             | "peer_message"
             | "task_ack"
+            | "read_ref"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -2712,7 +2713,7 @@ fn handle_read_ref(
     cmd_id: &str,
     body: &Value,
 ) {
-    let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| shared.stored_ref(ref_id));
+    let res = crate::task_refs::answer(shared, sender, body);
     match res {
         Ok(reference) => {
             let mut extra = Map::new();

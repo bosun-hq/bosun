@@ -1443,7 +1443,7 @@ pub(crate) struct EngineShared {
     /// Held while tasks move from waiting to sent.
     pub(crate) task_queue: Mutex<()>,
     /// Callers waiting for another machine's answer, by command id.
-    pub(crate) peer_answers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
+    pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
@@ -2374,8 +2374,8 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        if body["op"] == "task_ack" {
-            // The incoming task keeps its last report and repeats it.
+        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref")) {
+            // The incoming task keeps its last report and repeats it. A read is not worth repeating.
             self.send_raw_envelope_on(route, raw);
         } else {
             crate::peer_commands::send(self, route, target_machine, cmd_id, raw);

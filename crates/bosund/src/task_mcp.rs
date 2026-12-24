@@ -1152,7 +1152,11 @@ async fn execute_bosun_tool(
             None,
         ),
         "read_ref" => {
-            let found = crate::task_refs::read_tool(&server.shared, thread_id, &args);
+            let mut ended = turn.ended.subscribe();
+            let found = tokio::select! {
+                found = crate::task_refs::read_tool(&server.shared, thread_id, &args) => found,
+                _ = ended.wait_for(Option::is_some) => Err("cancelled"),
+            };
             (found.map_or_else(|code| mcp_err(code, None), mcp_ok), None)
         }
         _ if SECRET_TOOLS.contains(&tool_name) => {

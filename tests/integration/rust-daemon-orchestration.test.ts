@@ -1,8 +1,13 @@
 // The orchestration and cross-device scenarios, run against real Rust daemons. Build one first with
 // `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { commandDigest, parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { sha256 } from "@bosun/crypto";
+import { b64u, commandDigest, parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
 import { buildGrant } from "@bosun/identity";
+import { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { run } from "./rust-daemon/scripted-codex.ts";
 import { hasRustDaemon, twoMachines, until } from "./rust-daemon/harness.ts";
 
@@ -81,6 +86,30 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     expect(captured).toMatchObject({ outcome: "accepted", thread: parent });
     return captured.item as string;
   };
+
+  /** Turns a captured passage into lines 2 and 3 of a project file. No client captures these yet. */
+  const captureFile = async (source: typeof t.source, parent: string) => {
+    const ref = await capture(source, parent);
+    const text = "one\ntwo\nthree\nfour\n";
+    writeFileSync(join(source.project, "notes.txt"), text);
+    const db = new Database(join(source.dir, "bosun/eventlog.sqlite"));
+    const { record } = db.query<{ record: string }, [string]>("SELECT record FROM thread_refs WHERE ref_id = ?").get(ref)!;
+    const body = JSON.parse(record);
+    const { source: _, ...data } = body.data;
+    body.data = { ...data, type: "file_range", path: "notes.txt", lines: [2, 3], snapshot: "two\nthree", contentHash: b64u(sha256(new TextEncoder().encode(text))) };
+    db.query("UPDATE thread_refs SET record = ?, root = ? WHERE ref_id = ?").run(JSON.stringify(body), source.project, ref);
+    db.close();
+    return ref;
+  };
+  /** A child reads the file, then again after it changed on its parent's machine. */
+  const readTwice = (ref: string) => run({ call: "read_ref", args: { ref, range: [3, 4] } }, { call: "read_ref", args: { ref } }, { hold: "changed" },
+    { call: "read_ref", args: { ref } }, { call: "read_ref", args: { ref, range: [3, 4] } }, { say: "read" });
+  const readTwiceAnswers = [
+    { source: "file", text: "three\nfour", lines: [3, 4], original: { path: "notes.txt", lines: [2, 3] } },
+    { source: "file", text: "one\ntwo\nthree\nfour\n" },
+    { source: "snapshot", text: "two\nthree", lines: [2, 3] },
+    { error: { error: "invalid_range" } },
+  ];
 
   describe("on one machine", () => {
     let source: typeof t.source, parent: string, target: string, project: string;
@@ -371,6 +400,21 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     }, 60_000);
   });
 
+  test("a child reads the file behind a passage until it changes", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const parent = await source.createThread();
+    const ref = await captureFile(source, parent);
+    await source.send(parent, run({ call: "spawn_task", args: { target: source.device.device, project: await source.projectId(), runtime: "codex",
+      text: readTwice(ref), refs: [{ ref }] } }, { say: "spawned" }));
+    await until(() => source.tools("read_ref").length === 2, 15_000, "the file");
+    writeFileSync(join(source.project, "notes.txt"), "changed\n");
+    source.release("changed");
+    await until(() => source.tools("read_ref").length === 4, 15_000, "the snapshot");
+    expect(answers(source, "read_ref")).toMatchObject(readTwiceAnswers);
+  }, 60_000);
+
   describe("across machines", () => {
     let source: typeof t.source, target: typeof t.target, parent: string, project: string, machine: string;
     const trusting = { trustedAutoAccept: true, taskPolicyDefaultDecision: "accept" };
@@ -642,5 +686,28 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(answers(target, "read_ref")).toMatchObject([{ text: "alpha", source: "snapshot" }]);
       expect(card(parent, task).data.contextSent).toMatchObject({ refs: [{ ref }] });
     }, 90_000);
+
+    test("a child on another machine reads the file behind a passage, and nothing else of its parent", async () => {
+      await start();
+      const ref = await captureFile(source, parent);
+      const kept = await capture(source, parent);
+      await source.send(parent, run({ call: "spawn_task", args: job(readTwice(ref), { refs: [{ ref }] }) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await until(() => target.tools("read_ref").length === 2, 15_000, "the file");
+      writeFileSync(join(source.project, "notes.txt"), "changed\n");
+      target.release("changed");
+      await settled(parent, task, "done");
+      expect(answers(target, "read_ref")).toMatchObject(readTwiceAnswers);
+
+      // The other machine's own question to the parent's machine, without its daemon's checks.
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "never" }), { refs: [{ ref: kept }] }) }, { say: "spawned" }));
+      await until(() => target.prompts().length === 2, 15_000, "second child");
+      await target.stop();
+      const asked = new TestClient(target.device, () => t.fx.relay.port!, source.device, source.client.list, true);
+      await asked.connect();
+      expect(await asked.call({ op: "read_ref", ref: kept })).toMatchObject({ outcome: "accepted" });
+      expect(await asked.call({ op: "read_ref", ref })).toMatchObject({ outcome: "rejected", reason: "not_found" });
+      asked.disconnect();
+    }, 120_000);
   });
 });
