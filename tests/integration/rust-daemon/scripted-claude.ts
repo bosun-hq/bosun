@@ -1,5 +1,5 @@
 // A stand-in for Claude Code's stream-json mode. A prompt `ASK <command>` requests that command and reports the
-// decision, and `HOLD` never ends. Like a busy Claude, it does not leave when its input closes.
+// decision, `CALL <tool> <arguments>` calls one of the daemon's own Bosun tools, and `HOLD` never ends. Like a busy Claude, it does not leave when its input closes.
 import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
@@ -36,6 +36,17 @@ for await (const line of createInterface({ input: process.stdin })) {
     if (prompt.startsWith("ASK ")) {
       send({ type: "control_request", request_id: "req_" + crypto.randomUUID(),
         request: { subtype: "can_use_tool", tool_name: "Bash", input: { command: prompt.slice(4) }, tool_use_id: "toolu_1" } });
+    } else if (prompt.startsWith("CALL ")) {
+      const [, name, args] = /^CALL (\w+) (.*)$/.exec(prompt)!;
+      const { url, headers } = JSON.parse(process.argv[process.argv.indexOf("--mcp-config") + 1]!).mcpServers.bosun;
+      const response = await fetch(url, {
+        method: "POST", headers: { ...headers, "content-type": "application/json", accept: "application/json, text/event-stream" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: crypto.randomUUID(), method: "tools/call", params: { name, arguments: JSON.parse(args!) } }),
+      });
+      const { result } = await response.json() as any;
+      const value = JSON.parse(result.content[0].text);
+      log({ event: "tool", name, result: result.isError ? { error: value } : value });
+      finish("called");
     } else if (!prompt.startsWith("HOLD")) finish("ok: " + prompt);
   }
 }

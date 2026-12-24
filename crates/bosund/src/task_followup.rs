@@ -4,14 +4,18 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{json, Value};
+use tokio::sync::watch;
 
-use crate::crypto::{user_message_item_id, DeviceRole};
+use crate::approvals::sha256_b64u;
+use crate::crypto::{canonicalize_value, user_message_item_id, DeviceRole};
 use crate::engine::EngineShared;
 use crate::engine_dispatch::{publish_message, steer_message};
 use crate::orchestration::SubtaskRecord;
-use crate::protocol::{PermissionMode, QueueVia, TaskState};
+use crate::protocol::{PermissionMode, QueueVia, RuntimeId, TaskState};
 use crate::queue::QueueEngine;
-use crate::task_mcp::{ActiveTurnBinding, MAX_SPAWN_TEXT_BYTES};
+use crate::task_refs;
+use crate::task_mcp::{request_tool_approval, ActiveTurnBinding, MAX_SPAWN_TEXT_BYTES};
+use crate::thread_ops::permission_mode_wire_str;
 use crate::upgrade::DirectRouteTarget;
 
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
@@ -48,6 +52,7 @@ pub(crate) async fn ask(
 
 struct FollowUp<'a> {
     text: &'a str,
+    refs: &'a [String],
     item: String,
     from: &'a str,
     origin: &'a str,
@@ -66,6 +71,7 @@ async fn deliver(
     let _guard = queue.lock_mutation(thread).await;
     let mut payload = json!({
         "text": message.text,
+        "refs": task_refs::to_json(message.refs),
         "item": message.item,
         "from": message.from,
         "origin": message.origin,
@@ -79,7 +85,7 @@ async fn deliver(
         return Ok("applied");
     }
     let running = shared.threads.lock().unwrap().get(thread).is_some_and(|st| st.active_run.is_some());
-    let waits = running || queue.depth(thread).unwrap_or(0) > 0;
+    let waits = running || shared.limits.is_waiting(thread) || queue.depth(thread).unwrap_or(0) > 0;
     payload["signedQueue"] = json!(waits);
     let ack = queue
         .store()
@@ -98,6 +104,7 @@ async fn deliver(
 pub(crate) async fn send_tool(
     shared: &EngineShared,
     caller: &ActiveTurnBinding,
+    turn_ended: watch::Receiver<Option<&'static str>>,
     mode: PermissionMode,
     args: &Value,
 ) -> Result<Value, (Refusal, &'static str)> {
@@ -110,9 +117,8 @@ pub(crate) async fn send_tool(
         .as_str()
         .filter(|text| !text.trim().is_empty() && text.len() <= MAX_SPAWN_TEXT_BYTES)
         .ok_or(("invalid", "non-empty text is required"))?;
-    if args.get("refs").and_then(Value::as_array).is_some_and(|refs| !refs.is_empty()) {
-        return Err(("unsupported", "Context references cannot be sent to a subtask"));
-    }
+    let refs = task_refs::chosen(shared, &caller.thread_id, args.get("refs"))
+        .map_err(|code| (code, "refs must name references captured in this thread"))?;
     let steer = match args["delivery"].as_str() {
         Some("steer") => true,
         Some("queue") => false,
@@ -123,7 +129,8 @@ pub(crate) async fn send_tool(
         .get_task(task)
         .filter(|task| task.root_thread == caller.thread_id)
         .ok_or(("unknown_task", "The task does not belong to this thread"))?;
-    let run = orch.task_meta(&task.task_id).and_then(|meta| meta.child_run);
+    let meta = orch.task_meta(&task.task_id);
+    let run = meta.as_ref().and_then(|meta| meta.child_run.clone());
     let reply = |outcome: &str, run: Option<&str>| {
         let mut reply = json!({
             "task": task.task_id,
@@ -146,10 +153,47 @@ pub(crate) async fn send_tool(
         return Ok(reply("closed", None));
     }
     let steer = expected.as_deref().filter(|_| steer);
+    // Codex has already asked in its own prompt. Claude leaves Bosun's tools to the daemon.
+    let codex = shared.threads.lock().unwrap().get(&caller.thread_id).is_some_and(|st| st.runtime == RuntimeId::Codex);
+    if mode == PermissionMode::ApprovalRequired && !codex {
+        let mut input = json!({
+            "task": task.task_id,
+            "text": text,
+            "refs": task_refs::to_json(&refs),
+            "delivery": if steer.is_some() { "steer" } else { "queue" },
+            "target": task.target_machine,
+            "attempt": task.attempt_id,
+            "run": run,
+            "project": meta.as_ref().map(|meta| &meta.project),
+            "runtime": task.runtime.as_str(),
+            "mode": permission_mode_wire_str(task.mode),
+            "model": task.model,
+            "childThread": task.child_thread,
+        });
+        if let Some(run) = steer {
+            input["expectedRun"] = json!(run);
+        }
+        input["digest"] = json!(sha256_b64u(&canonicalize_value(&input).unwrap_or_default()));
+        if !request_tool_approval(shared, caller, turn_ended, "send_to_task", input, None, None, None).await {
+            return Err(("declined", "The message was declined or cancelled"));
+        }
+        // The approval covers this attempt and this run only.
+        let same = orch.get_task(&task.task_id).is_some_and(|now| {
+            now.attempt_id == task.attempt_id
+                && (takes_follow_ups(now.state) || queued_here && now.state == TaskState::Accepted)
+                && (steer.is_none() || matches!(now.state, TaskState::Running | TaskState::Stalled))
+        }) && orch.task_meta(&task.task_id).and_then(|meta| meta.child_run) == run;
+        if !same {
+            return Err(("declined", "The task changed while the user was asked"));
+        }
+    }
     if task.target_machine == shared.identity.device {
         let queue = shared.current_queue_engine().ok_or(("unavailable", "Queue engine unavailable"))?;
+        let shared_refs = refs.iter().filter_map(|id| Some((id.clone(), shared.stored_ref(id)?)));
+        task_refs::share(shared, &task.child_thread, shared_refs);
         let message = FollowUp {
             text,
+            refs: &refs,
             item: crate::runtimes::new_interaction_id("itm"),
             from: &caller.thread_id,
             origin: "agent",
@@ -165,7 +209,7 @@ pub(crate) async fn send_tool(
         "task": task.task_id,
         "attempt": task.attempt_id,
         "text": text,
-        "refs": [],
+        "refs": task_refs::to_wire(shared, &task.target_machine, &refs),
         "delivery": if steer.is_some() { "steer" } else { "queue" },
         "origin": "agent",
     });
@@ -194,9 +238,6 @@ pub(crate) async fn receive(
     body: &Value,
 ) -> Result<(String, &'static str, Option<String>), Refusal> {
     let text = body["text"].as_str().filter(|text| !text.trim().is_empty()).ok_or("invalid")?;
-    if body.get("refs").and_then(Value::as_array).is_some_and(|refs| !refs.is_empty()) {
-        return Err("unsupported_content");
-    }
     let id = body["task"].as_str().or_else(|| body["taskId"].as_str()).ok_or("invalid")?;
     let orch = shared.current_orchestrator().ok_or("unavailable")?;
     let task = orch.get_task(id).ok_or("unknown_task")?;
@@ -223,6 +264,9 @@ pub(crate) async fn receive(
     if shared.config.lock().unwrap().disabled_runtimes.iter().any(|rt| rt == task.runtime.as_str()) {
         return Err("runtime_unavailable");
     }
+    if steer && task.state == TaskState::Paused {
+        return Err("limited");
+    }
     let active = shared.threads.lock().unwrap().get(&task.child_thread).and_then(|st| st.active_run.clone());
     let run = match (steer, body["expectedRun"].as_str()) {
         (false, _) => None,
@@ -233,8 +277,16 @@ pub(crate) async fn receive(
     if steer && run.is_none() {
         return Err("stale_run");
     }
+    let refs = body.get("refs").cloned().unwrap_or_else(|| json!([]));
+    if is_client && refs != json!([]) {
+        return Err("unsupported_content");
+    }
+    let shared_refs = task_refs::from_wire(&refs, &task.root_thread, sender)?;
+    let refs: Vec<String> = shared_refs.iter().map(|(id, _)| id.clone()).collect();
+    task_refs::share(shared, &task.child_thread, shared_refs);
     let message = FollowUp {
         text,
+        refs: &refs,
         item: user_message_item_id(sender, &shared.identity.device, command).map_err(|_| "invalid")?,
         from: if is_client { sender } else { &task.root_thread },
         origin: if is_client { "user" } else { "agent" },

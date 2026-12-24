@@ -13,6 +13,9 @@ impl EngineShared {
     /// `thread` and the threads of its subtasks on this machine, or `busy` while one of those has a turn.
     pub(crate) fn threads_to_delete(&self, thread: &str) -> Result<Vec<String>, &'static str> {
         let threads = self.threads.lock().unwrap();
+        if threads.get(thread).is_some_and(|state| state.active_run.is_some()) {
+            return Err("busy");
+        }
         let mut plan = vec![thread.to_owned()];
         let mut next = 0;
         while next < plan.len() {
@@ -40,43 +43,39 @@ impl EngineShared {
         })
     }
 
-    /// Saves that a thread and its copy in the account are gone and stops working on them. The caller
-    /// has stopped its runtime.
-    pub(crate) fn retire_thread(&self, thread: &str) -> Result<(), &'static str> {
+    /// Saves that threads and their copies in the account are gone and stops working on them. The caller
+    /// has stopped their runtimes. Returns what `continue_deletion` still has to tell the relays.
+    pub(crate) fn retire_threads(&self, threads: &[String]) -> Result<Vec<String>, &'static str> {
         let mut deletions = Vec::new();
-        {
-            let threads = self.threads.lock().unwrap();
-            let state = threads.get(thread).ok_or("unknown_thread")?;
+        for thread in threads {
+            let live = self.threads.lock().unwrap();
+            let state = live.get(thread).ok_or("unknown_thread")?;
             let account = match state.route {
                 DirectRouteTarget::Remote => self.session_account.lock().unwrap().clone(),
                 DirectRouteTarget::Local => self.local_list().map(|list| list.account().to_owned()),
             };
             deletions.push(Deletion {
-                thread: thread.to_owned(),
+                thread: thread.clone(),
                 account: account.unwrap_or_default(),
                 route: state.route,
                 nonce: state.nonce.clone().unwrap_or_default(),
                 marker: None,
             });
+            drop(live);
+            if let Some((copy, account, nonce)) = self.account_copy_nonce(thread) {
+                deletions.push(Deletion { thread: copy, account, route: DirectRouteTarget::Remote, nonce, marker: None });
+            }
         }
-        let copy = self.account_copy_of(thread);
-        if let Some((copy, account, nonce)) = self.account_copy_nonce(thread) {
-            deletions.push(Deletion { thread: copy, account, route: DirectRouteTarget::Remote, nonce, marker: None });
+        // All or none: after a restart the rest of the work follows from these entries.
+        self.events.put_deletions(&deletions).map_err(|err| {
+            error!(error = %err, "failed to save thread deletions");
+            "unavailable"
+        })?;
+        for thread in threads {
+            self.threads.lock().unwrap().remove(thread);
+            self.remove_account_copy(thread);
         }
-        for deletion in &deletions {
-            self.events.put_deletion(deletion).map_err(|err| {
-                error!(%thread, error = %err, "failed to save a thread deletion");
-                "unavailable"
-            })?;
-        }
-        self.threads.lock().unwrap().remove(thread);
-        self.remove_account_copy(thread);
-        self.continue_deletion(thread);
-        if let Some(copy) = copy {
-            self.continue_deletion(&copy);
-        }
-        let _ = std::fs::remove_dir_all(self.paths.home.join("attachments").join(thread));
-        Ok(())
+        Ok(deletions.into_iter().map(|deletion| deletion.thread).collect())
     }
 
     /// Tells the relays of `route` about deletions they have not confirmed.

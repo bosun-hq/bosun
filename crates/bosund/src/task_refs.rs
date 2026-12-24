@@ -29,8 +29,11 @@ pub(crate) fn to_json(ids: &[String]) -> Value {
     ids.iter().map(|id| json!({ "ref": id })).collect()
 }
 
-/// The passages as a spawn carries them to another machine.
-pub(crate) fn to_wire(shared: &EngineShared, ids: &[String]) -> Value {
+/// The passages as `target` gets them. An older daemon does not know the copies.
+pub(crate) fn to_wire(shared: &EngineShared, target: &str, ids: &[String]) -> Value {
+    if !shared.peer_inventories.lock().unwrap().get(target).is_some_and(|peer| peer.inventory["taskRefCopies"] == true) {
+        return to_json(ids);
+    }
     ids.iter()
         .filter_map(|id| Some(json!({ "ref": id, "record": shared.stored_ref(id)?.record })))
         .collect()

@@ -26,9 +26,11 @@ use crate::thread_ops::{
 const MAX_AUTO_WAIT_MS: i64 = 12 * 60 * 60_000;
 const MAX_SLEEP: Duration = Duration::from_secs(60);
 const ON_LIMIT: &str = "settings.chat.usageLimit.onLimit";
+/// Whether `ON_LIMIT` counts for subtasks too. It does when unset.
+const SUBTASKS: &str = "settings.chat.usageLimit.subtasks";
 
 pub(crate) fn is_limit_setting(field: &str) -> bool {
-    field == ON_LIMIT
+    matches!(field, ON_LIMIT | SUBTASKS)
 }
 
 struct Pause {
@@ -50,7 +52,16 @@ struct Continued {
 struct State {
     pauses: HashMap<String, Pause>,
     continued: HashMap<String, Continued>,
-    automatic: Option<((u64, u64, String), bool)>,
+    settings: HashMap<String, ((u64, u64, String), Value)>,
+}
+
+impl State {
+    /// Whether the account wants paused threads, or paused subtasks, to go on by themselves.
+    fn automatic(&self, is_subtask: bool) -> bool {
+        let value = |field: &str| self.settings.get(field).map(|(_, value)| value);
+        value(ON_LIMIT).is_some_and(|on| on == "auto")
+            && (!is_subtask || value(SUBTASKS).is_none_or(|on| on.is_null() || on == "on"))
+    }
 }
 
 pub(crate) struct Limits {
@@ -81,17 +92,27 @@ impl Limits {
         self.state.lock().unwrap().pauses.contains_key(thread)
     }
 
+    pub(crate) fn paused_run(&self, thread: &str) -> Option<String> {
+        self.state.lock().unwrap().pauses.get(thread).map(|pause| pause.run.clone())
+    }
+
     pub(crate) fn forget(&self, thread: &str) {
         let mut state = self.state.lock().unwrap();
         state.pauses.remove(thread);
         state.continued.remove(thread);
     }
 
-    /// Whether the account wants paused threads to go on by themselves.
-    pub(crate) fn apply_setting(&self, clock: (u64, u64, String), value: &Value) {
+    /// The pause that stopped `attempt`, which runs in `thread`.
+    pub(crate) fn of_attempt(&self, thread: &str, attempt: &str) -> Option<LimitState> {
+        let state = self.state.lock().unwrap();
+        let pause = state.pauses.get(thread)?;
+        (pause.state.attempt.as_deref() == Some(attempt)).then(|| pause.state.clone())
+    }
+
+    pub(crate) fn apply_setting(&self, field: &str, clock: (u64, u64, String), value: &Value) {
         let mut state = self.state.lock().unwrap();
-        if state.automatic.as_ref().is_none_or(|(known, _)| *known < clock) {
-            state.automatic = Some((clock, value == "auto"));
+        if state.settings.get(field).is_none_or(|(known, _)| *known < clock) {
+            state.settings.insert(field.to_owned(), (clock, value.clone()));
         }
     }
 
@@ -190,10 +211,11 @@ fn notice(code: &str, text: &str, run: &str, state: &LimitState) -> RecordBody {
 
 impl EngineShared {
     /// The records that follow `body` because it pauses or continues `thread`.
-    pub(crate) fn limit_records(&self, thread: &str, is_child: bool, body: &RecordBody) -> Vec<RecordBody> {
+    pub(crate) fn limit_records(&self, thread: &str, task: Option<&str>, body: &RecordBody) -> Vec<RecordBody> {
         if body.kind != "run" {
             return Vec::new();
         }
+        let attempt = task.and_then(|task| crate::task_pause::working_attempt(self, thread, task));
         let mut state = self.limits.state.lock().unwrap();
         let mut records = Vec::new();
         if state.pauses.get(thread).is_some_and(|pause| pause.continuing.as_ref() == Some(&body.item)) {
@@ -215,15 +237,17 @@ impl EngineShared {
         }
         let continued = state.continued.remove(thread).filter(|continued| continued.run == body.item);
         let failure = RunFailure::parse(&body.data["failure"]).ok();
-        // A subtask reports its failure to its parent, which decides what happens next.
-        let Some(failure) = failure.filter(|failure| failure.class == FailureClass::UsageLimit && !is_child) else {
+        let Some(failure) = failure.filter(|failure| failure.class == FailureClass::UsageLimit) else {
             return records;
         };
+        if task.is_some_and(|task| crate::task_pause::is_called_off(self, task, &body.item)) {
+            return records;
+        }
         let (Some(window), Some(account)) = (failure.window, failure.account) else {
             return records;
         };
         let reset_at = failure.reset_at.flatten();
-        let automatic = state.automatic.as_ref().is_some_and(|(_, automatic)| *automatic);
+        let automatic = state.automatic(attempt.is_some());
         let postponed = continued.as_ref().map_or(0, |continued| continued.postponed);
         let auto_resume = reset_at.is_some_and(|at| match &continued {
             Some(continued) => continued.automatic && postponed < LIMIT_MAX_POSTPONEMENTS,
@@ -237,7 +261,7 @@ impl EngineShared {
             auto_resume,
             resume_at: reset_at.filter(|_| auto_resume).map(scheduled),
             postponed: postponed + u32::from(auto_resume && continued.is_some()),
-            attempt: None,
+            attempt,
             dispatch: None,
             no_carry: None,
         };
@@ -278,19 +302,31 @@ impl EngineShared {
         if let Some(record) = record {
             let _ = self.emit_thread_record(thread, &record);
         }
+        crate::task_pause::show_in(self, thread);
         self.limits.changed.notify_one();
     }
 
     /// Starts the turn that continues a paused run, and returns its run.
     fn continue_paused(self: &Arc<Self>, thread: &str) -> Result<String, &'static str> {
         let queue = self.current_queue_engine().ok_or("busy")?;
-        let runtime = self.threads.lock().unwrap().get(thread).map(|state| state.runtime).ok_or("busy")?;
+        let (runtime, task) = self.threads.lock().unwrap().get(thread)
+            .map(|state| (state.runtime, state.task_id.clone())).ok_or("busy")?;
         let run = gen_id("run");
         let now = Utc::now().timestamp_millis();
-        let payload = json!({
+        let mut payload = json!({
             "text": LIMIT_RESUME_TEXT, "item": gen_id("itm"), "from": thread, "delivery": "new",
             "runtime": runtime.as_str(), "run": run,
         });
+        let attempt = task.as_ref().and_then(|task| crate::task_pause::working_attempt(self, thread, task));
+        if let (Some(attempt), Some(task)) = (attempt, &task) {
+            // A child whose runtime refused to open a conversation has not been told its task yet.
+            let has_session = self.events.get_thread(thread).is_ok_and(|row| row.is_some_and(|row| row.native_session_id.is_some()));
+            if let Some(text) = crate::task_pause::first_message(self, task).filter(|_| !has_session) {
+                payload["text"] = json!(text);
+            }
+            payload["taskId"] = json!(task);
+            payload["attemptId"] = json!(attempt);
+        }
         let item = QueueItem {
             id: gen_id("q"),
             thread_id: thread.to_owned(),
@@ -351,6 +387,19 @@ impl EngineShared {
         }
     }
 
+    /// Ends the pause of a subtask that was called off.
+    pub(crate) fn cancel_pause(&self, thread: &str) {
+        let Some(mut pause) = self.limits.state.lock().unwrap().pauses.remove(thread) else {
+            return;
+        };
+        self.save_pause(thread, None);
+        pause.state.auto_resume = false;
+        pause.state.resume_at = None;
+        if let Some(record) = limit_record(&pause.run, &pause.state, LimitStatus::Cancelled) {
+            let _ = self.emit_thread_record(thread, &record);
+        }
+    }
+
     /// Whether `pause_id` is a pause that nothing continues at the moment.
     pub(crate) fn waits_at(&self, thread: &str, pause_id: &str) -> Result<(), &'static str> {
         let state = self.limits.state.lock().unwrap();
@@ -370,9 +419,16 @@ impl EngineShared {
             let state = self.limits.state.lock().unwrap();
             let pause = state.pauses.get(thread).filter(|pause| {
                 pause.state.pause_id == *pause_id
-                    && matches!(&command.target, LimitResumeTarget::Run(run) if *run == pause.run)
+                    && match &command.target {
+                        LimitResumeTarget::Run(run) => *run == pause.run,
+                        LimitResumeTarget::Attempt(attempt) => pause.state.attempt.as_ref() == Some(attempt),
+                    }
             });
             let pause = pause.ok_or("not_limited")?;
+            // The pause of a subtask belongs to its parent, which cancels or moves the task instead.
+            if command.end && pause.state.attempt.is_some() {
+                return Err("closed");
+            }
             if pause.continuing.is_some() {
                 return Err("busy");
             }
@@ -398,5 +454,24 @@ impl EngineShared {
             });
         }
         Ok(("applied", extra))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_account_can_keep_subtasks_from_continuing_by_themselves() {
+        let clock = |wall| (wall, 0, "dev".to_owned());
+        let limits = Limits { state: Mutex::default(), changed: Arc::default() };
+        let automatic = || [false, true].map(|is_subtask| limits.state.lock().unwrap().automatic(is_subtask));
+        assert_eq!(automatic(), [false, false]);
+        limits.apply_setting(ON_LIMIT, clock(1), &json!("auto"));
+        assert_eq!(automatic(), [true, true]);
+        limits.apply_setting(SUBTASKS, clock(1), &json!("off"));
+        assert_eq!(automatic(), [true, false]);
+        limits.apply_setting(SUBTASKS, clock(2), &Value::Null);
+        assert_eq!(automatic(), [true, true]);
     }
 }
