@@ -1109,8 +1109,14 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const quiet = (machine: typeof t.source, thread: string) =>
         until(() => !machine.client.items(thread).some(r => r.kind === "run" && r.status === "running"), 10_000, "end of the turn");
       await quiet(source, parent);
+      // The parent can still be about to hear of the second end.
+      let refused = await remove(source, parent);
+      for (let i = 0; refused.reason === "busy" && i < 20; i++) {
+        await Bun.sleep(100);
+        refused = await remove(source, parent);
+      }
       // Each attempt left a thread there.
-      expect(await remove(source, parent)).toMatchObject({ outcome: "rejected", reason: "unavailable" });
+      expect(refused).toMatchObject({ outcome: "rejected", reason: "unavailable" });
       expect(await remove(target, childThread)).toMatchObject({ outcome: "accepted" });
       await until(() => deleted(childThread), 5000, "first deletion");
       expect(await remove(source, parent)).toMatchObject({ outcome: "rejected", reason: "unavailable" });

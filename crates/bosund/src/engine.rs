@@ -51,6 +51,7 @@ use crate::crypto::{
     sha256_parts, thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole,
     RelayAuthChallenge,
 };
+use crate::live_frames;
 use crate::live_reply;
 use crate::engine_dispatch;
 use crate::files::{
@@ -658,6 +659,7 @@ pub async fn start_daemon(
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
         scratch_streams: Default::default(),
+        live_frames: Default::default(),
         meta_reads: Default::default(),
         runtime_updates: crate::runtime_updates::RuntimeUpdates::open(&paths.home),
         usage_last_scanned_at: Mutex::new(None),
@@ -1127,6 +1129,7 @@ fn spawn_remote_relay_bridge(
     *shared.remote_relay_url.lock().unwrap() = Some(relay_url.clone());
     *shared.remote_live_relay_url.lock().unwrap() = live_relay_url.clone();
     opts.live_relay_url = live_relay_url;
+    opts.pace = Arc::clone(&shared.live_frames.pace);
     opts.shared_token = shared_token;
     opts.direct_bridge = Some(Arc::clone(&shared.direct_bridge));
     if let Ok(parsed_url) = parse_relay_url(&relay_url) {
@@ -1547,6 +1550,7 @@ pub(crate) struct EngineShared {
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
     scratch_streams: ScratchStreams,
+    pub(crate) live_frames: Arc<live_frames::LiveFrames>,
     pub(crate) meta_reads: crate::thread_meta::MetaReads,
     pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
@@ -3008,6 +3012,9 @@ impl EngineShared {
 
         state.seq = next_seq;
         state.last_hash = hash;
+        if body.status != "running" {
+            self.live_frames.finished(thread_id, &body.item);
+        }
         if private.is_some() {
             self.scratch_streams.finished(thread_id, body);
         }
@@ -3032,6 +3039,37 @@ impl EngineShared {
         let Some(state) = threads.get_mut(thread_id) else {
             return;
         };
+        let name = |key: &str| extra.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (item, part) = (name("item"), name("part"));
+        match kind {
+            "delta" => {
+                // The first word shows at once.
+                if let Some(first) = self.live_frames.add(thread_id, &item, &part, &name("text")) {
+                    self.send_thread_frame(thread_id, state, "delta", first);
+                }
+                return;
+            }
+            "delta_snapshot" => {
+                let Some((rest, through)) = self.live_frames.rest(thread_id, &item, &part) else {
+                    return;
+                };
+                if let Some(rest) = rest {
+                    self.send_thread_frame(thread_id, state, "delta", rest);
+                }
+                extra.insert("through".into(), json!(through));
+            }
+            _ => {}
+        }
+        self.send_thread_frame(thread_id, state, kind, extra);
+    }
+
+    pub(crate) fn send_thread_frame(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        kind: &str,
+        mut extra: Map<String, Value>,
+    ) {
         let privacy = self.scratch_privacy(state);
         if privacy.is_some_and(|privacy| !privacy.frame(&self.scratch_streams, thread_id, kind, &mut extra)) {
             return;
@@ -3856,7 +3894,6 @@ fn normalize_file_changes_value(input: &Value, name: &str, diff: Option<&str>) -
 struct ActiveAssistantSegment {
     item_id: String,
     buf: String,
-    idx: u64,
     repeated: live_reply::Repeated,
 }
 
@@ -4095,7 +4132,6 @@ struct ActiveReasoningSegment {
     item_id: String,
     buf: String,
     started_at: Instant,
-    idx: u64,
     repeated: live_reply::Repeated,
 }
 
@@ -4123,7 +4159,6 @@ impl ActiveReasoningSegment {
             item_id,
             buf: String::new(),
             started_at: Instant::now(),
-            idx: 0,
             repeated: Default::default(),
         }
     }
@@ -4140,9 +4175,7 @@ impl ActiveReasoningSegment {
         let mut extra = Map::new();
         extra.insert("item".into(), json!(self.item_id));
         extra.insert("part".into(), json!("reasoning"));
-        extra.insert("idx".into(), json!(self.idx));
         extra.insert("text".into(), json!(piece));
-        self.idx += 1;
         self.buf.push_str(piece);
         shared.emit_thread_frame(thread_id, "delta", extra);
     }
@@ -5314,13 +5347,13 @@ impl EngineTurnDispatcher {
                         _ = snapshots.tick() => {
                             if let Some(seg) = &mut active_assistant {
                                 seg.repeated.update(
-                                    &stream_shared, &stream_tid, &seg.item_id, "text", &seg.buf, seg.idx,
+                                    &stream_shared, &stream_tid, &seg.item_id, "text", &seg.buf,
                                     Some(&stream_run),
                                 );
                             }
                             for seg in active_reasoning.iter_mut().chain(native_reasoning.values_mut()) {
                                 seg.repeated.update(
-                                    &stream_shared, &stream_tid, &seg.item_id, "reasoning", &seg.buf, seg.idx, None,
+                                    &stream_shared, &stream_tid, &seg.item_id, "reasoning", &seg.buf, None,
                                 );
                             }
                             continue;
@@ -5372,16 +5405,13 @@ impl EngineTurnDispatcher {
                                 ActiveAssistantSegment {
                                     item_id,
                                     buf: String::new(),
-                                    idx: 0,
                                     repeated: Default::default(),
                                 }
                             });
                             let mut extra = Map::new();
                             extra.insert("item".into(), json!(seg.item_id));
                             extra.insert("part".into(), json!("text"));
-                            extra.insert("idx".into(), json!(seg.idx));
                             extra.insert("text".into(), json!(text));
-                            seg.idx += 1;
                             seg.buf.push_str(&text);
                             stream_shared.emit_thread_frame(&stream_tid, "delta", extra);
                         }
@@ -8285,6 +8315,7 @@ async fn run_in_process_engine(
     thread_limit::spawn(&shared);
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
+    live_frames::spawn(&shared);
     crate::snapshots::spawn(&shared);
     crate::native_import::spawn(&shared);
     crate::worktree_cleanup::spawn(&shared);
@@ -12282,7 +12313,7 @@ pub(crate) mod tests {
         let mut send_reply = None;
         while user_msg_rec.is_none()
             || assistant_msg_rec.is_none()
-            || delta_chunks.len() < 2
+            || delta_chunks.is_empty()
             || send_reply.is_none()
         {
             let msg = recv_msg(&mut client).await;
@@ -12328,7 +12359,8 @@ pub(crate) mod tests {
         assert_eq!(user_rec.kind, "user_message");
         assert_eq!(user_rec.item, expected_item_id);
         assert_eq!(user_rec.data["text"], "hello always-sendable queue");
-        assert_eq!(delta_chunks.concat(), "Echo: hello always-sendable queue");
+        // The rest of so short a reply comes with its record.
+        assert!("Echo: hello always-sendable queue".starts_with(&delta_chunks.concat()));
         let asst_rec = assistant_msg_rec.unwrap();
         assert_eq!(asst_rec.data["text"], "Echo: hello always-sendable queue");
         let reply_val = send_reply.unwrap();
@@ -13797,13 +13829,11 @@ pub(crate) mod tests {
 
         // Verify streamed reasoning frames targeted the dedicated reasoning items (never assistant_item_id)
         // with per-segment idx starting at 0.
-        assert_eq!(reasoning_frames.len(), 3);
+        assert!(reasoning_frames.len() >= 2);
         assert_eq!(reasoning_frames[0]["item"], completed_reasonings[0].item);
         assert_eq!(reasoning_frames[0]["idx"], 0);
-        assert_eq!(reasoning_frames[1]["item"], completed_reasonings[0].item);
-        assert_eq!(reasoning_frames[1]["idx"], 1);
-        assert_eq!(reasoning_frames[2]["item"], completed_reasonings[1].item);
-        assert_eq!(reasoning_frames[2]["idx"], 0);
+        let last = reasoning_frames.iter().find(|frame| frame["item"] == completed_reasonings[1].item).unwrap();
+        assert_eq!(last["idx"], 0);
 
         daemon.shutdown().await;
     }

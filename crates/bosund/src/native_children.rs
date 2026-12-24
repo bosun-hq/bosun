@@ -87,9 +87,9 @@ impl NativeChildren {
         });
     }
 
-    pub(crate) fn delta(&self, thread: &str, item: &str, idx: u64, text: &str) {
+    pub(crate) fn delta(&self, thread: &str, item: &str, text: &str) {
         let Some(shared) = self.shared.upgrade() else { return };
-        let Value::Object(extra) = json!({ "item": item, "part": "text", "idx": idx, "text": text }) else { return };
+        let Value::Object(extra) = json!({ "item": item, "part": "text", "text": text }) else { return };
         shared.emit_thread_frame(thread, "delta", extra);
     }
 }
