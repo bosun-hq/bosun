@@ -5645,7 +5645,8 @@ pub fn materialize_attachments(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }
@@ -5778,7 +5779,8 @@ pub(crate) async fn materialize_attachments_with_scope(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }

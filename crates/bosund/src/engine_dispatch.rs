@@ -1142,16 +1142,32 @@ pub(crate) async fn steer_message(
                 payload["from"].as_str(), t.parent_thread.as_deref(), payload["origin"] == "agent",
             ))
     };
-    let told = header.map(|header| format!("{header}\n{text}"));
-    let Some(steer) = adapter.steer_text(item, told.as_deref().unwrap_or(text)) else {
+    let hint = crate::task_refs::hint(payload);
+    let told = [header.as_deref(), Some(text), hint.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    if !adapter.can_steer() {
         // Preserve interrupted-turn delivery for runtimes without native steering.
         let (row, _) = queue.steer(thread, promote.map(|r| r.id.as_str()), Some(payload), QueueVia::User)
             .await.map_err(|_| "unavailable")?;
         return publish_message(shared, thread, payload, row.queue_seq, "pending", None);
+    }
+    let attachments: Vec<crate::thread_ops::BlobReference> = match &payload["attachments"] {
+        Value::Null => Vec::new(),
+        list => serde_json::from_value(list.clone()).map_err(|_| "attachment_unavailable")?,
     };
-    // Never strip an attachment/reference to force a text-only native steer.
-    if ["attachments", "refs"].iter().any(|k| payload[*k].as_array().is_some_and(|v| !v.is_empty())) {
-        return Err("unsupported_content");
+    let mut paths = Vec::new();
+    if !attachments.is_empty() {
+        let files = crate::turn_attachments::read(shared, thread, &attachments).await
+            .map_err(|_| "attachment_unavailable")?;
+        paths = files.entries.iter().map(|file| file.path.clone()).collect();
+        crate::turn_attachments::keep(shared, thread, expected, files);
+        // Reading them can outlast the turn or the message.
+        let current = shared.threads.lock().unwrap().get(thread).and_then(|s| s.active_run.clone());
+        if current.as_deref() != Some(expected) {
+            return Err("stale_run");
+        }
+        if payload["notAfter"].as_i64().is_some_and(|at| at <= Utc::now().timestamp_millis()) {
+            return Err("expired");
+        }
     }
     let mut payload = payload.clone();
     payload["delivery"] = json!("steer");
@@ -1166,7 +1182,7 @@ pub(crate) async fn steer_message(
             .map_err(|_| "unavailable")?;
         (ack.id, ack.queue_seq)
     };
-    match steer.await {
+    match adapter.steer(item, told, paths).await {
         Ok(()) => {
             queue.store().mark_delivered(thread, &id).map_err(|_| "delivery_unknown")?;
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")

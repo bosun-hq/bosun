@@ -112,7 +112,7 @@ use crate::terminal::{
 use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
+    parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -682,6 +682,7 @@ pub async fn start_daemon(
                 .collect(),
         ),
         stopped_runs: Mutex::default(),
+        steered_files: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
@@ -1530,6 +1531,7 @@ pub(crate) struct EngineShared {
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
     /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
     pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
+    pub(crate) steered_files: crate::turn_attachments::SteeredFiles,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
         Option<
@@ -4084,6 +4086,7 @@ impl Drop for ActiveRunGuard {
                 }
             }
         }
+        crate::turn_attachments::release(&self.shared.steered_files, &self.run_id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
             runtime.spawn(async move {
@@ -4768,41 +4771,8 @@ impl EngineTurnDispatcher {
                 &self.shared, thread_id, thread_meta.as_ref().and_then(|t| t.last_header.as_ref()),
             );
 
-            // Materialize encrypted blob attachments via multi-device DaemonBlobBackend
-            // (local encrypted cache -> User S3 by storageId -> server-managed Better Upload S3).
             let materialized = if !attachments.is_empty() {
-                let backend_opt = self.shared.blob_backend.lock().unwrap().clone();
-                let result = if let Some(backend) = backend_opt {
-                    let copy = self.shared.account_copy_of(thread_id);
-                    let route = match copy {
-                        Some(_) => DirectRouteTarget::Remote,
-                        None => self.shared.thread_route(thread_id),
-                    };
-                    let relay = self.shared.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
-                    let (scoped, connected) = {
-                        let status = relay.as_ref().map(|rx| rx.borrow());
-                        (attachment_thread_scoped(route, status.as_deref()),
-                            matches!(status.as_deref(), Some(RemoteRelayStatus::Connected { .. })))
-                    };
-                    let result = materialize_attachments_with_scope(
-                        &self.shared.paths.home, copy.as_deref().unwrap_or(thread_id), &attachments, &backend, scoped,
-                    ).await;
-                    if result.is_err() {
-                        warn!(?route, scoped, connected, "attachment dispatch scope at request time");
-                    }
-                    result
-                } else {
-                    let broker = self.shared.local_broker.lock().unwrap().clone();
-                    match broker {
-                        Some(broker) => materialize_attachments(
-                            &self.shared.paths.home, thread_id, &attachments, broker.blobs(),
-                        ),
-                        None => Err(crate::thread_ops::ThreadOpError::new(
-                            "attachment_unavailable", "attachment storage unavailable",
-                        )),
-                    }
-                };
-                match result {
+                match crate::turn_attachments::read(&self.shared, thread_id, &attachments).await {
                     Ok(files) => Some(files),
                     Err(err) => {
                         warn!(thread = %thread_id, code = err.code(), "failed to materialize attachments");

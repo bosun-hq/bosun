@@ -343,14 +343,19 @@ pub trait RuntimeAdapter: Send + Sync {
         events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>>;
 
-    /// Some runtimes can inject text into the current turn without interrupting it.
-    /// None retains the existing interrupt-and-dispatch behavior of other runtimes.
-    fn steer_text<'a>(
+    /// Whether a message can join the running turn. The others end the turn and start a new one.
+    fn can_steer(&self) -> bool {
+        false
+    }
+
+    /// Adds a message to the running turn, if [`Self::can_steer`].
+    fn steer<'a>(
         &'a self,
         _item: &'a str,
-        _text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        None
+        _text: String,
+        _attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::Rejected(self.runtime_id(), "cannot steer".into())) })
     }
 
     /// Interrupts or steers an active turn.

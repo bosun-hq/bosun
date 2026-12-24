@@ -78,6 +78,7 @@ mod s3_deletes;
 mod thread_grants;
 mod thread_limit;
 mod thread_move;
+mod turn_attachments;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

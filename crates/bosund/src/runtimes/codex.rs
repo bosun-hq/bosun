@@ -164,6 +164,18 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
     }
 }
 
+/// One user message: the text, with the paths of its files, and its images.
+fn codex_input(text: String, attachments: Vec<PathBuf>) -> Vec<Value> {
+    let (images, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|path| is_image_attachment(path));
+    let text = match format_attachment_prompt_suffix(&files) {
+        Some(suffix) if text.is_empty() => suffix,
+        Some(suffix) => format!("{text}\n{suffix}"),
+        None => text,
+    };
+    let images = images.iter().map(|path| json!({ "type": "localImage", "path": path.to_string_lossy() }));
+    std::iter::once(json!({ "type": "text", "text": text })).chain(images).collect()
+}
+
 fn codex_reasoning_summary(config: &Value) -> &'static str {
     match config
         .pointer("/config/model_reasoning_summary")
@@ -2790,28 +2802,7 @@ impl RuntimeAdapter for CodexAdapter {
 
             let (extras, mode_override) = self.snapshot_extras_and_mode();
             let attachments = self.take_attachments();
-            let mut image_paths = Vec::new();
-            let mut file_paths = Vec::new();
-            for path in attachments {
-                if is_image_attachment(&path) {
-                    image_paths.push(path);
-                } else {
-                    file_paths.push(path);
-                }
-            }
-            let prompt_text = match format_attachment_prompt_suffix(&file_paths) {
-                Some(suffix) if !req.prompt.is_empty() => format!("{}\n{suffix}", req.prompt),
-                Some(suffix) => suffix,
-                None => req.prompt,
-            };
-
-            let mut input_blocks = vec![json!({ "type": "text", "text": prompt_text })];
-            for img in image_paths {
-                input_blocks.push(json!({
-                    "type": "localImage",
-                    "path": img.to_string_lossy(),
-                }));
-            }
+            let input_blocks = codex_input(req.prompt, attachments);
 
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let (native_tid, bosun_tid, proc_interrupt_flag, rpc, turn_error) = {
@@ -3009,30 +3000,39 @@ impl RuntimeAdapter for CodexAdapter {
         })
     }
 
-    fn steer_text<'a>(
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    fn steer<'a>(
         &'a self,
         item: &'a str,
-        text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        Some(Box::pin(async move {
-            let st = self.state.lock().await;
-            let (Some(proc), Some(tid), Some(turn)) = (
-                st.process.as_ref(), st.thread_id.as_ref(), st.active_turn_id.as_ref(),
-            ) else {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+        text: String,
+        attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            // A stop must not wait for the answer, so the lock is not held during the request.
+            let (rpc, thread, turn) = {
+                let st = self.state.lock().await;
+                let (Some(proc), Some(thread), Some(turn)) =
+                    (st.process.as_ref(), st.thread_id.clone(), st.active_turn_id.clone())
+                else {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+                };
+                if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
+                }
+                (Arc::clone(&proc.rpc), thread, turn)
             };
-            if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
-            }
-            let result = proc.request("turn/steer", json!({
-                "threadId": tid, "expectedTurnId": turn, "clientUserMessageId": item,
-                "input": [{ "type": "text", "text": text }],
-            })).await?;
+            let result = rpc.request_with_timeout("turn/steer", json!({
+                "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
+                "input": codex_input(text, attachments),
+            }), Duration::from_secs(30)).await?;
             if result["turnId"].as_str() != Some(turn.as_str()) {
                 return Err(AdapterError::Protocol(RuntimeId::Codex, "steer turn mismatch".into()));
             }
             Ok(())
-        }))
+        })
     }
 
     fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {

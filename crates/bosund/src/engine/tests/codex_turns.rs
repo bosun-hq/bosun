@@ -29,6 +29,20 @@ impl RuntimeAdapter for ScriptedCodex {
     fn update_mode(&self, mode: PermissionMode) {
         self.inner.update_mode(mode);
     }
+    fn set_attachments(&self, paths: Vec<PathBuf>) {
+        self.inner.set_attachments(paths);
+    }
+    fn can_steer(&self) -> bool {
+        self.inner.can_steer()
+    }
+    fn steer<'a>(
+        &'a self,
+        item: &'a str,
+        text: String,
+        attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        self.inner.steer(item, text, attachments)
+    }
     fn start_or_resume<'a>(
         &'a self,
         mut config: RuntimeSessionConfig,
@@ -151,7 +165,7 @@ done
     }
 
     fn trace(&self, method: &str) -> Vec<Value> {
-        std::fs::read_to_string(self.tmp.path().join("trace")).unwrap().lines()
+        std::fs::read_to_string(self.tmp.path().join("trace")).unwrap_or_default().lines()
             .map(|line| serde_json::from_str::<Value>(line).unwrap())
             .filter(|frame| frame["method"] == method)
             .collect()
@@ -413,5 +427,70 @@ async fn thinking_in_the_middle_of_a_message_does_not_repeat_its_beginning() {
     f.ended(1).await;
     let messages: Vec<_> = f.of_kind("assistant_message").into_iter().filter(|r| r.status == "completed").collect();
     assert_eq!(messages.iter().map(|r| r.data["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Hi there"]);
+    f.daemon.shutdown().await;
+}
+
+impl Fixture {
+    /// Stores an encrypted file, as a client does before it sends a message.
+    fn upload(&self, name: &str, mime: &str, bytes: &[u8]) -> Value {
+        let (mut file, sealed) = crate::thread_ops::seal_blob(bytes).unwrap();
+        (file.id, file.name, file.mime) = (Some(format!("att_{name}")), Some(name.to_owned()), Some(mime.to_owned()));
+        let broker = self.daemon.shared.local_broker.lock().unwrap().clone().unwrap();
+        if let crate::local_relay::BlobReservation::Ticket { ticket, .. } =
+            broker.blobs().reserve(&file.blob, sealed.len()).unwrap()
+        {
+            broker.blobs().put_ciphertext(&file.blob, &ticket, &sealed).unwrap();
+        }
+        serde_json::to_value(file).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_message_with_files_joins_the_running_turn() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin;;
+        *'"method":"turn/steer"'*) reply '{"turnId":"t1"}'; case "$line" in *LAST*) finish completed;; esac;;"#).await;
+    let (first, image, notes) = (
+        f.upload("shot.png", "image/png", b"first"),
+        f.upload("shot.png", "image/png", b"second"),
+        f.upload("notes.txt", "text/plain", b"notes"),
+    );
+    let thread = f.thread.clone();
+    let sent = f.command(json!({ "op": "send", "thread": thread, "text": "go", "delivery": "new", "attachments": [first] })).await;
+    assert_eq!(sent["outcome"], "accepted", "{sent}");
+    f.wait(|f| f.trace("turn/start").pop()).await;
+    let run = f.daemon.shared.threads.lock().unwrap()[&thread].active_run.clone().unwrap();
+    f.wait(|f| f.of_kind("run").pop()).await;
+
+    let steered = f.command(json!({ "op": "send", "thread": thread, "text": "look", "delivery": "steer",
+        "expectedRun": run, "attachments": [image, notes], "refs": [{ "ref": "ref_a" }] })).await;
+    assert_eq!((&steered["outcome"], &steered["disposition"]), (&json!("accepted"), &json!("applied")), "{steered}");
+    let params = f.trace("turn/steer")[0]["params"].clone();
+    let picture = params["input"][1]["path"].as_str().unwrap();
+    assert_eq!(params["input"][1]["type"], "localImage");
+    assert_eq!(std::fs::read(picture).unwrap(), b"second");
+    let text = params["input"][0]["text"].as_str().unwrap();
+    let (said, files) = text.split_once("\nRead the attached local files as needed: ").unwrap();
+    assert_eq!(said, "look");
+    let files: Vec<String> = serde_json::from_str(files).unwrap();
+    assert_eq!(std::fs::read(&files[0]).unwrap(), b"notes");
+    // The file of the first message has the same name, and the turn still reads it.
+    let earlier = f.trace("turn/start")[0]["params"]["input"][1]["path"].as_str().unwrap().to_owned();
+    assert_eq!(std::fs::read(&earlier).unwrap(), b"first");
+    let message = f.of_kind("user_message").pop().unwrap();
+    assert_eq!((message.status.as_str(), &message.data["delivery"]), ("completed", &json!("steer")));
+    assert_eq!(message.data["refs"], json!([{ "ref": "ref_a" }]));
+    assert_eq!(message.data["attachments"].as_array().unwrap().len(), 2);
+
+    let missing = json!({ "blob": "A".repeat(43), "fileKey": "A".repeat(43), "size": 3,
+        "id": "att_x", "name": "x.txt", "mime": "text/plain" });
+    let refused = f.command(json!({ "op": "send", "thread": thread, "text": "x", "delivery": "steer",
+        "expectedRun": run, "attachments": [missing] })).await;
+    assert_eq!(refused["reason"], "attachment_unavailable", "{refused}");
+    assert_eq!(f.daemon.queue_store.depth(&thread).unwrap(), 1);
+
+    let last = f.command(json!({ "op": "send", "thread": thread, "text": "LAST", "delivery": "steer", "expectedRun": run })).await;
+    assert_eq!(last["outcome"], "accepted", "{last}");
+    f.ended(1).await;
+    f.wait(|_| [picture, &files[0], &earlier].iter().all(|path| !Path::new(path).exists()).then_some(())).await;
     f.daemon.shutdown().await;
 }
