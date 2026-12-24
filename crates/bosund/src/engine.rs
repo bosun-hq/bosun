@@ -2339,6 +2339,11 @@ impl EngineShared {
         body: &Value,
         ckpt: Option<crate::protocol::Checkpoint>,
     ) -> Result<(), &'static str> {
+        if body["op"] == "task_spawn"
+            && body["parentThread"].as_str().is_some_and(|t| crate::thread_move::is_blocked(self, t))
+        {
+            return Err("moving");
+        }
         let (peer_dev, list_ckpt) = {
             let list = self.terminal_device_list.lock().unwrap();
             let peer = list
@@ -3043,6 +3048,9 @@ pub(crate) fn provision_child_thread_for_subtask(
 ) -> Result<(), &'static str> {
     if shared.threads.lock().unwrap().contains_key(input.child_thread) {
         return Ok(());
+    }
+    if crate::thread_move::is_blocked(shared, input.parent_thread) {
+        return Err("moving");
     }
 
     let parent_meta = shared

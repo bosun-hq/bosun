@@ -23,8 +23,10 @@ use crate::engine::{thread_exists, wake_pending_queue, EngineSession, EngineShar
 use crate::engine_dispatch::{admit_thread_create, finish_thread_create, publish_message};
 use crate::files;
 use crate::identity_ext::{is_thread_id, DeviceInfo};
+use crate::project_clone::SshCommand;
 use crate::protocol::{QueueItem, QueueStatus, QueueVia, RecordBody};
 use crate::queue::QueueEngine;
+use crate::s3_storage::S3StorageError;
 use crate::service::create_private_dir;
 use crate::thread_ops::{BlobReference, ParsedThreadCreate, WorkspaceSelection};
 use crate::upgrade::DirectRouteTarget;
@@ -42,6 +44,7 @@ const PACKAGE_REUSE_MS: i64 = 24 * 60 * 60 * 1_000;
 const STOP_TIMEOUT: Duration = Duration::from_secs(30);
 const INTERRUPT_GRACE: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5_000 });
 const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+const STALLED_RETRY_MS: i64 = 60_000;
 /// Paths named in one answer. A command result has to stay small.
 const MAX_SKIPPED: usize = 50;
 const MAX_SKIPPED_BYTES: usize = 8 * 1_024;
@@ -86,6 +89,10 @@ pub(crate) struct ThreadMoves {
     gate: Mutex<Gate>,
     /// Held while an arrival file is changed.
     arrivals: Mutex<()>,
+    /// Commits the log didn't take, and the new threads they chose. The old ones stay still.
+    unrecorded: Mutex<HashMap<String, String>>,
+    /// Threads whose messages could not be queued completely, and when to try again.
+    stalled: Mutex<HashMap<String, i64>>,
 }
 
 /// Decides when queued messages, wakes and interrupted work may continue without a person.
@@ -161,7 +168,7 @@ pub(crate) fn current(shared: &EngineShared, thread: &str) -> Result<Option<Move
 
 /// Whether a thread is moving or closed. A log that can't be read counts as such.
 pub(crate) fn is_blocked(shared: &EngineShared, thread: &str) -> bool {
-    current(shared, thread).map_or(true, |m| m.is_some_and(|m| m.blocks().is_some()))
+    shared.moves.unrecorded.lock().unwrap().contains_key(thread) || current(shared, thread).map_or(true, |m| m.is_some_and(|m| m.blocks().is_some()))
 }
 
 /// Whether a turn may start in this thread now.
@@ -205,6 +212,9 @@ pub(crate) fn refusal(shared: &EngineShared, op: &str, body: &Value) -> Option<(
         if !thread_exists(shared, thread) {
             return None;
         }
+        if let Some(to) = shared.moves.unrecorded.lock().unwrap().get(thread) {
+            return Some(("closed", Some(to.clone())));
+        }
         match current(shared, thread) {
             Ok(state) => {
                 let state = state?;
@@ -243,6 +253,8 @@ fn write_state(shared: &EngineShared, thread: &str, state: MoveState, to: &str) 
 /// Drops everything kept about a deleted thread.
 pub(crate) fn forget(shared: &EngineShared, thread: &str) {
     shared.moves.known.lock().unwrap().remove(thread);
+    shared.moves.unrecorded.lock().unwrap().remove(thread);
+    shared.moves.stalled.lock().unwrap().remove(thread);
     if is_thread_id(thread) {
         let _ = fs::remove_file(answer_path(shared, thread));
         let _ = fs::remove_file(arrival_path(shared, thread));
@@ -273,6 +285,32 @@ fn save_gate(shared: &EngineShared, gate: &mut Gate) {
 /// Nothing starts by itself until [`local_ready`].
 pub(crate) fn local_start(shared: &EngineShared) {
     shared.moves.gate.lock().unwrap().local_waiting = true;
+    sweep(shared);
+}
+
+/// Removes what a crash left of packages and clones. Nothing of this daemon is running yet.
+fn sweep(shared: &EngineShared) {
+    let left: Vec<PathBuf> = fs::read_dir(moves_dir(shared))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with(bundle::TEMP_PREFIX) || name.ends_with(".bundle") || name.ends_with(".tmp")
+            })
+        })
+        .map(|entry| entry.path())
+        .collect();
+    let clones = crate::project_clone::interrupted(&shared.paths.home);
+    if left.is_empty() && clones.is_empty() {
+        return;
+    }
+    tokio::task::spawn_blocking(move || {
+        for path in left {
+            let _ = fs::remove_dir_all(&path).or_else(|_| fs::remove_file(&path));
+        }
+        clones.into_iter().for_each(drop);
+    });
 }
 
 pub(crate) fn local_ready(shared: &Arc<EngineShared>) {
@@ -321,7 +359,18 @@ pub(crate) fn mailbox_drained(shared: &Arc<EngineShared>) {
 }
 
 /// While connected, commands arrive at once, so the mailbox counts as read.
-pub(crate) fn mailbox_tick(shared: &EngineShared, now: i64) {
+pub(crate) fn mailbox_tick(shared: &Arc<EngineShared>, now: i64) {
+    let mut due = Vec::new();
+    shared.moves.stalled.lock().unwrap().retain(|thread, at| {
+        let wait = *at > now;
+        if !wait {
+            due.push(thread.clone());
+        }
+        wait
+    });
+    for thread in due {
+        resume_arrival(shared, thread);
+    }
     let mut gate = shared.moves.gate.lock().unwrap();
     if gate.online {
         gate.drained_at = Some(now);
@@ -354,7 +403,9 @@ pub(crate) fn mailbox_detached(shared: &Arc<EngineShared>) {
 pub(crate) fn client_command(shared: &EngineShared, body: &Value) {
     let lifted = {
         let mut gate = shared.moves.gate.lock().unwrap();
-        if let Some(thread) = body["thread"].as_str() {
+        // An old command from the mailbox doesn't show that no `commit` expired after it.
+        let old = gate.draining && (gate.stale || gate.expired(Utc::now().timestamp_millis()));
+        if let Some(thread) = body["thread"].as_str().filter(|_| !old) {
             gate.released.insert(thread.to_owned());
         }
         let lifted = gate.stale && gate.online && !gate.draining;
@@ -398,19 +449,23 @@ fn resume_all(shared: &Arc<EngineShared>) {
         let name = entry.file_name();
         let Some(thread) = name.to_str().and_then(|n| n.strip_suffix(".in.json")) else { continue };
         if is_thread_id(thread) {
-            let (shared, thread) = (Arc::clone(shared), thread.to_owned());
-            tokio::spawn(async move {
-                let serial = shared.moves.serial(&thread);
-                let _serial = serial.lock().await;
-                if shared.threads.lock().unwrap().contains_key(&thread) {
-                    start_queue(&shared, &thread).await;
-                } else if matches!(shared.events.get_thread(&thread), Ok(None)) {
-                    undo_arrival(&shared, &thread).await;
-                }
-            });
+            resume_arrival(shared, thread.to_owned());
         }
     }
     wake_all(shared);
+}
+
+fn resume_arrival(shared: &Arc<EngineShared>, thread: String) {
+    let shared = Arc::clone(shared);
+    tokio::spawn(async move {
+        let serial = shared.moves.serial(&thread);
+        let _serial = serial.lock().await;
+        if shared.threads.lock().unwrap().contains_key(&thread) {
+            start_queue(&shared, &thread).await;
+        } else if matches!(shared.events.get_thread(&thread), Ok(None)) {
+            undo_arrival(&shared, &thread).await;
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +523,11 @@ pub(crate) fn commit_order(body: &Value) -> Option<(MoveClock, String)> {
         Ok((_, to, MovePhase::Commit(clock))) => Some((clock, to)),
         _ => None,
     }
+}
+
+/// Whether a dispatched `commit` still has to be recorded. Then the relay must keep it.
+pub(crate) fn commit_unrecorded(shared: &EngineShared, body: &Value) -> bool {
+    body["thread"].as_str().is_some_and(|t| shared.moves.unrecorded.lock().unwrap().contains_key(t))
 }
 
 struct Refusal {
@@ -530,17 +590,28 @@ pub(crate) async fn handle_thread_move(
         Ok(parsed) => parsed,
         Err(reason) => return answer(Err(reason.into())),
     };
+    // The first commit decides, so one that can't be recorded now is the one to record later.
+    let unrecorded = |reason: Reason| {
+        if matches!(phase, MovePhase::Commit(_)) {
+            let mut waiting = shared.moves.unrecorded.lock().unwrap();
+            waiting.entry(thread.clone()).or_insert_with(|| to.clone());
+        }
+        Err(reason.into())
+    };
     if !shared.threads.lock().unwrap().contains_key(&thread) {
-        let reason = match shared.events.get_thread(&thread) {
-            Ok(None) => "not_found",
-            _ => "unavailable",
-        };
-        return answer(Err(reason.into()));
+        return answer(match shared.events.get_thread(&thread) {
+            Ok(None) => Err("not_found".into()),
+            _ => unrecorded("unavailable"),
+        });
     }
     let state = match current(shared, &thread) {
         Ok(state) => state,
-        Err(reason) => return answer(Err(reason.into())),
+        Err(reason) => return answer(unrecorded(reason)),
     };
+    let chosen = shared.moves.unrecorded.lock().unwrap().get(&thread).cloned();
+    if let (Some(to), false) = (&chosen, matches!(phase, MovePhase::Commit(_))) {
+        return answer(Err(Refusal { reason: "closed", to: Some(to.clone()) }));
+    }
     let summary = |to: &str, schedules: usize, queued: usize| {
         json!({ "to": to, "skipped": [], "schedules": schedules, "queued": queued })
     };
@@ -585,15 +656,17 @@ pub(crate) async fn handle_thread_move(
         MovePhase::Commit(_) => {
             // The first commit decides. Later ones learn who it chose.
             let to = {
+                let to = chosen.unwrap_or_else(|| to.clone());
                 let _guard = queue.lock_mutation(&thread).await;
                 match current(shared, &thread).ok().flatten() {
                     Some(m) if m.state == MoveState::Moved => m.to,
                     _ => match write_state(shared, &thread, MoveState::Moved, &to) {
                         Ok(()) => to,
-                        Err(reason) => return answer(Err(reason.into())),
+                        Err(reason) => return answer(unrecorded(reason)),
                     },
                 }
             };
+            shared.moves.unrecorded.lock().unwrap().remove(&thread);
             let session = session.detached(shared);
             let shared = Arc::clone(shared);
             let (sender, cmd_id) = (sender.clone(), cmd_id.to_owned());
@@ -694,7 +767,11 @@ async fn prepare(
     }
 
     let packed = match stop_work(shared, thread, "thread_moving").await {
-        Ok(()) => pack(shared, thread, to).await,
+        // The run may have given out a subtask just before the thread was frozen.
+        Ok(()) => match check_movable(shared, thread) {
+            Ok(()) => pack(shared, thread, to).await,
+            Err(reason) => Err(reason),
+        },
         Err(reason) => Err(reason),
     };
     let _guard = queue.lock_mutation(thread).await;
@@ -706,12 +783,13 @@ async fn prepare(
         }
         _ => return Err("conflict".into()),
     }
-    match packed {
-        Ok(result) => {
-            let answer = Answer { to: to.to_owned(), at: Utc::now().timestamp_millis(), result };
-            write_json(&path, &answer).map_err(|_| "unavailable")?;
-            Ok(answer.result)
-        }
+    let kept = packed.and_then(|result| {
+        let answer = Answer { to: to.to_owned(), at: Utc::now().timestamp_millis(), result };
+        write_json(&path, &answer).map_err(|_| "unavailable")?;
+        Ok(answer.result)
+    });
+    match kept {
+        Ok(result) => Ok(result),
         Err(reason) => {
             // Once a package was given out, the new thread may exist already.
             if !given_out {
@@ -860,6 +938,10 @@ fn moved_message(item: &QueueItem, now: i64) -> Option<Value> {
     if !payload["notAfter"].is_null() {
         entry["notAfter"] = payload["notAfter"].clone();
     }
+    // Such as the result of a subtask. The person didn't write it.
+    if payload["origin"] == "agent" {
+        entry["origin"] = json!("agent");
+    }
     Some(entry)
 }
 
@@ -873,9 +955,7 @@ async fn pack(shared: &EngineShared, thread: &str, to: &str) -> Result<Value, Re
         // The other machine has no key of this thread, so it can't read the thread's own blobs.
         for attachment in queue.iter_mut().flat_map(attachments_mut) {
             let scope = shared.attachment_scope(thread);
-            if let Some(copy) = copy_blob(shared, attachment, scope.as_deref(), None).await {
-                *attachment = copy;
-            }
+            *attachment = copy_blob(shared, attachment, scope.as_deref(), None).await?;
         }
     }
     let queued = queue.len();
@@ -995,36 +1075,38 @@ fn blob_json(reference: &BlobReference) -> Value {
 }
 
 /// Stores an attachment again for another thread, or for none. The person's own storage has no
-/// such limit, so those stay as they are.
+/// such limit, so those stay as they are, and so does one that can't be read any more.
 async fn copy_blob(
     shared: &EngineShared,
     attachment: &Value,
     from: Option<&str>,
     to: Option<&str>,
-) -> Option<Value> {
+) -> Result<Value, Reason> {
     if attachment["storageId"].is_string() || from == to {
-        return Some(attachment.clone());
+        return Ok(attachment.clone());
     }
-    let reference: BlobReference = serde_json::from_value(attachment.clone()).ok()?;
-    let backend = shared.blob_backend.lock().unwrap().clone()?;
-    let copy = async {
-        let bytes = backend.download_attachment_blob(from, &reference).await?;
-        backend.upload_attachment_blob(to, &bytes).await
+    let Ok(reference) = serde_json::from_value::<BlobReference>(attachment.clone()) else {
+        return Ok(attachment.clone());
     };
-    match copy.await {
-        Ok(stored) => {
-            let mut copy = attachment.clone();
-            let fields = blob_json(&stored);
-            for (key, value) in fields.as_object().into_iter().flatten() {
-                copy[key] = value.clone();
-            }
-            Some(copy)
+    let backend = shared.blob_backend.lock().unwrap().clone().ok_or("unavailable")?;
+    let failed = |err: S3StorageError| {
+        warn!(code = err.code(), "failed to copy an attachment of a moved message");
+        "unavailable"
+    };
+    let connected = backend.better_upload.read().unwrap().is_some();
+    let bytes = match backend.download_attachment_blob(from, &reference).await {
+        Err(S3StorageError::NotFound | S3StorageError::IntegrityFailed(_)) if connected => {
+            warn!("an attachment of a moved message is gone");
+            return Ok(attachment.clone());
         }
-        Err(err) => {
-            warn!(code = err.code(), "failed to copy an attachment of a moved message");
-            None
-        }
+        result => result.map_err(failed)?,
+    };
+    let stored = backend.upload_attachment_blob(to, &bytes).await.map_err(failed)?;
+    let mut copy = attachment.clone();
+    for (key, value) in blob_json(&stored).as_object().into_iter().flatten() {
+        copy[key] = value.clone();
     }
+    Ok(copy)
 }
 
 // ---------------------------------------------------------------------------
@@ -1127,6 +1209,23 @@ async fn receive(
         return Err("invalid");
     }
     let place = place_for(shared, parsed, package.workspace.as_ref())?;
+    // Undoing removes what the arrival file names, so that must not exist yet.
+    if let Some(place) = &place {
+        if fs::symlink_metadata(&place.dest).is_ok() {
+            return Err("exists");
+        }
+        if let Some(repository) = place.repository.clone() {
+            let branch = format!("refs/heads/bosun/{}", parsed.thread);
+            let taken = blocking(move || {
+                let mut cmd = git_command(&repository);
+                cmd.args(["show-ref", "--verify", "--quiet", &branch]).stdin(Stdio::null());
+                Ok(cmd.status().map_err(|_| "unavailable")?.success())
+            });
+            if taken.await? {
+                return Err("conflict");
+            }
+        }
+    }
     let arrival = Arrival {
         from: sender.to_owned(),
         history: Some(continues.history.clone()).filter(|text| !text.trim().is_empty()),
@@ -1207,15 +1306,16 @@ async fn fetch_blob(shared: &EngineShared, reference: &BlobReference) -> Result<
 
 /// Gets commits the source had pushed. The project's own remotes and settings are used.
 async fn fetch_remotes(repository: &Path) {
+    let from = repository.to_owned();
+    let Ok(ssh) = blocking(move || Ok(SshCommand::of(&from))).await else { return };
     let mut cmd = git_command(repository);
     cmd.args(["-c", "core.askPass=", "fetch", "--quiet", "--all", "--no-tags", "--no-recurse-submodules"])
-        .env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=no")
-        .env("GIT_SSH_VARIANT", "ssh")
         .env("GCM_INTERACTIVE", "never")
         .env_remove("SSH_ASKPASS")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    ssh.apply(&mut cmd);
     let Ok(mut child) = tokio::process::Command::from(cmd).kill_on_drop(true).spawn() else { return };
     let group = crate::project_clone::Group::of(&child);
     let _ = tokio::time::timeout(FETCH_TIMEOUT, child.wait()).await;
@@ -1249,6 +1349,12 @@ pub(crate) async fn start_queue(shared: &EngineShared, thread: &str) {
     let Some(arrival) = read_json::<Arrival>(&path) else { return };
     let Some(runtime) = shared.threads.lock().unwrap().get(thread).map(|st| st.runtime) else { return };
     let route = shared.thread_route(thread);
+    // The file still lists every message, and the next attempt repeats them.
+    let stalled = |reason: Reason| {
+        warn!(%thread, reason, "failed to queue a moved message");
+        let next = Utc::now().timestamp_millis() + STALLED_RETRY_MS;
+        shared.moves.stalled.lock().unwrap().insert(thread.to_owned(), next);
+    };
     for mut entry in arrival.queue {
         let item = entry["item"].as_str().unwrap_or_default().to_owned();
         if matches!(shared.events.latest_record_of_item(thread, &item), Ok(Some(_))) {
@@ -1258,16 +1364,23 @@ pub(crate) async fn start_queue(shared: &EngineShared, thread: &str) {
             let scope = shared.attachment_scope(thread);
             for attachment in attachments_mut(&mut entry) {
                 // The relay may not have stored the new thread's keys yet.
+                let mut copied = Err("unavailable");
                 for wait in [0, 500, 1_000, 2_000] {
                     tokio::time::sleep(Duration::from_millis(wait)).await;
-                    if let Some(copy) = copy_blob(shared, attachment, None, scope.as_deref()).await {
-                        *attachment = copy;
+                    copied = copy_blob(shared, attachment, None, scope.as_deref()).await;
+                    if copied.is_ok() {
                         break;
                     }
                 }
+                match copied {
+                    Ok(copy) => *attachment = copy,
+                    Err(reason) => return stalled(reason),
+                }
             }
         }
+        let agent = entry["origin"] == "agent";
         let payload = json!({
+            "origin": if agent { "agent" } else { "user" },
             "text": entry["text"], "item": item, "from": arrival.from, "delivery": "queue",
             "runtime": runtime.as_str(), "model": null, "attachments": entry["attachments"],
             "refs": entry.get("refs").cloned().unwrap_or_else(|| json!([])),
@@ -1276,7 +1389,7 @@ pub(crate) async fn start_queue(shared: &EngineShared, thread: &str) {
         let queued = shared.queue_store.enqueue_idempotent(
             thread,
             &payload.to_string(),
-            QueueVia::User,
+            if agent { QueueVia::Agent } else { QueueVia::User },
             &format!("move:{thread}:{item}"),
             None,
         );
@@ -1284,9 +1397,7 @@ pub(crate) async fn start_queue(shared: &EngineShared, thread: &str) {
             publish_message(shared, thread, &payload, ack.queue_seq, "pending", None)
         });
         if let Err(reason) = written {
-            // The file still lists every message, and the next start repeats them.
-            warn!(%thread, reason, "failed to queue a moved message");
-            return;
+            return stalled(reason);
         }
     }
     // The first turn may have taken the history meanwhile.

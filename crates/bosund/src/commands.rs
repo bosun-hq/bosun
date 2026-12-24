@@ -145,7 +145,9 @@ fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
 /// (§11.2, `SENSITIVE_OPS` in `packages/identity/src/command.ts`).
 fn is_sensitive(op: &str, body: &Value) -> bool {
     match op {
-        "thread_create" => body["project"].is_null() || body["workspace"] == "attach",
+        "thread_create" => {
+            body["project"].is_null() || body["workspace"] == "attach" || body.get("continues").is_some()
+        }
         "thread_settings" => body.get("profile").is_some(),
         "send" | "queue_edit" | "interrupt" | "wake_list" | "webhook_list" | "command_result" => false,
         _ => is_secret_op(op) || !is_read(op),
@@ -314,6 +316,10 @@ async fn apply(
     match refused {
         Some(reason) => engine_dispatch::send_op_rejection(session, shared, sender, id, op, reason),
         None => engine_dispatch::dispatch_command(session, shared, queue, sender, id, body).await,
+    }
+    // The relay gives the end of a move that could not be recorded again.
+    if op == "thread_move" && crate::thread_move::commit_unrecorded(shared, body) {
+        return;
     }
     if recorded {
         if let Err(err) = shared.commands.ledger.finish(&sender.device, id) {

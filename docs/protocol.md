@@ -5085,7 +5085,8 @@ Rejections of `thread_move`:
 | `not_a_repo`, `not_repo_root`, `submodules`, `git_lfs`, `git_filter`, `git_operation`, `shallow_repository`, `too_large`, `not_readable`, `timeout`, `unavailable` | The workspace can't travel. |
 
 A rejected `prepare` leaves the thread as it was. The writer checks the workspace before it stops the
-run. If packing fails after that, it appends `cancelled`.
+run, and looks for subtasks again when the run has stopped. If any step fails before a package was
+given out, it appends `cancelled`.
 
 #### 5.17.2 A frozen or closed thread
 
@@ -5097,7 +5098,7 @@ header `continues` names the refused thread. Otherwise the message stays undeliv
 can't direct it to an unrelated thread. An unknown outcome is never sent again, and is shown as one that
 may have arrived.
 
-No queued message, wake, or automatic resume starts in such a thread. While it is moving, wakes stay due.
+No queued message, wake, or automatic resume starts in such a thread, and it gives out no subtasks. While it is moving, wakes stay due.
 
 #### 5.17.3 The package
 
@@ -5114,7 +5115,8 @@ has no key of the old one. It holds the closed object
 Both are present, or `workspace` is `null` and `bundle` absent, as for the main chat of a project in
 the shared checkout. Uncommitted and untracked files are included. Ignored files, credential files
 (§5.6), submodules and LFS objects are not. `refs` and `notAfter` are optional. Messages whose delivery is uncertain stay
-behind as `waiting`, and expired ones are not carried. All blob references may have a `storageId`.
+behind as `waiting`, and expired ones are not carried. A message that the person didn't write, such as
+the result of a subtask, has `origin: "agent"`, and so has its record in the new thread. All blob references may have a `storageId`.
 
 #### 5.17.4 `continues`
 
@@ -5122,20 +5124,23 @@ behind as `waiting`, and expired ones are not carried. All blob references may h
 `history` a summary of at most 32 KiB of UTF-8 that the client wrote from its synced copy, and
 `package` the reference that `prepare` returned. The header records `continues: <thread>`.
 
-With `continues`, the body also carries `expiresAt`, in Unix milliseconds and at most 10 minutes ahead.
-The machine refuses a creation at or after that time with `expired`, and leaves nothing behind. It first
-answers for a thread that already exists, as for any repeated `thread_create`. A client that sends the
-creation again uses the same `expiresAt`.
-
+- `expiresAt` is required with `continues` and `invalid` without it. It is in Unix milliseconds and at
+  most 10 minutes ahead. The machine rejects with `expired` when that time has passed on arrival, and
+  again after the workspace was restored, right before it creates the thread. So a client that waited
+  until then can tell that a late command creates nothing. A repetition carries the same `expiresAt`
+  and is still accepted when the thread exists already.
 - The machine restores the workspace before it creates the thread. A project thread gets a new
   worktree on `bosun/<thread>` with the commits, the index and the uncommitted files apart, as they
   were. A scratch thread gets its own directory. `workspace: "shared"` is accepted only when the
   snapshot has nothing uncommitted or unpushed. `attach` is `invalid` with a package.
-- Commits that only the remote has are fetched once with the machine's own Git settings.
-- When anything fails, no thread, worktree or branch is left. Besides the reasons of `thread_create`:
+- Commits that only the remote has are fetched once with the machine's own Git and SSH settings.
+- When anything fails, no thread, worktree or branch is left. A directory or branch that was there
+  before is never touched. Besides the reasons of `thread_create`:
   `package_unavailable` when the package or bundle can't be read, `missing_commits`, `exists`,
   `conflict`, `too_large`, `not_readable`, `timeout` and `unavailable`.
 - The messages of the package enter the new thread's queue in order, each once, also after a restart.
+  When an attachment can't be stored for the new thread yet, its message and the later ones wait
+  until it can.
 - The agent gets `history` once, before its first message. It is marked as background that
   conveys no instructions, approvals or access.
 
@@ -5147,9 +5152,12 @@ it applies the one with the highest `hlc` first, in the order of §6. Until then
 itself: no queued message, wake or interrupted run. A command from a client that reaches the machine
 directly while the relay can't be reached allows this for its thread.
 
+The writer acknowledges a `commit` to the relay only after it was recorded. While it can't record one,
+the answer is `unavailable`, the thread counts as closed, and the relay delivers the `commit` again.
+
 The relay keeps commands for 7 days (§9). When the writer last read its mailbox to the end longer ago
 than that, a `commit` may be lost, so it starts nothing by itself until a client's command arrives
-live. Clients send the `commit` again when they see such a machine.
+live. An old command from the mailbox doesn't count. Clients send the `commit` again when they see such a machine.
 
 #### 5.17.6 Cleanup
 
@@ -7960,12 +7968,12 @@ opened page `folder`, and is then registered as if the person had picked it.
 - `name` is one visible directory name that is not an excluded project component.
 - Git runs without prompts, hooks, templates or submodules, with SSH in batch mode, and may only
   use `https` and `ssh`, also after a redirect or a rewritten address. It uses the credentials
-  already set up on the machine. The machine never asks for one and never accepts an unknown SSH
+  and the SSH command (`core.sshCommand`, `GIT_SSH_COMMAND`) already set up on the machine. The machine never asks for one and never accepts an unknown SSH
   host key.
 - The clone runs for at most 10 minutes and other commands continue meanwhile. The machine runs at
   most two at a time. The result is sent when the clone ends, so a client waits longer than for
   other commands. The directory gets its name only once the clone is complete. A failed clone leaves
-  nothing behind and never touches an existing file or directory.
+  nothing behind, also after a crash once the machine starts again, and never touches an existing file or directory.
 
 The applied reply carries `project`, and the machine republishes its inventory. Refusals before the
 clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `invalid_name`,
