@@ -5035,11 +5035,7 @@ impl EngineTurnDispatcher {
                                     run: Some(run_id.clone()),
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
-                                    data: json!({
-                                        "class": failure.class.as_str(),
-                                        "retryable": failure.retryable,
-                                        "message": message,
-                                    }),
+                                    data: failure.error_data(),
                                     native: None,
                                 },
                             );
@@ -6961,11 +6957,7 @@ impl EngineTurnDispatcher {
                                     run: Some(run_id.clone()),
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
-                                    data: json!({
-                                        "class": failure.class.as_str(),
-                                        "retryable": failure.retryable,
-                                        "message": failure.message,
-                                    }),
+                                    data: failure.error_data(),
                                     native: None,
                                 },
                             );

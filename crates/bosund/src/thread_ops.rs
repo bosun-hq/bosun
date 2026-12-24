@@ -3673,9 +3673,25 @@ pub struct RunFailure {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<Option<i64>>,
+    /// Names this failure in the `error` record, for a client that translates it.
+    #[serde(skip)]
+    pub code: Option<&'static str>,
 }
 
 impl RunFailure {
+    pub fn with_code(self, code: &'static str) -> Self {
+        Self { code: Some(code), ..self }
+    }
+
+    /// The data of the `error` record that shows this failure in the thread.
+    pub fn error_data(&self) -> Value {
+        let mut data = json!({ "class": self.class.as_str(), "retryable": self.retryable, "message": self.message });
+        if let Some(code) = self.code {
+            data["code"] = json!(code);
+        }
+        data
+    }
+
     pub fn generic(class: FailureClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -3684,6 +3700,7 @@ impl RunFailure {
             window: None,
             account: None,
             reset_at: None,
+            code: None,
         }
     }
 
@@ -3701,6 +3718,7 @@ impl RunFailure {
             window: Some(window),
             account: Some(account.into()),
             reset_at: Some(reset_at),
+            code: None,
         }
     }
 

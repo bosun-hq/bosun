@@ -31,7 +31,7 @@ pub(super) fn classify(error: &Value, code: Option<i64>, message: Option<&str>) 
     let http = variant.and_then(|v| info[v]["httpStatusCode"].as_i64());
     let message = message.or_else(|| error["message"].as_str());
     let failure = if message.is_some_and(is_writer_conflict) {
-        RunFailure::generic(FailureClass::PermissionError, true, WRITER_CONFLICT)
+        RunFailure::generic(FailureClass::PermissionError, true, WRITER_CONFLICT).with_code("thread_writer_conflict")
     } else {
         let (class, retryable, fallback) = match (variant.unwrap_or(""), code, http) {
             (

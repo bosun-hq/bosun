@@ -518,3 +518,29 @@ async fn a_refused_call_is_declined_and_a_result_submission_shows_nothing() {
     assert_eq!(calls[3].data["error"], json!({ "message": "Bosun task result submission failed" }));
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_thread_another_program_holds_is_explained_and_kept() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"thread/resume"'*) if [ -e "$dir/free" ]; then reply '{{"thread":{{"id":"native"}}}}'; else
+          refuse '{{"code":-32600,"message":"thread native at /home/someone/x already has an active writer"}}'; fi;;
+        *'"method":"turn/start"'*) {SAY}; exit;;"#
+    )).await;
+    f.send("one").await;
+    f.ended(1).await;
+    f.wait(|f| f.daemon.events.get_thread(&f.thread).unwrap().unwrap().native_session_id).await;
+    f.send("two").await;
+    let text = "This thread is open in another Codex client. Close it there, then try again.";
+    let run = f.ended(2).await;
+    assert_eq!((run.status.as_str(), &run.data["failure"]["message"]), ("failed", &json!(text)));
+    let errors = f.of_kind("error");
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].data, json!({
+        "class": "permission_error", "retryable": true, "message": text, "code": "thread_writer_conflict",
+    }));
+    std::fs::write(f.tmp.path().join("free"), "").unwrap();
+    f.send("three").await;
+    assert_eq!(f.ended(3).await.status, "completed");
+    assert!(f.of_kind("notice").is_empty(), "the native session goes on");
+    f.daemon.shutdown().await;
+}
