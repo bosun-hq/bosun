@@ -45,6 +45,7 @@ use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime,
 };
+use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 
 pub const TASK_MCP_NAME: &str = "bosun";
 pub const TASK_TOOL_TIMEOUT_SEC: u64 = 180;
@@ -61,6 +62,7 @@ Follow system instructions and the user's explicit directions before this guidan
 Child completion wakes you. Yield and do not poll.\n\
 Respect depth and permission bounds when delegating subtasks.\n\
 Keep secrets out of task text and schemas.\n\
+To get a credential, call request_secret. Never ask for one in a message.\n\
 A failed check is a result. Report it with the outcome.\n\
 If you are the parent, fix small findings yourself.\n";
 
@@ -82,6 +84,8 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "cancel_task",
     "retry_task",
     "read_ref",
+    "request_secret",
+    "secret_fetch",
 ];
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
@@ -92,6 +96,8 @@ pub fn is_bosun_readonly_tool(name: &str) -> bool {
     matches!(
         name,
         "list_targets" | "task_status" | "read_ref" | "read_peer_inbox"
+        // The user decides about each credential on its own card.
+        | "request_secret" | "secret_fetch"
     )
 }
 
@@ -860,7 +866,7 @@ fn build_tool_catalog() -> Value {
         json!({ "type": "string", "enum": ["results", "none"] }),
     );
 
-    json!([
+    let mut catalog = json!([
         {
             "name": "list_targets",
             "description": "List available machines, projects, and runtimes that can execute subtasks.",
@@ -986,7 +992,11 @@ fn build_tool_catalog() -> Value {
                 "required": ["id"]
             }
         }
-    ])
+    ]);
+    if let Value::Array(ref mut tools) = catalog {
+        tools.extend(secret_tool_catalog());
+    }
+    catalog
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,6 +1064,15 @@ async fn execute_bosun_tool(
             None,
         ),
         "read_ref" => (handle_read_ref(&server.shared, &caller, args), None),
+        _ if SECRET_TOOLS.contains(&tool_name) => {
+            let mut ended = turn.ended.subscribe();
+            let call = server.shared.call_secret_tool(thread_id, &caller.run_id, tool_name, &args);
+            let reply = tokio::select! {
+                reply = call => reply,
+                _ = ended.wait_for(Option::is_some) => mcp_err("cancelled", None),
+            };
+            (reply, None)
+        }
         _ => (mcp_err("unknown_tool", None), None),
     };
 

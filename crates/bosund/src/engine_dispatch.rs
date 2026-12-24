@@ -70,6 +70,7 @@ use crate::thread_ops::{
     ParsedThreadForkSeedSettle, ParsedThreadRuntimeSwitch, QueueEditAction,
     RuntimeSwitchRecordInput, SendDelivery, ThreadGenesisInput, WorkspaceSelection,
 };
+use crate::secrets::is_secret_op;
 use crate::upgrade::DirectRouteTarget;
 use crate::usage_history::{
     parse_machine_usage_source_action, parse_machine_usage_source_add,
@@ -146,6 +147,14 @@ pub(crate) async fn dispatch_command(
         "thread_delete" => {
             handle_thread_delete(session, shared, queue_engine, sender, cmd_id, body).await
         }
+        op if is_secret_op(op) => match shared.apply_secret_command(body, &sender.device).await {
+            Ok(()) => {
+                let mut extra = Map::new();
+                extra.insert("item".into(), body["item"].clone());
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        },
         "session_restart" => handle_session_restart(session, shared, sender, cmd_id, body).await,
         "limit_resume" => {
             handle_limit_resume(session, shared, queue_engine, sender, cmd_id, body)
@@ -1523,6 +1532,7 @@ async fn handle_thread_runtime_switch(
     // A selection is not delivery. The first successful turn records its own
     // runtime_handoff receipt only after the adapter has consumed the prefix.
     let _ = shared.interactions.cancel_thread(&parsed.thread, "runtime_switch");
+    shared.end_secret_session(&parsed.thread, "runtime_switched");
     shared.permissions.expire_session(&parsed.thread);
     shared.mcp.expire_session(&parsed.thread, None);
     if let Some((adapter, _)) = previous_adapter {
@@ -1802,6 +1812,7 @@ async fn handle_thread_delete(
     let _ = shared
         .interactions
         .cancel_thread(&parsed.thread, "thread_deleted");
+    shared.end_secret_session(&parsed.thread, "thread_deleted");
     let _ = shared
         .wake_store
         .cancel_jobs_for_thread(&parsed.thread, now_ms);
@@ -1866,6 +1877,7 @@ async fn handle_session_restart(
     let _ = shared
         .interactions
         .cancel_thread(&parsed.thread, "session_restart");
+    shared.end_secret_session(&parsed.thread, "runtime_restarted");
     shared.permissions.expire_session(&parsed.thread);
     shared.mcp.expire_session(&parsed.thread, None);
 
