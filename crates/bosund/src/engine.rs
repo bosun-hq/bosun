@@ -4796,6 +4796,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     }
                 })
             };
+            let turn_account = stream_turn_account.clone();
             let forwarder = tokio::spawn(async move {
                 let mut active_assistant: Option<ActiveAssistantSegment> = None;
                 let mut emitted_any_assistant = false;
@@ -6594,7 +6595,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     DispatchOutcome::Delivered
                 }
                 Err(err) => {
-                    let failure = err.failure();
+                    let mut failure = err.failure();
+                    // Claude does not name the account whose limit it reached.
+                    if failure.account.as_deref() == Some("unknown") && turn_account.is_some() {
+                        failure.account = turn_account;
+                    }
                     self.shared
                         .supervisor
                         .mark_turn_finished(thread_id, None)

@@ -218,7 +218,7 @@ async fn one_oversized_message_is_dropped_and_the_next_is_read() {
     let mut reader = BufReader::new(&input[..]);
     let mut line = Vec::new();
     let mut lines = Vec::new();
-    while read_codex_line(&mut reader, &mut line).await.unwrap() {
+    while read_json_line(&mut reader, &mut line).await.unwrap() {
         lines.push(line.clone());
     }
     assert_eq!(lines, [&b""[..], b"{\"ok\":1}", b"\xff", b"tail"]);

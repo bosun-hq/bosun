@@ -3860,6 +3860,13 @@ impl PermissionPolicyStore {
         evaluate_approval_policy(effective_mode, action, &rules, remembered)
     }
 
+    /// Whether a rule of the person's asks for this action, whatever the mode allows.
+    pub(crate) fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context)
+            .iter()
+            .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
+    }
+
     /// Creates a new patterned rule or updates an existing revision (`permission_rule_edit`).
     pub fn upsert_rule(
         &self,

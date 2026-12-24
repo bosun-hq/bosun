@@ -3,7 +3,7 @@
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
 mod approvals;
-mod failure;
+pub(super) mod failure;
 mod turn_items;
 
 use chrono::Utc;
@@ -966,7 +966,7 @@ const MAX_CODEX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// Reads one line into `line`. Returns `false` at the end of the stream. A line over the limit
 /// is dropped, so one huge tool result can't use up the daemon's memory or end the session.
-async fn read_codex_line<R: AsyncBufRead + Unpin>(
+pub(super) async fn read_json_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     line: &mut Vec<u8>,
 ) -> std::io::Result<bool> {
@@ -989,7 +989,7 @@ async fn read_codex_line<R: AsyncBufRead + Unpin>(
         reader.consume(used);
         if end.is_some() {
             if oversized {
-                warn!("dropped a codex app-server message over the size limit");
+                warn!("dropped a runtime message over the size limit");
             }
             return Ok(true);
         }
@@ -1889,7 +1889,7 @@ impl CodexProcess {
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
             let mut external_turn_thread = None::<String>;
-            while let Ok(true) = read_codex_line(&mut stdout, &mut line).await {
+            while let Ok(true) = read_json_line(&mut stdout, &mut line).await {
                 if line.trim_ascii().is_empty() {
                     continue;
                 }

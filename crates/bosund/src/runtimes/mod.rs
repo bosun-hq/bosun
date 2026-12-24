@@ -405,12 +405,15 @@ pub fn scrubbed_base_env() -> HashMap<String, String> {
 }
 
 fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<String, String> {
-    const STRIP_EXACT: &[&str] = &[
+    const PARENT_SESSION: &[&str] = &[
         "CLAUDECODE",
         "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_EFFORT",
         "CLAUDE_PID",
         "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
         "CODEX_CI",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "CODEX_MANAGED_BY_T3CODE",
         "CODEX_SANDBOX",
         "CODEX_SANDBOX_NETWORK_DISABLED",
         "CODEX_SESSION_ID",
@@ -418,14 +421,31 @@ fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<
         "CODEX_TOOL_CALL_ID",
         "CODEX_TURN_ID",
         "CODEX_VERSION",
-        "CODEX_MANAGED_BY_T3CODE",
-        "T3CODE_THREAD_ID",
         "ELECTRON_RUN_AS_NODE",
         "NODE_OPTIONS",
+        "T3CODE_THREAD_ID",
+    ];
+    // A thread uses the account its CLI is signed in to, never a key left in the daemon's shell.
+    const ACCOUNT_OVERRIDES: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_CUSTOM_HEADERS_B64",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_UNIX_SOCKET",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
     ];
     vars.into_iter()
         .filter(|(k, _)| {
-            !STRIP_EXACT.contains(&k.as_str())
+            !PARENT_SESSION.contains(&k.as_str())
+                && !ACCOUNT_OVERRIDES.contains(&k.as_str())
                 && !k.starts_with("CLAUDE_CODE_")
                 && !k.starts_with("BOSUN_")
                 && !is_isolated_transport_env_key(k)

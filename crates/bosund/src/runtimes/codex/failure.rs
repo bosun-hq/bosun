@@ -102,7 +102,7 @@ fn is_writer_conflict(message: &str) -> bool {
 
 /// The provider's own text explains more than a fixed sentence, but it can also quote a local
 /// path or a credential. Return it only when it holds neither.
-fn public_detail(message: &str) -> Option<String> {
+pub(in crate::runtimes) fn public_detail(message: &str) -> Option<String> {
     let text = message.trim();
     let lower = text.to_ascii_lowercase();
     if text.is_empty()
@@ -124,7 +124,7 @@ fn public_detail(message: &str) -> Option<String> {
 
 /// Recognizes a native session that cannot continue. Only use this on a request that is known
 /// to fail before the turn runs.
-pub(super) fn session_loss(message: &str, http: Option<i64>) -> Option<SessionLoss> {
+pub(in crate::runtimes) fn session_loss(message: &str, http: Option<i64>) -> Option<SessionLoss> {
     if http.is_some_and(|status| matches!(status, 401 | 403 | 408 | 429 | 500..)) {
         return None;
     }
