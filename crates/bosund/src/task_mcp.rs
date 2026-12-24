@@ -2753,6 +2753,12 @@ fn format_task_status_entry(shared: &EngineShared, orch: &Orchestrator, t: &crat
     if let Some(ref now) = t.now {
         entry["now"] = json!(now);
     }
+    if let Some(limit) = card.get("limit") {
+        entry["limit"] = limit.clone();
+        for key in ["window", "resetAt", "resumeAt"] {
+            entry[key] = limit[key].clone();
+        }
+    }
     if let Some(run) = meta.and_then(|meta| meta.child_run) {
         entry["run"] = json!(run);
     }
@@ -3104,6 +3110,7 @@ pub(crate) async fn stop_attempt(
     if unsent {
         // Its target never heard of it.
     } else if updated.target_machine == shared.identity.device {
+        shared.cancel_pause(&updated.child_thread);
         let _ = shared.interactions.cancel_thread(&updated.child_thread, "cancelled");
         if let Some((adapter, _)) = shared.supervisor.get_adapter(&updated.child_thread).await {
             if adapter.is_alive().await {

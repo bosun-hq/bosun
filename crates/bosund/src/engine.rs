@@ -2867,7 +2867,7 @@ impl EngineShared {
         }
         let described = self.limits.describe(thread_id, body);
         let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
-        for record in self.limit_records(thread_id, state.parent_thread.is_some(), body) {
+        for record in self.limit_records(thread_id, state.task_id.as_deref(), body) {
             self.append_thread_record(thread_id, state, &record)?;
         }
         if let Some(changed) = self.run_progress.after(thread_id, body) {
@@ -3261,6 +3261,7 @@ fn task_card_record(
         TaskState::Queued => "pending",
         TaskState::WaitingApproval
         | TaskState::WaitingInput
+        | TaskState::Paused
         | TaskState::PendingPolicy
         | TaskState::Blocked
         | TaskState::BlockedFailed => "waiting",
@@ -3499,6 +3500,7 @@ fn settle_tasks_after_restart(shared: &EngineShared) {
     let Some(orch) = shared.current_orchestrator() else {
         return;
     };
+    crate::task_pause::recover(shared, &orch);
     let settled = orch.settle_after_restart(|child_thread| {
         // An unreadable queue must not make a task look dead.
         shared
@@ -5100,37 +5102,7 @@ impl EngineTurnDispatcher {
             }
 
             if let Some(ref tid) = task_id {
-                if let Some(orch) = self.shared.current_orchestrator() {
-                    if let Some(task) = orch.get_task(tid) {
-                        orch.set_child_run(tid, &run_id);
-                        if task.state == TaskState::Accepted {
-                            if let Ok(updated) = orch.transition_task(tid, TaskState::Running) {
-                                emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                if updated.source_machine != self.shared.identity.device {
-                                    let child_route = self.shared.thread_route(thread_id);
-                                    let ack = json!({
-                                        "op": "task_ack",
-                                        "task": updated.task_id,
-                                        "attempt": updated.attempt_id,
-                                        "state": "running",
-                                        "run": run_id,
-                                    });
-                                    self.shared.settle_incoming_task(
-                                        &updated.attempt_id,
-                                        TaskState::Running,
-                                        &ack,
-                                    );
-                                    self.shared.send_task_ack_to_source(
-                                        child_route,
-                                        &updated.source_machine,
-                                        &ack,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.shared.task_wait_notify.notify_waiters();
-                }
+                task_outcome::begin_turn(&self.shared, tid, &run_id);
             }
 
             results.join_waiting();
@@ -9064,7 +9036,7 @@ fn apply_account_setting_envelope(
     }
     let next_hlc = (wall, n, dev.to_owned());
     if thread_limit::is_limit_setting(field) {
-        return shared.limits.apply_setting(next_hlc, &body["value"]);
+        return shared.limits.apply_setting(field, next_hlc, &body["value"]);
     }
     {
         let mut cur = shared.s3_setting_hlc.lock().unwrap();

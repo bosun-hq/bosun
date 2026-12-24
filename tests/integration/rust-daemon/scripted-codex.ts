@@ -9,6 +9,8 @@ export type Step =
   | { say: string }
   /** Wait until the test releases this name. */
   | { hold: string }
+  /** Stop at the usage limit unless the test has released this name. */
+  | { limit: string }
   | { sleep: number }
   /** Wait for a steer, whose text becomes `$steer`. */
   | { steer: true }
@@ -87,8 +89,14 @@ if (import.meta.main) {
     const script = work.split("\n").find(line => line.startsWith("RUN "));
     let steps: Step[] = [{ say: "ok: " + prompt }];
     if (script) steps = JSON.parse(script.slice(4));
+    let error: object | undefined;
     for (const step of steps) {
       if (live.interrupted) break;
+      if ("limit" in step) {
+        if (existsSync(join(control, step.limit))) continue;
+        error = { message: "You've hit your usage limit", codexErrorInfo: "usageLimitExceeded" };
+        break;
+      }
       if ("call" in step) {
         const args = fill(step.args);
         const item = { type: "mcpToolCall", id: `call_${crypto.randomUUID()}`, server: "bosun", tool: step.call, arguments: args,
@@ -122,7 +130,8 @@ if (import.meta.main) {
     }
     active = undefined;
     log({ event: "end", thread, interrupted: live.interrupted });
-    send({ method: "turn/completed", params: { threadId: thread, turn: { id, status: live.interrupted ? "interrupted" : "completed" } } });
+    send({ method: "turn/completed", params: { threadId: thread, turn: { id, status: live.interrupted ? "interrupted" : error ? "failed" : "completed",
+      ...(error && { error }) } } });
   }
 
   for await (const line of createInterface({ input: process.stdin })) {
@@ -175,7 +184,11 @@ if (import.meta.main) {
         break;
       case "config/read": reply({ config: {} }); break;
       case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "Test", isDefault: true }] }); break;
-      case "account/read": reply({ account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" } }); break;
+      case "account/read": reply({ account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" }, userId: "u",
+        workspaceRouting: { chatgptAccountId: "w" } }); break;
+      case "account/rateLimits/read":
+        reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
+        break;
       default: if (message.id !== undefined) reply({ data: [] });
     }
   }

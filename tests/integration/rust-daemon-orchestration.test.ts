@@ -1,5 +1,7 @@
 // The orchestration and cross-device scenarios, run against real Rust daemons. Build one first with
 // `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
+import { Database } from "bun:sqlite";
+import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 import { commandDigest, parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
 import { buildGrant } from "@bosun/identity";
@@ -272,6 +274,59 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(source.liveAgents().length).toBeLessThanOrEqual(3);
     }, 60_000);
 
+    test("a child at its usage limit waits, and goes on when the user says so", async () => {
+      await start();
+      const work = run({ limit: "reset" }, { hold: "go" }, { say: "finished" });
+      await source.send(parent, run({ call: "spawn_task", args: job(work) }, { say: "spawned" }));
+      const { task, attempt, childThread } = await spawned(source);
+      const paused = await settled(parent, task, "paused");
+      expect(paused).toMatchObject({ status: "waiting", data: { reason: "usage_limit",
+        limit: { attempt, autoResume: false, resumeAt: null, window: { kind: "five_hour" } } } });
+      await source.send(parent, run(
+        { call: "task_status", args: { tasks: [task] } },
+        { call: "send_to_task", args: { task, text: "afterwards", delivery: "queue" } },
+        { say: "asked" },
+      ));
+      await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "asked", "answer");
+      expect(answers(source, "task_status")[0].tasks[0]).toMatchObject({ state: "paused", reason: "usage_limit",
+        window: { kind: "five_hour" }, resetAt: paused.data.limit.resetAt, resumeAt: null });
+      expect(answers(source, "send_to_task")[0].outcome).toBe("queued");
+
+      await source.stop();
+      source.start();
+      await source.follow(childThread);
+      const pause = await source.waitFor(childThread, r => r.kind === "limit", "pause");
+      expect(pause).toMatchObject({ status: "waiting", data: { attempt } });
+      const resume = { op: "limit_resume", thread: childThread, pauseId: pause.data.pauseId, attempt, enabled: true, now: true, origin: "user" };
+      source.release("reset");
+      const resumed = await source.client.call(resume, { resultTimeoutMs: 15_000 });
+      expect(resumed).toMatchObject({ outcome: "accepted", disposition: "dispatched" });
+      await settled(parent, task, "running");
+      // Nobody has to ask for the continue again when the daemon dies during it.
+      await source.stop("SIGKILL");
+      source.start();
+      source.release("go");
+      await settled(parent, task, "done", 30_000);
+      await until(() => results(source).length > 0, 10_000, "result");
+      expect(source.prompts().filter(p => p === "afterwards").length).toBe(1);
+      expect(results(source)).toEqual([`[result of ${task}]\nok: afterwards`]);
+      expect(source.client.latest(childThread, r => r.kind === "limit")!.status).toBe("completed");
+    }, 90_000);
+
+    test("a paused child can be stopped", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ limit: "reset" })) }, { say: "spawned" }));
+      const { task, attempt, childThread } = await spawned(source);
+      const { pauseId } = (await settled(parent, task, "paused")).data.limit;
+      const stopped = await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" });
+      expect(stopped.outcome).toBe("accepted");
+      await settled(parent, task, "cancelled");
+      await source.follow(childThread);
+      await source.waitFor(childThread, r => r.kind === "limit" && r.status === "cancelled", "the end of the pause");
+      const resume = { op: "limit_resume", thread: childThread, pauseId, attempt, enabled: true, now: true, origin: "user" };
+      expect(await source.client.call(resume)).toMatchObject({ outcome: "rejected", reason: "not_limited" });
+    }, 60_000);
+
     test("a child in its own worktree does not touch the project's checkout", async () => {
       await start();
       await source.send(parent, run(
@@ -450,6 +505,27 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       const { task } = answers(source, "spawn_task")[0];
       await settled(parent, task, "cancelled");
       await until(() => target.events().filter(e => e.event === "end").length === 2, 10_000, "the child stops");
+    }, 90_000);
+
+    test("a remote child at its usage limit waits, and goes on when the limit resets", async () => {
+      await start();
+      const work = run({ limit: "reset" }, { say: "finished" });
+      await source.send(parent, run({ call: "spawn_task", args: job(work) }, { say: "spawned" }));
+      const { task, attempt } = await spawned(source);
+      expect((await settled(parent, task, "paused")).data).toMatchObject({ reason: "usage_limit", limit: { attempt, autoResume: false } });
+      expect(results(source)).toEqual([]);
+
+      // The reset comes while the target is off.
+      await target.stop();
+      const store = new Database(join(target.dir, "bosun/eventlog.sqlite"));
+      store.run("UPDATE thread_pauses SET state = json_set(state, '$.autoResume', json('true'), '$.resetAt', 1000, '$.resumeAt', 1000)");
+      store.close();
+      target.release("reset");
+      target.start();
+      await settled(parent, task, "done", 30_000);
+      await until(() => results(source).length > 0, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nfinished`]);
+      expect(target.prompts()).toEqual([work, "Continue where you left off. (Bosun: the usage limit has reset.)"]);
     }, 90_000);
 
     test("a task moves to the other machine and back", async () => {

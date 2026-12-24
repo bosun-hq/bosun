@@ -151,7 +151,7 @@ async fn a_thread_at_its_limit_holds_its_queue_until_it_continues() {
 #[tokio::test]
 async fn a_pause_without_a_reset_time_waits_for_the_user() {
     let mut fixture = Fixture::new().await;
-    fixture.daemon.shared.limits.apply_setting((1, 0, "dev".into()), &json!("auto"));
+    fixture.daemon.shared.limits.apply_setting("settings.chat.usageLimit.onLimit", (1, 0, "dev".into()), &json!("auto"));
     let limit = fixture.reach_limit("run_1", None);
     assert_eq!(limit.data["autoResume"], false);
     let command = |extra: Value| {
@@ -180,8 +180,8 @@ async fn a_pause_without_a_reset_time_waits_for_the_user() {
 #[tokio::test]
 async fn an_account_can_let_threads_continue_by_themselves() {
     let fixture = Fixture::new().await;
-    fixture.daemon.shared.limits.apply_setting((2, 0, "dev".into()), &json!("auto"));
-    fixture.daemon.shared.limits.apply_setting((1, 0, "dev".into()), &json!("ask"));
+    fixture.daemon.shared.limits.apply_setting("settings.chat.usageLimit.onLimit", (2, 0, "dev".into()), &json!("auto"));
+    fixture.daemon.shared.limits.apply_setting("settings.chat.usageLimit.onLimit", (1, 0, "dev".into()), &json!("ask"));
     let far = Utc::now().timestamp_millis() + 24 * 60 * 60_000;
     assert_eq!(fixture.reach_limit("run_1", Some(far)).data["autoResume"], false);
     fixture.daemon.shared.end_pause(&fixture.thread, "user", "Ended", None);

@@ -79,7 +79,7 @@ async fn deliver(
         return Ok("applied");
     }
     let running = shared.threads.lock().unwrap().get(thread).is_some_and(|st| st.active_run.is_some());
-    let waits = running || queue.depth(thread).unwrap_or(0) > 0;
+    let waits = running || shared.limits.is_waiting(thread) || queue.depth(thread).unwrap_or(0) > 0;
     payload["signedQueue"] = json!(waits);
     let ack = queue
         .store()
@@ -222,6 +222,9 @@ pub(crate) async fn receive(
     }
     if shared.config.lock().unwrap().disabled_runtimes.iter().any(|rt| rt == task.runtime.as_str()) {
         return Err("runtime_unavailable");
+    }
+    if steer && task.state == TaskState::Paused {
+        return Err("limited");
     }
     let active = shared.threads.lock().unwrap().get(&task.child_thread).and_then(|st| st.active_run.clone());
     let run = match (steer, body["expectedRun"].as_str()) {

@@ -419,6 +419,9 @@ pub(crate) struct TaskMeta {
     pub(crate) child_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) json_result: Option<crate::task_outcome::JsonResult>,
+    /// The usage limit that a paused task waits for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) limit: Option<Value>,
 }
 
 /// Everything the orchestrator keeps about one task, as stored in `tasks.sqlite`.
@@ -936,7 +939,7 @@ impl Orchestrator {
         self.tasks.lock().unwrap().insert(record.task_id.clone(), record.clone());
         self.task_meta.lock().unwrap().insert(
             record.task_id.clone(),
-            TaskMeta { project: req.project, title, prompt: req.prompt, run: Some(run.to_owned()), child_run: None, json_result: None },
+            TaskMeta { project: req.project, title, prompt: req.prompt, run: Some(run.to_owned()), child_run: None, json_result: None, limit: None },
         );
         self.task_not_after.lock().unwrap().remove(&record.task_id);
         self.persist_new_task(&record.task_id)?;
@@ -988,6 +991,28 @@ impl Orchestrator {
     /// The attempt could not be sent.
     pub(crate) fn fail_send(&self, task_id: &str, reason: &str) -> Option<SubtaskRecord> {
         self.fail(task_id, TaskState::NotStarted, reason)
+    }
+
+    /// The attempt waits for a usage limit. Returns the record when anything a reader sees changed.
+    pub(crate) fn pause(&self, task_id: &str, limit: &Value) -> Option<SubtaskRecord> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let rec = tasks.get_mut(task_id).filter(|t| !t.state.is_ended() && !t.state.is_unsent())?;
+        let previous = self.task_meta.lock().unwrap().get_mut(task_id)?.limit.replace(limit.clone());
+        if rec.state == TaskState::Paused && previous.as_ref() == Some(limit) {
+            return None;
+        }
+        if rec.phase.is_active() {
+            self.prior_phases.lock().unwrap().insert(task_id.to_owned(), rec.phase);
+        }
+        rec.state = TaskState::Paused;
+        rec.phase = TaskPhase::Blocked;
+        rec.reason = Some("usage_limit".to_owned());
+        rec.now = Some("Paused at its usage limit".to_owned());
+        rec.updated_at = Utc::now().timestamp_millis();
+        let updated = rec.clone();
+        drop(tasks);
+        self.save_task(task_id);
+        Some(updated)
     }
 
     /// Ends an attempt whose target will not end it itself.
@@ -1275,6 +1300,7 @@ impl Orchestrator {
                 run: None,
                 child_run: None,
                 json_result: None,
+                limit: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1330,6 +1356,7 @@ impl Orchestrator {
                 run: None,
                 child_run: None,
                 json_result: None,
+                limit: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1370,6 +1397,9 @@ impl Orchestrator {
             || reason.is_some_and(|r| rec.reason.as_deref() != Some(r))
             || result_summary.is_some_and(|s| rec.result_summary.as_deref() != Some(s));
 
+        if rec.state == TaskState::Paused {
+            rec.reason = None;
+        }
         rec.state = next_state;
         match next_state {
             TaskState::PendingPolicy => {
@@ -1587,6 +1617,7 @@ impl Orchestrator {
                 run: None,
                 child_run: None,
                 json_result: None,
+                limit: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1812,6 +1843,10 @@ impl Orchestrator {
                 from: rec.state,
                 to: next,
             });
+        }
+        if rec.state == TaskState::Paused {
+            rec.reason = None;
+            rec.now = None;
         }
         rec.state = next;
         match next {
@@ -2642,6 +2677,9 @@ impl Orchestrator {
     pub fn to_task_card_json(&self, task: &TaskRecord) -> Value {
         let meta = self.task_meta(&task.task_id);
         let mut card = build_task_card_json_inner(task, meta.as_ref());
+        if let Some(limit) = meta.as_ref().and_then(|m| m.limit.as_ref()).filter(|_| task.state == TaskState::Paused) {
+            card["limit"] = limit.clone();
+        }
         if let Some(result) = meta.and_then(|m| m.json_result).filter(|_| task.state == TaskState::Done) {
             if let Some(data) = card.as_object_mut() {
                 data.remove("result");

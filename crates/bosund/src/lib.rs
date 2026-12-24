@@ -58,6 +58,7 @@ pub mod takeover;
 pub mod task_mcp;
 mod task_delivery;
 mod task_outcome;
+mod task_pause;
 mod peer_commands;
 mod task_actions;
 mod task_followup;

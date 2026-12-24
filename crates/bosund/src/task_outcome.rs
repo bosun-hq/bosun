@@ -221,6 +221,33 @@ pub(crate) fn is_cancelled(shared: &EngineShared, thread: &str, attempt: &str) -
     })
 }
 
+/// The child of `task_id` works on `run`.
+pub(crate) fn begin_turn(shared: &EngineShared, task_id: &str, run: &str) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    let Some(task) = orch.get_task(task_id) else {
+        return;
+    };
+    orch.set_child_run(task_id, run);
+    if matches!(task.state, TaskState::Accepted | TaskState::Paused | TaskState::Stalled) {
+        if let Ok(updated) = orch.transition_task(task_id, TaskState::Running) {
+            emit_task_card_if_tracked(shared, &orch, &updated);
+            if updated.source_machine != shared.identity.device {
+                let ack = json!({
+                    "op": "task_ack",
+                    "task": updated.task_id,
+                    "attempt": updated.attempt_id,
+                    "state": "running",
+                    "run": run,
+                });
+                report_to_source(shared, &updated.child_thread, &updated, &ack);
+            }
+        }
+    }
+    shared.task_wait_notify.notify_waiters();
+}
+
 /// Settles the task of `thread` after a turn, on this machine and with the machine that asked.
 pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: &str, task_id: &str, end: TurnEnd<'_>) {
     let Some(orch) = shared.current_orchestrator() else {
@@ -230,6 +257,15 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
     let Some(task) = current else {
         return;
     };
+    if matches!(end, TurnEnd::Failed(_)) {
+        // Only a turn that began can pause, also in the eyes of the source.
+        if let Some(run) = shared.limits.paused_run(thread).filter(|_| task.state == TaskState::Accepted) {
+            begin_turn(shared, task_id, &run);
+        }
+        if crate::task_pause::show(shared, &orch, task_id) {
+            return;
+        }
+    }
     if !matches!(end, TurnEnd::Failed(_)) && has_follow_up(shared, thread, item) {
         return;
     }
@@ -286,7 +322,7 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
     report_to_source(shared, thread, &updated, &ack);
 }
 
-fn report_to_source(shared: &EngineShared, thread: &str, task: &SubtaskRecord, ack: &Value) {
+pub(crate) fn report_to_source(shared: &EngineShared, thread: &str, task: &SubtaskRecord, ack: &Value) {
     shared.settle_incoming_task(&task.attempt_id, task.state, ack);
     shared.send_task_ack_to_source(shared.thread_route(thread), &task.source_machine, ack);
 }

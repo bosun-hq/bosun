@@ -5449,6 +5449,17 @@ fn handle_task_ack(
     if let Some(ref run) = parsed.run {
         orch.set_child_run(&parsed.task, run);
     }
+    if target_state == TaskState::Paused {
+        let limit = parsed.limit.filter(|limit| limit.attempt.as_ref() == Some(&parsed.attempt));
+        let Some(limit) = limit.filter(|_| parsed.reason.as_deref() == Some("usage_limit")) else {
+            return session.send_rejected(shared, sender, cmd_id, "invalid");
+        };
+        if let Some(record) = orch.pause(&parsed.task, &json!(limit)) {
+            emit_task_card_if_tracked(shared, &orch, &record);
+        }
+        shared.task_wait_notify.notify_waiters();
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
     if let Ok((record, changed)) = orch.apply_remote_ack(
         &parsed.task,
         &parsed.attempt,
