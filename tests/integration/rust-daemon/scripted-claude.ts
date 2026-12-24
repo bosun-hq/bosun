@@ -21,7 +21,8 @@ const finish = (text: string) => {
   send({ type: "assistant", message: { id: "msg_" + crypto.randomUUID(), role: "assistant", content: [{ type: "text", text }] }, session_id });
   send({ type: "result", subtype: "success", is_error: false, result: text, session_id, usage: { input_tokens: 1, output_tokens: 1 } });
 };
-setInterval(() => {}, 1_000);
+// The daemon's usage check does leave, or a killed daemon would leave it running after the tests.
+if (!process.argv.includes("--no-session-persistence")) setInterval(() => {}, 1_000);
 for await (const line of createInterface({ input: process.stdin })) {
   const message = JSON.parse(line);
   if (message.type === "control_response") {
