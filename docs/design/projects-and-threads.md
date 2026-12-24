@@ -139,23 +139,43 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 
 > **换机器 = 在新机器上开一个接续它的 thread，并把旧的永久关闭。** 界面把整条链当作一个 Thread。
 
-- 新 thread 的 `itm_thread` 带 `continues: <旧 thread>`。
-- 旧 thread 写一条 `thread_moved { to }`，之后拒绝一切新工作，返回 `closed`。
-- 一个旧 thread 有多个接续者时（两台设备同时操作），每台设备都选 `createdAt` 最早的那个，时间相同就选 ID 较小的。这和主对话的选择规则相同。其余的作为普通 Thread 保留，不丢内容。
+- 新 thread 的 `itm_thread` 带 `continues: <旧 thread>`。这只是说明来历，不能单独作为依据，否则任何一台机器都能冒领你的 Thread。
+- 发起的设备在旧 thread 的元数据里写 `movedTo: <新 thread>`。元数据由客户端签名、不会过期，设备离线后也能补上。
+- 旧机器在旧 thread 里写 `itm_moved`（`thread_moved`），内容是 `{ state: "moving" | "moved" | "cancelled", to }`。
+- **谁是接续者**：旧机器写的 `moved` 的 `to` 优先；还没有时，看 `movedTo`。所有设备按同样的顺序判断，所以结果相同。没选中的作为普通 Thread 保留，不丢内容。
 
 **旧机器在线**
 
-1. `thread_move { phase: "prepare" }`：旧机器停止接受新工作，运行中的话先停下，然后打包工作区（见 7.4）。冻结不会自己到期，只能提交或取消，所以不会出现两边都在跑的情况。
-2. 在新机器上 `thread_create`，带 `continues`、工作区包和对话摘要。新机器验证并还原之后才接受。
-3. `phase: "commit"`：旧 thread 永久关闭。第 2 步失败就发 `phase: "cancel"`，旧 thread 照常继续，什么都没丢。
+1. 发起的设备先算出新 thread 的 ID，再发 `thread_move { phase: "prepare", to }`。旧机器写下 `moving`，停止当前运行，结束等待中的审批和提问，不再接受新工作，然后打包工作区和排队的消息。已经在搬的，直接返回原来的 `to`。
+2. 在新机器上 `thread_create`，带 `continues`。新机器验证并还原之后才接受。
+3. 写 `movedTo`，再发 `phase: "commit"`。旧机器写下 `moved`，把原来排队的消息标为已取消，永久关闭。排队的消息只在新 thread 里执行一次。
+
+- 冻结不会自己到期。它是一条记录，所以发起的设备中途断开时，任何一台设备都能接着完成或取消。
+- **只有确定没有创建成功，才能 `cancel`**：新机器明确拒绝，或者创建命令已经过了 `expiresAt` 还没有出现新 thread。创建超时不算失败。取消之后新 thread 才出现的，发 `commit`。
+- 搬的过程中或搬完之后发来的消息，旧机器用 `moving` 或 `closed` 拒绝并带上 `to`。只有收到这种明确拒绝，发送的设备才会改发到新 thread。送达情况不明的，不自动重发，保留文字并说明可能已经送到。
+- 还有未结束的子任务，或者它自己就是运行中的子任务，就不能搬，先结束再搬。
 
 **旧机器离线**
 
-- 拿不到它没推送的改动。界面会说明最后同步的时间，以及会从哪个提交开始，由你决定等它上线还是现在接着做。
-- 新 thread 从仓库里能找到的最后一个提交开始。`commit` 命令留在旧机器的信箱里。旧机器重新连接时，先处理信箱再启动任何运行，所以不会接着跑。信箱最长保留 7 天；超过的话，任何一台设备看到旧机器上线，都会再发一次。
-- 旧机器离线期间已经做的事不会丢，仍在旧 thread 和它自己的工作树里，新 Thread 顶部有链接。
+- 只有它最后一次上报支持 `threadMove` 时才能换。拿不到它没推送的改动，界面会说明最后同步的时间，由你决定等它上线还是现在接着做。
+- 新 thread 从新机器的仓库里能找到的最后一个提交开始。先创建，再写 `movedTo`，`commit` 留在旧机器的信箱里。
+- 旧机器重新连接时，先读完整个信箱，处理其中的 `commit`，再处理别的。同一个 thread 的其他命令全部拒绝，所以更早发来的消息不会又启动一次运行。排队的消息、定时唤醒和自动恢复也要等这一步。
+- 信箱最长保留 7 天。旧机器上次读完信箱已超过 7 天时，在收到客户端的命令之前，不启动任何自动工作。任何设备看到它上线、而旧 thread 还没关闭，都会再发一次 `commit`。
+- 「离线」也可能只是断网，旧机器上的 Agent 可能还在跑，甚至还能推送。这一点无法阻止，所以界面只说「联系不上」，不会说它已经停止。
+- 机器已从账号移除的，它的 thread 直接视为已关闭。
 
-**主对话**用同一套做法，另外带上项目上下文（保留 `rev`）和待续的说明。属于它的 Thread 不用改：它们的 `home` 顺着 `continues` 找到现在的主对话。
+**搬的时候一起处理的事**
+
+| 内容 | 怎么处理 |
+|---|---|
+| 名称、置顶、归档 | 发起的设备写到新 thread 上 |
+| 定时和唤醒 | 旧的取消，并告诉你取消了几个 |
+| 只在本次会话有效的授权 | 不带走，在新机器上重新询问 |
+| 永久删除 | 删除整条链 |
+| 某台设备还没有新 thread 的密钥 | 显示「已搬到 X」，不能再往旧的发消息 |
+| `continues` 指向的 thread 不存在，或形成环 | 从能读到的那个开始算，不会卡住 |
+
+**主对话**用同一套做法，另外带上项目上下文。属于它的 Thread 不用改：它们的 `home` 顺着这条链找到现在的主对话。
 
 ### 7.4 临时工作树和没提交的改动怎么带走
 
@@ -200,9 +220,10 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 | 名称 | 内容 |
 |---|---|
 | `project_clone { folder, remote, name, expiresAt }` | `folder` 是 `project_folders` 给出的句柄。只接受 `https` 和 `ssh` 地址，不接受带密码的地址，不弹出登录。克隆成功后自动登记，返回项目 ID |
-| `thread_move { thread, phase, to?, expiresAt }` | `phase` 是 `prepare`、`commit` 或 `cancel`，重复发送结果相同。`prepare` 返回 `workspace: { kind, head, base, branch, dirty, snapshot, skipped, bundle }`，`bundle` 是加密附件的引用。`commit` 必须带 `to` |
-| `thread_create` 的 `continues` | `{ thread, history, workspace? }`。`history` 是客户端从已同步的对话里整理的摘要，最多 64 KiB。`workspace` 原样来自 `prepare` |
-| `thread_moved` 记录（`itm_moved`） | `{ to }`，写在旧 thread 的末尾 |
+| `thread_move { thread, phase, to, expiresAt? }` | `phase` 是 `prepare`、`commit` 或 `cancel`，重复发送结果相同。`prepare` 返回 `move: { to, package, skipped, schedules }`，`package` 是加密附件的引用，里面是工作区说明、排队的消息和 Git bundle 的引用。`commit` 没有期限 |
+| `thread_create` 的 `continues` | `{ thread, history, package? }`。`history` 是客户端从已同步的对话里整理的摘要，最多 32 KiB。`package` 原样来自 `prepare`，旧机器离线时没有 |
+| `thread_moved` 记录（`itm_moved`） | `{ state, to }`，写在旧 thread 里 |
+| thread 元数据 `movedTo` | 客户端签名的新 thread ID |
 | `workspace` 记录的 `unpushed`、`dirty` | 离线时也能知道那台机器上还有没有没带走的内容 |
 | 能力标记 `threadMove`、`projectClone` | 没有它们的机器不显示对应的操作 |
 
