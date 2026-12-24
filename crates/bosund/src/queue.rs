@@ -211,7 +211,7 @@ impl QueueEngine {
             (Some(id), _) => self.store.move_to_head(thread_id, id)?,
             (None, Some(val)) => {
                 let json = serde_json::to_string(val)?;
-                let ack = self.store.enqueue_at_head(thread_id, &json, via)?;
+                let ack = self.store.enqueue_at_head(thread_id, &json, via, val["item"].as_str())?;
                 let (_, items) = self.store.list_pending(thread_id)?;
                 items
                     .into_iter()

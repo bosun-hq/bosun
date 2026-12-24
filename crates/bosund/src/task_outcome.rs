@@ -9,7 +9,7 @@ use tracing::error;
 
 use crate::approvals::sha256_b64u;
 use crate::crypto::canonicalize_value;
-use crate::engine::{deliver_task_result_to_parent, emit_task_card_if_tracked, EngineShared};
+use crate::engine::{deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, EngineShared};
 use crate::orchestration::{Orchestrator, SubtaskRecord, TaskPhase};
 use crate::protocol::{QueueStatus, RecordBody, TaskState};
 use crate::task_schema::{result_depth_ok, ResultSchema};
@@ -327,8 +327,10 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         if task.source_machine == shared.identity.device {
             return task_watch::failed_start(shared, &orch, &task);
         }
+        let ack = task_watch::not_started_ack(shared, &task);
+        shared.settle_incoming_task(&task.attempt_id, TaskState::NotStarted, &ack);
         if let Some(ended) = orch.fail(task_id, TaskState::NotStarted, "runtime_unavailable") {
-            report_to_source(shared, thread, &ended, &task_watch::not_started_ack(shared, &ended));
+            report_to_source(shared, thread, &ended, &ack);
         }
         return;
     }
@@ -353,18 +355,20 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         orch.set_json_result(task_id, json.clone());
     }
     let now = (phase == TaskPhase::Failed).then_some(text.as_str());
-    let Ok(updated) = orch.report_progress(task_id, phase, now, None, Some(&text)) else {
-        return;
-    };
-    emit_task_card_if_tracked(shared, &orch, &updated);
-    if updated.source_machine == shared.identity.device {
-        deliver_task_result_to_parent(shared, &updated, &text, phase != TaskPhase::Done);
+    let report = || orch.report_progress(task_id, phase, now, None, Some(&text));
+    if task.source_machine == shared.identity.device {
+        let failed = phase != TaskPhase::Done;
+        let Some(updated) = end_with_result(shared, &task, &text, failed, || report().ok()) else {
+            return;
+        };
+        emit_task_card_if_tracked(shared, &orch, &updated);
+        deliver_task_result_to_parent(shared, &updated, &text, failed);
         return;
     }
     let mut ack = json!({
         "op": "task_ack",
-        "task": updated.task_id,
-        "attempt": updated.attempt_id,
+        "task": task.task_id,
+        "attempt": task.attempt_id,
         "state": state,
     });
     match (json, failure) {
@@ -373,6 +377,17 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         (None, None) if state == "done" => ack["result"] = json!(text),
         _ => {}
     }
+    let ended = match phase {
+        TaskPhase::Done => TaskState::Done,
+        TaskPhase::Cancelled => TaskState::Cancelled,
+        _ => TaskState::Failed,
+    };
+    // First, so that the source hears of it even if the daemon stops here.
+    shared.settle_incoming_task(&task.attempt_id, ended, &ack);
+    let Ok(updated) = report() else {
+        return;
+    };
+    emit_task_card_if_tracked(shared, &orch, &updated);
     report_to_source(shared, thread, &updated, &ack);
 }
 

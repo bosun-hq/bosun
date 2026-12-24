@@ -2525,6 +2525,10 @@ impl EngineShared {
     /// The result no longer needs delivery: it was queued, already read, or shown as cancelled.
     fn finish_task_result(&self, attempt: &str) {
         self.remember_attempt(task_store::RESULT_DELIVERED, attempt);
+        self.forget_task_result(attempt);
+    }
+
+    fn forget_task_result(&self, attempt: &str) {
         if let Err(err) = self.task_store.remove(task_store::RESULT_PENDING, attempt) {
             error!(attempt, error = %err, "failed to forget delivered task result");
         }
@@ -3435,6 +3439,33 @@ pub(crate) fn emit_task_result_delivered(
     true
 }
 
+fn save_task_result(shared: &EngineShared, task: &SubtaskRecord, summary: &str, failed: bool) {
+    let pending = PendingTaskResult { task: task.clone(), summary: summary.to_owned(), failed };
+    if let Err(err) = shared.task_store.put(task_store::RESULT_PENDING, &task.attempt_id, &pending) {
+        error!(task = %task.task_id, error = %err, "failed to persist task result");
+    }
+}
+
+/// Runs `end`, which records how `task` ended, or returns None if it did not. The parent gets
+/// `summary` even if the daemon stops before `deliver_task_result_to_parent`.
+pub(crate) fn end_with_result(
+    shared: &EngineShared,
+    task: &SubtaskRecord,
+    summary: &str,
+    failed: bool,
+    end: impl FnOnce() -> Option<SubtaskRecord>,
+) -> Option<SubtaskRecord> {
+    let is_new = !task.state.is_ended() && !shared.delivered_task_results.lock().unwrap().contains(&task.attempt_id);
+    if is_new {
+        save_task_result(shared, task, summary, failed);
+    }
+    let ended = end();
+    if ended.is_none() && is_new {
+        shared.forget_task_result(&task.attempt_id);
+    }
+    ended
+}
+
 /// Delivers a terminal child subtask outcome back to its parent thread as an `itm_task_result_<attempt>`
 /// `user_message` record (`origin: "agent"`, `[result of <task>]\n<summary>`) and enqueues it onto
 /// the parent thread's FIFO `QueueEngine` so the parent wakes automatically and writes its summary.
@@ -3460,14 +3491,7 @@ pub(crate) fn deliver_task_result_to_parent(
         shared.task_wait_notify.notify_waiters();
         return;
     }
-    let pending = PendingTaskResult {
-        task: task.clone(),
-        summary: summary.to_owned(),
-        failed,
-    };
-    if let Err(err) = shared.task_store.put(task_store::RESULT_PENDING, &task.attempt_id, &pending) {
-        error!(task = %task.task_id, error = %err, "failed to persist task result");
-    }
+    save_task_result(shared, task, summary, failed);
     let parent_tracked = shared
         .threads
         .lock()
@@ -3513,7 +3537,7 @@ pub(crate) fn deliver_task_result_to_parent(
             "taskResultAttempt": task.attempt_id,
             "delivery": "queue",
         });
-        match queue_engine.enqueue(&task.root_thread, &payload, QueueVia::Agent) {
+        match queue_engine.enqueue_idempotent(&task.root_thread, &payload, QueueVia::Agent, &receipt_item, None) {
             Ok(_) => true,
             Err(err) => {
                 warn!(
@@ -3632,12 +3656,16 @@ pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
             continue;
         }
         // The process may have stopped between queueing the result and recording that it did.
-        let queued = shared.queue_store.list_pending(thread_id).is_ok_and(|(_, items)| {
-            items.iter().any(|item| {
-                serde_json::from_str::<Value>(&item.payload_json)
-                    .is_ok_and(|p| p["taskResultAttempt"] == attempt.as_str())
-            })
-        });
+        let item = format!("itm_task_result_{attempt}");
+        let queued = shared.queue_store.find_message(thread_id, &item).is_ok_and(|message| message.is_some());
+        let still_open = orch
+            .get_task(&result.task.task_id)
+            .is_some_and(|task| task.attempt_id == attempt && !task.state.is_ended());
+        if still_open {
+            // It stopped before it recorded the end, so the task goes on and ends anew.
+            shared.forget_task_result(&attempt);
+            continue;
+        }
         if queued {
             shared.delivered_task_results.lock().unwrap().insert(attempt.clone());
             shared.finish_task_result(&attempt);
@@ -6721,7 +6749,7 @@ impl EngineTurnDispatcher {
                                         kind: "error".to_owned(),
                                         run: Some(stream_run.clone()),
                                         ts: Utc::now().timestamp_millis(),
-                                        status: "completed".to_owned(),
+                                        status: "failed".to_owned(),
                                         data: json!({
                                             "class": class,
                                             "retryable": true,
@@ -11305,6 +11333,7 @@ pub(crate) mod tests {
     mod s3_deletes;
     mod usage_limits;
     mod codex_turns;
+    mod repeats;
 
     use super::*;
     use crate::crypto::open_command;
