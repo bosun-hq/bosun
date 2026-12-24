@@ -43,7 +43,7 @@ if (import.meta.main) {
     const reply = await response.json() as any;
     const text = reply.result?.content?.[0]?.text;
     const value = typeof text === "string" ? JSON.parse(text) : reply;
-    return reply.result?.isError ? { error: value } : value;
+    return { value: reply.result?.isError ? { error: value } : value, content: reply.result?.content ?? [] };
   };
 
   async function turn(prompt: string, id: string) {
@@ -82,11 +82,11 @@ if (import.meta.main) {
         const item = { type: "mcpToolCall", id: `call_${crypto.randomUUID()}`, server: "bosun", tool: step.call, arguments: args,
           environmentId: null, pluginId: null };
         send({ method: "item/started", params: { threadId: thread, turnId: id, item: { ...item, status: "inProgress" } } });
-        const result = await callTool(step.call, args).catch(error => ({ error: String(error) }));
+        const { value: result, content } = await callTool(step.call, args).catch(error => ({ value: { error: String(error) }, content: [] }));
         log({ event: "tool", thread, name: step.call, args, result });
         if (step.as) vars[step.as] = result;
         send({ method: "item/completed", params: { threadId: thread, turnId: id, item: { ...item, status: "completed",
-          result: { content: [{ type: "text", text: JSON.stringify(result) }] } } } });
+          result: { content } } } });
       } else if ("say" in step) say(fill(step.say) as string);
       else if ("hold" in step) await wait(() => existsSync(join(control, step.hold)));
       else if ("sleep" in step) await Bun.sleep(step.sleep);

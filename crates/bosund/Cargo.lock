@@ -151,6 +151,7 @@ dependencies = [
  "hmac",
  "libc",
  "rand",
+ "regex-automata",
  "rusqlite",
  "rustls",
  "rustls-pki-types",

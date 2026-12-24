@@ -411,6 +411,14 @@ pub(crate) struct TaskMeta {
     pub(crate) project: String,
     pub(crate) title: String,
     pub(crate) prompt: String,
+    /// Parent turn that asked for the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) run: Option<String>,
+    /// The child's latest turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) child_run: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) json_result: Option<crate::task_outcome::JsonResult>,
 }
 
 /// Everything the orchestrator keeps about one task, as stored in `tasks.sqlite`.
@@ -518,7 +526,7 @@ fn phase_to_target_state(current: TaskState, phase: TaskPhase) -> Result<TaskSta
     }
 
     match current {
-        S::PendingPolicy | S::Requested | S::NotDelivered => {
+        S::Blocked | S::BlockedFailed | S::Queued | S::PendingPolicy | S::Requested | S::NotDelivered => {
             if desired == S::Cancelled {
                 Ok(S::Cancelled)
             } else {
@@ -785,6 +793,18 @@ pub struct Orchestrator {
     seq: AtomicU64,
     queue: Option<Arc<QueueEngine>>,
     store: Option<Arc<TaskStore>>,
+    /// Why an unsent task waits. Worked out again after a restart.
+    waiting: Mutex<HashMap<String, Waiting>>,
+    /// Signalled after every task change, so the task queue can move on.
+    pub(crate) changed: tokio::sync::Notify,
+}
+
+/// What an unsent task waits for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Waiting {
+    pub(crate) blocked_by: Vec<String>,
+    /// Place in the parent's fan-out queue, and how many subtasks may run at once.
+    pub(crate) queue: Option<(usize, usize)>,
 }
 
 impl Orchestrator {
@@ -810,6 +830,8 @@ impl Orchestrator {
             seq: AtomicU64::new(1),
             queue,
             store: None,
+            waiting: Mutex::new(HashMap::new()),
+            changed: tokio::sync::Notify::new(),
         }
     }
 
@@ -875,6 +897,129 @@ impl Orchestrator {
         if let Err(err) = self.persist_task(task_id) {
             tracing::error!(task = %task_id, error = %err, "failed to persist task state");
         }
+        self.changed.notify_one();
+    }
+
+    /// Records a new attempt that is not sent yet, replacing an ended earlier attempt.
+    pub(crate) fn stage_task(
+        &self,
+        req: TaskSpawnRequest,
+        run: &str,
+    ) -> Result<SubtaskRecord, OrchestrationError> {
+        let now = Utc::now().timestamp_millis();
+        let previous = self.get_task(&req.task_id);
+        let record = SubtaskRecord {
+            task_id: req.task_id.clone(),
+            attempt_id: req.attempt_id,
+            root_thread: req.parent_thread,
+            child_thread: req.child_thread,
+            source_machine: req.source_machine,
+            target_machine: req.target_machine,
+            runtime: req.runtime,
+            mode: req.mode,
+            model: req.model,
+            effort: req.effort,
+            state: TaskState::Blocked,
+            peers: req.peers.into_iter().collect(),
+            depends_on: req.depends_on,
+            created_at: previous.as_ref().map_or(req.created_at, |p| p.created_at),
+            updated_at: now,
+            phase: TaskPhase::Planning,
+            now: None,
+            artifacts: Vec::new(),
+            open_questions: Vec::new(),
+            peer_history: previous.map(|p| p.peer_history).unwrap_or_default(),
+            result_summary: None,
+            reason: None,
+        };
+        let title = derive_title(&req.prompt, &req.task_id);
+        self.tasks.lock().unwrap().insert(record.task_id.clone(), record.clone());
+        self.task_meta.lock().unwrap().insert(
+            record.task_id.clone(),
+            TaskMeta { project: req.project, title, prompt: req.prompt, run: Some(run.to_owned()), child_run: None, json_result: None },
+        );
+        self.task_not_after.lock().unwrap().remove(&record.task_id);
+        self.persist_new_task(&record.task_id)?;
+        Ok(record)
+    }
+
+    /// Moves an unsent task to `state`. Returns the record when anything a reader sees changed.
+    pub(crate) fn set_waiting(
+        &self,
+        task_id: &str,
+        state: TaskState,
+        waiting: Waiting,
+    ) -> Option<SubtaskRecord> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let rec = tasks.get_mut(task_id).filter(|t| t.state.is_unsent())?;
+        let same_reason = self.waiting.lock().unwrap().insert(task_id.to_owned(), waiting.clone())
+            == Some(waiting);
+        if rec.state == state && same_reason {
+            return None;
+        }
+        rec.state = state;
+        rec.updated_at = Utc::now().timestamp_millis();
+        let updated = rec.clone();
+        drop(tasks);
+        self.save_task(task_id);
+        Some(updated)
+    }
+
+    /// The attempt left the queue for its target.
+    pub(crate) fn mark_sent(
+        &self,
+        task_id: &str,
+        state: TaskState,
+        mode: PermissionMode,
+    ) -> Option<SubtaskRecord> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let rec = tasks.get_mut(task_id).filter(|t| t.state.is_unsent())?;
+        self.waiting.lock().unwrap().remove(task_id);
+        rec.state = state;
+        rec.mode = mode;
+        rec.now = (state == TaskState::Requested).then(|| "Waiting for target machine".to_owned());
+        rec.updated_at = Utc::now().timestamp_millis();
+        let updated = rec.clone();
+        drop(tasks);
+        self.save_task(task_id);
+        Some(updated)
+    }
+
+    /// The attempt could not be sent.
+    pub(crate) fn fail_send(&self, task_id: &str, reason: &str) -> Option<SubtaskRecord> {
+        let mut tasks = self.tasks.lock().unwrap();
+        let rec = tasks.get_mut(task_id).filter(|t| !t.state.is_ended())?;
+        self.waiting.lock().unwrap().remove(task_id);
+        rec.state = TaskState::NotStarted;
+        rec.phase = TaskPhase::Failed;
+        rec.reason = Some(reason.to_owned());
+        rec.updated_at = Utc::now().timestamp_millis();
+        let updated = rec.clone();
+        drop(tasks);
+        self.save_task(task_id);
+        Some(updated)
+    }
+
+    pub(crate) fn waiting(&self, task_id: &str) -> Option<Waiting> {
+        self.waiting.lock().unwrap().get(task_id).cloned()
+    }
+
+    /// Saved together with the state change that follows it.
+    pub(crate) fn set_json_result(&self, task_id: &str, result: crate::task_outcome::JsonResult) {
+        if let Some(meta) = self.task_meta.lock().unwrap().get_mut(task_id) {
+            meta.json_result = Some(result);
+        }
+    }
+
+    pub(crate) fn task_meta(&self, task_id: &str) -> Option<TaskMeta> {
+        self.task_meta.lock().unwrap().get(task_id).cloned()
+    }
+
+    pub(crate) fn set_child_run(&self, task_id: &str, run: &str) {
+        if let Some(meta) = self.task_meta.lock().unwrap().get_mut(task_id) {
+            meta.child_run = Some(run.to_owned());
+        }
+        self.save_task(task_id);
     }
 
     /// A new task that cannot be saved is refused, because a restart would silently drop it.
@@ -1091,6 +1236,9 @@ impl Orchestrator {
                 project: req.project,
                 title,
                 prompt: req.prompt,
+                run: None,
+                child_run: None,
+                json_result: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1143,6 +1291,9 @@ impl Orchestrator {
                 project: req.project,
                 title,
                 prompt: req.prompt,
+                run: None,
+                child_run: None,
+                json_result: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -1397,6 +1548,9 @@ impl Orchestrator {
                 project: req.project,
                 title,
                 prompt: req.prompt.clone(),
+                run: None,
+                child_run: None,
+                json_result: None,
             },
         );
         self.persist_new_task(&record.task_id)?;
@@ -2336,6 +2490,20 @@ impl Orchestrator {
         }
     }
 
+    /// Changes one message in the recipient's history.
+    pub(crate) fn update_peer_message(&self, to_task: &str, id: &str, change: impl FnOnce(&mut PeerMessage)) {
+        if let Some(message) = self
+            .tasks
+            .lock()
+            .unwrap()
+            .get_mut(to_task)
+            .and_then(|rec| rec.peer_history.iter_mut().find(|m| m.message_id == id))
+        {
+            change(message);
+        }
+        self.save_task(to_task);
+    }
+
     /// Lists the bounded recent sibling peer messages (up to 64) recorded for `task_id`.
     pub fn list_peer_messages(&self, task_id: &str) -> Vec<PeerMessage> {
         self.tasks
@@ -2436,8 +2604,29 @@ impl Orchestrator {
     /// Builds clean `kind: "task"` card data JSON enriched with spawn metadata (`project`, `title`)
     /// when tracked by this `Orchestrator`.
     pub fn to_task_card_json(&self, task: &TaskRecord) -> Value {
-        let meta = self.task_meta.lock().unwrap().get(&task.task_id).cloned();
-        build_task_card_json_inner(task, meta.as_ref())
+        let meta = self.task_meta(&task.task_id);
+        let mut card = build_task_card_json_inner(task, meta.as_ref());
+        if let Some(result) = meta.and_then(|m| m.json_result).filter(|_| task.state == TaskState::Done) {
+            if let Some(data) = card.as_object_mut() {
+                data.remove("result");
+            }
+            result.insert_into(&mut card);
+        }
+        if task.state.is_unsent() {
+            let waiting = self.waiting(&task.task_id).unwrap_or_default();
+            if !waiting.blocked_by.is_empty() {
+                card["blockedBy"] = json!(waiting.blocked_by);
+            }
+            if task.state == TaskState::Queued {
+                // The child thread does not exist before the task is sent.
+                if let Some(data) = card.as_object_mut() {
+                    data.remove("childThread");
+                }
+                let (position, limit) = waiting.queue.unwrap_or((1, 1));
+                card["queue"] = json!({ "reason": "fan_out", "position": position, "limit": limit });
+            }
+        }
+        card
     }
 
     /// Routes a peer message between two sibling subtasks — seamlessly supporting BOTH same-machine
@@ -2500,6 +2689,9 @@ impl Orchestrator {
             to_machine: to_rec.target_machine.clone(),
             text: text.to_owned(),
             sent_at: now,
+            from_attempt: Some(from_rec.attempt_id.clone()),
+            to_attempt: Some(to_rec.attempt_id.clone()),
+            ..Default::default()
         };
 
         // Case 1: Local sibling on this machine -> always-sendable direct queue!
@@ -3568,6 +3760,7 @@ mod tests {
                 to_machine: mac.device.clone(),
                 text: format!("update #{idx}"),
                 sent_at: 1_000 + idx,
+                ..Default::default()
             };
             orch.record_inbound_peer_message(msg.clone());
             // Re-recording the exact same message_id must deduplicate cleanly.

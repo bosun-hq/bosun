@@ -71,7 +71,8 @@ export class Machine {
   events(): CodexEvent[] {
     const path = join(this.control, "turns.jsonl");
     if (!existsSync(path)) return [];
-    return readFileSync(path, "utf8").trim().split("\n").map(line => JSON.parse(line));
+    // The last piece is empty, or a line still being written.
+    return readFileSync(path, "utf8").split("\n").slice(0, -1).map(line => JSON.parse(line));
   }
   prompts() { return this.events().filter(e => e.event === "turn").map(e => e.prompt!); }
   decisions() { return this.events().filter(e => e.event === "decision").map(e => e.decision!); }
@@ -103,6 +104,20 @@ export class Machine {
   waitFor(thread: string, pred: (body: RecordBody) => boolean, what: string, ms = 15_000) {
     return this.client.waitFor(thread, pred, what, ms);
   }
+  /** The card another machine's task waits on, from this machine's incoming tasks. */
+  async incoming(attempt: string): Promise<RecordBody> {
+    const find = () => [...this.client.keyrings.keys()].map(thread => {
+      this.client.sub(thread);
+      return this.client.latest(thread, r => r.kind === "task_request" && r.data.attempt === attempt);
+    }).find(card => card);
+    const until = performance.now() + 15_000;
+    while (performance.now() < until) {
+      const card = find();
+      if (card) return card;
+      await Bun.sleep(100);
+    }
+    throw new Error("no incoming task card");
+  }
   /** Approve a waiting card, or refuse it. */
   async decide(thread: string, card: RecordBody, decision = "approve_once") {
     return this.client.call({ op: "approve", thread, request: card.data.request, bind: card.data.bind, decision, scope: "once" }, { resultTimeoutMs: 15_000 });
@@ -124,6 +139,8 @@ export async function twoMachines(config: { source?: Record<string, unknown>; ta
       if (process.env.KEEP_LOGS) for (const machine of [source, target]) {
         writeFileSync(join(process.env.KEEP_LOGS, machine.name + ".log"), existsSync(join(machine.dir, "daemon.log")) ? machine.log() : "");
         writeFileSync(join(process.env.KEEP_LOGS, machine.name + ".jsonl"), machine.events().map(e => JSON.stringify(e)).join("\n"));
+        writeFileSync(join(process.env.KEEP_LOGS, machine.name + ".records"), [...machine.client.records.values()]
+          .flatMap(list => list.map(r => JSON.stringify(r.body))).join("\n"));
       }
       await fx.cleanup();
     },

@@ -1221,6 +1221,16 @@ impl QueueStore {
         Ok(item)
     }
 
+    /// Takes one queued item for delivery. False when it is held or no longer waiting.
+    pub(crate) fn claim(&self, thread_id: &str, item_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET status = 'delivering', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3 AND status = 'queued' AND held = 0",
+            params![now_ms(), item_id, thread_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn mark_delivered(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
