@@ -35,13 +35,19 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     expect(source.liveAgents()).toEqual([]);
     expect(took).toBeLessThan(3000);
 
-    // The same work is asked again, and an answer given now is the one the agent gets.
+    // Nothing runs a second time by itself. The user sees why it stopped, and the conversation goes on when they write.
     source.release("go");
+    const asked = source.prompts().length;
     source.start();
-    const again = await source.waitFor(asking, r => waiting(r) && r.item !== before.item, "approval after the restart");
+    for (const thread of [busy, asking]) await source.waitFor(thread, r => r.data.code === "server_restarted", "notice");
+    await Bun.sleep(1000);
+    expect(source.prompts().length).toBe(asked);
+    await source.send(busy, "go on");
+    await source.waitFor(busy, r => r.kind === "assistant_message" && r.data.text === "ok: go on", "a new message");
+    await source.send(asking, "Continue where you left off.");
+    const again = await source.waitFor(asking, r => waiting(r) && r.item !== before.item, "a new approval");
     expect(await source.decide(asking, again)).toMatchObject({ outcome: "accepted" });
     await source.waitFor(asking, r => r.kind === "assistant_message" && r.data.text === "decided accept", "answer reaches Codex");
-    await source.waitFor(busy, r => r.kind === "assistant_message" && r.data.text === "finished", "the running turn is taken up again");
     expect(source.decisions()).toEqual(["accept"]);
     const opened = source.events().filter(e => e.event.startsWith("thread/"));
     expect(opened.map(e => e.event).sort()).toEqual(["thread/resume", "thread/resume", "thread/start", "thread/start"]);
@@ -130,7 +136,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(stopped.outcome).toBe("accepted");
       await settled(parent, after, "blocked_failed");
       expect(source.prompts().some(p => p.startsWith("after broken"))).toBe(false);
-      await until(() => results(source).length >= 3, 10_000, "results");
+      await until(() => results(source).some(r => r.includes(broken)), 10_000, "results");
       expect(results(source).filter(r => r.includes(broken))).toEqual([`[result of ${broken}] (failed)\ncancelled`]);
     }, 60_000);
 
@@ -384,6 +390,18 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     };
     const job = (text: string, extra: Record<string, unknown> = {}) => ({ target: machine, project, runtime: "codex", text, ...extra });
 
+    test("the target shows all of a long task before its user decides", async () => {
+      await start({});
+      const text = "很长的任务，".repeat(100) + "最后一步";
+      await source.send(parent, run({ call: "spawn_task", args: job(text) }, { say: "spawned" }));
+      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
+      await source.decide(parent, ask);
+      const { attempt } = await spawned(source);
+      const { data } = await target.incoming(attempt);
+      expect(data.text).toBe(text);
+      expect(text.startsWith(data.textPreview as string) && data.textPreview !== text).toBe(true);
+    }, 60_000);
+
     test("both users are asked, and the child runs on the other machine", async () => {
       await start({});
       await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
@@ -438,7 +456,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       ));
       await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "sent", "answer", 30_000);
       expect(answers(source, "send_to_task").map(r => r.outcome)).toEqual(["queued", "applied"]);
-      expect(target.events().filter(e => e.event === "steer").map(e => e.text)).toEqual(["now"]);
+      const steers = target.events().filter(e => e.event === "steer");
+      expect(steers.map(e => [e.text, e.from])).toEqual([["now", `parent agent in ${parent}`]]);
       expect(target.prompts()).toEqual([run({ steer: true }, { say: "steered with ${steer}" }), run({ hold: "never" })]);
       const { task } = answers(source, "spawn_task")[0];
       await settled(parent, task, "cancelled");

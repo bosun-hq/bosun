@@ -1,0 +1,312 @@
+//! Bosun's answer to a tool call before Claude Code applies its own rules, matching
+//! `guardNativePermission`, `toolDecision` and `fileOptions` in `apps/bosund/src/adapters/claude/`.
+
+use serde_json::{json, Value};
+use std::collections::HashSet;
+use std::path::{Component, Path};
+
+use super::*;
+
+/// Calls for which Claude Code's own plan mode wants a person's answer, whatever Bosun's mode allows.
+pub(super) type PlanChecks = Arc<StdMutex<HashSet<String>>>;
+
+/// Tools that only manage the session itself. What a subagent does is checked call by call.
+fn manages_session(tool: &str) -> bool {
+    matches!(
+        tool,
+        "TodoWrite" | "Task" | "Agent" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" | "TaskOutput"
+            | "TaskStop" | "BashOutput" | "KillBash" | "KillShell" | "ListAgents" | "ToolSearch" | "EnterPlanMode"
+    )
+}
+
+pub(super) fn decide(
+    ctx: &RuntimeInteractionCtx,
+    thread: &str,
+    runtime_gen: &str,
+    tool: &str,
+    input: &Value,
+    action: &ApprovalPolicyAction,
+) -> RuleEffect {
+    if tool == "Bash" && !matches!(input["dangerouslyDisableSandbox"], Value::Null | Value::Bool(false)) {
+        return RuleEffect::Deny;
+    }
+    let mode = strictest_mode(ctx.permissions.thread_mode(thread).unwrap_or(ctx.mode), ctx.permissions.mode_cap());
+    let scope = PolicyEvalContext {
+        project: ctx.project_id.clone(),
+        thread: Some(thread.to_owned()),
+        runtime_gen: Some(runtime_gen.to_owned()),
+    };
+    if mode == PermissionMode::FullAccess {
+        return match ctx.permissions.evaluate(mode, action, &scope) {
+            // As with Codex, only a rule of the person's own still asks here.
+            RuleEffect::Ask if !ctx.permissions.has_ask_rule(action, &scope) => RuleEffect::Allow,
+            effect => effect,
+        };
+    }
+    if manages_session(tool) {
+        return match ctx.permissions.evaluate(PermissionMode::ApprovalRequired, action, &scope) {
+            RuleEffect::Deny => RuleEffect::Deny,
+            _ => RuleEffect::Allow,
+        };
+    }
+    ctx.permissions.evaluate(mode, action, &scope)
+}
+
+/// Answers a `PreToolUse` hook. It runs for every call, also those Claude Code would allow itself.
+pub(super) fn pre_tool_use(
+    ctx: &RuntimeInteractionCtx,
+    thread: &str,
+    cwd: &Path,
+    runtime_gen: &str,
+    has_task_mcp: bool,
+    plan_checks: &PlanChecks,
+    hook: &Value,
+) -> Value {
+    let tool = hook["tool_name"].as_str().unwrap_or("");
+    let input = &hook["tool_input"];
+    let answer = |decision: &str, reason: Option<&str>| {
+        let mut output = json!({ "hookEventName": "PreToolUse", "permissionDecision": decision });
+        if let Some(reason) = reason {
+            output["permissionDecisionReason"] = json!(reason);
+        }
+        json!({ "hookSpecificOutput": output })
+    };
+    if hook["hook_event_name"] != "PreToolUse" {
+        return json!({});
+    }
+    let (server, name) = split_claude_tool_name(tool);
+    if has_task_mcp && server == crate::task_mcp::TASK_MCP_NAME && crate::task_mcp::is_bosun_task_tool(name) {
+        if hook["agent_id"].as_str().is_some_and(|id| !id.is_empty()) {
+            return answer("deny", Some("Bosun tools belong to this session."));
+        }
+        return answer("allow", None);
+    }
+    if matches!(classify_claude_tool(tool), "question" | "plan_review") {
+        return answer("ask", None);
+    }
+    let planning = hook["permission_mode"] == "plan";
+    if planning && writes_plan_file(tool, input) {
+        return json!({}); // Claude Code allows only the plan of this session.
+    }
+    let root = ctx.project_root.as_deref().unwrap_or(cwd);
+    let (action, ..) = build_claude_policy_and_binding(tool, input, cwd, root, ctx.project_id.as_deref());
+    let effect = decide(ctx, thread, runtime_gen, tool, input, &action);
+    if planning && effect != RuleEffect::Deny && action.kind != Some(ActionKind::Read) && !manages_session(tool) {
+        if let Some(id) = hook["tool_use_id"].as_str() {
+            plan_checks.lock().unwrap_or_else(|e| e.into_inner()).insert(id.to_owned());
+        }
+        if effect == RuleEffect::Allow {
+            return json!({});
+        }
+    }
+    match effect {
+        RuleEffect::Allow => answer("allow", None),
+        RuleEffect::Ask => answer("ask", None),
+        RuleEffect::Deny => answer("deny", Some("Bosun policy denies this action.")),
+    }
+}
+
+fn writes_plan_file(tool: &str, input: &Value) -> bool {
+    let plans = claude_config_dir().join("plans");
+    classify_claude_tool(tool) == "file_change"
+        && file_tool_path(input).map(Path::new).is_some_and(|path| {
+            path.parent() == Some(plans.as_path()) && path.extension().is_some_and(|e| e == "md")
+        })
+}
+
+/// The fields of a file call that change what it does, besides the path and the text in the diff.
+/// `Err` says why the call can't be shown exactly; such a call is declined.
+pub(super) fn file_options(tool: &str, input: &Value) -> Result<Value, String> {
+    let fail = |problem: String| Err(format!("{tool}: {problem}"));
+    let only = |value: &Value, allowed: &[&str], place: &str| -> Result<(), String> {
+        let extra: Vec<String> = value.as_object().into_iter().flatten()
+            .filter(|(k, _)| !allowed.contains(&k.as_str())).map(|(k, _)| format!("{k:?}")).collect();
+        if extra.is_empty() { Ok(()) } else { Err(format!("unsupported field {} in {place}", extra.join(", "))) }
+    };
+    let string = |value: &Value, field: &str| {
+        if value.is_string() { Ok(()) } else { Err(format!("{field} must be a string")) }
+    };
+    let flag = |value: &Value, field: &str| match value {
+        Value::Null | Value::Bool(_) => Ok(()),
+        _ => Err(format!("{field} must be a boolean")),
+    };
+    let one_of = |field: &str, values: &[&str]| match &input[field] {
+        Value::Null => Ok(()),
+        Value::String(s) if values.contains(&s.as_str()) => Ok(()),
+        _ => Err(format!("{field} must be one of {}", values.join(", "))),
+    };
+    let field = if tool == "NotebookEdit" { "notebook_path" } else { "file_path" };
+    let check = || -> Result<Value, String> {
+        native_path(&input[field], field)?;
+        match tool {
+            "Edit" => {
+                only(input, &["file_path", "old_string", "new_string", "replace_all"], tool)?;
+                string(&input["old_string"], "old_string")?;
+                string(&input["new_string"], "new_string")?;
+                flag(&input["replace_all"], "replace_all")?;
+                Ok(json!({ "replace_all": input["replace_all"] }))
+            }
+            "MultiEdit" => {
+                only(input, &["file_path", "edits"], tool)?;
+                let edits = input["edits"].as_array().filter(|e| !e.is_empty())
+                    .ok_or("edits must be a non-empty array")?;
+                for (i, edit) in edits.iter().enumerate() {
+                    let place = format!("edits[{i}]");
+                    if !edit.is_object() {
+                        return Err(format!("{place} must be an object"));
+                    }
+                    only(edit, &["old_string", "new_string", "replace_all"], &place)?;
+                    string(&edit["old_string"], &format!("{place}.old_string"))?;
+                    string(&edit["new_string"], &format!("{place}.new_string"))?;
+                    flag(&edit["replace_all"], &format!("{place}.replace_all"))?;
+                }
+                Ok(json!({ "edits": edits.iter().map(|e| json!({ "replace_all": e["replace_all"] })).collect::<Vec<_>>() }))
+            }
+            "Write" => {
+                only(input, &["file_path", "content"], tool)?;
+                string(&input["content"], "content")?;
+                Ok(json!({}))
+            }
+            _ => {
+                only(input, &["notebook_path", "new_source", "cell_id", "cell_type", "edit_mode"], tool)?;
+                string(&input["new_source"], "new_source")?;
+                if !matches!(input["cell_id"], Value::Null | Value::String(_)) {
+                    return Err("cell_id must be a string".to_owned());
+                }
+                one_of("cell_type", &["code", "markdown"])?;
+                one_of("edit_mode", &["replace", "insert", "delete"])?;
+                Ok(json!({ "cell_id": input["cell_id"], "cell_type": input["cell_type"], "edit_mode": input["edit_mode"] }))
+            }
+        }
+    };
+    check().or_else(fail)
+}
+
+/// The path is bound as it is, so it must read the same to a person and to the file system.
+fn native_path(value: &Value, field: &str) -> Result<(), String> {
+    let Some(path) = value.as_str().filter(|p| p.starts_with('/')) else {
+        return Err(format!("{field} must be an absolute path"));
+    };
+    if path.contains('\0') {
+        return Err(format!("{field} must not contain NUL"));
+    }
+    let dots = Path::new(path).components().any(|c| c == Component::ParentDir)
+        || path.split('/').any(|part| part == ".");
+    if dots || path.contains("//") || (path.len() > 1 && path.ends_with('/')) {
+        return Err(format!("{field} must be normalized (no \".\", \"..\", \"//\" or trailing \"/\")"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::approvals::{InteractionBroker, PermissionPolicyStore};
+
+    struct Setup {
+        dir: tempfile::TempDir,
+        ctx: RuntimeInteractionCtx,
+        checks: PlanChecks,
+    }
+
+    fn setup(mode: PermissionMode) -> Setup {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let permissions = Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
+        let ctx = RuntimeInteractionCtx {
+            broker: Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions)))),
+            permissions,
+            project_id: None,
+            project_root: Some(dir.path().canonicalize().unwrap()),
+            mode,
+        };
+        Setup { dir, ctx, checks: PlanChecks::default() }
+    }
+
+    impl Setup {
+        fn hook(&self, tool: &str, input: Value, extra: Value) -> String {
+            let mut hook = json!({ "hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": input,
+                "tool_use_id": "tu", "permission_mode": "default" });
+            hook.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let answer = pre_tool_use(&self.ctx, "thr", self.dir.path(), "gen", true, &self.checks, &hook);
+            answer["hookSpecificOutput"]["permissionDecision"].as_str().unwrap_or("none").to_owned()
+        }
+    }
+
+    #[test]
+    fn every_mode_decides_calls_claude_would_allow_itself() {
+        for (mode, read, edit, bash, web, outside) in [
+            (PermissionMode::ReadOnly, "allow", "deny", "deny", "deny", "deny"),
+            (PermissionMode::ApprovalRequired, "allow", "ask", "ask", "ask", "ask"),
+            (PermissionMode::AutoEdit, "allow", "allow", "ask", "ask", "ask"),
+            (PermissionMode::FullAccess, "allow", "allow", "allow", "allow", "allow"),
+        ] {
+            let s = setup(mode);
+            let file = s.dir.path().canonicalize().unwrap().join("a.txt");
+            let no = json!({});
+            assert_eq!(s.hook("Read", json!({ "file_path": file }), no.clone()), read, "{mode:?}");
+            assert_eq!(s.hook("Edit", json!({ "file_path": file, "old_string": "x", "new_string": "y" }), no.clone()), edit, "{mode:?}");
+            assert_eq!(s.hook("Bash", json!({ "command": "make" }), no.clone()), bash, "{mode:?}");
+            assert_eq!(s.hook("WebFetch", json!({ "url": "https://x" }), no.clone()), web, "{mode:?}");
+            assert_eq!(s.hook("Write", json!({ "file_path": "/etc/x", "content": "" }), no.clone()), outside, "{mode:?}");
+            assert_eq!(s.hook("TodoWrite", json!({ "todos": [] }), no.clone()), "allow", "{mode:?}");
+            assert_eq!(s.hook("Bash", json!({ "command": "make", "dangerouslyDisableSandbox": true }), no.clone()), "deny");
+            assert_eq!(s.hook("mcp__bosun__list_targets", no.clone(), no.clone()), "allow");
+            assert_eq!(s.hook("mcp__bosun__list_targets", no.clone(), json!({ "agent_id": "a" })), "deny");
+            assert_eq!(s.hook("Grep", json!({ "pattern": "k" }), no.clone()), match mode {
+                PermissionMode::ReadOnly => "deny",
+                PermissionMode::FullAccess => "allow",
+                _ => "ask",
+            });
+        }
+    }
+
+    #[test]
+    fn full_access_still_honours_the_persons_rules() {
+        let s = setup(PermissionMode::FullAccess);
+        for (word, effect) in [("rm", RuleEffect::Deny), ("git", RuleEffect::Ask)] {
+            let rule = crate::approvals::RuleInput {
+                target: crate::approvals::RuleTarget::Machine,
+                effect,
+                tool: "Bash".to_owned(),
+                pattern: crate::approvals::RulePattern::ArgvPrefix { argv: vec![word.to_owned()] },
+            };
+            s.ctx.permissions.upsert_rule(rule, None, None, "dev", word, 1).unwrap();
+        }
+        for (command, expected) in [("rm x", "deny"), ("git push", "ask"), ("make", "allow")] {
+            assert_eq!(s.hook("Bash", json!({ "command": command }), json!({})), expected, "{command}");
+        }
+    }
+
+    #[test]
+    fn plan_mode_leaves_edits_to_a_person_even_when_bosun_would_allow_them() {
+        let s = setup(PermissionMode::AutoEdit);
+        let file = s.dir.path().canonicalize().unwrap().join("a.txt");
+        let plan = json!({ "permission_mode": "plan" });
+        assert_eq!(s.hook("Write", json!({ "file_path": file, "content": "" }), plan.clone()), "none");
+        assert!(s.checks.lock().unwrap().remove("tu"));
+        let own = user_home().join(".claude/plans/some-plan.md");
+        if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+            assert_eq!(s.hook("Write", json!({ "file_path": own, "content": "" }), plan), "none");
+            assert_eq!(s.hook("Write", json!({ "file_path": own, "content": "" }), json!({})), "ask");
+        }
+        assert!(s.checks.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_file_call_bosun_cannot_show_exactly_is_refused() {
+        let ok = |tool, input: Value| file_options(tool, &input);
+        assert_eq!(ok("Edit", json!({ "file_path": "/a", "old_string": "", "new_string": "" })), Ok(json!({ "replace_all": null })));
+        assert_eq!(ok("MultiEdit", json!({ "file_path": "/a", "edits": [{ "old_string": "a", "new_string": "b", "replace_all": true }] })),
+            Ok(json!({ "edits": [{ "replace_all": true }] })));
+        for (tool, input) in [
+            ("Edit", json!({ "file_path": "/a", "old_string": "", "new_string": "", "chmod": 1 })),
+            ("Edit", json!({ "file_path": "/a/../b", "old_string": "", "new_string": "" })),
+            ("Write", json!({ "file_path": "a", "content": "" })),
+            ("MultiEdit", json!({ "file_path": "/a", "edits": [] })),
+            ("NotebookEdit", json!({ "notebook_path": "/a", "new_source": "", "edit_mode": "wipe" })),
+        ] {
+            assert!(ok(tool, input.clone()).is_err(), "{tool} {input}");
+        }
+    }
+}

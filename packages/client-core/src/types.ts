@@ -193,8 +193,10 @@ export interface WaitingMessage {
   text: string;
   files: number;
   sentAt: number;
-  /** The machine refused it, or it waited too long. */
+  /** The machine refused it, or it waited too long. It certainly did not arrive. */
   failed?: boolean;
+  /** Nobody can tell whether it arrived. It never counts as failed, and is only sent again by the person. */
+  unknown?: boolean;
 }
 
 export interface AttachmentMeta {
@@ -238,6 +240,8 @@ export interface UserItem {
   steer?: boolean;
   attachments?: AttachmentMeta[];
   from?: string;
+  /** Set when the message is the outcome of a subtask, not something the user wrote. */
+  subtaskResult?: { taskId: string; failed: boolean };
 }
 
 export interface AssistantItem {
@@ -281,7 +285,7 @@ export interface ToolRunItem {
   ts: number;
 }
 
-export type ApprovalType = "command" | "file_change" | "network" | "tool";
+export type ApprovalType = "command" | "file_change" | "network" | "tool" | "permissions";
 export type ApprovalState = "pending" | "approved" | "declined" | "cancelled";
 export type ApprovalDecision = "approve_once" | "approve_session" | "decline";
 
@@ -331,6 +335,8 @@ export interface ApprovalItem {
   scopeSummary?: ApprovalScopeSummary;
   diffs?: UnifiedFileDiff[];
   hosts?: string[];
+  /** What approving gives besides `command` and `diffs`, one line for each. */
+  grants?: string[];
   tool?: {
     server: string;
     name: string;
@@ -367,6 +373,8 @@ export interface QuestionItem {
   runtime: RuntimeLabel;
   questions: QuestionPrompt[];
   state: "waiting" | "answered" | "skipped";
+  /** The agent does not wait for it. The user's next message is the answer. */
+  followUp?: true;
   answer?: QuestionAnswer;
   resolution?: string;
   ts: number;
@@ -697,6 +705,8 @@ export interface CreateThreadInput {
   id?: { thread: ThreadId; nonce: string };
   /** The thread on another machine that this one carries on. `package` comes from that machine, unchanged. */
   continues?: { thread: ThreadId; history: string; package?: unknown };
+  /** The machine creates nothing after this time. It goes with `continues`. */
+  expiresAt?: number;
   /** The project context for a main chat that starts with one. */
   context?: ProjectContext;
 }
@@ -771,6 +781,7 @@ export interface BosunDataSource {
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
 
+  /** Throws `ThreadCreatedError` when the thread was created and only its first message failed. */
   createThread(input: CreateThreadInput): Promise<ThreadId>;
   /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;

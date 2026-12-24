@@ -171,6 +171,54 @@ describe("a Thread started outside a project's page", () => {
     expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent(other.name);
     expect(screen.queryByTestId("new-thread-machine-note")).not.toBeInTheDocument();
   });
+
+  it("takes the project on screen with the shortcut too, also after another one was chosen", () => {
+    render(<App initialSource={demo} />);
+    click(`project-row:${BOSUN}`);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    click("thread-row:thr_kv_cache");
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent("inference-engine");
+  });
+
+  it("does not send a draft to another repository when the machine goes away", async () => {
+    // Without a project on screen, the machine is only a guess.
+    demo.threads = () => [];
+    render(<App initialSource={demo} />);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    const machine = screen.getByTestId("new-thread-machine-btn").textContent;
+    const project = screen.getByTestId("new-thread-project-btn").textContent;
+    const { id, name, projects } = demo.machines().find(m => machine!.includes(m.name))!;
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "改一下登录" } });
+    changeMachine(id, { online: false });
+    expect(screen.getByTestId("new-thread-machine-btn")).toHaveTextContent(name);
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent(project!);
+    expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent(`${name} 离线，上线后才能开始`);
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+
+    changeMachine(id, { online: true, projects: projects.slice(1).concat({ ...projects[0]!, id: "prj_new", name: "别的仓库" }) });
+    expect(screen.getByTestId("new-thread-project-btn")).toHaveTextContent(project!);
+    expect(screen.getByTestId("new-thread-machine-note")).toHaveTextContent(`${name} 上已经没有 ${project}`);
+    expect(screen.getByRole("button", { name: "发送" })).toBeDisabled();
+  });
+
+  it("opens the thread that exists although its first message failed, with the text in its composer", async () => {
+    render(<App initialSource={demo} />);
+    click(`project-row:${BOSUN}`);
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    let created = "";
+    vi.spyOn(demo, "createThread").mockImplementationOnce(async input => {
+      created = await DemoDataSource.prototype.createThread.call(demo, { ...input, text: "", attachments: [] });
+      throw Object.assign(new Error("线程已经建好，但消息没有发出去。"), { threadId: created });
+    });
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "改一下登录" } });
+    fireEvent.click(screen.getByRole("button", { name: "发送" }));
+    await waitFor(() => expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", created));
+    expect(screen.getByTestId("composer-input")).toHaveValue("改一下登录");
+    expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("线程已经建好，但消息没有发出去。");
+    fireEvent.keyDown(window, { key: "n", metaKey: true });
+    expect(screen.getByTestId("composer-input")).toHaveValue("");
+  });
 });
 
 describe("a machine that is offline", () => {

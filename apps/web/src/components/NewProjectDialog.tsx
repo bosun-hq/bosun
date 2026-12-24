@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { unsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChevronDown, FileText, Folder, Plus, X } from "lucide-react";
 import {
   buildModelChoice,
@@ -119,6 +120,8 @@ export function NewProjectDialog({
       if (message || files.length > 0) await source.sendMessage(createdId.current, message, files);
       onCreated(createdId.current);
     } catch (err) {
+      // The chat may be there already. The next try must not make a second one.
+      createdId.current ??= unsentStart(err, "")?.threadId ?? null;
       setError(err instanceof Error ? err.message : "新建项目失败，请重试。");
       setBusy(false);
     }

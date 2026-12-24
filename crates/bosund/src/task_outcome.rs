@@ -15,6 +15,7 @@ use crate::protocol::{QueueStatus, RecordBody, TaskState};
 use crate::task_schema::{result_depth_ok, ResultSchema};
 use crate::task_store;
 use crate::task_watch;
+use crate::thread_ops::{FailureClass, RunFailure};
 
 /// Longest result that travels inside a task's own records and messages.
 pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024;
@@ -118,7 +119,7 @@ pub(crate) fn submit(shared: &EngineShared, attempt: &str, request: &str, value:
 pub(crate) enum TurnEnd<'a> {
     Completed(&'a str),
     Interrupted,
-    Failed(&'a str),
+    Failed(&'a RunFailure),
 }
 
 pub(crate) fn cut_utf8(text: &str, max: usize) -> &str {
@@ -189,9 +190,9 @@ fn with_edits(text: &str, records: &[Value]) -> String {
 fn file_changes(shared: &EngineShared, thread: &str) -> Vec<Value> {
     let epoch = shared.events.head(thread).ok().flatten().map_or(0, |head| head.epoch);
     let mut items: BTreeMap<String, Value> = BTreeMap::new();
-    for page in shared.events.record_pages(thread, epoch).map_while(Result::ok) {
+    for page in shared.events.record_pages(thread).map_while(Result::ok) {
         for record in page {
-            if !record.payload_json.contains("\"file_change\"") {
+            if record.epoch != epoch || !record.payload_json.contains("\"file_change\"") {
                 continue;
             }
             if let Ok(body) = serde_json::from_str::<RecordBody>(&record.payload_json) {
@@ -241,17 +242,21 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         }
         return;
     }
-    let (phase, state, reason, text, json) = match end {
+    let (phase, state, failure, text, json) = match end {
         TurnEnd::Completed(text) => match contract(shared, &task.attempt_id) {
             None => (TaskPhase::Done, "done", None, with_edits(text, &file_changes(shared, thread)), None),
             Some(contract) => match structured_result(shared, &task, run, contract) {
                 Ok(json) => (TaskPhase::Done, "done", None, json.text(thread), Some(json)),
-                Err(message) => (TaskPhase::Failed, "failed", Some("validation_error"), message.to_owned(), None),
+                Err(message) => {
+                    let failure = RunFailure::generic(FailureClass::ValidationError, false, message);
+                    (TaskPhase::Failed, "failed", Some(failure), message.to_owned(), None)
+                }
             },
         },
         TurnEnd::Interrupted => (TaskPhase::Cancelled, "cancelled", None, "cancelled".to_owned(), None),
-        TurnEnd::Failed(message) => {
-            (TaskPhase::Failed, "failed", Some("provider_error"), cut_utf8(message, MAX_RESULT_BYTES).to_owned(), None)
+        TurnEnd::Failed(failure) => {
+            let text = cut_utf8(&failure.message, MAX_RESULT_BYTES).to_owned();
+            (TaskPhase::Failed, "failed", Some(RunFailure { message: text.clone(), ..failure.clone() }), text, None)
         }
     };
     if let Some(ref json) = json {
@@ -272,11 +277,9 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
         "attempt": updated.attempt_id,
         "state": state,
     });
-    match (json, reason) {
+    match (json, failure) {
         (Some(json), _) => json.insert_into(&mut ack),
-        (None, Some(class)) => {
-            ack["failure"] = json!({ "class": class, "retryable": class == "provider_error", "message": text });
-        }
+        (None, Some(failure)) => ack["failure"] = json!(failure),
         (None, None) if state == "done" => ack["result"] = json!(text),
         _ => {}
     }

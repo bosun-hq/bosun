@@ -46,7 +46,19 @@ if (import.meta.main) {
     return { value: reply.result?.isError ? { error: value } : value, content: reply.result?.content ?? [] };
   };
 
-  async function turn(prompt: string, id: string) {
+  /** Splits the line that tells a subtask who wrote its message from the message. */
+  const signed = (text: string): [string | undefined, string] => {
+    const from = /^\[from the ([^\n]+)\]\n/.exec(text);
+    return from ? [from[1], text.slice(from[0].length)] : [undefined, text];
+  };
+
+  async function turn(input: string, id: string) {
+    const [from, prompt] = signed(input);
+    // Like a real model, it goes on with the work that the conversation asked for last.
+    const memory = join(control, `${thread}.txt`);
+    const goesOn = prompt.startsWith("Continue where you left off.") && existsSync(memory);
+    const work = goesOn ? readFileSync(memory, "utf8") : prompt;
+    writeFileSync(memory, work);
     const live = active!;
     const vars: Record<string, unknown> = {};
     const fill = (value: unknown): unknown => {
@@ -71,8 +83,8 @@ if (import.meta.main) {
       send({ method: "item/started", params: { threadId: thread, turnId: id, item: { ...item, text: "" } } });
       send({ method: "item/completed", params: { threadId: thread, turnId: id, item } });
     };
-    log({ event: "turn", thread, prompt });
-    const script = prompt.split("\n").find(line => line.startsWith("RUN "));
+    log({ event: "turn", thread, prompt, from });
+    const script = work.split("\n").find(line => line.startsWith("RUN "));
     let steps: Step[] = [{ say: "ok: " + prompt }];
     if (script) steps = JSON.parse(script.slice(4));
     for (const step of steps) {
@@ -151,8 +163,8 @@ if (import.meta.main) {
         break;
       }
       case "turn/steer": {
-        const text = params.input[0].text;
-        log({ event: "steer", thread, text });
+        const [from, text] = signed(params.input[0].text);
+        log({ event: "steer", thread, text, from });
         active?.steers.push(text);
         reply({ turnId: active?.id });
         break;

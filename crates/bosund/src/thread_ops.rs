@@ -779,6 +779,12 @@ pub struct ParsedThreadCreate {
     pub project_chat: bool,
     /// The thread on another machine that this one takes over.
     pub continues: Option<Continues>,
+    /// When the person's device gives up on a creation with `continues`, in milliseconds.
+    pub expires_at: Option<i64>,
+    /// The main chat this Thread belongs to.
+    pub home: Option<String>,
+    /// The project's context, for when the main chat is on another machine.
+    pub context: Option<crate::project_context::ProjectContext>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -841,13 +847,26 @@ impl ParsedThreadCreate {
             Some(_) => return Err(ThreadOpError::invalid("role must be project")),
         };
 
+        let home = match map.get("home").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) => Some(read_id(map, "home")?),
+        };
+        if home.as_ref().is_some_and(|home| project_chat || *home == thread || !is_thread_id(home)) {
+            return Err(ThreadOpError::invalid("home must be the main chat of this Thread"));
+        }
+        let context = match map.get("context").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) if home.is_none() => return Err(ThreadOpError::invalid("context requires home")),
+            Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
+        };
+
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
-                "ckpt", "profile", "role", "continues",
+                "ckpt", "profile", "role", "continues", "expiresAt", "home", "context",
             ];
-            if project_chat {
+            if project_chat || home.is_some() {
                 allowed.push("title");
             }
             ensure_allowed_keys(map, &allowed)?;
@@ -922,6 +941,16 @@ impl ParsedThreadCreate {
             None => None,
             Some(value) => Some(parse_continues(value, &thread)?),
         };
+        // Creating it after the device cancelled the move would leave two threads.
+        let expires_at = match (&continues, map.get("expiresAt")) {
+            (None, None) => None,
+            (Some(_), Some(at)) => Some(
+                at.as_i64()
+                    .filter(|at| *at >= 0)
+                    .ok_or_else(|| ThreadOpError::invalid("expiresAt must be a time"))?,
+            ),
+            _ => return Err(ThreadOpError::invalid("expiresAt belongs to continues")),
+        };
 
         Ok(Self {
             thread,
@@ -937,7 +966,15 @@ impl ParsedThreadCreate {
             title,
             project_chat,
             continues,
+            expires_at,
+            home,
+            context,
         })
+    }
+
+    /// Whether the device that asked for it has given up meanwhile.
+    pub(crate) fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp_millis())
     }
 
     /// Profile enforcement matching `apps/bosund/src/bosund.ts:admitCreateProfile` (§5.3).
@@ -3627,6 +3664,20 @@ pub enum FailureClass {
     Unknown,
 }
 
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::UsageLimit => "usage_limit",
+            FailureClass::ProviderError => "provider_error",
+            FailureClass::TransportError => "transport_error",
+            FailureClass::PermissionError => "permission_error",
+            FailureClass::ValidationError => "validation_error",
+            FailureClass::RuntimeUnavailable => "runtime_unavailable",
+            FailureClass::Unknown => "unknown",
+        }
+    }
+}
+
 /// Wire `run.data.failure` (`packages/protocol/src/types.ts:Failure`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -6084,6 +6135,23 @@ mod tests {
         assert!(!scratch.project_chat);
         for refused in [json!({ "title": "Bosun" }), json!({ "role": "lead" }), json!({ "role": true })] {
             assert_eq!(create(refused).unwrap_err().code(), "invalid");
+        }
+
+        // A Thread names its main chat, and takes a copy of the context when that is elsewhere.
+        let home = SAMPLE_THREAD.replacen('a', "b", 1);
+        let context = json!({ "goal": "G", "rules": "", "decisions": [] });
+        let opened = create(json!({ "home": home, "title": "加缓存", "context": context })).unwrap();
+        assert_eq!((opened.home.as_deref(), opened.title.as_deref()), (Some(home.as_str()), Some("加缓存")));
+        assert!(opened.context.is_some());
+        for (refused, code) in [
+            (json!({ "home": SAMPLE_THREAD }), "invalid"),
+            (json!({ "home": "prj_1" }), "invalid"),
+            (json!({ "home": home, "role": "project" }), "invalid"),
+            (json!({ "context": context }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G" } }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G".repeat(70_000), "rules": "", "decisions": [] } }), "too_large"),
+        ] {
+            assert_eq!(create(refused).unwrap_err().code(), code);
         }
 
         // Scratch thread forbids workspace/base/extra keys

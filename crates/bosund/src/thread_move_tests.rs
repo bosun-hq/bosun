@@ -1,4 +1,6 @@
 use super::*;
+use crate::command_ledger::Admission;
+use crate::upgrade::DirectRouteTarget;
 use crate::config::BosunPaths;
 use crate::engine::tests::{
     auth_client, bootstrap_and_auth_client, call_client_cmd, fixture_v1_runtimes, local_task_request,
@@ -265,7 +267,192 @@ fn continues(mut body: Value, from: &str, package: &Value) -> Value {
     if !package.is_null() {
         body["continues"]["package"] = package.clone();
     }
+    body["expiresAt"] = json!(now() + 30_000);
     body
+}
+
+#[tokio::test]
+async fn a_creation_that_comes_too_late_leaves_nothing() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(Some("worktree")).await;
+    let dir = a.worktree(&old);
+    put(&dir, "file", "two\n");
+    git(&dir, &["commit", "-qam", "pushed"]);
+    git(&dir, &["push", "-q", "origin", "HEAD:refs/heads/later"]);
+    git(&a.repo(), &["fetch", "-q", "origin"]);
+    let mut b = Machine::new(Some(&a.root().join("remote.git"))).await;
+    git(&b.repo(), &["update-ref", "-d", "refs/remotes/origin/later"]);
+    git(&b.repo(), &["remote", "remove", "origin"]);
+    git(&b.repo(), &["gc", "-q", "--prune=now"]);
+    git(&b.repo(), &["remote", "add", "origin", a.root().join("remote.git").to_str().unwrap()]);
+    // The person's own SSH command is used, and here it is slow.
+    let used = b.root().join("ssh-used");
+    git(&b.repo(), &["remote", "add", "slow", "git@example.com:team/app.git"]);
+    let slow = format!("sleep 4; echo used > '{}'; false", used.display());
+    git(&b.repo(), &["config", "core.sshCommand", &slow]);
+
+    let new = b.id();
+    let result = a.step(&old, "prepare", &new.thread).await;
+    a.give_blobs(&b);
+    let create = continues(b.create_body(&new, Some("worktree")), &old, &result["package"]);
+    for expires_at in [Value::Null, json!("soon"), json!(-1)] {
+        let mut body = create.clone();
+        body["expiresAt"] = expires_at;
+        b.refused(body, "invalid", None).await;
+    }
+    let mut body = b.create_body(&new, Some("worktree"));
+    body["expiresAt"] = json!(now() + 30_000);
+    b.refused(body, "invalid", None).await;
+    let mut body = create.clone();
+    body["expiresAt"] = json!(now() - 1);
+    b.refused(body, "expired", None).await;
+    assert!(!used.exists());
+
+    // It expires while the workspace is restored.
+    let mut body = create.clone();
+    body["expiresAt"] = json!(now() + 3_000);
+    b.refused(body, "expired", None).await;
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() {
+        assert!(used.exists());
+    }
+    assert!(!b.worktree(&new.thread).exists() && b.leftovers().is_empty());
+    assert_eq!(git(&b.repo(), &["branch", "--list", "bosun/*"]), "");
+    assert!(b.shared().events.get_thread(&new.thread).unwrap().is_none());
+
+    b.ok(create.clone()).await;
+    // A repeated creation that worked is answered as before, however late.
+    let mut body = create;
+    body["expiresAt"] = json!(now() - 1);
+    b.ok(body).await;
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_creation_never_touches_what_was_there() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(Some("worktree")).await;
+    let new = a.id();
+    let result = a.step(&old, "prepare", &new.thread).await;
+    let create = continues(a.create_body(&new, Some("worktree")), &old, &result["package"]);
+    let there = a.worktree(&new.thread);
+    fs::create_dir_all(&there).unwrap();
+    put(&there, "mine", "work\n");
+    a.refused(create.clone(), "exists", None).await;
+    assert_eq!(text(&there, "mine"), "work\n");
+    fs::remove_dir_all(&there).unwrap();
+    let branch = format!("bosun/{}", new.thread);
+    git(&a.repo(), &["branch", &branch]);
+    a.refused(create.clone(), "conflict", None).await;
+    assert!(!git(&a.repo(), &["branch", "--list", &branch]).is_empty());
+    git(&a.repo(), &["branch", "-D", &branch]);
+    a.ok(create.clone()).await;
+
+    // The thread exists, but could not be loaded.
+    put(&there, "mine", "work\n");
+    let state = a.shared().threads.lock().unwrap().remove(&new.thread).unwrap();
+    a.refused(create, "unavailable", None).await;
+    assert_eq!(text(&there, "mine"), "work\n");
+    a.shared().threads.lock().unwrap().insert(new.thread, state);
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_commit_that_could_not_be_recorded_counts_later() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let (first, second) = (a.id().thread, a.id().thread);
+    let shared = a.shared();
+    let commit = step(&old, "commit", &first);
+    let state = shared.threads.lock().unwrap().remove(&old).unwrap();
+    a.refused(commit.clone(), "unavailable", None).await;
+    assert!(commit_unrecorded(&shared, &commit));
+    shared.threads.lock().unwrap().insert(old.clone(), state);
+    assert!(!may_run(&shared, &old));
+    let send = json!({ "op": "send", "thread": old, "text": "late", "delivery": "queue" });
+    a.refused(send, "closed", Some(&first)).await;
+    a.refused(step(&old, "cancel", &first), "closed", Some(&first)).await;
+    // The next one records what the first one chose.
+    assert_eq!(a.step(&old, "commit", &second).await["to"], json!(first));
+    assert!(!commit_unrecorded(&shared, &commit));
+    assert_eq!(a.state(&old), Some(MoveState::Moved));
+    let unknown = step(&second, "commit", &first);
+    a.refused(unknown.clone(), "not_found", None).await;
+    assert!(!commit_unrecorded(&shared, &unknown));
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_result_that_moves_along_stays_the_agents() {
+    let mut a = Machine::new(None).await;
+    let mut b = Machine::new(Some(&a.root().join("remote.git"))).await;
+    let old = a.thread(Some("worktree")).await;
+    a.send(&old, HANG_UNTIL_SHUTDOWN).await;
+    until("the run", || a.prompts(&old).len() == 1).await;
+    let item = "itm_task_result_tsk_1.a1";
+    let payload = json!({ "text": "The subtask is done", "item": item, "origin": "agent", "from": "thr_child",
+        "taskResultTask": "tsk_1", "taskResultAttempt": "tsk_1.a1", "delivery": "queue" });
+    a.shared().queue_store.enqueue(&old, &payload.to_string(), QueueVia::Agent).unwrap();
+    let new = b.id();
+    let result = a.step(&old, "prepare", &new.thread).await;
+    assert_eq!(result["queued"], 1);
+    a.give_blobs(&b);
+    b.ok(continues(b.create_body(&new, Some("worktree")), &old, &result["package"])).await;
+    until("the result", || b.prompts(&new.thread).len() == 1).await;
+    let raw = b.shared().events.latest_record_of_item(&new.thread, item).unwrap().unwrap();
+    let record: RecordBody = serde_json::from_str(&raw).unwrap();
+    assert_eq!((record.kind.as_str(), record.data["origin"].as_str()), ("user_message", Some("agent")));
+    assert!(record.data.get("from").is_none());
+    a.stop().await;
+    b.stop().await;
+}
+
+#[tokio::test]
+async fn a_prepare_that_fails_late_frees_the_thread() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(Some("worktree")).await;
+    let to = a.id().thread;
+    let shared = a.shared();
+    // The answer can't be written.
+    let answer = answer_path(&shared, &old);
+    fs::create_dir_all(answer.join("full")).unwrap();
+    a.refused(step(&old, "prepare", &to), "unavailable", None).await;
+    assert_eq!(a.state(&old), Some(MoveState::Cancelled));
+    assert!(may_run(&shared, &old));
+    fs::remove_dir_all(&answer).unwrap();
+
+    // The run gives out a subtask while it is being stopped.
+    a.send(&old, HANG_UNTIL_SHUTDOWN).await;
+    until("the run", || a.prompts(&old).len() == 1).await;
+    let orch = a.daemon.as_ref().unwrap().orchestrator().unwrap();
+    let mut request = local_task_request(a.daemon.as_ref().unwrap(), &a.bundle.account, "tsk_late");
+    request.parent_thread = old.clone();
+    let queue = shared.current_queue_engine().unwrap();
+    let (result, ()) = tokio::join!(prepare(&shared, &queue, &old, &to, now() + 30_000), async {
+        while !is_blocked(&shared, &old) {
+            tokio::task::yield_now().await;
+        }
+        orch.register_authorized_spawn(request).unwrap();
+    });
+    assert_eq!(result.map_err(|refusal| refusal.reason), Err("open_subtasks"));
+    assert_eq!(a.state(&old), Some(MoveState::Cancelled));
+    orch.cancel_task("tsk_late", None).unwrap();
+
+    // After that, none starts.
+    a.step(&old, "prepare", &to).await;
+    let child = a.id();
+    let provision = crate::engine::ChildThreadProvisionInput {
+        account: &a.bundle.account, list: None, task_id: "tsk_later", attempt_id: "tsk_later.a1",
+        parent_thread: &old, child_thread: &child.thread, tnonce: Some(&child.nonce), project: &a.project,
+        runtime: crate::protocol::RuntimeId::Codex, mode: crate::protocol::PermissionMode::AutoEdit,
+        model: None, effort: None, prompt: "work", thread_key: None, key_id: None, route_override: None,
+    };
+    let refused = crate::engine::provision_child_thread_for_subtask(&shared, &provision);
+    assert_eq!(refused, Err("moving"));
+    let spawn = json!({ "op": "task_spawn", "parentThread": old });
+    let sent = shared.send_peer_command_on(DirectRouteTarget::Local, "dev_other", "cmd_spawn", &spawn, None);
+    assert_eq!(sent, Err("moving"));
+    a.stop().await;
 }
 
 #[tokio::test]
@@ -587,11 +774,21 @@ async fn a_restart_finishes_or_removes_an_arrival() {
     git(&a.repo(), &["worktree", "add", "-q", "-b", &branch, place.dest.to_str().unwrap()]);
     let partial = Arrival { place: Some(place), queue: vec![entry(3)], ..Arrival::default() };
     write_json(&arrival_path(&a.shared(), &to.thread), &partial).unwrap();
+    // So did a package and a clone.
+    let moves = a.home().join("moves");
+    fs::create_dir_all(moves.join("bosun-bundle-1/store.git")).unwrap();
+    put(&moves, "1.bundle", "part");
+    put(&moves, ".1.tmp", "part");
+    let clone = a.root().join(".bosun-clone-1");
+    fs::create_dir(&clone).unwrap();
+    fs::create_dir_all(a.home().join("clones")).unwrap();
+    put(&a.home().join("clones"), "1", clone.to_str().unwrap());
     a.stop().await;
     a.boot().await;
 
     until("the moved messages", || a.prompts(&kept.thread).len() == 2).await;
     until("the arrivals", || a.leftovers().is_empty()).await;
+    until("the clone", || !clone.exists()).await;
     assert!(!a.worktree(&to.thread).exists());
     assert_eq!(git(&a.repo(), &["branch", "--list", &branch]), "");
     let prompts = a.prompts(&kept.thread);
@@ -629,7 +826,10 @@ async fn nothing_starts_by_itself_before_the_mailbox_was_read() {
     assert_eq!(a.tick(now() + 20_000).wakes_claimed, 0);
 
     // A commit may have expired, so an empty mailbox proves nothing. The person's command does.
+    // Neither does an old command that waited there.
     set("acc_test");
+    mailbox_draining(&shared);
+    client_command(&shared, &json!({ "thread": thread }));
     mailbox_drained(&shared);
     assert!(!may_run(&shared, &thread) && !may_run(&shared, &other));
     assert!(read_json::<MailboxState>(&moves_dir(&shared).join("mailbox.json")).unwrap().stale);
@@ -685,6 +885,7 @@ struct Relay {
     finish: bool,
     machine: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     replies: Vec<Value>,
+    acks: Vec<Value>,
 }
 
 async fn serve(relay: Arc<Mutex<Relay>>, listener: tokio::net::TcpListener, account: String) {
@@ -700,7 +901,7 @@ async fn serve(relay: Arc<Mutex<Relay>>, listener: tokio::net::TcpListener, acco
         let _ = ws.send(Message::Text(challenge.to_string())).await;
         let _ = ws.next().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let welcome = json!({ "v": 0, "t": "welcome", "device": device, "online": [device] });
+        let welcome = json!({ "v": 0, "t": "welcome", "device": device, "online": [device], "threadDelete": true });
         tx.send(welcome.to_string()).unwrap();
         for raw in std::mem::take(&mut relay.lock().unwrap().mailbox) {
             tx.send(raw).unwrap();
@@ -759,6 +960,7 @@ async fn serve(relay: Arc<Mutex<Relay>>, listener: tokio::net::TcpListener, acco
                     page(&[], json!({ "v": 0, "t": "cmd_stored", "id": value["id"] }));
                     relay.replies.push(value);
                 }
+                "ack" => relay.acks.push(value["id"].clone()),
                 _ => {}
             }
         }
@@ -888,6 +1090,36 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     until("the thread that stayed", || !prompts().is_empty()).await;
     assert_eq!(prompts(), [(stays.thread.clone(), "left over".to_owned())]);
 
+    // The relay keeps a commit that this machine could not record.
+    let acked = |id: &str| relay.lock().unwrap().acks.contains(&json!(id));
+    until("the acks", || ["cmd_first", "cmd_commit", "cmd_last"].iter().all(|id| acked(id))).await;
+    let state = shared.threads.lock().unwrap().remove(&stays.thread).unwrap();
+    live("cmd_lost", step(&stays.thread, "commit", &target)).await;
+    until("its answer", || reply("cmd_lost").is_some()).await;
+    live("cmd_next", step(&new().thread, "commit", &target)).await;
+    until("the next ack", || acked("cmd_next")).await;
+    assert!(!acked("cmd_lost"));
+    shared.threads.lock().unwrap().insert(stays.thread.clone(), state);
+    shared.moves.unrecorded.lock().unwrap().clear();
+
+    // An attachment that can't be stored for the new thread stops the messages, and they stay.
+    let backend = shared.blob_backend.lock().unwrap().clone().unwrap();
+    // Nobody listens there.
+    backend.set_better_upload(Some(crate::s3_storage::BetterUploadConfig {
+        origin: "http://127.0.0.1:1".into(), account: account.account.clone(), device: machine.device.clone(),
+        signing_key_seed: [7; 32], allow_insecure_loopback: true,
+    }));
+    let blob = blob_json(&backend.store_local_attachment_blob(b"picture").unwrap());
+    assert_eq!(copy_blob(&shared, &blob, Some(&stays.thread), None).await, Err("unavailable"));
+    let entry = json!({ "item": "cmd_picture", "text": "look", "attachments": [blob] });
+    let arrival = Arrival { from: account.client.device.clone(), queue: vec![entry], ..Arrival::default() };
+    write_json(&arrival_path(&shared, &stays.thread), &arrival).unwrap();
+    start_queue(&shared, &stays.thread).await;
+    assert_eq!(read_json::<Arrival>(&arrival_path(&shared, &stays.thread)).unwrap().queue.len(), 1);
+    assert!(shared.events.latest_record_of_item(&stays.thread, "cmd_picture").unwrap().is_none());
+    assert!(shared.moves.stalled.lock().unwrap().contains_key(&stays.thread));
+    forget(&shared, &stays.thread);
+
     // After 8 days without the relay, an empty mailbox proves nothing.
     daemon.shutdown().await;
     let saved = moves_dir(&shared).join("mailbox.json");
@@ -902,6 +1134,8 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     drop(store);
     let daemon = Machine::start(&root, &turns).await;
     until("the last connection", online).await;
+    // Until its mailbox was applied, a live command looks like an old one.
+    until("the mailbox", || daemon.shared.moves.gate.lock().unwrap().online).await;
     tokio::time::sleep(Duration::from_millis(800)).await;
     assert_eq!(prompts().len(), 1);
     live("cmd_back", send(&stays.thread, "I am back")).await;
@@ -910,4 +1144,68 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     assert_eq!(prompts()[2].1, "I am back");
     daemon.shutdown().await;
     server.abort();
+}
+
+#[test]
+fn only_a_threads_own_commits_count_as_its_work() {
+    let dir = tempdir().unwrap();
+    let dir = dir.path();
+    git(dir, &["init", "-q"]);
+    put(dir, "file", "one\n");
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-qm", "first"]);
+    git(dir, &["checkout", "-qb", "bosun/thr_a"]);
+    assert_eq!(workspace_work(dir, "thr_a"), Some((false, 0)));
+    put(dir, "file", "two\n");
+    assert_eq!(workspace_work(dir, "thr_a"), Some((true, 0)));
+    git(dir, &["commit", "-qam", "second"]);
+    assert_eq!(workspace_work(dir, "thr_a"), Some((false, 1)));
+}
+
+#[tokio::test]
+async fn a_commit_that_could_not_be_recorded_runs_again_after_a_restart() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let new = a.id().thread;
+    let shared = a.shared();
+    shared.threads.lock().unwrap().remove(&old);
+    a.refused(step(&old, "commit", &new), "unavailable", None).await;
+    assert_eq!(a.state(&old), None);
+    drop(shared);
+    a.stop().await;
+    // The relay still has the command, because it was not acknowledged.
+    a.boot().await;
+    until("the commit", || a.state(&old) == Some(MoveState::Moved)).await;
+    let send = json!({ "op": "send", "thread": old, "text": "late", "delivery": "queue" });
+    a.refused(send, "closed", Some(&new)).await;
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn an_answer_that_comes_later_is_saved() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let new = a.id().thread;
+    let commit = step(&old, "commit", &new);
+    let answer = a.call(commit.clone()).await;
+    assert_eq!(answer["outcome"], "accepted");
+    let shared = a.shared();
+    let device = a.bundle.client.device.clone();
+    let id = format!("cmd_move_{}", a.commands);
+    until("the end of the command", || !shared.commands.is_open(&device, &id)).await;
+    // A repeat gets the saved answer and does not run again.
+    let digest = crate::crypto::command_digest(&commit).unwrap();
+    let repeat = shared.commands.ledger.admit(&device, &id, &digest, DirectRouteTarget::Local, now()).unwrap();
+    assert!(matches!(repeat, Admission::Done(Some(_))), "{repeat:?}");
+    a.stop().await;
+}
+
+#[tokio::test]
+async fn a_command_that_names_one_thread_twice_does_not_wait_for_itself() {
+    let mut a = Machine::new(None).await;
+    let old = a.thread(None).await;
+    let fork = json!({ "op": "thread_fork", "thread": old, "sourceThread": old });
+    assert_eq!(a.call(fork).await["outcome"], "rejected");
+    a.send(&old, "still here").await;
+    a.stop().await;
 }

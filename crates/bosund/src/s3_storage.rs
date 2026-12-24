@@ -3651,6 +3651,25 @@ impl DaemonBlobBackend {
         Ok(reference)
     }
 
+    /// Sends a file that so far is only on this machine to the storage of the account.
+    pub(crate) async fn publish_local_blob(
+        &self,
+        thread: &str,
+        reference: &BlobReference,
+    ) -> Result<(), S3StorageError> {
+        let Some(config) = self.better_upload.read().unwrap().clone() else {
+            return Err(S3StorageError::StorageUnavailable("no account storage".into()));
+        };
+        // Without the file there is nothing to send: it came from the account in the first place.
+        let Ok(Some(ciphertext)) = self.local_blobs.get_ciphertext(&reference.blob) else {
+            return Ok(());
+        };
+        BetterUploadClient::new(config)?
+            .upload_sealed(reference, &ciphertext, Some(thread), self.timeout)
+            .await
+            .map(|_| ())
+    }
+
     /// Uploads an attachment blob following strict precedence:
     /// 1. Active User S3 (`enabled == true`) + best-effort local cache
     /// 2. Configured Better Upload + best-effort local cache

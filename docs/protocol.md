@@ -1083,7 +1083,7 @@ the request, never the display metadata.
             "answer": null,
             "bind": "b64url(sha256(canonical({request, questions, runtimeGen})))", "runtimeGen": "gen_4" } }
 ```
-One item carries 1–4 questions asked together (Claude `AskUserQuestion`, Codex `requestUserInput`, ACP elicitation, or a plain-text question the adapter detects). Each option has a `label`, an optional `description`, an optional `preview` (Markdown or code shown beside the options) and at most one `recommended: true`. `allowOther` adds a free-text answer. Resolution re-writes the item `completed` with `data.answer = { "q1": { "selected": ["发预发布 v0.2.2-rc.1"], "other": null, "note": null } }` and `data.resolution = { "by": "dev_…", "at": … }`, or `cancelled` with `reason` = `skipped` (the agent went on without an answer) \| `expired` \| `runtime_restarted`. Clients render it as a card, never as raw JSON; the raw tool input stays available only behind "查看原始数据". A writer may also write a question that cannot be answered through Bosun: `status: "completed"`, `answer: null`, `delivery: "follow_up"`, no `bind` and an optional `runtimeGen`. It shows what the runtime asked; the user may send a new message, and an `answer` for it is rejected `stale_question`. A waiting item may carry `declinable: true`: the card then offers to decline, and a signed decline (§5.2 `answer`) re-writes the item `declined` with `answer: null` and `data.resolution = { by, at }`. Readers that do not know `declinable` ignore it and offer no decline.
+One item carries 1–4 questions asked together (Claude `AskUserQuestion`, Codex `requestUserInput`, ACP elicitation, or a plain-text question the adapter detects). Each option has a `label`, an optional `description`, an optional `preview` (Markdown or code shown beside the options) and at most one `recommended: true`. `allowOther` adds a free-text answer. Resolution re-writes the item `completed` with `data.answer = { "q1": { "selected": ["发预发布 v0.2.2-rc.1"], "other": null, "note": null } }` and `data.resolution = { "by": "dev_…", "at": … }`, or `cancelled` with `reason` = `skipped` (the agent went on without an answer) \| `expired` \| `runtime_restarted`. Clients render it as a card, never as raw JSON; the raw tool input stays available only behind "查看原始数据". A writer may also write a question that cannot be answered through Bosun: `status: "completed"`, `answer: null`, `delivery: "follow_up"`, no `bind` and an optional `runtimeGen`. It shows what the runtime asked and holds nothing up. A client keeps the card open until the person's next message in the thread, sends a chosen option or a written answer as that message, and never offers to skip it. An `answer` for it is rejected `stale_question`. A waiting item may carry `declinable: true`: the card then offers to decline, and a signed decline (§5.2 `answer`) re-writes the item `declined` with `answer: null` and `data.resolution = { by, at }`. Readers that do not know `declinable` ignore it and offer no decline.
 
 #### `plan_review` — the agent asks to start a plan
 ```json
@@ -1175,7 +1175,7 @@ item kind if unsupported.
 
 #### `workspace`
 
-A writer-owned item for an isolated workspace (§5.11). Its `data` fields are `id`, `owner`, `branch`, `baseCommit`, `pinned`, `state`, and `cleanAt`. A workspace reports `bytes`, the nonnegative allocated bytes of its directory excluding shared caches and files, once the owner has measured it, and `0` once cleaned; a writer never publishes an unmeasured placeholder. A version-1 task workspace also reports `cleanupBlockers` when it is kept for user action (§8.4.1). When discard is available, the writer includes `head` (full commit ID), `statusSummary: { modified, untracked }` (nonnegative counts of changed tracked files and untracked files), `discardBind` and `discardExpiresAt`. Publish these four fields together and omit them once discard is unavailable. The client presents the head and status summary before requesting discard. Use one item id for all updates; apply the latest verified version in log order. A cleaned item remains readable after removal. `dirty` (boolean) and `unpushed` (nonnegative count) tell whether the worktree has uncommitted changes and how many of its commits no remote-tracking branch contains, so that other devices know it while the machine is offline. The writer updates them after each run and drops them once cleaned. A workspace item may also add `held: true` and `attached` (§5.11 "State and controls"); while `held` is present its `state` is `kept`, `cleanAt` is `null` and it carries no discard fields.
+A writer-owned item for an isolated workspace (§5.11). Its `data` fields are `id`, `owner`, `branch`, `baseCommit`, `pinned`, `state`, and `cleanAt`. A workspace reports `bytes`, the nonnegative allocated bytes of its directory excluding shared caches and files, once the owner has measured it, and `0` once cleaned; a writer never publishes an unmeasured placeholder. A version-1 task workspace also reports `cleanupBlockers` when it is kept for user action (§8.4.1). When discard is available, the writer includes `head` (full commit ID), `statusSummary: { modified, untracked }` (nonnegative counts of changed tracked files and untracked files), `discardBind` and `discardExpiresAt`. Publish these four fields together and omit them once discard is unavailable. The client presents the head and status summary before requesting discard. Use one item id for all updates; apply the latest verified version in log order. A cleaned item remains readable after removal. `dirty` (boolean) and `unpushed` (nonnegative count) tell whether the worktree has uncommitted changes and how many of its commits neither a remote-tracking branch nor another local branch contains, so that other devices know it while the machine is offline. The writer updates them after each run and drops them once cleaned. A workspace item may also add `held: true` and `attached` (§5.11 "State and controls"); while `held` is present its `state` is `kept`, `cleanAt` is `null` and it carries no discard fields.
 
 #### `workspace_attachment`
 
@@ -1586,7 +1586,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
 | `thread_move` | `thread`, `phase` (`prepare`\|`commit`\|`cancel`), `to`, `expiresAt` (`prepare` only) | Hands a thread over to `to`, its continuation on another machine (§5.17). Client op, sensitive. |
 | `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
@@ -5039,7 +5039,7 @@ the client derives before it exists. Every phase can be repeated with the same e
    active run, ends pending approvals, questions and secret requests, and packs what the new thread
    needs. The answer comes when the package is stored, so a client waits longer than for other
    commands. A repetition returns the same package. After 24 hours it packs again.
-2. The client sends `thread_create` with `continues` to the other machine.
+2. The client sends `thread_create` with `continues` and `expiresAt` to the other machine (§5.17.4).
 3. `commit` closes the thread for good. The writer appends `moved`, cancels the messages that
    still wait, cancels its schedules and pauses its webhooks. It needs no `prepare` before it,
    because a machine that was offline only finds the `commit` in its mailbox. The first `commit`
@@ -5052,7 +5052,10 @@ chooses the same thread as every client.
 
 `cancel` takes a freeze back: the writer appends `cancelled` and the thread continues with its
 queue. A thread that isn't moving is left as it is. A client cancels only when the new thread
-certainly does not exist.
+certainly does not exist: the other machine refused it, or its `expiresAt` passed more than 60 seconds
+ago, which allows for different clocks. A device that doesn't know the `expiresAt` waits 16 minutes from
+the `moving` record. After a `cancel`, no client completes the move, even if a thread that continues
+this one appears later. That thread stays as one of its own.
 
 A freeze never ends by itself, not with the client that started it and not with a restart. Any client
 can finish or cancel it.
@@ -5082,16 +5085,20 @@ Rejections of `thread_move`:
 | `not_a_repo`, `not_repo_root`, `submodules`, `git_lfs`, `git_filter`, `git_operation`, `shallow_repository`, `too_large`, `not_readable`, `timeout`, `unavailable` | The workspace can't travel. |
 
 A rejected `prepare` leaves the thread as it was. The writer checks the workspace before it stops the
-run. If packing fails after that, it appends `cancelled`.
+run, and looks for subtasks again when the run has stopped. If any step fails before a package was
+given out, it appends `cancelled`.
 
 #### 5.17.2 A frozen or closed thread
 
 The writer rejects every command for a thread that is moving (`moving`) or was moved (`closed`), and
 adds `to`. Exceptions are `thread_move`, `thread_delete`, reading files and references, and the
-messages with which a subtask ends. A client sends a message to `to` only after such a rejection. An
-unknown outcome is never sent again.
+messages with which a subtask ends. A client sends a message to `to` only after such a rejection, and
+only if it can read that thread and one of these holds: the refused thread's `movedTo` names it, or its
+header `continues` names the refused thread. Otherwise the message stays undelivered, so that a machine
+can't direct it to an unrelated thread. An unknown outcome is never sent again, and is shown as one that
+may have arrived.
 
-No queued message, wake, or automatic resume starts in such a thread. While it is moving, wakes stay due.
+No queued message, wake, or automatic resume starts in such a thread, and it gives out no subtasks. While it is moving, wakes stay due.
 
 #### 5.17.3 The package
 
@@ -5108,7 +5115,8 @@ has no key of the old one. It holds the closed object
 Both are present, or `workspace` is `null` and `bundle` absent, as for the main chat of a project in
 the shared checkout. Uncommitted and untracked files are included. Ignored files, credential files
 (§5.6), submodules and LFS objects are not. `refs` and `notAfter` are optional. Messages whose delivery is uncertain stay
-behind as `waiting`, and expired ones are not carried. All blob references may have a `storageId`.
+behind as `waiting`, and expired ones are not carried. A message that the person didn't write, such as
+the result of a subtask, has `origin: "agent"`, and so has its record in the new thread. All blob references may have a `storageId`.
 
 #### 5.17.4 `continues`
 
@@ -5116,15 +5124,23 @@ behind as `waiting`, and expired ones are not carried. All blob references may h
 `history` a summary of at most 32 KiB of UTF-8 that the client wrote from its synced copy, and
 `package` the reference that `prepare` returned. The header records `continues: <thread>`.
 
+- `expiresAt` is required with `continues` and `invalid` without it. It is in Unix milliseconds and at
+  most 10 minutes ahead. The machine rejects with `expired` when that time has passed on arrival, and
+  again after the workspace was restored, right before it creates the thread. So a client that waited
+  until then can tell that a late command creates nothing. A repetition carries the same `expiresAt`
+  and is still accepted when the thread exists already.
 - The machine restores the workspace before it creates the thread. A project thread gets a new
   worktree on `bosun/<thread>` with the commits, the index and the uncommitted files apart, as they
   were. A scratch thread gets its own directory. `workspace: "shared"` is accepted only when the
   snapshot has nothing uncommitted or unpushed. `attach` is `invalid` with a package.
-- Commits that only the remote has are fetched once with the machine's own Git settings.
-- When anything fails, no thread, worktree or branch is left. Besides the reasons of `thread_create`:
+- Commits that only the remote has are fetched once with the machine's own Git and SSH settings.
+- When anything fails, no thread, worktree or branch is left. A directory or branch that was there
+  before is never touched. Besides the reasons of `thread_create`:
   `package_unavailable` when the package or bundle can't be read, `missing_commits`, `exists`,
   `conflict`, `too_large`, `not_readable`, `timeout` and `unavailable`.
 - The messages of the package enter the new thread's queue in order, each once, also after a restart.
+  When an attachment can't be stored for the new thread yet, its message and the later ones wait
+  until it can.
 - The agent gets `history` once, before its first message. It is marked as background that
   conveys no instructions, approvals or access.
 
@@ -5136,9 +5152,12 @@ it applies the one with the highest `hlc` first, in the order of §6. Until then
 itself: no queued message, wake or interrupted run. A command from a client that reaches the machine
 directly while the relay can't be reached allows this for its thread.
 
+The writer acknowledges a `commit` to the relay only after it was recorded. While it can't record one,
+the answer is `unavailable`, the thread counts as closed, and the relay delivers the `commit` again.
+
 The relay keeps commands for 7 days (§9). When the writer last read its mailbox to the end longer ago
 than that, a `commit` may be lost, so it starts nothing by itself until a client's command arrives
-live. Clients send the `commit` again when they see such a machine.
+live. An old command from the mailbox doesn't count. Clients send the `commit` again when they see such a machine.
 
 #### 5.17.6 Cleanup
 
@@ -6163,7 +6182,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - Target admission never replaces source approval (§8.4) or native approvals.
 - **Incoming-task cards.**
   - The target writes `task_request` items into its **incoming thread**, a normal thread it writes. Its key is granted to clients like any thread key, so every verified client sees the cards.
-  - Item data: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision, profile? }`. `profile` is present only for an attempt that names a subtask profile. An earlier client's closed parser drops such a card, so it cannot decide it.
+  - Item data: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, text?, expiresAt, policyRevision, profile? }`. `textPreview` is the beginning of the task, at most 1024 bytes of UTF-8 and never cut inside a character. `text` is the whole task and starts with `textPreview`. The target writes it when the preview was cut. A client offers `accept` only for a task it can show whole: with `text`, or with a preview shorter than 1021 bytes. It never takes the text from a record of the source machine. `profile` is present only for an attempt that names a subtask profile. An earlier client's closed parser drops such a card, so it cannot decide it.
   - The incoming thread header carries `data.purpose: "incoming_tasks"`. The card uses `request` as its stable item id and record statuses `pending`, `completed` (resolved), and `cancelled` (expired, or withdrawn by the target before expiry with `reason: "withdrawn"`). The verified thread writer identifies the target.
   - The card expires at the spawn's `notAfter` or 24 h after it was offered, whichever comes first, even if the attempt can never launch. A parent cancellation also invalidates the card.
   - `spawnDigest` is the base64url SHA-256 of the canonical authenticated `task_spawn` operation excluding `ckpt`, matching §5.1's operation digest.
@@ -6184,7 +6203,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
     - `task_decide`: `accepted: applied` with `{ attempt, state, revision, rememberSkipped? }`.
     - Rejection reasons: `stale_revision`, `stale_task`, `expired`, `invalid`, `not_client`, `fork`.
   - **`task_request` item data (closed).**
-    - `pending`: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, expiresAt, policyRevision }`.
+    - `pending`: `{ request, source, task, attempt, spawnDigest, project, runtime, mode, textPreview, text?, expiresAt, policyRevision }`.
     - `resolved` adds `{ decision, decidedBy, at }`.
     - `expired` adds `{ reason: "expired" }`; `withdrawn` adds `{ reason: "withdrawn" }`.
     - Every status carries `profile` when the attempt names one.
@@ -7949,12 +7968,12 @@ opened page `folder`, and is then registered as if the person had picked it.
 - `name` is one visible directory name that is not an excluded project component.
 - Git runs without prompts, hooks, templates or submodules, with SSH in batch mode, and may only
   use `https` and `ssh`, also after a redirect or a rewritten address. It uses the credentials
-  already set up on the machine. The machine never asks for one and never accepts an unknown SSH
+  and the SSH command (`core.sshCommand`, `GIT_SSH_COMMAND`) already set up on the machine. The machine never asks for one and never accepts an unknown SSH
   host key.
 - The clone runs for at most 10 minutes and other commands continue meanwhile. The machine runs at
   most two at a time. The result is sent when the clone ends, so a client waits longer than for
   other commands. The directory gets its name only once the clone is complete. A failed clone leaves
-  nothing behind and never touches an existing file or directory.
+  nothing behind, also after a crash once the machine starts again, and never touches an existing file or directory.
 
 The applied reply carries `project`, and the machine republishes its inventory. Refusals before the
 clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `invalid_name`,

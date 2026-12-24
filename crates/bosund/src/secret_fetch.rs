@@ -141,6 +141,27 @@ pub(crate) async fn fetch(consumer: &Consumer, value: &SecretBytes, request: &Fe
     .flatten()
 }
 
+#[derive(Debug)]
+pub(crate) enum GetError {
+    Connect,
+    Timeout,
+    Invalid,
+}
+
+/// A plain GET of public data, with the same checked connection and no credential.
+pub(crate) async fn public_get(host: &str, target: &str) -> Result<(u16, Vec<u8>), GetError> {
+    let exchange = async {
+        let mut stream = connect(host).await.ok_or(GetError::Connect)?;
+        let head = format!(
+            "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: bosund\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(head.as_bytes()).await.map_err(|_| GetError::Connect)?;
+        stream.flush().await.map_err(|_| GetError::Connect)?;
+        read_response(&mut BufReader::new(stream), false).await.ok_or(GetError::Invalid)
+    };
+    tokio::time::timeout(Duration::from_secs(15), exchange).await.unwrap_or(Err(GetError::Timeout))
+}
+
 async fn connect(host: &str) -> Option<impl AsyncRead + AsyncWrite + Unpin> {
     // Resolve once and connect to a checked address, so a second lookup cannot point elsewhere.
     let addresses: Vec<_> = tokio::net::lookup_host((host, 443)).await.ok()?.collect();

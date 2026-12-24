@@ -83,6 +83,7 @@ use crate::state::{
 };
 
 mod ended_threads;
+mod follow_ups;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -175,6 +176,8 @@ pub struct SuccessorRequest {
     pub nonce: String,
     /// `{thread, history, package?}`, sent as it is.
     pub continues: Value,
+    /// The machine creates nothing after this time (Unix ms).
+    pub expires_at: u64,
     /// The project context for a main chat.
     #[serde(default)]
     pub context: Option<Value>,
@@ -1727,7 +1730,6 @@ struct EngineData {
     /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
     record_titles: HashMap<String, String>,
     /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
-    spawned_texts: HashMap<(String, String), String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
@@ -1893,7 +1895,6 @@ impl ClientEngine {
                 pending_cmd_acks: HashMap::new(),
                 deferred_meta: HashMap::new(),
                 record_titles: HashMap::new(),
-                spawned_texts: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
                 ended: Default::default(),
@@ -2267,7 +2268,6 @@ impl ClientEngine {
             pending_cmd_acks: HashMap::new(),
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
-            spawned_texts: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
             ended: Default::default(),
@@ -3760,6 +3760,7 @@ impl ClientEngine {
                     if let Some(successor) = &req.successor {
                         timeout = MOVE_TIMEOUT;
                         body.insert("continues".into(), successor.continues.clone());
+                        body.insert("expiresAt".into(), json!(successor.expires_at));
                         if let Some(context) = &successor.context {
                             body.insert("context".into(), context.clone());
                         }
@@ -4160,23 +4161,25 @@ impl ClientEngine {
                 request_id,
                 reply,
             } => {
-                let (mode, machine_id, item_id, bind, answers) = {
+                let (mode, machine_id, item_id, bind, answers, follow_up) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let (item_id, bind, options, first_id) = detail
+                    let (item_id, bind, options, first_id, questions, follow_up) = detail
                         .timeline
                         .iter()
                         .find_map(|item| match item {
                             TimelineItemView::QuestionCard {
-                                id, request_id: rid, bind, questions, options, ..
+                                id, request_id: rid, bind, questions, options, follow_up, ..
                             } if rid == &request_id => Some((
                                 id.clone(),
                                 bind.clone(),
                                 options,
                                 questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                                questions,
+                                *follow_up,
                             )),
                             _ => None,
                         })
@@ -4205,8 +4208,22 @@ impl ClientEngine {
                     if answers.as_ref().is_some_and(BTreeMap::is_empty) {
                         return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
-                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                    let follow_up = follow_up
+                        .then(|| answers.as_ref().map(|answers| follow_ups::reply(questions, answers)));
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers, follow_up)
                 };
+                // Nothing waits for this one. The answer is an ordinary message.
+                if let Some(reply) = follow_up {
+                    let text = reply.ok_or_else(|| {
+                        EngineError::InvalidInput("A follow-up question cannot be skipped".into())
+                    })?;
+                    return Box::pin(self.dispatch(ClientAction::SendMessage {
+                        thread_id,
+                        text,
+                        attachments: vec![],
+                    }))
+                    .await;
+                }
                 if mode == EngineMode::Live {
                     let mut payload = json!({
                         "op": "answer",
@@ -6722,7 +6739,6 @@ impl ClientEngine {
             d.state.active_thread = None;
             d.state.subtasks.clear();
             d.state.incoming_tasks.clear();
-            d.spawned_texts.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
@@ -11297,17 +11313,10 @@ fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
 
 /// Keeps the newest record of one request. The clients read it, so they check it in one place.
 fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
-    let full_text = body
-        .pointer("/data/attempt")
-        .and_then(Value::as_str)
-        .zip(body.pointer("/data/source").and_then(Value::as_str))
-        .and_then(|(attempt, source)| d.spawned_texts.get(&(source.to_owned(), attempt.to_owned())))
-        .cloned();
     let view = IncomingTaskView {
         thread_id: thread_id.to_owned(),
         machine_id: machine_id.to_owned(),
         record: body.clone(),
-        full_text,
     };
     let slot = d
         .state
@@ -11317,32 +11326,6 @@ fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, b
     match slot {
         Some(slot) => *slot = view,
         None => d.state.incoming_tasks.push(view),
-    }
-}
-
-/// Remembers the whole text of each subtask a spawn approval lists. The target of a task gets only its beginning.
-fn remember_spawned_texts(d: &mut EngineData, writer_id: &str, data: &Value) {
-    let Some(input) = data.pointer("/action/input") else {
-        return;
-    };
-    let entries = match input.get("tasks").and_then(Value::as_array) {
-        Some(tasks) => tasks.iter().collect(),
-        None => vec![input],
-    };
-    for entry in entries {
-        let (Some(attempt), Some(text)) = (
-            entry.get("attempt").and_then(Value::as_str),
-            entry.get("text").and_then(Value::as_str),
-        ) else {
-            continue;
-        };
-        for task in &mut d.state.incoming_tasks {
-            if task.record["data"]["source"] == writer_id && task.record["data"]["attempt"] == attempt {
-                task.full_text = Some(text.to_owned());
-            }
-        }
-        d.spawned_texts
-            .insert((writer_id.to_owned(), attempt.to_owned()), text.to_owned());
     }
 }
 
@@ -12049,7 +12032,6 @@ fn apply_verified_record_body(
             }
         }
         "approval_request" => {
-            remember_spawned_texts(d, writer_id, &data);
             let request_id = data
                 .get("request")
                 .and_then(Value::as_str)
@@ -12095,7 +12077,10 @@ fn apply_verified_record_body(
                     .or_else(|| data_text("path"))
                     .unwrap_or_else(|| "待审批操作".to_owned()),
                 command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
-                command: command.or_else(|| if is_command { None } else { data_text("path") }),
+                command: command
+                    .or_else(|| if is_command { None } else { data_text("path") })
+                    .or_else(|| data.pointer("/action/permissions").map(Value::to_string)),
+                grants: approval_grants(&data),
                 cwd: data_text("cwd").or_else(|| {
                     data.pointer("/action/cwd")
                         .and_then(Value::as_str)
@@ -12271,6 +12256,7 @@ fn apply_verified_record_body(
                 freeform_answer,
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
+                follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -12282,6 +12268,7 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
+                follow_ups::settle(&mut detail.timeline);
             }
         }
         "secret_request" => {
@@ -12379,6 +12366,7 @@ fn apply_verified_record_body(
                     } else {
                         detail.timeline.push(view);
                     }
+                    follow_ups::settle(&mut detail.timeline);
                     detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                     detail.summary.preview = text.chars().take(90).collect();
                 }
@@ -12989,14 +12977,29 @@ fn approval_command_text(data: &Value) -> Option<String> {
 }
 
 fn approval_hosts(data: &Value) -> Vec<String> {
-    data.get("hosts")
-        .and_then(Value::as_array)
+    let hosts = |at: &str| data.pointer(at).and_then(Value::as_array).filter(|h| !h.is_empty());
+    hosts("/hosts")
+        .or_else(|| hosts("/action/hosts"))
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .filter(|host| !host.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+/// What the card has to show besides the command and the changes, for `approvalGrants` in
+/// `packages/client-core/src/models/diff-parser.ts`.
+fn approval_grants(data: &Value) -> Option<Value> {
+    let grants: serde_json::Map<String, Value> =
+        ["permissions", "additionalPermissions", "grantRoot", "env"]
+            .into_iter()
+            .filter_map(|key| {
+                let value = data.get("action")?.get(key).filter(|v| !v.is_null())?;
+                Some((key.to_owned(), value.clone()))
+            })
+            .collect();
+    (!grants.is_empty()).then_some(Value::Object(grants))
 }
 
 /// Whether approving grants something the command text does not show.

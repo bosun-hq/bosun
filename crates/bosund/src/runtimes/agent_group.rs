@@ -73,6 +73,16 @@ fn leader_runs(pid: u32) -> bool {
 }
 
 impl AgentGroupGuard {
+    /// Gives an agent that was told to end this long to leave by itself, then ends what is left.
+    pub(crate) async fn leave(&mut self, grace: Duration) {
+        let Some(pid) = self.pid else { return };
+        let deadline = tokio::time::Instant::now() + grace;
+        while leader_runs(pid) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        self.finish();
+    }
+
     /// Kills what is left of the group. Call it before reaping the child.
     pub(crate) fn finish(&mut self) {
         let Some(pid) = self.pid.take() else { return };

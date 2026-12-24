@@ -9,7 +9,7 @@ import { fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/t
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
 export const hasRustDaemon = existsSync(RUST_BOSUND);
 
-export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; decision?: string; child?: number }
+export interface CodexEvent { pid: number; event: string; thread?: string; prompt?: string; name?: string; args?: any; result?: any; text?: string; from?: string; decision?: string; child?: number }
 
 const alive = (pid: number) => {
   try { return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8")); } catch { return false; }
@@ -137,7 +137,7 @@ export class Machine {
 }
 
 export async function twoMachines(config: { source?: Record<string, unknown>; target?: Record<string, unknown> } = {}) {
-  const fx = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const fx = await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true });
   const port = () => fx.relay.port!;
   const peerClient = new TestClient(fx.client.keys, port, fx.peer, fx.client.list, true);
   const source = new Machine("source", fx.machine, fx.account, port, join(fx.dir, "source"), fx.client, config.source ?? {});

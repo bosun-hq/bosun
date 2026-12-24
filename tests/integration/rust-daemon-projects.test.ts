@@ -148,6 +148,23 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     expect(session.thread(chat)?.summary).toMatchObject({ role: "project", title: "接口性能" });
   }, 40_000);
 
+  test("shares a project's goal, rules and decisions with its Threads on both computers", async () => {
+    expect([studio, server].map(c => c.machine()?.supportsProjectContext)).toEqual([true, true]);
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "结账", text: "" });
+    const context = { rev: 0, goal: "结账页两秒内打开", rules: "不改数据库", decisions: [{ id: "dec_1", text: "用乐观锁", ts: Date.now() }] };
+    await session.setProjectContext(chat, context);
+    await until("the saved context", () => session.thread(chat)?.summary.projectContext?.rev === 1);
+    await expect(session.setProjectContext(chat, { ...context, goal: "过期的修改" })).rejects.toThrow();
+    for (const on of [studio, server]) {
+      const thread = await session.createThread({ ...inRepo(on), home: chat, title: "加锁", text: "开始做" });
+      await until("a reply", () => text(thread).includes("开始做"));
+      const prompt = readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").find(line => line.includes("开始做"));
+      for (const shared of [context.goal, context.rules, "用乐观锁"]) expect(prompt).toContain(shared);
+      expect(session.thread(thread)?.summary).toMatchObject({ homeThreadId: chat, title: "加锁" });
+    }
+    expect(session.thread(chat)?.summary.projectContext?.goal).toBe(context.goal);
+  }, 60_000);
+
   test("approves a command", async () => {
     const thread = await session.createThread({ ...base(studio), workspaceMode: "scratch", text: "需要审批" });
     const request = await until("the approval", () => session.attentionItems().find(a => a.threadId === thread));

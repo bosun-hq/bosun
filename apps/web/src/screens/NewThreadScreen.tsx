@@ -9,6 +9,7 @@ import {
   projectRemote,
   runtimeCatalogs,
   type BosunDataSource,
+  type Machine,
   type ModelChoice,
   type PendingAttachment,
   type PermissionMode,
@@ -25,6 +26,29 @@ import { ChoiceSheet } from "../components/Sheets.tsx";
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
   const line = text.trim().split("\n")[0]!.trim() || attachments[0]?.name || "新线程";
   return [...line].slice(0, 48).join("");
+}
+
+/** What was written for a thread that exists now, but did not get it. */
+export interface UnsentStart {
+  threadId: ThreadId;
+  text: string;
+  attachments: PendingAttachment[];
+  message: string;
+}
+
+/** Reads an error of `createThread`: the thread can be there although its first message or a file failed. */
+export function unsentStart(err: unknown, text: string, attachments: PendingAttachment[] = []): UnsentStart | null {
+  const threadId = (err as { threadId?: unknown } | null)?.threadId;
+  if (typeof threadId !== "string" || !threadId) return null;
+  const message = err instanceof Error && err.message ? err.message : "线程已经建好，但第一条消息没有发送成功。内容还在输入框里，可以重新发送。";
+  return { threadId, text, attachments, message };
+}
+
+/** Where a draft will go. It stays there until the user picks something else. */
+interface Destination {
+  machine: Machine;
+  projectId?: string;
+  projectName?: string;
 }
 
 const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
@@ -53,6 +77,7 @@ export function NewThreadScreen({
   onBack,
   onCreateState,
   onCreated,
+  onCreatedUnsent,
   onOpenMachineSettings,
   onOpenConnectMachine,
 }: {
@@ -73,6 +98,8 @@ export function NewThreadScreen({
   onBack: () => void;
   onCreateState?: (state: "creating" | "failed" | "done") => void;
   onCreated: (threadId: ThreadId) => void;
+  /** The thread is there, but what was written for it is not. */
+  onCreatedUnsent?: (unsent: UnsentStart) => void;
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
 }) {
@@ -112,13 +139,16 @@ export function NewThreadScreen({
     return lastMachineOf(threads, id => own.has(id));
   }, [source, source.threads(), chatId, members]);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
+  const [kept, setKept] = useState<Destination | null>(null);
+  const machineGone = Boolean(kept && !machines.some(m => m.id === kept.machine.id));
   const activeMachine = useMemo(() => {
+    if (kept) return machines.find(m => m.id === kept.machine.id) ?? { ...kept.machine, online: false };
     if (selectedMachineId) {
       const explicit = machines.find(m => m.id === selectedMachineId);
       if (explicit) return explicit;
     }
     return defaultMachine(members, machines, lastUsed) ?? null;
-  }, [machines, members, lastUsed, selectedMachineId]);
+  }, [machines, members, lastUsed, selectedMachineId, kept]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
     project ? "main" : scope && scope.members.length === 0 ? "scratch" : "worktree",
@@ -147,7 +177,19 @@ export function NewThreadScreen({
         ? "中继离线 · 连接机器"
         : "连接机器";
   const hasProjects = Boolean(activeMachine && activeMachine.projects.length > 0);
-  const activeProject = activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0];
+  const activeProject = kept?.projectId
+    ? activeMachine?.projects.find(p => p.id === kept.projectId)
+    : (activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0]);
+  // Machines go away and lists change while the user writes. The draft must not end up in another repository.
+  const written = Boolean(draft?.trim() || (attachments && attachments.length > 0));
+  if (written && activeMachine && (!kept || (!kept.projectId && activeProject))) {
+    setKept({
+      machine: activeMachine,
+      ...(activeProject ? { projectId: activeProject.id, projectName: activeProject.name } : {}),
+    });
+  } else if (!written && kept) {
+    setKept(null);
+  }
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
   const ownHome = home ?? (picked && picked.members.length === 0 ? picked : undefined)
@@ -155,7 +197,8 @@ export function NewThreadScreen({
   const inProject = Boolean(ownHome?.chat && activeMachine?.supportsProjectContext);
   const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
   const machineOffline = isMachineOffline(activeMachine ?? undefined, connection === "connected");
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline);
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported && !machineOffline && !machineGone);
+  const projectGone = Boolean(kept?.projectId && hasProjects && !activeProject && workspaceMode !== "scratch");
   const missingRepository = Boolean(activeMachine && members.length > 0 && !hasProjects && workspaceMode !== "scratch");
   const remote = projectRemote(members, allMachines);
 
@@ -188,9 +231,16 @@ export function NewThreadScreen({
       text,
       attachments,
     }).catch((err: unknown) => {
-      onCreateState?.("failed");
-      throw err;
+      const unsent = onCreatedUnsent ? unsentStart(err, text, attachments) : null;
+      if (!unsent) {
+        onCreateState?.("failed");
+        throw err;
+      }
+      onCreateState?.("done");
+      onCreatedUnsent!(unsent);
+      return null;
     });
+    if (id === null) return;
     onCreateState?.("done");
     onCreated(id);
   };
@@ -202,7 +252,7 @@ export function NewThreadScreen({
       : "想做什么？";
 
   const selectable = (home ? activeMachine : allMachines.find(m => m.id === activeMachine?.id))?.projects ?? [];
-  const projectName = activeProject?.name ?? (missingRepository ? scope?.name : undefined);
+  const projectName = activeProject?.name ?? (projectGone ? kept?.projectName : missingRepository ? scope?.name : undefined);
 
   const canAdd = Boolean(
     activeMachine?.online &&
@@ -211,8 +261,12 @@ export function NewThreadScreen({
   );
   const machineNote = !activeMachine
     ? null
+    : machineGone
+      ? `${activeMachine.name} 已经不在账号里，请换一台机器。`
     : machineOffline
       ? `${activeMachine.name} 离线，上线后才能开始。也可以换一台机器。`
+      : projectGone
+        ? `${activeMachine.name} 上已经没有 ${kept!.projectName}，请换一个项目。`
       : missingRepository
         ? remote
           ? canAdd
@@ -260,6 +314,7 @@ export function NewThreadScreen({
             subtitle: `${m.isLocal ? "本机 · " : ""}${m.os} · ${m.online ? "在线" : "离线"}${members.length > 0 && m.projects.length === 0 ? " · 没有这个仓库" : ""}`,
           }))}
           onSelect={id => {
+            setKept(null);
             setSelectedMachineId(id);
             if (!scope && workspaceMode !== "scratch") setPickedKey(homeOf(activeMachine.id, activeProject?.id)?.key);
             const next = machines.find(m => m.id === id);
@@ -280,7 +335,10 @@ export function NewThreadScreen({
             subtitle: p.path || p.branch,
           }))}
           onSelect={id => {
+            setKept(null);
             setProjectId(id);
+            // The machine is part of what the user sees and confirms here.
+            setSelectedMachineId(activeMachine.id);
             if (!home) setPickedKey(homeOf(activeMachine.id, id)?.key);
           }}
           onClose={() => setProjectSheetOpen(false)}
@@ -294,6 +352,7 @@ export function NewThreadScreen({
           {...(missingRepository && remote ? { repository: remote } : {})}
           onClose={() => setAdding(false)}
           onAdded={(machineId, id) => {
+            setKept(null);
             setSelectedMachineId(machineId);
             setProjectId(id);
             setAdding(false);
@@ -522,7 +581,7 @@ export function NewThreadScreen({
                 <button
                   type="button"
                   className="trigger-pill"
-                  style={{ minHeight: 40, padding: "0 12px" }}
+                  style={{ minHeight: 44, padding: "0 12px" }}
                   data-testid="new-thread-machine-btn"
                   onClick={() => setMachineSheetOpen(true)}
                 >
@@ -556,7 +615,7 @@ export function NewThreadScreen({
                     <button
                       type="button"
                       className="trigger-pill"
-                      style={{ minHeight: 40, padding: "0 12px" }}
+                      style={{ minHeight: 44, padding: "0 12px" }}
                       data-testid="new-thread-project-btn"
                       onClick={() => setProjectSheetOpen(true)}
                     >
@@ -571,7 +630,7 @@ export function NewThreadScreen({
                     aria-pressed={workspaceMode === "scratch"}
                     data-testid="new-thread-workspace:scratch"
                     className={`trigger-pill${workspaceMode === "scratch" ? " trigger-pill--active" : ""}`}
-                    style={{ minHeight: 40, padding: "0 12px" }}
+                    style={{ minHeight: 44, padding: "0 12px" }}
                     onClick={() =>
                       setWorkspaceMode(prev => (prev === "scratch" ? "worktree" : "scratch"))
                     }
@@ -584,7 +643,7 @@ export function NewThreadScreen({
               <button
                 type="button"
                 className="trigger-pill"
-                style={{ minHeight: 40, padding: "0 12px" }}
+                style={{ minHeight: 44, padding: "0 12px" }}
                 data-testid="new-thread-machine-btn"
                 onClick={handleOpenConnectMachine}
               >

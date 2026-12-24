@@ -142,7 +142,7 @@ function tailWithin(text: string, bytes: number): string {
  * result when there is one. `snapshots` are the threads of the chain, oldest first.
  */
 export function threadHistory(
-  snapshots: readonly { summary: Pick<ThreadSummary, "result">; items: readonly { kind: string; md?: string }[] }[],
+  snapshots: readonly { summary: Pick<ThreadSummary, "result">; items: readonly { kind: string; md?: string; subtaskResult?: unknown }[] }[],
 ): string {
   const size = (text: string) => new TextEncoder().encode(text).length;
   const result = snapshots.findLast(s => s.summary.result)?.summary.result?.summary;
@@ -151,7 +151,7 @@ export function threadHistory(
   const parts: string[] = ending ? [ending] : [];
   const messages = snapshots.flatMap(s => s.items).filter(i => (i.kind === "user" || i.kind === "assistant") && i.md?.trim());
   for (const item of messages.reverse()) {
-    const label = item.kind === "user" ? "User:\n" : "Assistant:\n";
+    const label = item.kind === "user" ? (item.subtaskResult ? "Subtask result:\n" : "User:\n") : "Assistant:\n";
     const text = item.md!.trim();
     const needed = size(label) + size(text) + 2;
     if (needed > room) {

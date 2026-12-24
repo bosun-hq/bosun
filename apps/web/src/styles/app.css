@@ -996,6 +996,25 @@ a:focus-visible,
   -webkit-overflow-scrolling: touch;
 }
 
+/* Shown while the user reads further up. It takes no height, so the messages do not move when it appears. */
+.bosun-to-newest {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  justify-content: center;
+  height: 0;
+  pointer-events: none;
+}
+
+.bosun-to-newest .btn {
+  flex: none;
+  transform: translateY(-100%);
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  box-shadow: var(--shadow-popover);
+  pointer-events: auto;
+}
+
 /* Sticky approval banner inside ThreadScreen */
 .approval-jump-bar {
   display: flex;
@@ -8463,6 +8482,10 @@ button.settings-row:hover {
   animation: bosun-modal-in 200ms var(--ease-out);
 }
 
+.bosun-modal:focus {
+  outline: none;
+}
+
 @keyframes bosun-modal-in {
   from {
     opacity: 0;
@@ -11309,7 +11332,7 @@ button.settings-row:hover {
 }
 
 .bosun-offline p span {
-  margin-left: 8px;
+  display: block;
 }
 
 .bosun-offline strong {
@@ -11340,9 +11363,20 @@ button.settings-row:hover {
   color: var(--title);
 }
 
+.bosun-offline__message {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 8px;
+}
+
+.bosun-offline__message .truncate {
+  flex: 1 1 160px;
+}
+
 .bosun-offline li small {
-  margin-left: auto;
-  flex: none;
   font-size: 12px;
   color: var(--description);
 }
@@ -11809,6 +11843,16 @@ button.settings-row:hover {
     padding-inline: 16px;
   }
 
+  .bosun-offline li {
+    min-height: 44px;
+  }
+
+  .bosun-offline li button {
+    width: 44px;
+    height: 44px;
+    margin-right: -12px;
+  }
+
   .bosun-earlier .bosun-inline-action {
     min-height: 44px;
   }
@@ -11823,4 +11867,49 @@ button.settings-row:hover {
 .bosun-earlier .bosun-inline-action:hover {
   background: none;
   color: var(--subtitle);
+}
+
+/* A finger gets a 44px target without a taller control. */
+@media (max-width: 767px) {
+  .bosun-modal__foot .btn,
+  .bosun-new-project__add,
+  .bosun-new-project__context-head .bosun-ghost-select,
+  .bosun-project-context__actions .bosun-icon-btn {
+    position: relative;
+  }
+
+  .bosun-modal__foot .btn::after,
+  .bosun-new-project__add::after,
+  .bosun-new-project__context-head .bosun-ghost-select::after,
+  .bosun-project-context__actions .bosun-icon-btn::after {
+    content: "";
+    position: absolute;
+    inset: -3px 0;
+  }
+
+  .bosun-new-project__context-head .bosun-ghost-select::after {
+    inset: -8px 0 -4px;
+  }
+
+  .bosun-project-context__actions {
+    gap: 12px;
+  }
+
+  .bosun-project-context__actions .bosun-icon-btn::after {
+    inset: -6px;
+  }
+
+  .bosun-project-context__note button {
+    margin: -14px 0;
+    padding: 14px 0;
+  }
+
+  /* The remove button is as high as the row. */
+  .bosun-offline li {
+    padding-block: 0;
+  }
+
+  .bosun-offline__message {
+    padding-block: 4px;
+  }
 }

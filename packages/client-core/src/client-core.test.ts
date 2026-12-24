@@ -186,6 +186,12 @@ describe("Runtime Visibility IRON RULE", () => {
 
     const visible = visibleMachineRuntimes(machine);
     expect(visible.map(r => r.id)).toEqual(["claude"]);
+    const codexWith = (over: object) =>
+      visibleMachineRuntimes({ runtimes: [{ id: "codex", version: "1", login: "unknown", healthy: true, accountCount: 0, limits: [], ...over }] })
+        .map(r => r.id);
+    expect(codexWith({ apiKeyAuth: true })).toEqual(["codex"]);
+    expect(codexWith({ loginProbeFailed: true })).toEqual([]);
+    expect(codexWith({ apiKeyAuth: true, login: "logged_out" })).toEqual([]);
 
     const catalogs = runtimeCatalogs(machine);
     expect(catalogs).toHaveLength(1);

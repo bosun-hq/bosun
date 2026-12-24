@@ -1978,6 +1978,15 @@ impl InteractionBroker {
         let _ = entry.tx.send(resolution);
     }
 
+    /// Closes a question that its runtime no longer waits for. The waiting side must be gone already.
+    pub(crate) fn cancel_question(&self, thread: &str, request_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.questions.get(request_id).is_some_and(|entry| entry.thread == thread) {
+            guard.questions.remove(request_id);
+            guard.mark_question_resolved(request_id.to_owned());
+        }
+    }
+
     /// Cancels all pending approvals and questions for `thread`, unblocking every waiter.
     pub fn cancel_thread(&self, thread: &str, reason: &str) -> CancelledThreadInteractions {
         let mut cancelled = CancelledThreadInteractions::default();
@@ -3849,6 +3858,19 @@ impl PermissionPolicyStore {
             .is_some_and(|key| self.matches_remembered(context, key));
         let effective_mode = strictest_mode(mode, self.mode_cap());
         evaluate_approval_policy(effective_mode, action, &rules, remembered)
+    }
+
+    /// Whether a rule of the person's asks for this action, whatever the mode allows.
+    pub(crate) fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context)
+            .iter()
+            .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
+    }
+
+    /// Whether any rule here asks or denies. A runtime that doesn't ask for every action can't
+    /// enforce one.
+    pub(crate) fn has_restrictive_rule(&self, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context).iter().any(|rule| rule.effect != RuleEffect::Allow)
     }
 
     /// Creates a new patterned rule or updates an existing revision (`permission_rule_edit`).

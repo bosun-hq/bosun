@@ -26,12 +26,8 @@ pub(crate) const STAGED: &str = "staged";
 pub(crate) const CONTRACT: &str = "contract";
 /// Outbound `task_spawn` whose target has not answered yet.
 pub(crate) const REMOTE_SPAWN: &str = "remote_spawn";
-/// Passage captured in a thread, for agents and clients that were given its id.
-pub(crate) const REFERENCE: &str = "reference";
 /// Sealed command for another machine that it has not answered yet, keyed by command id.
 pub(crate) const OUTGOING: &str = "outgoing";
-/// Answer already given to another machine's command, keyed by sender and command id.
-pub(crate) const ANSWERED: &str = "answered";
 /// Terminal result that still has to reach the parent thread's queue, keyed by attempt.
 pub(crate) const RESULT_PENDING: &str = "result_pending";
 /// Attempt whose result was queued for its parent.

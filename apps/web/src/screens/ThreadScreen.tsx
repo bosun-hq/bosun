@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
+  ArrowDown,
   ArchiveRestore,
   ArrowLeft,
   ArrowLeftRight,
@@ -24,7 +25,10 @@ import {
   type PendingAttachment,
   type SubtaskItem,
   type ThreadId,
+  type TimelineItem,
+  type UserItem,
   type WorkTaskTarget,
+  withoutRepeatedQuestions,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
@@ -49,6 +53,11 @@ import {
   SecretCard,
   ToolRunCard,
 } from "../components/TimelineCards.tsx";
+
+function subtaskResultTitle(items: readonly TimelineItem[], { taskId, failed }: NonNullable<UserItem["subtaskResult"]>): string {
+  const task = items.find((i): i is SubtaskItem => i.kind === "subtask" && i.id === taskId);
+  return `子任务${task ? `“${task.title}”` : ""}${failed ? "没有完成" : "的结果"}`;
+}
 
 export function ThreadScreen({
   source,
@@ -83,7 +92,6 @@ export function ThreadScreen({
   onOpenProjectTool,
   onMoveThread,
   tabs,
-  followNewest = false,
 }: {
   source: BosunDataSource;
   threadId: ThreadId;
@@ -119,8 +127,6 @@ export function ThreadScreen({
   onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
-  /** Opens at the newest message and follows new ones, unless the user scrolled up to read. */
-  followNewest?: boolean;
 }) {
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
@@ -138,10 +144,35 @@ export function ThreadScreen({
     (i): i is ApprovalItem => i.kind === "approval" && i.state === "pending",
   );
 
+  // Opens at the newest message and follows new ones, unless the user scrolled up to read.
+  const following = useRef(true);
+  const lastTop = useRef(0);
+  const [awayFromNewest, setAwayFromNewest] = useState(false);
+  const follow = (on: boolean) => {
+    following.current = on;
+    setAwayFromNewest(!on);
+  };
+  const showNewest = () => {
+    const el = scrollRef.current;
+    if (!el || !following.current || el.scrollHeight <= el.clientHeight) return;
+    el.scrollTop = el.scrollHeight;
+    lastTop.current = el.scrollTop;
+  };
+  const goToNewest = () => {
+    follow(true);
+    showNewest();
+  };
+
   const jumpToItem = (itemId: string) => {
     setHighlightedId(itemId);
     const el = document.getElementById(`timeline-item-${itemId}`);
     if (el && typeof el.scrollIntoView === "function") {
+      // An item near the end does not take the view away from the newest message.
+      const view = scrollRef.current;
+      const from = view?.getBoundingClientRect();
+      const to = el.getBoundingClientRect();
+      const top = view && from ? view.scrollTop + to.top + to.height / 2 - from.top - view.clientHeight / 2 : 0;
+      follow(!view || top >= view.scrollHeight - view.clientHeight - 2);
       el.scrollIntoView({ behavior: "smooth", block: "center" });
     }
     setTimeout(() => {
@@ -173,14 +204,20 @@ export function ThreadScreen({
     }
   }, [focusSeq, threadId]);
 
-  const atNewest = useRef(true);
-  const lastItem = snapshot?.items.at(-1);
-  // Changes whenever a message is added or the newest one grows.
-  const newest = followNewest && lastItem ? `${snapshot!.items.length}:${lastItem.id}:${JSON.stringify(lastItem).length}` : "";
   useLayoutEffect(() => {
+    goToNewest();
+  }, [threadId]);
+  useLayoutEffect(showNewest);
+  // Text that is still being written, pictures and the composer change the height without a render of this screen.
+  const shown = Boolean(snapshot);
+  useEffect(() => {
     const el = scrollRef.current;
-    if (followNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
-  }, [followNewest, focusItemId, newest]);
+    if (!el || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(showNewest);
+    observer.observe(el);
+    if (el.firstElementChild) observer.observe(el.firstElementChild);
+    return () => observer.disconnect();
+  }, [threadId, shown]);
 
   const mentionFiles = (() => {
     if (!snapshot) return [];
@@ -247,8 +284,9 @@ export function ThreadScreen({
 
   const findNeedle = findQuery.trim().toLowerCase();
   const visibleItems = (() => {
-    if (!findNeedle) return items;
-    return items.filter(item => {
+    const shownItems = withoutRepeatedQuestions(items);
+    if (!findNeedle) return shownItems;
+    return shownItems.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
         return item.md.toLowerCase().includes(findNeedle);
       }
@@ -496,7 +534,19 @@ export function ThreadScreen({
         className="scroll-body"
         onScroll={e => {
           const el = e.currentTarget;
-          atNewest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+          const below = el.scrollHeight - el.scrollTop - el.clientHeight;
+          const up = el.scrollTop < lastTop.current;
+          lastTop.current = el.scrollTop;
+          if (below < 2 || (!up && below < 80)) follow(true);
+          else if (up) follow(false);
+        }}
+        onClickCapture={e => {
+          // What the user opens stays where it is instead of making room for the end of the page.
+          const toggle = (e.target as Element).closest("[aria-expanded]");
+          if (toggle?.getAttribute("aria-expanded") !== "false" || toggle.hasAttribute("aria-haspopup")) return;
+          const el = e.currentTarget;
+          following.current = false;
+          requestAnimationFrame(() => follow(el.scrollHeight - el.scrollTop - el.clientHeight < 2));
         }}
       >
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
@@ -507,6 +557,11 @@ export function ThreadScreen({
                 return (
                   <div key={item.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
                     <div className="user-bubble">
+                      {item.subtaskResult && (
+                        <div style={{ fontSize: 12, color: "var(--description)", fontWeight: 500, marginBottom: 4 }}>
+                          {subtaskResultTitle(items, item.subtaskResult)}
+                        </div>
+                      )}
                       {item.steer && (
                         <div style={{ fontSize: 11.5, color: "var(--info-fg)", fontWeight: 500, marginBottom: 4 }}>
                           插话指令
@@ -678,6 +733,14 @@ export function ThreadScreen({
             onRemove={id => source.removeQueued(threadId, id)}
           />
         </div>
+        {awayFromNewest && (
+          <div className="bosun-to-newest">
+            <button type="button" className="btn btn--secondary btn--sm" data-testid="to-newest" onClick={goToNewest}>
+              <ArrowDown size={16} strokeWidth={1.8} aria-hidden="true" />
+              回到最新
+            </button>
+          </div>
+        )}
       </div>
 
       {/* Understated approval review & exact-matching-scope batch bars immediately above composer (`apps/client/src/ui/ThreadView.tsx`) */}
@@ -710,9 +773,7 @@ export function ThreadScreen({
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
-      {!summary.location.machineRemoved && (
-        <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
-      )}
+      <MachineOfflineNotice source={source} threadId={threadId} {...(onMoveThread ? { onMove: () => onMoveThread(threadId) } : {})} />
 
       {movedOrMoving ? (
         <ThreadMoveNotice
@@ -751,7 +812,10 @@ export function ThreadScreen({
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
         onModelChange={choice => source.setThreadModel(threadId, choice)}
         onModeChange={mode => source.setThreadPermissionMode(threadId, mode)}
-        onSend={(text, attachments) => source.sendMessage(threadId, text, attachments)}
+        onSend={(text, attachments) => {
+          goToNewest();
+          return source.sendMessage(threadId, text, attachments);
+        }}
         onSteer={(text, attachments) => source.steer(threadId, text, attachments)}
         onQueue={(text, attachments) => source.queueMessage(threadId, text, attachments)}
         onInterrupt={() => source.interrupt(threadId)}

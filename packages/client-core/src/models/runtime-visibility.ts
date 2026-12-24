@@ -154,13 +154,18 @@ export interface ExtendedRuntimeSummary extends RuntimeSummary {
   enabled?: boolean;
 }
 
+/** An API key says nothing about a subscription, so that login stays `unknown` (docs/protocol.md, `runtimes[].apiKeyAuth`). */
+export function isRuntimeSignedIn(row: Pick<RuntimeSummary, "login" | "apiKeyAuth">): boolean {
+  return row.login === "logged_in" || (row.login === "unknown" && row.apiKeyAuth === true);
+}
+
 /**
  * IRON RULE (`bosun-uxui/02-home-composer-statusbar.md` & `06-mobile.md`):
  * ONLY show runtimes that are:
  *   1. Known & visible in V1 UI (`visibleInV1`)
  *   2. Installed (`installed !== false`)
  *   3. Enabled (not in `machine.disabledRuntimes` and `enabled !== false`)
- *   4. Logged in (`login === "logged_in"`)
+ *   4. Signed in, with a subscription or an API key (`isRuntimeSignedIn`)
  *   5. Healthy (`healthy !== false`)
  *   6. Not blocked (`!machine.blockedRuntimes?.includes(row.id)` and `!row.buildState`)
  */
@@ -175,7 +180,7 @@ export function isRuntimeVisibleOnMachine(
   if (machine.disabledRuntimes?.includes(row.id)) return false;
   if (machine.blockedRuntimes?.includes(row.id)) return false;
   if (row.buildState !== undefined) return false;
-  if (row.login !== "logged_in") return false;
+  if (!isRuntimeSignedIn(row)) return false;
   if (row.healthy === false) return false;
   return true;
 }

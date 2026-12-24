@@ -98,10 +98,15 @@ pub struct RuntimeStatusView {
 }
 
 impl RuntimeStatusView {
+    /// An API key says nothing about a subscription, so `logged_in` stays false for it.
+    pub fn is_signed_in(&self) -> bool {
+        self.logged_in || self.api_key_auth
+    }
+
     /// Bosun iron rule: only `installed && enabled && logged_in && healthy` runtimes may appear
     /// in new-thread pickers, model selectors, or status bars.
     pub fn is_visible(&self) -> bool {
-        self.installed && self.enabled && self.logged_in && self.healthy
+        self.installed && self.enabled && self.is_signed_in() && self.healthy
     }
 }
 
@@ -520,6 +525,9 @@ pub enum TimelineItemView {
         cwd: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         hosts: Vec<String>,
+        /// The parts of the action that give more than `command` and the changes show.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grants: Option<serde_json::Value>,
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         diff: Option<String>,
@@ -546,6 +554,9 @@ pub enum TimelineItemView {
         /// Closed without an answer (skipped, cancelled or expired).
         #[serde(default)]
         skipped: bool,
+        /// The agent does not wait for it. It is open until the person's next message, which is the answer.
+        #[serde(default)]
+        follow_up: bool,
         ts_ms: i64,
     },
     PlanReview {
@@ -989,9 +1000,6 @@ pub struct IncomingTaskView {
     pub machine_id: String,
     /// The newest `task_request` record, as the machine wrote it.
     pub record: serde_json::Value,
-    /// The whole task, when this device has the approval that lists it. The record holds only its beginning.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub full_text: Option<String>,
 }
 
 /// Top-level immutable snapshot of the Bosun Desktop client state.

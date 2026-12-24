@@ -233,14 +233,12 @@ impl History {
 }
 
 fn read_local(shared: &EngineShared, thread: &str) -> Option<History> {
-    let last_epoch = shared.events.head(thread).ok()??.epoch;
+    shared.events.head(thread).ok()??;
     let mut history = History::default();
-    for epoch in 0..=last_epoch {
-        for page in shared.events.record_pages(thread, epoch) {
-            for record in page.ok()? {
-                if let Ok(body) = serde_json::from_str(&record.payload_json) {
-                    history.add(body);
-                }
+    for page in shared.events.record_pages(thread) {
+        for record in page.ok()? {
+            if let Ok(body) = serde_json::from_str(&record.payload_json) {
+                history.add(body);
             }
         }
     }

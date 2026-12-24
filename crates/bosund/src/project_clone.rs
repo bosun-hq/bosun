@@ -1,26 +1,25 @@
 //! `project_clone`: clones a repository into a folder on this machine and registers it as a
 //! project (protocol §11.5.2).
 
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
+use std::process::{Command, Stdio};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use chrono::Utc;
 use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::config::user_home;
-use crate::crypto::{build_command, result_command_id};
 use crate::engine::{EngineSession, EngineShared};
 use crate::files::{
     denied_project_component, is_folder_name, validate_project_path, ProjectFolderBrowser,
 };
 use crate::identity_ext::DeviceInfo;
 use crate::projects::{normalize_git_remote, ProjectRegistry};
-use crate::service::uuid_v4;
+use crate::service::{create_private_dir, uuid_v4};
 use crate::workspace_bundle::git_command;
 
 const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
@@ -133,15 +132,11 @@ pub async fn clone_project(
     bosun_home: &Path,
     projects: &ProjectRegistry,
 ) -> Result<String, Reason> {
-    clone_with(
-        request,
-        home,
-        bosun_home,
-        projects,
-        OsStr::new("ssh"),
-        CLONE_TIMEOUT,
-    )
-    .await
+    // Settings of a repository around the folder don't count for a new clone.
+    let ssh = tokio::task::spawn_blocking(|| SshCommand::of(Path::new("/")))
+        .await
+        .map_err(|_| "unavailable")?;
+    clone_with(request, home, bosun_home, projects, &ssh, CLONE_TIMEOUT).await
 }
 
 async fn clone_with(
@@ -149,7 +144,7 @@ async fn clone_with(
     home: &Path,
     bosun_home: &Path,
     projects: &ProjectRegistry,
-    ssh: &OsStr,
+    ssh: &SshCommand,
     timeout: Duration,
 ) -> Result<String, Reason> {
     let CloneRequest {
@@ -158,15 +153,13 @@ async fn clone_with(
         name,
     } = request;
     // The clone gets its name only when it is complete, so a failure can't leave half a project.
-    let partial = Partial(parent.join(format!(".bosun-clone-{}", uuid_v4())));
-    fs::create_dir(&partial.0).map_err(|_| "not_readable")?;
-    let checkout = partial.0.join("checkout");
-    let log = partial.0.join("log");
+    let partial = Partial::note(bosun_home, &parent)?;
+    fs::create_dir(&partial.dir).map_err(|_| "not_readable")?;
+    let checkout = partial.dir.join("checkout");
+    let log = partial.dir.join("log");
     let stderr = fs::File::create(&log).map_err(|_| "unavailable")?;
 
-    let mut ssh_command = ssh.to_owned();
-    ssh_command.push(" -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=no");
-    let mut cmd = git_command(&partial.0);
+    let mut cmd = git_command(&partial.dir);
     cmd.args([
         "-c",
         "core.askPass=",
@@ -182,13 +175,12 @@ async fn clone_with(
     .arg(&checkout)
     // This wins over any protocol setting in the user's configuration.
     .env("GIT_ALLOW_PROTOCOL", "https:ssh")
-    .env("GIT_SSH_COMMAND", ssh_command)
-    .env("GIT_SSH_VARIANT", "ssh")
     .env("GCM_INTERACTIVE", "never")
     .env_remove("SSH_ASKPASS")
     .stdin(Stdio::null())
     .stdout(Stdio::null())
     .stderr(stderr);
+    ssh.apply(&mut cmd);
     let mut child = tokio::process::Command::from(cmd)
         .kill_on_drop(true)
         .spawn()
@@ -270,13 +262,93 @@ fn failure_reason(text: &str) -> Reason {
     }
 }
 
+/// The SSH program and options the person set up for Git, so their keys and hosts keep working.
+pub(crate) struct SshCommand {
+    command: OsString,
+    /// `GIT_SSH_VARIANT` or `ssh.variant`.
+    variant: Option<OsString>,
+}
+
+impl SshCommand {
+    /// Looks in the order Git does. `dir` decides which repository's configuration counts.
+    pub(crate) fn of(dir: &Path) -> Self {
+        let var = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+        let setting = |name: &str| {
+            let out = git_command(dir).args(["config", "--get", name]).stdin(Stdio::null()).output().ok()?;
+            let value = String::from_utf8(out.stdout).ok()?;
+            Some(OsString::from(value.trim_end())).filter(|value| out.status.success() && !value.is_empty())
+        };
+        // `GIT_SSH` names a program. The others are shell commands.
+        let program = |path: OsString| {
+            path.to_str().map(|path| format!("'{}'", path.replace('\'', "'\\''")).into())
+        };
+        Self {
+            command: var("GIT_SSH_COMMAND")
+                .or_else(|| setting("core.sshCommand"))
+                .or_else(|| var("GIT_SSH").and_then(program))
+                .unwrap_or_else(|| "ssh".into()),
+            variant: var("GIT_SSH_VARIANT").or_else(|| setting("ssh.variant")),
+        }
+    }
+
+    /// Makes `cmd` use it without asking anything. Other programs than OpenSSH don't know the
+    /// options for that.
+    pub(crate) fn apply(&self, cmd: &mut Command) {
+        let mut command = self.command.clone();
+        let openssh = self.variant.as_ref().is_none_or(|v| v == "ssh" || v == "auto");
+        if openssh {
+            command.push(" -o BatchMode=yes -o ConnectTimeout=20 -o ControlMaster=no");
+        }
+        cmd.env("GIT_SSH_COMMAND", command);
+        match &self.variant {
+            Some(variant) if !openssh => cmd.env("GIT_SSH_VARIANT", variant),
+            _ => cmd.env("GIT_SSH_VARIANT", "ssh"),
+        };
+    }
+}
+
 /// The clone's private directory, removed on every way out.
-struct Partial(PathBuf);
+pub(crate) struct Partial {
+    dir: PathBuf,
+    /// Names the directory while it exists, for the case that the daemon ends meanwhile.
+    note: PathBuf,
+}
+
+const PARTIAL_PREFIX: &str = ".bosun-clone-";
+
+impl Partial {
+    fn note(bosun_home: &Path, parent: &Path) -> Result<Self, Reason> {
+        let id = uuid_v4();
+        let notes = bosun_home.join("clones");
+        create_private_dir(&notes).map_err(|_| "unavailable")?;
+        let partial = Self { dir: parent.join(format!("{PARTIAL_PREFIX}{id}")), note: notes.join(id) };
+        fs::write(&partial.note, partial.dir.as_os_str().as_bytes()).map_err(|_| "unavailable")?;
+        Ok(partial)
+    }
+}
 
 impl Drop for Partial {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        let _ = fs::remove_dir_all(&self.dir);
+        // A drive that isn't there now may still have it.
+        let gone = fs::symlink_metadata(&self.dir).is_err() && self.dir.parent().is_some_and(Path::is_dir);
+        if gone {
+            let _ = fs::remove_file(&self.note);
+        }
     }
+}
+
+/// The clones that were running when the daemon ended. Dropping one removes it.
+pub(crate) fn interrupted(bosun_home: &Path) -> Vec<Partial> {
+    let notes = fs::read_dir(bosun_home.join("clones")).into_iter().flatten().flatten();
+    notes
+        .filter_map(|entry| {
+            let dir = PathBuf::from(OsString::from_vec(fs::read(entry.path()).ok()?));
+            let own = format!("{PARTIAL_PREFIX}{}", entry.file_name().to_str()?);
+            (dir.is_absolute() && dir.file_name()? == own.as_str())
+                .then(|| Partial { dir, note: entry.path() })
+        })
+        .collect()
 }
 
 /// Ends Git's helpers, such as `ssh`, also when the daemon stops while it waits.
@@ -322,48 +394,23 @@ pub(crate) fn handle_project_clone(
     let shared = Arc::clone(shared);
     let sender = sender.clone();
     let cmd_id = cmd_id.to_owned();
-    let route = session.route;
-    let ckpt = session.list.checkpoint().ok();
+    let session = session.detached(&shared);
+    let later = shared.commands.later(&sender.device, &cmd_id);
     tokio::spawn(async move {
         let _slot = slot;
         let result = clone_project(request, &home, &shared.paths.home, &shared.projects).await;
-        let mut reply = Map::new();
+        // The connection may have been replaced meanwhile, so this uses the current one.
+        let session = session.detached(&shared);
         match result {
             Ok(project) => {
                 shared.discovery_notify.notify_one();
-                reply.insert("outcome".into(), json!("accepted"));
-                reply.insert("disposition".into(), json!("applied"));
+                let mut reply = Map::new();
                 reply.insert("project".into(), json!(project));
+                session.send_accepted(&shared, &sender, &cmd_id, "applied", reply);
             }
-            Err(reason) => {
-                reply.insert("outcome".into(), json!("rejected"));
-                reply.insert("reason".into(), json!(reason));
-            }
+            Err(reason) => session.send_rejected(&shared, &sender, &cmd_id, reason),
         }
-        reply.insert("op".into(), json!("command_result"));
-        reply.insert("replyTo".into(), json!(cmd_id));
-        reply.insert("at".into(), json!(Utc::now().timestamp_millis()));
-        if let Some(ckpt) = ckpt.and_then(|ckpt| serde_json::to_value(ckpt).ok()) {
-            reply.insert("ckpt".into(), ckpt);
-        }
-        // The connection may have been replaced meanwhile, so this uses the current one.
-        let sent = result_command_id(&sender.device, &shared.identity.device, &cmd_id)
-            .and_then(|id| {
-                build_command(
-                    &shared.identity,
-                    &sender.device,
-                    &sender.box_pub,
-                    &id,
-                    &Value::Object(reply),
-                    None,
-                    None,
-                )
-            })
-            .ok()
-            .and_then(|envelope| serde_json::to_string(&envelope).ok());
-        if let Some(raw) = sent {
-            shared.send_raw_envelope_on(route, raw);
-        }
+        later.done(&session);
     });
 }
 

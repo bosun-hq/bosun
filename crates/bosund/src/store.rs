@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::config::BosunPaths;
 use crate::crypto::{base32_encode, random_bytes};
+use crate::project_context::SeenContext;
 use crate::protocol::{
     QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
     RuntimeQuotaGroup,
@@ -116,7 +117,7 @@ pub(crate) struct OutboxRecord {
 }
 
 pub struct EventStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl EventStore {
@@ -168,8 +169,16 @@ impl EventStore {
                recipient TEXT NOT NULL,
                envelope  TEXT NOT NULL,
                UNIQUE (scope, key_id, recipient)
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS project_context_seen (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               session   TEXT NOT NULL,
+               source    TEXT NOT NULL,
+               rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;",
         )?;
+        conn.execute_batch(crate::account_store::SCHEMA)?;
+        conn.execute_batch(crate::s3_deletes::SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -215,18 +224,6 @@ impl EventStore {
             )
             .optional()?;
         Ok(row)
-    }
-
-    /// Removes everything stored about a deleted thread.
-    pub fn purge_thread(&self, thread_id: &str) -> Result<(), StoreError> {
-        let mut conn = self.conn.lock().unwrap();
-        let tx = conn.transaction()?;
-        tx.execute("DELETE FROM uplink_grants WHERE scope = ?1", params![thread_id])?;
-        for table in ["records", "uplink_outbox", "uplink_cursor", "threads"] {
-            tx.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), params![thread_id])?;
-        }
-        tx.commit()?;
-        Ok(())
     }
 
     pub fn list_threads(&self) -> Result<Vec<ThreadRow>, StoreError> {
@@ -404,60 +401,44 @@ impl EventStore {
              ORDER BY epoch DESC, seq DESC LIMIT 1",
             params![thread, log_epoch, seq], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)),
         ).optional()?.unwrap_or((log_epoch, seq));
-        // Never allow the record/byte limits below to hide a secret request.
-        // Even later assistant messages may quote its unlabelled value.
-        let secret: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
-            params![thread, log_epoch, seq], |r| r.get(0),
+        Ok(Some((source, history_before(&conn, thread, log_epoch, seq)?)))
+    }
+
+    /// The conversation to give a new native session of the same runtime when the thread has had
+    /// turns but no session holds them any more. `item` is the message about to be sent.
+    pub(crate) fn lost_session_history(
+        &self,
+        thread: &str,
+        item: Option<&str>,
+        current_run: &str,
+    ) -> Result<Option<Vec<crate::protocol::RecordBody>>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let position = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+        let sent = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json,'$.item') = ?2 ORDER BY epoch, seq LIMIT 1",
+            params![thread, item], position,
+        ).optional()?.unwrap_or((i64::MAX, i64::MAX));
+        let last_run = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+             AND json_extract(payload_json,'$.kind') = 'run'
+             AND json_extract(payload_json,'$.item') <> ?4
+             AND json_extract(payload_json,'$.status') <> 'running'
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, sent.0, sent.1, current_run], position,
+        ).optional()?;
+        let Some(last_run) = last_run else { return Ok(None) };
+        let (epoch, seq) = if sent.0 == i64::MAX { last_run } else { sent };
+        history_before(&conn, thread, epoch, seq).map(Some)
+    }
+
+    /// Forgets the native session, so the next turn starts a new one.
+    pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE threads SET native_session_id = NULL, updated_at = ?2 WHERE thread_id = ?1",
+            params![thread_id, now_ms()],
         )?;
-        if secret {
-            return Ok(Some((source, Vec::new())));
-        }
-        // Limit memory independently of thread length. Load interaction binds
-        // for masking only. No reasoning, native payloads or tool output on wire.
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3)
-             AND json_extract(payload_json,'$.kind') IN
-                 ('user_message','assistant_message','command','tool_call','file_change','plan',
-                  'approval_request','question','plan_review')
-             ORDER BY epoch DESC, seq DESC LIMIT 512",
-        )?;
-        let mut rows = stmt.query(params![thread, log_epoch, seq])?;
-        let mut history = Vec::new();
-        let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            bytes += raw.len();
-            if bytes > 2 * 1024 * 1024 {
-                break;
-            }
-            history.push(serde_json::from_str(&raw)?);
-        }
-        history.reverse();
-        // Older/large interactions can lie outside that window. Read just their
-        // binding keys. Fail closed on an unusually large key set.
-        let mut binds = conn.prepare(
-            "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
-             WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
-             AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
-        )?;
-        let mut keys = binds.query(params![thread, log_epoch, seq])?;
-        let mut count = 0;
-        while let Some(row) = keys.next()? {
-            let key: String = row.get(0)?;
-            count += 1;
-            if count > 1024 || key.len() > 1024 {
-                return Ok(Some((source, Vec::new())));
-            }
-            history.push(crate::protocol::RecordBody {
-                kind: "approval_request".into(), item: String::new(), run: None,
-                ts: 0, status: "completed".into(), native: None,
-                data: serde_json::json!({"bind":key}),
-            });
-        }
-        Ok(Some((source, history)))
+        Ok(())
     }
 
     pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
@@ -515,18 +496,17 @@ impl EventStore {
         Ok(rows)
     }
 
-    /// All records of an epoch in order, a page at a time.
+    /// All records of a thread in order, a page at a time.
     pub(crate) fn record_pages<'a>(
         &'a self,
         thread_id: &'a str,
-        epoch: u64,
     ) -> impl Iterator<Item = Result<Vec<StoredRecord>, StoreError>> + 'a {
         const PAGE: usize = 1024;
-        let mut after = Some(0);
+        let mut after = Some((0, 0));
         std::iter::from_fn(move || {
-            let page = self.read_records(thread_id, epoch, after?, PAGE);
+            let page = self.records_after(thread_id, after?, PAGE);
             after = match &page {
-                Ok(records) if records.len() == PAGE => records.last().map(|r| r.seq),
+                Ok(records) if records.len() == PAGE => records.last().map(|r| (r.epoch, r.seq)),
                 _ => None,
             };
             Some(page)
@@ -694,6 +674,56 @@ impl EventStore {
             .optional()?)
     }
 
+    /// Returns the status of the newest stored record of `kind`, across epochs.
+    pub(crate) fn latest_status_of_kind(
+        &self,
+        thread_id: &str,
+        kind: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.status') FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn seen_project_context(&self, thread_id: &str) -> Result<Option<SeenContext>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT session, source, rev FROM project_context_seen WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok(SeenContext { session: r.get(0)?, source: r.get(1)?, rev: r.get(2)? }),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_seen_project_context(
+        &self,
+        thread_id: &str,
+        seen: Option<&SeenContext>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match seen {
+            None => conn.execute("DELETE FROM project_context_seen WHERE thread_id = ?1", params![thread_id])?,
+            Some(seen) => conn.execute(
+                "INSERT OR REPLACE INTO project_context_seen (thread_id, session, source, rev)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, seen.session, seen.source, seen.rev],
+            )?,
+        };
+        Ok(())
+    }
+
     /// Returns the stored `record_hash` for a specific `(thread_id, epoch, seq)` row.
     pub fn get_record_hash(
         &self,
@@ -756,6 +786,16 @@ impl EventStore {
 // ---------------------------------------------------------------------------
 // 2. QueueStore (`queue.sqlite`) — durable always-sendable per-thread queue
 // ---------------------------------------------------------------------------
+
+/// What becomes of a message whose turn ended with the process. The runtime may have acted on it, so
+/// it is never sent twice unasked.
+pub(crate) enum AfterRestart {
+    Stop,
+    /// The next turn goes on with the work of the interrupted one.
+    Continue,
+    /// It stays in the queue until the user has decided.
+    Ask,
+}
 
 pub struct QueueStore {
     conn: Mutex<Connection>,
@@ -1283,14 +1323,60 @@ impl QueueStore {
         Ok(())
     }
 
+    /// Notes that the runtime is about to get the messages that this thread's turn took.
+    pub(crate) fn mark_sent(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET payload_json = json_set(payload_json, '$.sent', json('true'))
+             WHERE thread_id = ?1 AND status = 'delivering'",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Settles messages whose turn ended with the last process.
+    pub(crate) fn settle_sent(&self, after: impl Fn(&str) -> AfterRestart) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sent: Vec<(String, String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, coalesce(json_extract(payload_json, '$.continues'), 0) FROM message_queue
+                 WHERE status IN ('queued', 'delivering') AND json_extract(payload_json, '$.sent')
+                 ORDER BY thread_id, sort_order, queue_seq",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut continued = std::collections::HashSet::new();
+        for (id, thread, again) in &sent {
+            let sql = match after(thread) {
+                AfterRestart::Ask => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(payload_json, '$.sent') WHERE id = ?1"
+                }
+                // Once, so work that ends the process cannot do so forever.
+                AfterRestart::Continue if !again && continued.insert(thread) => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(json_set(payload_json, '$.continues', json('true')), '$.sent') WHERE id = ?1"
+                }
+                _ => "UPDATE message_queue SET status = 'delivered', updated_at = ?2 WHERE id = ?1",
+            };
+            tx.execute(sql, params![id, now_ms()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Crash recovery on startup: resets any `'delivering'` rows left by an unclean exit
     /// back to `'queued'`, and returns the distinct thread IDs that have pending queued items.
+    /// The run that such a message named is over, so its next turn gets a new one.
     pub fn recover_in_flight(&self) -> Result<(usize, Vec<String>), StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let reset = tx.execute(
-            "UPDATE message_queue SET status = 'queued', updated_at = ?1
+            "UPDATE message_queue SET status = 'queued', updated_at = ?1,
+               payload_json = CASE WHEN json_extract(payload_json, '$.run') IS NULL THEN payload_json
+                 ELSE json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run') END
              WHERE status = 'delivering'",
             params![ts],
         )?;
@@ -2082,6 +2168,69 @@ impl DaemonStores {
         let _ = self.usage.checkpoint_truncate()?;
         Ok(())
     }
+}
+
+/// Records fit for a history prefix, in writer order, before one position in the log.
+fn history_before(
+    conn: &Connection,
+    thread: &str,
+    log_epoch: i64,
+    seq: i64,
+) -> Result<Vec<crate::protocol::RecordBody>, StoreError> {
+    // Never allow the record/byte limits below to hide a secret request.
+    // Even later assistant messages may quote its unlabelled value.
+    let secret: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
+        params![thread, log_epoch, seq], |r| r.get(0),
+    )?;
+    if secret {
+        return Ok(Vec::new());
+    }
+    // Limit memory independently of thread length. Load interaction binds
+    // for masking only. No reasoning, native payloads or tool output on wire.
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3)
+         AND json_extract(payload_json,'$.kind') IN
+             ('user_message','assistant_message','command','tool_call','file_change','plan',
+              'approval_request','question','plan_review')
+         ORDER BY epoch DESC, seq DESC LIMIT 512",
+    )?;
+    let mut rows = stmt.query(params![thread, log_epoch, seq])?;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        bytes += raw.len();
+        if bytes > 2 * 1024 * 1024 {
+            break;
+        }
+        history.push(serde_json::from_str(&raw)?);
+    }
+    history.reverse();
+    // Older/large interactions can lie outside that window. Read just their
+    // binding keys. Fail closed on an unusually large key set.
+    let mut binds = conn.prepare(
+        "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
+         WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+         AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
+    )?;
+    let mut keys = binds.query(params![thread, log_epoch, seq])?;
+    let mut count = 0;
+    while let Some(row) = keys.next()? {
+        let key: String = row.get(0)?;
+        count += 1;
+        if count > 1024 || key.len() > 1024 {
+            return Ok(Vec::new());
+        }
+        history.push(crate::protocol::RecordBody {
+            kind: "approval_request".into(), item: String::new(), run: None,
+            ts: 0, status: "completed".into(), native: None,
+            data: serde_json::json!({"bind":key}),
+        });
+    }
+    Ok(history)
 }
 
 #[cfg(test)]

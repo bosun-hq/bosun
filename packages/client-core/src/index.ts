@@ -13,6 +13,7 @@ export * from "./models/quota-view-model.ts";
 export * from "./models/status.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/daemon-text.ts";
+export * from "./models/thread-messages.ts";
 export * from "./models/incoming-tasks.ts";
 export * from "./models/project-context.ts";
 export * from "./models/project-homes.ts";
