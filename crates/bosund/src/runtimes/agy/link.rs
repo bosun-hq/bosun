@@ -797,7 +797,7 @@ impl AcpProcess {
             .kill_on_drop(true);
         AgentGroup::prepare(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
-        let group = Mutex::new(group.track(&child));
+        let group = Mutex::new(group.track(&child, &env));
         let missing = || AdapterError::Unavailable(RuntimeId::Agy, "missing stdio".into());
         let stdin = child.stdin.take().ok_or_else(missing)?;
         let stdout = child.stdout.take().ok_or_else(missing)?;

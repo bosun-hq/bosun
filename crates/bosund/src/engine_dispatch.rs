@@ -140,6 +140,12 @@ pub(crate) async fn dispatch_command(
     if let Some(reason) = crate::native_import::refusal(shared, op, body) {
         return send_op_rejection(session, shared, sender, cmd_id, op, reason);
     }
+    if crate::worktree_cleanup::starts_work(op)
+        && body["thread"].as_str().is_some_and(|thread| shared.worktree_is_gone(thread))
+    {
+        shared.settle_missing_worktree(body["thread"].as_str().unwrap_or_default());
+        return session.send_rejected(shared, sender, cmd_id, "closed");
+    }
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
@@ -422,6 +428,9 @@ pub(crate) async fn handle_device_direct_message(
 
     // Keep TerminalManager's DeviceList view synced with the latest verified list.
     shared.sync_terminal_device_list(&session.list);
+    if crate::ports::receive(shared, msg, source.into()) {
+        return;
+    }
     let resolver = EngineTerminalCwdResolver {
         shared: Arc::clone(shared),
     };
@@ -591,6 +600,11 @@ fn create_thread(
     }
 
     let restored = carried.and_then(|c| c.snapshot.map(|snapshot| (snapshot, c.dest)));
+    // Until the thread is known, nothing else shows that it needs the worktree.
+    let _attaching = match &parsed.workspace {
+        WorkspaceSelection::Attach { worktree } => Some(shared.attach_worktree(worktree)?),
+        _ => None,
+    };
     let (project_id, project_name, cwd, workspace_root, worktree_id, ws_meta) =
         match &parsed.project {
             None => {
@@ -2141,7 +2155,7 @@ async fn handle_thread_delete(
         shared.terminals.has_thread(thread)
             || shared.account_copy_of(thread).is_some_and(|copy| shared.terminals.has_thread(&copy))
     };
-    if threads.iter().any(has_terminal) {
+    if threads.iter().any(|thread| has_terminal(thread) || shared.has_port(thread)) {
         return send_del_rejected(session, "busy");
     }
     if let Err(reason) = crate::thread_removal::check_children_elsewhere(shared, &threads).await {
@@ -2533,70 +2547,13 @@ fn handle_project_workspaces(
 
 async fn handle_workspace_action(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    let keep = |workspace: &str, discard| thread_move::keeps_worktree(shared, workspace, discard);
-    match files::apply_workspace_action_unless(body, &shared.projects, keep) {
-        Ok(_) => {
-            let cfg = files::WorkspaceCleanupConfig::load(&shared.paths.home);
-            let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-            if let Some(ws_id) = body
-                .get("workspace")
-                .and_then(Value::as_str)
-                .filter(|id| is_thread_id(id))
-            {
-                let tracked_cwd = {
-                    let threads = shared.threads.lock().unwrap();
-                    threads.get(ws_id).map(|st| st.cwd.clone())
-                };
-                if let Some(wt_cwd) = tracked_cwd {
-                    let pinned = cfg.pinned.contains(ws_id);
-                    let cleaned = matches!(action, "clean_now" | "discard") && !wt_cwd.exists();
-                    // The commit the worktree started from. The current one only stands in for it when it is unknown.
-                    let base_commit = shared
-                        .events
-                        .latest_record_of_item(ws_id, "itm_workspace")
-                        .ok()
-                        .flatten()
-                        .and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok())
-                        .and_then(|body| body.data["baseCommit"].as_str().map(str::to_owned))
-                        .or_else(|| files::probe_git_branch_and_head(&wt_cwd).1);
-                    if let Some(base_commit) = base_commit {
-                        let mut data = json!({
-                            "id": ws_id,
-                            "owner": shared.identity.device,
-                            "branch": format!("bosun/{ws_id}"),
-                            "baseCommit": base_commit,
-                            "pinned": if cleaned { false } else { pinned },
-                            "state": if cleaned { "cleaned" } else { "active" },
-                            "cleanAt": Value::Null,
-                        });
-                        if cleaned {
-                            data["bytes"] = json!(0u64);
-                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd, ws_id) {
-                            data["dirty"] = json!(dirty);
-                            data["unpushed"] = json!(unpushed);
-                        }
-                        let _ = shared.emit_thread_record(
-                            ws_id,
-                            &RecordBody {
-                                item: "itm_workspace".to_owned(),
-                                kind: "workspace".to_owned(),
-                                run: None,
-                                ts: Utc::now().timestamp_millis(),
-                                status: "completed".to_owned(),
-                                data,
-                                native: None,
-                            },
-                        );
-                    }
-                }
-            }
-            *shared.workspace_cleanup.lock().unwrap() = cfg;
-            shared.refresh_worktrees_bytes_async();
+    match shared.apply_worktree_command(body).await {
+        Ok(()) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }
@@ -2606,7 +2563,7 @@ async fn handle_workspace_action(
 
 async fn handle_workspace_cleanup_settings(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
@@ -2617,6 +2574,7 @@ async fn handle_workspace_cleanup_settings(
     };
     match res {
         Ok(_) => {
+            crate::worktree_cleanup::settings_changed(shared);
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }
@@ -2969,16 +2927,40 @@ async fn handle_pr_or_github_command(
         Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
     };
 
+    if prs::is_github_preview_op(op) {
+        let thread = thread_opt.unwrap_or_default();
+        let read = shared.github_previews.read(&sender.device, &thread, &cwd, body).await;
+        // The thread may have gone elsewhere meanwhile.
+        let read = read.and_then(|preview| match resolve_target_root(shared, body) {
+            Ok((root, _)) if root == cwd => Ok(preview),
+            _ => Err("not_found".into()),
+        });
+        return match read {
+            Ok(preview) => {
+                let extra = Map::from_iter([("thread".into(), json!(thread)), ("githubPreview".into(), preview)]);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(failure) => {
+                let mut map = Map::from_iter([("outcome".into(), json!("rejected")), ("reason".into(), json!(failure.code))]);
+                map.extend(failure.retry_at.map(|at| ("retryAt".to_owned(), json!(at))));
+                session.send_command_result(shared, sender, cmd_id, map);
+            }
+        };
+    }
+
     let res = match op {
         "pr.read" | "pr.detail" => prs::handle_pr_read(body, &cwd).await,
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
         "pr.diff" => prs::handle_pr_diff(body, &cwd).await,
-        "pr.merge" => prs::handle_pr_merge(body, &cwd).await,
+        "pr.mergeTarget" | "pr.merge" => match thread_opt.as_deref() {
+            None => Err("invalid"),
+            Some(thread) if op == "pr.merge" => shared.merge_pr(thread, body).await,
+            Some(thread) => shared.pr_merge_target(thread).await.map(|target| json!({ "pr": target })),
+        },
         "pr.checkout" => match shared.checkout_refusal(thread_opt.as_deref(), &cwd) {
             Some(code) => Err(code),
             None => prs::handle_pr_checkout(body, &cwd).await,
         },
-        "github.preview" | "github.previewPage" => prs::handle_github_preview(body, &cwd).await,
         _ => Err("unsupported_op"),
     };
 
@@ -2995,17 +2977,22 @@ async fn handle_pr_or_github_command(
             }
             session.send_accepted(shared, sender, cmd_id, "applied", extra);
         }
-        Err(reason) => {
-            if prs::is_github_preview_op(op) && reason == "rate_limited" {
-                let mut map = Map::new();
-                map.insert("outcome".into(), json!("rejected"));
-                map.insert("reason".into(), json!(reason));
-                map.insert("retryAt".into(), json!(Utc::now().timestamp_millis() + 60_000));
-                session.send_command_result(shared, sender, cmd_id, map);
-            } else {
-                session.send_rejected(shared, sender, cmd_id, reason);
-            }
+        Err("indeterminate") => {
+            let mut map = Map::new();
+            map.insert("outcome".into(), json!("indeterminate"));
+            map.insert("reason".into(), json!("delivery_unknown"));
+            session.send_command_result(shared, sender, cmd_id, map);
         }
+        Err(detail) if op == "pr.checkout" && prs::PR_CHECKOUT_REFUSAL_DETAILS.contains(&detail) => {
+            let mut map = Map::new();
+            map.insert("outcome".into(), json!("rejected"));
+            map.insert("reason".into(), json!("unavailable"));
+            if body["refusalDetails"] == true {
+                map.insert("detail".into(), json!(detail));
+            }
+            session.send_command_result(shared, sender, cmd_id, map);
+        }
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
     }
 }
 

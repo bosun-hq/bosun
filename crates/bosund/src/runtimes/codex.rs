@@ -1913,7 +1913,7 @@ impl CodexProcess {
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        let group = group.track(&child);
+        let group = group.track(&child, &env);
         let stdin = child
             .stdin
             .take()

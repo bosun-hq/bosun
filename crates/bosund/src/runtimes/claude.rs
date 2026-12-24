@@ -2020,7 +2020,7 @@ impl ClaudeAdapter {
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Claude, e))?;
-        let group = self.group.track(&child);
+        let group = self.group.track(&child, &env);
         let stdin = child
             .stdin
             .take()

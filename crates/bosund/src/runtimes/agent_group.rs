@@ -3,9 +3,12 @@
 //! An adapter's turn holds the lock of its process while it runs. Stopping goes through this handle
 //! instead, so it never waits for a turn, and it reaches the helpers the agent started as well.
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::process::{Child, Command};
+
+use crate::agent_session;
 
 const STOP_GRACE: Duration = Duration::from_millis(1_000);
 
@@ -27,8 +30,12 @@ impl AgentGroup {
         let _ = cmd;
     }
 
-    pub(crate) fn track(&self, child: &Child) -> AgentGroupGuard {
+    /// `env` is the agent's environment, which names its thread.
+    pub(crate) fn track(&self, child: &Child, env: &HashMap<String, String>) -> AgentGroupGuard {
         let pid = child.id();
+        if let (Some(pid), Some(thread)) = (pid, env.get("BOSUN_THREAD_ID")) {
+            agent_session::agent_started(pid, thread);
+        }
         *self.0.lock().unwrap() = pid;
         AgentGroupGuard { group: self.clone(), pid }
     }
@@ -87,6 +94,7 @@ impl AgentGroupGuard {
     pub(crate) fn finish(&mut self) {
         let Some(pid) = self.pid.take() else { return };
         self.group.signal(pid, true);
+        agent_session::agent_ended(pid);
         let mut current = self.group.0.lock().unwrap();
         if *current == Some(pid) {
             *current = None;
@@ -122,7 +130,7 @@ mod tests {
         AgentGroup::prepare(&mut cmd);
         let child = cmd.spawn().unwrap();
         let group = AgentGroup::default();
-        let guard = group.track(&child);
+        let guard = group.track(&child, &HashMap::new());
         let pid = loop {
             match std::fs::read_to_string(&helper).ok().and_then(|s| s.trim().parse::<i32>().ok()) {
                 Some(pid) => break pid,

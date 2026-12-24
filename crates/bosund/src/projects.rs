@@ -5,7 +5,7 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -74,6 +74,24 @@ struct ProjectsFile {
     /// `pickedHistoryRoots` and `retirement`, kept across a rewrite.
     #[serde(flatten)]
     extra: Map<String, Value>,
+}
+
+impl ProjectsFile {
+    /// Whether an id belongs to a project that was removed. Its threads stay closed, so no folder may take it.
+    fn retired(&self, id: &str) -> bool {
+        let retirement = self.extra.get("retirement").unwrap_or(&Value::Null);
+        let listed = |rows: &Value, name: fn(&Value) -> &Value| {
+            rows.as_array().is_some_and(|rows| rows.iter().any(|row| name(row) == id))
+        };
+        listed(&retirement["reserved"], |row| row) || listed(&retirement["entries"], |row| &row["project"])
+    }
+
+    fn retire(&mut self, id: &str) {
+        let retirement = self.extra.entry("retirement").or_insert_with(|| json!({ "reserved": [], "entries": [] }));
+        if let Some(reserved) = retirement["reserved"].as_array_mut() {
+            reserved.push(json!(id));
+        }
+    }
 }
 
 impl Default for ProjectsFile {
@@ -146,14 +164,15 @@ fn slug_from_path(path: &Path) -> String {
     }
 }
 
-fn compute_project_id(canonical_path: &Path, existing: &[ProjectEntry]) -> String {
+fn compute_project_id(canonical_path: &Path, doc: &ProjectsFile) -> String {
+    let taken = |id: &str| doc.projects.iter().any(|e| e.id == id) || doc.retired(id);
     let slug = slug_from_path(canonical_path);
     let path_str = canonical_path.to_string_lossy();
     let hash = &sha256_bytes_hex(path_str.as_bytes())[..8];
     let base = format!("prj_{slug}_{hash}");
     debug_assert!(is_valid_project_id(&base));
 
-    if !existing.iter().any(|e| e.id == base) {
+    if !taken(&base) {
         return base;
     }
     for n in 2usize.. {
@@ -165,7 +184,7 @@ fn compute_project_id(canonical_path: &Path, existing: &[ProjectEntry]) -> Strin
             &base
         };
         let candidate = format!("{prefix}{suffix}");
-        if !existing.iter().any(|e| e.id == candidate) {
+        if !taken(&candidate) {
             return candidate;
         }
     }
@@ -653,16 +672,16 @@ impl ProjectRegistry {
         let remote = probe_git_remote(&canonical);
         let dirty = probe_git_dirty(&canonical);
 
-        self.change(|entries| {
-            if let Some(existing) = registered(entries) {
+        self.change(|doc| {
+            if let Some(existing) = registered(&doc.projects) {
                 return Ok(((existing, true), false));
             }
             let id = match id {
-                Some(id) if entries.iter().any(|e| e.id == id) => {
+                Some(id) if doc.projects.iter().any(|e| e.id == id) || doc.retired(id) => {
                     return Err("project id is unavailable for this directory".into());
                 }
                 Some(id) => id.to_owned(),
-                None => compute_project_id(&canonical, entries),
+                None => compute_project_id(&canonical, doc),
             };
             let raw_name = canonical
                 .file_name()
@@ -678,7 +697,7 @@ impl ProjectRegistry {
                 added_at: Utc::now().timestamp_millis(),
                 extra: Map::new(),
             };
-            entries.push(entry.clone());
+            doc.projects.push(entry.clone());
             Ok(((entry, false), true))
         })
     }
@@ -686,10 +705,13 @@ impl ProjectRegistry {
     /// Removes the registered project with `id`, persisting atomically (`0600`).
     /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if not found.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        self.change(|entries| {
-            let before = entries.len();
-            entries.retain(|e| e.id != id);
-            let removed = entries.len() != before;
+        self.change(|doc| {
+            let before = doc.projects.len();
+            doc.projects.retain(|e| e.id != id);
+            let removed = doc.projects.len() != before;
+            if removed {
+                doc.retire(id);
+            }
             Ok((removed, removed))
         })
     }
@@ -702,12 +724,12 @@ impl ProjectRegistry {
     /// other's project. `edit` returns its result and whether the list changed.
     fn change<T>(
         &self,
-        edit: impl FnOnce(&mut Vec<ProjectEntry>) -> Result<(T, bool), String>,
+        edit: impl FnOnce(&mut ProjectsFile) -> Result<(T, bool), String>,
     ) -> Result<T, String> {
         create_private_dir(&self.bosun_home).map_err(|e| e.to_string())?;
         let _lock = self.write_lock()?;
         let mut doc = read_projects_file(&self.file_path)?;
-        let (result, changed) = edit(&mut doc.projects)?;
+        let (result, changed) = edit(&mut doc)?;
         if changed {
             let mut json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
             json.push('\n');
@@ -948,6 +970,17 @@ mod tests {
         assert_eq!(cli.list().len(), 2);
         assert!(cli.remove("prj_mine").unwrap());
         assert_eq!(daemon.resolve("prj_mine"), None);
+
+        // Its threads stay closed: neither the operator nor a new registration gets the id again.
+        assert_eq!(
+            cli.add_path_as(&b, None, Some("prj_mine")).unwrap_err(),
+            "project id is unavailable for this directory"
+        );
+        let (own, _) = cli.add_path(&a, None).unwrap();
+        assert!(cli.remove(&own.id).unwrap());
+        let (again, _) = daemon.add_path(&a, None).unwrap();
+        assert_eq!(again.id, format!("{}-2", own.id));
+        assert!(cli.remove(&again.id).unwrap());
 
         assert_eq!(
             cli.add_path_as(&a, None, Some("nope")).unwrap_err(),

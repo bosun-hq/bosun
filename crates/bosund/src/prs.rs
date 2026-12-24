@@ -12,7 +12,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -43,10 +42,6 @@ pub const CODEX_RESET_CREDIT_DETAILS_TTL_MS: i64 = 60_000;
 pub const MAX_POLICY_REVISION: i64 = 9_007_199_254_740_991;
 
 pub const PR_DIFF_BYTES: usize = 96 * 1024;
-pub const GITHUB_PREVIEW_BYTES: usize = 96 * 1024;
-pub const GITHUB_BODY_BYTES: usize = 16 * 1024;
-pub const GITHUB_PATCH_BYTES: usize = 64 * 1024;
-pub const GITHUB_PAGE_ROWS: usize = 25;
 pub const MAX_CODEX_RESET_CREDIT_ROWS: usize = 16;
 pub const MAX_CODEX_RESET_CREDIT_COUNT: u64 = 1_000_000;
 pub const MAX_PORT_LISTENERS: usize = 32;
@@ -54,7 +49,7 @@ pub const MAX_PORT_LISTENERS: usize = 32;
 const SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(15);
 const CODEX_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const LSOF_TIMEOUT: Duration = Duration::from_secs(5);
-const GITHUB_HOST: &str = "github.com";
+pub(crate) const GITHUB_HOST: &str = "github.com";
 
 pub const MACHINE_PREFERENCE_REASONS: &[&str] = &[
     "expired",
@@ -545,15 +540,15 @@ pub fn is_github_preview_op(op: &str) -> bool {
 }
 
 #[derive(Debug)]
-struct CmdOutput {
-    status_code: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
-    not_installed: bool,
+pub(crate) struct CmdOutput {
+    pub(crate) status_code: Option<i32>,
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) timed_out: bool,
+    pub(crate) not_installed: bool,
 }
 
-async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> CmdOutput {
+pub(crate) async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> CmdOutput {
     let gh = std::env::var("BOSUN_GH_EXECUTABLE").ok().filter(|v| program == "gh" && !v.is_empty());
     let mut cmd = Command::new(gh.as_deref().unwrap_or(program));
     cmd.args(args)
@@ -568,6 +563,11 @@ async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> C
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
             .env("GH_TELEMETRY", "false");
+        // A sign-in for Bosun alone, instead of the one of `gh`.
+        let saved = std::fs::read_to_string(crate::config::bosun_home().join("github-token"));
+        if let Some(token) = saved.ok().as_deref().map(str::trim).filter(|token| !token.is_empty()) {
+            cmd.env("GH_TOKEN", token);
+        }
     }
     let child = match cmd.spawn() {
         Ok(c) => c,
@@ -723,35 +723,6 @@ pub fn map_gh_merge_error(
     "unavailable"
 }
 
-fn map_gh_preview_error(out: &CmdOutput, status: Option<u16>) -> &'static str {
-    if out.not_installed {
-        return "gh_missing";
-    }
-    if out.timed_out {
-        return "unavailable";
-    }
-    let lower = out.stderr.to_ascii_lowercase();
-    let http = status.or_else(|| extract_http_status_from_stderr(&out.stderr));
-    if http == Some(429) || lower.contains("rate limit") || lower.contains("abuse detection") {
-        return "rate_limited";
-    }
-    if http == Some(401)
-        || out.status_code == Some(4)
-        || lower.contains("not logged in")
-        || lower.contains("gh auth login")
-        || lower.contains("bad credentials")
-    {
-        return "gh_not_logged_in";
-    }
-    if http == Some(403) {
-        return "github_no_access";
-    }
-    if http == Some(404) || lower.contains("not found") {
-        return "not_found";
-    }
-    "unavailable"
-}
-
 async fn detect_git_repo_and_branch(cwd: &Path) -> Result<(String, String), &'static str> {
     let remote = run_cmd("git", &["remote", "get-url", "origin"], cwd, SUBPROCESS_TIMEOUT).await;
     if remote.status_code != Some(0) {
@@ -775,7 +746,7 @@ async fn detect_git_repo_and_branch(cwd: &Path) -> Result<(String, String), &'st
     Ok((repo, branch))
 }
 
-fn parse_github_remote(remote: &str) -> Option<String> {
+pub(crate) fn parse_github_remote(remote: &str) -> Option<String> {
     let stripped = remote
         .strip_prefix("https://github.com/")
         .or_else(|| remote.strip_prefix("ssh://git@github.com/"))
@@ -790,6 +761,42 @@ fn parse_github_remote(remote: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// The pull request of a branch: the open one, or else the newest closed one. Not one from a fork's branch of the
+/// same name.
+pub(crate) async fn snapshot_of_branch(repo: &str, branch: &str, cwd: &Path) -> Result<Option<Value>, &'static str> {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let (path, head) = (format!("repos/{repo}/pulls"), format!("head={owner}:{branch}"));
+    let mut number = None;
+    for state in ["state=open", "state=closed"] {
+        let args = [
+            "api", "--hostname", GITHUB_HOST, "--include", "--method", "GET", "--raw-field", &head, "--raw-field", state,
+            "--raw-field", "per_page=100", "--", &path,
+        ];
+        let out = run_cmd("gh", &args, cwd, SUBPROCESS_TIMEOUT).await;
+        let (status, raw) = split_gh_http(&out.stdout);
+        if out.status_code != Some(0) || matches!(status, Some(400..)) {
+            let code = map_gh_merge_error(status, out.status_code, &out.stderr, out.timed_out, out.not_installed);
+            return Err(if matches!(code, "auth" | "unauthorized") { "auth_required" } else { code });
+        }
+        let pulls: Vec<Value> = serde_json::from_str(raw).map_err(|_| "invalid_response")?;
+        let own = |pr: &&Value| {
+            let from = pr["head"]["repo"]["full_name"].as_str();
+            from.is_some_and(|from| from.eq_ignore_ascii_case(repo)) && pr["head"]["ref"] == branch
+        };
+        let own: Vec<&Value> = pulls.iter().filter(own).collect();
+        if state == "state=open" && own.len() > 1 {
+            return Err("refused");
+        }
+        number = own.first().and_then(|pr| pr["number"].as_u64());
+        if number.is_some() {
+            break;
+        }
+    }
+    let Some(number) = number else { return Ok(None) };
+    let pr = fetch_pr_snapshot_on_demand(&json!({ "repo": repo, "number": number }), cwd).await?;
+    if pr["headBranch"] != branch { Err("invalid_response") } else { Ok(Some(pr)) }
 }
 
 async fn fetch_pr_snapshot_on_demand(
@@ -943,6 +950,22 @@ async fn fetch_pr_snapshot_on_demand(
         return Err("too_large");
     }
     Ok(snapshot)
+}
+
+/// When GitHub merged a pull request of exactly this head into `base`.
+pub(crate) async fn merged_pull_request(cwd: &Path, repo: &str, branch: &str, head: &str, base: &str) -> Option<i64> {
+    let owner = repo.split('/').next()?;
+    let (path, head_field, base_field) = (format!("repos/{repo}/pulls"), format!("head={owner}:{branch}"), format!("base={base}"));
+    let args = [
+        "api", "--hostname", GITHUB_HOST, "--method", "GET", "--raw-field", &head_field, "--raw-field", &base_field,
+        "--raw-field", "state=closed", "--raw-field", "per_page=100", "--", &path,
+    ];
+    let out = run_cmd("gh", &args, cwd, SUBPROCESS_TIMEOUT).await;
+    let pulls: Vec<Value> = serde_json::from_str(&out.stdout).ok().filter(|_| out.status_code == Some(0))?;
+    pulls
+        .iter()
+        .filter(|pr| pr["head"]["sha"] == head && pr["head"]["ref"] == branch && pr["base"]["ref"] == base)
+        .find_map(|pr| parse_iso_ms(pr["merged_at"].as_str()?))
 }
 
 /// On-demand `pr.read` / `pr.detail` handler returning `{ "pr": PrSnapshot }`.
@@ -1099,11 +1122,11 @@ pub async fn handle_pr_merge(body: &Value, cwd: &Path) -> Result<Value, &'static
     )
     .await;
     let (status, raw_body) = split_gh_http(&out.stdout);
-    if out.not_installed
-        || out.timed_out
-        || out.status_code != Some(0)
-        || matches!(status, Some(400..))
-    {
+    if out.timed_out {
+        // The merge may have happened.
+        return Err("indeterminate");
+    }
+    if out.not_installed || out.status_code != Some(0) || matches!(status, Some(400..)) {
         return Err(map_gh_merge_error(
             status,
             out.status_code,
@@ -1127,6 +1150,55 @@ pub async fn handle_pr_merge(body: &Value, cwd: &Path) -> Result<Value, &'static
     Ok(json!({ "pr": { "status": "merged", "commit": commit } }))
 }
 
+pub const PR_CHECKOUT_REFUSAL_DETAILS: [&str; 4] = ["partial_clone", "sparse_checkout", "git_filter", "unsupported_config"];
+
+/// Refuses repositories whose own configuration would run programs, fetch missing objects or hide files during the
+/// checkout. It reads only the file, before any Git command that looks at the working tree.
+fn checkout_config_refusal(root: &Path) -> Result<(), &'static str> {
+    let git = |args: &[&str]| {
+        let (code, out) = crate::files::git(root, args, SUBPROCESS_TIMEOUT).ok_or("unavailable")?;
+        String::from_utf8(out).ok().filter(|_| code == 0).ok_or("unavailable")
+    };
+    let dirs = git(&["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"])?;
+    let (dir, common) = dirs.trim_end().split_once('\n').ok_or("unavailable")?;
+    let (dir, common) = (Path::new(dir), Path::new(common));
+    let exists = |path: std::path::PathBuf| std::fs::symlink_metadata(path).is_ok();
+    if exists(dir.join("config.worktree")) || exists(common.join("objects/info/alternates")) || exists(common.join("info/grafts")) {
+        return Err("unsupported_config");
+    }
+    let config = common.join("config");
+    let config = config.to_str().ok_or("unavailable")?;
+    let keys = git(&["config", "--file", config, "--no-includes", "--null", "--name-only", "--list"])?.to_ascii_lowercase();
+    let any = |matches: &dyn Fn(&str) -> bool| keys.split_terminator('\0').any(matches);
+    if any(&|key| key == "extensions.partialclone" || key.starts_with("remote.") && key.ends_with(".promisor")) {
+        return Err("partial_clone");
+    }
+    if any(&|key| matches!(key, "core.sparsecheckout" | "core.sparsecheckoutcone")) {
+        return Err("sparse_checkout");
+    }
+    if any(&|key| key.starts_with("filter.")) {
+        return Err("git_filter");
+    }
+    let runs = |key: &str| {
+        matches!(key, "core.worktree" | "diff.external")
+            || ["include.", "includeif.", "extensions."].iter().any(|prefix| key.starts_with(prefix))
+            || key.starts_with("diff.") && (key.ends_with(".command") || key.ends_with(".textconv"))
+            || key.starts_with("merge.") && key.ends_with(".driver")
+            || key.starts_with("submodule.") && key.ends_with(".update")
+    };
+    if any(&runs) {
+        return Err("unsupported_config");
+    }
+    let operations = [
+        "index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-apply",
+        "rebase-merge", "sequencer", "BISECT_START", "BISECT_LOG",
+    ];
+    if operations.iter().any(|name| exists(dir.join(name))) || !crate::files::index_is_visible(root) {
+        return Err("conflict");
+    }
+    Ok(())
+}
+
 /// On-demand `pr.checkout` handler returning exact `{ "prCheckout": { repo, number, headSha } }`
 /// accepted by `parsePrCheckoutReply`.
 pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'static str> {
@@ -1148,6 +1220,7 @@ pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'sta
     }
 
     let thread = obj.get("thread").and_then(Value::as_str).ok_or("invalid")?;
+    checkout_config_refusal(cwd)?;
     let git = |args: Vec<String>| async move {
         // A pull request's own hooks must not run by checking it out.
         let mut all = vec!["-c", "core.hooksPath=/dev/null"];
@@ -1209,462 +1282,6 @@ pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'sta
         return Err("conflict");
     }
     Ok(applied)
-}
-
-/// On-demand `github.preview` / `github.previewPage` handler returning exact `githubPreview`
-/// object accepted by `parseGitHubPreviewReply`.
-pub async fn handle_github_preview(body: &Value, cwd: &Path) -> Result<Value, &'static str> {
-    let obj = body.as_object().ok_or("invalid")?;
-    let op = obj.get("op").and_then(Value::as_str).unwrap_or("github.preview");
-    if !is_github_preview_op(op) {
-        return Err("invalid");
-    }
-    let kind = obj.get("kind").and_then(Value::as_str).ok_or("invalid")?;
-    if kind != "pr" && kind != "issue" {
-        return Err("invalid");
-    }
-    let repo = obj
-        .get("repo")
-        .and_then(Value::as_str)
-        .filter(|r| is_valid_repo(r))
-        .ok_or("invalid")?;
-    let number = obj
-        .get("number")
-        .and_then(Value::as_u64)
-        .filter(|&n| is_valid_pr_number(n))
-        .ok_or("invalid")?;
-    let now_ms = Utc::now().timestamp_millis();
-    if let Some(exp) = obj.get("expiresAt") {
-        validate_deadline(Some(exp), now_ms, 90_000)?;
-    }
-
-    if op == "github.preview" {
-        return fetch_github_preview_overview(kind, repo, number, cwd, now_ms).await;
-    }
-
-    let snapshot = obj
-        .get("snapshot")
-        .and_then(Value::as_str)
-        .filter(|s| is_opaque_token(s))
-        .ok_or("invalid")?;
-    let section = obj.get("section").and_then(Value::as_str).ok_or("invalid")?;
-    if !is_valid_github_section(kind, section) {
-        return Err("invalid");
-    }
-    let cursor = match obj.get("cursor") {
-        Some(Value::Null) | None => None,
-        Some(Value::String(s)) if is_opaque_token(s) => Some(s.as_str()),
-        _ => return Err("invalid"),
-    };
-    let check_row_v2 = match obj.get("checkRowVersion") {
-        None => false,
-        Some(v) if v.as_u64() == Some(2) && kind == "pr" && section == "checks" => true,
-        _ => return Err("invalid"),
-    };
-
-    fetch_github_preview_page(
-        kind,
-        repo,
-        number,
-        snapshot,
-        section,
-        cursor,
-        check_row_v2,
-        cwd,
-        now_ms,
-    )
-    .await
-}
-
-async fn fetch_github_preview_overview(
-    kind: &str,
-    repo: &str,
-    number: u64,
-    cwd: &Path,
-    now_ms: i64,
-) -> Result<Value, &'static str> {
-    let endpoint = if kind == "pr" {
-        format!("repos/{repo}/pulls/{number}")
-    } else {
-        format!("repos/{repo}/issues/{number}")
-    };
-    let out = run_cmd(
-        "gh",
-        &["api", "--hostname", GITHUB_HOST, "--include", "--", &endpoint],
-        cwd,
-        SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    let (status, raw_body) = split_gh_http(&out.stdout);
-    if out.not_installed || out.timed_out || out.status_code != Some(0) || matches!(status, Some(400..)) {
-        return Err(map_gh_preview_error(&out, status));
-    }
-    let raw: Value = serde_json::from_str(raw_body).map_err(|_| "unavailable")?;
-    if kind == "issue" && raw.get("pull_request").is_some() {
-        return Err("not_found");
-    }
-
-    let title = truncate_utf8(raw.get("title").and_then(Value::as_str).unwrap_or(""), 4096).0;
-    let (body_text, body_truncated) = truncate_utf8(
-        raw.get("body").and_then(Value::as_str).unwrap_or(""),
-        GITHUB_BODY_BYTES,
-    );
-    let author = raw
-        .get("user")
-        .and_then(|u| u.get("login"))
-        .and_then(Value::as_str)
-        .map(|l| json!({ "login": l }))
-        .unwrap_or(Value::Null);
-    let created_at = raw
-        .get("created_at")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms)
-        .unwrap_or(now_ms);
-    let updated_at = raw
-        .get("updated_at")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms)
-        .unwrap_or(created_at);
-
-    let snapshot = make_snapshot_id(kind, repo, number, updated_at);
-    let summary = if kind == "pr" {
-        let state = if raw.get("merged_at").and_then(Value::as_str).is_some()
-            || raw.get("merged").and_then(Value::as_bool) == Some(true)
-        {
-            "merged"
-        } else if raw.get("state").and_then(Value::as_str) == Some("closed") {
-            "closed"
-        } else {
-            "open"
-        };
-        let base_branch = raw
-            .get("base")
-            .and_then(|b| b.get("ref"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let head_branch = raw
-            .get("head")
-            .and_then(|h| h.get("ref"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let base_sha = raw
-            .get("base")
-            .and_then(|b| b.get("sha"))
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha(s))
-            .ok_or("unavailable")?;
-        let head_sha = raw
-            .get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha(s))
-            .ok_or("unavailable")?;
-        json!({
-            "title": title,
-            "body": body_text,
-            "bodyTruncated": body_truncated,
-            "state": state,
-            "author": author,
-            "createdAt": created_at,
-            "updatedAt": updated_at,
-            "draft": raw.get("draft").and_then(Value::as_bool).unwrap_or(false),
-            "baseBranch": base_branch,
-            "headBranch": head_branch,
-            "baseSha": base_sha,
-            "headSha": head_sha,
-            "additions": raw.get("additions").and_then(Value::as_u64).unwrap_or(0),
-            "deletions": raw.get("deletions").and_then(Value::as_u64).unwrap_or(0),
-            "changedFiles": raw.get("changed_files").and_then(Value::as_u64).unwrap_or(0),
-        })
-    } else {
-        let state = if raw.get("state").and_then(Value::as_str) == Some("closed") {
-            "closed"
-        } else {
-            "open"
-        };
-        json!({
-            "title": title,
-            "body": body_text,
-            "bodyTruncated": body_truncated,
-            "state": state,
-            "author": author,
-            "createdAt": created_at,
-            "updatedAt": updated_at,
-        })
-    };
-
-    let preview = json!({
-        "kind": kind,
-        "repo": repo,
-        "number": number,
-        "snapshot": snapshot,
-        "fetchedAt": now_ms,
-        "summary": summary,
-    });
-    if json_byte_len(&preview) > GITHUB_PREVIEW_BYTES {
-        return Err("too_large");
-    }
-    Ok(json!({ "githubPreview": preview }))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn fetch_github_preview_page(
-    kind: &str,
-    repo: &str,
-    number: u64,
-    snapshot: &str,
-    section: &str,
-    cursor: Option<&str>,
-    check_row_v2: bool,
-    cwd: &Path,
-    now_ms: i64,
-) -> Result<Value, &'static str> {
-    let page_index = match cursor {
-        None => 0usize,
-        Some(c) => c
-            .strip_prefix('p')
-            .and_then(|n| n.parse::<usize>().ok())
-            .filter(|&n| n >= 1)
-            .ok_or("invalid")?,
-    };
-    let endpoint = match section {
-        "comments" => format!("repos/{repo}/issues/{number}/comments?per_page=100"),
-        "timeline" => format!("repos/{repo}/issues/{number}/events?per_page=100"),
-        "reviews" => format!("repos/{repo}/pulls/{number}/reviews?per_page=100"),
-        "files" | "diff" => format!("repos/{repo}/pulls/{number}/files?per_page=100"),
-        "checks" => format!("repos/{repo}/pulls/{number}"),
-        _ => return Err("invalid"),
-    };
-
-    let out = run_cmd(
-        "gh",
-        &["api", "--hostname", GITHUB_HOST, "--include", "--", &endpoint],
-        cwd,
-        SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    let (status, raw_body) = split_gh_http(&out.stdout);
-    if out.not_installed || out.timed_out || out.status_code != Some(0) || matches!(status, Some(400..)) {
-        return Err(map_gh_preview_error(&out, status));
-    }
-    let raw: Value = serde_json::from_str(raw_body).map_err(|_| "unavailable")?;
-
-    let all_items: Vec<Value> = if section == "checks" {
-        let head_sha = raw
-            .get("head")
-            .and_then(|h| h.get("sha"))
-            .and_then(Value::as_str)
-            .filter(|s| is_valid_sha(s))
-            .ok_or("unavailable")?;
-        let runs_ep = format!("repos/{repo}/commits/{head_sha}/check-runs?per_page=100");
-        let runs_out = run_cmd(
-            "gh",
-            &["api", "--hostname", GITHUB_HOST, "--include", "--", &runs_ep],
-            cwd,
-            SUBPROCESS_TIMEOUT,
-        )
-        .await;
-        let (r_status, r_body) = split_gh_http(&runs_out.stdout);
-        if runs_out.not_installed || runs_out.timed_out || runs_out.status_code != Some(0) || matches!(r_status, Some(400..)) {
-            return Err(map_gh_preview_error(&runs_out, r_status));
-        }
-        let runs_json: Value = serde_json::from_str(r_body).map_err(|_| "unavailable")?;
-        runs_json
-            .get("check_runs")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|cr| project_check_run(cr, repo, check_row_v2))
-                    .collect()
-            })
-            .unwrap_or_default()
-    } else {
-        let arr = raw.as_array().ok_or("unavailable")?;
-        arr.iter()
-            .filter_map(|item| project_preview_item(section, item, now_ms))
-            .collect()
-    };
-
-    let start = page_index.saturating_mul(GITHUB_PAGE_ROWS);
-    let end = (start + GITHUB_PAGE_ROWS).min(all_items.len());
-    let mut items = if start < all_items.len() {
-        all_items[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-    let mut next = if end < all_items.len() && !items.is_empty() {
-        Some(format!("p{}", page_index + 1))
-    } else {
-        None
-    };
-
-    // Enforce strict 96 KiB preview budget by shrinking the page slice if needed.
-    let mut truncated = false;
-    loop {
-        let preview = json!({
-            "kind": kind,
-            "repo": repo,
-            "number": number,
-            "snapshot": snapshot,
-            "fetchedAt": now_ms,
-            "section": section,
-            "cursor": cursor,
-            "next": next,
-            "truncated": truncated,
-            "items": items,
-        });
-        if json_byte_len(&preview) <= GITHUB_PREVIEW_BYTES {
-            return Ok(json!({ "githubPreview": preview }));
-        }
-        if items.is_empty() {
-            return Err("too_large");
-        }
-        items.pop();
-        next = None;
-        truncated = true;
-    }
-}
-
-fn project_check_run(cr: &Value, repo: &str, v2: bool) -> Option<Value> {
-    let run_id = cr.get("id").and_then(Value::as_u64).filter(|&id| id > 0)?;
-    let name = truncate_utf8(cr.get("name").and_then(Value::as_str)?, 4096).0;
-    let status = cr.get("status").and_then(Value::as_str)?;
-    let conclusion = cr.get("conclusion").and_then(Value::as_str);
-    let started_at = cr
-        .get("started_at")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms);
-    let completed_at = cr
-        .get("completed_at")
-        .and_then(Value::as_str)
-        .and_then(parse_iso_ms);
-    let at = completed_at.or(started_at);
-    let mut map = Map::new();
-    map.insert("id".into(), json!(format!("run:{run_id}")));
-    map.insert("name".into(), json!(name));
-    map.insert("status".into(), json!(status));
-    map.insert("conclusion".into(), json!(conclusion));
-    map.insert("at".into(), json!(at));
-    if v2 {
-        let valid_started = match (started_at, completed_at) {
-            (Some(s), Some(c)) if s <= c => Some(s),
-            (Some(s), None) if at == Some(s) => Some(s),
-            _ => None,
-        };
-        map.insert("startedAt".into(), json!(valid_started));
-        map.insert("completedAt".into(), json!(completed_at));
-        map.insert("url".into(), json!(format!("https://{GITHUB_HOST}/{repo}/runs/{run_id}")));
-    }
-    Some(Value::Object(map))
-}
-
-fn project_preview_item(section: &str, item: &Value, fallback_ms: i64) -> Option<Value> {
-    match section {
-        "timeline" => {
-            let id = item.get("id").and_then(Value::as_u64)?.to_string();
-            let event = item.get("event").and_then(Value::as_str)?;
-            let actor = item
-                .get("actor")
-                .and_then(|a| a.get("login"))
-                .and_then(Value::as_str)
-                .map(|l| json!({ "login": l }))
-                .unwrap_or(Value::Null);
-            let at = item
-                .get("created_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_ms)
-                .unwrap_or(fallback_ms);
-            Some(json!({ "id": id, "event": event, "actor": actor, "at": at }))
-        }
-        "comments" => {
-            let id = item.get("id").and_then(Value::as_u64)?.to_string();
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(Value::as_str)
-                .map(|l| json!({ "login": l }))
-                .unwrap_or(Value::Null);
-            let (body, body_truncated) = truncate_utf8(
-                item.get("body").and_then(Value::as_str).unwrap_or(""),
-                GITHUB_BODY_BYTES,
-            );
-            let at = item
-                .get("created_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_ms)
-                .unwrap_or(fallback_ms);
-            Some(json!({
-                "id": id,
-                "source": "conversation",
-                "author": author,
-                "body": body,
-                "bodyTruncated": body_truncated,
-                "at": at,
-                "path": Value::Null,
-                "line": Value::Null,
-            }))
-        }
-        "reviews" => {
-            let id = item.get("id").and_then(Value::as_u64)?.to_string();
-            let author = item
-                .get("user")
-                .and_then(|u| u.get("login"))
-                .and_then(Value::as_str)
-                .map(|l| json!({ "login": l }))
-                .unwrap_or(Value::Null);
-            let state = item.get("state").and_then(Value::as_str)?;
-            let (body, body_truncated) = truncate_utf8(
-                item.get("body").and_then(Value::as_str).unwrap_or(""),
-                GITHUB_BODY_BYTES,
-            );
-            let at = item
-                .get("submitted_at")
-                .and_then(Value::as_str)
-                .and_then(parse_iso_ms)
-                .unwrap_or(fallback_ms);
-            Some(json!({
-                "id": id,
-                "author": author,
-                "state": state,
-                "body": body,
-                "bodyTruncated": body_truncated,
-                "at": at,
-            }))
-        }
-        "files" => {
-            let path = item.get("filename").and_then(Value::as_str)?;
-            let prev = item.get("previous_filename").and_then(Value::as_str);
-            let status = item.get("status").and_then(Value::as_str).unwrap_or("modified");
-            let additions = item.get("additions").and_then(Value::as_u64).unwrap_or(0);
-            let deletions = item.get("deletions").and_then(Value::as_u64).unwrap_or(0);
-            Some(json!({
-                "path": path,
-                "previousPath": prev,
-                "status": status,
-                "additions": additions,
-                "deletions": deletions,
-            }))
-        }
-        "diff" => {
-            let path = item.get("filename").and_then(Value::as_str)?;
-            let patch_opt = item.get("patch").and_then(Value::as_str);
-            let (state, patch_val) = match patch_opt {
-                Some(p) => {
-                    let full = format!("diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n{p}\n");
-                    if full.len() > GITHUB_PATCH_BYTES {
-                        ("too_large", Value::Null)
-                    } else if full.contains('\0') {
-                        ("binary", Value::Null)
-                    } else {
-                        ("complete", json!(full))
-                    }
-                }
-                None => ("unavailable", Value::Null),
-            };
-            Some(json!({ "path": path, "state": state, "patch": patch_val }))
-        }
-        _ => None,
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2027,7 +1644,7 @@ fn validate_deadline(val: Option<&Value>, now_ms: i64, max_ttl_ms: i64) -> Resul
     Ok(exp)
 }
 
-fn is_valid_repo(repo: &str) -> bool {
+pub(crate) fn is_valid_repo(repo: &str) -> bool {
     if repo.is_empty() || repo.len() > 140 || repo.ends_with(".git") {
         return false;
     }
@@ -2047,33 +1664,15 @@ fn is_valid_repo(repo: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-'))
 }
 
-fn is_valid_sha(sha: &str) -> bool {
+pub(crate) fn is_valid_sha(sha: &str) -> bool {
     sha.len() == 40
         && sha
             .bytes()
             .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn is_valid_pr_number(n: u64) -> bool {
+pub(crate) fn is_valid_pr_number(n: u64) -> bool {
     (1..=2_147_483_647).contains(&n)
-}
-
-fn is_opaque_token(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-}
-
-fn is_valid_github_section(kind: &str, section: &str) -> bool {
-    match kind {
-        "issue" => matches!(section, "timeline" | "comments"),
-        "pr" => matches!(
-            section,
-            "timeline" | "comments" | "checks" | "reviews" | "files" | "diff"
-        ),
-        _ => false,
-    }
 }
 
 fn is_runtime_quota_account_alias(s: &str) -> bool {
@@ -2106,7 +1705,7 @@ fn parse_pr_diff_target(body: &Value) -> Result<(String, u64, String), &'static 
     Ok((repo.to_owned(), number, sha.to_owned()))
 }
 
-fn parse_iso_ms(raw: &str) -> Option<i64> {
+pub(crate) fn parse_iso_ms(raw: &str) -> Option<i64> {
     DateTime::parse_from_rfc3339(raw)
         .ok()
         .map(|dt| dt.timestamp_millis())
@@ -2124,26 +1723,6 @@ fn parse_epoch_ms_or_secs(val: &Value) -> Option<i64> {
     } else {
         Some(n)
     }
-}
-
-fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
-    let cleaned: String = s.chars().filter(|&c| c != '\0').collect();
-    if cleaned.len() <= max_bytes {
-        return (cleaned, false);
-    }
-    let mut end = max_bytes;
-    while end > 0 && !cleaned.is_char_boundary(end) {
-        end -= 1;
-    }
-    (cleaned[..end].to_owned(), true)
-}
-
-fn make_snapshot_id(kind: &str, repo: &str, number: u64, updated_at: i64) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{kind}:{repo}:{number}:{updated_at}"));
-    let digest = hasher.finalize();
-    let hex: String = digest.iter().take(12).map(|b| format!("{b:02x}")).collect();
-    format!("gh_{hex}")
 }
 
 fn json_byte_len(v: &Value) -> usize {
@@ -2594,48 +2173,23 @@ cargo   12345 user   26u  IPv4 0x1234567890abcd03      0t0  TCP *:4000 (LISTEN)
         assert!(handle_pr_checkout(&wanted, &work).await.is_ok(), "a repeat is a no-op");
         git(&work, &["checkout", "-q", "pr-7"]);
         assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
+        for (key, value, refusal) in [
+            ("remote.origin.promisor", "true", "partial_clone"),
+            ("core.sparseCheckout", "true", "sparse_checkout"),
+            ("filter.lfs.smudge", "touch run", "git_filter"),
+            ("diff.x.textconv", "touch run", "unsupported_config"),
+        ] {
+            git(&work, &["config", key, value]);
+            assert_eq!(handle_pr_checkout(&wanted, &work).await, Err(refusal));
+            git(&work, &["config", "--unset", key]);
+        }
         fs::write(work.join("new"), "x").unwrap();
         assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
     }
 
     #[tokio::test]
-    async fn test_github_preview_and_pr_checkout_validation() {
+    async fn test_pr_checkout_validation() {
         let cwd = Path::new("/tmp");
-        // Issue cannot request PR-only section ("checks")
-        assert_eq!(
-            handle_github_preview(
-                &json!({
-                    "op": "github.previewPage",
-                    "kind": "issue",
-                    "repo": "acme/bosun",
-                    "number": 7,
-                    "snapshot": "gh_abc123",
-                    "section": "checks",
-                    "cursor": null
-                }),
-                cwd
-            )
-            .await,
-            Err("invalid")
-        );
-        // Invalid checkRowVersion on non-checks section
-        assert_eq!(
-            handle_github_preview(
-                &json!({
-                    "op": "github.previewPage",
-                    "kind": "pr",
-                    "repo": "acme/bosun",
-                    "number": 7,
-                    "snapshot": "gh_abc123",
-                    "section": "files",
-                    "cursor": null,
-                    "checkRowVersion": 2
-                }),
-                cwd
-            )
-            .await,
-            Err("invalid")
-        );
         // PR checkout rejects non-user origin and invalid SHA
         assert_eq!(
             handle_pr_checkout(

@@ -20,6 +20,7 @@ use bosund::crypto::b64u;
 use bosund::enroll::{self, Invitation, LoginOptions};
 use bosund::engine::{run_daemon, DaemonRunOptions};
 use bosund::files::validate_project_path;
+use bosund::home_check::check_home;
 use bosund::identity_ext::join_request;
 use bosund::local_state;
 use bosund::login_path;
@@ -45,6 +46,8 @@ Environment:
   BOSUN_SSH_HOST        SSH name or alias advertised by the daemon (default system hostname)
   BOSUN_ACCOUNT_URL     Account socket for new enrollment (alias: BOSUN_RELAY_URL, default: config.json \"relay\")
   BOSUN_LIVE_RELAY_URL  Live relay origin for enrolled devices (default: config.json \"liveRelay\")
+  BOSUN_RELAY_TOKEN     Relay token (else read from $BOSUN_HOME/relay-token, mode 0600)
+  BOSUN_SHARED_TOKEN_RELAY  Set to 1 for a shared-token development relay
   BOSUN_GH_EXECUTABLE   GitHub CLI used for pull requests (default gh on PATH)";
 
 type CommandResult = Result<ExitCode, Box<dyn std::error::Error>>;
@@ -598,6 +601,15 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let checked = match command {
+        // These read no keys, or check the home themselves.
+        Commands::Logs { .. } | Commands::Service { .. } | Commands::LocalState { .. } | Commands::SignOut { .. } => Ok(()),
+        _ => check_home(&paths, matches!(command, Commands::Daemon { .. })),
+    };
+    if let Err(err) = checked {
+        eprintln!("bosun: {err}");
+        return ExitCode::FAILURE;
+    }
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
