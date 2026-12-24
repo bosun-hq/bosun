@@ -1948,6 +1948,7 @@ impl CodexProcess {
             let mut open_requests: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
+            let mut ended_reasoning: HashSet<String> = HashSet::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
             let mut native_turn_id: Option<String> = None;
             let mut task_calls: HashMap<String, Value> = HashMap::new();
@@ -2058,6 +2059,7 @@ impl CodexProcess {
                         }
                         (compacted, compaction_noted) = (false, false);
                         reasoning_started_at_ms.clear();
+                        ended_reasoning.clear();
                         started_tool_items.clear();
                         native_turn_id = params
                             .pointer("/turn/id")
@@ -2260,6 +2262,12 @@ impl CodexProcess {
                 {
                     continue;
                 }
+                // A late delta must not open the finished item again.
+                if method.starts_with("item/reasoning/")
+                    && params["itemId"].as_str().is_some_and(|id| ended_reasoning.contains(id))
+                {
+                    continue;
+                }
                 let mut events = parse_codex_notifications(&method, &params);
                 let own = own_thread.as_deref().unwrap_or_default();
                 match method.as_str() {
@@ -2323,6 +2331,7 @@ impl CodexProcess {
                             duration_ms,
                             ..
                         } => {
+                            ended_reasoning.insert(item_id.clone());
                             if let Some(start) = reasoning_started_at_ms.remove(item_id) {
                                 if duration_ms.is_none() {
                                     if let Some(end) = params

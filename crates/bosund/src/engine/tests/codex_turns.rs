@@ -429,9 +429,13 @@ async fn thinking_in_the_middle_of_a_message_does_not_repeat_its_beginning() {
           note item/reasoning/summaryTextDelta '"itemId":"r","summaryIndex":0,"delta":"think"'
           note item/agentMessage/delta '"itemId":"m","delta":"there"'
           item completed '{"type":"agentMessage","id":"m","text":"Hi there"}'
+          item completed '{"type":"reasoning","id":"r","summary":["think"]}'
+          note item/reasoning/summaryTextDelta '"itemId":"r","summaryIndex":0,"delta":"late"'
           finish completed;;"#).await;
     f.send("go").await;
     f.ended(1).await;
+    let thoughts = f.of_kind("reasoning");
+    assert!(thoughts.iter().all(|r| r.item == thoughts[0].item), "{thoughts:?}");
     let messages: Vec<_> = f.of_kind("assistant_message").into_iter().filter(|r| r.status == "completed").collect();
     assert_eq!(messages.iter().map(|r| r.data["text"].as_str().unwrap()).collect::<Vec<_>>(), ["Hi there"]);
     f.daemon.shutdown().await;
