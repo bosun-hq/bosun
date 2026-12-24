@@ -692,6 +692,9 @@ async fn continue_import(session: &EngineSession, shared: &EngineShared, body: &
     if places.worktrees.iter().any(|(path, _)| cwd.starts_with(path)) {
         return Err("unavailable");
     }
+    if shared.cannot_run(source.runtime).await {
+        return Err("runtime_unavailable");
+    }
 
     let mode = strictest_mode(PermissionMode::ApprovalRequired, shared.permissions.mode_cap());
     let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {

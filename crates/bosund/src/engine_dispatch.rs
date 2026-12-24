@@ -438,6 +438,9 @@ async fn handle_thread_create(
     if !admit_thread_create(session, shared, sender, cmd_id, &parsed) {
         return;
     }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
     match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.model, parsed.effort) = (settings.model, settings.effort),
         Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
@@ -1668,6 +1671,9 @@ async fn handle_thread_runtime_switch(
     if let Err(err) = parsed.validate_profile_and_effort(current_mode) {
         return session.send_rejected(shared, sender, cmd_id, err.code());
     }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
 
     match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
         Ok(settings) => (parsed.effort, parsed.model) = (settings.effort_str(), settings.model),
@@ -1794,6 +1800,9 @@ async fn handle_thread_fork(
     };
     if let Err(reason) = thread_fork::admit(shared, &parsed, &source) {
         return session.send_rejected(shared, sender, cmd_id, reason);
+    }
+    if shared.cannot_run(source.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
     }
     let Some(project) = source.project_id.as_deref().and_then(|id| shared.projects.resolve(id)) else {
         return session.send_rejected(shared, sender, cmd_id, "unknown_project");

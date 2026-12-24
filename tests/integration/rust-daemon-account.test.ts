@@ -181,6 +181,29 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("a thread is only given to a runtime that is there and signed in", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    await until(() => daemon.inventory()?.runtimes !== undefined, 15_000, "inventory");
+    const thread = await daemon.createThread(client);
+    const withClaude = () => daemon.createThread(client, { runtime: "claude" });
+    const change = () => client.call({ op: "thread_runtime_switch", thread, runtime: "claude", expectedRuntimeEpoch: 0 }, { resultTimeoutMs: 15_000 });
+    const claude = (status: string) => {
+      const script = `#!/bin/sh\n[ "$1" = --version ] && echo "2.1.0 (Claude Code)" || echo '${status}'\n`;
+      writeFileSync(join(daemon.dir, "bin/claude"), script, { mode: 0o755 });
+    };
+    await expect(withClaude()).rejects.toThrow('"runtime_unavailable"');
+    expect(await change()).toMatchObject({ outcome: "rejected", reason: "runtime_unavailable" });
+    claude('{"loggedIn":false,"authMethod":"none"}');
+    await expect(withClaude()).rejects.toThrow('"runtime_unavailable"');
+    // The daemon hears about none of this, and an answer it can't read is no reason to refuse.
+    claude("no answer");
+    await withClaude();
+    claude('{"loggedIn":true,"authMethod":"claude.ai"}');
+    expect(await change()).toMatchObject({ outcome: "accepted" });
+  }, 60_000);
+
   test("the file of an artifact is renewed when the daemon connects", async () => {
     daemon = await Daemon.create();
     const { client } = daemon.fx;

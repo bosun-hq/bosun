@@ -1564,7 +1564,7 @@ impl EngineShared {
         }
     }
 
-    fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
+    pub(crate) fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
         self.runtime_sign_in.lock().unwrap().apply(
             runtime,
             &crate::runtimes::sign_in::codex_auth_file(),
