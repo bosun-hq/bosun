@@ -1565,6 +1565,9 @@ impl EngineShared {
             &crate::runtimes::sign_in::codex_auth_file(),
             self.permissions.path().parent(),
         );
+        let key = runtime.summary.api_key_auth == Some(true)
+            || (runtime.id == RuntimeId::Claude && crate::runtimes::claude::api_key().is_some());
+        self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
     fn create_runtime_adapter(
@@ -4884,6 +4887,12 @@ impl EngineTurnDispatcher {
                 mode,
             });
             adapter.update_mode(mode);
+            adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
+                prefs: Arc::clone(&self.shared.machine_prefs),
+                events: Arc::clone(&self.shared.events),
+                thread: thread_id.to_owned(),
+                runtime,
+            }));
 
             // Attach embedded loopback Bosun Task MCP server (`mcp_servers.bosun`) for this turn.
             let is_child_thread = parent_thread.is_some() || task_id.is_some();

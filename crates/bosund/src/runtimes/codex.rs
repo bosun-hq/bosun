@@ -31,6 +31,7 @@ use crate::protocol::{PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
+use crate::runtimes::billing::{codex_payer, BillingGate};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
@@ -1040,6 +1041,7 @@ struct CodexHooks {
     extras: RuntimeSessionExtras,
     mode_override: Option<PermissionMode>,
     attachments: Vec<PathBuf>,
+    billing: Option<Arc<BillingGate>>,
 }
 
 pub(super) fn codex_approval_outcome(
@@ -2493,6 +2495,8 @@ struct CodexState {
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
+    /// The model provider that Codex uses for this thread.
+    provider: Option<String>,
 }
 
 /// Official `codex app-server` JSON-RPC 2.0 adapter with idle release + `thread/resume`,
@@ -2512,6 +2516,7 @@ impl CodexAdapter {
                 thread_id: None,
                 active_turn_id: None,
                 config: None,
+                provider: None,
             }),
             hooks: Arc::new(StdMutex::new(CodexHooks::default())),
         }
@@ -2529,6 +2534,17 @@ impl CodexAdapter {
     fn snapshot_extras_and_mode(&self) -> (RuntimeSessionExtras, Option<PermissionMode>) {
         let g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         (g.extras.clone(), g.mode_override)
+    }
+
+    /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
+    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, config: &Value) -> Result<(), AdapterError> {
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+        let Some(gate) = gate else { return Ok(()) };
+        let account = rpc
+            .request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
+            .await
+            .unwrap_or(Value::Null);
+        gate.admit(codex_payer(&account, provider, config))
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2565,6 +2581,10 @@ impl RuntimeAdapter for CodexAdapter {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.mode_override = Some(ctx.mode);
         g.interaction_ctx = Some(ctx);
+    }
+
+    fn set_billing_gate(&self, gate: Arc<BillingGate>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing = Some(gate);
     }
 
     fn set_session_extras(&self, extras: RuntimeSessionExtras) {
@@ -2645,7 +2665,10 @@ impl RuntimeAdapter for CodexAdapter {
                 }
             }
 
-            let native_tid = if let Some(ref existing) = config.native_session_id {
+            let provider = |res: &Value| {
+                res["modelProvider"].as_str().or_else(|| res["thread"]["modelProvider"].as_str()).map(str::to_owned)
+            };
+            let (native_tid, provider) = if let Some(ref existing) = config.native_session_id {
                 let mut params = json!({
                     "threadId": existing,
                     "cwd": config.cwd,
@@ -2668,11 +2691,12 @@ impl RuntimeAdapter for CodexAdapter {
                         return Err(err);
                     }
                 };
-                res["thread"]["id"]
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .unwrap_or(existing)
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             } else {
                 let mut params = json!({
                     "cwd": config.cwd,
@@ -2699,7 +2723,7 @@ impl RuntimeAdapter for CodexAdapter {
                         return Err(err);
                     }
                 };
-                res["thread"]["id"]
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .ok_or_else(|| {
@@ -2708,7 +2732,8 @@ impl RuntimeAdapter for CodexAdapter {
                             "thread/start returned no thread id".into(),
                         )
                     })?
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             };
 
             *proc
@@ -2764,6 +2789,7 @@ impl RuntimeAdapter for CodexAdapter {
             st.process = Some(proc);
             st.thread_id = Some(native_tid.clone());
             st.config = Some(config);
+            st.provider = provider;
             Ok(native_tid)
         })
     }
@@ -2835,20 +2861,19 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let summary = match proc
+                let config = proc
                     .request_with_timeout(
                         "config/read",
                         json!({ "cwd": cwd_str, "includeLayers": false }),
                         Duration::from_secs(2),
                     )
                     .await
-                {
-                    Ok(config) => codex_reasoning_summary(&config),
-                    Err(_) => {
-                        debug!("Codex reasoning summary config unavailable");
-                        "auto"
-                    }
-                };
+                    .unwrap_or_else(|_| {
+                        debug!("Codex configuration unavailable");
+                        Value::Null
+                    });
+                let summary = codex_reasoning_summary(&config);
+                self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
                 proc.dispatches.fetch_add(1, Ordering::SeqCst);
@@ -3017,7 +3042,7 @@ impl RuntimeAdapter for CodexAdapter {
     ) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
             // A stop must not wait for the answer, so the lock is not held during the request.
-            let (rpc, thread, turn) = {
+            let (rpc, thread, turn, provider, cwd) = {
                 let st = self.state.lock().await;
                 let (Some(proc), Some(thread), Some(turn)) =
                     (st.process.as_ref(), st.thread_id.clone(), st.active_turn_id.clone())
@@ -3027,8 +3052,13 @@ impl RuntimeAdapter for CodexAdapter {
                 if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
                     return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
                 }
-                (Arc::clone(&proc.rpc), thread, turn)
+                (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
+            let config = rpc
+                .request_with_timeout("config/read", json!({ "cwd": cwd, "includeLayers": false }), Duration::from_secs(2))
+                .await
+                .unwrap_or(Value::Null);
+            self.admit_payer(&rpc, provider.as_deref(), &config).await?;
             let result = rpc.request_with_timeout("turn/steer", json!({
                 "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
                 "input": codex_input(text, attachments),

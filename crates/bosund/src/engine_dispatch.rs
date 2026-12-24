@@ -1188,13 +1188,18 @@ pub(crate) async fn steer_message(
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")
         }
         Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..)
-            | AdapterError::Rpc { .. })) => {
+            | AdapterError::Rpc { .. } | AdapterError::Failed(..) | AdapterError::SessionLost(..))) => {
             if promote.is_some() {
                 queue.store().set_held(thread, &id, false).map_err(|_| "unavailable")?;
             } else {
                 queue.remove(thread, &id).map_err(|_| "unavailable")?;
             }
-            Err(if matches!(e, AdapterError::Unavailable(..)) { "stale_run" } else { "runtime_error" })
+            Err(match e {
+                AdapterError::Unavailable(..) => "stale_run",
+                // The account that would pay changed since the turn began.
+                AdapterError::Failed(..) | AdapterError::SessionLost(..) => "runtime_unavailable",
+                _ => "runtime_error",
+            })
         }
         Err(_) => {
             let _ = publish_message(shared, thread, payload, seq, "waiting", Some(expected));
@@ -2952,7 +2957,11 @@ async fn handle_runtime_billing_set(
     body: &Value,
 ) {
     let now_ms = Utc::now().timestamp_millis();
-    match shared.machine_prefs.handle_runtime_billing_set(body, now_ms) {
+    let busy = |runtime: &str| {
+        let threads = shared.threads.lock().unwrap();
+        threads.values().any(|thread| thread.active_run.is_some() && thread.runtime.as_str() == runtime)
+    };
+    match shared.machine_prefs.set_runtime_billing(body, now_ms, busy) {
         Ok(_) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());

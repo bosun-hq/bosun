@@ -179,6 +179,12 @@ impl EventStore {
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
         conn.execute_batch(crate::s3_deletes::SCHEMA)?;
+        let has_payer = conn.prepare("PRAGMA table_info(threads)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.is_ok_and(|name| name == "session_payer"));
+        if !has_payer {
+            conn.execute("ALTER TABLE threads ADD COLUMN session_payer TEXT", [])?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -284,6 +290,8 @@ impl EventStore {
              ON CONFLICT(thread_id) DO UPDATE SET
                native_session_id = CASE WHEN threads.runtime = excluded.runtime
                                         THEN threads.native_session_id ELSE NULL END,
+               session_payer = CASE WHEN threads.runtime = excluded.runtime
+                                    THEN threads.session_payer ELSE NULL END,
                runtime = excluded.runtime,
                updated_at = excluded.updated_at",
             params![thread_id, runtime.as_str(), ts],
@@ -435,7 +443,7 @@ impl EventStore {
     /// Forgets the native session, so the next turn starts a new one.
     pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
-            "UPDATE threads SET native_session_id = NULL, updated_at = ?2 WHERE thread_id = ?1",
+            "UPDATE threads SET native_session_id = NULL, session_payer = NULL, updated_at = ?2 WHERE thread_id = ?1",
             params![thread_id, now_ms()],
         )?;
         Ok(())

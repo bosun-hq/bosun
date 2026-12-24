@@ -32,6 +32,9 @@ impl RuntimeAdapter for ScriptedCodex {
     fn set_attachments(&self, paths: Vec<PathBuf>) {
         self.inner.set_attachments(paths);
     }
+    fn set_billing_gate(&self, gate: Arc<crate::runtimes::billing::BillingGate>) {
+        self.inner.set_billing_gate(gate);
+    }
     fn can_steer(&self) -> bool {
         self.inner.can_steer()
     }
@@ -96,8 +99,9 @@ while IFS= read -r line; do
     {cases}
     *'"method":"initialize"'*) reply '{{"serverInfo":{{"version":"0.180.0"}}}}';;
     *'"method":"config/read"'*) reply '{{"config":{{}}}}';;
-    *'"method":"thread/start"'*) reply '{{"thread":{{"id":"native"}}}}';;
-    *'"method":"thread/resume"'*) reply '{{"thread":{{"id":"native"}}}}';;
+    *'"method":"account/read"'*) reply '{{"account":null}}';;
+    *'"method":"thread/start"'*) reply '{{"thread":{{"id":"native"}},"modelProvider":"openai"}}';;
+    *'"method":"thread/resume"'*) reply '{{"thread":{{"id":"native"}},"modelProvider":"openai"}}';;
   esac
 done
 "#,
@@ -542,5 +546,64 @@ async fn a_thread_another_program_holds_is_explained_and_kept() {
     f.send("three").await;
     assert_eq!(f.ended(3).await.status, "completed");
     assert!(f.of_kind("notice").is_empty(), "the native session goes on");
+    f.daemon.shutdown().await;
+}
+
+impl Fixture {
+    async fn pay_with(&mut self, mode: &str, revision: u64) -> Value {
+        self.command(json!({ "op": "runtime_billing_set", "runtime": "codex", "mode": mode, "ifRevision": revision,
+            "expiresAt": Utc::now().timestamp_millis() + 60_000 })).await
+    }
+
+    fn sign_in(&self, account: &str) {
+        std::fs::write(self.tmp.path().join("account"), account).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_chosen_way_to_pay_is_used() {
+    const CHATGPT: &str = r#"{"account":{"type":"chatgpt"},"userId":"u","workspaceRouting":{"chatgptAccountId":"w"}}"#;
+    const KEY: &str = r#"{"account":{"type":"apiKey"}}"#;
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"account/read"'*) reply "$(cat "$dir/account")";;
+        *'"method":"turn/start"'*) case "$line" in *HOLD*) begin;; *) {SAY};; esac;;
+        *'"method":"turn/interrupt"'*) reply '{{}}'; finish interrupted;;"#
+    )).await;
+    f.sign_in(CHATGPT);
+    f.daemon.shared.machine_prefs.set_api_key_availability(None, Some(false));
+    assert_eq!(f.pay_with("api_key", 0).await["reason"], "unavailable");
+
+    // Nobody chose: another account gets a new session.
+    f.send("one").await;
+    assert_eq!(f.ended(1).await.status, "completed");
+    f.sign_in(&CHATGPT.replace("\"w\"", "\"w2\""));
+    f.send("two").await;
+    assert_eq!(f.ended(2).await.status, "completed");
+    assert_eq!(f.of_kind("notice")[0].data["code"], "session_restarted");
+    assert_eq!(f.trace("thread/start").len(), 2);
+
+    // The subscription was chosen, and Codex is signed in with a key now.
+    assert_eq!(f.pay_with("subscription", 0).await["outcome"], "accepted");
+    f.sign_in(KEY);
+    f.send("three").await;
+    let run = f.ended(3).await;
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.data["failure"]["class"], "runtime_unavailable");
+    assert_eq!(f.of_kind("error").last().unwrap().data["code"], "billing_unverified");
+    assert_eq!(f.trace("turn/start").len(), 2);
+
+    // A running turn takes no message that another account would pay for.
+    f.sign_in(&CHATGPT.replace("\"w\"", "\"w2\""));
+    f.send("HOLD").await;
+    f.wait(|f| f.trace("turn/start").get(2).cloned()).await;
+    f.daemon.shared.machine_prefs.set_api_key_availability(None, Some(true));
+    assert_eq!(f.pay_with("api_key", 0).await["reason"], "busy");
+    f.sign_in(KEY);
+    let thread = f.thread.clone();
+    let run = f.daemon.shared.threads.lock().unwrap()[&thread].active_run.clone().unwrap();
+    let steered = f.command(json!({ "op": "send", "thread": thread, "text": "more", "delivery": "steer",
+        "expectedRun": run })).await;
+    assert_eq!((&steered["outcome"], &steered["reason"]), (&json!("rejected"), &json!("runtime_unavailable")), "{steered}");
+    assert!(f.trace("turn/steer").is_empty());
     f.daemon.shutdown().await;
 }

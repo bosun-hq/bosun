@@ -122,6 +122,9 @@ impl RuntimeBillingMode {
 pub struct RuntimeBillingEntry {
     pub mode: RuntimeBillingMode,
     pub revision: u64,
+    /// A person asked for the mode that already applied, which does not change the revision.
+    #[serde(default)]
+    pub confirmed: bool,
 }
 
 impl Default for RuntimeBillingEntry {
@@ -129,6 +132,7 @@ impl Default for RuntimeBillingEntry {
         Self {
             mode: RuntimeBillingMode::Subscription,
             revision: 0,
+            confirmed: false,
         }
     }
 }
@@ -258,6 +262,28 @@ impl MachinePreferencesStore {
             .unwrap_or(false)
     }
 
+    pub fn set_api_key_available(&self, runtime: crate::protocol::RuntimeId, available: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            use crate::protocol::RuntimeId;
+            match runtime {
+                RuntimeId::Claude => guard.claude_api_key_override = Some(available),
+                RuntimeId::Codex => guard.codex_api_key_override = Some(available),
+                RuntimeId::Agy => {}
+            }
+        }
+    }
+
+    /// What a person chose to pay `runtime` with. `None` while nobody did.
+    pub fn chosen_billing(&self, runtime: &str) -> Option<RuntimeBillingMode> {
+        let guard = self.inner.lock().ok()?;
+        let entry = match runtime {
+            "claude" => &guard.prefs.runtime_billing.claude,
+            "codex" => &guard.prefs.runtime_billing.codex,
+            _ => return None,
+        };
+        Some(entry.mode).filter(|mode| (entry.revision > 0 || entry.confirmed) && *mode != RuntimeBillingMode::Auto)
+    }
+
     pub fn billing_mode(&self, runtime: &str) -> Option<RuntimeBillingMode> {
         let guard = self.inner.lock().ok()?;
         match runtime {
@@ -278,7 +304,7 @@ impl MachinePreferencesStore {
             .unwrap_or_else(|| non_empty_env("ANTHROPIC_API_KEY"));
         let codex_key = guard
             .codex_api_key_override
-            .unwrap_or_else(|| non_empty_env("OPENAI_API_KEY"));
+            .unwrap_or(false); // Codex takes no key from its environment.
         let claude = &guard.prefs.runtime_billing.claude;
         let codex = &guard.prefs.runtime_billing.codex;
         json!({
@@ -317,6 +343,16 @@ impl MachinePreferencesStore {
         body: &Value,
         now_ms: i64,
     ) -> Result<Value, &'static str> {
+        self.set_runtime_billing(body, now_ms, |_| false)
+    }
+
+    /// `busy` says whether a turn of this runtime is running.
+    pub(crate) fn set_runtime_billing(
+        &self,
+        body: &Value,
+        now_ms: i64,
+        busy: impl Fn(&str) -> bool,
+    ) -> Result<Value, &'static str> {
         let obj = body.as_object().ok_or("invalid")?;
         ensure_allowed_keys(obj, &["op", "ckpt", "runtime", "mode", "ifRevision", "expiresAt"])?;
         if let Some(op) = obj.get("op") {
@@ -341,23 +377,29 @@ impl MachinePreferencesStore {
         if current.revision != if_revision {
             return Err("stale_revision");
         }
-        let next_revision = current
-            .revision
-            .checked_add(1)
-            .filter(|&r| r <= MAX_POLICY_REVISION as u64)
-            .ok_or("unavailable")?;
+        let same = current.mode == mode;
+        let next_revision = if same {
+            current.revision
+        } else {
+            let available = match runtime {
+                "claude" => guard.claude_api_key_override.unwrap_or_else(|| non_empty_env("ANTHROPIC_API_KEY")),
+                _ => guard.codex_api_key_override.unwrap_or(false),
+            };
+            if mode == RuntimeBillingMode::ApiKey && !available {
+                return Err("unavailable");
+            }
+            if busy(runtime) {
+                return Err("busy");
+            }
+            current.revision.checked_add(1).filter(|&r| r <= MAX_POLICY_REVISION as u64).ok_or("unavailable")?
+        };
 
         let prev = guard.prefs.clone();
-        match runtime {
-            "claude" => {
-                guard.prefs.runtime_billing.claude.mode = mode;
-                guard.prefs.runtime_billing.claude.revision = next_revision;
-            }
-            _ => {
-                guard.prefs.runtime_billing.codex.mode = mode;
-                guard.prefs.runtime_billing.codex.revision = next_revision;
-            }
-        }
+        let entry = match runtime {
+            "claude" => &mut guard.prefs.runtime_billing.claude,
+            _ => &mut guard.prefs.runtime_billing.codex,
+        };
+        *entry = RuntimeBillingEntry { mode, revision: next_revision, confirmed: true };
         if persist_private_json(&self.path, &guard.prefs).is_err() {
             guard.prefs = prev;
             return Err("unavailable");

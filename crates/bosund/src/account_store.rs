@@ -213,7 +213,7 @@ impl EventStore {
     }
 
     pub(crate) fn forget_native_session(&self, thread: &str) -> Result<(), StoreError> {
-        self.change("UPDATE threads SET native_session_id = NULL WHERE thread_id = ?1", params![thread])
+        self.change("UPDATE threads SET native_session_id = NULL, session_payer = NULL WHERE thread_id = ?1", params![thread])
     }
 
     pub(crate) fn put_reference(&self, id: &str, entry: &StoredRefEntry) -> Result<(), StoreError> {

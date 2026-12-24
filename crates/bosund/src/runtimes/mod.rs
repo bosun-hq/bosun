@@ -3,6 +3,7 @@
 
 mod agent_group;
 pub mod agy;
+pub(crate) mod billing;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
@@ -324,6 +325,9 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Attaches an interactive approval/question broker and permission policy store.
     fn set_interaction_ctx(&self, _ctx: RuntimeInteractionCtx) {}
+
+    /// Decides before each message whether the account that would pay for it is the right one.
+    fn set_billing_gate(&self, _gate: Arc<billing::BillingGate>) {}
 
     /// Configures per-session effort, fast tier, and extra subprocess environment variables.
     fn set_session_extras(&self, _extras: RuntimeSessionExtras) {}

@@ -256,3 +256,38 @@ result u1 Done
     }).collect();
     assert_eq!(shown, ["thought hmm", "Hel", "lo", "docs:find", "\"found\"", "Done"]);
 }
+
+#[tokio::test]
+async fn a_chosen_way_to_pay_is_proven_before_the_prompt_is_sent() {
+    let script = |source: &str| format!(r#"IFS= read -r _initialize
+say '{{"type":"control_response","response":{{"subtype":"success","request_id":"i","response":{{"account":{{{source}}}}}}}}}'
+IFS= read -r prompt || exit 0
+say "$prompt" >> "$(dirname "$0")/log"
+say '{{"type":"system","subtype":"init","session_id":"s1","model":"m"}}'
+result u1 ok
+"#);
+    for (source, allowed) in [
+        (r#""tokenSource":"claude.ai","subscriptionType":"max""#, true),
+        (r#""tokenSource":"none","apiKeySource":"ANTHROPIC_API_KEY""#, false),
+        (r#""tokenSource":"none""#, false),
+    ] {
+        let f = Fixture::new(&script(source), None).await;
+        let prefs = crate::prs::MachinePreferencesStore::open(f.dir.path()).unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        prefs.handle_runtime_billing_set(&json!({ "op": "runtime_billing_set", "runtime": "claude",
+            "mode": "subscription", "ifRevision": 0, "expiresAt": now + 60_000 }), now).unwrap();
+        f.adapter.set_billing_gate(Arc::new(BillingGate {
+            prefs: Arc::new(prefs),
+            events: Arc::new(crate::store::EventStore::open_in_memory().unwrap()),
+            thread: "thr".into(),
+            runtime: RuntimeId::Claude,
+        }));
+        let (result, _) = f.run().await;
+        assert_eq!(!f.log().is_empty(), allowed, "{source}");
+        if allowed {
+            result.unwrap();
+        } else {
+            assert_eq!(failure(result).code, Some("billing_unverified"));
+        }
+    }
+}

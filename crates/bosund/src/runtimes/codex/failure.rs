@@ -230,7 +230,7 @@ pub(super) async fn qualify(rpc: &CodexRpc, classified: Classified, raw: &Value)
 }
 
 /// The hashed Bosun account ID and the workspace of the signed-in ChatGPT account.
-fn active_account(response: &Value) -> Option<(String, String)> {
+pub(in crate::runtimes) fn active_account(response: &Value) -> Option<(String, String)> {
     let user = response["userId"].as_str().filter(|s| !s.is_empty())?;
     let workspace = response
         .pointer("/workspaceRouting/chatgptAccountId")?
