@@ -32,6 +32,8 @@ export interface StoredCursor {
   seq: number;
   headHash: string;
   frameKey?: string | null;
+  /** Every record up to this one is stored. Cursors written by older versions could pass skipped records. */
+  contiguous?: boolean;
 }
 
 export interface ProjectionBatch {
@@ -93,6 +95,8 @@ export interface WebLocalStore extends CachedStoreBridge, IdentitySettingsStore,
     cursor: StoredCursor | null;
     records: StoredTimelineRow[];
   }>;
+  /** Highest frame number recorded per `thread:author:boot`. */
+  frameMarks(): Promise<Map<string, number>>;
   clearAll(): Promise<void>;
 }
 
@@ -116,12 +120,34 @@ function compareTimelinePos(a: TimelinePosition, b: TimelinePosition): number {
   return a.itemId.localeCompare(b.itemId);
 }
 
+/** Two tabs write to one store, and a replay repeats old records, so an older version never replaces a newer one. */
+function mergeTimelineRow(prev: StoredTimelineRow | undefined, row: StoredTimelineRow): StoredTimelineRow {
+  const incoming = { epoch: row.firstEpoch ?? row.epoch, seq: row.firstSeq ?? row.seq };
+  if (!prev) return { ...row, firstEpoch: incoming.epoch, firstSeq: incoming.seq };
+  const known = { epoch: prev.firstEpoch ?? prev.epoch, seq: prev.firstSeq ?? prev.seq };
+  const first = comparePosition(incoming, known) < 0 ? incoming : known;
+  return { ...(comparePosition(row, prev) < 0 ? prev : row), firstEpoch: first.epoch, firstSeq: first.seq };
+}
+
+function mergeCursor(prev: StoredCursor | undefined, cursor: StoredCursor): StoredCursor {
+  const keep = prev && Boolean(prev.contiguous) === Boolean(cursor.contiguous) && comparePosition(cursor, prev) < 0;
+  return keep ? prev : { ...cursor };
+}
+
+function comparePosition(a: { epoch: number; seq: number }, b: { epoch: number; seq: number }): number {
+  return a.epoch - b.epoch || a.seq - b.seq;
+}
+
 function settingCompositeKey(account: string | null, key: string): string {
   return `${account ?? "__global__"}::${key}`;
 }
 
 function recordCompositeKey(threadId: string, itemId: string): string {
   return `${threadId}::${itemId}`;
+}
+
+function frameMarksOf(tracks: Iterable<FrameBootTrack>): Map<string, number> {
+  return new Map([...tracks].map(track => [`${track.thread}:${track.author}:${track.boot}`, track.lastN]));
 }
 
 function frameCompositeKey(thread: string, author: string, boot: string): string {
@@ -208,15 +234,10 @@ export class MemoryLocalStore implements WebLocalStore {
     }
     for (const row of batch.records ?? []) {
       const composite = recordCompositeKey(row.threadId, row.itemId);
-      const prev = this.records.get(composite);
-      this.records.set(composite, {
-        ...row,
-        firstEpoch: prev?.firstEpoch ?? row.firstEpoch ?? row.epoch,
-        firstSeq: prev?.firstSeq ?? row.firstSeq ?? row.seq,
-      });
+      this.records.set(composite, mergeTimelineRow(this.records.get(composite), row));
     }
     for (const cursor of batch.cursors ?? []) {
-      this.cursors.set(cursor.threadId, { ...cursor });
+      this.cursors.set(cursor.threadId, mergeCursor(this.cursors.get(cursor.threadId), cursor));
     }
   }
 
@@ -328,6 +349,10 @@ export class MemoryLocalStore implements WebLocalStore {
     });
   }
 
+  async frameMarks(): Promise<Map<string, number>> {
+    return frameMarksOf(this.frames.values());
+  }
+
   async clearAll(): Promise<void> {
     this.settings.clear();
     this.threads.clear();
@@ -389,6 +414,19 @@ function txPut(db: IDBDatabase, store: string, key: string, value: unknown): Pro
     tx.objectStore(store).put(value, key);
     tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error ?? new Error("IndexedDB put failed"));
+  });
+}
+
+/** Reads and writes one key in a single transaction, so another tab cannot write in between. */
+function txUpdate<T>(db: IDBDatabase, store: string, key: string, update: (prev: T | undefined) => T): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(store, "readwrite");
+    const objects = tx.objectStore(store);
+    const req = objects.get(key);
+    req.onsuccess = () => objects.put(update(req.result as T | undefined), key);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error ?? new Error("IndexedDB update failed"));
+    tx.onabort = () => reject(tx.error ?? new Error("IndexedDB update aborted"));
   });
 }
 
@@ -493,15 +531,10 @@ export class IndexedDbLocalStore implements WebLocalStore {
     }
     for (const row of batch.records ?? []) {
       const key = recordCompositeKey(row.threadId, row.itemId);
-      const prev = await txGet<StoredTimelineRow>(db, STORES.records, key);
-      await txPut(db, STORES.records, key, {
-        ...row,
-        firstEpoch: prev?.firstEpoch ?? row.firstEpoch ?? row.epoch,
-        firstSeq: prev?.firstSeq ?? row.firstSeq ?? row.seq,
-      });
+      await txUpdate<StoredTimelineRow>(db, STORES.records, key, prev => mergeTimelineRow(prev, row));
     }
     for (const cursor of batch.cursors ?? []) {
-      await txPut(db, STORES.cursors, cursor.threadId, cursor);
+      await txUpdate<StoredCursor>(db, STORES.cursors, cursor.threadId, prev => mergeCursor(prev, cursor));
     }
   }
 
@@ -630,6 +663,11 @@ export class IndexedDbLocalStore implements WebLocalStore {
       status: "failed",
       lastError: error,
     });
+  }
+
+  async frameMarks(): Promise<Map<string, number>> {
+    if (this.fallback) return this.fallback.frameMarks();
+    return frameMarksOf(await txGetAll<FrameBootTrack>(await this.db(), STORES.frames));
   }
 
   async clearAll(): Promise<void> {

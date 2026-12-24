@@ -2167,6 +2167,21 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
+  it("shows why a new thread was refused and keeps the draft", async () => {
+    setDesktopViewport();
+    const demo = new DemoDataSource();
+    demo.createThread = async () => {
+      throw new Error("bad_thread_id");
+    };
+    render(<App initialSource={demo} />);
+    fireEvent.click(screen.getByTestId("new-thread-btn"));
+    const input = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+    fireEvent.change(input, { target: { value: "你好" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByRole("alert")).toHaveTextContent("发送未完成：bad_thread_id");
+    expect(input.value).toBe("你好");
+  });
+
   it("opens and visibly focuses New Thread from sidebar, ⌘N, ⌘K, mobile, already-on-draft, zero threads, and zero machines without losing drafts", async () => {
     setDesktopViewport();
     const demo = new DemoDataSource();

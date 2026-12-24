@@ -651,6 +651,7 @@ export function ThreadScreen({
             items={queued}
             running={summary.running}
             onPromote={async item => {
+              if (source.promoteQueued) return source.promoteQueued(threadId, item.id);
               await source.steer(threadId, item.text, []);
               await source.removeQueued(threadId, item.id);
             }}

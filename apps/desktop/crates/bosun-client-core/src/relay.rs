@@ -312,6 +312,8 @@ pub enum RelayWireMessage {
     Error {
         code: String,
         message: String,
+        /// The command this error answers.
+        id: Option<String>,
     },
     Unknown(Value),
 }
@@ -704,7 +706,8 @@ pub fn parse_relay_message(text: &str) -> Result<RelayWireMessage, RelayError> {
                 .and_then(Value::as_str)
                 .unwrap_or(&code)
                 .to_owned();
-            Ok(RelayWireMessage::Error { code, message })
+            let id = val.get("id").and_then(Value::as_str).map(str::to_owned);
+            Ok(RelayWireMessage::Error { code, message, id })
         }
         _ => Ok(RelayWireMessage::Unknown(val)),
     }
@@ -887,7 +890,12 @@ impl RelayHandle {
     pub async fn submit_command(&self, envelope: &CommandEnvelope) -> Result<(), RelayError> {
         let env = serde_json::to_value(envelope)
             .map_err(|e| RelayError::Protocol(e.to_string()))?;
-        self.send(RelayOutbound::Raw(env)).await
+        self.submit_command_raw(env).await
+    }
+
+    /// Sends a signed envelope that was already serialized, for example to repeat it after a reconnect.
+    pub async fn submit_command_raw(&self, envelope: Value) -> Result<(), RelayError> {
+        self.send(RelayOutbound::Raw(envelope)).await
     }
 
     pub async fn acknowledge(&self, id: impl Into<String>) -> Result<(), RelayError> {
@@ -1094,7 +1102,7 @@ where
                     online,
                     meta_resume,
                 } => Ok((device, online, meta_resume)),
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
                 other => Err(RelayError::AuthFailed(format!(
@@ -1102,7 +1110,7 @@ where
                 ))),
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             Err(RelayError::AuthFailed(format!("{code}: {message}")))
         }
         other => Err(RelayError::Protocol(format!(
@@ -1639,7 +1647,7 @@ async fn run_single_local_unix_session(
                     online,
                     meta_resume,
                 } => (device, online, meta_resume),
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     return Err(RelayError::AuthFailed(format!("{code}: {message}")));
                 }
                 other => {
@@ -1649,7 +1657,7 @@ async fn run_single_local_unix_session(
                 }
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             return Err(RelayError::AuthFailed(format!("{code}: {message}")));
         }
         other => {
@@ -1768,7 +1776,7 @@ pub(crate) async fn connect_raw_auth_ws(
                 .map_err(|e| RelayError::Transport(e.to_string()))?;
             match read_next_wire_msg(&mut ws, timeout).await? {
                 RelayWireMessage::Welcome { device, .. } if device == member_id => Ok(ws),
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     Err(RelayError::AuthFailed(format!("{code}: {message}")))
                 }
                 other => Err(RelayError::AuthFailed(format!(
@@ -1776,7 +1784,7 @@ pub(crate) async fn connect_raw_auth_ws(
                 ))),
             }
         }
-        RelayWireMessage::Error { code, message } => {
+        RelayWireMessage::Error { code, message, .. } => {
             Err(RelayError::AuthFailed(format!("{code}: {message}")))
         }
         other => Err(RelayError::Protocol(format!(
