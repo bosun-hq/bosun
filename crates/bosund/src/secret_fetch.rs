@@ -9,6 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 
 use crate::secrets::SecretBytes;
 
@@ -145,7 +147,11 @@ async fn connect(host: &str) -> Option<impl AsyncRead + AsyncWrite + Unpin> {
     if !addresses.iter().all(|address| is_public(address.ip())) {
         return None;
     }
-    let stream = tokio::net::TcpStream::connect(addresses.first()?).await.ok()?;
+    let stream = TcpStream::connect(addresses.first()?).await.ok()?;
+    connect_tls(host, stream).await
+}
+
+pub(crate) async fn connect_tls(host: &str, stream: TcpStream) -> Option<TlsStream<TcpStream>> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(crate::direct_lan::ring_crypto_provider()))
         .with_safe_default_protocol_versions()
@@ -231,7 +237,7 @@ async fn read_line(reader: &mut (impl AsyncBufReadExt + Unpin), budget: &mut usi
     line.ends_with(b"\n").then(|| String::from_utf8_lossy(&line).trim_end().to_owned())
 }
 
-async fn read_response(reader: &mut (impl AsyncBufReadExt + Unpin), no_body: bool) -> Option<(u16, Vec<u8>)> {
+pub(crate) async fn read_response(reader: &mut (impl AsyncBufReadExt + Unpin), no_body: bool) -> Option<(u16, Vec<u8>)> {
     let mut budget = MAX_HEAD;
     loop {
         let status: u16 = read_line(reader, &mut budget).await?.strip_prefix("HTTP/1.")?.get(2..5)?.parse().ok()?;

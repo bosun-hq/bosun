@@ -2,86 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  MemoryDeviceKeyStore,
-  MemoryLocalStore,
-  MemoryRecoverySyncStore,
-  saveDeviceKeys,
-  WebAccountClient,
-  WebLiveSession,
-} from "../../packages/client-core/src/index.ts";
+import type { WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
 import { bosunPaths } from "../../apps/bosund/src/config.ts";
 import { joinMachine } from "../../apps/bosund/src/join.ts";
-
-async function waitUntil(predicate: () => boolean, timeoutMs = 4_000, label = "condition"): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(r => setTimeout(r, 20));
-  }
-  throw new Error(`Timed out waiting for ${label}`);
-}
-
-async function createSignedInWebSession(relayPort: number, email: string, sent: Map<string, string>) {
-  const webOrigin = "http://localhost:5173";
-  const wsUrl = `ws://127.0.0.1:${relayPort}/ws`;
-  const cookies = new Map<string, string>();
-  const fetchImpl = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const headers = new Headers(init?.headers);
-    headers.set("Origin", webOrigin);
-    if (cookies.size > 0 && !headers.has("Cookie")) {
-      headers.set("Cookie", [...cookies.entries()].map(([k, v]) => `${k}=${v}`).join("; "));
-    }
-    const res = await fetch(input, { ...init, headers });
-    const rawSet = res.headers.getSetCookie?.() ?? (res.headers.get("set-cookie") ? [res.headers.get("set-cookie")!] : []);
-    for (const line of rawSet) {
-      const pair = line.split(";", 1)[0]?.trim();
-      if (!pair) continue;
-      const eq = pair.indexOf("=");
-      if (eq > 0) cookies.set(pair.slice(0, eq), pair.slice(eq + 1));
-    }
-    return res;
-  };
-
-  const accountClient = new WebAccountClient({
-    relayUrl: wsUrl,
-    allowInsecureLoopback: true,
-    fetchImpl,
-  });
-  await accountClient.sendEmailOtp(email);
-  const code = sent.get(email);
-  if (!code) throw new Error(`Missing OTP for ${email}`);
-  const lookup = await accountClient.verifyEmailOtp(email, code);
-  expect(lookup.accountId).toBeNull();
-
-  const keyStore = new MemoryDeviceKeyStore();
-  const recoverySync = new MemoryRecoverySyncStore();
-  const localStore = new MemoryLocalStore();
-  const enrolled = await accountClient.completeFirstDeviceDirectly({
-    recoverySync,
-    loginIdentity: email.toLowerCase(),
-    expectedAccountId: null,
-    onDeviceReady: async device => {
-      await saveDeviceKeys(keyStore, device);
-    },
-  });
-
-  const session = new WebLiveSession({
-    relayUrl: wsUrl,
-    accountId: enrolled.accountId,
-    keyStore,
-    localStore,
-    allowInsecureLoopback: true,
-    requireExistingKeys: true,
-    fetchImpl,
-    initialDeviceEntries: enrolled.list.entries,
-  });
-  await session.start();
-  await session.waitForAuth(5_000);
-  return { session, accountId: enrolled.accountId, wsUrl };
-}
+import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
 function makeTempMachineHome(prefix: string): { dir: string; cleanup: () => void } {
   const dir = mkdtempSync(join(tmpdir(), prefix));

@@ -54,7 +54,7 @@ use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
     parse_command_envelope, verify_account_setting_envelope, DeviceInfo, DeviceList,
 };
-use crate::local_pairing::{ensure_local_identity, LocalPairing};
+use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
     DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
@@ -582,6 +582,8 @@ pub async fn start_daemon(
         context_usages: Mutex::new(HashMap::new()),
         stored_refs: Mutex::new(HashMap::new()),
         local_broker: Mutex::new(None),
+        account_joining: Mutex::new(None),
+        identity_notify: Arc::new(Notify::new()),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
         s3_setting_hlc: Mutex::new(None),
@@ -707,7 +709,7 @@ pub async fn start_daemon(
     }
 
     // Start LocalRelayBroker unless disabled.
-    let identity_notify = Arc::new(Notify::new());
+    let identity_notify = Arc::clone(&shared.identity_notify);
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
@@ -779,6 +781,7 @@ pub async fn start_daemon(
         let broker = LocalRelayBroker::new(broker_opts)?;
         ensure_local_identity(&broker, &identity)?;
         *shared.local_broker.lock().unwrap() = Some(Arc::clone(&broker));
+        *shared.account_joining.lock().unwrap() = Some((Arc::clone(&broker), Arc::clone(&upgrade_ctx)));
         let backend = Arc::new(DaemonBlobBackend::new(
             Arc::clone(&shared.user_s3),
             Arc::clone(broker.blobs()),
@@ -1351,6 +1354,9 @@ pub(crate) struct EngineShared {
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
     pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
+    /// What `bosund join` needs to add this machine to an account.
+    account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
+    identity_notify: Arc<Notify>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
     pub(crate) s3_setting_hlc: Mutex<Option<(u64, u64, String)>>,
@@ -10087,6 +10093,18 @@ async fn handle_local_ipc_request(
             LocalIpcResponse::ok(shared.list_artifacts(&thread_id, include_deleted))
         }
         LocalIpcRequest::ArtifactRemove { thread_id, id } => shared.delete_artifact(&thread_id, &id).into(),
+        LocalIpcRequest::JoinCommit { account, relay, checkpoint } => {
+            let Some((broker, upgrade)) = shared.account_joining.lock().unwrap().clone() else {
+                return LocalIpcResponse::err("this daemon has no local relay");
+            };
+            match commit_join(&broker, &upgrade, &account, &relay, checkpoint).await {
+                Ok(()) => {
+                    shared.identity_notify.notify_one();
+                    LocalIpcResponse::ok(json!({ "account": account }))
+                }
+                Err(err) => LocalIpcResponse::err(err.to_string()),
+            }
+        }
         LocalIpcRequest::TaskList => {
             let tasks = shared
                 .current_orchestrator()

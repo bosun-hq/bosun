@@ -1745,6 +1745,12 @@ fn read_attachment_state(home: &Path) -> Result<StoredAttachmentState, IdentityE
     })
 }
 
+/// The account this machine belongs to, and its relay.
+pub(crate) fn paired_account(home: &Path) -> Result<Option<(String, String)>, IdentityError> {
+    let stored = read_attachment_state(home)?;
+    Ok(stored.attached_account.zip(stored.pair_relay))
+}
+
 fn persist_upgrade_commit(
     ctx: &UpgradeContext,
     account: &str,

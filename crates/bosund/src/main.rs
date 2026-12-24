@@ -17,6 +17,7 @@ use bosund::config::{
     load_or_create_config, load_or_create_identity, read_config, save_config, user_home, BosunPaths,
 };
 use bosund::crypto::b64u;
+use bosund::enroll::{self, Invitation, LoginOptions};
 use bosund::engine::{run_daemon, DaemonRunOptions};
 use bosund::files::validate_project_path;
 use bosund::identity_ext::join_request;
@@ -95,6 +96,51 @@ enum Commands {
         /// Enable same-account trusted-machine auto-accept for incoming subtasks.
         #[arg(long)]
         trusted_auto_accept: bool,
+    },
+    /// Connect this machine to your Bosun account.
+    ///
+    /// Shows a QR code by default.
+    Login {
+        /// Sign in with your email in this terminal.
+        #[arg(long)]
+        headless: bool,
+        /// Read a pairing code or invitation from standard input.
+        #[arg(long, conflicts_with = "headless")]
+        code: bool,
+        /// Name of this machine for the approval.
+        #[arg(long)]
+        name: Option<String>,
+        /// Account server, such as wss://example.com.
+        #[arg(long)]
+        relay: Option<String>,
+        /// Succeed when this machine is already connected.
+        #[arg(long)]
+        if_needed: bool,
+    },
+    /// Pair this machine with the command or code that a Bosun client shows.
+    #[command(group = clap::ArgGroup::new("invitation"))]
+    Join {
+        /// Show six pairing words only.
+        #[arg(long, group = "invitation")]
+        words: bool,
+        /// Sign in with a browser, then approve on a signed-in device.
+        #[arg(long, group = "invitation")]
+        sign_in: bool,
+        /// Invitation locator. Other programs and the shell history can see it.
+        #[arg(long, group = "invitation", value_name = "LOCATOR")]
+        invite: Option<String>,
+        /// Read the invitation from standard input, without echo on a terminal.
+        #[arg(long, group = "invitation")]
+        invite_stdin: bool,
+        /// Read the invitation from a regular file of yours with mode 0600.
+        #[arg(long, group = "invitation", value_name = "PATH")]
+        invite_file: Option<PathBuf>,
+        /// Account server, such as wss://example.com.
+        #[arg(long)]
+        relay: Option<String>,
+        /// Succeed when this machine is already paired.
+        #[arg(long)]
+        if_needed: bool,
     },
     /// Show this machine's device ID, daemon status, channel/home, and V1 runtimes.
     Status {
@@ -583,6 +629,23 @@ fn main() -> ExitCode {
                 )
                 .await
                 .map(done)
+            }
+            Commands::Login { headless, code, name, relay, if_needed } => {
+                let options = LoginOptions { headless, code_from_stdin: code, name };
+                enroll::login(paths, options, relay, if_needed).await?;
+                Ok(ExitCode::SUCCESS)
+            }
+            Commands::Join { words, sign_in, invite, invite_stdin, invite_file, relay, if_needed } => {
+                let invitation = match (invite, invite_file) {
+                    (Some(locator), _) => Invitation::Locator(locator),
+                    (_, Some(path)) => Invitation::File(path),
+                    _ if invite_stdin => Invitation::Stdin,
+                    _ if words => Invitation::Words,
+                    _ if sign_in => Invitation::SignIn,
+                    _ => Invitation::Codes,
+                };
+                enroll::join(paths, invitation, relay, if_needed).await?;
+                Ok(ExitCode::SUCCESS)
             }
             Commands::Status { json } => cmd_status(paths, json).await.map(done),
             Commands::Service { action } => cmd_service(paths, home, action),

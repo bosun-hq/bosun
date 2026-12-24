@@ -15,6 +15,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
 use crate::crypto::{relay_auth_response, DeviceIdentity, RelayAuthChallenge};
+use crate::identity_ext::ListCheckpoint;
 use crate::protocol::{
     CommandEnvelope, DiscoveryEnvelope, FrameEnvelope, RecordEnvelope, MAX_ENVELOPE_BYTES,
 };
@@ -247,6 +248,12 @@ pub async fn run_relay_loop(
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum LocalIpcRequest {
     Ping,
+    /// The account added this machine to its device list at `checkpoint`.
+    JoinCommit {
+        account: String,
+        relay: String,
+        checkpoint: ListCheckpoint,
+    },
     TaskList,
     TaskSpawn {
         runtime: String,
