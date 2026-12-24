@@ -114,3 +114,4 @@ for await (const line of createInterface({ input: process.stdin })) {
     default: if (id !== undefined) reply({ data: [] });
   }
 }
+process.exit();

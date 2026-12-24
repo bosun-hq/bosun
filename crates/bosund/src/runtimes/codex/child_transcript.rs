@@ -21,7 +21,6 @@ const EARLY_CHILDREN: usize = 32;
 const EARLY_EVENTS: usize = 256;
 
 struct Stream {
-    idx: u64,
     text: String,
     saved: Instant,
 }
@@ -196,13 +195,12 @@ impl Transcript {
             return;
         }
         let stream = self.streams.entry(key.to_owned())
-            .or_insert_with(|| Stream { idx: 0, text: String::new(), saved: Instant::now() });
+            .or_insert_with(|| Stream { text: String::new(), saved: Instant::now() });
         if stream.text.len() + text.len() > TEXT_LIMIT {
             return;
         }
         stream.text.push_str(text);
-        sink.delta(&self.thread, &format!("codex:{key}"), stream.idx, text);
-        stream.idx += 1;
+        sink.delta(&self.thread, &format!("codex:{key}"), text);
         if stream.saved.elapsed() >= CHECKPOINT {
             stream.saved = Instant::now();
             let data = json!({ "text": stream.text });

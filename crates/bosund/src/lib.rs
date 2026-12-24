@@ -28,6 +28,7 @@ pub mod files;
 pub mod home_check;
 pub mod identity_ext;
 mod local_changes;
+mod live_frames;
 mod live_reply;
 mod local_pairing;
 mod memory_watch;

@@ -43,6 +43,7 @@ use crate::identity_ext::{
     parse_checkpoint, parse_command_envelope, parse_device_entry, DeviceList, IdentityError,
     ListCheckpoint, MAX_DIRECT_BYTES, MAX_SAFE_INTEGER,
 };
+use crate::live_frames::Pace;
 use crate::local_relay::{
     InProcessRelayClient, LocalAccountUpgradeRequest, LocalRelayBroker, UpgradeAccountFn,
 };
@@ -2403,6 +2404,7 @@ pub struct RemoteRelayOptions {
     pub direct_bridge: Option<Arc<DeviceDirectBridge>>,
     /// The token of a development relay that knows no device signatures.
     pub shared_token: Option<String>,
+    pub(crate) pace: Arc<Pace>,
 }
 
 impl RemoteRelayOptions {
@@ -2422,6 +2424,7 @@ impl RemoteRelayOptions {
             handshake_timeout: DEFAULT_UPGRADE_RPC_TIMEOUT,
             direct_bridge: None,
             shared_token: None,
+            pace: Default::default(),
         }
     }
 }
@@ -2804,7 +2807,10 @@ async fn run_remote_session_loop(
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
                                 }
-                                maybe_out = outbound_rx.recv() => {
+                                maybe_out = async {
+                                    opts.pace.ready().await;
+                                    outbound_rx.recv().await
+                                } => {
                                     let Some(out_text) = maybe_out else {
                                         let _ = ws_tx.send(Message::Close(Some(CloseFrame {
                                             code: CloseCode::Normal,
@@ -2816,6 +2822,7 @@ async fn run_remote_session_loop(
                                         warn!("dropping outbound remote relay frame exceeding MAX_ENVELOPE_BYTES");
                                         continue;
                                     }
+                                    opts.pace.sent();
                                     if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
@@ -2926,6 +2933,10 @@ async fn run_remote_session_loop(
                 opts.max_backoff
             }
             SessionDisconnect::Closed { code, reason } => {
+                if reason == "message rate limit" {
+                    warn!("the relay closed the connection because of too many messages");
+                    opts.pace.slow_down();
+                }
                 let _ = status_tx.send(RemoteRelayStatus::Disconnected {
                     close_code: code,
                     reason,

@@ -53,6 +53,21 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("many replies at once stay within the message limit of the relay", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const threads = [];
+    for (let i = 0; i < 12; i++) threads.push(await daemon.createThread(client));
+    const words = Array.from({ length: 100 }, (_, i) => `${i} `);
+    await Promise.all(threads.map(thread => daemon.send(client, thread, `STREAM ${JSON.stringify([words, 20])}`)));
+    await Promise.all(threads.map(thread => client.waitFor(thread, reply(words.join("")), "reply", 20_000)));
+    expect(daemon.log().match(/remote relay authenticated/g)).toHaveLength(1);
+    const live = daemon.received.filter(text => text.includes('"t":"frm"'));
+    expect(live.length).toBeGreaterThan(threads.length * 5);
+    expect(live.length).toBeLessThan(threads.length * words.length / 2);
+  }, 60_000);
+
   test("a device that opens a thread in the middle of a reply sees all of it", async () => {
     daemon = await Daemon.create();
     const { client } = daemon.fx;
