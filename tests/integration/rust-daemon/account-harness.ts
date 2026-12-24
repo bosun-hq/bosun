@@ -72,7 +72,8 @@ export class Daemon {
   readonly dir: string;
   projectId = "";
 
-  private constructor(readonly fx: Fixture) {
+  /** `received`: what the relay got from every device. */
+  private constructor(readonly fx: Fixture, readonly received: string[]) {
     this.dir = join(fx.dir, "rust");
     this.home = join(this.dir, "bosun");
     this.project = join(this.dir, "work");
@@ -91,7 +92,9 @@ export class Daemon {
   }
 
   static async create({ paired = true, push }: { paired?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"] } = {}): Promise<Daemon> {
-    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(push && { push }) }));
+    const received: string[] = [];
+    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(push && { push }),
+      observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({

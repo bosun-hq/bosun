@@ -190,6 +190,19 @@ impl EventStore {
         )?)
     }
 
+    /// The files of a thread's artifacts that the account server keeps.
+    pub(crate) fn artifact_blobs(&self, thread: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT json_extract(payload_json, '$.item'), json_extract(payload_json, '$.data.blob') FROM records
+             WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = 'artifact'
+             AND json_extract(payload_json, '$.data.storageId') IS NULL ORDER BY epoch, seq",
+        )?;
+        let rows = stmt.query_map(params![thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let latest: HashMap<String, Option<String>> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(latest.into_values().flatten().collect())
+    }
+
     pub(crate) fn latest_run(&self, thread: &str) -> Result<Option<String>, StoreError> {
         Ok(self.conn.lock().unwrap().query_row(
             "SELECT json_extract(payload_json, '$.item') FROM records

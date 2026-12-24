@@ -372,6 +372,11 @@ impl EngineShared {
         }
     }
 
+    pub(crate) fn account_copy_ids(&self) -> Vec<String> {
+        let attached = self.account_copies.attached.lock().unwrap();
+        attached.iter().flat_map(|attached| attached.originals.keys().cloned()).collect()
+    }
+
     pub(crate) fn account_copy_keys(&self) -> Vec<CommittedKey> {
         let attached = self.account_copies.attached.lock().unwrap();
         let Some(attached) = &*attached else {

@@ -172,6 +172,26 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("the file of an artifact is renewed when the daemon connects", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    await daemon.stop();
+    const blob = b64u(new Uint8Array(32).fill(7));
+    using events = new Database(join(daemon.home, "eventlog.sqlite"));
+    const [last] = events.query<{ epoch: number; seq: number }, [string]>(
+      "SELECT epoch, seq FROM records WHERE thread_id = ? ORDER BY epoch DESC, seq DESC LIMIT 1").all(thread);
+    events.run(`UPDATE records SET payload_json = json_set(payload_json, '$.kind', 'artifact', '$.item', 'art_x', '$.data.blob', ?)
+      WHERE thread_id = ? AND epoch = ? AND seq = ?`, [blob, thread, last!.epoch, last!.seq]);
+    const renewal = () => daemon.received.find(text => text.includes('"blob_touch"'));
+    daemon.start();
+    await until(() => renewal() !== undefined, 15_000, "renewal");
+    expect(JSON.parse(renewal()!)).toMatchObject({ t: "blob_touch", blobs: [blob] });
+  }, 60_000);
+
   test("a reference to a message is still there after a restart", async () => {
     daemon = await Daemon.create();
     const { client } = daemon.fx;

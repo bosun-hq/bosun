@@ -595,6 +595,7 @@ pub async fn start_daemon(
         run_progress: RunProgress::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
+        blob_renewal: Arc::default(),
         push: push::Push::default(),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
@@ -1363,6 +1364,7 @@ pub(crate) struct EngineShared {
     pub(crate) run_progress: RunProgress,
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
+    pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
     pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
@@ -7712,6 +7714,7 @@ async fn run_in_process_engine(
     push::spawn(&shared);
     thread_limit::spawn(&shared);
     crate::s3_deletes::spawn(&shared);
+    crate::blob_renewal::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -9814,6 +9817,7 @@ async fn handle_inbound_message(
             commands::receive(session, shared, queue_engine, msg).await;
         }
         "thread_delete_state" => shared.on_deletion_answer(msg),
+        "blob_touched" => shared.on_blobs_renewed(msg["id"].as_str().unwrap_or_default()),
         "queued" | "error" => {
             shared.on_deletion_answer(msg);
             commands::on_mailbox_answer(shared, source, msg);
