@@ -1104,6 +1104,8 @@ function BosunShell({
         setUsageRefreshing(true);
         try {
           await source.refreshUsage();
+        } catch {
+          // Handled via connection/status state without unhandled promise rejections.
         } finally {
           setUsageRefreshing(false);
         }
@@ -1488,9 +1490,13 @@ function BosunShell({
             source={source}
             mainWidth={mainW}
             onJumpToAttention={item => openThread(item.threadId, item.itemId)}
-            onOpenUsage={() => navigateDesktop("usage")}
+            onOpenUsage={() => {
+              setUsageTab("limits");
+              navigateDesktop("usage");
+            }}
             onOpenTasks={() => navigateDesktop("tasks")}
             onOpenMachineSettings={openMachineSettings}
+            onOpenThread={id => openThread(id)}
           />
         </div>
 

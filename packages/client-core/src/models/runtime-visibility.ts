@@ -5,29 +5,54 @@ export interface RuntimeMetadata {
   id: RuntimeId;
   label: RuntimeLabel;
   shortLabel: string;
+  usageTitle: string;
   visibleInV1: boolean;
+  liveQuota?: boolean;
   experimental?: boolean;
   apiKeyAuth?: boolean;
   colorVar: string;
+  brandDotClass: string;
   rank: number;
 }
 
 export const RUNTIME_REGISTRY: readonly RuntimeMetadata[] = [
-  { id: "claude", label: "Claude Code", shortLabel: "Claude", visibleInV1: true, colorVar: "var(--series-claude)", rank: 0 },
-  { id: "codex", label: "Codex", shortLabel: "Codex", visibleInV1: true, apiKeyAuth: true, colorVar: "var(--series-codex)", rank: 1 },
-  { id: "agy", label: "Antigravity", shortLabel: "Antigravity", visibleInV1: true, colorVar: "var(--fish-2)", rank: 2 },
-  { id: "dsh", label: "DSH", shortLabel: "DSH", visibleInV1: false, colorVar: "var(--series-dsh)", rank: 3 },
-  { id: "cursor", label: "Cursor", shortLabel: "Cursor", visibleInV1: false, experimental: true, colorVar: "var(--fish-2)", rank: 4 },
-  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", rank: 5 },
-  { id: "grok", label: "Grok", shortLabel: "Grok", visibleInV1: false, experimental: true, colorVar: "var(--fish-4)", rank: 6 },
-  { id: "kiro", label: "Kiro", shortLabel: "Kiro", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", rank: 7 },
-  { id: "pi", label: "Pi", shortLabel: "Pi", visibleInV1: false, experimental: true, colorVar: "var(--fish-6)", rank: 8 },
-  { id: "muse", label: "Muse Code", shortLabel: "Muse", visibleInV1: false, experimental: true, colorVar: "var(--fish-7)", rank: 9 },
-  { id: "fx", label: "fx", shortLabel: "fx", visibleInV1: false, experimental: true, colorVar: "var(--fish-8)", rank: 10 },
+  { id: "claude", label: "Claude Code", shortLabel: "Claude", usageTitle: "Claude", visibleInV1: true, liveQuota: true, colorVar: "var(--series-claude)", brandDotClass: "bg-series-claude", rank: 0 },
+  { id: "codex", label: "Codex", shortLabel: "Codex", usageTitle: "Codex", visibleInV1: true, liveQuota: true, apiKeyAuth: true, colorVar: "var(--series-codex)", brandDotClass: "bg-series-codex", rank: 1 },
+  { id: "agy", label: "Antigravity", shortLabel: "Antigravity", usageTitle: "Antigravity", visibleInV1: true, liveQuota: true, colorVar: "var(--fish-2)", brandDotClass: "bg-fish-2", rank: 2 },
+  { id: "dsh", label: "DSH", shortLabel: "DSH", usageTitle: "DSH 用量", visibleInV1: false, colorVar: "var(--series-dsh)", brandDotClass: "bg-series-dsh", rank: 3 },
+  { id: "cursor", label: "Cursor", shortLabel: "Cursor", usageTitle: "Cursor", visibleInV1: false, experimental: true, colorVar: "var(--fish-2)", brandDotClass: "bg-fish-2", rank: 4 },
+  { id: "opencode", label: "OpenCode", shortLabel: "OpenCode", usageTitle: "OpenCode", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 5 },
+  { id: "grok", label: "Grok", shortLabel: "Grok", usageTitle: "Grok", visibleInV1: false, experimental: true, colorVar: "var(--fish-4)", brandDotClass: "bg-fish-4", rank: 6 },
+  { id: "kiro", label: "Kiro", shortLabel: "Kiro", usageTitle: "Kiro", visibleInV1: false, experimental: true, colorVar: "var(--fish-5)", brandDotClass: "bg-fish-5", rank: 7 },
+  { id: "pi", label: "Pi", shortLabel: "Pi", usageTitle: "Pi", visibleInV1: false, experimental: true, colorVar: "var(--fish-6)", brandDotClass: "bg-fish-6", rank: 8 },
+  { id: "muse", label: "Muse Code", shortLabel: "Muse", usageTitle: "Muse Code", visibleInV1: false, experimental: true, colorVar: "var(--fish-7)", brandDotClass: "bg-fish-7", rank: 9 },
+  { id: "fx", label: "fx", shortLabel: "fx", usageTitle: "fx", visibleInV1: false, experimental: true, colorVar: "var(--fish-8)", brandDotClass: "bg-fish-8", rank: 10 },
 ] as const;
+
+export const VISIBLE_RUNTIMES: readonly RuntimeMetadata[] = RUNTIME_REGISTRY.filter(r => r.visibleInV1);
 
 const BY_ID = new Map<string, RuntimeMetadata>(RUNTIME_REGISTRY.map(r => [r.id, r]));
 const BY_LABEL = new Map<string, RuntimeMetadata>(RUNTIME_REGISTRY.map(r => [r.label, r]));
+
+export function runtimeById(id: unknown): RuntimeMetadata | undefined {
+  return typeof id === "string" ? BY_ID.get(id) : undefined;
+}
+
+export function runtimeByLabel(label: unknown): RuntimeMetadata | undefined {
+  return typeof label === "string" ? BY_LABEL.get(label) : undefined;
+}
+
+export function isVisibleRuntime(id: unknown): id is RuntimeId {
+  return runtimeById(id)?.visibleInV1 === true;
+}
+
+export function isVisibleRuntimeLabel(label: unknown): label is RuntimeLabel {
+  return runtimeByLabel(label)?.visibleInV1 === true;
+}
+
+export function runtimeShort(label: string): string {
+  return runtimeByLabel(label)?.shortLabel ?? runtimeById(label)?.shortLabel ?? label;
+}
 
 export function runtimeMeta(idOrLabel: string): RuntimeMetadata {
   return BY_ID.get(idOrLabel) ?? BY_LABEL.get(idOrLabel) ?? RUNTIME_REGISTRY[0]!;

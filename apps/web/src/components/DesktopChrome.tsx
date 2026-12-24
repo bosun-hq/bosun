@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   Archive,
@@ -29,7 +29,6 @@ import {
   PanelRight,
   Pin,
   PinOff,
-  RefreshCw,
   Search,
   Server,
   Settings,
@@ -40,14 +39,19 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildPopoverQuotaView,
   formatBytes,
   formatRelativeTime,
   PERMISSION_MODE_META,
-  runtimeCatalogs,
+  runtimeShort,
+  statusReadings,
   type AttentionItem,
   type BosunDataSource,
   type Machine,
+  type MachineId,
   type RuntimeLabel,
+  type StatusAccount,
+  type StatusReading,
   type SubtaskItem,
   type ThreadId,
   type ThreadSnapshot,
@@ -59,6 +63,13 @@ import { DiffView } from "./DiffView.tsx";
 import { SearchInput } from "./FormControls.tsx";
 import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
+import {
+  QuotaDetail,
+  QuotaLine,
+  StatusPopup,
+  StatusText,
+  useQuotaRefresh,
+} from "./StatusQuotaPopover.tsx";
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
@@ -121,15 +132,6 @@ function tileStatusOf(thread: ThreadSummary): TileStatus {
 
 export type SidebarGroupBy = SidebarGroupMode;
 export type DesktopRoute = "threads" | "new" | "tasks" | "usage" | "settings";
-
-function seriesVarForRuntime(runtime: string): string {
-  const lower = runtime.toLowerCase();
-  if (lower.includes("claude")) return "var(--series-claude)";
-  if (lower.includes("codex")) return "var(--series-codex)";
-  if (lower.includes("antigravity") || lower === "agy") return "var(--series-agy)";
-  if (lower.includes("gemini")) return "var(--series-gemini)";
-  return "var(--subtitle)";
-}
 
 function formatThreadMarkdown(title: string, snapshot: ThreadSnapshot | undefined): string {
   if (!snapshot) return `# ${title}`;
@@ -2178,6 +2180,9 @@ export function DesktopStatusBar({
   onOpenUsage,
   onOpenTasks,
   onOpenMachineSettings,
+  onOpenThread,
+  fallbackAccounts,
+  now: nowProvider,
 }: {
   source: BosunDataSource;
   mainWidth: number;
@@ -2185,12 +2190,30 @@ export function DesktopStatusBar({
   onOpenUsage: () => void;
   onOpenTasks: () => void;
   onOpenMachineSettings: (machineId: string) => void;
+  onOpenThread?: (threadId: ThreadId) => void;
+  fallbackAccounts?: readonly StatusAccount[];
+  now?: () => number;
 }) {
   const [popover, setPopover] = useState<"quota" | "running" | "connection" | null>(null);
+  const [navigating, setNavigating] = useState(false);
   const barRef = useRef<HTMLDivElement | null>(null);
   const rightRef = useRef<HTMLDivElement | null>(null);
+  const moreRef = useRef<HTMLSpanElement | null>(null);
+  const lastLoginsRef = useRef<ReadonlyMap<string, ReadonlySet<string>> | undefined>(undefined);
   const [measuredBarWidth, setMeasuredBarWidth] = useState<number>(0);
   const [measuredRightWidth, setMeasuredRightWidth] = useState<number>(0);
+  const [measuredMoreWidth, setMeasuredMoreWidth] = useState<number>(0);
+  const [measuredRows, setMeasuredRows] = useState<Map<RuntimeLabel, { label: string; width: number }>>(
+    () => new Map(),
+  );
+
+  const currentTime = useCallback(() => (nowProvider ? nowProvider() : Date.now()), [nowProvider]);
+  const [now, setNow] = useState<number>(() => currentTime());
+
+  useEffect(() => {
+    const timer = setInterval(() => setNow(currentTime()), 60_000);
+    return () => clearInterval(timer);
+  }, [currentTime]);
 
   useEffect(() => {
     const barEl = barRef.current;
@@ -2199,8 +2222,10 @@ export function DesktopStatusBar({
     const measure = () => {
       const bw = Math.round(barEl.getBoundingClientRect().width);
       const rw = rightEl ? Math.round(rightEl.getBoundingClientRect().width) : 0;
+      const mw = moreRef.current ? Math.round(moreRef.current.getBoundingClientRect().width) : 0;
       if (bw > 0) setMeasuredBarWidth(bw);
       if (rw > 0) setMeasuredRightWidth(rw);
+      if (mw > 0) setMeasuredMoreWidth(mw);
     };
     measure();
     if (typeof ResizeObserver === "undefined") return;
@@ -2211,7 +2236,7 @@ export function DesktopStatusBar({
   }, []);
 
   useEffect(() => {
-    if (!popover) return;
+    if (popover !== "running" && popover !== "connection") return;
     const onDown = (e: MouseEvent) => {
       if (barRef.current && !barRef.current.contains(e.target as Node)) setPopover(null);
     };
@@ -2226,30 +2251,69 @@ export function DesktopStatusBar({
     };
   }, [popover]);
 
+  // Reset verified-login memory if the data source changes (sign-out / account switch).
+  useEffect(() => {
+    lastLoginsRef.current = undefined;
+  }, [source]);
+
+  const togglePopover = useCallback((name: "quota" | "running" | "connection", open: boolean) => {
+    if (open) setNavigating(false);
+    setPopover(cur => (open ? name : cur === name ? null : cur));
+  }, []);
+
+  const navigateAway = useCallback(() => {
+    setNavigating(true);
+    setPopover(null);
+  }, []);
+
   const machines = source.machines();
   const threads = source.threads();
   const attention = source.attentionItems();
   const connection = source.connection();
+  const { quotaRefresh, refreshQuota } = useQuotaRefresh(source, machines, connection, currentTime);
 
-  // Deduplicated live runtime quota bars across visible runtimes
-  const quotaChips = useMemo(() => {
-    const seen = new Map<string, { runtime: string; shortLabel: string; remainingPct: number; limited: boolean }>();
-    for (const m of machines) {
-      for (const cat of runtimeCatalogs(m)) {
-        if (cat.remainingPct == null) continue;
-        const prev = seen.get(cat.runtimeId);
-        if (!prev || cat.remainingPct < prev.remainingPct) {
-          seen.set(cat.runtimeId, {
-            runtime: cat.runtime,
-            shortLabel: cat.shortLabel,
-            remainingPct: cat.remainingPct,
-            limited: Boolean(cat.limited),
-          });
-        }
+  // Tick every second while the quota popover is open and displaying an auto-retry countdown.
+  useEffect(() => {
+    const t = currentTime();
+    setNow(t);
+    if (popover !== "quota" || quotaRefresh.nextRetryAt === null || quotaRefresh.nextRetryAt <= t) return;
+    const countdown = setInterval(() => {
+      const next = currentTime();
+      setNow(next);
+      if (quotaRefresh.nextRetryAt !== null && next >= quotaRefresh.nextRetryAt) {
+        clearInterval(countdown);
       }
+    }, 1_000);
+    return () => clearInterval(countdown);
+  }, [popover, quotaRefresh.nextRetryAt, currentTime]);
+
+  const machineLabel = useCallback(
+    (id: MachineId) => machines.find(m => m.id === id)?.name ?? id,
+    [machines],
+  );
+
+  // Verbatim `origin/main` `statusReadings` + `buildPopoverQuotaView` pipeline.
+  const usage = useMemo(() => {
+    const readings = statusReadings(machines, fallbackAccounts ?? [], now, lastLoginsRef.current);
+    lastLoginsRef.current = readings.logins;
+    return readings;
+  }, [machines, fallbackAccounts, now]);
+
+  const popoverView = useMemo(() => {
+    const recheckMachines = new Map<RuntimeLabel, MachineId[]>();
+    for (const row of usage.rows) {
+      const ids = usage
+        .details(row.runtime)
+        .filter(g => g.readings.some(r => r.recheckLogin))
+        .map(g => g.machine);
+      if (ids.length) recheckMachines.set(row.runtime, ids);
     }
-    return [...seen.values()];
-  }, [machines]);
+    return buildPopoverQuotaView(machines, connection, now, {
+      accounts: usage.accounts,
+      recheckMachines,
+      machineName: machineLabel,
+    });
+  }, [usage, machines, connection, now, machineLabel]);
 
   const runningThreads = threads.filter(t => t.running && !t.archived);
   const onlineMachines = machines.filter(m => m.online).length;
@@ -2258,13 +2322,40 @@ export function DesktopStatusBar({
   // chips and right system controls NEVER collide (including at 960x900 & 900x900 with sidebar open!).
   const effectiveWidth = measuredBarWidth > 0 ? measuredBarWidth : mainWidth;
   const density = statusDensity(effectiveWidth);
+  const readingLabel = useCallback(
+    (row: StatusReading) =>
+      JSON.stringify([
+        row.value,
+        row.limited,
+        row.remaining != null,
+        effectiveWidth >= 360,
+        effectiveWidth >= 440 && row.period,
+      ]),
+    [effectiveWidth],
+  );
+  const onReadingWidth = useCallback(
+    (row: StatusReading, width: number) => {
+      const label = readingLabel(row);
+      setMeasuredRows(prev => {
+        const saved = prev.get(row.runtime);
+        if (saved?.label === label && saved.width === width) return prev;
+        const next = new Map(prev);
+        next.set(row.runtime, { label, width });
+        return next;
+      });
+    },
+    [readingLabel],
+  );
   const showNameAndBar = effectiveWidth >= 360;
   const showPeriod = effectiveWidth >= 440;
-  const estimatedReadingWidths = quotaChips.map(q => {
-    const namePx = showNameAndBar ? q.shortLabel.length * 6.8 + 44 : 0;
-    const pctPx = 28;
-    const periodPx = showPeriod ? 20 : 0;
-    return Math.ceil(16 + namePx + pctPx + periodPx + 14);
+  const estimatedReadingWidths = usage.rows.map(row => {
+    const saved = measuredRows.get(row.runtime);
+    if (saved && saved.label === readingLabel(row) && saved.width > 0) return saved.width;
+    const short = runtimeShort(row.runtime);
+    const namePx = showNameAndBar ? short.length * 6.8 + (row.remaining != null ? 44 : 6) : 0;
+    const valuePx = row.limited && row.remaining == null ? 44 : Math.max(24, row.value.length * 7);
+    const periodPx = showPeriod && row.period ? Math.max(20, row.period.length * 6.5 + 6) : 0;
+    return Math.ceil(16 + namePx + valuePx + periodPx + 14);
   });
   const estimatedSystemWidth =
     measuredRightWidth > 0
@@ -2275,10 +2366,14 @@ export function DesktopStatusBar({
   const visibleSlots = statusSlots(effectiveWidth, {
     system: estimatedSystemWidth,
     readings: estimatedReadingWidths,
-    more: 36,
+    more: measuredMoreWidth > 0 ? measuredMoreWidth : 36,
   });
-  const visibleQuotas = quotaChips.slice(0, visibleSlots);
-  const hiddenQuotaCount = Math.max(0, quotaChips.length - visibleQuotas.length);
+  const visibleQuotas = usage.rows.slice(0, visibleSlots);
+  const hiddenQuotaCount = Math.max(0, usage.rows.length - visibleQuotas.length);
+  const moreTooltip = usage.rows
+    .slice(visibleSlots)
+    .map(row => `${runtimeShort(row.runtime)} · ${row.value}${row.period ? ` ${row.period}` : ""}`)
+    .join("\n");
   const relayChipText =
     connection === "reconnecting"
       ? "中继断开 · 重连中"
@@ -2295,112 +2390,71 @@ export function DesktopStatusBar({
       data-testid="desktop-statusbar"
       data-density={density}
     >
-      {/* Left: Quota strip (`apps/client/src/ui/StatusBar.tsx:695-719`) */}
-      <div className="bosun-statusbar__left" style={{ position: "relative" }}>
-        {quotaChips.length > 0 && (
-          <button
-            type="button"
-            data-testid="status-quota"
-            aria-label="查看运行时用量"
-            className={`bosun-status-btn bosun-status-btn--quota${popover === "quota" ? " bosun-status-btn--active" : ""}`}
-            onClick={() => setPopover(prev => (prev === "quota" ? null : "quota"))}
-          >
-            {visibleQuotas.map((q, idx) => (
-              <React.Fragment key={q.runtime}>
-                {idx > 0 && <span className="bosun-status-sep" />}
-                <span
-                  data-testid={`status-quota-item:${q.runtime}`}
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6, flexShrink: 0 }}
-                >
-                  <RuntimeLogo runtime={q.runtime} size={13} />
-                  {showNameAndBar && <span>{q.shortLabel}</span>}
-                  {showNameAndBar && (
-                    <span className="bosun-quota-mini-bar">
-                      <span
-                        style={{
-                          width: `${Math.max(0, Math.min(100, q.remainingPct))}%`,
-                          background: q.limited
-                            ? "var(--danger)"
-                            : q.remainingPct <= 15
-                              ? "var(--warning)"
-                              : seriesVarForRuntime(q.runtime),
-                        }}
-                      />
-                    </span>
-                  )}
-                  <span
-                    className="tabular"
-                    style={{
-                      color: q.limited
-                        ? "var(--danger)"
-                        : q.remainingPct <= 15
-                          ? "var(--warning-fg)"
-                          : "var(--subtitle)",
-                      fontWeight: q.limited || q.remainingPct <= 15 ? 500 : 400,
-                    }}
-                  >
-                    {q.remainingPct}%
-                  </span>
-                  {showPeriod && <span style={{ color: "var(--helper)" }}>5h</span>}
-                </span>
-              </React.Fragment>
-            ))}
-            {hiddenQuotaCount > 0 && (
-              <span
-                data-testid="status-quota-more"
-                className="bosun-status-more-pill tabular"
-              >
-                +{hiddenQuotaCount}
-              </span>
-            )}
-          </button>
-        )}
-
-        {popover === "quota" && (
-          <div className="bosun-status-popover" style={{ left: 0 }} data-testid="status-quota-popover">
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 8 }}>
-              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--title)" }}>运行时用量</span>
+      {/* Left: Verbatim `origin/main` Quota strip + `StatusPopup` (`StatusBar.tsx:698-722`) */}
+      <div className="bosun-statusbar__left">
+        {(usage.rows.length > 0 || popover === "quota") && (
+          <StatusPopup
+            open={popover === "quota"}
+            navigating={navigating}
+            setOpen={open => togglePopover("quota", open)}
+            align="start"
+            wide
+            trigger={
               <button
                 type="button"
-                className="bosun-chrome-icon-btn"
-                aria-label="刷新用量"
-                onClick={() => void source.refreshUsage()}
+                data-testid="status-quota"
+                aria-label="查看运行时用量"
+                aria-expanded={popover === "quota"}
+                className={`bosun-status-btn bosun-status-btn--quota${popover === "quota" ? " bosun-status-btn--active" : ""}`}
+                onClick={() => togglePopover("quota", popover !== "quota")}
               >
-                <RefreshCw size={13} strokeWidth={1.8} />
-              </button>
-            </div>
-            {quotaChips.length === 0 ? (
-              <div style={{ fontSize: 12.5, color: "var(--description)", marginBottom: 8 }}>
-                暂无实时配额数据。
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8, marginBottom: 10 }}>
-                {quotaChips.map(q => (
-                  <div key={q.runtime} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--title)" }}>
-                      <RuntimeLogo runtime={q.runtime} size={13} />
-                      <span>{q.runtime}</span>
-                    </span>
-                    <span className="tabular" style={{ fontSize: 12, color: q.remainingPct <= 15 ? "var(--warning-fg)" : "var(--description)" }}>
-                      剩余 {q.remainingPct}%
-                    </span>
-                  </div>
+                {visibleQuotas.map((row, idx) => (
+                  <React.Fragment key={row.runtime}>
+                    {idx > 0 && <span className="bosun-status-sep" />}
+                    <QuotaLine
+                      reading={row}
+                      width={effectiveWidth}
+                      onWidth={onReadingWidth}
+                      accounts={usage.accounts}
+                      view={popoverView}
+                      machines={machines}
+                      machineLabel={machineLabel}
+                      now={now}
+                    />
+                  </React.Fragment>
                 ))}
-              </div>
-            )}
-            <button
-              type="button"
-              className="bosun-popover-item"
-              style={{ justifyContent: "space-between", padding: "6px 8px" }}
-              onClick={() => {
-                setPopover(null);
+                {hiddenQuotaCount > 0 && (
+                  <span
+                    ref={moreRef}
+                    data-testid="status-quota-more"
+                    title={moreTooltip}
+                    className="bosun-status-more-pill"
+                  >
+                    <StatusText>{`+${hiddenQuotaCount}`}</StatusText>
+                  </span>
+                )}
+              </button>
+            }
+          >
+            <QuotaDetail
+              connection={connection}
+              now={now}
+              view={popoverView}
+              quotaRefresh={quotaRefresh}
+              onRefresh={refreshQuota}
+              {...(source.refreshRuntimes
+                ? { onRecheckMachine: (id: MachineId) => source.refreshRuntimes!(id) }
+                : {})}
+              onOpenTask={id => {
+                navigateAway();
+                onOpenThread?.(id);
+              }}
+              onOpenUsage={() => {
+                navigateAway();
                 onOpenUsage();
               }}
-            >
-              <span>打开用量页</span>
-              <span>→</span>
-            </button>
-          </div>
+            />
+          </StatusPopup>
         )}
       </div>
 
@@ -2413,7 +2467,7 @@ export function DesktopStatusBar({
           data-testid="status-running"
           aria-label={`运行中 ${runningThreads.length}，查看运行与等待列表`}
           className={`bosun-status-btn${popover === "running" ? " bosun-status-btn--active" : ""}`}
-          onClick={() => setPopover(prev => (prev === "running" ? null : "running"))}
+          onClick={() => togglePopover("running", popover !== "running")}
         >
           <Activity size={12} strokeWidth={1.8} style={{ color: "var(--description)" }} />
           <span className="tabular">
@@ -2446,7 +2500,7 @@ export function DesktopStatusBar({
           type="button"
           data-testid="status-connection"
           className={`bosun-status-btn${popover === "connection" ? " bosun-status-btn--active" : ""}`}
-          onClick={() => setPopover(prev => (prev === "connection" ? null : "connection"))}
+          onClick={() => togglePopover("connection", popover !== "connection")}
         >
           <Monitor
             size={13}
@@ -2492,7 +2546,7 @@ export function DesktopStatusBar({
               className="bosun-popover-item"
               style={{ marginTop: 6, justifyContent: "space-between" }}
               onClick={() => {
-                setPopover(null);
+                navigateAway();
                 onOpenTasks();
               }}
             >
@@ -2514,7 +2568,7 @@ export function DesktopStatusBar({
                   type="button"
                   className="bosun-popover-item"
                   onClick={() => {
-                    setPopover(null);
+                    navigateAway();
                     onOpenMachineSettings(m.id);
                   }}
                 >

@@ -1,3 +1,12 @@
+import {
+  LIMIT_WINDOWS,
+  readUsageSummary,
+  type RuntimeLimitSummary,
+  type RuntimeQuotaGroup,
+  type RuntimeQuotaWindow,
+  type RuntimeSummary,
+} from "@bosun/identity";
+import { ProtocolError } from "@bosun/protocol";
 import { formatClock } from "./models/format.ts";
 import type { FetchLike } from "./web-account.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
@@ -148,6 +157,12 @@ interface RustRuntimeStatus {
   permissionCap?: string | null;
   remainingFraction?: number | null;
   limited?: boolean;
+  observedAtMs?: number | null;
+  limits?: unknown[];
+  quotaGroups?: unknown[];
+  nativeUsage?: RuntimeSummary["nativeUsage"];
+  loginProbeFailed?: boolean;
+  apiKeyAuth?: boolean;
   models?: RustRuntimeModel[];
 }
 
@@ -156,9 +171,11 @@ interface RustMachineView {
   name: string;
   platform: string;
   online: boolean;
+  presenceUnknown?: boolean;
   isLocal: boolean;
   lastSeenMs: number;
   permissionCap?: string | null;
+  usage?: unknown;
   runtimes: RustRuntimeStatus[];
 }
 
@@ -330,6 +347,83 @@ export interface BridgeSnapshotPayload {
   threadDetails: Record<string, RustThreadDetail>;
   artifactPreviews?: Record<string, string>;
   buildInfo?: { client?: string; webDistDir?: string };
+}
+
+function validBridgeTimestamp(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 8.64e15
+    ? value
+    : undefined;
+}
+
+function parseBridgeLimits(raw: unknown): RuntimeLimitSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: RuntimeLimitSummary[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const win = obj.window;
+    if (typeof win !== "string" || !(LIMIT_WINDOWS as readonly string[]).includes(win) || seen.has(win)) continue;
+    const ratio = typeof obj.remaining === "number" && Number.isFinite(obj.remaining) && obj.remaining >= 0 && obj.remaining <= 1
+      ? obj.remaining
+      : null;
+    const resetAt = validBridgeTimestamp(obj.resetAt) ?? null;
+    const observedAt = validBridgeTimestamp(obj.observedAt);
+    const limited = obj.limited === true;
+    if (ratio === null && !limited) continue;
+    seen.add(win);
+    out.push({
+      window: win as RuntimeLimitSummary["window"],
+      remaining: ratio,
+      resetAt,
+      limited,
+      ...(observedAt !== undefined ? { observedAt } : {}),
+    });
+  }
+  return out;
+}
+
+function parseBridgeQuotaGroups(raw: unknown): RuntimeQuotaGroup[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const groups: RuntimeQuotaGroup[] = [];
+  for (const entry of raw.slice(0, 16)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.key !== "string" || !obj.key.trim() || obj.key.length > 64 || !Array.isArray(obj.windows)) continue;
+    const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim().slice(0, 64) : undefined;
+    const seenWindows = new Set<string>();
+    const windows: RuntimeQuotaWindow[] = [];
+    for (const wEntry of obj.windows.slice(0, 16)) {
+      if (!wEntry || typeof wEntry !== "object" || Array.isArray(wEntry)) continue;
+      const w = wEntry as Record<string, unknown>;
+      if (typeof w.window !== "string" || !(LIMIT_WINDOWS as readonly string[]).includes(w.window)) continue;
+      if (seenWindows.has(w.window)) continue;
+      const ratio = typeof w.remaining === "number" && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 1
+        ? w.remaining
+        : null;
+      const resetAt = validBridgeTimestamp(w.resetAt) ?? null;
+      const observedAt = validBridgeTimestamp(w.observedAt);
+      const limited = w.limited === true;
+      if (ratio === null && !limited) continue;
+      seenWindows.add(w.window);
+      windows.push({
+        window: w.window as RuntimeLimitSummary["window"],
+        remaining: ratio,
+        resetAt,
+        limited,
+        ...(observedAt !== undefined ? { observedAt } : {}),
+        ...(w.notStarted === true ? { notStarted: true as const } : {}),
+      });
+    }
+    if (windows.length > 0) {
+      groups.push({
+        key: obj.key.trim(),
+        ...(label ? { label } : {}),
+        windows,
+      });
+    }
+  }
+  return groups.length > 0 ? groups : undefined;
 }
 
 function normalizePermissionMode(raw: string | undefined): PermissionMode {
@@ -653,40 +747,67 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         }
       }
       const permissionCap = m.permissionCap ? normalizePermissionMode(m.permissionCap) : undefined;
+      const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
+      const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
+      const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
       return {
         id: m.id,
         name: m.name,
         os: m.platform.toLowerCase().includes("mac") ? "macOS" : "Linux",
         online: m.online,
+        ...(m.presenceUnknown ? { presenceUnknown: true } : {}),
         lastSeen: m.online ? "刚刚" : formatClock(m.lastSeenMs),
         lastSeenAt: m.lastSeenMs,
         ...(permissionCap ? { permissionCap } : {}),
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
+        ...(parsedUsage ? { usage: parsedUsage } : {}),
         supportsWorktree: true,
         supportsScratch: true,
         projects: mProjects,
-        runtimes: m.runtimes.map(rt => {
+        runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
-          const quotaMatch = this.snapshot?.state.usage?.quotas?.find(
-            q => normalizeRuntimeId(q.runtime) === rtId,
-          );
-          const remaining = typeof rt.remainingFraction === "number"
-            ? rt.remainingFraction
-            : quotaMatch && typeof quotaMatch.remainingFraction === "number"
-              ? quotaMatch.remainingFraction
-              : null;
-          const isLimited = Boolean(rt.limited || (remaining !== null && remaining <= 0));
-          const now = Date.now();
+          // Prefer real structured limits/quotaGroups whenever the desktop host reports them.
+          // When only scalar remainingFraction/limited is present, fall back to the original
+          // `"unknown"` window with `resetAt: null` and a real timestamp — NEVER invent
+          // `"five_hour"`, `resetAt: now + 1h`, or `Date.now()` timestamps.
+          const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
+          const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
+          let limits: RuntimeLimitSummary[] = parsedLimits;
+          if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
+            const quotaMatch = singleMachine
+              ? this.snapshot?.state.usage?.quotas?.find(q => normalizeRuntimeId(q.runtime) === rtId)
+              : undefined;
+            const remaining = typeof rt.remainingFraction === "number" && Number.isFinite(rt.remainingFraction)
+              ? Math.min(1, Math.max(0, rt.remainingFraction))
+              : quotaMatch && typeof quotaMatch.remainingFraction === "number" && Number.isFinite(quotaMatch.remainingFraction)
+                ? Math.min(1, Math.max(0, quotaMatch.remainingFraction))
+                : null;
+            const isLimited = Boolean(rt.limited || (remaining !== null && remaining <= 0));
+            const observedAt = validBridgeTimestamp(rt.observedAtMs) ?? machineLastSeen;
+            if (remaining !== null || isLimited) {
+              limits = [
+                {
+                  window: "unknown",
+                  remaining,
+                  resetAt: null,
+                  ...(observedAt !== undefined ? { observedAt } : {}),
+                  limited: isLimited,
+                },
+              ];
+            }
+          }
           return {
             id: rtId,
             version: rt.version ?? "",
-            login: rt.loggedIn ? "logged_in" : "logged_out",
+            login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out",
+            ...(rt.loginProbeFailed ? { loginProbeFailed: true as const } : {}),
+            ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
             accountCount: rt.loggedIn ? 1 : 0,
-            limits: remaining !== null || isLimited
-              ? [{ window: "five_hour", remaining, resetAt: now + 3_600_000, observedAt: now, limited: isLimited }]
-              : [],
+            limits,
+            ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
+            ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
             models: (rt.models ?? []).map(mod => {
               const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
                 ? mod.contextWindow >= 1_000_000
@@ -1760,8 +1881,18 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "signOut" });
   }
 
-  async refreshUsage(): Promise<void> {
-    await this.bootstrap();
+  async refreshUsage(_machineId?: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/state`, {
+      headers: this.headers(),
+    });
+    if (!resp.ok) {
+      throw new ProtocolError("internal", `刷新桌面状态失败 (${resp.status})`);
+    }
+    const data = (await resp.json()) as BridgeSnapshotPayload;
+    this.applySnapshot(data);
   }
 
   close(): void {

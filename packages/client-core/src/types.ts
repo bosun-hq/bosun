@@ -1,4 +1,4 @@
-import type { RuntimeSummary } from "@bosun/identity";
+import type { RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { PermissionMode, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type {
   BrowserShareSessionRecord,
@@ -66,6 +66,7 @@ export interface Machine {
   name: string;
   os: "macOS" | "Linux";
   online: boolean;
+  presenceUnknown?: boolean;
   lastSeen: string;
   lastSeenAt?: number;
   permissionCap?: PermissionMode;
@@ -74,6 +75,7 @@ export interface Machine {
   disabledRuntimes?: RuntimeId[];
   blockedRuntimes?: RuntimeId[];
   projects: ProjectInfo[];
+  usage?: UsageSummary;
   workspaceCleanup?: WorkspaceCleanupAfter;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
@@ -652,7 +654,8 @@ export interface BosunDataSource {
   setThreadPinned?(threadId: ThreadId, pinned: boolean): Promise<void>;
   setThreadArchived?(threadId: ThreadId, archived: boolean): Promise<void>;
   setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void>;
-  refreshUsage(): Promise<void>;
+  refreshUsage(machineId?: MachineId): Promise<void>;
+  refreshRuntimes?(machineId: MachineId): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;
   isWebPushSessionStale?(): boolean;

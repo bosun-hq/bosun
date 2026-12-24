@@ -15,6 +15,7 @@ import {
   PAIR_TTL_MS,
   readProjectSummaries,
   readRuntimeSummaries,
+  readUsageSummary,
   RUNTIME_IDS,
   runPairSponsor,
   WebSocketRendezvous,
@@ -1618,6 +1619,7 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
+      const usage = readUsageSummary(invAny.usage, inv.at);
       const machine: Machine = {
         id: opened.envelope.author,
         name: inv.name || "未命名机器",
@@ -1629,6 +1631,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
+        ...(usage ? { usage } : {}),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
@@ -2897,14 +2900,43 @@ export class WebLiveSession implements BosunDataSource {
     });
   }
 
-  async refreshUsage(): Promise<void> {
-    for (const machine of this.machinesMap.values()) {
-      if (machine.online) {
-        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" }).catch(() => {
-          // Best-effort refresh across online machines.
-        });
+  async refreshUsage(machineId?: MachineId): Promise<void> {
+    if (this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    const targets = machineId
+      ? (() => {
+          const m = this.machinesMap.get(machineId);
+          return m && m.online ? [m] : [];
+        })()
+      : [...this.machinesMap.values()].filter(m => m.online);
+    if (targets.length === 0) {
+      throw new ProtocolError("offline", "机器离线");
+    }
+    let succeeded = 0;
+    let firstError: unknown = null;
+    for (const machine of targets) {
+      try {
+        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" });
+        succeeded += 1;
+      } catch (err) {
+        if (firstError === null) firstError = err;
       }
     }
+    if (succeeded === 0 && firstError !== null) {
+      throw firstError;
+    }
+  }
+
+  async refreshRuntimes(machineId: MachineId): Promise<void> {
+    if (this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    const m = this.machinesMap.get(machineId);
+    if (!m || !m.online) {
+      throw new ProtocolError("offline", "机器离线");
+    }
+    await this.signDispatchAndAwaitAck(machineId, { op: "runtime_refresh" });
   }
 
   getWebPushCapability(): { supported: boolean; vapidPublicKey?: string } {

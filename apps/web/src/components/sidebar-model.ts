@@ -503,25 +503,4 @@ export function sidebarConnectionLabel(connection: ConnectionState, isNativeLoca
   }
 }
 
-/** Exact `apps/client/src/data/status.ts:285-300` status bar responsive density & slot calculation. */
-export type StatusDensity = "full" | "medium" | "numbers";
-
-export function statusDensity(mainWidth: number): StatusDensity {
-  return mainWidth >= 960 ? "full" : mainWidth >= 720 ? "medium" : "numbers";
-}
-
-export function statusSlots(
-  mainWidth: number,
-  sizes?: { system: number; readings: readonly number[]; more: number },
-): number {
-  const cap = ({ full: 3, medium: 2, numbers: 1 } as const)[statusDensity(mainWidth)];
-  if (!sizes) return cap;
-  const available = mainWidth - sizes.system - 2 * (10 + 4 + 6);
-  let taken = 0;
-  for (let i = 0; i < Math.min(cap, sizes.readings.length); i++) {
-    taken += sizes.readings[i]! + (i ? 17 : 0);
-    const extra = i + 1 < sizes.readings.length ? 8 + sizes.more : 0;
-    if (taken + extra > available) return i;
-  }
-  return Math.min(cap, sizes.readings.length);
-}
+export { statusDensity, statusSlots, type StatusDensity } from "@bosun/client-core";
