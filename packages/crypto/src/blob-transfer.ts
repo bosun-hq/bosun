@@ -89,7 +89,8 @@ export class BlobTransfer {
   constructor(
     relayUrl: string,
     private readonly send: (message: Wire) => boolean,
-    private readonly request = fetch,
+    // Browsers reject fetch when it is called as a method of another object.
+    private readonly request = fetch.bind(globalThis) as typeof fetch,
     options?: BlobTransferOptions,
   ) {
     const url = new URL(relayUrl);

@@ -124,7 +124,7 @@ export function ThreadScreen({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Not memoized: whether the machine is online changes without the session changing.
+  // Not memoized: the machine can arrive later than the session, and go offline without the session changing.
   const machine = source.machines().find(m => m.id === snapshot?.summary.location.machineId) ?? null;
 
   // A live source changes the snapshot and its items in place, so nothing derived from them can be memoized on them.

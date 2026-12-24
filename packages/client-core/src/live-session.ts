@@ -3910,8 +3910,8 @@ export class WebLiveSession implements BosunDataSource {
     for (const att of attachments ?? []) {
       if (att.blob) {
         const bytes = new Uint8Array(await att.blob.arrayBuffer());
-        const ref = await this.blobs.upload(threadId, bytes);
-        refs.push({ name: att.name, mime: att.mime, ...ref });
+        const ref = await this.blobs.upload(this.threadDeleteSupported ? threadId : null, bytes);
+        refs.push({ id: att.id, name: att.name, mime: att.mime, ...ref });
       }
     }
     return refs.length ? { attachments: refs } : {};
