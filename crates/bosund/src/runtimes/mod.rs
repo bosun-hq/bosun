@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+pub mod shell_path;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +25,7 @@ use crate::approvals::{ApprovalResolution, InteractionBroker, PermissionPolicySt
 use crate::config::DEFAULT_IDLE_RELEASE_SECS;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::protocol::{LimitWindowKind, ModelEffort, PermissionMode, RuntimeId};
+use crate::thread_ops::{FailureClass, RunFailure};
 
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -39,6 +41,60 @@ pub enum AdapterError {
     Io(RuntimeId, #[source] std::io::Error),
     #[error("runtime {0} rejected request: {1}")]
     Rejected(RuntimeId, String),
+    /// A JSON-RPC error, with what an adapter needs to classify it.
+    #[error("runtime {runtime} rejected request: {message}")]
+    Rpc {
+        runtime: RuntimeId,
+        code: Option<i64>,
+        message: String,
+        data: Value,
+    },
+    /// A failure already classified for the client. Its message is fit to show.
+    #[error("{}", .1.message)]
+    Failed(RuntimeId, RunFailure),
+    /// The provider can't continue the native session. The thread needs a new one.
+    #[error("runtime {0} cannot continue the native session")]
+    SessionLost(RuntimeId, SessionLoss),
+}
+
+/// Why a native session cannot continue (`SessionFailure` in `adapters/types.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLoss {
+    ResumeFailed,
+    SessionSize,
+    ModelChanged,
+}
+
+impl SessionLoss {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SessionLoss::ResumeFailed => "resume_failed",
+            SessionLoss::SessionSize => "session_size",
+            SessionLoss::ModelChanged => "model_changed",
+        }
+    }
+}
+
+impl AdapterError {
+    /// The failure to publish in the thread's `run` and `error` records.
+    pub fn failure(&self) -> RunFailure {
+        let generic = |class, message: &str| RunFailure::generic(class, true, message);
+        match self {
+            AdapterError::Failed(_, failure) => failure.clone(),
+            AdapterError::Rejected(_, message) | AdapterError::Rpc { message, .. } => {
+                generic(FailureClass::ProviderError, message)
+            }
+            AdapterError::Unavailable(..) => {
+                generic(FailureClass::RuntimeUnavailable, &self.to_string())
+            }
+            AdapterError::SessionLost(..) => {
+                generic(FailureClass::ProviderError, &self.to_string())
+            }
+            AdapterError::Protocol(..) | AdapterError::Timeout(..) | AdapterError::Io(..) => {
+                generic(FailureClass::TransportError, &self.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +239,11 @@ pub enum TurnEvent {
         retryable: bool,
         message: String,
     },
+    /// The provider failed and the runtime is trying again. The turn goes on.
+    Retrying {
+        class: String,
+        message: String,
+    },
 }
 
 /// Interactive broker + permission policy context attached to a runtime adapter.
@@ -321,7 +382,17 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
 /// so child CLI runtimes (`claude`, `codex`, `agy`) launch cleanly and remain
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
-    scrub_env_iter(std::env::vars())
+    // `vars()` panics on a value that isn't UTF-8.
+    let mut env = scrub_env_iter(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    );
+    let path = env.get("PATH").map_or("", String::as_str);
+    let path = shell_path::with_login_shell_path(path);
+    if !path.is_empty() {
+        env.insert("PATH".to_owned(), path);
+    }
+    env
 }
 
 fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<String, String> {
@@ -329,6 +400,7 @@ fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<
         "CLAUDECODE",
         "CLAUDE_AGENT_SDK_VERSION",
         "CLAUDE_PID",
+        "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
         "CODEX_CI",
         "CODEX_SANDBOX",
         "CODEX_SANDBOX_NETWORK_DISABLED",
@@ -336,6 +408,7 @@ fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<
         "CODEX_THREAD_ID",
         "CODEX_TOOL_CALL_ID",
         "CODEX_TURN_ID",
+        "CODEX_VERSION",
         "CODEX_MANAGED_BY_T3CODE",
         "T3CODE_THREAD_ID",
         "ELECTRON_RUN_AS_NODE",

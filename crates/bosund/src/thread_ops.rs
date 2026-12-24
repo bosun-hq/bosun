@@ -3582,6 +3582,20 @@ pub enum FailureClass {
     Unknown,
 }
 
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::UsageLimit => "usage_limit",
+            FailureClass::ProviderError => "provider_error",
+            FailureClass::TransportError => "transport_error",
+            FailureClass::PermissionError => "permission_error",
+            FailureClass::ValidationError => "validation_error",
+            FailureClass::RuntimeUnavailable => "runtime_unavailable",
+            FailureClass::Unknown => "unknown",
+        }
+    }
+}
+
 /// Wire `run.data.failure` (`packages/protocol/src/types.ts:Failure`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

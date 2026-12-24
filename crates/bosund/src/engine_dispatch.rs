@@ -972,7 +972,8 @@ async fn steer_message(
             queue.store().mark_delivered(thread, &id).map_err(|_| "delivery_unknown")?;
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")
         }
-        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..))) => {
+        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..)
+            | AdapterError::Rpc { .. })) => {
             if promote.is_some() {
                 queue.store().set_held(thread, &id, false).map_err(|_| "unavailable")?;
             } else {
@@ -1897,7 +1898,7 @@ async fn handle_session_restart(
         .supervisor
         .register(&parsed.thread, fresh, None)
         .await;
-    let _ = shared.events.ensure_thread(&parsed.thread, runtime, None);
+    let _ = shared.events.clear_native_session(&parsed.thread);
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(parsed.thread));

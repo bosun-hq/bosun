@@ -2,6 +2,8 @@
 //! 5-minute idle release, transparent `thread/resume`, live tool/diff/rate-limit/context events,
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
+mod failure;
+
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,10 +12,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::approvals::{
     classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
@@ -24,8 +26,10 @@ use crate::approvals::{
 use crate::config::user_home;
 use crate::crypto::{b64u, hmac_sha256, random_bytes};
 use crate::protocol::{PermissionMode, RuntimeId};
+use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
 use crate::runtimes::discovery::find_runtime_binary;
+use crate::runtimes::shell_path::command_search_path;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
     is_native_secret_prompt, merge_extra_env, model_effort_str, new_interaction_id,
@@ -56,9 +60,16 @@ pub fn codex_launch_env() -> HashMap<String, String> {
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         "Bosun".to_owned(),
     );
-    env.remove("CODEX_ACCESS_TOKEN");
+    remove_codex_credentials(&mut env);
     ensure_loopback_no_proxy(&mut env);
     env
+}
+
+/// Codex uses its saved login. An inherited credential could bill a different account.
+fn remove_codex_credentials(env: &mut HashMap<String, String>) {
+    for key in ["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"] {
+        env.remove(key);
+    }
 }
 
 /// Scrubbed Codex launch environment merged with session `extra_env` (`BOSUN_*`, etc.).
@@ -69,7 +80,7 @@ pub fn codex_launch_env_with_extra(extra: &HashMap<String, String>) -> HashMap<S
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         "Bosun".to_owned(),
     );
-    env.remove("CODEX_ACCESS_TOKEN");
+    remove_codex_credentials(&mut env);
     ensure_loopback_no_proxy(&mut env);
     env
 }
@@ -90,8 +101,26 @@ pub fn build_codex_app_server_args() -> Vec<String> {
         "web_search=disabled".to_owned(),
         "-c".to_owned(),
         "allow_login_shell=false".to_owned(),
+        // Commands get the inherited environment without its keys, tokens and secrets.
+        "-c".to_owned(),
+        "shell_environment_policy.ignore_default_excludes=false".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.network_access=false".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.exclude_slash_tmp=true".to_owned(),
     ]);
     args
+}
+
+/// Sets `PATH` for the commands Codex runs, as one TOML string.
+fn codex_shell_path_args(path: &str) -> [String; 2] {
+    let literal = Value::from(path).to_string().replace('\u{7f}', "\\u007f");
+    [
+        "-c".to_owned(),
+        format!("shell_environment_policy.set.PATH={literal}"),
+    ]
 }
 
 /// Maps Bosun `PermissionMode` to Codex `(sandbox, approvalPolicy)`.
@@ -121,6 +150,8 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
                     "type": "workspaceWrite",
                     "writableRoots": roots,
                     "networkAccess": false,
+                    "excludeTmpdirEnvVar": true,
+                    "excludeSlashTmp": true,
                 }),
             )
         }
@@ -784,14 +815,11 @@ pub fn parse_codex_notifications(method: &str, params: &Value) -> Vec<TurnEvent>
                 .or_else(|| params["status"].as_str())
                 .unwrap_or("completed");
             if status == "failed" {
-                let msg = params["turn"]["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Codex turn failed")
-                    .to_owned();
+                let failure = failure::classify(&params["turn"]["error"], None, None).failure;
                 vec![TurnEvent::Failed {
-                    class: "provider_error".into(),
-                    retryable: true,
-                    message: msg,
+                    class: failure.class.as_str().to_owned(),
+                    retryable: failure.retryable,
+                    message: failure.message,
                 }]
             } else {
                 vec![TurnEvent::Completed {
@@ -800,6 +828,19 @@ pub fn parse_codex_notifications(method: &str, params: &Value) -> Vec<TurnEvent>
                     interrupted: matches!(status, "interrupted" | "cancelled"),
                 }]
             }
+        }
+        "configWarning" | "deprecationNotice" | "warning" | "guardianWarning" => {
+            let text = ["text", "message", "summary"]
+                .iter()
+                .find_map(|key| params[*key].as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Codex configuration notice");
+            vec![TurnEvent::Notice {
+                level: "warning".to_owned(),
+                code: method.to_owned(),
+                text: text.to_owned(),
+            }]
         }
         _ => Vec::new(),
     }
@@ -903,10 +944,52 @@ pub fn build_codex_question_answers(
     json!({ "answers": Value::Object(map) })
 }
 
-async fn write_codex_reply(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
-    let mut s = stdin.lock().await;
-    let _ = s.write_all(format!("{payload}\n").as_bytes()).await;
-    let _ = s.flush().await;
+/// `None` once Bosun has closed the stream to let the app-server exit.
+type CodexStdin = Arc<Mutex<Option<ChildStdin>>>;
+
+async fn write_codex_frame(stdin: &CodexStdin, payload: &Value) -> std::io::Result<()> {
+    let mut guard = stdin.lock().await;
+    let s = guard.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    s.write_all(format!("{payload}\n").as_bytes()).await?;
+    s.flush().await
+}
+
+async fn write_codex_reply(stdin: &CodexStdin, payload: &Value) {
+    let _ = write_codex_frame(stdin, payload).await;
+}
+
+const MAX_CODEX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads one line into `line`. Returns `false` at the end of the stream. A line over the limit
+/// is dropped, so one huge tool result can't use up the daemon's memory or end the session.
+async fn read_codex_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        oversized |= line.len() + part.len() > MAX_CODEX_FRAME_BYTES;
+        if oversized {
+            line.clear();
+        } else {
+            line.extend_from_slice(part);
+        }
+        let used = end.map_or(chunk.len(), |at| at + 1);
+        reader.consume(used);
+        if end.is_some() {
+            if oversized {
+                warn!("dropped a codex app-server message over the size limit");
+            }
+            return Ok(true);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1110,7 +1193,7 @@ fn claim_external_mcp_call(
     }))
 }
 
-async fn reply_mcp_elicitation(stdin: &Arc<Mutex<ChildStdin>>, request_id: &Value, action: &str) {
+async fn reply_mcp_elicitation(stdin: &CodexStdin, request_id: &Value, action: &str) {
     write_codex_reply(
         stdin,
         &json!({
@@ -2034,7 +2117,7 @@ async fn handle_codex_server_request(
 }
 
 struct CodexRpc {
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: CodexStdin,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     next_id: AtomicU64,
     alive: AtomicBool,
@@ -2058,34 +2141,65 @@ impl CodexRpc {
         self.pending.lock().await.insert(id, tx);
 
         let frame = json!({ "id": id, "method": method, "params": params });
-        let result = async {
-            {
-                let mut s = self.stdin.lock().await;
-                s.write_all(format!("{frame}\n").as_bytes())
-                    .await
-                    .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-                s.flush()
-                    .await
-                    .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-            }
-
-            tokio::time::timeout(timeout, rx)
+        // The deadline covers the write too: an app-server that stops reading blocks it.
+        let result = tokio::time::timeout(timeout, async {
+            write_codex_frame(&self.stdin, &frame)
                 .await
-                .map_err(|_| {
-                    AdapterError::Timeout(RuntimeId::Codex, format!("codex RPC {method} timed out"))
-                })?
-                .map_err(|_| {
-                    AdapterError::Protocol(
-                        RuntimeId::Codex,
-                        format!("codex RPC {method} channel dropped"),
-                    )
-                })?
-        }
-        .await;
+                .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
+            rx.await.map_err(|_| {
+                AdapterError::Protocol(
+                    RuntimeId::Codex,
+                    format!("codex RPC {method} channel dropped"),
+                )
+            })?
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(AdapterError::Timeout(RuntimeId::Codex, format!("codex RPC {method} timed out")))
+        });
         if result.is_err() {
             self.pending.lock().await.remove(&id);
         }
         result
+    }
+}
+
+/// Tells the messages of the running turn from late ones of an earlier turn.
+#[derive(Default)]
+struct TurnRouting {
+    turn: Option<String>,
+    dispatch: u64,
+    ended: Option<String>,
+}
+
+impl TurnRouting {
+    /// The response to `turn/start` and `turn/started` both name the turn, in either order.
+    fn started(&mut self, turn: Option<&str>, dispatch: u64) {
+        if self.dispatch != dispatch {
+            self.ended = None;
+        }
+        if turn.is_none() || self.ended.as_deref() != turn {
+            self.turn = turn.map(str::to_owned);
+            self.dispatch = dispatch;
+        }
+    }
+
+    fn accepts(&mut self, method: &str, params: &Value, dispatch: u64) -> bool {
+        let turn = params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str());
+        if method == "turn/started" {
+            self.started(turn, dispatch);
+            return true;
+        }
+        let Some(turn) = turn else { return true };
+        if self.ended.as_deref() == Some(turn)
+            || self.turn.as_deref().is_some_and(|active| active != turn || self.dispatch != dispatch)
+        {
+            return false;
+        }
+        if method == "turn/completed" {
+            self.ended = self.turn.take().or_else(|| Some(turn.to_owned()));
+        }
+        true
     }
 }
 
@@ -2094,6 +2208,10 @@ struct CodexProcess {
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     turn_gen: Arc<AtomicU64>,
+    /// Counts `turn/start` requests, so a late message of an earlier turn can't reach a new one.
+    dispatches: Arc<AtomicU64>,
+    /// The native error behind the last failed turn, for `send_turn` to classify.
+    turn_error: Arc<StdMutex<Option<Value>>>,
     interrupt_requested: Arc<AtomicBool>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
     native_thread_id: Arc<StdMutex<Option<String>>>,
@@ -2113,7 +2231,9 @@ impl CodexProcess {
             g.extras.extra_env.clone()
         };
         let env = codex_launch_env_with_extra(&extra_env);
-        let args = build_codex_app_server_args();
+        let mut args = build_codex_app_server_args();
+        let path = env.get("PATH").map_or("", String::as_str);
+        args.extend(codex_shell_path_args(&command_search_path(path)));
         let mut cmd = Command::new(binary);
         cmd.args(&args)
             .current_dir(cwd)
@@ -2137,7 +2257,7 @@ impl CodexProcess {
             .ok_or_else(|| AdapterError::Unavailable(RuntimeId::Codex, "missing stdout".into()))?;
 
         let rpc = Arc::new(CodexRpc {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
@@ -2146,6 +2266,11 @@ impl CodexProcess {
             Arc::new(Mutex::new(None));
         let turn_gen = Arc::new(AtomicU64::new(0));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
+        let reader_interrupt = Arc::clone(&interrupt_requested);
+        let dispatches = Arc::new(AtomicU64::new(0));
+        let reader_dispatches = Arc::clone(&dispatches);
+        let turn_error = Arc::new(StdMutex::new(None::<Value>));
+        let reader_turn_error = Arc::clone(&turn_error);
         let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
         let runtime_gen = new_interaction_id("gen");
         let task_mcp_registration = Arc::new(StdMutex::new(None));
@@ -2161,32 +2286,42 @@ impl CodexProcess {
         let reader_cwd = cwd.to_path_buf();
 
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let mut routing = TurnRouting::default();
+            let mut warnings: HashSet<String> = HashSet::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
-            let mut native_turn_id = None;
+            let mut native_turn_id: Option<String> = None;
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
             let mut external_turn_thread = None::<String>;
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
+            while let Ok(true) = read_codex_line(&mut stdout, &mut line).await {
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
                     debug!("ignoring non-JSON line from codex app-server");
                     continue;
                 };
 
                 if frame.get("method").is_none() {
                     if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+                        if let Some(turn) = frame["result"]["turn"]["id"].as_str() {
+                            routing.started(Some(turn), reader_dispatches.load(Ordering::SeqCst));
+                        }
                         if let Some(tx) = reader_rpc.pending.lock().await.remove(&id) {
                             if let Some(err) = frame.get("error") {
-                                let msg = err["message"]
-                                    .as_str()
-                                    .unwrap_or("Codex RPC error")
-                                    .to_owned();
-                                let _ = tx.send(Err(AdapterError::Rejected(RuntimeId::Codex, msg)));
+                                let _ = tx.send(Err(AdapterError::Rpc {
+                                    runtime: RuntimeId::Codex,
+                                    code: err["code"].as_i64(),
+                                    message: err["message"]
+                                        .as_str()
+                                        .unwrap_or("Codex RPC error")
+                                        .to_owned(),
+                                    data: err["data"].clone(),
+                                }));
                             } else {
                                 let _ = tx
                                     .send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
@@ -2198,6 +2333,27 @@ impl CodexProcess {
 
                 let method = frame["method"].as_str().unwrap_or_default().to_owned();
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
+
+                if frame.get("id").is_none() {
+                    // A subagent runs in a thread of its own on the same connection. Its turns and
+                    // messages must not end or enter this thread's turn.
+                    let foreign = {
+                        let own = reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner());
+                        params["threadId"]
+                            .as_str()
+                            .zip(own.as_deref())
+                            .is_some_and(|(thread, own)| thread != own)
+                    };
+                    if foreign || !routing.accepts(&method, &params, reader_dispatches.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    // The app-server can repeat one warning under two methods.
+                    if matches!(method.as_str(), "configWarning" | "warning")
+                        && !warnings.insert(params["message"].as_str().or(params["summary"].as_str()).unwrap_or("").to_owned())
+                    {
+                        continue;
+                    }
+                }
 
                 if method == "turn/started" || method.starts_with("item/") {
                     saw_v2_event = true;
@@ -2479,6 +2635,24 @@ impl CodexProcess {
                     external_turn_thread = None;
                     external_calls.clear();
                 }
+                if method == "error" && params["willRetry"] != true {
+                    *reader_turn_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(params["error"].clone());
+                } else if method == "error" {
+                    let failure = failure::classify(&params["error"], None, None).failure;
+                    if failure.class != FailureClass::UsageLimit {
+                        events.push(TurnEvent::Retrying {
+                            class: failure.class.as_str().to_owned(),
+                            message: failure.message,
+                        });
+                    }
+                } else if method == "turn/completed" {
+                    let error = &params["turn"]["error"];
+                    if !error.is_null() {
+                        *reader_turn_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(error.clone());
+                    }
+                }
                 if !events.is_empty() {
                     if let Some(tx) = reader_turn.lock().await.as_ref() {
                         for ev in events {
@@ -2489,6 +2663,23 @@ impl CodexProcess {
             }
 
             reader_rpc.alive.store(false, Ordering::SeqCst);
+            // Nothing else will end the turn that was running.
+            reader_turn_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = reader_turn.lock().await.take() {
+                let _ = tx.send(if reader_interrupt.load(Ordering::SeqCst) {
+                    TurnEvent::Completed {
+                        text: String::new(),
+                        native_session_id: None,
+                        interrupted: true,
+                    }
+                } else {
+                    TurnEvent::Failed {
+                        class: FailureClass::TransportError.as_str().to_owned(),
+                        retryable: true,
+                        message: failure::DISCONNECTED.to_owned(),
+                    }
+                });
+            }
             let mut map = reader_rpc.pending.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(AdapterError::Protocol(
@@ -2503,6 +2694,8 @@ impl CodexProcess {
             rpc,
             active_turn_tx,
             turn_gen,
+            dispatches,
+            turn_error,
             interrupt_requested,
             task_mcp_registration,
             native_thread_id,
@@ -2515,14 +2708,9 @@ impl CodexProcess {
             Some(p) => json!({ "method": method, "params": p }),
             None => json!({ "method": method }),
         };
-        let mut s = self.rpc.stdin.lock().await;
-        s.write_all(format!("{frame}\n").as_bytes())
+        write_codex_frame(&self.rpc.stdin, &frame)
             .await
-            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        s.flush()
-            .await
-            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        Ok(())
+            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))
     }
 
     async fn request_with_timeout(
@@ -2555,9 +2743,19 @@ impl CodexProcess {
 
     async fn shutdown(mut self) -> Result<(), AdapterError> {
         self.rpc.alive.store(false, Ordering::SeqCst);
-        let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        self.reader_task.abort();
+        // End of input lets the app-server write out its state. Kill it only if it stays.
+        let grace = Duration::from_secs(2);
+        if let Ok(mut stdin) = tokio::time::timeout(grace, self.rpc.stdin.lock()).await {
+            stdin.take();
+        }
+        if tokio::time::timeout(grace, self.child.wait()).await.is_err() {
+            let _ = self.child.start_kill();
+            let _ = tokio::time::timeout(grace, self.child.wait()).await;
+        }
+        // The reader ends a turn that is still running when it sees the end of the output.
+        if tokio::time::timeout(grace, &mut self.reader_task).await.is_err() {
+            self.reader_task.abort();
+        }
         Ok(())
     }
 }
@@ -2731,7 +2929,14 @@ impl RuntimeAdapter for CodexAdapter {
                 if !open_config.is_empty() {
                     params["config"] = Value::Object(open_config);
                 }
-                let res = proc.request("thread/resume", params).await?;
+                let res = match proc.request("thread/resume", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let err = failure::refine(&proc.rpc, err, true).await;
+                        let _ = proc.shutdown().await;
+                        return Err(err);
+                    }
+                };
                 res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
@@ -2754,7 +2959,14 @@ impl RuntimeAdapter for CodexAdapter {
                 if !open_config.is_empty() {
                     params["config"] = Value::Object(open_config);
                 }
-                let res = proc.request("thread/start", params).await?;
+                let res = match proc.request("thread/start", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let err = failure::refine(&proc.rpc, err, false).await;
+                        let _ = proc.shutdown().await;
+                        return Err(err);
+                    }
+                };
                 res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
@@ -2852,6 +3064,11 @@ impl RuntimeAdapter for CodexAdapter {
                             )
                         })?;
                     cfg.native_session_id = self.state.lock().await.thread_id.clone();
+                    // The old process has gone, but its reader task and exit status remain.
+                    let old = self.state.lock().await.process.take();
+                    if let Some(old) = old {
+                        let _ = old.shutdown().await;
+                    }
                     self.start_or_resume(cfg).await?;
                 }
             }
@@ -2882,7 +3099,7 @@ impl RuntimeAdapter for CodexAdapter {
             }
 
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
-            let (native_tid, bosun_tid, proc_interrupt_flag) = {
+            let (native_tid, bosun_tid, proc_interrupt_flag, rpc, turn_error) = {
                 let mut st = self.state.lock().await;
                 let tid = st.thread_id.clone().ok_or_else(|| {
                     AdapterError::Protocol(RuntimeId::Codex, "missing codex threadId".into())
@@ -2923,7 +3140,13 @@ impl RuntimeAdapter for CodexAdapter {
                 };
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
+                proc.dispatches.fetch_add(1, Ordering::SeqCst);
+                proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
                 let interrupt_flag = Arc::clone(&proc.interrupt_requested);
+                // Save the session before the turn runs, so it survives a daemon crash.
+                if let Some(ref outer) = events_tx {
+                    let _ = outer.send(TurnEvent::SessionStarted { native_session_id: tid.clone() });
+                }
                 *proc.active_turn_tx.lock().await = Some(tap_tx);
 
                 let mut params = json!({
@@ -2939,24 +3162,65 @@ impl RuntimeAdapter for CodexAdapter {
                 if let Some(effort) = extras.effort {
                     params["effort"] = json!(model_effort_str(effort));
                 }
-                if extras.fast == Some(true) {
-                    params["serviceTier"] = json!("priority");
-                }
-                let start_res = proc.request("turn/start", params).await?;
+                // The tier stays with the native thread, so name it even when fast mode is off.
+                let fast = extras.fast == Some(true);
+                params["serviceTier"] = json!(if fast { "priority" } else { "default" });
+                let rpc = Arc::clone(&proc.rpc);
+                let turn_error = Arc::clone(&proc.turn_error);
+                let start_res = match proc.request("turn/start", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        proc.active_turn_tx.lock().await.take();
+                        proc.turn_gen.fetch_add(1, Ordering::SeqCst);
+                        let refused = matches!(err, AdapterError::Rpc { .. });
+                        let err = failure::refine(&proc.rpc, err, true).await;
+                        if !refused {
+                            // Codex may have started the turn. Don't leave it running unseen.
+                            if let Some(proc) = st.process.take() {
+                                let _ = proc.shutdown().await;
+                            }
+                            return Err(AdapterError::Failed(
+                                RuntimeId::Codex,
+                                RunFailure::generic(
+                                    FailureClass::TransportError,
+                                    false,
+                                    "Codex disconnected before delivery could be confirmed",
+                                ),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                };
                 st.active_turn_id = start_res["turn"]["id"]
                     .as_str()
                     .or_else(|| start_res["turnId"].as_str())
                     .map(str::to_owned);
-                (tid, bosun_tid, interrupt_flag)
+                (tid, bosun_tid, interrupt_flag, rpc, turn_error)
             };
 
             let mut accumulated = String::new();
             let mut segment_had_deltas = false;
             let mut had_completed_segment = false;
             let mut turn_interrupted = false;
-            let mut failed_msg: Option<String> = None;
+            let mut failed: Option<RunFailure> = None;
 
-            while let Some(ev) = tap_rx.recv().await {
+            while let Some(mut ev) = tap_rx.recv().await {
+                if let TurnEvent::Failed { class, retryable, message } = &mut ev {
+                    turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
+                    let raw = turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let disconnected = class == FailureClass::TransportError.as_str()
+                        && message == failure::DISCONNECTED;
+                    let failure = if disconnected {
+                        RunFailure::generic(FailureClass::TransportError, true, message.clone())
+                    } else {
+                        let raw = raw.unwrap_or(Value::Null);
+                        failure::qualify(&rpc, failure::classify(&raw, None, None), &raw).await
+                    };
+                    *class = failure.class.as_str().to_owned();
+                    *retryable = failure.retryable;
+                    *message = failure.message.clone();
+                    failed = Some(failure);
+                }
                 if let Some(ref outer) = events_tx {
                     let _ = outer.send(ev.clone());
                 }
@@ -2983,11 +3247,7 @@ impl RuntimeAdapter for CodexAdapter {
                             interrupted || proc_interrupt_flag.load(Ordering::SeqCst);
                         break;
                     }
-                    TurnEvent::Failed { message, .. } => {
-                        turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
-                        failed_msg = Some(message);
-                        break;
-                    }
+                    TurnEvent::Failed { .. } => break,
                     _ => {}
                 }
             }
@@ -3019,8 +3279,8 @@ impl RuntimeAdapter for CodexAdapter {
                 }
             }
 
-            if let Some(msg) = failed_msg {
-                return Err(AdapterError::Rejected(RuntimeId::Codex, msg));
+            if let Some(failure) = failed {
+                return Err(AdapterError::Failed(RuntimeId::Codex, failure));
             }
             Ok(TurnResult {
                 text: accumulated,
@@ -3100,6 +3360,10 @@ impl RuntimeAdapter for CodexAdapter {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "codex/lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3551,7 +3815,9 @@ done
                 json!({
                     "type": "workspaceWrite",
                     "writableRoots": ["/work/repo"],
-                    "networkAccess": false
+                    "networkAccess": false,
+                    "excludeTmpdirEnvVar": true,
+                    "excludeSlashTmp": true
                 })
             )
         );

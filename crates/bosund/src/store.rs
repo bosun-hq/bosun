@@ -392,60 +392,44 @@ impl EventStore {
              ORDER BY epoch DESC, seq DESC LIMIT 1",
             params![thread, log_epoch, seq], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)),
         ).optional()?.unwrap_or((log_epoch, seq));
-        // Never allow the record/byte limits below to hide a secret request.
-        // Even later assistant messages may quote its unlabelled value.
-        let secret: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
-            params![thread, log_epoch, seq], |r| r.get(0),
+        Ok(Some((source, history_before(&conn, thread, log_epoch, seq)?)))
+    }
+
+    /// The conversation to give a new native session of the same runtime when the thread has had
+    /// turns but no session holds them any more. `item` is the message about to be sent.
+    pub(crate) fn lost_session_history(
+        &self,
+        thread: &str,
+        item: Option<&str>,
+        current_run: &str,
+    ) -> Result<Option<Vec<crate::protocol::RecordBody>>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let position = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+        let sent = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json,'$.item') = ?2 ORDER BY epoch, seq LIMIT 1",
+            params![thread, item], position,
+        ).optional()?.unwrap_or((i64::MAX, i64::MAX));
+        let last_run = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+             AND json_extract(payload_json,'$.kind') = 'run'
+             AND json_extract(payload_json,'$.item') <> ?4
+             AND json_extract(payload_json,'$.status') <> 'running'
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, sent.0, sent.1, current_run], position,
+        ).optional()?;
+        let Some(last_run) = last_run else { return Ok(None) };
+        let (epoch, seq) = if sent.0 == i64::MAX { last_run } else { sent };
+        history_before(&conn, thread, epoch, seq).map(Some)
+    }
+
+    /// Forgets the native session, so the next turn starts a new one.
+    pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE threads SET native_session_id = NULL, updated_at = ?2 WHERE thread_id = ?1",
+            params![thread_id, now_ms()],
         )?;
-        if secret {
-            return Ok(Some((source, Vec::new())));
-        }
-        // Limit memory independently of thread length. Load interaction binds
-        // for masking only. No reasoning, native payloads or tool output on wire.
-        let mut stmt = conn.prepare(
-            "SELECT payload_json FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3)
-             AND json_extract(payload_json,'$.kind') IN
-                 ('user_message','assistant_message','command','tool_call','file_change','plan',
-                  'approval_request','question','plan_review')
-             ORDER BY epoch DESC, seq DESC LIMIT 512",
-        )?;
-        let mut rows = stmt.query(params![thread, log_epoch, seq])?;
-        let mut history = Vec::new();
-        let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            bytes += raw.len();
-            if bytes > 2 * 1024 * 1024 {
-                break;
-            }
-            history.push(serde_json::from_str(&raw)?);
-        }
-        history.reverse();
-        // Older/large interactions can lie outside that window. Read just their
-        // binding keys. Fail closed on an unusually large key set.
-        let mut binds = conn.prepare(
-            "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
-             WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
-             AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
-        )?;
-        let mut keys = binds.query(params![thread, log_epoch, seq])?;
-        let mut count = 0;
-        while let Some(row) = keys.next()? {
-            let key: String = row.get(0)?;
-            count += 1;
-            if count > 1024 || key.len() > 1024 {
-                return Ok(Some((source, Vec::new())));
-            }
-            history.push(crate::protocol::RecordBody {
-                kind: "approval_request".into(), item: String::new(), run: None,
-                ts: 0, status: "completed".into(), native: None,
-                data: serde_json::json!({"bind":key}),
-            });
-        }
-        Ok(Some((source, history)))
+        Ok(())
     }
 
     pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
@@ -2060,6 +2044,69 @@ impl DaemonStores {
         let _ = self.usage.checkpoint_truncate()?;
         Ok(())
     }
+}
+
+/// Records fit for a history prefix, in writer order, before one position in the log.
+fn history_before(
+    conn: &Connection,
+    thread: &str,
+    log_epoch: i64,
+    seq: i64,
+) -> Result<Vec<crate::protocol::RecordBody>, StoreError> {
+    // Never allow the record/byte limits below to hide a secret request.
+    // Even later assistant messages may quote its unlabelled value.
+    let secret: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
+        params![thread, log_epoch, seq], |r| r.get(0),
+    )?;
+    if secret {
+        return Ok(Vec::new());
+    }
+    // Limit memory independently of thread length. Load interaction binds
+    // for masking only. No reasoning, native payloads or tool output on wire.
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3)
+         AND json_extract(payload_json,'$.kind') IN
+             ('user_message','assistant_message','command','tool_call','file_change','plan',
+              'approval_request','question','plan_review')
+         ORDER BY epoch DESC, seq DESC LIMIT 512",
+    )?;
+    let mut rows = stmt.query(params![thread, log_epoch, seq])?;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        bytes += raw.len();
+        if bytes > 2 * 1024 * 1024 {
+            break;
+        }
+        history.push(serde_json::from_str(&raw)?);
+    }
+    history.reverse();
+    // Older/large interactions can lie outside that window. Read just their
+    // binding keys. Fail closed on an unusually large key set.
+    let mut binds = conn.prepare(
+        "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
+         WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+         AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
+    )?;
+    let mut keys = binds.query(params![thread, log_epoch, seq])?;
+    let mut count = 0;
+    while let Some(row) = keys.next()? {
+        let key: String = row.get(0)?;
+        count += 1;
+        if count > 1024 || key.len() > 1024 {
+            return Ok(Vec::new());
+        }
+        history.push(crate::protocol::RecordBody {
+            kind: "approval_request".into(), item: String::new(), run: None,
+            ts: 0, status: "completed".into(), native: None,
+            data: serde_json::json!({"bind":key}),
+        });
+    }
+    Ok(history)
 }
 
 #[cfg(test)]

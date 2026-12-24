@@ -246,6 +246,12 @@ fn encoded(line: &str) -> String {
         .replace('&', "\\u0026")
 }
 
+/// The same excerpt for a new session of the same runtime. `None` when nothing may be carried.
+pub(crate) fn recovered(records: &[RecordBody], runtime: &str, scratch: bool) -> Option<String> {
+    let text = excerpt(records, runtime, runtime, scratch);
+    (!text.ends_with(&format!("\n[{CLOSE}"))).then_some(text)
+}
+
 /// The input is verified writer order, excluding the current turn. Account
 /// for the JSON escaping, separators and framing in the UTF-8 byte limit.
 pub(crate) fn excerpt(records: &[RecordBody], source: &str, target: &str, scratch: bool) -> String {

@@ -1,0 +1,233 @@
+//! The records a thread gets from whole Codex turns, against a scripted `codex app-server`.
+
+use super::*;
+use crate::runtimes::{codex::CodexAdapter, AdapterFuture, RuntimeAdapter, TurnResult};
+use std::os::unix::fs::PermissionsExt;
+
+/// The real adapter, started with the script instead of an installed `codex`.
+struct ScriptedCodex {
+    inner: CodexAdapter,
+    script: PathBuf,
+}
+
+impl RuntimeAdapter for ScriptedCodex {
+    fn runtime_id(&self) -> RuntimeId {
+        RuntimeId::Codex
+    }
+    fn is_alive<'a>(&'a self) -> AdapterFuture<'a, bool> {
+        self.inner.is_alive()
+    }
+    fn native_session_id<'a>(&'a self) -> AdapterFuture<'a, Option<String>> {
+        self.inner.native_session_id()
+    }
+    fn set_interaction_ctx(&self, ctx: RuntimeInteractionCtx) {
+        self.inner.set_interaction_ctx(ctx);
+    }
+    fn set_session_extras(&self, extras: RuntimeSessionExtras) {
+        self.inner.set_session_extras(extras);
+    }
+    fn update_mode(&self, mode: PermissionMode) {
+        self.inner.update_mode(mode);
+    }
+    fn start_or_resume<'a>(
+        &'a self,
+        mut config: RuntimeSessionConfig,
+    ) -> AdapterFuture<'a, Result<String, AdapterError>> {
+        config.binary_override = Some(self.script.clone());
+        self.inner.start_or_resume(config)
+    }
+    fn send_turn<'a>(
+        &'a self,
+        req: TurnRequest,
+        events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
+    ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
+        self.inner.send_turn(req, events_tx)
+    }
+    fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        self.inner.interrupt()
+    }
+    fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        self.inner.shutdown()
+    }
+}
+
+struct Fixture {
+    tmp: tempfile::TempDir,
+    daemon: RunningDaemon,
+    client: InProcessRelayClient,
+    bundle: crate::identity_ext::LocalIdentityBundle,
+    thread: String,
+    sent: usize,
+}
+
+impl Fixture {
+    /// `cases` are shell `case` arms on `$line`. `$n` counts the turns, over all processes.
+    async fn new(mode: &str, cases: &str) -> Self {
+        let tmp = tempdir().unwrap();
+        let script = tmp.path().join("codex-stub");
+        std::fs::write(&script, format!(
+            r#"#!/bin/sh
+dir='{dir}'
+reply() {{ printf '{{"id":%s,"result":%s}}\n' "$id" "$1"; }}
+refuse() {{ printf '{{"id":%s,"error":%s}}\n' "$id" "$1"; }}
+note() {{ printf '{{"method":"%s","params":{{"threadId":"native","turnId":"t%s",%s}}}}\n' "$1" "$n" "$2"; }}
+item() {{ note "item/$1" "\"item\":$2"; }}
+ask() {{ printf '{{"id":"%s","method":"%s","params":{{"threadId":"native","turnId":"t%s",%s}}}}\n' "$1" "$2" "$n" "$3"; }}
+begin() {{ echo x >> "$dir/turns"; n=$(wc -l < "$dir/turns" | tr -d ' '); reply "{{\"turn\":{{\"id\":\"t$n\"}}}}"; note turn/started "\"turn\":{{\"id\":\"t$n\"}}"; }}
+finish() {{ note turn/completed "\"turn\":{{\"id\":\"t$n\",\"status\":\"$1\"${{2:+,\"error\":$2}}}}"; }}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$dir/trace"
+  id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    {cases}
+    *'"method":"initialize"'*) reply '{{"serverInfo":{{"version":"0.180.0"}}}}';;
+    *'"method":"config/read"'*) reply '{{"config":{{}}}}';;
+    *'"method":"thread/start"'*) reply '{{"thread":{{"id":"native"}}}}';;
+    *'"method":"thread/resume"'*) reply '{{"thread":{{"id":"native"}}}}';;
+  esac
+done
+"#,
+            dir = tmp.path().display(),
+        )).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let daemon = Self::daemon(tmp.path()).await;
+        let (mut client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let created = call_client_cmd(&mut client, &bundle, &daemon, "cmd_create", json!({
+            "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce, "project": null,
+            "runtime": "codex", "mode": mode, "ckpt": list.checkpoint().unwrap(),
+        })).await;
+        assert_eq!(created["outcome"], "accepted", "{created}");
+        Self { tmp, daemon, client, bundle, thread: desc.thread, sent: 0 }
+    }
+
+    async fn daemon(tmp: &Path) -> RunningDaemon {
+        let daemon = start_test_daemon(tmp).await;
+        let script = tmp.join("codex-stub");
+        *daemon.shared.test_adapter_factory.lock().unwrap() = Some(Arc::new(move |_, _| {
+            Arc::new(ScriptedCodex { inner: CodexAdapter::new(), script: script.clone() })
+        }));
+        daemon
+    }
+
+    async fn command(&mut self, body: Value) -> Value {
+        self.sent += 1;
+        let id = format!("cmd_{}", self.sent);
+        call_client_cmd(&mut self.client, &self.bundle, &self.daemon, &id, body).await
+    }
+
+    async fn send(&mut self, text: &str) {
+        let thread = self.thread.clone();
+        let reply = self.command(json!({ "op": "send", "thread": thread, "text": text, "delivery": "new" })).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+    }
+
+    fn records(&self) -> Vec<RecordBody> {
+        self.daemon.events.read_records(&self.thread, 0, 0, 1024).unwrap().iter()
+            .map(|row| serde_json::from_str(&row.payload_json).unwrap())
+            .collect()
+    }
+
+    fn of_kind(&self, kind: &str) -> Vec<RecordBody> {
+        self.records().into_iter().filter(|r| r.kind == kind).collect()
+    }
+
+    async fn wait<T>(&self, mut ready: impl FnMut(&Self) -> Option<T>) -> T {
+        for _ in 0..2_000 {
+            if let Some(found) = ready(self) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out; records: {:#?}", self.records());
+    }
+
+    /// Waits for `count` runs to end, and returns the last one.
+    async fn ended(&self, count: usize) -> RecordBody {
+        self.wait(|f| {
+            let runs: Vec<_> = f.of_kind("run").into_iter().filter(|r| r.status != "running").collect();
+            (runs.len() >= count).then(|| runs.last().unwrap().clone())
+        }).await
+    }
+
+    fn trace(&self, method: &str) -> Vec<Value> {
+        std::fs::read_to_string(self.tmp.path().join("trace")).unwrap().lines()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|frame| frame["method"] == method)
+            .collect()
+    }
+}
+
+const SAY: &str = r#"begin; item completed '{"type":"agentMessage","id":"m","text":"ANSWER"}'; finish completed"#;
+
+#[tokio::test]
+async fn a_lost_native_session_restarts_with_the_conversation_and_says_so() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"thread/resume"'*) refuse '{{"code":-32600,"message":"no rollout found for thread id native"}}';;
+        *'"method":"turn/start"'*) {SAY}; exit;;"#
+    )).await;
+    f.send("REMEMBER-ME").await;
+    f.ended(1).await;
+    f.wait(|f| f.daemon.events.get_thread(&f.thread).unwrap().unwrap().native_session_id).await;
+    f.send("SECOND").await;
+    let run = f.ended(2).await;
+    assert_eq!(run.status, "completed", "{run:?}");
+    assert!(run.data["endedAt"].as_i64() >= run.data["startedAt"].as_i64());
+    let sent = f.trace("turn/start")[1]["params"]["input"][0]["text"].as_str().unwrap().to_owned();
+    assert!(sent.contains("User: REMEMBER-ME") && sent.contains("Assistant: ANSWER"), "{sent}");
+    assert!(sent.ends_with("SECOND") && sent.matches("SECOND").count() == 1, "{sent}");
+    let notices = f.of_kind("notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].data["code"], "session_restarted");
+    assert_eq!(notices[0].data["reason"], "resume_failed");
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_resumes_the_session_of_a_turn_it_did_not_see_end() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"turn/start"'*) if [ -e "$dir/turns" ]; then {SAY}; else begin; fi;;"#
+    )).await;
+    f.send("FIRST").await;
+    // The session is saved while the first turn is still running.
+    f.wait(|f| f.daemon.events.get_thread(&f.thread).unwrap()?.native_session_id).await;
+    f.daemon.shutdown().await;
+    f.daemon = Fixture::daemon(f.tmp.path()).await;
+    assert_eq!(
+        f.daemon.events.get_thread(&f.thread).unwrap().unwrap().native_session_id.as_deref(),
+        Some("native"),
+    );
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_usage_limit_is_on_the_run_and_never_a_separate_error() {
+    let mut f = Fixture::new("read_only",
+        r#"*'"method":"turn/start"'*) begin; finish failed '{"message":"limit","codexErrorInfo":"usageLimitExceeded"}';;
+        *'"method":"account/read"'*) reply '{"account":null}';;"#).await;
+    f.send("go").await;
+    let run = f.ended(1).await;
+    assert_eq!(run.status, "failed");
+    assert_eq!(run.data["failure"], json!({
+        "class": "usage_limit", "retryable": true, "message": "Runtime usage limit reached",
+        "account": "unknown", "window": { "kind": "unknown" }, "resetAt": null,
+    }));
+    assert!(f.of_kind("error").is_empty());
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_checklist_is_one_item_that_closes_with_the_turn() {
+    let mut f = Fixture::new("read_only",
+        r#"*'"method":"turn/start"'*) begin
+          note turn/plan/updated '"plan":[{"step":"a","status":"inProgress"}]'
+          note turn/plan/updated '"plan":[{"step":"a","status":"completed"}]'
+          finish completed;;"#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    let plans = f.of_kind("plan");
+    assert_eq!(plans.iter().map(|p| p.status.as_str()).collect::<Vec<_>>(), ["running", "running", "completed"]);
+    assert!(plans.iter().all(|p| p.item == plans[0].item));
+    assert_eq!(plans[2].data["steps"][0]["status"], "completed");
+    f.daemon.shutdown().await;
+}

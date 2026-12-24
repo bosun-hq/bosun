@@ -91,8 +91,8 @@ use crate::runtimes::discovery::{
     discover_active_runtimes, find_runtime_binary, probe_cli_version, probe_one, DiscoveredRuntime,
 };
 use crate::runtimes::{
-    IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
-    RuntimeSessionExtras, TurnEvent, TurnRequest,
+    AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
+    RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest,
 };
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
@@ -102,7 +102,7 @@ use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
 use crate::thread_ops::{
-    PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
+    FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
     materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
@@ -3810,6 +3810,26 @@ struct TrackedToolCall {
     kind: TrackedToolKind,
 }
 
+fn emit_session_restarted(shared: &EngineShared, thread_id: &str, run_id: &str, reason: SessionLoss) {
+    let _ = shared.emit_thread_record(
+        thread_id,
+        &RecordBody {
+            item: gen_id("ntc"),
+            kind: "notice".to_owned(),
+            run: Some(run_id.to_owned()),
+            ts: Utc::now().timestamp_millis(),
+            status: "completed".to_owned(),
+            data: json!({
+                "level": "info",
+                "code": "session_restarted",
+                "reason": reason.as_str(),
+                "text": "Started a new native session to continue this thread.",
+            }),
+            native: None,
+        },
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flush_unsettled_turn_state(
     active_reasoning: &mut Option<ActiveReasoningSegment>,
@@ -4370,7 +4390,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             // the queue, task results or another thread. No adapter currently
             // verifies native injection, so use the bounded §10.3 fallback.
             let runtime_epoch = thread_meta.as_ref().map_or(0, |st| st.runtime_epoch);
-            let handoff = match self.shared.events.pending_runtime_context(
+            let mut handoff = match self.shared.events.pending_runtime_context(
                 thread_id, runtime_epoch, runtime,
             ) {
                 Ok(Some((source, records))) => Some(crate::runtime_handoff::excerpt(
@@ -4444,6 +4464,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
 
             let has_thread_key = thread_meta.is_some();
             let run_id = gen_id("run");
+            let run_started_at = Utc::now().timestamp_millis();
 
             {
                 let mut threads = self.shared.threads.lock().unwrap();
@@ -4469,6 +4490,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         data: json!({
                             "runtime": runtime.as_str(),
                             "model": model,
+                            "startedAt": run_started_at,
                         }),
                         native: None,
                     },
@@ -4575,16 +4597,44 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 adapter.set_attachments(Vec::new());
             }
 
+            let switched_runtime = handoff.is_some();
+            let current_item = payload.get("item").and_then(Value::as_str);
+            let recovered_context = || {
+                self.shared
+                    .events
+                    .lost_session_history(thread_id, current_item, &run_id)
+                    .unwrap_or_else(|err| {
+                        warn!(thread = %thread_id, error = %err, "earlier conversation unavailable");
+                        None
+                    })
+                    .and_then(|records| crate::runtime_handoff::recovered(
+                        &records, runtime.as_str(), project_id.is_none(),
+                    ))
+            };
+            let session_config = |native_session_id| RuntimeSessionConfig {
+                thread_id: thread_id.to_owned(),
+                cwd: cwd.clone(),
+                mode,
+                model: model.clone(),
+                binary_override: None,
+                native_session_id,
+            };
             if !adapter.is_alive().await {
-                let cfg = RuntimeSessionConfig {
-                    thread_id: thread_id.to_owned(),
-                    cwd: cwd.clone(),
-                    mode,
-                    model: model.clone(),
-                    binary_override: None,
-                    native_session_id: saved_sid,
-                };
-                if let Err(err) = adapter.start_or_resume(cfg).await {
+                if saved_sid.is_none() && handoff.is_none() {
+                    handoff = recovered_context();
+                }
+                let mut started = adapter.start_or_resume(session_config(saved_sid)).await;
+                if let Err(AdapterError::SessionLost(_, reason)) = started {
+                    let _ = self.shared.events.clear_native_session(thread_id);
+                    if handoff.is_none() {
+                        handoff = recovered_context();
+                    }
+                    started = adapter.start_or_resume(session_config(None)).await;
+                    if started.is_ok() {
+                        emit_session_restarted(&self.shared, thread_id, &run_id, reason);
+                    }
+                }
+                if let Err(err) = started {
                     if let Some(mat) = materialized {
                         mat.cleanup();
                     }
@@ -4623,23 +4673,34 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     if has_thread_key {
                         // Failed runs are lifecycle metadata. Provide a visible timeline
                         // error without copying local adapter diagnostics into the log.
-                        let message = "无法启动运行时，请检查工作目录和运行时安装状态后重试。";
-                        let _ = self.shared.emit_thread_record(
-                            thread_id,
-                            &RecordBody {
-                                item: gen_id("err"),
-                                kind: "error".to_owned(),
-                                run: Some(run_id.clone()),
-                                ts: Utc::now().timestamp_millis(),
-                                status: "completed".to_owned(),
-                                data: json!({
-                                    "class": "runtime_unavailable",
-                                    "retryable": true,
-                                    "message": message,
-                                }),
-                                native: None,
-                            },
-                        );
+                        // A classified failure already has a message for the person.
+                        let failure = match err {
+                            AdapterError::Failed(_, ref failure) => failure.clone(),
+                            _ => RunFailure::generic(
+                                FailureClass::RuntimeUnavailable,
+                                true,
+                                "无法启动运行时，请检查工作目录和运行时安装状态后重试。",
+                            ),
+                        };
+                        let message = failure.message.clone();
+                        if failure.class != FailureClass::UsageLimit {
+                            let _ = self.shared.emit_thread_record(
+                                thread_id,
+                                &RecordBody {
+                                    item: gen_id("err"),
+                                    kind: "error".to_owned(),
+                                    run: Some(run_id.clone()),
+                                    ts: Utc::now().timestamp_millis(),
+                                    status: "completed".to_owned(),
+                                    data: json!({
+                                        "class": failure.class.as_str(),
+                                        "retryable": failure.retryable,
+                                        "message": message,
+                                    }),
+                                    native: None,
+                                },
+                            );
+                        }
                         let _ = self.shared.emit_thread_record(
                             thread_id,
                             &RecordBody {
@@ -4651,6 +4712,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "error": message,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
+                                    "failure": failure,
                                 }),
                                 native: None,
                             },
@@ -4736,6 +4800,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 // Codex can finish an explicitly identified summary after other turn activity.
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
+                // One checklist per turn, updated in place and closed with the turn.
+                let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
                     HashMap::new();
                 let mut pending_questions: HashMap<String, (String, String, Vec<QuestionDef>)> =
@@ -5616,19 +5682,27 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             if let Some(t) = text.filter(|s| !s.trim().is_empty()) {
                                 data.insert("text".into(), json!(t));
                             }
+                            let is_checklist = !steps.is_empty();
                             data.insert("steps".into(), Value::Array(steps));
-                            let _ = stream_shared.emit_thread_record(
-                                &stream_tid,
-                                &RecordBody {
-                                    item: gen_id("itm"),
-                                    kind: "plan".to_owned(),
-                                    run: Some(stream_run.clone()),
-                                    ts: Utc::now().timestamp_millis(),
-                                    status: "completed".to_owned(),
-                                    data: Value::Object(data),
-                                    native: None,
-                                },
-                            );
+                            let mut plan = RecordBody {
+                                item: gen_id("itm"),
+                                kind: "plan".to_owned(),
+                                run: Some(stream_run.clone()),
+                                ts: Utc::now().timestamp_millis(),
+                                status: "completed".to_owned(),
+                                data: Value::Object(data),
+                                native: None,
+                            };
+                            if is_checklist {
+                                plan.status = "running".to_owned();
+                                if let Some(open) = checklist.take() {
+                                    plan.item = open.item;
+                                }
+                            }
+                            let _ = stream_shared.emit_thread_record(&stream_tid, &plan);
+                            if is_checklist {
+                                checklist = Some(plan);
+                            }
                         }
                         TurnEvent::CompactionCompleted => {
                             if !has_thread_key {
@@ -6109,6 +6183,27 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 );
                             }
                         }
+                        TurnEvent::Retrying { class, message } => {
+                            if has_thread_key {
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item: gen_id("err"),
+                                        kind: "error".to_owned(),
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status: "completed".to_owned(),
+                                        data: json!({
+                                            "class": class,
+                                            "retryable": true,
+                                            "willRetry": true,
+                                            "message": message,
+                                        }),
+                                        native: None,
+                                    },
+                                );
+                            }
+                        }
                         TurnEvent::Completed { interrupted, .. } => {
                             turn_interrupted |= interrupted;
                             flush_unsettled_turn_state(
@@ -6150,7 +6245,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 &stream_tid,
                                 &stream_run,
                             );
-                            if has_thread_key && !emitted_error {
+                            // The failed run itself carries a usage limit, as its own card.
+                            if has_thread_key
+                                && !emitted_error
+                                && class != FailureClass::UsageLimit.as_str()
+                            {
                                 emitted_error = true;
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
@@ -6193,6 +6292,18 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     &stream_tid,
                     &stream_run,
                 );
+                if let Some(mut plan) = checklist {
+                    plan.ts = Utc::now().timestamp_millis();
+                    plan.status = if turn_interrupted {
+                        "interrupted"
+                    } else if turn_failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    }
+                    .to_owned();
+                    let _ = stream_shared.emit_thread_record(&stream_tid, &plan);
+                }
                 (emitted_any_assistant, emitted_error, last_assistant_text)
             });
 
@@ -6209,18 +6320,39 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     res_attempt,
                 );
             }
-            let res = adapter
-                .send_turn(
-                    TurnRequest {
-                        prompt: match handoff.as_ref() {
-                            Some(prefix) => format!("{prefix}\n{prompt}"),
-                            None => prompt.clone(),
-                        },
-                        model: model.clone(),
-                    },
-                    Some(ev_tx),
-                )
+            let turn_request = |context: Option<&String>| TurnRequest {
+                prompt: match context {
+                    Some(prefix) => format!("{prefix}\n{prompt}"),
+                    None => prompt.clone(),
+                },
+                model: model.clone(),
+            };
+            let mut res = adapter
+                .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
                 .await;
+            // The provider refused before the turn ran, so sending it again can't repeat work.
+            if let Err(AdapterError::SessionLost(_, reason)) = res {
+                let _ = self.shared.events.clear_native_session(thread_id);
+                let _ = adapter.shutdown().await;
+                if handoff.is_none() {
+                    handoff = recovered_context();
+                }
+                res = match adapter.start_or_resume(session_config(None)).await {
+                    Ok(_) => {
+                        emit_session_restarted(&self.shared, thread_id, &run_id, reason);
+                        if let Some(ref mat) = materialized {
+                            adapter.set_attachments(
+                                mat.entries.iter().map(|e| e.path.clone()).collect(),
+                            );
+                        }
+                        adapter
+                            .send_turn(turn_request(handoff.as_ref()), Some(ev_tx.clone()))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
+            }
+            drop(ev_tx);
             let turn_cancel_reason = match &res {
                 Ok(t) if t.interrupted => "interrupted",
                 Err(_) => "turn_failed",
@@ -6257,7 +6389,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
 
             match res {
                 Ok(turn) => {
-                    if handoff.is_some() && !turn.interrupted && !emitted_error {
+                    if switched_runtime && !turn.interrupted && !emitted_error {
                         if let Ok(receipt) = crate::thread_ops::build_runtime_handoff_notice(
                             thread_id, runtime_epoch, "tagged_prefix", "same", Utc::now().timestamp_millis(),
                         ) {
@@ -6315,6 +6447,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "interrupted": turn.interrupted,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
                                 }),
                                 native: None,
                             },
@@ -6406,12 +6540,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     DispatchOutcome::Delivered
                 }
                 Err(err) => {
+                    let failure = err.failure();
                     self.shared
                         .supervisor
                         .mark_turn_finished(thread_id, None)
                         .await;
                     if has_thread_key {
-                        if !emitted_error {
+                        if !emitted_error && failure.class != FailureClass::UsageLimit {
                             let _ = self.shared.emit_thread_record(
                                 thread_id,
                                 &RecordBody {
@@ -6421,9 +6556,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
                                     data: json!({
-                                        "class": "provider_error",
-                                        "retryable": true,
-                                        "message": err.to_string(),
+                                        "class": failure.class.as_str(),
+                                        "retryable": failure.retryable,
+                                        "message": failure.message,
                                     }),
                                     native: None,
                                 },
@@ -6439,7 +6574,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 status: "failed".to_owned(),
                                 data: json!({
                                     "runtime": runtime.as_str(),
-                                    "error": err.to_string(),
+                                    "error": failure.message,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
+                                    "failure": failure,
                                 }),
                                 native: None,
                             },
@@ -6463,7 +6601,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         if let Some(orch) = self.shared.current_orchestrator() {
                             if let Some(task) = orch.get_task(tid) {
                                 if !task.state.is_terminal() {
-                                    let err_str = err.to_string();
+                                    let err_str = failure.message.clone();
                                     if let Ok(updated) = orch.report_progress(
                                         tid,
                                         TaskPhase::Failed,
@@ -6480,11 +6618,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                                 "attempt": updated.attempt_id,
                                                 "state": "failed",
                                                 "reason": "runtime_error",
-                                                "failure": {
-                                                    "class": "provider_error",
-                                                    "retryable": true,
-                                                    "message": err_str,
-                                                },
+                                                "failure": failure,
                                             });
                                             self.shared.settle_incoming_task(
                                                 &updated.attempt_id,
@@ -10544,6 +10678,9 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod codex_turns;
+
     use super::*;
     use crate::crypto::{open_discovery, open_record, user_message_item_id};
     use crate::identity_ext::{create_local_identity_bundle, ThreadDescriptor};

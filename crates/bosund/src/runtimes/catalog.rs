@@ -205,7 +205,7 @@ pub fn normalize_codex_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
     finalize_catalog(out, false)
 }
 
-fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
+pub(super) fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
     let n = val?.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
     // Codex reports `resetsAt` in Unix seconds; guard if already ms.
     let ms = if n < 1_000_000_000_000.0 {
