@@ -1,5 +1,6 @@
 // A stand-in for `codex app-server` that streams its reply. `STREAM [pieces, ms]` sends the pieces that far apart,
-// `WAIT` never ends, `ASK` wants a command approved, `LARGE n` answers with n characters, and every other prompt is echoed.
+// `WAIT` never ends, `ASK` wants a command approved,
+// `LIMIT` ends at the usage limit, `LARGE n` answers with n characters, and every other prompt is echoed.
 import { appendFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
@@ -14,6 +15,11 @@ let turns = 0;
 let answered = () => {};
 
 async function turn(prompt: string, live: NonNullable<typeof active>) {
+  if (prompt.includes("LIMIT")) {
+    active = undefined;
+    const error = { message: "You've hit your usage limit", codexErrorInfo: "usageLimitExceeded" };
+    return send({ method: "turn/completed", params: { threadId: thread, turn: { id: live.id, status: "failed", error } } });
+  }
   const item = { type: "agentMessage", id: `msg_${crypto.randomUUID()}`, text: "" };
   const at = { threadId: thread, turnId: live.id };
   const stream = /STREAM (\[.*\])/.exec(prompt);
@@ -57,9 +63,13 @@ for await (const line of createInterface({ input: process.stdin })) {
     }
     case "turn/steer": reply({ turnId: active?.id }); break;
     case "turn/interrupt": if (active) active.stopped = true; reply({}); break;
+    case "account/rateLimits/read":
+      reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
+      break;
     case "config/read": reply({ config: {} }); break;
     case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "Test", isDefault: true }] }); break;
-    case "account/read": reply({ account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" } }); break;
+    case "account/read": reply({ account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" },
+      userId: "fixture", workspaceRouting: { chatgptAccountId: "fixture" } }); break;
     default: if (id !== undefined) reply({ data: [] });
   }
 }
