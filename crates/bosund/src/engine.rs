@@ -578,6 +578,7 @@ pub async fn start_daemon(
         terminal_device_list,
         account_list: Mutex::new(None),
         account_copies: Default::default(),
+        thread_keys: Default::default(),
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
         workspace_cleanup: Mutex::new(workspace_cleanup),
@@ -1342,6 +1343,7 @@ pub(crate) struct EngineShared {
     /// The complete device list of the attached account.
     pub(crate) account_list: Mutex<Option<DeviceList>>,
     pub(crate) account_copies: crate::account_copies::AccountCopies,
+    pub(crate) thread_keys: crate::thread_grants::ThreadKeys,
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
     pub(crate) workspace_cleanup: Mutex<WorkspaceCleanupConfig>,
@@ -2519,7 +2521,7 @@ impl EngineShared {
         // keep the payloads of items whose latest record is still active.
         let mut latest_by_item: Vec<Option<String>> = Vec::new();
         let mut idx_by_item: HashMap<String, usize> = HashMap::new();
-        for page in self.events.record_pages(thread_id, epoch) {
+        for page in self.events.record_pages(thread_id) {
             let Ok(page) = page else {
                 return 0;
             };
@@ -7630,7 +7632,7 @@ async fn run_in_process_engine(
         shared.refresh_worktrees_bytes_async();
     }
 
-    shared.grant_thread_clients(&session);
+    shared.sync_thread_keys(&session);
     shared.continue_deletions(DirectRouteTarget::Local);
     commands::resend_results(&shared, DirectRouteTarget::Local);
     // 6. Process any mailbox commands buffered during initial local sync.
@@ -7915,7 +7917,7 @@ async fn run_in_process_engine(
                                     // writer. Hold both mailbox and live commands
                                     // until the final grant page has been applied.
                                     shared.attach_account_copies(rs, &session.account);
-                                    shared.grant_thread_clients(rs);
+                                    shared.sync_thread_keys(rs);
                                     // Unconfirmed grants go first: they hold keys of threads whose
                                     // records are still waiting here.
                                     for raw in shared.pending_grants() {
@@ -7999,7 +8001,7 @@ async fn run_in_process_engine(
                                 )
                                 .await;
                                 if msg_type == "dev" && remote_sync.can_dispatch() {
-                                    shared.grant_thread_clients(rs);
+                                    shared.sync_thread_keys(rs);
                                 }
                                 if msg_type == "dev" && remote_sync.devs_done {
                                     let _ = broker
@@ -8036,7 +8038,7 @@ async fn run_in_process_engine(
                 )
                 .await;
                 if val["t"] == "dev" {
-                    shared.grant_thread_clients(&session);
+                    shared.sync_thread_keys(&session);
                 }
                 if !published_initial && !had_key && session.active_account_key().is_some() {
                     published_initial = session.publish_discovery(&shared, true).await;
@@ -8449,12 +8451,12 @@ async fn bootstrap_in_process_session(
 }
 
 fn backfill_missing_workspace_record(shared: &EngineShared, thread_id: &str) {
-    let (epoch, cwd, has_ws_cached) = {
+    let (cwd, has_ws_cached) = {
         let threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get(thread_id) else {
             return;
         };
-        (st.epoch, st.cwd.clone(), st.has_workspace_record)
+        (st.cwd.clone(), st.has_workspace_record)
     };
     if has_ws_cached {
         return;
@@ -8465,7 +8467,7 @@ fn backfill_missing_workspace_record(shared: &EngineShared, thread_id: &str) {
     }
     let has_ws = shared
         .events
-        .read_records(thread_id, epoch, 0, 4096)
+        .records_after(thread_id, (0, 0), 4096)
         .ok()
         .is_some_and(|rows| {
             rows.iter().any(|r| {
@@ -8668,8 +8670,11 @@ fn apply_opened_grant(
                     && existing.route != route
                     && existing.active_run.is_none();
                 existing.nonce = existing.nonce.take().or(nonce);
-                existing.key_id = opened.key;
-                existing.thread_key = opened.secret;
+                shared.thread_keys.add(&opened.scope, opened.from_epoch, opened.key, opened.secret);
+                if let Some(key) = shared.thread_keys.at(&opened.scope, existing.epoch) {
+                    existing.key_id = key.id;
+                    existing.thread_key = key.secret;
+                }
                 existing.route = route;
             } else if let Ok(Some(row)) = shared.events.get_thread(&opened.scope) {
                 hydrated_new_thread = true;
@@ -8681,6 +8686,10 @@ fn apply_opened_grant(
                         from_b64u_fixed::<32>(&h.record_hash).unwrap_or_else(|_| genesis_hash()),
                     ),
                     None => (0, 0, genesis_hash()),
+                };
+                shared.thread_keys.add(&opened.scope, opened.from_epoch, opened.key, opened.secret);
+                let Some(key) = shared.thread_keys.at(&opened.scope, epoch) else {
+                    return;
                 };
 
                 // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
@@ -8704,7 +8713,7 @@ fn apply_opened_grant(
                 {
                     let mut full_epoch_scanned = true;
                     let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    let records = shared.events.record_pages(&opened.scope, epoch).map_while(|page| {
+                    let records = shared.events.record_pages(&opened.scope).map_while(|page| {
                         full_epoch_scanned = page.is_ok();
                         page.ok()
                     });
@@ -8891,8 +8900,8 @@ fn apply_opened_grant(
                         runtime_epoch,
                         last_header,
                         active_run: None,
-                        key_id: opened.key,
-                        thread_key: opened.secret,
+                        key_id: key.id,
+                        thread_key: key.secret,
                         epoch,
                         seq,
                         last_hash,

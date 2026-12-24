@@ -18,7 +18,9 @@ use crate::crypto::{
 };
 use crate::engine_dispatch;
 use crate::engine::{EngineSession, EngineShared, ThreadRuntimeState};
-use crate::identity_ext::{commit_thread_key, CommittedKey};
+use crate::account_store::GrantedKeys;
+use crate::identity_ext::{commit_thread_key, CommittedKey, DeviceList};
+use crate::thread_grants::{is_exposed, rotation_record, ThreadKey};
 use crate::protocol::{FrameBody, FrameCounter, RecordBody};
 use crate::thread_ops::BlobReference;
 use crate::upgrade::DirectRouteTarget;
@@ -29,10 +31,28 @@ const PAGE: usize = 64;
 struct Copy {
     id: String,
     nonce: String,
-    key: [u8; 32],
+    epoch: u64,
     seq: u64,
     last_hash: [u8; 32],
+    /// Last record of the original that the copy has.
+    copied: (u64, u64),
+    /// Whether the copy has caught up with what was there when it was attached.
+    live: bool,
     frames: u64,
+}
+
+impl Copy {
+    /// A copy gets a new key for every new epoch.
+    fn key(&self, shared: &EngineShared, account: &str, original: &str, epoch: u64) -> ThreadKey {
+        let id = format!("k{}", epoch + 1);
+        let secret = derived(shared, b"bosun/account-copy-key/v0", &format!("{account}:{original}:{id}"));
+        ThreadKey { id, secret }
+    }
+}
+
+fn derived(shared: &EngineShared, purpose: &[u8], info: &str) -> [u8; 32] {
+    let bytes = hkdf_sha256(&shared.identity.sign_seed, purpose, info.as_bytes(), 32);
+    bytes.expect("32 bytes is a valid length").try_into().expect("32 bytes were asked for")
 }
 
 #[derive(Default)]
@@ -127,60 +147,64 @@ impl EngineShared {
         if attached.copies.contains_key(original) {
             return;
         }
-        let secret = |purpose: &[u8]| {
-            let info = format!("{}:{original}", attached.account);
-            hkdf_sha256(&self.identity.sign_seed, purpose, info.as_bytes(), 32)
-        };
-        let (Ok(nonce), Ok(key)) = (secret(b"bosun/account-copy-id/v0"), secret(b"bosun/account-copy-key/v0")) else {
-            return;
-        };
-        let nonce = b64u(&nonce[..16]);
+        let seed = derived(self, b"bosun/account-copy-id/v0", &format!("{}:{original}", attached.account));
+        let nonce = b64u(&seed[..16]);
         let Ok(id) = thread_id_of(&attached.account, &self.identity.device, &nonce) else {
             return;
         };
-        if let Err(err) = self.events.put_account_copy(&id, original) {
-            return error!(thread = original, error = %err, "failed to save an account copy");
-        }
-        let (seq, last_hash) = match self.events.head(&id) {
-            Ok(Some(head)) => (head.seq, from_b64u_fixed::<32>(&head.record_hash).unwrap_or_default()),
-            Ok(None) => (0, genesis_hash()),
-            Err(err) => return error!(thread = original, error = %err, "failed to read an account copy"),
+        let stored = self.events.put_account_copy(&id, original).and_then(|()| {
+            let copied = self.events.content_position(original, self.events.content_count(&id)?)?;
+            Ok((self.events.head(&id)?, copied.unwrap_or_default()))
+        });
+        let (head, copied) = match stored {
+            Ok(stored) => stored,
+            Err(err) => return error!(thread = original, error = %err, "failed to open an account copy"),
         };
+        let (epoch, seq, last_hash) = head.map_or((0, 0, genesis_hash()), |head| {
+            (head.epoch, head.seq, from_b64u_fixed::<32>(&head.record_hash).unwrap_or_default())
+        });
         attached.originals.insert(id.clone(), original.to_owned());
-        let key = key.try_into().expect("32 bytes were asked for");
-        attached.copies.insert(original.to_owned(), Copy { id, nonce, key, seq, last_hash, frames: 0 });
+        let copy = Copy { id, nonce, epoch, seq, last_hash, copied, live: false, frames: 0 };
+        attached.copies.insert(original.to_owned(), copy);
     }
 
-    /// Copies a page of records the copy lacks. Returns whether there may be more.
     fn copy_next_records(&self, original: &str) -> bool {
         let threads = self.threads.lock().unwrap();
         let mut attached = self.account_copies.attached.lock().unwrap();
-        let (Some(state), Some(attached)) = (threads.get(original), attached.as_mut()) else {
-            return false;
-        };
-        let Some(from) = attached.copies.get(original).map(|copy| copy.seq) else {
-            return false;
-        };
-        if from >= state.seq {
-            return false;
+        match (threads.get(original), attached.as_mut()) {
+            (Some(state), Some(attached)) => self.copy_page(attached, original, state),
+            _ => false,
         }
-        let records = match self.events.read_records(original, state.epoch, from, PAGE) {
+    }
+
+    /// Copies a page of records the copy lacks. Returns whether there may be more.
+    fn copy_page(&self, attached: &mut Attached, original: &str, state: &ThreadRuntimeState) -> bool {
+        let Some(copy) = attached.copies.get_mut(original) else {
+            return false;
+        };
+        let records = match self.events.records_after(original, copy.copied, PAGE) {
             Ok(records) => records,
             Err(err) => {
                 error!(thread = original, error = %err, "failed to read records for the account");
                 return false;
             }
         };
+        if records.is_empty() {
+            copy.live = true;
+            return false;
+        }
         for record in &records {
             let Ok(body) = serde_json::from_str::<RecordBody>(&record.payload_json) else {
                 error!(thread = original, seq = record.seq, "a record of an account copy is unreadable");
                 return false;
             };
-            if !self.append_to_copy(attached, original, state, &body) {
+            // The copy opens its own epochs.
+            if body.kind != "snapshot" && !self.append_to_copy(attached, original, state, &body) {
                 return false;
             }
+            attached.copies.get_mut(original).unwrap().copied = (record.epoch, record.seq);
         }
-        !records.is_empty()
+        true
     }
 
     fn append_to_copy(
@@ -196,8 +220,9 @@ impl EngineShared {
         blobs_of(&data, &mut blobs);
         let body = RecordBody { data, ..body.clone() };
         let copy = attached.copies.get_mut(original).expect("the caller looked it up");
+        let key = copy.key(self, &attached.account, original, copy.epoch);
         let sealed = build_record(
-            &copy.id, 0, copy.seq + 1, &copy.last_hash, &body, "k1", &copy.key, &self.identity, None,
+            &copy.id, copy.epoch, copy.seq + 1, &copy.last_hash, &body, &key.id, &key.secret, &self.identity, None,
         );
         let appended = sealed.map_err(|err| err.to_string()).and_then(|(envelope, hash)| {
             let envelope = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
@@ -205,7 +230,7 @@ impl EngineShared {
             self.events.put_unsent_blobs(&copy.id, &blobs).map_err(|err| err.to_string())?;
             self.events
                 .append_record_with_envelope(
-                    &copy.id, state.runtime, 0, copy.seq + 1, &b64u(&hash), &payload, Some(&envelope),
+                    &copy.id, state.runtime, copy.epoch, copy.seq + 1, &b64u(&hash), &payload, Some(&envelope),
                 )
                 .map_err(|err| err.to_string())?;
             Ok(hash)
@@ -233,18 +258,24 @@ impl EngineShared {
         if !attached.copies.contains_key(original) {
             self.add_account_copy(attached, original);
             let list = self.account_list.lock().unwrap().clone();
-            if let (Some(copy), Some(list)) = (attached.copies.get(original), list) {
-                if let Some(key) = committed_key(&attached.account, copy, self) {
-                    self.grant_missing_clients(DirectRouteTarget::Remote, &list, &[key]);
-                }
+            if let (Some(copy), Some(list)) = (attached.copies.get_mut(original), list) {
+                copy.live = true;
+                let keys = committed_keys(&attached.account, original, copy, self);
+                self.grant_missing_clients(DirectRouteTarget::Remote, &list, &keys);
             }
         }
-        // A copy that is further behind gets this record with the ones before it.
-        if attached.copies.get(original).is_some_and(|copy| copy.seq + 1 == state.seq)
-            && self.append_to_copy(attached, original, state, body)
-        {
-            self.upload_copied_blobs();
+        // One that is still catching up gets this record with the ones before it.
+        let Some(copy) = attached.copies.get(original).filter(|copy| copy.live) else {
+            return;
+        };
+        if copy.copied == (state.epoch, state.seq - 1) && body.kind != "snapshot" {
+            if self.append_to_copy(attached, original, state, body) {
+                attached.copies.get_mut(original).unwrap().copied = (state.epoch, state.seq);
+            }
+        } else {
+            while self.copy_page(attached, original, state) {}
         }
+        self.upload_copied_blobs();
     }
 
     pub(crate) fn copy_frame(&self, original: &str, frame: &FrameBody) {
@@ -260,7 +291,8 @@ impl EngineShared {
         let fctr = FrameCounter { n: copy.frames, ..frame.fctr.clone() };
         copy.frames += 1;
         let body = FrameBody { fctr, extra, ..frame.clone() };
-        let Ok(envelope) = build_frame(&copy.id, "k1", &copy.key, &self.identity, &body, None) else {
+        let key = copy.key(self, &attached.account, original, copy.epoch);
+        let Ok(envelope) = build_frame(&copy.id, &key.id, &key.secret, &self.identity, &body, None) else {
             return;
         };
         if let Ok(raw) = serde_json::to_string(&envelope) {
@@ -277,11 +309,33 @@ impl EngineShared {
         }
     }
 
-    /// Names threads the way this machine knows them, in a message that arrived on `route`.
-    pub(crate) fn use_original_ids(&self, route: DirectRouteTarget, message: &mut Value) {
-        if route == DirectRouteTarget::Remote {
-            if let Some(attached) = &*self.account_copies.attached.lock().unwrap() {
-                replace_ids(message, &|id| attached.originals.get(id));
+    /// Names threads and their records the way this machine knows them, in a command that arrived on
+    /// `route`.
+    pub(crate) fn use_original_ids(&self, route: DirectRouteTarget, command: &mut Value) {
+        if route != DirectRouteTarget::Remote {
+            return;
+        }
+        let threads = self.threads.lock().unwrap();
+        let attached = self.account_copies.attached.lock().unwrap();
+        let Some(attached) = &*attached else {
+            return;
+        };
+        let original = command["thread"].as_str().and_then(|id| attached.originals.get(id)).cloned();
+        replace_ids(command, &|id| attached.originals.get(id));
+        let copy = original.as_ref().and_then(|original| attached.copies.get(original));
+        let (Some(original), Some(copy)) = (original, copy) else {
+            return;
+        };
+        if command["epoch"].as_u64() == Some(copy.epoch) {
+            if let Some(state) = threads.get(&original) {
+                command["epoch"] = state.epoch.into();
+            }
+        }
+        if let (Some(epoch), Some(seq)) = (command["sourceEpoch"].as_u64(), command["sourceSeq"].as_u64()) {
+            let position = self.events.content_index(&copy.id, (epoch, seq));
+            if let Ok(Some((epoch, seq))) = position.and_then(|n| self.events.content_position(&original, n)) {
+                command["sourceEpoch"] = epoch.into();
+                command["sourceSeq"] = seq.into();
             }
         }
     }
@@ -317,7 +371,57 @@ impl EngineShared {
         let Some(attached) = &*attached else {
             return Vec::new();
         };
-        attached.copies.values().filter_map(|copy| committed_key(&attached.account, copy, self)).collect()
+        let copies = attached.copies.iter();
+        copies.flat_map(|(original, copy)| committed_keys(&attached.account, original, copy, self)).collect()
+    }
+
+    /// The same as for other threads (§11.9): a new key once a device that had the old one is removed.
+    pub(crate) fn rotate_account_copies(&self, list: &DeviceList, granted: &GrantedKeys) {
+        let threads = self.threads.lock().unwrap();
+        let mut attached = self.account_copies.attached.lock().unwrap();
+        let Some(Attached { account, copies, .. }) = attached.as_mut() else {
+            return;
+        };
+        for (original, copy) in copies {
+            let old = copy.key(self, account, original, copy.epoch);
+            let Some(state) = threads.get(original).filter(|_| copy.seq > 0) else {
+                continue;
+            };
+            if !is_exposed(granted, &copy.id, &old.id, list) {
+                continue;
+            }
+            let key = copy.key(self, account, original, copy.epoch + 1);
+            let items = self.events.item_count(&copy.id).unwrap_or(0);
+            let opener = rotation_record(copy.epoch, copy.seq, &copy.last_hash, items);
+            copy.epoch += 1;
+            if let Some(key) = committed_keys(account, original, copy, self).pop() {
+                self.grant_missing_clients(DirectRouteTarget::Remote, list, &[key]);
+            }
+            let sealed = build_record(
+                &copy.id, copy.epoch, 1, &copy.last_hash, &opener, &key.id, &key.secret, &self.identity, None,
+            );
+            let appended = sealed.map_err(|err| err.to_string()).and_then(|(envelope, hash)| {
+                let envelope = serde_json::to_string(&envelope).map_err(|err| err.to_string())?;
+                let payload = serde_json::to_string(&opener).map_err(|err| err.to_string())?;
+                self.events
+                    .append_record_with_envelope(
+                        &copy.id, state.runtime, copy.epoch, 1, &b64u(&hash), &payload, Some(&envelope),
+                    )
+                    .map_err(|err| err.to_string())?;
+                Ok(hash)
+            });
+            match appended {
+                Ok(hash) => {
+                    copy.seq = 1;
+                    copy.last_hash = hash;
+                    self.uplink_pump(&copy.id);
+                }
+                Err(err) => {
+                    copy.epoch -= 1;
+                    error!(thread = %original, error = %err, "failed to rotate the key of an account copy");
+                }
+            }
+        }
     }
 
     /// Files of local threads are only on this machine. A file that cannot be sent waits for the next
@@ -356,10 +460,16 @@ impl EngineShared {
     }
 }
 
-fn committed_key(account: &str, copy: &Copy, shared: &EngineShared) -> Option<CommittedKey> {
-    commit_thread_key(account, &copy.id, &copy.nonce, "k1", copy.key, 0, &shared.identity)
-        .map_err(|err| error!(thread = %copy.id, error = %err, "failed to share the key of an account copy"))
-        .ok()
+/// All keys of a copy, the current one last.
+fn committed_keys(account: &str, original: &str, copy: &Copy, shared: &EngineShared) -> Vec<CommittedKey> {
+    let keys = (0..=copy.epoch).map(|epoch| {
+        let key = copy.key(shared, account, original, epoch);
+        commit_thread_key(account, &copy.id, &copy.nonce, &key.id, key.secret, epoch, &shared.identity)
+    });
+    keys.filter_map(|key| {
+        key.map_err(|err| error!(thread = %copy.id, error = %err, "failed to share the key of an account copy")).ok()
+    })
+    .collect()
 }
 
 #[cfg(test)]

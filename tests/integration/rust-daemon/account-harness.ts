@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "n
 import { join } from "node:path";
 import {
   accountKey, addEntry, type DeviceEntry, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceIdentity, DeviceList, deviceSigner,
-  exportDevice, genesisEntry, joinRequest, keyActiveEntry, threadIdOf,
+  exportDevice, genesisEntry, joinRequest, keyActiveEntry, revokeEntry, threadIdOf,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
 import { type Fixture, fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
@@ -161,6 +161,13 @@ export class Daemon {
     await added.connect();
     await added.fetchGrants();
     return added;
+  }
+
+  async removeClient(removed: TestClient) {
+    const { client } = this.fx;
+    const entry = revokeEntry(client.list, deviceSigner(client.keys), removed.keys.device, Date.now(), []);
+    client.list.append(JSON.parse(JSON.stringify(entry)));
+    await client.publish(entry);
   }
 
   /** Uses the machine without an account, as the desktop app does before sign-in. */

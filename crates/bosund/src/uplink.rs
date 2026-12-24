@@ -63,7 +63,7 @@ impl EngineShared {
     pub(crate) fn keep_thread_grants(&self, route: DirectRouteTarget, grants: &[Value]) {
         for grant in grants {
             let text = |key: &str| grant[key].as_str().unwrap_or_default();
-            if let Err(err) = self.events.put_granted_key(text("scope"), text("to")) {
+            if let Err(err) = self.events.put_granted_key(text("scope"), text("key"), text("to")) {
                 error!(thread = text("scope"), error = %err, "failed to save who has a thread key");
             }
             if route != DirectRouteTarget::Remote {
@@ -223,7 +223,7 @@ impl EngineShared {
                 if let (Some(scope), Some(key), Some(to)) = (text("scope"), text("key"), text("to")) {
                     if kind == "rejected" {
                         warn!(thread = scope, code = ?text("code"), "relay refused a thread grant");
-                        let _ = self.events.remove_granted_key(scope, to);
+                        let _ = self.events.remove_granted_key(scope, key, to);
                     }
                     if let Err(err) = self.events.remove_pending_grant(scope, key, to) {
                         error!(thread = scope, error = %err, "failed to forget thread grant");

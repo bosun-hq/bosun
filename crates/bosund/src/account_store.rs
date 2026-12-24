@@ -2,9 +2,9 @@
 //! way to the account, devices that hold thread keys, and deletions in progress.
 
 use rusqlite::{params, OptionalExtension, Row};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
-use crate::store::{EventStore, StoreError};
+use crate::store::{EventStore, StoreError, StoredRecord};
 use crate::upgrade::DirectRouteTarget;
 
 pub(crate) const SCHEMA: &str = "
@@ -19,8 +19,9 @@ CREATE TABLE IF NOT EXISTS unsent_blobs (
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS granted_keys (
   scope     TEXT NOT NULL,
+  key_id    TEXT NOT NULL,
   recipient TEXT NOT NULL,
-  PRIMARY KEY (scope, recipient)
+  PRIMARY KEY (scope, key_id, recipient)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS thread_deletions (
   thread_id TEXT PRIMARY KEY,
@@ -30,6 +31,9 @@ CREATE TABLE IF NOT EXISTS thread_deletions (
   marker    TEXT,
   done      INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;";
+
+/// Recipients by `(thread, key id)`.
+pub(crate) type GrantedKeys = HashMap<(String, String), HashSet<String>>;
 
 /// A deleted thread whose relay may still have it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,16 +100,99 @@ impl EventStore {
         self.change("DELETE FROM unsent_blobs WHERE thread_id = ?1 AND blob = ?2", params![thread, blob])
     }
 
-    pub(crate) fn put_granted_key(&self, scope: &str, recipient: &str) -> Result<(), StoreError> {
-        self.change("INSERT OR IGNORE INTO granted_keys VALUES (?1, ?2)", params![scope, recipient])
+    pub(crate) fn put_granted_key(&self, scope: &str, key: &str, recipient: &str) -> Result<(), StoreError> {
+        self.change("INSERT OR IGNORE INTO granted_keys VALUES (?1, ?2, ?3)", params![scope, key, recipient])
     }
 
-    pub(crate) fn granted_keys(&self) -> Result<HashSet<(String, String)>, StoreError> {
-        Ok(self.pairs("SELECT scope, recipient FROM granted_keys")?.into_iter().collect())
+    pub(crate) fn remove_granted_key(&self, scope: &str, key: &str, recipient: &str) -> Result<(), StoreError> {
+        self.change(
+            "DELETE FROM granted_keys WHERE scope = ?1 AND key_id = ?2 AND recipient = ?3",
+            params![scope, key, recipient],
+        )
     }
 
-    pub(crate) fn remove_granted_key(&self, scope: &str, recipient: &str) -> Result<(), StoreError> {
-        self.change("DELETE FROM granted_keys WHERE scope = ?1 AND recipient = ?2", params![scope, recipient])
+    /// Who was sent which key, by thread and key id.
+    pub(crate) fn granted_keys(&self) -> Result<GrantedKeys, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT scope, key_id, recipient FROM granted_keys")?;
+        let mut rows = stmt.query([])?;
+        let mut granted = GrantedKeys::new();
+        while let Some(row) = rows.next()? {
+            granted.entry((row.get(0)?, row.get(1)?)).or_default().insert(row.get(2)?);
+        }
+        Ok(granted)
+    }
+
+    /// Number of records without the ones that only open an epoch. A thread and its copy have the same
+    /// content, but not always the same epochs.
+    pub(crate) fn content_count(&self, thread: &str) -> Result<u64, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT count(*) FROM records WHERE thread_id = ?1 AND NOT (epoch > 0 AND seq = 1)",
+            params![thread],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    /// How many of those records there are up to a position.
+    pub(crate) fn content_index(&self, thread: &str, (epoch, seq): (u64, u64)) -> Result<u64, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT count(*) FROM records WHERE thread_id = ?1 AND NOT (epoch > 0 AND seq = 1)
+             AND (epoch, seq) <= (?2, ?3)",
+            params![thread, epoch as i64, seq as i64],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    pub(crate) fn item_count(&self, thread: &str) -> Result<u64, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT count(DISTINCT json_extract(payload_json, '$.item')) FROM records
+             WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') != 'snapshot'",
+            params![thread],
+            |r| r.get::<_, i64>(0),
+        )? as u64)
+    }
+
+    /// Position of the `n`th of those records, counted from 1.
+    pub(crate) fn content_position(&self, thread: &str, n: u64) -> Result<Option<(u64, u64)>, StoreError> {
+        if n == 0 {
+            return Ok(Some((0, 0)));
+        }
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT epoch, seq FROM records WHERE thread_id = ?1 AND NOT (epoch > 0 AND seq = 1)
+                 ORDER BY epoch, seq LIMIT 1 OFFSET ?2",
+                params![thread, n as i64 - 1],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
+    /// Records after a position, across epochs.
+    pub(crate) fn records_after(
+        &self,
+        thread: &str,
+        (epoch, seq): (u64, u64),
+        limit: usize,
+    ) -> Result<Vec<StoredRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT thread_id, epoch, seq, record_hash, payload_json, appended_at FROM records
+             WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3) ORDER BY epoch, seq LIMIT ?4",
+        )?;
+        let rows = stmt.query_map(params![thread, epoch as i64, seq as i64, limit as i64], |r| {
+            Ok(StoredRecord {
+                thread_id: r.get(0)?,
+                epoch: r.get::<_, i64>(1)? as u64,
+                seq: r.get::<_, i64>(2)? as u64,
+                record_hash: r.get(3)?,
+                payload_json: r.get(4)?,
+                appended_at: r.get(5)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub(crate) fn put_deletion(&self, deletion: &Deletion) -> Result<(), StoreError> {

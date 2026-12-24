@@ -124,6 +124,50 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
   }, 120_000);
 });
 
+describe.skipIf(!hasRustDaemon)("Rust daemon after a device was removed from the account", () => {
+  for (const kind of ["thread of the account", "copy of a local thread"] as const) {
+    test(`a ${kind} gets a new key and stays readable for the others`, async () => {
+      const copied = kind === "copy of a local thread";
+      daemon = await Daemon.create({ paired: !copied });
+      const { client } = daemon.fx;
+      daemon.start();
+      let thread: string;
+      if (copied) {
+        const local = await daemon.openLocal();
+        const original = await daemon.createThread(local);
+        await daemon.pair();
+        thread = await accountCopy(client, original);
+      } else thread = await daemon.createThread(client);
+      await daemon.send(client, thread, "shared");
+      await client.waitFor(thread, reply("ok: shared"), "first reply", 15_000);
+      const removed = await daemon.addClient();
+      await until(() => removed.keyrings.has(thread), 5000, "key for the second device");
+
+      await daemon.removeClient(removed);
+      await client.waitFor(thread, body => body.kind === "snapshot", "new epoch", 5000);
+      await daemon.send(client, thread, "private");
+      await client.waitFor(thread, reply("ok: private"), "reply under the new key", 15_000);
+      expect(removed.keyrings.get(thread)!.has("k2")).toBe(false);
+      await until(() => client.frames.get(thread)!.length > 1, 5000, "frames under the new key");
+
+      const read = await client.call({ op: "fs.readFile", thread, epoch: 1, path: "README.md" }, { resultTimeoutMs: 10_000 });
+      expect(read).toMatchObject({ outcome: "accepted", thread });
+
+      await daemon.stop("SIGKILL");
+      daemon.start();
+      await daemon.send(client, thread, "again");
+      await client.waitFor(thread, reply("ok: again"), "reply after a restart", 15_000);
+      expect(client.items(thread).filter(body => body.kind === "snapshot")).toHaveLength(1);
+      const added = await daemon.addClient();
+      await until(() => added.keyrings.has(thread), 5000, "keys for a new device");
+      added.sub(thread);
+      await added.waitFor(thread, reply("ok: again"), "the whole history", 5000);
+      expect(added.bodies(thread)).toEqual(client.bodies(thread));
+      expect([...client.alerts, ...added.alerts]).toEqual([]);
+    }, 60_000);
+  }
+});
+
 /** The account's copy of a thread that was made on the machine. */
 async function accountCopy(client: TestClient, local: string, ...known: string[]): Promise<string> {
   let copy: string | undefined;

@@ -2269,16 +2269,9 @@ async fn handle_workspace_action(
                         None
                     }
                     .or_else(|| {
-                        let epoch = shared
-                            .threads
-                            .lock()
-                            .unwrap()
-                            .get(ws_id)
-                            .map(|st| st.epoch)
-                            .unwrap_or(0);
                         shared
                             .events
-                            .read_records(ws_id, epoch, 0, 2048)
+                            .records_after(ws_id, (0, 0), 2048)
                             .ok()
                             .and_then(|rows| {
                                 rows.into_iter().rev().find_map(|r| {
@@ -5047,12 +5040,12 @@ fn handle_task_handoff_preview(
         None => (0, 0, b64u(&genesis_hash())),
     };
     let mut entries = Vec::new();
-    if let Ok(records) = shared.events.read_records(&task.child_thread, epoch, 0, 32) {
+    if let Ok(records) = shared.events.records_after(&task.child_thread, (0, 0), 32) {
         for rec in records {
             if let Ok(rb) = serde_json::from_str::<RecordBody>(&rec.payload_json) {
                 let kind = match rb.kind.as_str() {
                     "user_message" => Some(HandoffEntryKind::User),
-                    "assistant_message" => Some(HandoffEntryKind::Assistant),
+                    "assistant_message" if rb.status != "running" => Some(HandoffEntryKind::Assistant),
                     _ => None,
                 };
                 if let (Some(k), Some(text)) = (kind, rb.data.get("text").and_then(Value::as_str)) {

@@ -504,18 +504,17 @@ impl EventStore {
         Ok(rows)
     }
 
-    /// All records of an epoch in order, a page at a time.
+    /// All records of a thread in order, a page at a time.
     pub(crate) fn record_pages<'a>(
         &'a self,
         thread_id: &'a str,
-        epoch: u64,
     ) -> impl Iterator<Item = Result<Vec<StoredRecord>, StoreError>> + 'a {
         const PAGE: usize = 1024;
-        let mut after = Some(0);
+        let mut after = Some((0, 0));
         std::iter::from_fn(move || {
-            let page = self.read_records(thread_id, epoch, after?, PAGE);
+            let page = self.records_after(thread_id, after?, PAGE);
             after = match &page {
-                Ok(records) if records.len() == PAGE => records.last().map(|r| r.seq),
+                Ok(records) if records.len() == PAGE => records.last().map(|r| (r.epoch, r.seq)),
                 _ => None,
             };
             Some(page)
