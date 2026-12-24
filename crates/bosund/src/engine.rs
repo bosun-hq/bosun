@@ -9979,6 +9979,7 @@ fn build_discovery_inventory_with_extras(
         "runtimePreferences": runtime_preferences,
         "usageSourceActions": true,
         "projectFolders": true,
+        "projectClone": true,
         "worktreeWorkspace": true,
         "workspaceAttach": true,
         "scratchThreads": true,
@@ -11555,6 +11556,97 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn project_clone_answers_later_without_holding_up_other_commands() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+        let parent = tempfile::Builder::new()
+            .prefix("bosun-clone-test-")
+            .tempdir_in(user_home())
+            .unwrap();
+        let name = parent.path().file_name().unwrap().to_str().unwrap();
+        let soon = || Utc::now().timestamp_millis() + 30_000;
+
+        let mut page = json!({});
+        let mut folder = None;
+        for step in 0..100 {
+            let mut body = json!({ "op": "project_folders", "expiresAt": soon() });
+            if step > 0 {
+                body["folder"] = page["folder"].clone();
+                body["next"] = json!(true);
+            }
+            let id = format!("cmd_page_{step}");
+            let reply = call_client_cmd(&mut client, &bundle, &daemon, &id, body).await;
+            page = reply["projectFolders"].clone();
+            let names = page["names"].as_array().unwrap();
+            if let Some(child) = names.iter().position(|n| n == name) {
+                let body = json!({
+                    "op": "project_folders", "expiresAt": soon(),
+                    "folder": page["folder"], "child": child,
+                });
+                let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_open", body).await;
+                folder = Some(reply["projectFolders"]["folder"].clone());
+                break;
+            }
+            assert_eq!(page["more"], true, "the test folder is not listed");
+        }
+
+        // A server that takes connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clone = json!({
+            "op": "project_clone",
+            "expiresAt": soon(),
+            "folder": folder.unwrap(),
+            "remote": format!("https://127.0.0.1:{}/team/app", listener.local_addr().unwrap().port()),
+            "name": "app",
+        });
+        let mut bad = clone.clone();
+        bad["remote"] = json!("ext::sh");
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_clone_bad", bad).await;
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["reason"], "invalid_remote");
+
+        let cmd = build_command(
+            &bundle.client,
+            &daemon.identity.device,
+            &daemon.identity.box_public,
+            "cmd_clone",
+            &clone,
+            None,
+            None,
+        )
+        .unwrap();
+        client
+            .send_json(&serde_json::to_value(&cmd).unwrap())
+            .unwrap();
+        let (held, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+            .await
+            .expect("git did not connect")
+            .unwrap();
+
+        let list = json!({ "op": "scratch_list" });
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_other", list).await;
+        assert_eq!(reply["outcome"], "accepted");
+
+        drop(held);
+        drop(listener);
+        let id = result_command_id(&bundle.client.device, &daemon.identity.device, "cmd_clone")
+            .unwrap();
+        let msg = recv_matching(&mut client, |m| {
+            m.get("t").and_then(Value::as_str) == Some("cmd")
+                && m.get("id").and_then(Value::as_str) == Some(id.as_str())
+        })
+        .await;
+        let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
+        let reply: Value = open_command(&env, &daemon.identity.sign_public, &bundle.client).unwrap();
+        assert_eq!(reply["replyTo"], "cmd_clone");
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["reason"], "remote_unavailable");
+        assert!(reply["ckpt"].is_object());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
     async fn discovery_publishes_all_v1_parity_fields_and_closed_machine_settings() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -11586,6 +11678,7 @@ mod tests {
         for flag in [
             "usageSourceActions",
             "projectFolders",
+            "projectClone",
             "worktreeWorkspace",
             "workspaceAttach",
             "scratchThreads",

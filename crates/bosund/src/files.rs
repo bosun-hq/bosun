@@ -1058,6 +1058,41 @@ impl ProjectFolderBrowser {
             .map_err(|_| "not_readable")?;
         Ok((entry.id, duplicate))
     }
+
+    /// Resolves a page handle to the directory in which `project_clone` makes a new folder.
+    /// Unlike a registered project, that can be the home itself or a parent of the state directory.
+    pub(crate) fn open_folder(
+        &self,
+        map: &Map<String, Value>,
+        home: &Path,
+        bosun_home: &Path,
+    ) -> Result<PathBuf, &'static str> {
+        let now = now_ms();
+        validate_optional_expires_at(map, now, FOLDER_EXPIRES_MAX_AHEAD_MS, true)?;
+        let token = map.get("folder").and_then(Value::as_str).ok_or("invalid")?;
+        if !is_folder_token(token) {
+            return Err("invalid");
+        }
+        let page = {
+            let guard = self.pages.lock().map_err(|_| "unavailable")?;
+            guard.get(token).cloned().ok_or("unknown_candidate")?
+        };
+        if page.expires_at <= now || symlink_dir_identity(&page.path) != Some(page.identity) {
+            return Err("unknown_candidate");
+        }
+        let real_home = fs::canonicalize(home).map_err(|_| "not_readable")?;
+        let real = fs::canonicalize(&page.path).map_err(|_| "not_readable")?;
+        if symlink_dir_identity(&real) != Some(page.identity) {
+            return Err("unknown_candidate");
+        }
+        if !path_within(&real, &real_home)
+            || path_within(&real, &canonical_with_missing_suffix(bosun_home))
+            || denied_candidate_path(&real)
+        {
+            return Err("not_readable");
+        }
+        Ok(real)
+    }
 }
 
 static DEFAULT_FOLDER_BROWSER: LazyLock<ProjectFolderBrowser> =

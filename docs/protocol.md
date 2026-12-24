@@ -1601,6 +1601,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_settings` | `thread`, `model`?, `effort`?, `fast`?, `expectedRuntime`?, `expectedRuntimeEpoch`?, `profile`? | Changes the model, reasoning effort or fast output of an existing thread from its next turn (§5.9). Same runtime only. Profile threads and adoption: §5.9. Client op; sensitive when it carries `profile`. |
 | `project_folders` | `expiresAt`, optionally `folder` and either `child` or `next: true` | Browse one page on the addressed machine (§11.5.2). Sensitive client op. |
 | `project_folder_add` | `folder`, `expiresAt` | Register an opened folder (§11.5.2). Sensitive client op. |
+| `project_clone` | `folder`, `remote`, `name`, `expiresAt` | Clone a repository into an opened folder and register it (§11.5.2). Sensitive client op. |
 | `project_add` | `candidate` | Registers a project the machine discovered itself (§11.5.2). Never carries a path. Client op, sensitive. |
 | `project_remove` | `project`, `expiresAt` | Deregisters one project on the addressed machine (§5.2.3). Client op, sensitive. |
 | `machine_direct_set` | `enabled` (boolean) | Enables or disables the selected machine's private listener (§11.13). Client op, sensitive. |
@@ -1655,7 +1656,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -3941,6 +3942,64 @@ unmerged workspaces under both scheduled and immediate cleanup.
 Project deregistration retains worktrees. Skip retired project IDs in
 scheduled and bulk cleanup. Return `unavailable` for individual
 workspace actions on those IDs (§5.2.3).
+
+#### 5.11.1 Workspace bundles
+
+A workspace bundle carries the files of one workspace to another machine. This section defines the
+bundle and its description. No command sends one yet.
+
+The bundle is a Git bundle with the single ref `refs/bosun/snapshot`, at most 67,108,864 bytes. Its
+description travels beside it in an encrypted message:
+
+```
+{ kind: "git" | "directory", head?, base, branch?, unpushed, dirty, snapshot, skipped, skippedMore? }
+```
+
+- `snapshot` is a commit whose tree is the working files. Its last parent is a commit whose tree is
+  the index. When the repository has commits, `head` is the only parent of the index commit and the
+  first parent of the snapshot. The author of both commits is a fixed name, never the user.
+- `base` lists the commits the target must already have. It is empty when the bundle holds the full
+  history, as it does for a repository without a remote.
+- `branch` is the source's branch, absent for a detached HEAD. `unpushed` counts the commits up to
+  `head` that are on no remote-tracking branch of the source. `dirty` is true when the index or the
+  working files differ from `head`.
+- `skipped` lists at most 200 paths of credential files that were left behind. `skippedMore: true`
+  says that there were more.
+
+**Writing.** The source uses a private index and a private object store. It never changes the
+user's index, HEAD, refs, stash or files, and adds no object to the repository. Tracked and untracked
+files travel with their executable bits. Symlinks travel as links and are never followed. Ignored
+files and empty directories don't travel. Uncommitted content of a file that §5.6 excludes as a
+credential never travels, even when it is staged. A credential file that is already committed is part
+of history and stays at its committed version. Ignored credential files are listed too, except inside
+directories that are ignored as a whole. A `directory` workspace is a directory without Git, and
+nothing is written into it.
+
+Refusals leave the source as it was:
+
+| Reason | Cause |
+|---|---|
+| `not_a_repo`, `not_repo_root` | The directory isn't a Git checkout, or isn't its top level. |
+| `submodules` | A submodule or another repository lies inside. |
+| `git_lfs`, `git_filter` | A file uses Git LFS, or another filter or working-tree encoding. |
+| `git_operation` | A merge, rebase, cherry-pick, revert or bisect is unfinished. |
+| `shallow_repository` | A shallow clone lacks history that the target needs. |
+| `too_large` | The bundle exceeds the limit, or uncommitted files exceed 1 GiB. |
+| `not_readable`, `timeout`, `unavailable` | A file can't be read, or Git took too long or failed. |
+
+**Restoring.** The target treats the bundle as untrusted. In a private object store, Git computes
+every object ID from the received content. The target then checks the parents of `snapshot` against
+the description, and every path in both trees. It refuses paths that leave the workspace, any
+spelling of `.git`, anything below a file or link, submodules, and trees over 10 GiB. It writes files
+directly from the checked objects, so hooks, filters and monitors have no effect.
+
+The destination must not exist. With a checkout of the same repository on the target, the result is
+one of its worktrees. Otherwise it is a repository of its own without a remote. In both cases a new
+branch points at `head`, and staged, unstaged and untracked changes return as they were. A
+`directory` workspace becomes a directory without Git. A failure removes the directory, the worktree
+and the branch again. Reasons are `invalid`, `exists` (the directory), `conflict` (the branch),
+`missing_commits` (fetch the repository, then try again), `not_a_repo`, `submodules`, `too_large`,
+`timeout` and `unavailable`.
 
 ### 5.12 Thread terminal (#342)
 
@@ -7279,7 +7338,7 @@ require the corresponding authenticated recovery socket (§11.10.1).
   Because the cutoff is inside the signed, ordered list, the revoked key can neither backdate nor rewrite anything. The revoking client fills it from the thread heads it has verified; a recovering client that lost every other device has only what the relay serves at that moment (trust on first use, §11.6).
 - **Verification (clients, machines and the relay).** Start from an empty list **pinned to the `accountId` learned out of band** (pairing QR, recovery code), never from the relay. Apply entries in order; reject the whole list at the first failure: `wrong_account`, `seq_conflict`, `prev_mismatch`, `bad_genesis`, `bad_signature`, `bad_proof`, `duplicate_device`, `unknown_device`, `revoked_device`, `key_conflict`, plus the author codes above.
 - **Rollback and fork.** Each device stores the head `{seq, hash}` it verified. A list that is shorter is `rollback`; one whose entry at that seq has another hash is `fork`. A relay head behind the stored one is `rollback` even before fetching.
-- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
+- **Checkpoints between devices.** A checkpoint is `{ account, seq, hash }` (closed) of a device's verified head. It travels inside authenticated peer messages: the sealed body of every command (`ckpt`, §5.1) and of every grant (§11.3), and the pairing channel (the inviting client sends its checkpoint; the joining device verifies the relay's list with it as the trusted head). The fork state belongs to the device's list itself, so no code path can skip it. **Incoming** sensitive operations (a grant, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_create` attaching a worktree, `thread_delete`, `approve`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_tool_classify`, `mcp_tool_setting`, `mcp_rule_revoke`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings` carrying `profile`, `answer`, `secret_*`, `task_spawn`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, the client form of `task_cancel`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_status_get`, `machine_rename`, `machine_task_policy_set`, `machine_remove`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `capture_ref`, `read_ref`, and replies to those reads) are applied only after the sender's checkpoint is compared with the local list: equal or behind, the hash at that seq must match; ahead, the receiver fetches the missing entries from the relay and compares again. Entries that do not parse or verify, or repeat entries already held, are discarded and the operation pauses (`list_behind`, nothing frozen), so a relay cannot force a recovery by serving garbage. The list **freezes** only on fork evidence: the peer's authenticated checkpoint disagrees with a verified entry at that seq, or the relay serves a validly signed entry (by the account root or an active client) that conflicts with one held (same seq, or the next seq chained to another predecessor). A frozen list refuses incoming sensitive operations and **building** them (sensitive commands, grants, thread and account keys) with `fork`, keeps its last verified state and shows a warning, until a trusted recovery path (pairing with a trusted device, or the recovery code) yields a new verified list that replaces it. Sensitive commands without `ckpt` are `missing_checkpoint`.
 - **Uses (#123 N6).**
   - Records (§3.1): the thread's writer machine, active or within its cutoff.
   - Frames (§4): `delta`, `heartbeat` and unknown kinds from the writer; `typing` from an active client.
@@ -7739,6 +7798,34 @@ ahead. Neither accepts a path, a directory name or a local picker proof.
   navigation. The applied reply carries `project`, including for an existing registration.
   New registrations use the same directory pin and automatic history exclusion as local
   selections. The machine republishes its inventory after registration.
+
+**Cloning a repository.** A machine advertising `projectClone: true` accepts the sealed client
+command `project_clone { folder, remote, name, expiresAt }`. It has the authority, checkpoint and
+expiry rules of `project_folder_add`. The repository becomes the new directory `name` inside the
+opened page `folder`, and is then registered as if the person had picked it.
+
+- `folder` is a page handle from `project_folders`. Home and ancestors of the state directory are
+  allowed here although their `canAdd` is false, because only the new directory is registered.
+- `remote` is `https://host/path`, `ssh://[user@]host/path` or `[user@]host:path`, at most 2,048
+  bytes. Any user name in an `https` address, a password, a query or a fragment is refused with
+  `remote_credentials`, because Git would store it in the project. Other schemes, remote helpers
+  (`ext::`), local paths, whitespace and leading hyphens are `invalid_remote`.
+- `name` is one visible directory name that is not an excluded project component.
+- Git runs without prompts, hooks, templates or submodules, with SSH in batch mode, and may only
+  use `https` and `ssh`, also after a redirect or a rewritten address. It uses the credentials
+  already set up on the machine. The machine never asks for one and never accepts an unknown SSH
+  host key.
+- The clone runs for at most 10 minutes and other commands continue meanwhile. The machine runs at
+  most two at a time. The result is sent when the clone ends, so a client waits longer than for
+  other commands. The directory gets its name only once the clone is complete. A failed clone leaves
+  nothing behind and never touches an existing file or directory.
+
+The applied reply carries `project`, and the machine republishes its inventory. Refusals before the
+clone starts are `invalid`, `expired`, `invalid_remote`, `remote_credentials`, `invalid_name`,
+`unknown_candidate`, `not_readable`, `exists` and `busy`. Afterwards they are `auth_required`,
+`host_key_unverified`, `remote_not_found`, `remote_unavailable`, `timeout`, `exists`,
+`clone_failed`, `not_readable` and `unavailable`. A command that is delivered again after it
+succeeded can answer `exists`.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,

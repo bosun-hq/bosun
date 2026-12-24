@@ -169,6 +169,9 @@ pub(crate) async fn dispatch_command(
         "project_folder_add" => {
             handle_project_folder_add(session, shared, sender, cmd_id, body).await
         }
+        "project_clone" => {
+            crate::project_clone::handle_project_clone(session, shared, sender, cmd_id, body)
+        }
         "project_add" => handle_project_add(session, shared, sender, cmd_id, body).await,
         "project_remove" => handle_project_remove(session, shared, sender, cmd_id, body).await,
         "project_workspaces" => handle_project_workspaces(session, shared, sender, cmd_id, body),
