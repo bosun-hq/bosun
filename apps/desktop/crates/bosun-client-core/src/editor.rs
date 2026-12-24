@@ -1,0 +1,1303 @@
+//! Local editor discovery, launching, `bosund` daemon probing, and same-UID Unix socket pairing
+//! (`pair.sock`, `project-add.sock`, `local-relay.sock`).
+
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{ErrorKind, Read, Write},
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[cfg(unix)]
+use {
+    socket2::{Domain, SockAddr, Socket, Type},
+    std::{
+        mem::{MaybeUninit, size_of},
+        net::Shutdown,
+        os::{
+            fd::AsRawFd,
+            unix::{
+                fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+                net::UnixStream,
+            },
+        },
+    },
+};
+
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const LOCAL_PAIR_MAX_BYTES: usize = 65_536;
+const LOCAL_RELAY_MAX_BYTES: usize = 2 * 1024 * 1024;
+const COMMAND_FILE: &str = "editor-command.json";
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum EditorError {
+    #[error("Editor '{0}' is not installed")]
+    EditorNotInstalled(String),
+    #[error("Local bosund daemon is unavailable")]
+    DaemonUnavailable,
+    #[error("Requested machine ID does not match local bosund")]
+    WrongMachine,
+    #[error("Target path is unavailable")]
+    PathUnavailable,
+    #[error("Editor launch failed: {0}")]
+    LaunchFailed(String),
+    #[error("Same-user local pairing socket is unavailable")]
+    LocalPairUnavailable,
+    #[error("{0}")]
+    Io(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditorId {
+    Cursor,
+    VsCode,
+    Zed,
+    Xcode,
+    Gateway,
+}
+
+impl EditorId {
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
+            Self::Xcode => "Xcode",
+            Self::Gateway => "JetBrains Gateway",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorPrograms {
+    pub vscode: Option<String>,
+    pub cursor: Option<String>,
+    pub zed: Option<String>,
+    pub xcode: Option<String>,
+    pub gateway: Option<String>,
+}
+
+impl EditorPrograms {
+    pub fn path_for(&self, id: EditorId) -> Option<&str> {
+        match id {
+            EditorId::VsCode => self.vscode.as_deref(),
+            EditorId::Cursor => self.cursor.as_deref(),
+            EditorId::Zed => self.zed.as_deref(),
+            EditorId::Xcode => self.xcode.as_deref(),
+            EditorId::Gateway => self.gateway.as_deref(),
+        }
+    }
+
+    pub fn installed(&self) -> Vec<(EditorId, &str)> {
+        [
+            (EditorId::Cursor, self.cursor.as_deref()),
+            (EditorId::VsCode, self.vscode.as_deref()),
+            (EditorId::Zed, self.zed.as_deref()),
+            (EditorId::Xcode, self.xcode.as_deref()),
+            (EditorId::Gateway, self.gateway.as_deref()),
+        ]
+        .into_iter()
+        .filter_map(|(id, p)| p.map(|path| (id, path)))
+        .collect()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonInfo {
+    pub state_dir: PathBuf,
+    pub machine_id: String,
+    pub legacy_machine_id: Option<String>,
+    pub pid: i32,
+}
+
+/// Verified status snapshot of the local machine daemon (`bosund`) on this host.
+/// Identity is strictly bound to verified daemon device ID, account ID, and relay URL — never display names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDaemonStatus {
+    pub running: bool,
+    pub device_id: Option<String>,
+    pub account_id: Option<String>,
+    pub paired: bool,
+    pub paired_relay: Option<String>,
+    pub local_mode: bool,
+    pub socket_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EditorDiscovery {
+    pub machine_id: Option<String>,
+    pub legacy_machine_id: Option<String>,
+    pub daemon_running: bool,
+    pub home: Option<String>,
+    pub custom_command: Option<String>,
+    pub programs: EditorPrograms,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalOpenRequest {
+    pub machine_id: String,
+    pub editor: EditorId,
+    pub path: String,
+    pub line: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PickedProjectDirectory {
+    pub path: String,
+    pub device: String,
+    pub inode: String,
+    pub birthtime_ns: String,
+}
+
+fn home_dir() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Resolves the active `bosund` state home (`$BOSUN_HOME` or `~/.bosun`).
+pub fn daemon_state_home() -> Option<PathBuf> {
+    if let Some(explicit) = env::var_os("BOSUN_HOME").map(PathBuf::from) {
+        if explicit.is_absolute()
+            && !explicit.components().any(|c| c == Component::ParentDir)
+        {
+            return Some(explicit);
+        }
+        return None;
+    }
+    home_dir().map(|h| h.join(".bosun"))
+}
+
+/// Discovers locally installed code editors and probes a running local `bosund` daemon.
+pub fn discover_editors() -> EditorDiscovery {
+    let state_home = daemon_state_home();
+    let daemon = probe_local_daemon();
+    let custom_command = state_home
+        .as_deref()
+        .and_then(|dir| read_owner_file(&dir.join(COMMAND_FILE), 16 * 1024));
+
+    let xcode = if cfg!(target_os = "macos") {
+        locate_program(&[], "Xcode.app/Contents/Developer/usr/bin/xed")
+    } else {
+        None
+    };
+
+    EditorDiscovery {
+        machine_id: daemon.as_ref().map(|d| d.machine_id.clone()),
+        legacy_machine_id: daemon.as_ref().and_then(|d| d.legacy_machine_id.clone()),
+        daemon_running: daemon.is_some(),
+        home: utf8_path(home_dir()),
+        custom_command,
+        programs: EditorPrograms {
+            vscode: utf8_path(locate_program(
+                &["code"],
+                "Visual Studio Code.app/Contents/Resources/app/bin/code",
+            )),
+            cursor: utf8_path(locate_program(
+                &["cursor"],
+                "Cursor.app/Contents/Resources/app/bin/cursor",
+            )),
+            zed: utf8_path(locate_program(
+                &["zed", "zeditor"],
+                "Zed.app/Contents/MacOS/cli",
+            )),
+            xcode: utf8_path(xcode),
+            gateway: utf8_path(locate_program(
+                &["gateway"],
+                "JetBrains Gateway.app/Contents/MacOS/gateway",
+            )),
+        },
+    }
+}
+
+/// Launches a local editor binary directly for `path` (optionally jumping to `line`).
+pub fn open_in_editor(
+    editor: EditorId,
+    path: &Path,
+    line: Option<u32>,
+) -> Result<(), EditorError> {
+    if !path.exists() {
+        return Err(EditorError::PathUnavailable);
+    }
+    let discovery = discover_editors();
+    let binary = discovery
+        .programs
+        .path_for(editor)
+        .ok_or_else(|| EditorError::EditorNotInstalled(editor.display_name().to_owned()))?;
+    let target_str = path.to_string_lossy();
+    let mut cmd = Command::new(binary);
+    match (editor, line) {
+        (EditorId::VsCode | EditorId::Cursor, Some(ln)) => {
+            cmd.arg("--goto").arg(format!("{target_str}:{ln}"));
+        }
+        (EditorId::Zed, Some(ln)) => {
+            cmd.arg(format!("{target_str}:{ln}"));
+        }
+        (EditorId::Xcode, Some(ln)) => {
+            cmd.arg("--line").arg(ln.to_string()).arg(path);
+        }
+        _ => {
+            cmd.arg(path);
+        }
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| EditorError::LaunchFailed(e.to_string()))?;
+    Ok(())
+}
+
+/// Probes the local `bosund` editor Unix socket (`$BOSUN_HOME/editor-<pid>.sock`) and verifies identity.
+pub fn probe_local_daemon() -> Option<LocalDaemonInfo> {
+    #[cfg(unix)]
+    {
+        let dir = daemon_state_home()?;
+        probe_local_daemon_in(&dir)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// Opens a file via the local `bosund` daemon socket (`POST /open`).
+pub fn open_via_local_daemon(request: &LocalOpenRequest) -> Result<(), EditorError> {
+    #[cfg(unix)]
+    {
+        let dir = daemon_state_home().ok_or(EditorError::DaemonUnavailable)?;
+        let info = probe_local_daemon_in(&dir).ok_or(EditorError::DaemonUnavailable)?;
+        if request.machine_id != info.machine_id
+            && info.legacy_machine_id.as_deref() != Some(request.machine_id.as_str())
+        {
+            return Err(EditorError::WrongMachine);
+        }
+        let stream = connect_editor_socket(&info.state_dir, info.pid)
+            .ok_or(EditorError::DaemonUnavailable)?;
+        let body = json!({
+            "machineId": request.machine_id,
+            "editor": request.editor,
+            "path": request.path,
+            "line": request.line,
+        });
+        match post_open(stream, &body, Duration::from_secs(5)) {
+            Some(204) => Ok(()),
+            Some(403) => Err(EditorError::WrongMachine),
+            Some(404) => Err(EditorError::PathUnavailable),
+            Some(422) => Err(EditorError::LaunchFailed(
+                "bosund rejected editor launch".into(),
+            )),
+            _ => Err(EditorError::DaemonUnavailable),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request;
+        Err(EditorError::DaemonUnavailable)
+    }
+}
+
+/// Starts (or kickstarts) the local `bosund` user service if installed.
+pub fn start_local_daemon_service() -> Result<(), EditorError> {
+    if probe_local_daemon().is_some() {
+        return Ok(());
+    }
+    if let Some(cli) = locate_bundled_bosun_cli(None) {
+        let _ = start_bundled_bosun_daemon(&cli, None, None)?;
+        return Ok(());
+    }
+    Err(EditorError::DaemonUnavailable)
+}
+
+/// Resolves the private local socket directory (`pair.sock`, `local-relay.sock`), honoring an
+/// explicit override or `BOSUN_LOCAL_SOCKET_DIR` before falling back to the OS run directory.
+#[cfg(unix)]
+pub fn resolve_local_socket_dir(explicit_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = explicit_dir {
+        if dir.is_absolute() && !dir.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Some(dir.to_path_buf());
+        }
+        return None;
+    }
+    if let Some(env_dir) = env::var_os("BOSUN_LOCAL_SOCKET_DIR").map(PathBuf::from) {
+        if env_dir.is_absolute()
+            && !env_dir.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return Some(env_dir);
+        }
+        return None;
+    }
+    run_directory()
+}
+
+/// Returns true when `path` (normalized) is a packaged macOS app helper CLI at
+/// `*.app/Contents/Helpers/bosun`.
+pub fn is_app_bundle_helper_cli(path: &Path) -> bool {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let comps: Vec<&str> = resolved
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let n = comps.len();
+    n >= 4
+        && comps[n - 1] == "bosun"
+        && comps[n - 2] == "Helpers"
+        && comps[n - 3] == "Contents"
+        && comps[n - 4].ends_with(".app")
+}
+
+/// Returns true when local daemon startup should skip macOS `launchd` service installation because
+/// explicit home/socket isolation, dev/test environment overrides (`BOSUN_HOME` /
+/// `BOSUN_LOCAL_SOCKET_DIR`), a raw `.ts` script, or unit-test mode is active.
+pub fn should_skip_launchd_for_daemon(
+    cli_path: &Path,
+    bosun_home: Option<&Path>,
+    socket_dir: Option<&Path>,
+    env_bosun_home: Option<&std::ffi::OsStr>,
+    env_socket_dir: Option<&std::ffi::OsStr>,
+) -> bool {
+    let is_ts_script = cli_path.extension().and_then(|e| e.to_str()) == Some("ts");
+    let env_isolated = env_bosun_home.is_some_and(|v| !v.is_empty())
+        || env_socket_dir.is_some_and(|v| !v.is_empty());
+    bosun_home.is_some() || socket_dir.is_some() || env_isolated || is_ts_script || cfg!(test)
+}
+
+/// Resolves the build manifest path for a `bosun` CLI binary:
+/// - For packaged macOS app helpers (`*.app/Contents/Helpers/bosun`), returns
+///   `*.app/Contents/Resources/bosun.build.json` so `Contents/Helpers` contains ONLY signed
+///   Mach-O binaries (macOS codesign rejects non-code files under `Contents/Helpers`).
+/// - For standalone CLI binaries outside an `.app` bundle, returns `<binary>.build.json`.
+pub fn bundled_helper_manifest_path(cli_path: &Path) -> Option<PathBuf> {
+    let resolved = fs::canonicalize(cli_path).unwrap_or_else(|_| cli_path.to_path_buf());
+    if is_app_bundle_helper_cli(&resolved) {
+        let contents_dir = resolved.parent()?.parent()?;
+        return Some(contents_dir.join("Resources").join("bosun.build.json"));
+    }
+    Some(PathBuf::from(format!("{}.build.json", resolved.display())))
+}
+
+fn expected_host_cli_target() -> Option<&'static str> {
+    match (env::consts::OS, env::consts::ARCH) {
+        ("macos", "aarch64") => Some("darwin-arm64"),
+        ("macos", "x86_64") => Some("darwin-x64"),
+        ("linux", "x86_64") => Some("linux-x64"),
+        ("linux", "aarch64") => Some("linux-arm64"),
+        _ => None,
+    }
+}
+
+fn sha256_file_hex(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buf).ok()?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Some(hex)
+}
+
+fn is_valid_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn validate_cli_manifest(
+    binary_path: &Path,
+    manifest_path: &Path,
+    require_strict_fields: bool,
+) -> bool {
+    let Ok(meta) = fs::metadata(manifest_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(manifest_path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+        return false;
+    };
+    let Some(obj) = parsed.as_object() else {
+        return false;
+    };
+
+    // Strict runtime check: MUST be the standalone TypeScript CLI supporting `bosun join`.
+    if obj.get("runtime").and_then(Value::as_str) != Some("bun-standalone-ts") {
+        return false;
+    }
+
+    // Strict target check: required for packaged app helpers, verified whenever present for standalone.
+    match obj.get("target") {
+        Some(target_val) => {
+            let Some(target) = target_val.as_str() else {
+                return false;
+            };
+            if let Some(expected) = expected_host_cli_target()
+                && target != expected
+            {
+                return false;
+            }
+        }
+        None if require_strict_fields => return false,
+        None => {}
+    }
+
+    // Strict SHA-256 hash check: required for packaged app helpers, verified whenever present for standalone.
+    match obj.get("sha256") {
+        Some(hash_val) => {
+            let Some(expected_hash) = hash_val.as_str() else {
+                return false;
+            };
+            if !is_valid_sha256_hex(expected_hash) {
+                return false;
+            }
+            let Some(actual_hash) = sha256_file_hex(binary_path) else {
+                return false;
+            };
+            if actual_hash != expected_hash {
+                return false;
+            }
+        }
+        None if require_strict_fields => return false,
+        None => {}
+    }
+
+    true
+}
+
+/// Checks whether a candidate CLI binary is a valid standalone TypeScript `bosun` build
+/// (supporting `bosun join` and `bosun daemon`, explicitly rejecting Rust-only `bosund`):
+/// - For packaged app helpers (`*.app/Contents/Helpers/bosun`), requires a valid
+///   `*.app/Contents/Resources/bosun.build.json` matching `runtime`, host `target`, and `sha256`.
+/// - For standalone CLI binaries outside `.app` bundles, preserves standalone compatibility when
+///   no sidecar `.build.json` exists, and strictly validates `runtime`, `target`, and `sha256`
+///   whenever a sidecar `<binary>.build.json` is present.
+fn is_valid_ts_bosun_cli(path: &Path) -> bool {
+    if !is_executable(path) {
+        // Also allow `.ts` entrypoint scripts in test/dev environments when explicitly supplied.
+        let is_ts_script = path.extension().and_then(|e| e.to_str()) == Some("ts")
+            && fs::metadata(path).is_ok_and(|m| m.is_file());
+        return is_ts_script;
+    }
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if name == "bosund" {
+        return false;
+    }
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    if resolved.file_name().and_then(|n| n.to_str()) == Some("bosund") {
+        return false;
+    }
+
+    if is_app_bundle_helper_cli(&resolved) {
+        let Some(manifest) = bundled_helper_manifest_path(&resolved) else {
+            return false;
+        };
+        return validate_cli_manifest(&resolved, &manifest, true);
+    }
+
+    if let Some(sidecar) = bundled_helper_manifest_path(&resolved)
+        && fs::symlink_metadata(&sidecar).is_ok()
+    {
+        return validate_cli_manifest(&resolved, &sidecar, false);
+    }
+    true
+}
+
+fn canonicalize_valid_ts_cli(candidate: &Path) -> Option<PathBuf> {
+    if !is_valid_ts_bosun_cli(candidate) {
+        return None;
+    }
+    let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    if is_valid_ts_bosun_cli(&canonical) {
+        Some(canonical)
+    } else {
+        Some(candidate.to_path_buf())
+    }
+}
+
+/// Locates the bundled or installed standalone TypeScript Bosun CLI (`bosun`) that supports
+/// `bosun daemon`, `bosun service`, and `bosun join` (explicitly rejecting Rust-only `bosund`).
+/// Always canonicalizes relative helper paths (e.g. `Contents/MacOS/../Helpers/bosun` ->
+/// `Contents/Helpers/bosun`) so LaunchAgent registration and peer checks see the real bundle path.
+pub fn locate_bundled_bosun_cli(explicit_override: Option<&Path>) -> Option<PathBuf> {
+    if let Some(explicit) = explicit_override {
+        if explicit.is_absolute()
+            && !explicit.components().any(|c| matches!(c, Component::ParentDir))
+        {
+            return canonicalize_valid_ts_cli(explicit);
+        }
+        return None;
+    }
+    if let Some(env_bin) = env::var_os("BOSUN_BUNDLED_CLI_BIN").map(PathBuf::from)
+        && env_bin.is_absolute()
+        && !env_bin.components().any(|c| matches!(c, Component::ParentDir))
+        && let Some(resolved) = canonicalize_valid_ts_cli(&env_bin)
+    {
+        return Some(resolved);
+    }
+    if let Ok(exe) = env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        for rel in ["../Helpers/bosun", "bosun"] {
+            let candidate = exe_dir.join(rel);
+            if let Some(resolved) = canonicalize_valid_ts_cli(&candidate) {
+                return Some(resolved);
+            }
+        }
+    }
+    locate_program(&["bosun"], "Bosun.app/Contents/Helpers/bosun")
+        .and_then(|path| canonicalize_valid_ts_cli(&path))
+}
+
+/// Starts the bundled standalone TypeScript Bosun daemon.
+///
+/// - In packaged macOS app runs (no isolated `bosun_home` / `socket_dir` overrides, no
+///   `BOSUN_HOME` / `BOSUN_LOCAL_SOCKET_DIR` environment isolation, and outside unit tests),
+///   prefers installing/kickstarting the user LaunchAgent via `bosun service install --bin`
+///   so the local machine survives app quits and restarts, falling back to detached `bosun daemon`.
+/// - When isolated `bosun_home` / `socket_dir` arguments OR `BOSUN_HOME` /
+///   `BOSUN_LOCAL_SOCKET_DIR` env vars are set, never touches `~/Library/LaunchAgents` and spawns
+///   `bosun daemon` directly without weakening macOS codesign peer checks.
+pub fn start_bundled_bosun_daemon(
+    cli_path: &Path,
+    bosun_home: Option<&Path>,
+    socket_dir: Option<&Path>,
+) -> Result<Option<std::process::Child>, EditorError> {
+    let resolved_cli = canonicalize_valid_ts_cli(cli_path).ok_or(EditorError::DaemonUnavailable)?;
+    let is_ts_script = resolved_cli.extension().and_then(|e| e.to_str()) == Some("ts");
+    let env_bosun_home = env::var_os("BOSUN_HOME");
+    let env_socket_dir = env::var_os("BOSUN_LOCAL_SOCKET_DIR");
+    let skip_launchd = should_skip_launchd_for_daemon(
+        &resolved_cli,
+        bosun_home,
+        socket_dir,
+        env_bosun_home.as_deref(),
+        env_socket_dir.as_deref(),
+    );
+
+    #[cfg(target_os = "macos")]
+    if !skip_launchd && is_app_bundle_helper_cli(&resolved_cli) {
+        let status = Command::new(&resolved_cli)
+            .arg("service")
+            .arg("install")
+            .arg("--bin")
+            .arg(&resolved_cli)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        if status.is_ok_and(|s| s.success()) {
+            return Ok(None);
+        }
+    }
+
+    let mut cmd = if is_ts_script {
+        let bun = env::var_os("BUN_BIN")
+            .map(PathBuf::from)
+            .filter(|p| is_executable(p))
+            .or_else(|| locate_program(&["bun"], ""))
+            .ok_or_else(|| EditorError::LaunchFailed("bun executable not found".into()))?;
+        let mut c = Command::new(bun);
+        c.arg(&resolved_cli).arg("daemon");
+        c
+    } else {
+        let mut c = Command::new(&resolved_cli);
+        c.arg("daemon");
+        c
+    };
+
+    if let Some(home) = bosun_home {
+        cmd.env("BOSUN_HOME", home);
+    }
+    if let Some(sock_dir) = socket_dir {
+        cmd.env("BOSUN_LOCAL_SOCKET_DIR", sock_dir);
+    }
+    // Never weaken codesign peer verification for compiled binaries! Only allow unsigned peers when
+    // launching an uncompiled `.ts` script directly under `bun` in isolated dev/test harnesses.
+    if is_ts_script {
+        cmd.env("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER", "1");
+    }
+    let child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| EditorError::LaunchFailed(e.to_string()))?;
+    Ok(Some(child))
+}
+
+/// Inspects the local Bosun daemon both via its verified same-UID `local-relay.sock` (`local_status`)
+/// and read-only owner-checked `$BOSUN_HOME` state (`state.db` + `machine-key.json`), never mutating
+/// daemon files and never matching by display name.
+pub fn inspect_local_daemon(
+    socket_dir_override: Option<&Path>,
+    bosun_home_override: Option<&Path>,
+) -> LocalDaemonStatus {
+    let mut status = LocalDaemonStatus::default();
+    #[cfg(unix)]
+    {
+        if let Some(sock_dir) = resolve_local_socket_dir(socket_dir_override) {
+            let sock_path = sock_dir.join("local-relay.sock");
+            if let Ok(mut client) = LocalPairClient::connect_path(&sock_path, LOCAL_RELAY_MAX_BYTES) {
+                let probe = json!({ "v": 0, "t": "local_status" }).to_string();
+                if client.send_line(&probe).is_ok()
+                    && let Ok(Some(reply_line)) = client.recv_line(Duration::from_secs(2))
+                    && let Ok(val) = serde_json::from_str::<Value>(&reply_line)
+                    && val.get("t").and_then(Value::as_str) == Some("local_status_result")
+                {
+                    status.running = true;
+                    status.socket_path = Some(sock_path);
+                    status.device_id = val
+                        .get("device")
+                        .and_then(Value::as_str)
+                        .filter(|id| bosun_crypto::is_device_id(id))
+                        .map(str::to_owned);
+                    status.local_mode = val
+                        .get("localMode")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    status.paired = val
+                        .get("paired")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    status.paired_relay = val
+                        .get("pairedRelay")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_owned);
+                    status.account_id = val
+                        .get("pairedAccount")
+                        .or_else(|| val.get("account"))
+                        .and_then(Value::as_str)
+                        .filter(|id| bosun_crypto::is_account_id(id))
+                        .map(str::to_owned);
+                    if status.paired_relay.is_some() {
+                        status.paired = true;
+                    }
+                }
+                client.close();
+            }
+        }
+
+        let home_opt = bosun_home_override
+            .map(Path::to_path_buf)
+            .or_else(daemon_state_home);
+        if let Some(home) = home_opt {
+            if let Some(info) = probe_local_daemon_in(&home) {
+                status.running = true;
+                if status.device_id.is_none() && bosun_crypto::is_device_id(&info.machine_id) {
+                    status.device_id = Some(info.machine_id);
+                }
+            }
+            // Read-only owner-checked state.db fallback: detects stopped paired daemons and
+            // already-published CLI daemons that predate pairedAccount/pairedRelay in local_status.
+            if let Some(disk) = read_owner_daemon_state_readonly(&home) {
+                if status.device_id.is_none() {
+                    status.device_id = disk.device_id;
+                }
+                if status.paired_relay.is_none() && disk.paired_relay.is_some() {
+                    status.paired_relay = disk.paired_relay;
+                }
+                if disk.paired || status.paired_relay.is_some() {
+                    status.paired = true;
+                }
+                if status.account_id.is_none() && disk.account_id.is_some() {
+                    status.account_id = disk.account_id;
+                }
+                if !status.paired && disk.local_mode {
+                    status.local_mode = true;
+                }
+            }
+        }
+    }
+    let _ = (socket_dir_override, bosun_home_override);
+    status
+}
+
+#[cfg(unix)]
+struct DiskDaemonState {
+    device_id: Option<String>,
+    account_id: Option<String>,
+    paired: bool,
+    paired_relay: Option<String>,
+    local_mode: bool,
+}
+
+#[cfg(unix)]
+fn read_owner_daemon_state_readonly(home: &Path) -> Option<DiskDaemonState> {
+    let uid = unsafe { libc::getuid() };
+    let home_meta = fs::symlink_metadata(home).ok()?;
+    if !home_meta.is_dir() || home_meta.uid() != uid || (home_meta.mode() & 0o022) != 0 {
+        return None;
+    }
+
+    let mut device_id: Option<String> = None;
+    if let Some(key_json) = read_owner_file(&home.join("machine-key.json"), 16 * 1024)
+        && let Ok(parsed) = serde_json::from_str::<Value>(&key_json)
+    {
+        let role_ok = parsed
+            .get("role")
+            .and_then(Value::as_str)
+            .is_none_or(|role| role == "machine");
+        let candidate = parsed
+            .get("device")
+            .and_then(Value::as_str)
+            .filter(|id| bosun_crypto::is_device_id(id));
+        let sign_ok = match parsed.get("sign") {
+            Some(sign_val) => sign_val
+                .as_str()
+                .and_then(|s| bosun_crypto::from_b64u_fixed::<32>(s).ok())
+                .is_some_and(|mut seed| {
+                    let pk = bosun_crypto::ed25519_public_key(&seed);
+                    seed.fill(0);
+                    candidate == Some(bosun_crypto::device_id_of(&pk).as_str())
+                }),
+            None => true,
+        };
+        if role_ok && sign_ok {
+            device_id = candidate.map(str::to_owned);
+        }
+    }
+
+    let mut account_id: Option<String> = None;
+    let mut paired_relay: Option<String> = None;
+    let mut local_mode = false;
+    let db_path = home.join("state.db");
+    if let Ok(db_meta) = fs::symlink_metadata(&db_path)
+        && db_meta.is_file()
+        && db_meta.uid() == uid
+        && (db_meta.mode() & 0o022) == 0
+    {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        if let Ok(conn) = rusqlite::Connection::open_with_flags(&db_path, flags) {
+            let _ = conn.busy_timeout(Duration::from_millis(250));
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT k, v FROM identity_state WHERE k IN ('account', 'pair_relay', 'local_mode')",
+            ) && let Ok(rows) = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            }) {
+                for row in rows.flatten() {
+                    match row.0.as_str() {
+                        "account" if bosun_crypto::is_account_id(&row.1) => {
+                            account_id = Some(row.1);
+                        }
+                        "pair_relay" if !row.1.trim().is_empty() => {
+                            paired_relay = Some(row.1);
+                        }
+                        "local_mode" if row.1 == "1" => {
+                            local_mode = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if device_id.is_none() && account_id.is_none() && paired_relay.is_none() && !local_mode {
+        return None;
+    }
+    let paired = paired_relay.is_some();
+    Some(DiskDaemonState {
+        device_id,
+        account_id,
+        paired,
+        paired_relay,
+        local_mode: !paired && local_mode,
+    })
+}
+
+/// Same-UID line-framed Unix domain socket client for `pair.sock`, `project-add.sock`,
+/// and `local-relay.sock` (ported from `ext/secure-store/src/local_pair.rs`).
+#[cfg(unix)]
+pub struct LocalPairClient {
+    stream: UnixStream,
+    path: PathBuf,
+    inode: (u64, u64),
+    uid: u32,
+    buffer: Vec<u8>,
+    read_pos: usize,
+    max_bytes: usize,
+}
+
+#[cfg(unix)]
+impl LocalPairClient {
+    /// Connects to a named daemon socket in the user's Bosun run directory (`pair.sock` / `project-add.sock`).
+    pub fn connect_named(socket_name: &str) -> Result<Self, EditorError> {
+        let dir = run_directory().ok_or(EditorError::LocalPairUnavailable)?;
+        Self::connect_path(&dir.join(socket_name), LOCAL_PAIR_MAX_BYTES)
+    }
+
+    /// Connects to the local relay Unix socket (supports 2 MiB frames).
+    pub fn connect_local_relay(explicit_path: Option<&Path>) -> Result<Self, EditorError> {
+        let path = resolve_local_relay_socket_path(explicit_path)?;
+        Self::connect_path(&path, LOCAL_RELAY_MAX_BYTES)
+    }
+
+    /// Connects to a specific private Unix domain socket after validating parent modes, socket mode (`0600`),
+    /// and same-UID peer credentials.
+    pub fn connect_path(path: &Path, max_bytes: usize) -> Result<Self, EditorError> {
+        let (stream, inode, uid) = connect_verified_unix_stream(path)?;
+        Ok(Self {
+            stream,
+            path: path.to_path_buf(),
+            inode,
+            uid,
+            buffer: Vec::new(),
+            read_pos: 0,
+            max_bytes,
+        })
+    }
+
+    pub fn send_line(&mut self, text: &str) -> Result<(), EditorError> {
+        if text.len() > self.max_bytes || text.contains('\n') || text.contains('\r') {
+            return Err(EditorError::Io("Invalid local pair frame".into()));
+        }
+        self.confirm_live()?;
+        self.stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .map_err(|e| EditorError::Io(e.to_string()))?;
+        let mut frame = Vec::with_capacity(text.len() + 1);
+        frame.extend_from_slice(text.as_bytes());
+        frame.push(b'\n');
+        self.stream
+            .write_all(&frame)
+            .map_err(|e| EditorError::Io(e.to_string()))
+    }
+
+    pub fn recv_line(&mut self, timeout: Duration) -> Result<Option<String>, EditorError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(nl) = self.buffer[self.read_pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+            {
+                let end = self.read_pos + nl;
+                let line = std::str::from_utf8(&self.buffer[self.read_pos..end])
+                    .map_err(|_| EditorError::Io("Non-UTF-8 local pair frame".into()))?
+                    .to_owned();
+                self.read_pos = end + 1;
+                if self.read_pos == self.buffer.len() {
+                    self.buffer.clear();
+                    self.read_pos = 0;
+                }
+                return Ok(Some(line));
+            }
+            if self.buffer.len() - self.read_pos > self.max_bytes {
+                return Err(EditorError::Io("Local pair frame exceeded limit".into()));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(EditorError::Io("Local pair read timed out".into()));
+            };
+            self.stream
+                .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+                .map_err(|e| EditorError::Io(e.to_string()))?;
+            let mut chunk = [0u8; 4096];
+            match self.stream.read(&mut chunk) {
+                Ok(0) => return Ok(None),
+                Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(EditorError::Io(e.to_string())),
+            }
+        }
+    }
+
+    pub fn confirm_live(&self) -> Result<(), EditorError> {
+        if validate_pair_socket_identity(&self.path, self.uid)? != self.inode {
+            return Err(EditorError::LocalPairUnavailable);
+        }
+        Ok(())
+    }
+
+    pub fn close(self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn utf8_path(path: Option<PathBuf>) -> Option<String> {
+    path?.into_os_string().into_string().ok()
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        fs::metadata(path).is_ok_and(|f| f.is_file() && (f.permissions().mode() & 0o111) != 0)
+    }
+    #[cfg(not(unix))]
+    {
+        fs::metadata(path).is_ok_and(|f| f.is_file())
+    }
+}
+
+fn locate_program(names: &[&str], macos_bundle_path: &str) -> Option<PathBuf> {
+    if cfg!(target_os = "macos") && !macos_bundle_path.is_empty() {
+        let applications = [
+            Some(PathBuf::from("/Applications")),
+            home_dir().map(|p| p.join("Applications")),
+        ];
+        if let Some(path) = applications
+            .into_iter()
+            .flatten()
+            .map(|dir| dir.join(macos_bundle_path))
+            .find(|path| is_executable(path))
+        {
+            return Some(path);
+        }
+    }
+    let search_path = env::var_os("PATH").unwrap_or_default();
+    let user_bin = home_dir().map(|path| path.join(".local/bin"));
+    let directories = env::split_paths(&search_path)
+        .chain(user_bin)
+        .chain(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    for dir in directories {
+        if let Some(path) = names
+            .iter()
+            .map(|name| dir.join(name))
+            .find(|path| is_executable(path))
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn run_directory() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let home = home_dir()?;
+        if crate::credentials::STAGING_STORAGE {
+            Some(home.join("Library/Application Support/Bosun Staging/run"))
+        } else {
+            Some(home.join("Library/Application Support/Bosun/run"))
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        env::var_os("XDG_RUNTIME_DIR").map(|d| PathBuf::from(d).join("bosun"))
+    }
+}
+
+#[cfg(unix)]
+fn read_owner_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let uid = unsafe { libc::getuid() };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file()
+        || meta.uid() != uid
+        || meta.nlink() != 1
+        || meta.mode() & 0o022 != 0
+        || meta.len() > max_bytes
+    {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(max_bytes + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max_bytes).then_some(text)
+}
+
+#[cfg(not(unix))]
+fn read_owner_file(_path: &Path, _max_bytes: u64) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+pub fn resolve_local_relay_socket_path(explicit_path: Option<&Path>) -> Result<PathBuf, EditorError> {
+    match explicit_path {
+        Some(p) => {
+            if !p.is_absolute()
+                || p.components().any(|c| matches!(c, Component::ParentDir))
+                || p.file_name().and_then(|s| s.to_str()) != Some("local-relay.sock")
+            {
+                return Err(EditorError::LocalPairUnavailable);
+            }
+            Ok(p.to_path_buf())
+        }
+        None => Ok(run_directory()
+            .ok_or(EditorError::LocalPairUnavailable)?
+            .join("local-relay.sock")),
+    }
+}
+
+#[cfg(unix)]
+pub fn connect_verified_unix_stream(path: &Path) -> Result<(UnixStream, (u64, u64), u32), EditorError> {
+    let uid = unsafe { libc::getuid() };
+    let inode = validate_pair_socket_identity(path, uid)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
+        .map_err(|_| EditorError::LocalPairUnavailable)?;
+    let addr = SockAddr::unix(path).map_err(|_| EditorError::LocalPairUnavailable)?;
+    socket
+        .connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| EditorError::LocalPairUnavailable)?;
+    let stream = UnixStream::from(socket);
+    if !peer_uid_matches(&stream, uid) {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    if validate_pair_socket_identity(path, uid)? != inode {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    Ok((stream, inode, uid))
+}
+
+#[cfg(unix)]
+pub fn connect_verified_local_relay_stream(
+    explicit_path: Option<&Path>,
+) -> Result<(UnixStream, PathBuf, (u64, u64), u32), EditorError> {
+    let path = resolve_local_relay_socket_path(explicit_path)?;
+    let (stream, inode, uid) = connect_verified_unix_stream(&path)?;
+    Ok((stream, path, inode, uid))
+}
+
+#[cfg(unix)]
+pub fn verify_local_relay_inode(
+    path: &Path,
+    uid: u32,
+    expected_inode: (u64, u64),
+) -> Result<(), EditorError> {
+    if validate_pair_socket_identity(path, uid)? != expected_inode {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_pair_socket_identity(path: &Path, uid: u32) -> Result<(u64, u64), EditorError> {
+    if !path.is_absolute() || path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    let socket = fs::symlink_metadata(path).map_err(|_| EditorError::LocalPairUnavailable)?;
+    if !socket.file_type().is_socket()
+        || socket.uid() != uid
+        || socket.mode() & 0o7777 != 0o600
+    {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    Ok((socket.dev(), socket.ino()))
+}
+
+#[cfg(unix)]
+fn peer_uid_matches(stream: &UnixStream, expected_uid: u32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let (mut peer_uid, mut peer_gid) = (0, 0);
+        let status = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+        status == 0 && peer_uid == expected_uid
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket_option::<libc::ucred>(stream, libc::SOL_SOCKET, libc::SO_PEERCRED)
+            .is_some_and(|peer| peer.uid == expected_uid && peer.pid > 0)
+    }
+}
+
+#[cfg(unix)]
+fn peer_matches_pid(stream: &UnixStream, pid: libc::pid_t) -> bool {
+    let uid = unsafe { libc::getuid() };
+    #[cfg(target_os = "macos")]
+    {
+        let (mut peer_uid, mut peer_gid) = (0, 0);
+        let status = unsafe { libc::getpeereid(stream.as_raw_fd(), &mut peer_uid, &mut peer_gid) };
+        status == 0
+            && peer_uid == uid
+            && socket_option::<libc::pid_t>(stream, libc::SOL_LOCAL, libc::LOCAL_PEERPID)
+                == Some(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        socket_option::<libc::ucred>(stream, libc::SOL_SOCKET, libc::SO_PEERCRED)
+            .is_some_and(|peer| peer.pid == pid && peer.uid == uid)
+    }
+}
+
+#[cfg(unix)]
+fn socket_option<T>(stream: &UnixStream, level: libc::c_int, name: libc::c_int) -> Option<T> {
+    let mut value = MaybeUninit::<T>::uninit();
+    let mut len = size_of::<T>() as libc::socklen_t;
+    let status = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            level,
+            name,
+            value.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if status != 0 || len as usize != size_of::<T>() {
+        return None;
+    }
+    Some(unsafe { value.assume_init() })
+}
+
+#[cfg(unix)]
+fn connect_editor_socket(directory: &Path, pid: libc::pid_t) -> Option<UnixStream> {
+    let path = directory.join(format!("editor-{pid}.sock"));
+    let meta = fs::symlink_metadata(&path).ok()?;
+    let uid = unsafe { libc::getuid() };
+    if !meta.file_type().is_socket() || meta.uid() != uid {
+        return None;
+    }
+    let inode = (meta.dev(), meta.ino());
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None).ok()?;
+    socket
+        .connect_timeout(&SockAddr::unix(&path).ok()?, PROBE_TIMEOUT)
+        .ok()?;
+    let stream = UnixStream::from(socket);
+    let after = fs::symlink_metadata(&path).ok()?;
+    if peer_matches_pid(&stream, pid) && (after.dev(), after.ino()) == inode {
+        Some(stream)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn http_status(mut stream: UnixStream, request: &str, timeout: Duration) -> Option<u16> {
+    let deadline = Instant::now() + timeout;
+    stream.set_write_timeout(Some(timeout)).ok()?;
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut buffer = [0u8; 128];
+    let mut used = 0;
+    while used < buffer.len() {
+        stream
+            .set_read_timeout(Some(deadline.checked_duration_since(Instant::now())?))
+            .ok()?;
+        let read = stream.read(&mut buffer[used..]).ok()?;
+        if read == 0 {
+            return None;
+        }
+        used += read;
+        if let Some(end) = buffer[..used].iter().position(|byte| *byte == b'\n') {
+            let line = std::str::from_utf8(&buffer[..end]).ok()?;
+            let (version, status) = line.split_once(' ')?;
+            if !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+                return None;
+            }
+            return status.split_whitespace().next()?.parse().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+fn post_open(stream: UnixStream, body: &Value, timeout: Duration) -> Option<u16> {
+    let body = body.to_string();
+    http_status(
+        stream,
+        &format!(
+            "POST /open HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len(),
+        ),
+        timeout,
+    )
+}
+
+#[cfg(unix)]
+fn probe_local_daemon_in(directory: &Path) -> Option<LocalDaemonInfo> {
+    let pid_text = read_owner_file(&directory.join("bosund.pid"), 8192)?;
+    let record: Value = serde_json::from_str(&pid_text).ok()?;
+    let pid = libc::pid_t::try_from(record["pid"].as_u64()?).ok()?;
+    if pid <= 0 {
+        return None;
+    }
+    let stream = connect_editor_socket(directory, pid)?;
+    let machine_id = read_owner_file(&directory.join("editor-machine-id"), 128)?
+        .trim()
+        .to_owned();
+    if !bosun_crypto::is_device_id(&machine_id) {
+        return None;
+    }
+    let config: Option<Value> = read_owner_file(&directory.join("config.json"), 64 * 1024)
+        .and_then(|text| serde_json::from_str(&text).ok());
+    let legacy_machine_id = config
+        .as_ref()
+        .and_then(|value| value.pointer("/device/id"))
+        .and_then(Value::as_str)
+        .filter(|id| id.len() == 26 && id.bytes().all(|b| matches!(b, b'a'..=b'z' | b'2'..=b'7')))
+        .map(str::to_owned);
+
+    let mut query = format!("machineId={machine_id}");
+    if let Some(legacy) = &legacy_machine_id {
+        query.push_str(&format!("&legacyMachineId={legacy}"));
+    }
+    let status = http_status(
+        stream,
+        &format!(
+            "GET /identity?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+        ),
+        PROBE_TIMEOUT,
+    )?;
+    if status != 204 {
+        return None;
+    }
+    Some(LocalDaemonInfo {
+        state_dir: directory.to_path_buf(),
+        machine_id,
+        legacy_machine_id,
+        pid,
+    })
+}
+
+/// Captures OS-level directory identity (`device`, `inode`, `birthtime_ns`) for project registration.
+#[cfg(unix)]
+pub fn inspect_project_directory(path: &Path) -> Result<PickedProjectDirectory, EditorError> {
+    let text = path
+        .to_str()
+        .filter(|t| t.len() <= 4096 && !t.contains('\0'))
+        .filter(|_| path.is_absolute())
+        .ok_or(EditorError::PathUnavailable)?;
+    let file = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|_| EditorError::PathUnavailable)?;
+    let metadata = file.metadata().map_err(|_| EditorError::PathUnavailable)?;
+    if !metadata.is_dir() {
+        return Err(EditorError::PathUnavailable);
+    }
+    let birthtime = metadata
+        .created()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Ok(PickedProjectDirectory {
+        path: text.to_owned(),
+        device: metadata.dev().to_string(),
+        inode: metadata.ino().to_string(),
+        birthtime_ns: birthtime.to_string(),
+    })
+}

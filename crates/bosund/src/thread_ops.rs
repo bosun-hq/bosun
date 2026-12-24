@@ -817,7 +817,13 @@ impl ParsedThreadCreate {
         let runtime = read_v1_runtime(map, "runtime")?;
 
         let mode = match map.get("mode").filter(|v| !v.is_null()) {
-            None => PermissionMode::ApprovalRequired,
+            None => {
+                if profile_for_runtime(runtime).is_some() {
+                    PermissionMode::ApprovalRequired
+                } else {
+                    PermissionMode::AutoEdit
+                }
+            }
             Some(Value::String(s)) => parse_permission_mode_command(s)
                 .ok_or_else(|| ThreadOpError::invalid("mode must be a valid permission mode"))?,
             Some(_) => return Err(ThreadOpError::invalid("mode must be a string")),

@@ -6,7 +6,7 @@ import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportVerifiedAttachment, type AttachmentExporter } from "../../apps/client/src/data/export-attachment";
-import { BlobService } from "../../apps/account/src/blobs";
+import { BlobService } from "../../apps/api/src/blobs";
 
 test("exports only verified binary bytes from committed storage with the source offline", async () => {
   const directory = await mkdtemp(join(tmpdir(), "bosun-attachment-export-"));

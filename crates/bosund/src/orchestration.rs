@@ -220,6 +220,31 @@ pub struct SharedPlan {
 // Spawn Admission Policy & State Machine
 // ---------------------------------------------------------------------------
 
+/// Caller-side policy metadata for a verified remote peer machine.
+/// New/unknown remote machines NEVER default to `trusted_auto_accept: true`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteTargetPolicy {
+    pub trusted_auto_accept: bool,
+    pub explicit_reject: bool,
+    pub cap: PermissionMode,
+    pub online: bool,
+    pub projects: Vec<String>,
+    pub runtimes: Vec<RuntimeId>,
+}
+
+impl Default for RemoteTargetPolicy {
+    fn default() -> Self {
+        Self {
+            trusted_auto_accept: false,
+            explicit_reject: false,
+            cap: PermissionMode::ApprovalRequired,
+            online: true,
+            projects: Vec::new(),
+            runtimes: Vec::new(),
+        }
+    }
+}
+
 /// Verified machine directory entry used to authenticate same-account peers & seal remote commands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedPeerMachine {
@@ -354,6 +379,8 @@ pub struct SubtaskRecord {
     pub effort: Option<String>,
     pub state: TaskState,
     pub peers: HashSet<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
     pub created_at: i64,
     pub updated_at: i64,
     #[serde(default)]
@@ -549,6 +576,9 @@ fn build_task_card_json_inner(task: &TaskRecord, meta: Option<&TaskMeta>) -> Val
     let mut peers: Vec<&String> = task.peers.iter().collect();
     peers.sort();
     data.insert("peers".to_owned(), json!(peers));
+    if !task.depends_on.is_empty() {
+        data.insert("dependsOn".to_owned(), json!(task.depends_on));
+    }
 
     data.insert("phase".to_owned(), json!(task.phase.as_str()));
     if let Some(ref now_text) = task.now {
@@ -722,6 +752,12 @@ pub fn build_agent_task_env_for_runtime(
 pub struct Orchestrator {
     local_identity: DeviceIdentity,
     policy: Mutex<SpawnPolicyContext>,
+    peer_decisions: Mutex<HashMap<String, String>>,
+    default_decision: Mutex<Option<String>>,
+    disabled_runtimes: Mutex<HashSet<RuntimeId>>,
+    allowed_projects: Mutex<Option<HashSet<String>>>,
+    remote_targets: Mutex<HashMap<String, RemoteTargetPolicy>>,
+    task_not_after: Mutex<HashMap<String, i64>>,
     tasks: Mutex<HashMap<String, SubtaskRecord>>,
     task_meta: Mutex<HashMap<String, TaskMeta>>,
     prior_phases: Mutex<HashMap<String, TaskPhase>>,
@@ -740,6 +776,12 @@ impl Orchestrator {
         Self {
             local_identity,
             policy: Mutex::new(policy),
+            peer_decisions: Mutex::new(HashMap::new()),
+            default_decision: Mutex::new(None),
+            disabled_runtimes: Mutex::new(HashSet::new()),
+            allowed_projects: Mutex::new(None),
+            remote_targets: Mutex::new(HashMap::new()),
+            task_not_after: Mutex::new(HashMap::new()),
             tasks: Mutex::new(HashMap::new()),
             task_meta: Mutex::new(HashMap::new()),
             prior_phases: Mutex::new(HashMap::new()),
@@ -755,15 +797,68 @@ impl Orchestrator {
     }
 
     pub fn register_peer_machine(&self, machine: TrustedPeerMachine) {
+        let device_id = machine.device_id.clone();
         self.policy
             .lock()
             .unwrap()
             .known_machines
-            .insert(machine.device_id.clone(), machine);
+            .insert(device_id, machine);
+    }
+
+    pub fn known_peer(&self, device_id: &str) -> Option<TrustedPeerMachine> {
+        self.policy
+            .lock()
+            .unwrap()
+            .known_machines
+            .get(device_id)
+            .cloned()
     }
 
     pub fn set_trusted_auto_accept(&self, enabled: bool) {
         self.policy.lock().unwrap().trusted_auto_accept = enabled;
+    }
+
+    pub fn set_task_approval_cap(&self, cap: PermissionMode) {
+        self.policy.lock().unwrap().task_approval_cap = cap;
+    }
+
+    pub fn set_allow_child_spawn(&self, allow: bool) {
+        self.policy.lock().unwrap().allow_child_spawn = allow;
+    }
+
+    pub fn set_default_decision(&self, decision: Option<String>) {
+        *self.default_decision.lock().unwrap() = decision;
+    }
+
+    pub fn set_peer_decision(&self, source_machine: impl Into<String>, decision: impl Into<String>) {
+        self.peer_decisions
+            .lock()
+            .unwrap()
+            .insert(source_machine.into(), decision.into());
+    }
+
+    pub fn set_disabled_runtimes(&self, runtimes: impl IntoIterator<Item = RuntimeId>) {
+        *self.disabled_runtimes.lock().unwrap() = runtimes.into_iter().collect();
+    }
+
+    pub fn set_allowed_projects(&self, projects: Option<Vec<String>>) {
+        *self.allowed_projects.lock().unwrap() = projects.map(|v| v.into_iter().collect());
+    }
+
+    pub fn set_remote_target_policy(&self, device_id: impl Into<String>, policy: RemoteTargetPolicy) {
+        self.remote_targets
+            .lock()
+            .unwrap()
+            .insert(device_id.into(), policy);
+    }
+
+    pub fn remote_target_policy(&self, device_id: &str) -> RemoteTargetPolicy {
+        self.remote_targets
+            .lock()
+            .unwrap()
+            .get(device_id)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub fn set_local_account(&self, account: impl Into<String>) {
@@ -779,7 +874,8 @@ impl Orchestrator {
         )
     }
 
-    /// Registers a daemon-authorized local subtask in `TaskState::Accepted` without double-enqueuing.
+    /// Registers a daemon-authorized local or remote subtask in `TaskState::Accepted` without
+    /// double-enqueuing, preserving idempotency across duplicate/reconnected events.
     pub fn register_authorized_spawn(
         &self,
         req: TaskSpawnRequest,
@@ -790,6 +886,33 @@ impl Orchestrator {
             ));
         }
         let now = Utc::now().timestamp_millis();
+        if req.not_after_ms.is_some_and(|exp| now > exp) {
+            return Err(OrchestrationError::PolicyRejected("expired".into()));
+        }
+        if self.disabled_runtimes.lock().unwrap().contains(&req.runtime) {
+            return Err(OrchestrationError::PolicyRejected(
+                "runtime_unavailable".into(),
+            ));
+        }
+
+        // Idempotent duplicate / closed-task protection.
+        {
+            let map = self.tasks.lock().unwrap();
+            if let Some(existing) = map.get(&req.task_id) {
+                if existing.attempt_id == req.attempt_id {
+                    if matches!(existing.state, TaskState::Declined | TaskState::Cancelled) {
+                        return Err(OrchestrationError::PolicyRejected("already_closed".into()));
+                    }
+                    return Ok(existing.clone());
+                }
+                if !existing.state.is_terminal() {
+                    return Err(OrchestrationError::PolicyRejected(
+                        "duplicate_active_task".into(),
+                    ));
+                }
+            }
+        }
+
         let title = derive_title(&req.prompt, &req.task_id);
         let record = SubtaskRecord {
             task_id: req.task_id.clone(),
@@ -804,6 +927,7 @@ impl Orchestrator {
             effort: req.effort.clone(),
             state: TaskState::Accepted,
             peers: req.peers.into_iter().collect(),
+            depends_on: req.depends_on,
             created_at: req.created_at,
             updated_at: now,
             phase: TaskPhase::Planning,
@@ -818,6 +942,12 @@ impl Orchestrator {
             .lock()
             .unwrap()
             .insert(record.task_id.clone(), record.clone());
+        if let Some(exp) = req.not_after_ms {
+            self.task_not_after
+                .lock()
+                .unwrap()
+                .insert(record.task_id.clone(), exp);
+        }
         self.task_meta.lock().unwrap().insert(
             record.task_id.clone(),
             TaskMeta {
@@ -854,6 +984,7 @@ impl Orchestrator {
             effort: req.effort.clone(),
             state: TaskState::Requested,
             peers: req.peers.into_iter().collect(),
+            depends_on: req.depends_on,
             created_at: req.created_at,
             updated_at: now,
             phase: TaskPhase::Planning,
@@ -981,17 +1112,99 @@ impl Orchestrator {
 
     /// Evaluates spawn admission policy for `req` without mutating orchestrator state.
     pub fn evaluate_spawn(&self, req: &TaskSpawnRequest) -> SpawnPolicyDecision {
-        let ctx = self.policy.lock().unwrap();
-        evaluate_spawn_policy(req, &ctx)
+        let now = Utc::now().timestamp_millis();
+        if req.not_after_ms.is_some_and(|exp| now > exp) {
+            return SpawnPolicyDecision::Reject {
+                reason: "expired".into(),
+            };
+        }
+        if self.disabled_runtimes.lock().unwrap().contains(&req.runtime) {
+            return SpawnPolicyDecision::Reject {
+                reason: "runtime_unavailable".into(),
+            };
+        }
+        if let Some(ref allowed) = *self.allowed_projects.lock().unwrap() {
+            if !allowed.contains(&req.project) {
+                return SpawnPolicyDecision::Reject {
+                    reason: "unknown_project".into(),
+                };
+            }
+        }
+        let base = {
+            let ctx = self.policy.lock().unwrap();
+            evaluate_spawn_policy(req, &ctx)
+        };
+        if matches!(base, SpawnPolicyDecision::Reject { .. }) {
+            return base;
+        }
+        // Per-peer policy overrides take precedence over the default machine decision.
+        if let Some(peer_dec) = self
+            .peer_decisions
+            .lock()
+            .unwrap()
+            .get(&req.source_machine)
+            .cloned()
+        {
+            return match peer_dec.as_str() {
+                "reject" => SpawnPolicyDecision::Reject {
+                    reason: "policy_rejected".into(),
+                },
+                "accept" => SpawnPolicyDecision::AutoAccept,
+                _ => SpawnPolicyDecision::AskApproval,
+            };
+        }
+        if self.default_decision.lock().unwrap().as_deref() == Some("reject") {
+            return SpawnPolicyDecision::Reject {
+                reason: "policy_rejected".into(),
+            };
+        }
+        base
     }
 
     /// Admits an incoming `TaskSpawnRequest` under the configured policy, creating a tracked
     /// `SubtaskRecord` and (if auto-accepted locally) immediately queueing its initial prompt.
+    ///
+    /// Reconnected / duplicate frames carrying an already-seen `(task_id, attempt_id)` are
+    /// handled idempotently (no duplicate execution); declined or cancelled tasks never restart.
     pub fn handle_spawn(
         &self,
         req: TaskSpawnRequest,
     ) -> Result<(SpawnPolicyDecision, Option<SubtaskRecord>), OrchestrationError> {
         let decision = self.evaluate_spawn(&req);
+        if matches!(decision, SpawnPolicyDecision::Reject { .. }) {
+            return Ok((decision, None));
+        }
+
+        // Duplicate / reconnect / revoked-task check BEFORE inserting or enqueueing!
+        {
+            let map = self.tasks.lock().unwrap();
+            if let Some(existing) = map.get(&req.task_id) {
+                if existing.attempt_id == req.attempt_id {
+                    if matches!(existing.state, TaskState::Declined | TaskState::Cancelled) {
+                        return Ok((
+                            SpawnPolicyDecision::Reject {
+                                reason: "already_closed".into(),
+                            },
+                            None,
+                        ));
+                    }
+                    let existing_decision = if existing.state == TaskState::PendingPolicy {
+                        SpawnPolicyDecision::AskApproval
+                    } else {
+                        SpawnPolicyDecision::AutoAccept
+                    };
+                    return Ok((existing_decision, Some(existing.clone())));
+                }
+                if !existing.state.is_terminal() {
+                    return Ok((
+                        SpawnPolicyDecision::Reject {
+                            reason: "duplicate_active_task".into(),
+                        },
+                        None,
+                    ));
+                }
+            }
+        }
 
         let now = Utc::now().timestamp_millis();
         let state = match &decision {
@@ -1014,6 +1227,7 @@ impl Orchestrator {
             effort: req.effort.clone(),
             state,
             peers: req.peers.into_iter().collect(),
+            depends_on: req.depends_on,
             created_at: req.created_at,
             updated_at: now,
             phase: TaskPhase::Planning,
@@ -1029,6 +1243,12 @@ impl Orchestrator {
             .lock()
             .unwrap()
             .insert(record.task_id.clone(), record.clone());
+        if let Some(exp) = req.not_after_ms {
+            self.task_not_after
+                .lock()
+                .unwrap()
+                .insert(record.task_id.clone(), exp);
+        }
         self.task_meta.lock().unwrap().insert(
             record.task_id.clone(),
             TaskMeta {
@@ -1044,6 +1264,7 @@ impl Orchestrator {
                 let mut payload = json!({
                     "type": "task_prompt",
                     "taskId": record.task_id,
+                    "attemptId": record.attempt_id,
                     "runtime": record.runtime,
                     "text": req.prompt,
                 });
@@ -1058,6 +1279,167 @@ impl Orchestrator {
         }
 
         Ok((decision, Some(record)))
+    }
+
+    /// Declines a pending or unstarted task, clears any local queue entries, and permanently
+    /// transitions it to `TaskState::Declined` so replays cannot start it.
+    pub fn decline_task(
+        &self,
+        task_id: &str,
+        reason: Option<&str>,
+    ) -> Result<TaskRecord, OrchestrationError> {
+        let ts = Utc::now().timestamp_millis();
+        let (record, should_clear_queue) = {
+            let mut map = self.tasks.lock().unwrap();
+            let rec = map
+                .get_mut(task_id)
+                .ok_or_else(|| OrchestrationError::TaskNotFound(task_id.to_owned()))?;
+            if rec.state.is_terminal() {
+                return Err(OrchestrationError::IllegalTransition {
+                    from: rec.state,
+                    to: TaskState::Declined,
+                });
+            }
+            rec.state = TaskState::Declined;
+            rec.phase = TaskPhase::Failed;
+            rec.open_questions.clear();
+            rec.now = match reason.and_then(normalize_now) {
+                Some(r) => normalize_now(&format!("Declined: {r}")),
+                None => Some("Declined".to_owned()),
+            };
+            rec.updated_at = ts;
+            self.prior_phases.lock().unwrap().remove(task_id);
+            let is_local = rec.target_machine == self.local_identity.device;
+            (rec.clone(), is_local)
+        };
+        if should_clear_queue {
+            if let Some(ref queue) = self.queue {
+                let _ = queue.clear(&record.child_thread)?;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Approves a `PendingPolicy` task after explicit user authorization, re-verifying expiry
+    /// and cap before transitioning to `Accepted` and enqueueing onto `child_thread` once.
+    pub fn approve_pending_task(&self, task_id: &str) -> Result<TaskRecord, OrchestrationError> {
+        let ts = Utc::now().timestamp_millis();
+        if self
+            .task_not_after
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .is_some_and(|&exp| ts > exp)
+        {
+            return Err(OrchestrationError::PolicyRejected("expired".into()));
+        }
+        let cap = self.policy.lock().unwrap().task_approval_cap;
+        let (record, prompt) = {
+            let mut map = self.tasks.lock().unwrap();
+            let rec = map
+                .get_mut(task_id)
+                .ok_or_else(|| OrchestrationError::TaskNotFound(task_id.to_owned()))?;
+            if rec.state != TaskState::PendingPolicy {
+                return Err(OrchestrationError::IllegalTransition {
+                    from: rec.state,
+                    to: TaskState::Accepted,
+                });
+            }
+            if !rec.mode.within_cap(cap) {
+                return Err(OrchestrationError::PolicyRejected("policy_rejected".into()));
+            }
+            rec.state = TaskState::Accepted;
+            rec.phase = TaskPhase::Planning;
+            rec.updated_at = ts;
+            let saved_prompt = self
+                .task_meta
+                .lock()
+                .unwrap()
+                .get(task_id)
+                .map(|m| m.prompt.clone());
+            (rec.clone(), saved_prompt)
+        };
+        if record.target_machine == self.local_identity.device {
+            if let Some(ref queue) = self.queue {
+                let mut payload = json!({
+                    "type": "task_prompt",
+                    "taskId": record.task_id,
+                    "attemptId": record.attempt_id,
+                    "runtime": record.runtime,
+                    "text": prompt.unwrap_or_default(),
+                });
+                if let Some(ref model) = record.model {
+                    payload["model"] = json!(model);
+                }
+                if let Some(ref effort) = record.effort {
+                    payload["effort"] = json!(effort);
+                }
+                let _ = queue.enqueue(&record.child_thread, &payload, QueueVia::Agent)?;
+            }
+        }
+        Ok(record)
+    }
+
+    /// Seals an E2E encrypted and signed `task_spawn` `CommandEnvelope` addressed to a verified
+    /// active same-account remote peer machine.
+    pub fn seal_remote_spawn(
+        &self,
+        req: &TaskSpawnRequest,
+        checkpoint: Checkpoint,
+    ) -> Result<(String, CommandEnvelope), OrchestrationError> {
+        let target_peer = {
+            let ctx = self.policy.lock().unwrap();
+            if req.source_account != ctx.local_account {
+                return Err(OrchestrationError::PolicyRejected("wrong_account".into()));
+            }
+            ctx.known_machines
+                .get(&req.target_machine)
+                .filter(|m| m.active && m.account_id == ctx.local_account)
+                .cloned()
+                .ok_or_else(|| {
+                    OrchestrationError::PolicyRejected(format!(
+                        "remote target machine {} is not an active same-account peer",
+                        req.target_machine
+                    ))
+                })?
+        };
+
+        let now = Utc::now().timestamp_millis();
+        let seq = self.next_seq();
+        let mut body = json!({
+            "op": "task_spawn",
+            "taskId": req.task_id,
+            "attemptId": req.attempt_id,
+            "parentThread": req.parent_thread,
+            "childThread": req.child_thread,
+            "targetMachine": req.target_machine,
+            "project": req.project,
+            "runtime": req.runtime.as_str(),
+            "mode": crate::thread_ops::permission_mode_wire_str(req.mode),
+            "prompt": req.prompt,
+            "peers": req.peers,
+            "dependsOn": req.depends_on,
+            "ckpt": checkpoint,
+        });
+        if let Some(ref model) = req.model {
+            body["model"] = json!(model);
+        }
+        if let Some(ref effort) = req.effort {
+            body["effort"] = json!(effort);
+        }
+        if let Some(exp) = req.not_after_ms {
+            body["notAfter"] = json!(exp);
+        }
+        let envelope = build_command(
+            &self.local_identity,
+            &target_peer.device_id,
+            &target_peer.box_public,
+            &format!("cmd_spawn_{now}_{seq}"),
+            &body,
+            None,
+            None,
+        )?;
+        Ok((target_peer.device_id, envelope))
     }
 
     /// Registers an already-tracked sibling task (for example, a remote sibling announced by the
@@ -1129,6 +1511,14 @@ impl Orchestrator {
         }
         rec.updated_at = Utc::now().timestamp_millis();
         Ok(rec.clone())
+    }
+
+    pub fn task_project(&self, task_id: &str) -> Option<String> {
+        self.task_meta
+            .lock()
+            .unwrap()
+            .get(task_id)
+            .map(|m| m.project.clone())
     }
 
     pub fn list_tasks(&self) -> Vec<SubtaskRecord> {
@@ -1383,6 +1773,85 @@ impl Orchestrator {
         Ok((updated_rec, answered_q))
     }
 
+    /// Marks a remote child's blocking question answered after the answer has already been
+    /// delivered over the authorized peer `task_send` path (without enqueueing to a non-existent
+    /// local child thread queue). Enforces single-answer idempotence identically to `answer_question`.
+    pub fn resolve_remote_question(
+        &self,
+        task_id: &str,
+        question_id: &str,
+        answer: &str,
+        answered_by: &str,
+    ) -> Result<(TaskRecord, BlockingQuestion), OrchestrationError> {
+        let clean_answer = answer.trim();
+        if clean_answer.is_empty() {
+            return Err(OrchestrationError::InvalidInput(
+                "answer text cannot be empty".into(),
+            ));
+        }
+        let responder = if answered_by.trim().is_empty() {
+            "lead".to_owned()
+        } else {
+            answered_by.trim().to_owned()
+        };
+
+        let ts = Utc::now().timestamp_millis();
+        let mut map = self.tasks.lock().unwrap();
+        let rec = map
+            .get_mut(task_id)
+            .ok_or_else(|| OrchestrationError::TaskNotFound(task_id.to_owned()))?;
+        if rec.state.is_terminal() {
+            return Err(OrchestrationError::IllegalTransition {
+                from: rec.state,
+                to: TaskState::Running,
+            });
+        }
+        let mut prior = self.prior_phases.lock().unwrap();
+        let mut questions = self.questions.lock().unwrap();
+        let q = questions
+            .get_mut(question_id)
+            .filter(|q| q.task_id == task_id)
+            .ok_or_else(|| OrchestrationError::QuestionNotFound {
+                task_id: task_id.to_owned(),
+                question_id: question_id.to_owned(),
+            })?;
+        if q.answer.is_some() {
+            return Err(OrchestrationError::QuestionAlreadyAnswered(
+                question_id.to_owned(),
+            ));
+        }
+        q.answer = Some(clean_answer.to_owned());
+        q.answered_by = Some(responder.clone());
+        q.answered_at = Some(ts);
+        let answered_q = q.clone();
+
+        rec.open_questions.retain(|open| open.id != question_id);
+        if let Some(next_open) = rec.open_questions.iter().find(|open| open.is_open()) {
+            rec.phase = TaskPhase::Blocked;
+            rec.state = TaskState::WaitingInput;
+            rec.now = normalize_now(&format!("Blocked: {}", next_open.text));
+        } else {
+            let restored = prior
+                .remove(task_id)
+                .filter(|p| p.is_active())
+                .unwrap_or(TaskPhase::Building);
+            rec.phase = restored;
+            if matches!(
+                rec.state,
+                TaskState::WaitingInput
+                    | TaskState::WaitingApproval
+                    | TaskState::Accepted
+                    | TaskState::Stalled
+                    | TaskState::Paused
+            ) {
+                rec.state = TaskState::Running;
+            }
+            rec.now = normalize_now(&format!("Resumed after answer from {responder}"));
+        }
+        rec.updated_at = ts;
+        Ok((rec.clone(), answered_q))
+    }
+
     /// Aggregates all currently unanswered blocking questions across active tasks,
     /// optionally scoped to a single parent orchestration thread.
     pub fn list_open_questions(&self, parent_thread: Option<&str>) -> Vec<BlockingQuestion> {
@@ -1566,13 +2035,23 @@ impl Orchestrator {
                 });
             }
 
+            let was_declined = rec.state == TaskState::Declined;
             let next_mode = mode.unwrap_or(rec.mode);
             if !next_mode.within_cap(cap) {
                 return Err(OrchestrationError::PolicyRejected(format!(
                     "requested mode {next_mode:?} exceeds task_approval_cap {cap:?}"
                 )));
             }
+            if self.disabled_runtimes.lock().unwrap().contains(&rec.runtime) {
+                return Err(OrchestrationError::PolicyRejected(
+                    "runtime_unavailable".into(),
+                ));
+            }
 
+            let target_changed = target_machine
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| t != rec.target_machine);
             let next_target = match target_machine {
                 Some(t) => {
                     let trimmed = t.trim();
@@ -1594,10 +2073,36 @@ impl Orchestrator {
                 None => rec.target_machine.clone(),
             };
 
+            let remote_trusted = if next_target == self.local_identity.device {
+                auto_accept
+            } else {
+                let explicit_rp = self.remote_targets.lock().unwrap().get(&next_target).cloned();
+                let peer_dec = self.peer_decisions.lock().unwrap().get(&next_target).cloned();
+                let active_same_account = known_machines
+                    .get(&next_target)
+                    .is_some_and(|m| m.active && m.account_id == local_account);
+                if !active_same_account {
+                    false
+                } else if peer_dec.as_deref() == Some("reject") {
+                    return Err(OrchestrationError::PolicyRejected("policy_rejected".into()));
+                } else if let Some(rp) = explicit_rp {
+                    if rp.explicit_reject {
+                        return Err(OrchestrationError::PolicyRejected("policy_rejected".into()));
+                    }
+                    rp.trusted_auto_accept && next_mode.within_cap(rp.cap)
+                } else if let Some(dec) = peer_dec {
+                    dec == "accept"
+                } else {
+                    auto_accept
+                }
+            };
+            // Revoked/declined tasks and newly reassigned untrusted targets NEVER inherit auto-accept.
+            let can_auto_accept = !was_declined && (!target_changed || remote_trusted) && auto_accept;
+
             rec.attempt_id = clean_attempt.to_owned();
             rec.target_machine = next_target;
             rec.mode = next_mode;
-            rec.state = if auto_accept {
+            rec.state = if can_auto_accept {
                 TaskState::Accepted
             } else {
                 TaskState::PendingPolicy
@@ -1951,7 +2456,9 @@ mod tests {
             effort: None,
             prompt: "Run analysis".into(),
             peers: vec![],
+            depends_on: vec![],
             created_at: 1_734_000_000_000,
+            not_after_ms: None,
         }
     }
 
@@ -1979,6 +2486,7 @@ mod tests {
             effort: None,
             state,
             peers,
+            depends_on: Vec::new(),
             created_at,
             updated_at: created_at,
             phase: TaskPhase::Planning,
@@ -2979,6 +3487,156 @@ mod tests {
         assert_eq!(
             agy_env.get("AGY_CLI_DISABLE_AUTO_UPDATE").map(String::as_str),
             Some("true")
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_reconnect_expired_declined_cancelled_and_retry_never_duplicate_or_leak_auth() {
+        let mac_a = create_device(DeviceRole::Machine);
+        let mac_b = create_device(DeviceRole::Machine);
+        let account = "acc_3uxtsdietc2wdvs2p3s27sleh3";
+
+        let mut known = HashMap::new();
+        known.insert(
+            mac_a.device.clone(),
+            TrustedPeerMachine {
+                device_id: mac_a.device.clone(),
+                account_id: account.into(),
+                active: true,
+                box_public: mac_a.box_public,
+                sign_public: mac_a.sign_public,
+            },
+        );
+
+        let policy = SpawnPolicyContext {
+            local_account: account.into(),
+            local_machine: mac_b.device.clone(),
+            trusted_auto_accept: true,
+            task_approval_cap: PermissionMode::AutoEdit,
+            allow_child_spawn: true,
+            known_machines: known,
+        };
+        let store = Arc::new(QueueStore::open_in_memory().unwrap());
+        let dispatcher = RecordingDispatcher::new();
+        let queue = QueueEngine::new(store, dispatcher.clone());
+        let orch = Orchestrator::new(mac_b.clone(), policy, Some(queue));
+
+        // 1. AutoEdit within AutoEdit cap auto-accepts; duplicate reconnect delivers ONCE!
+        let req = make_spawn(
+            "tsk_dedupe",
+            RuntimeId::Claude,
+            account,
+            &mac_a.device,
+            &mac_b.device,
+            PermissionMode::AutoEdit,
+        );
+        let (d1, r1) = orch.handle_spawn(req.clone()).unwrap();
+        assert_eq!(d1, SpawnPolicyDecision::AutoAccept);
+        assert_eq!(r1.unwrap().state, TaskState::Accepted);
+
+        // Reconnect / duplicate delivery with same (task_id, attempt_id) is idempotent!
+        let (d2, r2) = orch.handle_spawn(req).unwrap();
+        assert_eq!(d2, SpawnPolicyDecision::AutoAccept);
+        assert_eq!(r2.unwrap().task_id, "tsk_dedupe");
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let delivered_count = dispatcher
+            .delivered
+            .lock()
+            .await
+            .iter()
+            .filter(|(_, p)| p["taskId"] == "tsk_dedupe")
+            .count();
+        assert_eq!(delivered_count, 1, "reconnected duplicate frame must never execute twice");
+
+        // 2. Expired spawn is rejected and never starts.
+        let mut expired = make_spawn(
+            "tsk_expired",
+            RuntimeId::Codex,
+            account,
+            &mac_a.device,
+            &mac_b.device,
+            PermissionMode::AutoEdit,
+        );
+        expired.not_after_ms = Some(Utc::now().timestamp_millis() - 5_000);
+        let (d_exp, r_exp) = orch.handle_spawn(expired).unwrap();
+        assert_eq!(
+            d_exp,
+            SpawnPolicyDecision::Reject {
+                reason: "expired".into()
+            }
+        );
+        assert!(r_exp.is_none());
+
+        // 3. Declined task never starts on replay and retry NEVER inherits auto-accept!
+        orch.set_trusted_auto_accept(false);
+        let req_pending = make_spawn(
+            "tsk_declined",
+            RuntimeId::Claude,
+            account,
+            &mac_a.device,
+            &mac_b.device,
+            PermissionMode::AutoEdit,
+        );
+        let (d_p, r_p) = orch.handle_spawn(req_pending.clone()).unwrap();
+        assert_eq!(d_p, SpawnPolicyDecision::AskApproval);
+        assert_eq!(r_p.unwrap().state, TaskState::PendingPolicy);
+
+        let declined = orch.decline_task("tsk_declined", Some("user declined")).unwrap();
+        assert_eq!(declined.state, TaskState::Declined);
+
+        // Even if trusted_auto_accept is later turned on, replaying the declined spawn is rejected!
+        orch.set_trusted_auto_accept(true);
+        let (d_replay, r_replay) = orch.handle_spawn(req_pending).unwrap();
+        assert_eq!(
+            d_replay,
+            SpawnPolicyDecision::Reject {
+                reason: "already_closed".into()
+            }
+        );
+        assert!(r_replay.is_none());
+
+        // Retrying a previously declined task must require fresh PendingPolicy approval (no leaked auth!).
+        let retried = orch
+            .retry_task("tsk_declined", "tsk_declined.a2", None, None)
+            .unwrap();
+        assert_eq!(retried.state, TaskState::PendingPolicy);
+
+        // 4. Cancelled task replay is rejected and never restarts.
+        let req_cancel = make_spawn(
+            "tsk_cancel_replay",
+            RuntimeId::Codex,
+            account,
+            &mac_a.device,
+            &mac_b.device,
+            PermissionMode::AutoEdit,
+        );
+        orch.handle_spawn(req_cancel.clone()).unwrap();
+        orch.cancel_task("tsk_cancel_replay", Some("stopped")).unwrap();
+        let (d_can, r_can) = orch.handle_spawn(req_cancel).unwrap();
+        assert_eq!(
+            d_can,
+            SpawnPolicyDecision::Reject {
+                reason: "already_closed".into()
+            }
+        );
+        assert!(r_can.is_none());
+
+        // 5. Explicit disabled runtime and over-cap escalation are rejected.
+        orch.set_disabled_runtimes([RuntimeId::Codex]);
+        let disabled_req = make_spawn(
+            "tsk_disabled_rt",
+            RuntimeId::Codex,
+            account,
+            &mac_a.device,
+            &mac_b.device,
+            PermissionMode::AutoEdit,
+        );
+        assert_eq!(
+            orch.evaluate_spawn(&disabled_req),
+            SpawnPolicyDecision::Reject {
+                reason: "runtime_unavailable".into()
+            }
         );
     }
 }

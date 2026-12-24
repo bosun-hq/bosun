@@ -1,0 +1,2087 @@
+import {
+  LIMIT_WINDOWS,
+  readUsageSummary,
+  type RuntimeLimitSummary,
+  type RuntimeQuotaGroup,
+  type RuntimeQuotaWindow,
+  type RuntimeSummary,
+} from "@bosun/identity";
+import { ProtocolError } from "@bosun/protocol";
+import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
+import { formatClock } from "./models/format.ts";
+import {
+  collectAuthoritativeFileDiffs,
+  formatApprovalCommand,
+  normalizeDiffPath,
+  parseRecordFileChanges,
+  parseSingleFileChange,
+} from "./models/diff-parser.ts";
+import type { FetchLike } from "./web-account.ts";
+import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import type {
+  ApprovalDecision,
+  ApprovalItem,
+  ApprovalReceipt,
+  AttentionItem,
+  BosunDataSource,
+  ConnectionState,
+  CreateThreadInput,
+  DataEvent,
+  DeviceRosterItem,
+  Machine,
+  MachineId,
+  ModelChoice,
+  PendingAttachment,
+  PendingDeviceJoin,
+  PermissionMode,
+  PlanReviewItem,
+  QuestionAnswer,
+  QuestionItem,
+  QuotaLimitItem,
+  RuntimeId,
+  RuntimeLabel,
+  SecretDelivery,
+  SecretItem,
+  SubtaskItem,
+  SubtaskPhase,
+  SubtaskState,
+  ThreadBadge,
+  ThreadId,
+  ThreadSnapshot,
+  ThreadSummary,
+  TimelineItem,
+  UnifiedFileDiff,
+  UsageBucket,
+  UsageModelRow,
+  UsageRange,
+  UsageSnapshot,
+  WaitingKind,
+  WorkspaceMode,
+} from "./types.ts";
+
+export interface DesktopBridgeConfig {
+  readonly baseUrl: string;
+  readonly token: string;
+  readonly client: "bosun-desktop";
+  readonly artifactExternalBrowser?: boolean;
+}
+
+declare global {
+  interface Window {
+    __BOSUN_DESKTOP_BRIDGE__?: DesktopBridgeConfig;
+  }
+}
+
+/**
+ * Returns the loopback bridge configuration injected ONLY by `bosun-desktop`'s local host.
+ * Always returns `null` when `apps/web` runs as a standalone Mobile Web PWA or on external origins.
+ */
+export function getDesktopBridgeConfig(): DesktopBridgeConfig | null {
+  if (typeof window === "undefined") return null;
+  const raw = window.__BOSUN_DESKTOP_BRIDGE__;
+  if (
+    !raw ||
+    typeof raw !== "object" ||
+    raw.client !== "bosun-desktop" ||
+    typeof raw.baseUrl !== "string" ||
+    typeof raw.token !== "string" ||
+    !raw.token.trim()
+  ) {
+    return null;
+  }
+  if (!/^http:\/\/127\.0\.0\.1:\d+$/.test(raw.baseUrl)) {
+    return null;
+  }
+  return raw;
+}
+
+/**
+ * Verifies a candidate desktop bridge against the local `bosun-desktop` loopback host
+ * (`/api/desktop/state` with `X-Bosun-Desktop-Token`) before admitting native local mode.
+ */
+export async function validateDesktopBridgeConfig(
+  config: DesktopBridgeConfig,
+  options?: { fetchImpl?: FetchLike; signal?: AbortSignal },
+): Promise<BridgeSnapshotPayload> {
+  if (
+    config.client !== "bosun-desktop" ||
+    typeof config.token !== "string" ||
+    !config.token.trim() ||
+    !/^http:\/\/127\.0\.0\.1:\d+$/.test(config.baseUrl)
+  ) {
+    throw new Error("Invalid desktop bridge configuration");
+  }
+  const fetchImpl = options?.fetchImpl ?? fetch;
+  const resp = await fetchImpl(`${config.baseUrl}/api/desktop/state`, {
+    method: "GET",
+    headers: { "X-Bosun-Desktop-Token": config.token },
+    cache: "no-store",
+    ...(options?.signal ? { signal: options.signal } : {}),
+  });
+  if (!resp.ok) {
+    throw new Error(`Desktop bridge rejected (${resp.status})`);
+  }
+  const payload = (await resp.json()) as BridgeSnapshotPayload & {
+    buildInfo?: { client?: string };
+  };
+  if (
+    !payload ||
+    typeof payload !== "object" ||
+    !payload.state ||
+    typeof payload.state !== "object" ||
+    !Array.isArray(payload.state.machines) ||
+    !Array.isArray(payload.state.threads) ||
+    (payload.buildInfo !== undefined && payload.buildInfo?.client !== "bosun-desktop")
+  ) {
+    throw new Error("Malformed desktop bridge state");
+  }
+  return payload;
+}
+
+// ---- Wire shapes emitted by `apps/desktop/crates/bosun-desktop/src/web_host.rs` ----
+
+interface RustRuntimeModel {
+  id: string;
+  label: string;
+  description?: string | null;
+  contextWindow?: number | null;
+  supportsEffort?: boolean;
+  efforts?: string[];
+  defaultEffort?: string | null;
+  fastOutput?: boolean;
+  isDefault?: boolean;
+}
+
+interface RustRuntimeStatus {
+  id: string;
+  displayName: string;
+  installed: boolean;
+  enabled: boolean;
+  loggedIn: boolean;
+  healthy: boolean;
+  version?: string | null;
+  defaultModel?: string | null;
+  permissionCap?: string | null;
+  remainingFraction?: number | null;
+  limited?: boolean;
+  observedAtMs?: number | null;
+  limits?: unknown[];
+  quotaGroups?: unknown[];
+  nativeUsage?: RuntimeSummary["nativeUsage"];
+  loginProbeFailed?: boolean;
+  apiKeyAuth?: boolean;
+  models?: RustRuntimeModel[];
+}
+
+interface RustMachineView {
+  id: string;
+  name: string;
+  platform: string;
+  online: boolean;
+  presenceUnknown?: boolean;
+  isLocal: boolean;
+  lastSeenMs: number;
+  permissionCap?: string | null;
+  usage?: unknown;
+  runtimes: RustRuntimeStatus[];
+}
+
+interface RustProjectView {
+  id: string;
+  machineId: string;
+  name: string;
+  path: string;
+  branch?: string | null;
+}
+
+interface RustThreadSummary {
+  id: string;
+  parentThreadId?: string | null;
+  title: string;
+  machineId: string;
+  machineName: string;
+  projectId?: string | null;
+  projectName?: string | null;
+  runtime: string;
+  runtimeEpoch?: number;
+  model: string;
+  effort?: string | null;
+  fast?: boolean;
+  permissionMode: string;
+  workspaceMode: string;
+  branch?: string | null;
+  badge: unknown;
+  unreadCount: number;
+  pendingAttentionCount: number;
+  pinned: boolean;
+  archived: boolean;
+  preview: string;
+  updatedAtMs: number;
+}
+
+interface RustSubtaskView {
+  id: string;
+  threadId: string;
+  threadTitle: string;
+  childThreadId?: string | null;
+  title: string;
+  machineId?: string;
+  machineName?: string;
+  machineOnline?: boolean;
+  runtime: string;
+  status: string;
+  phase?: string;
+  currentAction?: string;
+  dependsOn?: string[];
+  progressCompleted?: number;
+  progressTotal?: number;
+  blockingReason?: string | null;
+  errorDetail?: string | null;
+  resultSummary?: string | null;
+  attempt?: number;
+  attemptId?: string | null;
+  permissionMode?: string | null;
+  canRetry?: boolean;
+  latestOutput: string;
+  updatedAtMs: number;
+}
+
+interface RustThreadDetail {
+  summary: RustThreadSummary;
+  timeline: Record<string, unknown>[];
+  streamingText?: string | null;
+  isRunning: boolean;
+  queuedMessages: { id: string; text: string; queuedAtMs: number }[];
+  contextUsedTokens?: number;
+  contextLimitTokens?: number;
+  changedFiles?: string[];
+}
+
+interface RustAppState {
+  connectionState: unknown;
+  authState: unknown;
+  machines: RustMachineView[];
+  projects: RustProjectView[];
+  threads: RustThreadSummary[];
+  attention: {
+    id: string;
+    requestId: string;
+    threadId: string;
+    threadTitle: string;
+    machineName: string;
+    kind: string;
+    title: string;
+    subtitle: string;
+    createdAtMs: number;
+  }[];
+  subtasks: RustSubtaskView[];
+  wakeJobs?: WakeJobRecord[];
+  usage: {
+    totalTokens: number;
+    totalCostUsd: number;
+    activeSessions: number;
+    daily: {
+      date: string;
+      claudeTokens: number;
+      codexTokens: number;
+      agyTokens: number;
+      claudeCostUsd: number;
+      codexCostUsd: number;
+      agyCostUsd: number;
+    }[];
+    byRuntime: {
+      runtime: string;
+      label: string;
+      inputTokens: number;
+      outputTokens: number;
+      cachedTokens: number;
+      totalTokens: number;
+      costUsd: number;
+      sessionCount: number;
+    }[];
+    quotas: {
+      id: string;
+      runtime: string;
+      label: string;
+      remainingFraction: number;
+      lowRemainingWarning: boolean;
+    }[];
+  };
+  settings?: {
+    relayUrl?: string;
+    accountUrl?: string;
+  };
+  pendingDeviceJoins?: {
+    id: string;
+    device: string;
+    role: string;
+    name: string;
+    platform: string;
+    sas: string;
+    expiresAtMs: number;
+  }[];
+  toasts?: {
+    id: string;
+    tone: string;
+    title: string;
+    detail?: string | null;
+  }[];
+}
+
+export interface DesktopPairingStarted {
+  pairingId: string;
+  sas: string;
+  expiresAt: number;
+  autoCompleting: boolean;
+}
+
+export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
+
+export type DesktopSignInOutcome =
+  | { kind: "signedIn"; accountId: string; email: string }
+  | {
+      kind: "enrollmentRequired";
+      accountId: string;
+      email: string;
+      sponsorOnline: boolean;
+      sponsorReachable: boolean;
+      pairV1: boolean;
+      hasPassphraseVault: boolean;
+    };
+
+export interface BridgeSnapshotPayload {
+  state: RustAppState;
+  devices?: DeviceRosterItem[];
+  threadDetails: Record<string, RustThreadDetail>;
+  artifactPreviews?: Record<string, string>;
+  buildInfo?: { client?: string; webDistDir?: string };
+}
+
+function validBridgeTimestamp(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 && value <= 8.64e15
+    ? value
+    : undefined;
+}
+
+function parseBridgeLimits(raw: unknown): RuntimeLimitSummary[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: RuntimeLimitSummary[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    const win = obj.window;
+    if (typeof win !== "string" || !(LIMIT_WINDOWS as readonly string[]).includes(win) || seen.has(win)) continue;
+    const ratio = typeof obj.remaining === "number" && Number.isFinite(obj.remaining) && obj.remaining >= 0 && obj.remaining <= 1
+      ? obj.remaining
+      : null;
+    const resetAt = validBridgeTimestamp(obj.resetAt) ?? null;
+    const observedAt = validBridgeTimestamp(obj.observedAt);
+    const limited = obj.limited === true;
+    if (ratio === null && !limited) continue;
+    seen.add(win);
+    out.push({
+      window: win as RuntimeLimitSummary["window"],
+      remaining: ratio,
+      resetAt,
+      limited,
+      ...(observedAt !== undefined ? { observedAt } : {}),
+    });
+  }
+  return out;
+}
+
+function parseBridgeQuotaGroups(raw: unknown): RuntimeQuotaGroup[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const groups: RuntimeQuotaGroup[] = [];
+  for (const entry of raw.slice(0, 16)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.key !== "string" || !obj.key.trim() || obj.key.length > 64 || !Array.isArray(obj.windows)) continue;
+    const label = typeof obj.label === "string" && obj.label.trim() ? obj.label.trim().slice(0, 64) : undefined;
+    const seenWindows = new Set<string>();
+    const windows: RuntimeQuotaWindow[] = [];
+    for (const wEntry of obj.windows.slice(0, 16)) {
+      if (!wEntry || typeof wEntry !== "object" || Array.isArray(wEntry)) continue;
+      const w = wEntry as Record<string, unknown>;
+      if (typeof w.window !== "string" || !(LIMIT_WINDOWS as readonly string[]).includes(w.window)) continue;
+      if (seenWindows.has(w.window)) continue;
+      const ratio = typeof w.remaining === "number" && Number.isFinite(w.remaining) && w.remaining >= 0 && w.remaining <= 1
+        ? w.remaining
+        : null;
+      const resetAt = validBridgeTimestamp(w.resetAt) ?? null;
+      const observedAt = validBridgeTimestamp(w.observedAt);
+      const limited = w.limited === true;
+      if (ratio === null && !limited) continue;
+      seenWindows.add(w.window);
+      windows.push({
+        window: w.window as RuntimeLimitSummary["window"],
+        remaining: ratio,
+        resetAt,
+        limited,
+        ...(observedAt !== undefined ? { observedAt } : {}),
+        ...(w.notStarted === true ? { notStarted: true as const } : {}),
+      });
+    }
+    if (windows.length > 0) {
+      groups.push({
+        key: obj.key.trim(),
+        ...(label ? { label } : {}),
+        windows,
+      });
+    }
+  }
+  return groups.length > 0 ? groups : undefined;
+}
+
+function normalizePermissionMode(raw: string | undefined): PermissionMode {
+  if (raw === "read_only" || raw === "approval_required" || raw === "auto_edit" || raw === "full_access") {
+    return raw;
+  }
+  if (raw === "auto") return "auto_edit";
+  return "auto_edit";
+}
+
+function normalizeWorkspaceMode(raw: string | undefined): WorkspaceMode {
+  if (raw === "main" || raw === "main_dir") return "main";
+  if (raw === "scratch") return "scratch";
+  return "worktree";
+}
+
+function normalizeRuntimeId(raw: string | undefined): RuntimeId {
+  const lower = (raw ?? "claude").toLowerCase();
+  if (lower === "codex") return "codex";
+  if (lower === "agy" || lower === "antigravity") return "agy";
+  return "claude";
+}
+
+function mapSubtaskState(raw: string): SubtaskState {
+  switch (raw) {
+    case "queued":
+      return "queued";
+    case "running":
+      return "running";
+    case "waiting_input":
+      return "waiting_input";
+    case "completed":
+    case "done":
+      return "done";
+    case "cancelled":
+      return "cancelled";
+    case "failed":
+      return "failed";
+    default:
+      return "running";
+  }
+}
+
+function mapSubtaskPhase(raw: string | undefined): SubtaskPhase | undefined {
+  switch (raw) {
+    case "planning":
+    case "building":
+    case "testing":
+    case "reviewing":
+    case "blocked":
+    case "done":
+    case "failed":
+    case "cancelled":
+      return raw;
+    default:
+      return undefined;
+  }
+}
+
+function mapConnectionState(raw: unknown): ConnectionState {
+  if (typeof raw === "string") {
+    const lower = raw.toLowerCase();
+    if (lower === "connected" || lower === "demo") return "connected";
+    if (lower === "connecting") return "connecting";
+    if (lower === "reconnecting") return "reconnecting";
+    if (lower === "needs_recovery") return "needs_recovery";
+    if (lower === "offline" || lower === "disconnected") return "offline";
+  }
+  if (raw && typeof raw === "object") {
+    const obj = raw as Record<string, unknown>;
+    if (typeof obj.kind === "string") {
+      return mapConnectionState(obj.kind);
+    }
+    if ("reconnecting" in obj || "Reconnecting" in obj) return "reconnecting";
+    if ("disconnected" in obj || "Disconnected" in obj || "offline" in obj) return "offline";
+    if ("connecting" in obj || "Connecting" in obj) return "connecting";
+    if ("connected" in obj || "Connected" in obj || "demo" in obj || "Demo" in obj) return "connected";
+    if ("needs_recovery" in obj || "needsRecovery" in obj) return "needs_recovery";
+  }
+  return "offline";
+}
+
+export class DesktopBridgeDataSource implements BosunDataSource {
+  readonly mode = "live" as const;
+  readonly clientKind = "bosun-desktop" as const;
+  accountId?: string | undefined;
+  relayUrl?: string | undefined;
+  accountUrl?: string | undefined;
+  deviceId?: string | undefined;
+  email?: string | undefined;
+
+  private readonly config: DesktopBridgeConfig;
+  private readonly fetchImpl: FetchLike;
+  private readonly listeners = new Set<(event: DataEvent) => void>();
+  private snapshot: BridgeSnapshotPayload | null = null;
+  private _authStateKind: DesktopAuthStateKind = "signed_out";
+  private abortController: AbortController | null = null;
+  private eventsStarted = false;
+  private closed = false;
+
+  constructor(
+    config: DesktopBridgeConfig,
+    initialSnapshot?: BridgeSnapshotPayload,
+    options?: { fetchImpl?: FetchLike },
+  ) {
+    this.config = config;
+    this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
+    if (initialSnapshot) {
+      this.applySnapshot(initialSnapshot);
+    } else {
+      void this.bootstrap();
+    }
+  }
+
+  authStateKind(): DesktopAuthStateKind {
+    return this._authStateKind;
+  }
+
+  isDemo(): boolean {
+    const raw = this.snapshot?.state.connectionState;
+    if (typeof raw === "string") return raw.toLowerCase() === "demo";
+    if (raw && typeof raw === "object") {
+      const obj = raw as Record<string, unknown>;
+      if (typeof obj.kind === "string" && obj.kind.toLowerCase() === "demo") return true;
+      if ("demo" in obj || "Demo" in obj) return true;
+    }
+    return false;
+  }
+
+  /** Starts the SSE state stream when constructed with a pre-validated snapshot. */
+  startEvents(): void {
+    if (this.closed || this.eventsStarted) return;
+    this.eventsStarted = true;
+    void this.connectEvents();
+  }
+
+  private headers(extra?: Record<string, string>): Record<string, string> {
+    return {
+      "X-Bosun-Desktop-Token": this.config.token,
+      ...extra,
+    };
+  }
+
+  private async bootstrap(): Promise<void> {
+    try {
+      const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/state`, {
+        headers: this.headers(),
+      });
+      if (resp.ok) {
+        const data = (await resp.json()) as BridgeSnapshotPayload;
+        this.applySnapshot(data);
+      }
+    } catch {
+      // SSE retry loop below will recover cleanly.
+    }
+    if (!this.closed) {
+      this.startEvents();
+    }
+  }
+
+  private async connectEvents(): Promise<void> {
+    while (!this.closed) {
+      const ctrl = new AbortController();
+      this.abortController = ctrl;
+      try {
+        const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/events`, {
+          headers: this.headers({ Accept: "text/event-stream" }),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok || !resp.body) {
+          await new Promise(r => setTimeout(r, 1500));
+          continue;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (!this.closed) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx: number;
+          while ((idx = buffer.indexOf("\n\n")) >= 0) {
+            const frame = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            const dataLines = frame
+              .split("\n")
+              .filter(line => line.startsWith("data:"))
+              .map(line => line.slice(5).trim());
+            if (dataLines.length > 0) {
+              try {
+                const payload = JSON.parse(dataLines.join("\n")) as BridgeSnapshotPayload;
+                this.applySnapshot(payload);
+              } catch {
+                // Ignore malformed SSE frame.
+              }
+            }
+          }
+        }
+      } catch {
+        if (this.closed) break;
+        await new Promise(r => setTimeout(r, 1500));
+      }
+    }
+  }
+
+  private applySnapshot(payload: BridgeSnapshotPayload): void {
+    this.snapshot = payload;
+    this.relayUrl = payload.state.settings?.relayUrl;
+    this.accountUrl = payload.state.settings?.accountUrl;
+    const auth: unknown = payload.state.authState;
+    const authObj = auth && typeof auth === "object" ? (auth as Record<string, unknown>) : null;
+    const authKind = authObj && typeof authObj.kind === "string"
+      ? authObj.kind.toLowerCase()
+      : typeof auth === "string"
+        ? auth.toLowerCase()
+        : undefined;
+    if (!auth || authKind === "signed_out" || authKind === "signedout") {
+      this._authStateKind = "signed_out";
+      this.accountId = undefined;
+      this.deviceId = undefined;
+      this.email = undefined;
+    } else if (authKind === "local_only" || authKind === "localonly") {
+      this._authStateKind = "local_only";
+      this.accountId = undefined;
+      this.deviceId = undefined;
+      this.email = undefined;
+    } else if (authObj) {
+      const signedInObj =
+        (authObj.signed_in && typeof authObj.signed_in === "object" ? (authObj.signed_in as Record<string, unknown>) : undefined)
+        ?? (authObj.SignedIn && typeof authObj.SignedIn === "object" ? (authObj.SignedIn as Record<string, unknown>) : undefined)
+        ?? authObj;
+      const acct = typeof signedInObj.account_id === "string"
+        ? signedInObj.account_id
+        : typeof signedInObj.accountId === "string"
+          ? signedInObj.accountId
+          : undefined;
+      const dev = typeof signedInObj.device_id === "string"
+        ? signedInObj.device_id
+        : typeof signedInObj.deviceId === "string"
+          ? signedInObj.deviceId
+          : undefined;
+      const email = typeof signedInObj.email === "string" && signedInObj.email.trim()
+        ? signedInObj.email.trim()
+        : undefined;
+      this.accountId = acct && acct.length > 0 ? acct : undefined;
+      this.deviceId = dev && dev.length > 0 ? dev : undefined;
+      this.email = email;
+      this._authStateKind = this.accountId ? "signed_in" : "signed_out";
+    } else {
+      this._authStateKind = "signed_out";
+      this.accountId = undefined;
+      this.deviceId = undefined;
+      this.email = undefined;
+    }
+    this.emit({ type: "connection", state: this.connection() });
+    this.emit({ type: "machines" });
+    this.emit({ type: "threads" });
+    this.emit({ type: "subtasks" });
+    this.emit({ type: "automation" });
+    this.emit({ type: "usage" });
+    this.emit({ type: "devices" });
+    this.emit({ type: "device_joins" });
+    for (const id of Object.keys(payload.threadDetails ?? {})) {
+      this.emit({ type: "thread", threadId: id });
+    }
+  }
+
+  private emit(event: DataEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Isolate subscriber exceptions.
+      }
+    }
+  }
+
+  private async dispatchAction(action: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/action`, {
+      method: "POST",
+      headers: this.headers({ "Content-Type": "application/json" }),
+      body: JSON.stringify(action),
+    });
+    let data: {
+      ok?: boolean;
+      error?: string;
+      outcome?: Record<string, unknown>;
+      snapshot?: BridgeSnapshotPayload;
+    } | null = null;
+    try {
+      data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        outcome?: Record<string, unknown>;
+        snapshot?: BridgeSnapshotPayload;
+      };
+    } catch {
+      data = null;
+    }
+    if (!resp.ok || data?.ok === false) {
+      throw new ProtocolError(
+        resp.status === 401 || resp.status === 403 ? "unauthorized" : "internal",
+        data?.error || `Desktop bridge action failed (${resp.status})`,
+      );
+    }
+    if (data?.snapshot) {
+      this.applySnapshot(data.snapshot);
+    }
+    return data?.outcome ?? {};
+  }
+
+  connection(): ConnectionState {
+    return this.snapshot ? mapConnectionState(this.snapshot.state.connectionState) : "connecting";
+  }
+
+  machines(): Machine[] {
+    if (!this.snapshot) return [];
+    const projects = this.snapshot.state.projects ?? [];
+    return (this.snapshot.state.machines ?? []).map(m => {
+      const mProjects = projects
+        .filter(p => p.machineId === m.id)
+        .map(p => ({
+          id: p.id,
+          name: p.name,
+          path: p.path,
+          ...(p.branch ? { branch: p.branch } : {}),
+        }));
+      const disabledRuntimes = m.runtimes
+        .filter(rt => !rt.enabled)
+        .map(rt => normalizeRuntimeId(rt.id));
+      const permissionCaps: Partial<Record<RuntimeId, PermissionMode>> = {};
+      for (const rt of m.runtimes) {
+        if (rt.permissionCap) {
+          permissionCaps[normalizeRuntimeId(rt.id)] = normalizePermissionMode(rt.permissionCap);
+        }
+      }
+      const permissionCap = m.permissionCap ? normalizePermissionMode(m.permissionCap) : undefined;
+      const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
+      const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
+      const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      return {
+        id: m.id,
+        name: m.name,
+        os: m.platform.toLowerCase().includes("mac") ? "macOS" : "Linux",
+        isLocal: Boolean(m.isLocal),
+        online: m.online,
+        ...(m.presenceUnknown ? { presenceUnknown: true } : {}),
+        lastSeen: m.online ? "刚刚" : formatClock(m.lastSeenMs),
+        lastSeenAt: m.lastSeenMs,
+        ...(permissionCap ? { permissionCap } : {}),
+        ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
+        disabledRuntimes,
+        ...(parsedUsage ? { usage: parsedUsage } : {}),
+        supportsWorktree: true,
+        supportsScratch: true,
+        projects: mProjects,
+        runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
+          const rtId = normalizeRuntimeId(rt.id);
+          // Prefer real structured limits/quotaGroups whenever the desktop host reports them.
+          // When only scalar remainingFraction/limited is present, fall back to the original
+          // `"unknown"` window with `resetAt: null` and a real timestamp — NEVER invent
+          // `"five_hour"`, `resetAt: now + 1h`, or `Date.now()` timestamps.
+          const parsedLimits = rt.loggedIn ? parseBridgeLimits(rt.limits) : [];
+          const parsedQuotaGroups = rt.loggedIn ? parseBridgeQuotaGroups(rt.quotaGroups) : undefined;
+          let limits: RuntimeLimitSummary[] = parsedLimits;
+          if (rt.loggedIn && limits.length === 0 && !parsedQuotaGroups?.length) {
+            const quotaMatch = singleMachine
+              ? this.snapshot?.state.usage?.quotas?.find(q => normalizeRuntimeId(q.runtime) === rtId)
+              : undefined;
+            const remaining = typeof rt.remainingFraction === "number" && Number.isFinite(rt.remainingFraction)
+              ? Math.min(1, Math.max(0, rt.remainingFraction))
+              : quotaMatch && typeof quotaMatch.remainingFraction === "number" && Number.isFinite(quotaMatch.remainingFraction)
+                ? Math.min(1, Math.max(0, quotaMatch.remainingFraction))
+                : null;
+            const isLimited = Boolean(rt.limited || (remaining !== null && remaining <= 0));
+            const observedAt = validBridgeTimestamp(rt.observedAtMs) ?? machineLastSeen;
+            if (remaining !== null || isLimited) {
+              limits = [
+                {
+                  window: "unknown",
+                  remaining,
+                  resetAt: null,
+                  ...(observedAt !== undefined ? { observedAt } : {}),
+                  limited: isLimited,
+                },
+              ];
+            }
+          }
+          return {
+            id: rtId,
+            version: rt.version ?? "",
+            login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out",
+            ...(rt.loginProbeFailed ? { loginProbeFailed: true as const } : {}),
+            ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
+            healthy: rt.healthy,
+            accountCount: rt.loggedIn ? 1 : 0,
+            limits,
+            ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
+            ...(Array.isArray(rt.nativeUsage) && rt.nativeUsage.length > 0 ? { nativeUsage: rt.nativeUsage } : {}),
+            models: (rt.models ?? []).map(mod => {
+              const ctxText = typeof mod.contextWindow === "number" && mod.contextWindow > 0
+                ? mod.contextWindow >= 1_000_000
+                  ? `${Math.round(mod.contextWindow / 1_000_000)}M 上下文`
+                  : `${Math.round(mod.contextWindow / 1000)}k 上下文`
+                : undefined;
+              const desc = mod.description?.trim() || ctxText;
+              const validEffortSet = new Set(["low", "medium", "high", "xhigh", "max"] as const);
+              type EffortId = "low" | "medium" | "high" | "xhigh" | "max";
+              const isEffort = (v: string): v is EffortId => validEffortSet.has(v as EffortId);
+              const rawEfforts = Array.isArray(mod.efforts) ? mod.efforts.filter(isEffort) : [];
+              const efforts = rawEfforts.length > 0 ? rawEfforts : undefined;
+              const defaultEffort: EffortId | undefined =
+                mod.defaultEffort && isEffort(mod.defaultEffort) && efforts?.includes(mod.defaultEffort)
+                  ? mod.defaultEffort
+                  : efforts?.includes("medium")
+                    ? "medium"
+                    : efforts?.[0];
+              return {
+                id: mod.id,
+                label: mod.label,
+                ...(desc ? { description: desc } : {}),
+                ...(mod.isDefault ? { default: true } : {}),
+                ...(efforts ? { efforts } : {}),
+                ...(defaultEffort ? { defaultEffort } : {}),
+                ...(mod.fastOutput ? { fast: true } : {}),
+              };
+            }),
+          };
+        }),
+      };
+    });
+  }
+
+  private mapThreadSummary(t: RustThreadSummary, detail?: RustThreadDetail): ThreadSummary {
+    const rtId = normalizeRuntimeId(t.runtime);
+    const rtInfo = runtimeMeta(rtId);
+    const waiting = new Set<WaitingKind>();
+    if (detail) {
+      for (const raw of detail.timeline) {
+        const k = raw.kind;
+        if (k === "approval_request" && raw.status === "pending") waiting.add("approval");
+        else if (k === "question_card" && raw.answered === false) waiting.add("question");
+        else if (k === "plan_review" && raw.status === "pending") waiting.add("plan");
+        else if (k === "secret_request" && raw.status === "pending") waiting.add("secret");
+      }
+    }
+    const badge: ThreadBadge =
+      waiting.size > 0
+        ? "waiting_approval"
+        : detail?.isRunning
+          ? "running"
+          : t.unreadCount > 0
+            ? "new_result"
+            : null;
+    const derivedParent =
+      (typeof t.parentThreadId === "string" && t.parentThreadId.trim() && t.parentThreadId !== t.id
+        ? t.parentThreadId.trim()
+        : undefined) ??
+      (this.snapshot?.state.subtasks ?? []).find(
+        sub => sub.childThreadId === t.id && sub.threadId && sub.threadId !== t.id,
+      )?.threadId;
+    const projectPath = t.projectId
+      ? ((this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId && p.machineId === t.machineId)?.path ??
+          (this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId)?.path ??
+          "")
+      : "";
+    return {
+      id: t.id,
+      ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      title: t.title,
+      location: {
+        machineId: t.machineId,
+        machineName: t.machineName,
+        runtimeId: rtId,
+        runtime: rtInfo.label,
+        project: t.projectName ?? "工作区",
+        ...(t.projectId ? { projectId: t.projectId } : {}),
+        path: projectPath,
+        branch: t.branch ?? "main",
+        workspaceMode: normalizeWorkspaceMode(t.workspaceMode),
+        model: t.model,
+        ...(t.effort ? { effort: t.effort } : {}),
+        ...(t.fast ? { fast: true } : {}),
+        permissionMode: normalizePermissionMode(t.permissionMode),
+      },
+      ...(typeof t.runtimeEpoch === "number" ? { runtimeEpoch: t.runtimeEpoch } : {}),
+      updatedAt: t.updatedAtMs,
+      badge,
+      unread: t.unreadCount,
+      messageCount: detail?.timeline.length ?? 0,
+      waiting: [...waiting],
+      archived: t.archived,
+      pinned: t.pinned,
+      running: Boolean(detail?.isRunning),
+      lastPreview: t.preview,
+    };
+  }
+
+  threads(): ThreadSummary[] {
+    if (!this.snapshot) return [];
+    const details = this.snapshot.threadDetails ?? {};
+    return (this.snapshot.state.threads ?? []).map(t => this.mapThreadSummary(t, details[t.id]));
+  }
+
+  private mapSubtaskView(sub: RustSubtaskView): SubtaskItem {
+    const rtId = normalizeRuntimeId(sub.runtime);
+    const phase = mapSubtaskPhase(sub.phase);
+    const machineView = sub.machineId
+      ? this.snapshot?.state.machines?.find(m => m.id === sub.machineId)
+      : undefined;
+    const rtView = machineView?.runtimes?.find(r => normalizeRuntimeId(r.id) === rtId);
+    const capRaw = rtView?.permissionCap ?? machineView?.permissionCap;
+    const capMode = capRaw ? normalizePermissionMode(capRaw) : undefined;
+    const modeRank = (m: PermissionMode) =>
+      m === "read_only" ? 0 : m === "approval_required" ? 1 : m === "auto_edit" ? 2 : 3;
+    const rawMode: PermissionMode = sub.permissionMode
+      ? normalizePermissionMode(sub.permissionMode)
+      : "auto_edit";
+    const effectiveMode: PermissionMode = capMode && modeRank(rawMode) > modeRank(capMode)
+      ? capMode
+      : rawMode;
+    return {
+      kind: "subtask",
+      id: sub.id,
+      parentThreadId: sub.threadId,
+      parentThreadTitle: sub.threadTitle,
+      ...(sub.childThreadId ? { childThreadId: sub.childThreadId } : {}),
+      title: sub.title,
+      ...(sub.machineId ? { machineId: sub.machineId } : {}),
+      machine: sub.machineName || "本机",
+      machineOnline: sub.machineOnline ?? true,
+      runtime: runtimeMeta(rtId).label,
+      permissionMode: effectiveMode,
+      state: mapSubtaskState(sub.status),
+      ...(phase ? { phase } : {}),
+      ...(sub.currentAction ? { currentAction: sub.currentAction } : {}),
+      ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
+      ...(sub.progressTotal && sub.progressTotal > 0
+        ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
+        : {}),
+      ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
+      ...(sub.errorDetail ? { errorDetail: sub.errorDetail } : {}),
+      ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
+      ...(sub.attempt ? { attempt: sub.attempt } : {}),
+      ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
+      ...(sub.canRetry ? { canRetry: true } : {}),
+      summary: sub.latestOutput,
+      updatedAt: sub.updatedAtMs,
+      ts: sub.updatedAtMs,
+    };
+  }
+
+  thread(threadId: ThreadId): ThreadSnapshot | undefined {
+    if (!this.snapshot) return undefined;
+    const detail = this.snapshot.threadDetails?.[threadId];
+    if (!detail) return undefined;
+    const summary = this.mapThreadSummary(detail.summary, detail);
+    const projectPath = summary.location.path || undefined;
+    const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
+    const previews = this.snapshot.artifactPreviews ?? {};
+
+    const items: TimelineItem[] = [];
+    for (const raw of detail.timeline) {
+      const kind = String(raw.kind ?? "");
+      const id = String(raw.id ?? "");
+      const ts = Number(raw.ts_ms ?? raw.tsMs ?? Date.now());
+      if (kind === "user_message") {
+        items.push({
+          kind: "user",
+          id,
+          md: String(raw.text ?? ""),
+          ts,
+          from: "这台设备",
+        });
+      } else if (kind === "assistant_message") {
+        items.push({
+          kind: "assistant",
+          id,
+          md: String(raw.markdown ?? ""),
+          streaming: Boolean(raw.streaming),
+          ...(raw.interrupted ? { interrupted: true } : {}),
+          ts,
+        });
+      } else if (kind === "reasoning") {
+        items.push({
+          kind: "reasoning",
+          id,
+          summary: String(raw.summary ?? "思考过程"),
+          text: String(raw.text ?? ""),
+          durationMs: Number(raw.duration_ms ?? raw.durationMs ?? 0),
+          ts,
+        });
+      } else if (kind === "tool_call") {
+        const statusRaw = String(raw.status ?? "completed").toLowerCase();
+        const status = statusRaw === "failed" || statusRaw === "error"
+          ? "failed"
+          : statusRaw === "running"
+            ? "running"
+            : "ok";
+        const ms = Number(raw.duration_ms ?? raw.durationMs ?? 0);
+        items.push({
+          kind: "tool_run",
+          id,
+          summary: String(raw.title ?? raw.tool ?? "工具调用"),
+          ts,
+          steps: [
+            {
+              id: `${id}_step`,
+              kind: "shell",
+              status,
+              title: String(raw.title ?? raw.tool ?? "执行"),
+              ...(typeof raw.command === "string" ? { code: raw.command } : {}),
+              ...(typeof raw.output === "string" ? { output: raw.output } : {}),
+              duration: ms > 0 ? `${(ms / 1000).toFixed(1)}s` : "0.1s",
+            },
+          ],
+        });
+      } else if (kind === "file_edit") {
+        const rawList = Array.isArray(raw.changes)
+          ? raw.changes
+          : Array.isArray(raw.diffs)
+            ? raw.diffs
+            : null;
+        const parsedDiffs = rawList
+          ? parseRecordFileChanges(rawList, { ...(projectPath ? { projectPath } : {}) })
+          : (() => {
+              const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
+              return single ? [single] : [];
+            })();
+        const statusRaw = String(raw.status ?? "completed").toLowerCase();
+        const stepStatus = statusRaw === "failed" || statusRaw === "declined" || statusRaw === "error"
+          ? "failed" as const
+          : statusRaw === "interrupted" || statusRaw === "cancelled"
+            ? "interrupted" as const
+            : statusRaw === "running" || statusRaw === "pending"
+              ? "running" as const
+              : "ok" as const;
+        if (parsedDiffs.length > 0) {
+          const verbOf = (k: UnifiedFileDiff["kind"]) =>
+            k === "add" ? "新建" : k === "delete" ? "删除" : "编辑";
+          const defaultSummary = parsedDiffs.length === 1
+            ? `${verbOf(parsedDiffs[0]!.kind)} ${parsedDiffs[0]!.path}`
+            : `变更 ${parsedDiffs.length} 个文件`;
+          items.push({
+            kind: "tool_run",
+            id,
+            summary: typeof raw.summary === "string" && raw.summary ? raw.summary : defaultSummary,
+            ts,
+            steps: parsedDiffs.map((diffObj, idx) => ({
+              id: parsedDiffs.length === 1 ? `${id}_edit` : `${id}_edit_${idx}`,
+              kind: "edit" as const,
+              status: stepStatus,
+              title: parsedDiffs.length === 1 && typeof raw.summary === "string" && raw.summary
+                ? raw.summary
+                : `${verbOf(diffObj.kind)} ${diffObj.path}`,
+              code: diffObj.path,
+              duration: "0.2s",
+              diff: diffObj,
+            })),
+          });
+        }
+      } else if (kind === "approval_request") {
+        const stRaw = String(raw.status ?? "pending");
+        const state: ApprovalItem["state"] =
+          stRaw === "approved_once" || stRaw === "approved_session" || stRaw === "approved" || stRaw === "completed"
+            ? "approved"
+            : stRaw === "denied" || stRaw === "declined"
+              ? "declined"
+              : stRaw === "cancelled"
+                ? "cancelled"
+                : "pending";
+        const requestId = String(raw.request_id ?? raw.requestId ?? id);
+        const decisionId = typeof (raw.decision_id ?? raw.decisionId) === "string"
+          ? String(raw.decision_id ?? raw.decisionId)
+          : undefined;
+        const rawDiffList = raw.diffs ?? raw.changes;
+        let approvalDiffs = parseRecordFileChanges(rawDiffList, { ...(projectPath ? { projectPath } : {}) });
+        if (approvalDiffs.length === 0 && typeof raw.diff === "string" && typeof raw.path === "string") {
+          const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
+          if (single) approvalDiffs = [single];
+        }
+        const rawType = String(raw.type ?? raw.tool ?? "").toLowerCase();
+        const approvalType: ApprovalItem["type"] =
+          rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
+            ? "file_change"
+            : rawType === "network"
+              ? "network"
+              : rawType === "tool"
+                ? "tool"
+                : "command";
+        items.push({
+          kind: "approval",
+          id: requestId,
+          requestId,
+          bindDigest: String(raw.bind ?? requestId),
+          type: approvalType,
+          who: `${summary.location.runtime} · ${summary.location.machineName}`,
+          cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : summary.location.project,
+          command: formatApprovalCommand(raw, approvalDiffs),
+          reason: String(raw.reason ?? raw.title ?? ""),
+          state,
+          ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
+          ...(decisionId
+            ? {
+                receipt: {
+                  decision: stRaw === "denied" || stRaw === "declined"
+                    ? "decline"
+                    : stRaw === "approved_session"
+                      ? "approve_session"
+                      : "approve_once",
+                  by: "Bosun Desktop",
+                  at: ts,
+                  signaturePreview: decisionId.slice(0, 12),
+                },
+              }
+            : {}),
+          ts,
+        });
+      } else if (kind === "question_card") {
+        const requestId = String(raw.request_id ?? raw.requestId ?? id);
+        const opts = Array.isArray(raw.options)
+          ? (raw.options as { id?: string; label?: string; description?: string }[]).map(o => ({
+              label: String(o.label ?? o.id ?? ""),
+              ...(o.description ? { description: o.description } : {}),
+            }))
+          : [];
+        const qItem: QuestionItem = {
+          kind: "question",
+          id: requestId,
+          machine: summary.location.machineName,
+          runtime: summary.location.runtime,
+          state: raw.answered ? "answered" : "waiting",
+          questions: [
+            {
+              id: "q0",
+              header: "确认项",
+              prompt: String(raw.prompt ?? ""),
+              multiSelect: Boolean(raw.multi_select ?? raw.multiSelect),
+              allowOther: true,
+              options: opts,
+            },
+          ],
+          ts,
+        };
+        items.push(qItem);
+      } else if (kind === "plan_review") {
+        const requestId = String(raw.request_id ?? raw.requestId ?? id);
+        const stRaw = String(raw.status ?? "pending");
+        const steps = Array.isArray(raw.steps) && raw.steps.length > 0
+          ? (raw.steps as string[])
+          : String(raw.markdown ?? "")
+              .split("\n")
+              .map(l => l.replace(/^\s*\d+\.\s*/, "").trim())
+              .filter(l => l.length > 0 && !l.startsWith("#"));
+        const mode = summary.location.permissionMode;
+        const machineView = this.snapshot?.state.machines?.find(m => m.id === summary.location.machineId);
+        const rtView = machineView?.runtimes?.find(r => normalizeRuntimeId(r.id) === summary.location.runtimeId);
+        const capRaw = rtView?.permissionCap ?? machineView?.permissionCap;
+        const capMode = capRaw ? normalizePermissionMode(capRaw) : undefined;
+        const modeRank = (m: PermissionMode) =>
+          m === "read_only" ? 0 : m === "approval_required" ? 1 : m === "auto_edit" ? 2 : 3;
+        const rawAllowed = Array.isArray(raw.allowed_modes ?? raw.allowedModes)
+          ? ((raw.allowed_modes ?? raw.allowedModes) as string[]).map(normalizePermissionMode)
+          : [];
+        const baseModes: PermissionMode[] = rawAllowed.length > 0
+          ? rawAllowed
+          : mode === "read_only"
+            ? ["read_only"]
+            : mode === "approval_required"
+              ? ["read_only", "approval_required"]
+              : mode === "auto_edit"
+                ? ["read_only", "approval_required", "auto_edit"]
+                : ["read_only", "approval_required", "auto_edit", "full_access"];
+        const allowedModes: PermissionMode[] = capMode
+          ? baseModes.filter(m => modeRank(m) <= modeRank(capMode))
+          : baseModes;
+        const effectiveCurrentMode: PermissionMode = capMode && modeRank(mode) > modeRank(capMode)
+          ? capMode
+          : mode;
+        const chosenModeRaw = typeof (raw.chosen_mode ?? raw.chosenMode) === "string"
+          ? normalizePermissionMode(String(raw.chosen_mode ?? raw.chosenMode))
+          : undefined;
+        const rawDecisions = Array.isArray(raw.decisions)
+          ? (raw.decisions as Record<string, unknown>[])
+              .filter(d => typeof d.id === "string" && typeof d.question === "string" && Array.isArray(d.options))
+              .map(d => ({
+                id: String(d.id),
+                question: String(d.question),
+                options: (d.options as unknown[]).filter((o): o is string => typeof o === "string"),
+                ...(typeof d.recommended === "string" ? { recommended: d.recommended } : {}),
+                ...(typeof d.chosen === "string" ? { chosen: d.chosen } : {}),
+              }))
+          : undefined;
+        const pItem: PlanReviewItem = {
+          kind: "plan_review",
+          id: requestId,
+          requestId,
+          ...(typeof raw.bind === "string" && raw.bind ? { bindDigest: raw.bind } : {}),
+          ...(typeof (raw.plan_hash ?? raw.planHash) === "string"
+            ? { planHash: String(raw.plan_hash ?? raw.planHash) }
+            : {}),
+          machine: summary.location.machineName,
+          runtime: summary.location.runtime,
+          title: String(raw.title ?? "执行计划"),
+          steps,
+          ...(rawDecisions && rawDecisions.length > 0 ? { decisions: rawDecisions } : {}),
+          continuousAutoRun: Boolean(raw.continuous_auto_run ?? raw.continuousAutoRun),
+          allowedModes: allowedModes.length > 0 ? allowedModes : ["read_only"],
+          currentMode: effectiveCurrentMode,
+          ...(chosenModeRaw ? { chosenMode: chosenModeRaw } : {}),
+          state: stRaw === "approved" ? "approved" : stRaw === "changes_requested" ? "declined" : "waiting",
+          ...(typeof raw.feedback === "string" && raw.feedback ? { feedback: raw.feedback } : {}),
+          ...(stRaw === "approved"
+            ? {
+                resolution: `已一次确认 · 按「${PERMISSION_MODE_META[chosenModeRaw ?? mode].shortLabel}」连续执行（0 次逐步弹窗）`,
+              }
+            : stRaw === "changes_requested" && typeof raw.feedback === "string" && raw.feedback
+              ? { resolution: `已发回修改：${raw.feedback}` }
+              : {}),
+          ts,
+        };
+        items.push(pItem);
+      } else if (kind === "secret_request") {
+        const requestId = String(raw.request_id ?? raw.requestId ?? id);
+        const stRaw = String(raw.status ?? "pending");
+        const sItem: SecretItem = {
+          kind: "secret",
+          id: requestId,
+          machine: summary.location.machineName,
+          runtime: summary.location.runtime,
+          label: String(raw.env_name ?? raw.envName ?? "SECRET"),
+          reason: String(raw.description ?? ""),
+          consumer: { kind: "http", host: summary.location.machineName },
+          login: null,
+          ttlHours: 2,
+          state: stRaw === "submitted" ? "saved" : stRaw === "cancelled" ? "declined" : "waiting",
+          ts,
+        };
+        items.push(sItem);
+      } else if (kind === "subtask_card") {
+        const subId = String(raw.subtask_id ?? raw.subtaskId ?? id);
+        const full = subtasksById.get(subId);
+        if (full) {
+          items.push(this.mapSubtaskView(full));
+        } else {
+          items.push({
+            kind: "subtask",
+            id: subId,
+            parentThreadId: threadId,
+            parentThreadTitle: summary.title,
+            title: String(raw.title ?? "子任务"),
+            machine: summary.location.machineName,
+            machineOnline: true,
+            runtime: summary.location.runtime,
+            state: mapSubtaskState(String(raw.status ?? "running")),
+            summary: String(raw.summary ?? ""),
+            updatedAt: ts,
+            ts,
+          });
+        }
+      } else if (kind === "artifact_card") {
+        const artifactId = String(raw.artifact_id ?? raw.artifactId ?? id);
+        const previewHtml = previews[artifactId];
+        items.push({
+          kind: "artifact",
+          id: artifactId,
+          title: String(raw.title ?? "Artifact"),
+          artifactKind: "html",
+          version: 1,
+          bytes: Number(raw.byte_len ?? raw.byteLen ?? previewHtml?.length ?? 0),
+          mime: "text/html",
+          state: "active",
+          ...(previewHtml ? { previewHtml } : {}),
+          ts,
+        });
+      } else if (kind === "notice") {
+        const toneRaw = String(raw.tone ?? "info");
+        const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
+        items.push({
+          kind: "notice",
+          id,
+          tone,
+          title: String(raw.text ?? ""),
+          body: "",
+          ts,
+        });
+      }
+    }
+
+    if (
+      detail.isRunning &&
+      detail.streamingText &&
+      !items.some(item => item.kind === "assistant" && item.streaming)
+    ) {
+      items.push({
+        kind: "assistant",
+        id: `${threadId}_stream`,
+        md: detail.streamingText,
+        streaming: true,
+        ts: Date.now(),
+      });
+    }
+
+    const { fileDiffs, changedFiles: derivedChangedFiles } = collectAuthoritativeFileDiffs(items, {
+      ...(projectPath ? { projectPath } : {}),
+    });
+    const mergedChangedFiles = (() => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const path of derivedChangedFiles) {
+        if (path && !seen.has(path)) {
+          seen.add(path);
+          out.push(path);
+        }
+      }
+      if (Array.isArray(detail.changedFiles)) {
+        for (const rawPath of detail.changedFiles) {
+          if (typeof rawPath !== "string") continue;
+          const norm = normalizeDiffPath(rawPath, projectPath);
+          if (norm && !seen.has(norm)) {
+            seen.add(norm);
+            out.push(norm);
+          }
+        }
+      }
+      return out;
+    })();
+
+    return {
+      summary,
+      items,
+      queued: (detail.queuedMessages ?? []).map(q => ({
+        id: q.id,
+        text: q.text,
+        createdAt: q.queuedAtMs,
+      })),
+      ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
+      ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
+      ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
+      ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
+    };
+  }
+
+  attentionItems(): AttentionItem[] {
+    if (!this.snapshot) return [];
+    const threadsById = new Map((this.snapshot.state.threads ?? []).map(t => [t.id, t]));
+    const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
+    return (this.snapshot.state.attention ?? []).map(a => {
+      const kind: WaitingKind =
+        a.kind === "question"
+          ? "question"
+          : a.kind === "plan_review"
+            ? "plan"
+            : a.kind === "secret"
+              ? "secret"
+              : "approval";
+      const sub = a.kind === "subtask_input" ? subtasksById.get(a.requestId) : undefined;
+      const thr = threadsById.get(a.threadId);
+      const machineId = sub?.machineId ?? thr?.machineId ?? "";
+      const runtimeId = normalizeRuntimeId(sub?.runtime ?? thr?.runtime);
+      return {
+        id: a.id,
+        threadId: a.threadId,
+        threadTitle: a.threadTitle,
+        machineId,
+        machineName: a.machineName,
+        runtime: runtimeMeta(runtimeId).label,
+        kind,
+        itemId: a.requestId,
+        title: a.title,
+        subtitle: a.subtitle,
+        ts: a.createdAtMs,
+      };
+    });
+  }
+
+  subtasks(): SubtaskItem[] {
+    if (!this.snapshot) return [];
+    return (this.snapshot.state.subtasks ?? []).map(s => this.mapSubtaskView(s));
+  }
+
+  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+    const u = this.snapshot?.state.usage;
+    const allDaily = u?.daily ?? [];
+    const supportedRanges: UsageRange[] =
+      allDaily.length > 30 ? ["24h", "7d", "30d", "90d"] : ["24h", "7d", "30d"];
+
+    if (!u) {
+      return {
+        range: filter.range,
+        sessions: 0,
+        activeRuntimes: [],
+        totalCostUsd: 0,
+        totalTokens: 0,
+        tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
+        buckets: [],
+        models: [],
+        limits: [],
+        capabilities: {
+          ranges: supportedRanges,
+          machineFilter: false,
+          tokenSplitAvailable: false,
+          cacheWriteAvailable: false,
+          cacheSavingsAvailable: false,
+        },
+      };
+    }
+
+    // Rust AppState.usage does not partition daily/byRuntime/quotas by machineId.
+    // Never return unchanged aggregate totals pretending to be machine-filtered.
+    if (filter.machineId !== null) {
+      return {
+        range: filter.range,
+        sessions: 0,
+        activeRuntimes: [],
+        totalCostUsd: 0,
+        totalTokens: 0,
+        tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
+        buckets: [],
+        models: [],
+        limits: [],
+        capabilities: {
+          ranges: supportedRanges,
+          machineFilter: false,
+          tokenSplitAvailable: false,
+          cacheWriteAvailable: false,
+          cacheSavingsAvailable: false,
+          notes: ["当前桌面桥接尚未按单台机器拆分历史用量与额度，请切换回「所有机器」查看合计。"],
+        },
+      };
+    }
+
+    const runtimeEntries = (u.byRuntime ?? []).map(row => ({
+      ...row,
+      runtimeLabel: runtimeMeta(normalizeRuntimeId(row.runtime)).label,
+    }));
+    const filteredRuntimeEntries = runtimeEntries.filter(
+      row => !filter.runtime || row.runtimeLabel === filter.runtime,
+    );
+
+    const availableRuntimeOrder: RuntimeLabel[] = [];
+    for (const rt of ["Claude Code", "Codex", "Antigravity"] as RuntimeLabel[]) {
+      const hasInSummary = runtimeEntries.some(r => r.runtimeLabel === rt);
+      const hasInDaily = allDaily.some(d =>
+        rt === "Claude Code"
+          ? d.claudeCostUsd > 0 || d.claudeTokens > 0
+          : rt === "Codex"
+            ? d.codexCostUsd > 0 || d.codexTokens > 0
+            : d.agyCostUsd > 0 || d.agyTokens > 0,
+      );
+      if ((hasInSummary || hasInDaily) && (!filter.runtime || filter.runtime === rt)) {
+        availableRuntimeOrder.push(rt);
+      }
+    }
+
+    const sliceCount =
+      filter.range === "24h" ? 1 : filter.range === "7d" ? 7 : filter.range === "30d" ? 30 : 90;
+    const dailySlice = allDaily.slice(-sliceCount);
+    const isFullWindow = dailySlice.length === allDaily.length && allDaily.length > 0;
+
+    const bucketTotalsByRuntime = new Map<RuntimeLabel, { cost: number; tokens: number }>();
+    const buckets: UsageBucket[] = dailySlice.map((d, i) => {
+      const byRuntimeCost: Partial<Record<RuntimeLabel, number>> = {};
+      const byRuntimeTokens: Partial<Record<RuntimeLabel, number>> = {};
+      const add = (rt: RuntimeLabel, cost: number, tokens: number) => {
+        if (filter.runtime && filter.runtime !== rt) return;
+        byRuntimeCost[rt] = cost;
+        byRuntimeTokens[rt] = tokens;
+        const cur = bucketTotalsByRuntime.get(rt) ?? { cost: 0, tokens: 0 };
+        cur.cost += cost;
+        cur.tokens += tokens;
+        bucketTotalsByRuntime.set(rt, cur);
+      };
+      add("Claude Code", d.claudeCostUsd, d.claudeTokens);
+      add("Codex", d.codexCostUsd, d.codexTokens);
+      add("Antigravity", d.agyCostUsd, d.agyTokens);
+      return {
+        key: `${filter.range}:${d.date}:${i}`,
+        label: d.date,
+        byRuntimeCost,
+        byRuntimeTokens,
+      };
+    });
+
+    const notes: string[] = [];
+    if (filter.range === "24h" && dailySlice.length > 0) {
+      notes.push("当前桥接按天聚合历史用量，24 小时视图展示最近 1 天的日统计。");
+    }
+
+    let totalCostUsd = 0;
+    let totalTokens = 0;
+    let sessions = 0;
+    let models: UsageModelRow[] = [];
+    let cacheRead = 0;
+    let output = 0;
+    let uncachedInput = 0;
+    let tokenSplitAvailable = false;
+
+    if (isFullWindow && filteredRuntimeEntries.length > 0) {
+      totalCostUsd = Number(
+        filteredRuntimeEntries.reduce((sum, r) => sum + r.costUsd, 0).toFixed(2),
+      );
+      totalTokens = filteredRuntimeEntries.reduce((sum, r) => sum + r.totalTokens, 0);
+      sessions = filter.runtime
+        ? filteredRuntimeEntries.reduce((sum, r) => sum + r.sessionCount, 0)
+        : u.activeSessions;
+      cacheRead = filteredRuntimeEntries.reduce((sum, r) => sum + r.cachedTokens, 0);
+      output = filteredRuntimeEntries.reduce((sum, r) => sum + r.outputTokens, 0);
+      uncachedInput = filteredRuntimeEntries.reduce((sum, r) => sum + r.inputTokens, 0);
+      tokenSplitAvailable = cacheRead + output + uncachedInput > 0;
+      models = filteredRuntimeEntries
+        .map(r => ({
+          model: r.label,
+          runtime: r.runtimeLabel,
+          costUsd: Number(r.costUsd.toFixed(2)),
+          tokens: r.totalTokens,
+          shareCost: totalCostUsd > 0 ? r.costUsd / totalCostUsd : 0,
+          shareTokens: totalTokens > 0 ? r.totalTokens / totalTokens : 0,
+        }))
+        .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
+    } else {
+      for (const rt of availableRuntimeOrder) {
+        const entry = bucketTotalsByRuntime.get(rt);
+        if (!entry) continue;
+        totalCostUsd += entry.cost;
+        totalTokens += entry.tokens;
+      }
+      totalCostUsd = Number(totalCostUsd.toFixed(2));
+      // Daily buckets do not include per-day session count or input/output/cache split.
+      sessions = 0;
+      tokenSplitAvailable = false;
+      models = availableRuntimeOrder
+        .map(rt => {
+          const entry = bucketTotalsByRuntime.get(rt) ?? { cost: 0, tokens: 0 };
+          return {
+            model: rt,
+            runtime: rt,
+            costUsd: Number(entry.cost.toFixed(2)),
+            tokens: entry.tokens,
+            shareCost: totalCostUsd > 0 ? entry.cost / totalCostUsd : 0,
+            shareTokens: totalTokens > 0 ? entry.tokens / totalTokens : 0,
+          };
+        })
+        .filter(row => row.costUsd > 0 || row.tokens > 0)
+        .sort((a, b) => b.costUsd - a.costUsd || b.tokens - a.tokens);
+    }
+
+    const limits: QuotaLimitItem[] = (u.quotas ?? [])
+      .map(q => {
+        const rtId = normalizeRuntimeId(q.runtime);
+        const rtLabel = runtimeMeta(rtId).label;
+        return {
+          id: q.id,
+          machineId: "",
+          machineName: "全部机器",
+          runtimeId: rtId,
+          runtime: rtLabel,
+          windowLabel: q.label,
+          kind: "percent" as const,
+          remainingPct: Math.round(q.remainingFraction * 100),
+          limited: q.remainingFraction <= 0,
+        };
+      })
+      .filter(q => !filter.runtime || q.runtime === filter.runtime)
+      .sort((a, b) => {
+        const aWarn = a.limited || (a.remainingPct ?? 100) <= 15 ? 0 : 1;
+        const bWarn = b.limited || (b.remainingPct ?? 100) <= 15 ? 0 : 1;
+        if (aWarn !== bWarn) return aWarn - bWarn;
+        return (a.remainingPct ?? 100) - (b.remainingPct ?? 100);
+      });
+
+    return {
+      range: filter.range,
+      sessions,
+      activeRuntimes: availableRuntimeOrder,
+      totalCostUsd,
+      totalTokens,
+      tokenSplit: {
+        cacheRead,
+        cacheWrite: 0,
+        output,
+        uncachedInput,
+        cacheSavingsUsd: 0,
+      },
+      buckets,
+      models,
+      limits,
+      capabilities: {
+        ranges: supportedRanges,
+        machineFilter: false,
+        tokenSplitAvailable,
+        cacheWriteAvailable: false,
+        cacheSavingsAvailable: false,
+        ...(notes.length > 0 ? { notes } : {}),
+      },
+    };
+  }
+
+  devices(): DeviceRosterItem[] {
+    if (Array.isArray(this.snapshot?.devices) && (this.snapshot.devices.length > 0 || !this.isDemo())) {
+      return this.snapshot.devices.map(d => ({ ...d }));
+    }
+    if (this.isDemo()) {
+      return this.machines().map((m, idx) => ({
+        device: m.id,
+        name: m.name,
+        role: "machine" as const,
+        platform: m.os,
+        addedAt: m.lastSeenAt ?? Date.now(),
+        current: idx === 0,
+        online: m.online,
+        securityCode: [],
+      }));
+    }
+    return [];
+  }
+
+  pendingDeviceJoins(): PendingDeviceJoin[] {
+    const raw = this.snapshot?.state.pendingDeviceJoins;
+    if (!Array.isArray(raw)) return [];
+    return raw.map(item => ({
+      id: item.id,
+      device: item.device,
+      role: item.role === "machine" ? "machine" : "client",
+      name: item.name,
+      platform: item.platform,
+      sas: item.sas,
+      expiresAt: item.expiresAtMs,
+    }));
+  }
+
+  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
+    await this.dispatchAction({
+      kind: "respondDeviceJoin",
+      id,
+      approve,
+    });
+  }
+
+  toasts(): { id: string; tone: string; title: string; detail?: string | null }[] {
+    return Array.isArray(this.snapshot?.state.toasts) ? this.snapshot.state.toasts : [];
+  }
+
+  subscribe(listener: (event: DataEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.dispatchAction({
+      kind: "sendMessage",
+      threadId,
+      text,
+      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
+    });
+  }
+
+  async steer(threadId: ThreadId, text: string): Promise<void> {
+    await this.dispatchAction({ kind: "steer", threadId, text });
+  }
+
+  async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    await this.dispatchAction({
+      kind: "queueMessage",
+      threadId,
+      text,
+      attachments: (attachments ?? []).map(a => ({ id: a.id, name: a.name, mime: a.mime, bytes: a.bytes })),
+    });
+  }
+
+  async editQueued(_threadId: ThreadId, _queuedId: string, _text: string): Promise<void> {
+    // Queue editing not yet exposed as a separate ClientAction in Rust engine.
+  }
+
+  async removeQueued(threadId: ThreadId, queuedId: string): Promise<void> {
+    await this.dispatchAction({ kind: "removeQueued", threadId, queuedId });
+  }
+
+  async interrupt(threadId: ThreadId): Promise<void> {
+    await this.dispatchAction({ kind: "interrupt", threadId });
+  }
+
+  async approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt> {
+    const outcome = await this.dispatchAction({
+      kind: "approve",
+      threadId,
+      requestId: itemId,
+      decision,
+    });
+    return {
+      decision,
+      by: "Bosun Desktop",
+      at: Date.now(),
+      signaturePreview: String(outcome.decisionId ?? "signed").slice(0, 12),
+      ...(feedback ? { feedback } : {}),
+    };
+  }
+
+  async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
+    const first = answer ? Object.values(answer)[0] : undefined;
+    await this.dispatchAction({
+      kind: "answerQuestion",
+      threadId,
+      requestId: itemId,
+      selected: first?.selected ?? [],
+      freeform: first?.other ?? null,
+    });
+  }
+
+  async reviewPlan(
+    threadId: ThreadId,
+    itemId: string,
+    decision:
+      | { start: true; mode: PermissionMode; steps?: string[]; decisions?: Record<string, string> }
+      | { start: false; feedback: string },
+  ): Promise<void> {
+    if (decision.start) {
+      await this.dispatchAction({
+        kind: "reviewPlan",
+        threadId,
+        requestId: itemId,
+        start: true,
+        mode: decision.mode,
+        ...(decision.steps ? { steps: decision.steps } : {}),
+        ...(decision.decisions ? { decisions: decision.decisions } : {}),
+      });
+    } else {
+      await this.dispatchAction({
+        kind: "reviewPlan",
+        threadId,
+        requestId: itemId,
+        start: false,
+        feedback: decision.feedback,
+      });
+    }
+  }
+
+  async provideSecret(threadId: ThreadId, itemId: string, value: string, _delivery: SecretDelivery): Promise<void> {
+    await this.dispatchAction({
+      kind: "provideSecret",
+      threadId,
+      requestId: itemId,
+      value,
+    });
+  }
+
+  async declineSecret(_threadId: ThreadId, _itemId: string): Promise<void> {
+    // Decline handled locally if unsupported by remote engine.
+  }
+
+  private findSubtaskThreadId(subtaskId: string): string {
+    return this.subtasks().find(s => s.id === subtaskId)?.parentThreadId ?? "";
+  }
+
+  async replyToSubtask(subtaskId: string, text: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "replySubtask",
+      threadId: this.findSubtaskThreadId(subtaskId),
+      subtaskId,
+      text,
+    });
+  }
+
+  async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
+    if (decision === "decline") {
+      await this.cancelSubtask(subtaskId);
+    } else {
+      await this.replyToSubtask(subtaskId, "Approved");
+    }
+  }
+
+  async cancelSubtask(subtaskId: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "cancelSubtask",
+      threadId: this.findSubtaskThreadId(subtaskId),
+      subtaskId,
+    });
+  }
+
+  async retrySubtask(subtaskId: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "retrySubtask",
+      threadId: this.findSubtaskThreadId(subtaskId),
+      subtaskId,
+    });
+  }
+
+  async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "openArtifact",
+      threadId,
+      artifactId,
+      openBrowser: true,
+    });
+  }
+
+  async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    const outcome = await this.dispatchAction({
+      kind: "createThread",
+      machineId: input.machineId,
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      workspaceMode: input.workspaceMode,
+      runtimeId: input.runtimeId,
+      ...(input.model ? { model: input.model } : {}),
+      permissionMode: input.permissionMode,
+      text: input.text,
+    });
+    return String(outcome.threadId ?? "");
+  }
+
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+    const existing = this.snapshot?.state.threads?.find(t => t.id === threadId);
+    const expectedRuntimeEpoch =
+      typeof existing?.runtimeEpoch === "number" ? existing.runtimeEpoch : undefined;
+    await this.dispatchAction({
+      kind: "setThreadModel",
+      threadId,
+      ...(choice.runtimeId ? { runtimeId: choice.runtimeId } : {}),
+      ...(expectedRuntimeEpoch !== undefined ? { expectedRuntimeEpoch } : {}),
+      ...(choice.model ? { model: choice.model } : {}),
+      ...(choice.effort ? { effort: choice.effort } : {}),
+      ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+    });
+  }
+
+  async setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void> {
+    await this.dispatchAction({ kind: "setThreadPermissionMode", threadId, mode });
+  }
+
+  async markThreadRead(threadId: ThreadId): Promise<void> {
+    await this.dispatchAction({ kind: "markThreadRead", threadId });
+  }
+
+  async setThreadPinned(threadId: ThreadId, pinned: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "setThreadPinned", threadId, pinned });
+  }
+
+  async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
+  }
+
+  async setWorkspaceCleanup(): Promise<void> {
+    // Managed by daemon policy.
+  }
+
+  async sendDesktopEmailOtp(serviceUrl: string, email: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "sendEmailOtp",
+      serviceUrl,
+      email: email.trim(),
+    });
+  }
+
+  async signInDesktopEmailOtp(serviceUrl: string, email: string, otp: string): Promise<DesktopSignInOutcome> {
+    const outcome = await this.dispatchAction({
+      kind: "signInEmailOtp",
+      serviceUrl,
+      email: email.trim(),
+      otp: otp.trim(),
+    });
+    if (outcome.kind === "enrollmentRequired") {
+      return {
+        kind: "enrollmentRequired",
+        accountId: String(outcome.accountId ?? ""),
+        email: String(outcome.email ?? email.trim()),
+        sponsorOnline: outcome.sponsorOnline === true,
+        sponsorReachable: outcome.sponsorReachable === true,
+        pairV1: outcome.pairV1 === true,
+        hasPassphraseVault: outcome.hasPassphraseVault === true,
+      };
+    }
+    return {
+      kind: "signedIn",
+      accountId: String(outcome.accountId ?? this.accountId ?? ""),
+      email: String(outcome.email ?? this.email ?? email.trim()),
+    };
+  }
+
+  async recoverDesktopAccountWithCode(
+    serviceUrl: string,
+    accountId: string,
+    recoveryCode: string,
+    email?: string,
+  ): Promise<{ accountId: string; email: string }> {
+    const outcome = await this.dispatchAction({
+      kind: "recoverAccountWithCode",
+      serviceUrl,
+      accountId,
+      recoveryCode: recoveryCode.trim(),
+      ...(email?.trim() ? { email: email.trim() } : {}),
+    });
+    return {
+      accountId: String(outcome.accountId ?? this.accountId ?? accountId),
+      email: String(outcome.email ?? this.email ?? email ?? ""),
+    };
+  }
+
+  async startDesktopPairing(
+    serviceUrl: string,
+    accountId: string,
+    email?: string,
+  ): Promise<DesktopPairingStarted> {
+    const outcome = await this.dispatchAction({
+      kind: "startDevicePairing",
+      serviceUrl,
+      accountId,
+      ...(email?.trim() ? { email: email.trim() } : {}),
+    });
+    return {
+      pairingId: String(outcome.pairingId ?? ""),
+      sas: String(outcome.sas ?? ""),
+      expiresAt: typeof outcome.expiresAt === "number" ? outcome.expiresAt : Date.now() + 5 * 60_000,
+      autoCompleting: outcome.autoCompleting === true,
+    };
+  }
+
+  async cancelDesktopPairing(): Promise<void> {
+    await this.dispatchAction({ kind: "cancelDevicePairing" });
+  }
+
+  async connectDesktopRelay(relayUrl: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "connectLiveRelay",
+      relayUrl,
+    });
+  }
+
+  async signOutDesktop(): Promise<void> {
+    await this.dispatchAction({ kind: "signOut" });
+  }
+
+  wakeJobs(): WakeJobRecord[] {
+    const raw = this.snapshot?.state.wakeJobs;
+    if (!Array.isArray(raw)) return [];
+    return raw.map(job => ({
+      ...job,
+      ...(Array.isArray(job.recentRuns) ? { recentRuns: [...job.recentRuns] } : {}),
+    }));
+  }
+
+  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({
+      kind: "refreshWakeJobs",
+      ...(machineId ? { machineId } : {}),
+    });
+    if (!Array.isArray(outcome.jobs)) {
+      throw new ProtocolError("invalid_response", "守护进程未返回有效的定时任务列表");
+    }
+  }
+
+  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({
+      kind: "scheduleWake",
+      threadId: input.threadId,
+      machineId: input.machineId,
+      title: input.title,
+      wakeKind: input.kind,
+      ...(input.action ? { action: input.action } : {}),
+      ...(input.continuationPrompt ? { continuationPrompt: input.continuationPrompt } : {}),
+      timezone: input.timezone,
+      ...(input.runAtMs !== undefined ? { runAtMs: input.runAtMs } : {}),
+      ...(input.delayMs !== undefined ? { delayMs: input.delayMs } : {}),
+      ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+      ...(input.cronExpr ? { cronExpr: input.cronExpr } : {}),
+      ...(input.misfirePolicy ? { misfirePolicy: input.misfirePolicy } : {}),
+      ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
+      ...(input.minIntervalMs !== undefined ? { minIntervalMs: input.minIntervalMs } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || typeof job.id !== "string" || !job.id.trim()) {
+      throw new ProtocolError("invalid_response", "守护进程未确认定时唤醒计划");
+    }
+    return job;
+  }
+
+  async pauseWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "pauseWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认暂停该定时唤醒");
+    }
+  }
+
+  async resumeWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "resumeWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认恢复该定时唤醒");
+    }
+  }
+
+  async cancelWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "cancelWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认取消该定时唤醒");
+    }
+  }
+
+  async deleteWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "deleteWake", jobId });
+    if (outcome.deleted !== true) {
+      throw new ProtocolError("invalid_response", "守护进程未确认删除该定时唤醒");
+    }
+  }
+
+  async refreshUsage(machineId?: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    await this.dispatchAction({
+      kind: "refreshUsage",
+      ...(machineId ? { machineId } : {}),
+    });
+  }
+
+  async refreshRuntimes(machineId: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    await this.dispatchAction({
+      kind: "refreshRuntimes",
+      machineId,
+    });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.abortController?.abort();
+    this.listeners.clear();
+  }
+}

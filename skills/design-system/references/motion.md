@@ -6,7 +6,7 @@ Purpose: durations, easings and patterns for interface motion, plus loading indi
 
 1. Motion explains a change (something appeared, moved, finished). It never decorates.
 2. Fast and direct. Nothing in product UI takes longer than 300ms, except progress and loading loops.
-3. Animate `opacity` and `transform` only. Color transitions on hover are the one exception.
+3. Animate `opacity` and `transform` only. Exceptions: color transitions on hover, determinate progress bar width updates, and the shared `SegmentedControl` gliding capsule indicator transitioning `width` alongside `transform` (`translate3d`) over `205ms` to adapt to the active label width.
 
 ## Durations
 
@@ -40,6 +40,7 @@ Do not invent other curves. No spring, bounce or overshoot.
 | Drawer | `translateX(-100%)` or `translateY(100%) → 0`, 300ms ease-out | 200ms ease-in |
 | Toast | `translateY(6px)` + fade, 200ms ease-out | fade 300ms ease-in after 6s (errors stay until dismissed) |
 | Accordion | `grid-template-rows: 0fr → 1fr`, 300ms ease-in-out, content fades in | reverse |
+| Capsule tab / segmented indicator | `transform` (`translate3d`) + `width`, `205ms cubic-bezier(0.22, 1, 0.36, 1)` on active value transition only; instant on first paint, resize, orientation, font load, count change, and scroll; observers never rebind on selection | instant under `prefers-reduced-motion: reduce` |
 | New list item | fade + `translateY(6px)`, 200ms ease-out, no stagger beyond 3 items | fade |
 
 Clickable cards change border or background on hover. A 2px lift (`translateY(-2px)`, 200ms ease-out) is acceptable for media cards only.
@@ -84,6 +85,6 @@ Skeleton rules:
 - Hover scale on cards or buttons (`scale(1.05)`).
 - Long fades (500ms+) on page load, staggered cascades of every card.
 - Animated gradients, glowing pulses, floating blobs, confetti for routine success.
-- Animating `width`, `height`, `top`, `left`, `box-shadow` or `filter` for effects.
+- Animating `height`, `top`, `left`, `box-shadow` or `filter` for decorative effects (the gliding capsule indicator may transition `transform` and `width` strictly to adapt to the active label width over `205ms`).
 - Typewriter effects on static text or numbers counting up from zero on every visit.
 - Infinite animations on anything that is not actively loading.

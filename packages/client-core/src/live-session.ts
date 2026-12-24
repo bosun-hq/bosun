@@ -1,0 +1,4803 @@
+import { sealBox, sha256 } from "@bosun/crypto";
+import {
+  BlobIntegrityError,
+  BlobNetworkError,
+  BlobNotFoundError,
+  BlobQuotaError,
+  BlobStorageUnavailableError,
+  ThreadBlobTransfers,
+} from "@bosun/crypto/blob-transfer";
+import { S3ClientError, UserS3Client } from "@bosun/crypto/s3-client";
+import {
+  AccountSettingsSubscription,
+  readUserS3StorageSetting,
+} from "@bosun/identity/account-settings";
+import {
+  authenticateThreadMeta,
+  buildCommand,
+  DeviceList,
+  isDeviceId,
+  Keyring,
+  newThread,
+  openCommand,
+  openDiscovery,
+  openGrant,
+  openThreadFrame,
+  openThreadRecord,
+  PAIR_TTL_MS,
+  readProjectSummaries,
+  readRuntimeSummaries,
+  readUsageSummary,
+  RUNTIME_IDS,
+  runPairSponsor,
+  waitForPair,
+  WebSocketRendezvous,
+  type CommittedKey,
+  type DeviceIdentity,
+  type PairRequest,
+  type RendezvousLink,
+} from "@bosun/identity";
+import {
+  b64u,
+  buildMeta,
+  compareReadPosition,
+  EMPTY_META_CURSOR,
+  equalMetaCursor,
+  extendMetaCursor,
+  fromB64u,
+  HlcClock,
+  META_FUTURE_MS,
+  mergeMeta,
+  metaEnvelopeDigest,
+  parseArtifactRecord,
+  parseMetaStreamCursor,
+  ProtocolError,
+  relayAuthResponse,
+  type ArtifactRecordData,
+  type CommandEnvelope,
+  type MetaState,
+  type MetaStreamCursor,
+  type MetaUpdate,
+  type PermissionMode,
+  type ReadPosition,
+  type RecordBody,
+  type UserS3StorageConfig,
+  type WorkspaceCleanupAfter,
+} from "@bosun/protocol";
+import {
+  compileStaticSiteBundle,
+  MAX_WEB_SINGLE_ARTIFACT_BYTES,
+  MAX_WEB_SITE_ARCHIVE_BYTES,
+} from "./artifact-bundle.ts";
+import { machineInviteCommand } from "./machine-onboarding.ts";
+import {
+  collectAuthoritativeFileDiffs,
+  formatApprovalCommand,
+  parseRecordFileChanges,
+} from "./models/diff-parser.ts";
+import { formatRelativeTime } from "./models/format.ts";
+import { runtimeMeta } from "./models/runtime-visibility.ts";
+import type { WebLocalStore } from "./indexeddb-local-store.ts";
+import type {
+  BrowserShareSessionRecord,
+  ChildDecisionRecord,
+  CreateBrowserShareInput,
+  CreateWebhookInput,
+  DeliveryWatchRecord,
+  IngestWebhookInput,
+  PlanConfirmOutcomeRecord,
+  PlanLifecycleRecord,
+  PlanWorkItemRecord,
+  ScheduleWakeInput,
+  SubmitDeliveryWatchEventInput,
+  WakeJobRecord,
+  WatchEventOutcomeRecord,
+  WebhookBindingRecord,
+  WebhookIngestOutcomeRecord,
+  WebhookIngestResultRecord,
+} from "./automation.ts";
+import type {
+  ApprovalDecision,
+  ApprovalItem,
+  ApprovalReceipt,
+  ArtifactItem,
+  AttentionItem,
+  BosunDataSource,
+  ConnectionState,
+  CreateThreadInput,
+  DataEvent,
+  DeviceRosterItem,
+  Machine,
+  MachineId,
+  MachineInviteCandidate,
+  MachineInviteHandle,
+  MachineInviteSasPrompt,
+  ModelChoice,
+  PendingAttachment,
+  PendingDeviceJoin,
+  PlanDecisionFork,
+  PlanReviewItem,
+  QuestionAnswer,
+  QuestionItem,
+  QuestionPrompt,
+  RuntimeId,
+  RuntimeLabel,
+  SecretDelivery,
+  SubtaskItem,
+  SubtaskPhase,
+  SubtaskState,
+  ThreadBadge,
+  ThreadId,
+  ThreadSnapshot,
+  ThreadSummary,
+  TimelineItem,
+  ToolStep,
+  UsageRange,
+  UsageSnapshot,
+  WebPushRegistrationPayload,
+} from "./types.ts";
+import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
+import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
+
+export interface WebLiveSessionOptions {
+  relayUrl: string;
+  accountId: string;
+  keyStore: DeviceKeyStore;
+  localStore: WebLocalStore;
+  allowInsecureLoopback?: boolean;
+  openSocket?: (url: string) => WebSocket;
+  fetchImpl?: FetchLike;
+  initialDeviceEntries?: readonly unknown[];
+  /** Timeout waiting for real daemon `command_result` acknowledgment (ms). Defaults to 15000. */
+  commandAckTimeoutMs?: number;
+  /** Timeout waiting for relay `push_registered` acknowledgment (ms). Defaults to 5000. */
+  pushAckTimeoutMs?: number;
+  /** Optional BYOS S3 client factory override (used by isolated tests without network access). */
+  s3ClientFactory?: (config: UserS3StorageConfig) => Pick<UserS3Client, "downloadBlob">;
+  /** When true, restore fails if persisted device keys are absent instead of generating new ones. */
+  requireExistingKeys?: boolean;
+}
+
+const SETTING_DEVS_CACHE = "sync.devs.v0";
+const SETTING_GRANTS_CACHE = "sync.grants.v0";
+const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
+const SETTING_PENDING_META = "sync.pending_meta.v0";
+const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
+const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
+
+interface StreamItemState {
+  itemId: string;
+  chunks: Map<number, string>;
+  fallback: string;
+  startedAt: number;
+}
+
+interface ThreadStreamState {
+  assistant: StreamItemState | null;
+  reasoning: StreamItemState | null;
+  finalizedItems: Set<string>;
+}
+
+interface ThreadRunEntry {
+  status: string;
+  pos: ReadPosition;
+}
+
+interface ThreadRunState {
+  runs: Map<string, ThreadRunEntry>;
+  latestRunId: string | null;
+  latestRunPos: ReadPosition | null;
+  /** Fallback for streams that emit assistant frames/records without `kind: "run"` records. */
+  untrackedStreaming: boolean;
+}
+
+function isActiveRunStatus(status: string | undefined): boolean {
+  return status === "running" || status === "pending" || status === "waiting";
+}
+
+function isTerminalRunStatus(status: string | undefined): boolean {
+  return (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "cancelled" ||
+    status === "declined"
+  );
+}
+
+interface ActiveMetaSub {
+  id: string;
+  live: boolean;
+  cursor: MetaStreamCursor;
+}
+
+interface PendingOutboundMeta {
+  threadId: ThreadId;
+  update: MetaUpdate;
+  inFlightDigest?: string;
+}
+
+function assembleStreamItem(buf: StreamItemState): string {
+  const ordered = [...buf.chunks.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, chunk]) => chunk)
+    .join("");
+  return ordered + buf.fallback;
+}
+
+function isIncomingUnreadRecord(body: { kind?: unknown; status?: unknown }): boolean {
+  const kind = typeof body.kind === "string" ? body.kind : "";
+  const status = typeof body.status === "string" ? body.status : "completed";
+  switch (kind) {
+    case "assistant_message":
+      return status !== "running";
+    case "approval_request":
+    case "question":
+    case "plan_review":
+    case "secret_request":
+    case "task":
+    case "error":
+      return true;
+    default:
+      return false;
+  }
+}
+
+function randomCommandId(): string {
+  return `cmd_${b64u(crypto.getRandomValues(new Uint8Array(18)))}`;
+}
+
+function normalizeLiveMode(raw: unknown): PermissionMode {
+  if (raw === "read_only" || raw === "approval_required" || raw === "auto_edit" || raw === "full_access") {
+    return raw;
+  }
+  if (raw === "auto") return "auto_edit";
+  return "auto_edit";
+}
+
+function normalizeLiveRuntimeId(raw: unknown): RuntimeId {
+  if (raw === "claude" || raw === "codex" || raw === "agy") return raw;
+  return "claude";
+}
+
+function parseMarkdownPlanSteps(markdown: string): string[] {
+  const lines = markdown
+    .split("\n")
+    .map(l => l.replace(/^\s*(?:\d+\.|[-*])\s*/, "").trim())
+    .filter(l => l.length > 0 && !l.startsWith("#"));
+  return lines.length > 0 ? lines : (markdown.trim() ? [markdown.trim()] : []);
+}
+
+function parsePlanDecisions(raw: unknown, chosenMap?: Record<string, unknown>): PlanDecisionFork[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PlanDecisionFork[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const obj = entry as Record<string, unknown>;
+    const id = typeof obj.id === "string" ? obj.id : "";
+    const question = typeof obj.question === "string"
+      ? obj.question
+      : typeof obj.prompt === "string"
+        ? obj.prompt
+        : "";
+    const options = Array.isArray(obj.options)
+      ? obj.options.filter((o): o is string => typeof o === "string" && o.length > 0)
+      : [];
+    if (!id || !question || options.length === 0) continue;
+    const recommended = typeof obj.recommended === "string"
+      ? obj.recommended
+      : typeof obj.selected === "string"
+        ? obj.selected
+        : undefined;
+    const chosenRaw = chosenMap && typeof chosenMap[id] === "string"
+      ? (chosenMap[id] as string)
+      : typeof obj.chosen === "string"
+        ? obj.chosen
+        : undefined;
+    out.push({
+      id,
+      question,
+      options,
+      ...(recommended ? { recommended } : {}),
+      ...(chosenRaw ? { chosen: chosenRaw } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+function parseSubtaskState(raw: unknown): SubtaskState {
+  switch (raw) {
+    case "waiting_approval":
+    case "waiting_input":
+    case "queued":
+    case "running":
+    case "done":
+    case "failed":
+    case "cancelled":
+    case "paused":
+      return raw;
+    default:
+      return "queued";
+  }
+}
+
+function parseSubtaskPhase(raw: unknown): SubtaskPhase | undefined {
+  switch (raw) {
+    case "planning":
+    case "building":
+    case "testing":
+    case "reviewing":
+    case "blocked":
+    case "done":
+    case "failed":
+    case "cancelled":
+      return raw;
+    default:
+      return undefined;
+  }
+}
+
+function recordBodyToTimelineItem(
+  body: RecordBody,
+  machineName: string,
+  ctx?: {
+    threadId?: ThreadId;
+    threadTitle?: string;
+    runtimeLabel?: RuntimeLabel;
+    machinesMap?: Map<MachineId, Machine>;
+    projectPath?: string;
+  },
+): TimelineItem | null {
+  const data = (body.data ?? {}) as Record<string, unknown>;
+  const ts = typeof body.ts === "number" ? body.ts : Date.now();
+  const runtimeLabel: RuntimeLabel = ctx?.runtimeLabel ?? "Claude Code";
+  const projectPath = ctx?.projectPath || undefined;
+  switch (body.kind) {
+    case "user_message":
+      return {
+        kind: "user",
+        id: body.item,
+        md: typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
+        ts,
+      };
+    case "assistant_message":
+      return {
+        kind: "assistant",
+        id: body.item,
+        md: typeof data.markdown === "string" ? data.markdown : typeof data.text === "string" ? data.text : "",
+        streaming: body.status === "running",
+        ...(body.status === "interrupted" ? { interrupted: true } : {}),
+        ...(typeof body.run === "string" ? { run: body.run } : {}),
+        ts,
+      };
+    case "reasoning":
+      return {
+        kind: "reasoning",
+        id: body.item,
+        summary: "思考过程",
+        text: typeof data.text === "string" ? data.text : "",
+        durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
+        ts,
+      };
+    case "file_change": {
+      const diffs = parseRecordFileChanges(data.changes, { ...(projectPath ? { projectPath } : {}) });
+      if (diffs.length === 0) return null;
+      const stepStatus: ToolStep["status"] =
+        body.status === "completed"
+          ? "ok"
+          : body.status === "running" || body.status === "pending" || body.status === "waiting"
+            ? "running"
+            : body.status === "interrupted" || body.status === "cancelled"
+              ? "interrupted"
+              : "failed";
+      const verbOf = (kind: "add" | "update" | "delete") =>
+        kind === "add" ? "新建" : kind === "delete" ? "删除" : "编辑";
+      const steps: ToolStep[] = diffs.map((diff, idx) => ({
+        id: `${body.item}:${idx}`,
+        kind: "edit",
+        status: stepStatus,
+        title: `${verbOf(diff.kind)} ${diff.path}`,
+        code: diff.path,
+        duration: "",
+        diff,
+      }));
+      const summary = diffs.length === 1
+        ? `${verbOf(diffs[0]!.kind)} ${diffs[0]!.path}`
+        : `变更 ${diffs.length} 个文件`;
+      return {
+        kind: "tool_run",
+        id: body.item,
+        summary,
+        steps,
+        ts,
+      };
+    }
+    case "approval_request": {
+      const state = body.status === "waiting"
+        ? "pending"
+        : body.status === "completed"
+          ? "approved"
+          : body.status === "cancelled"
+            ? "cancelled"
+            : "declined";
+      const approvalType: ApprovalItem["type"] =
+        data.type === "file_change" || data.type === "network" || data.type === "tool" ? data.type : "command";
+      const diffs = parseRecordFileChanges(data.changes ?? data.diffs, { ...(projectPath ? { projectPath } : {}) });
+      const rawHosts = Array.isArray(data.hosts)
+        ? (data.hosts as unknown[]).filter((h): h is string => typeof h === "string" && h.length > 0)
+        : undefined;
+      const rawScope = Array.isArray(data.scope)
+        ? (data.scope as unknown[]).filter((s): s is string => typeof s === "string")
+        : undefined;
+      const onceOnly = rawScope !== undefined && rawScope.length > 0 && !rawScope.includes("session")
+        ? true
+        : undefined;
+      const resObj = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : undefined;
+      const rawDecision = resObj?.decision;
+      const receipt: ApprovalReceipt | undefined =
+        resObj &&
+        (rawDecision === "approve_once" || rawDecision === "approve_session" || rawDecision === "decline")
+          ? {
+              decision: rawDecision,
+              by: typeof resObj.by === "string" ? resObj.by : machineName,
+              at: typeof resObj.at === "number" ? resObj.at : ts,
+              signaturePreview: typeof data.bind === "string" ? data.bind.slice(0, 12) : "",
+            }
+          : undefined;
+      return {
+        kind: "approval",
+        id: body.item,
+        requestId: typeof data.request === "string" ? data.request : body.item,
+        bindDigest: typeof data.bind === "string" ? data.bind : "",
+        type: approvalType,
+        who: machineName,
+        cwd: typeof data.cwd === "string" ? data.cwd : "",
+        command: formatApprovalCommand(data, diffs),
+        reason: typeof data.reason === "string" ? data.reason : "",
+        state,
+        ...(onceOnly ? { onceOnly: true } : {}),
+        ...(diffs.length > 0 ? { diffs } : {}),
+        ...(rawHosts && rawHosts.length > 0 ? { hosts: rawHosts } : {}),
+        ...(receipt ? { receipt } : {}),
+        ts,
+      };
+    }
+    case "plan_review": {
+      const state: PlanReviewItem["state"] = body.status === "waiting"
+        ? "waiting"
+        : body.status === "completed"
+          ? "approved"
+          : body.status === "cancelled"
+            ? "cancelled"
+            : "declined";
+      const resolutionObj = data.resolution && typeof data.resolution === "object"
+        ? (data.resolution as Record<string, unknown>)
+        : undefined;
+      const resolutionSteps = Array.isArray(resolutionObj?.steps)
+        ? (resolutionObj.steps as unknown[]).filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+        : undefined;
+      const markdown = typeof data.markdown === "string" ? data.markdown : "";
+      const steps = resolutionSteps && resolutionSteps.length > 0
+        ? resolutionSteps
+        : parseMarkdownPlanSteps(markdown);
+      const rawModes = Array.isArray(data.modes) ? data.modes : [];
+      const allowedModes: PermissionMode[] = rawModes
+        .map(m => normalizeLiveMode(m))
+        .filter((m, idx, arr) => arr.indexOf(m) === idx);
+      const currentMode = normalizeLiveMode(data.currentMode);
+      const effectiveModes: PermissionMode[] = allowedModes.length > 0
+        ? allowedModes
+        : currentMode === "read_only"
+          ? ["read_only"]
+          : currentMode === "approval_required"
+            ? ["read_only", "approval_required"]
+            : ["read_only", "approval_required", "auto_edit"];
+      const chosenModeRaw = resolutionObj?.effectiveMode ?? resolutionObj?.mode;
+      const chosenMode = typeof chosenModeRaw === "string" ? normalizeLiveMode(chosenModeRaw) : undefined;
+      const chosenDecisionMap = resolutionObj?.decisions && typeof resolutionObj.decisions === "object"
+        ? (resolutionObj.decisions as Record<string, unknown>)
+        : undefined;
+      const decisions = parsePlanDecisions(data.decisions, chosenDecisionMap);
+      const feedback = typeof resolutionObj?.feedback === "string" ? resolutionObj.feedback : undefined;
+      const requestId = typeof data.request === "string" ? data.request : body.item;
+      const bindDigest = typeof data.bind === "string" ? data.bind : undefined;
+      const planHash = typeof data.planHash === "string" ? data.planHash : undefined;
+      const title = typeof data.title === "string" && data.title.trim() ? data.title : "执行计划";
+      return {
+        kind: "plan_review",
+        id: body.item,
+        requestId,
+        ...(bindDigest ? { bindDigest } : {}),
+        ...(planHash ? { planHash } : {}),
+        machine: machineName,
+        runtime: runtimeLabel,
+        title,
+        steps,
+        ...(decisions ? { decisions } : {}),
+        allowedModes: effectiveModes,
+        currentMode,
+        state,
+        ...(state === "approved" ? { continuousAutoRun: true } : {}),
+        ...(chosenMode ? { chosenMode } : {}),
+        ...(feedback ? { feedback } : {}),
+        ...(state === "approved"
+          ? { resolution: `已确认并开始执行${chosenMode ? `（${chosenMode}）` : ""}` }
+          : state === "declined"
+            ? { resolution: feedback ? `已发回修改：${feedback}` : "已发回修改" }
+            : {}),
+        ts,
+      };
+    }
+    case "question": {
+      const rawQuestions = Array.isArray(data.questions) ? data.questions : [];
+      const questions: QuestionPrompt[] = rawQuestions
+        .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
+        .map((q, idx) => ({
+          id: typeof q.id === "string" ? q.id : `q_${idx}`,
+          header: typeof q.header === "string" ? q.header : "确认项",
+          prompt: typeof q.prompt === "string" ? q.prompt : "",
+          multiSelect: Boolean(q.multiSelect ?? q.multi_select),
+          allowOther: Boolean(q.allowOther ?? q.allow_other),
+          options: Array.isArray(q.options)
+            ? (q.options as Record<string, unknown>[]).map(o => ({
+                label: typeof o.label === "string" ? o.label : "",
+                ...(typeof o.description === "string" ? { description: o.description } : {}),
+                ...(o.recommended === true ? { recommended: true } : {}),
+              }))
+            : [],
+        }));
+      const qState: QuestionItem["state"] = body.status === "waiting"
+        ? "waiting"
+        : body.status === "completed"
+          ? "answered"
+          : "skipped";
+      return {
+        kind: "question",
+        id: body.item,
+        ...(typeof data.request === "string" ? { requestId: data.request } : {}),
+        ...(typeof data.bind === "string" ? { bindDigest: data.bind } : {}),
+        machine: machineName,
+        runtime: runtimeLabel,
+        questions,
+        state: qState,
+        ts,
+      };
+    }
+    case "task": {
+      const taskId = typeof data.task === "string" ? data.task : body.item;
+      const attemptId = typeof data.attempt === "string" ? data.attempt : undefined;
+      const targetMachineId = typeof data.target === "string"
+        ? data.target
+        : typeof data.machine === "string"
+          ? data.machine
+          : undefined;
+      const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
+      const taskRuntimeId = normalizeLiveRuntimeId(data.runtime);
+      const taskState = parseSubtaskState(data.state ?? body.status);
+      const phase = parseSubtaskPhase(data.phase);
+      const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
+      const attemptNum = attemptNumMatch ? Number(attemptNumMatch[1]) : undefined;
+      const dependsOn = Array.isArray(data.dependsOn)
+        ? (data.dependsOn as unknown[]).filter((d): d is string => typeof d === "string")
+        : undefined;
+      return {
+        kind: "subtask",
+        id: taskId,
+        parentThreadId: ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : ""),
+        parentThreadTitle: ctx?.threadTitle ?? "",
+        ...(typeof data.childThread === "string" ? { childThreadId: data.childThread } : {}),
+        title: typeof data.title === "string" && data.title
+          ? data.title
+          : typeof data.summary === "string" && data.summary
+            ? data.summary
+            : taskId,
+        ...(targetMachineId ? { machineId: targetMachineId } : {}),
+        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ?? machineName),
+        ...(machineEntry ? { machineOnline: machineEntry.online } : {}),
+        runtime: runtimeMeta(taskRuntimeId).label,
+        ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
+        state: taskState,
+        ...(phase ? { phase } : {}),
+        ...(typeof data.currentAction === "string" ? { currentAction: data.currentAction } : {}),
+        ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
+        ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
+        ...(typeof data.error === "string"
+          ? { errorDetail: data.error }
+          : typeof data.errorDetail === "string"
+            ? { errorDetail: data.errorDetail }
+            : {}),
+        ...(typeof data.result === "string"
+          ? { resultSummary: data.result }
+          : typeof data.resultSummary === "string"
+            ? { resultSummary: data.resultSummary }
+            : {}),
+        ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
+        ...(attemptId ? { attemptId } : {}),
+        ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
+        ...(taskState === "failed" || taskState === "cancelled" ? { canRetry: true } : {}),
+        summary: typeof data.summary === "string" ? data.summary : typeof data.text === "string" ? data.text : taskId,
+        updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
+        ts,
+      };
+    }
+    case "secret_request": {
+      const rawStatus = body.status as string;
+      const st = rawStatus === "waiting"
+        ? "waiting"
+        : rawStatus === "completed"
+          ? "saved"
+          : rawStatus === "deleted"
+            ? "deleted"
+            : "declined";
+      return {
+        kind: "secret",
+        id: body.item,
+        machine: machineName,
+        runtime: runtimeLabel,
+        label: typeof data.label === "string" ? data.label : typeof data.env === "string" ? data.env : "SECRET",
+        reason: typeof data.reason === "string" ? data.reason : typeof data.description === "string" ? data.description : "",
+        ...(typeof data.url === "string" ? { url: data.url } : {}),
+        consumer: data.consumer && typeof data.consumer === "object"
+          ? { kind: "http", host: String((data.consumer as Record<string, unknown>).host ?? machineName) }
+          : null,
+        login: data.login && typeof data.login === "object"
+          ? { runtime: String((data.login as Record<string, unknown>).runtime ?? "") }
+          : null,
+        ttlHours: typeof data.ttlHours === "number" ? data.ttlHours : 2,
+        state: st,
+        ts,
+      };
+    }
+    case "artifact": {
+      let parsed: ReturnType<typeof parseArtifactRecord>;
+      try {
+        parsed = parseArtifactRecord(body);
+      } catch {
+        return null;
+      }
+      const d = parsed.data;
+      const mime =
+        d.artifactKind === "html"
+          ? "text/html"
+          : d.artifactKind === "site"
+            ? "application/zip"
+            : d.artifactKind === "markdown"
+              ? "text/markdown"
+              : "text/plain";
+      if (d.state === "deleted") {
+        return {
+          kind: "artifact",
+          id: body.item,
+          title: d.title,
+          artifactKind: d.artifactKind,
+          version: d.version,
+          bytes: 0,
+          mime,
+          state: "deleted",
+          ts: d.updatedAt,
+        };
+      }
+      return {
+        kind: "artifact",
+        id: body.item,
+        title: d.title,
+        artifactKind: d.artifactKind,
+        version: d.version,
+        bytes: d.bytes,
+        mime,
+        state: "active",
+        ts: d.updatedAt,
+      };
+    }
+    case "notice":
+    case "error":
+      return {
+        kind: "notice",
+        id: body.item,
+        tone: body.kind === "error" ? "danger" : "info",
+        title: typeof data.title === "string" ? data.title : body.kind === "error" ? "运行异常" : "提示",
+        body: typeof data.body === "string" ? data.body : typeof data.message === "string" ? data.message : "",
+        ts,
+      };
+    default:
+      return null;
+  }
+}
+
+/**
+ * Browser-native E2EE live session implementing `BosunDataSource`.
+ * Connects `WebDeviceKeys` + `IndexedDbLocalStore` + Bosun's authenticated Relay WebSocket
+ * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
+ * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
+ */
+export class WebLiveSession implements BosunDataSource {
+  readonly mode = "live" as const;
+  readonly accountId: string;
+  readonly relayUrl: string;
+  deviceId: string | undefined;
+
+  private readonly socketUrl: string;
+  private readonly keyStore: DeviceKeyStore;
+  private readonly localStore: WebLocalStore;
+  private readonly openSocket: (url: string) => WebSocket;
+  private readonly fetchImpl: FetchLike | undefined;
+  private readonly s3ClientFactory:
+    | ((config: UserS3StorageConfig) => Pick<UserS3Client, "downloadBlob">)
+    | undefined;
+  private readonly allowInsecureLoopback: boolean;
+  private accountSettingsSub: AccountSettingsSubscription | null = null;
+  private readonly listeners = new Set<(event: DataEvent) => void>();
+
+  private device: DeviceIdentity | null = null;
+  private list: DeviceList;
+  private readonly keyrings = new Map<string, Keyring>();
+  private readonly openedKeyMaterials = new Map<string, CommittedKey>();
+  private readonly onlineDevices = new Set<string>();
+  private hasPresenceRoster = false;
+  private readonly pendingDeviceJoinsMap = new Map<string, PendingDeviceJoin>();
+  private readonly pendingJoinResponders = new Map<string, (approve: boolean) => void>();
+  private readonly seenJoinAnnouncements = new Set<string>();
+  private readonly claimedSponsorInvitations = new Set<string>();
+  private readonly activeSponsorControllers = new Set<AbortController>();
+  private readonly machinesMap = new Map<MachineId, Machine>();
+  private readonly threadsMap = new Map<ThreadId, ThreadSnapshot>();
+  private readonly verifiedArtifacts = new Map<
+    string,
+    { threadId: ThreadId; data: Extract<ArtifactRecordData, { state: "active" }> }
+  >();
+  private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
+  private threadDeleteSupported = false;
+  private readonly verifiedThreadHeaders = new Map<
+    ThreadId,
+    { writer: MachineId; runtimeId: RuntimeId; runtimeEpoch: number; imported: boolean }
+  >();
+  private readonly followedThreads = new Set<ThreadId>();
+  private readonly pendingEntries: unknown[] = [];
+  private readonly pendingDiscoveries: Record<string, unknown>[] = [];
+  private readonly pendingGrants: Record<string, unknown>[] = [];
+  private readonly pendingAcctMessages: Record<string, unknown>[] = [];
+  private readonly verifiedGrantEnvelopes: Record<string, unknown>[] = [];
+  private devsSynced = false;
+  private lastDevsAfter: number | null = null;
+  private grantCursor = 0;
+  private lastGrantsAfter: number | null = null;
+  private lastDiscsAfter: string | null = null;
+  private metaResumeSupported = false;
+  private hlcClock: HlcClock | null = null;
+  private readonly threadStreams = new Map<ThreadId, ThreadStreamState>();
+  private readonly threadRuns = new Map<ThreadId, ThreadRunState>();
+  private readonly threadLatestPos = new Map<ThreadId, ReadPosition>();
+  private readonly threadLatestIncomingPos = new Map<ThreadId, ReadPosition>();
+  private readonly threadMetaStates = new Map<ThreadId, MetaState>();
+  private readonly threadMetaCursors = new Map<ThreadId, MetaStreamCursor>();
+  private readonly activeMetaSubs = new Map<ThreadId, ActiveMetaSub>();
+  private readonly seenMetaDigests = new Set<string>();
+  private pendingOutboundMeta: PendingOutboundMeta[] = [];
+
+  private state: ConnectionState = "offline";
+  private socket: WebSocket | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private closed = false;
+  private readonly requireExistingKeys: boolean;
+  private authenticatedOnce = false;
+  private authRejectedError: ProtocolError | null = null;
+  private readonly authWaiters: { resolve: () => void; reject: (err: Error) => void }[] = [];
+  private blobs: ThreadBlobTransfers;
+  private readonly commandAckTimeoutMs: number;
+  private readonly pushAckTimeoutMs: number;
+  private readonly pendingCommands = new Map<
+    string,
+    {
+      resolve: (body: Record<string, unknown>) => void;
+      reject: (err: Error) => void;
+      timer: ReturnType<typeof setTimeout>;
+    }
+  >();
+  private pushWebSupported = false;
+  private pushVapidPublicKey: string | undefined;
+  private registeredWebPush: WebPushRegistrationPayload | null = null;
+  /** Set when a `push_register_web` times out on the current socket without ACK; cleared only on a fresh `welcome`. */
+  private pushWireTainted = false;
+  private pendingPushAck: {
+    resolve: (ok: boolean) => void;
+    timer: ReturnType<typeof setTimeout>;
+    payload: WebPushRegistrationPayload | null;
+    socket: WebSocket;
+  } | null = null;
+  private readonly wakeJobsByMachine = new Map<MachineId, WakeJobRecord[]>();
+  private readonly webhooksByMachine = new Map<MachineId, WebhookBindingRecord[]>();
+  private readonly plansByMachine = new Map<MachineId, PlanLifecycleRecord[]>();
+  private readonly decisionsByMachine = new Map<MachineId, ChildDecisionRecord[]>();
+  private readonly watchesByMachine = new Map<MachineId, DeliveryWatchRecord[]>();
+  private readonly browserSharesByMachine = new Map<MachineId, BrowserShareSessionRecord[]>();
+  private readonly wakeOwnerMachine = new Map<string, MachineId>();
+  private readonly webhookOwnerMachine = new Map<string, MachineId>();
+  private readonly planOwnerMachine = new Map<string, MachineId>();
+  private readonly decisionOwnerMachine = new Map<string, MachineId>();
+  private readonly watchOwnerMachine = new Map<string, MachineId>();
+  private readonly browserShareOwnerMachine = new Map<string, MachineId>();
+  private readonly planConfirmationsById = new Map<string, PlanConfirmOutcomeRecord>();
+  private readonly watchOutcomesById = new Map<string, WatchEventOutcomeRecord>();
+  private automationConnectionEpoch = 0;
+  private readonly automationHydratedEpoch = new Map<MachineId, number>();
+  private readonly automationHydrationInFlight = new Set<MachineId>();
+  private readonly wakeRefreshInFlight = new Map<MachineId, Promise<void>>();
+  private readonly wakeMutationGenByMachine = new Map<MachineId, number>();
+
+  constructor(options: WebLiveSessionOptions) {
+    const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
+    this.relayUrl = options.relayUrl;
+    this.socketUrl = validated.socketUrl;
+    this.accountId = options.accountId;
+    this.keyStore = options.keyStore;
+    this.localStore = options.localStore;
+    this.openSocket = options.openSocket ?? ((url: string) => new WebSocket(url));
+    this.fetchImpl = options.fetchImpl;
+    this.s3ClientFactory = options.s3ClientFactory;
+    this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
+    this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
+    this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
+    this.requireExistingKeys = options.requireExistingKeys ?? false;
+    this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
+    this.blobs = new ThreadBlobTransfers(
+      this.socketUrl,
+      message => this.sendWire(message),
+      () => this.threadDeleteSupported,
+      options.fetchImpl as typeof fetch | undefined,
+      options.allowInsecureLoopback ? { allowInsecureLoopback: true } : undefined,
+    );
+  }
+
+  async start(): Promise<void> {
+    this.closed = false;
+    this.authRejectedError = null;
+    this.device = await loadDeviceKeys(this.keyStore, this.requireExistingKeys);
+    this.deviceId = this.device.device;
+    this.hlcClock = new HlcClock(this.device.device);
+    await this.hydrateFromCache();
+    this.connect();
+  }
+
+  /**
+   * Resolves once the relay accepts this device's signed challenge (`welcome`), or rejects
+   * if authentication is refused (`4401`/`4403`/`unauthorized`/`revoked`), closes before
+   * authenticating, or times out.
+   */
+  waitForAuth(timeoutMs = 10_000): Promise<void> {
+    if (this.authRejectedError) return Promise.reject(this.authRejectedError);
+    if (this.authenticatedOnce && this.state === "connected") return Promise.resolve();
+    if (this.closed) {
+      return Promise.reject(new ProtocolError("auth_failed", "会话已关闭，未能完成身份验证"));
+    }
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        const idx = this.authWaiters.indexOf(entry);
+        if (idx >= 0) this.authWaiters.splice(idx, 1);
+        reject(new ProtocolError("auth_timeout", "中继身份验证超时，请检查连接后重试"));
+      }, timeoutMs);
+      const entry = {
+        resolve: () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        reject: (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      };
+      this.authWaiters.push(entry);
+    });
+  }
+
+  private settleAuthOk(): void {
+    this.authenticatedOnce = true;
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.resolve();
+    }
+  }
+
+  private settlePendingPush(ok: boolean): void {
+    const pending = this.pendingPushAck;
+    if (!pending) return;
+    this.pendingPushAck = null;
+    clearTimeout(pending.timer);
+    if (ok) {
+      this.registeredWebPush = pending.payload;
+    }
+    pending.resolve(ok);
+  }
+
+  private failAuth(code: string, message: string): void {
+    if (this.authRejectedError) return;
+    this.settlePendingPush(false);
+    const err = new ProtocolError(code, message);
+    this.authRejectedError = err;
+    this.closed = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.blobs.disconnect();
+    if (this.socket) {
+      try {
+        this.socket.close(1000, "auth_rejected");
+      } catch {
+        // Ignore close errors.
+      }
+      this.socket = null;
+    }
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.reject(err);
+    }
+    this.setState("offline");
+    this.emit({ type: "auth_error", code, message });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.settlePendingPush(false);
+    for (const [id, waiter] of this.pendingCommands.entries()) {
+      clearTimeout(waiter.timer);
+      void this.localStore.acknowledge(id);
+      waiter.reject(new ProtocolError("disconnected", `会话已关闭，命令 ${id} 未收到确认`));
+    }
+    this.pendingCommands.clear();
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.blobs.disconnect();
+    if (this.socket) {
+      try {
+        this.socket.close(1000, "client_closed");
+      } catch {
+        // Ignore close errors.
+      }
+      this.socket = null;
+    }
+    for (const waiter of this.authWaiters.splice(0)) {
+      waiter.reject(new ProtocolError("disconnected", "会话已关闭"));
+    }
+    for (const ctrl of this.activeSponsorControllers) {
+      ctrl.abort();
+    }
+    this.activeSponsorControllers.clear();
+    for (const responder of this.pendingJoinResponders.values()) {
+      responder(false);
+    }
+    this.pendingJoinResponders.clear();
+    if (this.pendingDeviceJoinsMap.size > 0) {
+      this.pendingDeviceJoinsMap.clear();
+      this.emit({ type: "device_joins" });
+    }
+    this.clearAllAutomationCaches();
+    this.verifiedArtifacts.clear();
+    this.artifactPreviewLoads.clear();
+    this.threadDeleteSupported = false;
+    this.onlineDevices.clear();
+    this.hasPresenceRoster = false;
+    for (const mat of this.openedKeyMaterials.values()) {
+      mat.secret.fill(0);
+    }
+    this.openedKeyMaterials.clear();
+    for (const [tid, snap] of this.threadsMap.entries()) {
+      const rs = this.threadRuns.get(tid);
+      if (rs) rs.untrackedStreaming = false;
+      this.syncThreadStatus(tid, snap);
+    }
+    this.setState("offline");
+  }
+
+  connection(): ConnectionState {
+    return this.state;
+  }
+
+  machines(): Machine[] {
+    return [...this.machinesMap.values()];
+  }
+
+  threads(): ThreadSummary[] {
+    return [...this.threadsMap.values()]
+      .map(snap => snap.summary)
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  thread(threadId: ThreadId): ThreadSnapshot | undefined {
+    return this.threadsMap.get(threadId);
+  }
+
+  attentionItems(): AttentionItem[] {
+    const out: AttentionItem[] = [];
+    for (const snap of this.threadsMap.values()) {
+      for (const item of snap.items) {
+        if (item.kind === "approval" && item.state === "pending") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "approval",
+            itemId: item.id,
+            title: item.command,
+            subtitle: item.reason || item.cwd,
+            ts: item.ts,
+          });
+        } else if (item.kind === "question" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "question",
+            itemId: item.id,
+            title: item.questions[0]?.prompt ?? "待回答提问",
+            subtitle: `${item.questions.length} 个问题`,
+            ts: item.ts,
+          });
+        } else if (item.kind === "plan_review" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "plan",
+            itemId: item.id,
+            title: item.title,
+            subtitle: `${item.steps.length} 步执行计划`,
+            ts: item.ts,
+          });
+        } else if (item.kind === "secret" && item.state === "waiting") {
+          out.push({
+            id: `${snap.summary.id}:${item.id}`,
+            threadId: snap.summary.id,
+            threadTitle: snap.summary.title,
+            machineId: snap.summary.location.machineId,
+            machineName: snap.summary.location.machineName,
+            runtime: snap.summary.location.runtime,
+            kind: "secret",
+            itemId: item.id,
+            title: `需要凭据：${item.label}`,
+            subtitle: item.reason,
+            ts: item.ts,
+          });
+        }
+      }
+    }
+    return out.sort((a, b) => b.ts - a.ts);
+  }
+
+  subtasks(): SubtaskItem[] {
+    const out: SubtaskItem[] = [];
+    for (const snap of this.threadsMap.values()) {
+      for (const item of snap.items) {
+        if (item.kind === "subtask") out.push(item);
+      }
+    }
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+    const machines = this.machines().filter(m => !filter.machineId || m.id === filter.machineId);
+    const activeRuntimes = new Set<RuntimeLabel>();
+    const limits: UsageSnapshot["limits"] = [];
+    for (const machine of machines) {
+      for (const rt of machine.runtimes) {
+        if (rt.login !== "logged_in" || rt.healthy === false) continue;
+        const meta = runtimeMeta(rt.id);
+        if (filter.runtime && meta.label !== filter.runtime) continue;
+        activeRuntimes.add(meta.label);
+        for (const win of rt.limits) {
+          if (win.remaining === null && !win.limited) continue;
+          limits.push({
+            id: `${machine.id}:${rt.id}:${win.window}`,
+            machineId: machine.id,
+            machineName: machine.name,
+            runtimeId: rt.id,
+            runtime: meta.label,
+            windowLabel: win.window === "five_hour" ? "5 小时窗口" : win.window === "weekly" ? "周额度" : "用量窗口",
+            kind: "percent",
+            remainingPct: win.remaining != null ? Math.round(win.remaining * 100) : 0,
+            limited: win.limited,
+            ...(win.resetAt !== null ? { resetAt: win.resetAt } : {}),
+          });
+        }
+      }
+    }
+    return {
+      range: filter.range,
+      sessions: this.threadsMap.size,
+      activeRuntimes: [...activeRuntimes],
+      totalCostUsd: 0,
+      totalTokens: 0,
+      tokenSplit: { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 },
+      buckets: [],
+      models: [],
+      limits: limits.sort((a, b) => (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
+      capabilities: {
+        ranges: ["24h", "7d", "30d", "90d"],
+        machineFilter: true,
+        tokenSplitAvailable: false,
+        cacheWriteAvailable: false,
+        cacheSavingsAvailable: false,
+      },
+    };
+  }
+
+  devices(): DeviceRosterItem[] {
+    const out = new Map<string, DeviceRosterItem>();
+    for (const entry of this.list.entries) {
+      if (entry.op === "add") {
+        const info = this.list.get(entry.device);
+        const digest = info ? sha256(new Uint8Array([...info.sign, ...info.box])).slice(0, 16) : new Uint8Array(16);
+        const hex = [...digest].map(b => b.toString(16).padStart(2, "0")).join("").toUpperCase();
+        const securityCode = Array.from({ length: 8 }, (_, idx) => hex.slice(idx * 4, idx * 4 + 4));
+        const machine = this.machinesMap.get(entry.device);
+        const isCurrent = entry.device === this.deviceId;
+        const online: boolean | undefined = isCurrent
+          ? this.state === "connected"
+          : machine
+            ? machine.online
+            : this.onlineDevices.has(entry.device)
+              ? true
+              : undefined;
+        out.set(entry.device, {
+          device: entry.device,
+          name: machine?.name ?? (isCurrent ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
+          role: entry.role,
+          platform: machine?.os ?? (isCurrent ? "Web" : "Client"),
+          addedAt: entry.at,
+          current: isCurrent,
+          ...(online !== undefined ? { online } : {}),
+          securityCode,
+        });
+      } else if (entry.op === "revoke") {
+        const existing = out.get(entry.device);
+        if (existing) existing.revokedAt = entry.at;
+      }
+    }
+    return [...out.values()];
+  }
+
+  pendingDeviceJoins(): PendingDeviceJoin[] {
+    return [...this.pendingDeviceJoinsMap.values()];
+  }
+
+  async respondDeviceJoin(id: string, approve: boolean): Promise<void> {
+    const responder = this.pendingJoinResponders.get(id);
+    if (!responder) return;
+    this.pendingJoinResponders.delete(id);
+    this.pendingDeviceJoinsMap.delete(id);
+    this.emit({ type: "device_joins" });
+    responder(approve);
+  }
+
+  subscribe(listener: (event: DataEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => this.listeners.delete(listener);
+  }
+
+  private emit(event: DataEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Independent listener failures must not interrupt sync.
+      }
+    }
+  }
+
+  private setState(next: ConnectionState): void {
+    if (this.state === next) return;
+    this.state = next;
+    this.emit({ type: "connection", state: next });
+  }
+
+  private rememberOpenedKey(material: CommittedKey): void {
+    const mapKey = `${material.scope}:${material.key}`;
+    const prev = this.openedKeyMaterials.get(mapKey);
+    if (prev) prev.secret.fill(0);
+    this.openedKeyMaterials.set(mapKey, {
+      ...material,
+      secret: new Uint8Array(material.secret),
+    });
+  }
+
+  private async hydrateFromCache(): Promise<void> {
+    // Re-verify cached DeviceList entries and sealed grant envelopes (never plaintext keys).
+    const savedDevs = await this.localStore.getSetting(this.accountId, SETTING_DEVS_CACHE);
+    if (Array.isArray(savedDevs)) {
+      for (const entry of savedDevs) {
+        try {
+          this.list.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied or corrupt entries; live sync will recover from verified head.
+        }
+      }
+    }
+    const savedGrants = await this.localStore.getSetting(this.accountId, SETTING_GRANTS_CACHE);
+    let grantsRehydrated = 0;
+    if (Array.isArray(savedGrants) && this.device) {
+      for (const grant of savedGrants) {
+        if (!grant || typeof grant !== "object") continue;
+        try {
+          const material = openGrant(grant, { list: this.list, reader: this.device });
+          this.rememberOpenedKey(material);
+          const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
+          ring.add(material);
+          this.keyrings.set(material.scope, ring);
+          this.verifiedGrantEnvelopes.push(grant as Record<string, unknown>);
+          grantsRehydrated++;
+        } catch {
+          // Ignore stale or unverified grant envelopes.
+        }
+      }
+    }
+    const savedGrantCursor = await this.localStore.getSetting(this.accountId, SETTING_GRANT_CURSOR);
+    if (
+      grantsRehydrated > 0 &&
+      typeof savedGrantCursor === "number" &&
+      Number.isSafeInteger(savedGrantCursor) &&
+      savedGrantCursor >= 0
+    ) {
+      this.grantCursor = Math.max(this.grantCursor, savedGrantCursor);
+    }
+    const savedPendingMeta = await this.localStore.getSetting(this.accountId, SETTING_PENDING_META);
+    if (Array.isArray(savedPendingMeta)) {
+      this.pendingOutboundMeta = savedPendingMeta
+        .filter((e): e is PendingOutboundMeta => Boolean(e && typeof e === "object" && typeof (e as { threadId?: unknown }).threadId === "string"))
+        .map(e => ({ threadId: e.threadId, update: e.update }));
+      for (const entry of this.pendingOutboundMeta) {
+        if (entry.update?.hlc) this.hlcClock?.observe(entry.update.hlc);
+      }
+    }
+    const headers = await this.localStore.listThreads();
+    for (const row of headers) {
+      const state = await this.localStore.threadState(row.id);
+      const savedCursor = await this.localStore.getSetting(this.accountId, metaCursorSettingKey(row.id));
+      if (savedCursor) {
+        try {
+          this.threadMetaCursors.set(row.id, parseMetaStreamCursor(savedCursor));
+        } catch {
+          this.threadMetaCursors.set(row.id, { ...EMPTY_META_CURSOR });
+        }
+      }
+      const savedMetaState = await this.localStore.getSetting(this.accountId, metaStateSettingKey(row.id));
+      if (savedMetaState && typeof savedMetaState === "object") {
+        const ms = savedMetaState as MetaState;
+        this.threadMetaStates.set(row.id, ms);
+        for (const entry of Object.values(ms)) {
+          if (entry?.hlc) this.hlcClock?.observe(entry.hlc);
+        }
+      }
+      const items: TimelineItem[] = [];
+      let restoredRuntimeEpoch: number | undefined;
+      let restoredProjectPath = "";
+      for (const rec of state.records) {
+        const body = rec.item as RecordBody;
+        const pos = { epoch: rec.epoch, seq: rec.seq };
+        if (body.kind === "thread") {
+          const d = (body.data ?? {}) as Record<string, unknown>;
+          if (d.project && typeof d.project === "object" && typeof (d.project as Record<string, unknown>).path === "string") {
+            restoredProjectPath = (d.project as Record<string, unknown>).path as string;
+          }
+          if (body.status === "completed") {
+            const epoch =
+              typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
+                ? d.runtimeEpoch
+                : 0;
+            const rtId = typeof d.runtime === "string" ? normalizeLiveRuntimeId(d.runtime) : undefined;
+            const headerMachine = typeof d.machine === "string" ? d.machine : row.machineId;
+            if (rtId && headerMachine === row.machineId) {
+              restoredRuntimeEpoch = epoch;
+              this.verifiedThreadHeaders.set(row.id, {
+                writer: row.machineId,
+                runtimeId: rtId,
+                runtimeEpoch: epoch,
+                imported: Object.hasOwn(d, "importedFrom"),
+              });
+            }
+          }
+        } else if (body.kind === "run") {
+          this.observeRunRecord(row.id, body.item, body.status, pos);
+        } else {
+          const mapped = recordBodyToTimelineItem(body, row.machineId, {
+            threadId: row.id,
+            ...(restoredProjectPath ? { projectPath: restoredProjectPath } : {}),
+          });
+          if (mapped) {
+            const existingIdx = items.findIndex(item => item.id === mapped.id);
+            if (existingIdx >= 0) items[existingIdx] = mapped;
+            else items.push(mapped);
+          }
+        }
+        this.recordPositionSeen(row.id, pos, body);
+      }
+      if (state.cursor) {
+        const curPos = { epoch: state.cursor.epoch, seq: state.cursor.seq };
+        const prev = this.threadLatestPos.get(row.id);
+        if (!prev || compareReadPosition(curPos, prev) > 0) {
+          this.threadLatestPos.set(row.id, curPos);
+        }
+      }
+      const headerObj = (row.header && typeof row.header === "object" ? row.header : {}) as Record<string, unknown>;
+      const title = typeof headerObj.title === "string" && headerObj.title ? headerObj.title : row.id;
+      const restoredVerified = this.verifiedThreadHeaders.get(row.id);
+      const restoredRtId = restoredVerified?.runtimeId ?? "claude";
+      const snap: ThreadSnapshot = {
+        summary: {
+          id: row.id,
+          title,
+          location: {
+            machineId: row.machineId,
+            machineName: this.machinesMap.get(row.machineId)?.name ?? row.machineId,
+            runtimeId: restoredRtId,
+            runtime: runtimeMeta(restoredRtId).label,
+            project: row.projectId ?? "项目",
+            ...(row.projectId ? { projectId: row.projectId } : {}),
+            path: restoredProjectPath,
+            branch: "main",
+            workspaceMode: "worktree",
+            model: "",
+            permissionMode: "auto_edit",
+          },
+          ...(restoredRuntimeEpoch !== undefined ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+          updatedAt: Date.now(),
+          badge: null,
+          unread: row.unread,
+          messageCount: items.length,
+          waiting: [],
+          archived: row.archived,
+          pinned: row.pinned,
+          running: false,
+        },
+        items,
+        queued: [],
+      };
+      this.recomputeThreadWaiting(snap);
+      this.recomputeThreadFiles(snap);
+      this.applyMetaStateToSummary(row.id, snap);
+      this.syncThreadStatus(row.id, snap);
+      this.threadsMap.set(row.id, snap);
+    }
+    if (headers.length) this.emit({ type: "threads" });
+  }
+
+  private connect(): void {
+    if (this.closed || !this.device) return;
+    this.setState(this.reconnectAttempt === 0 ? "connecting" : "reconnecting");
+    const ws = this.openSocket(this.socketUrl);
+    this.socket = ws;
+
+    ws.onopen = () => {
+      if (this.socket !== ws || !this.device) return;
+      this.sendWire({ v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device });
+    };
+    ws.onmessage = event => {
+      if (this.socket !== ws) return;
+      void this.handleMessage(String(event.data), ws);
+    };
+    ws.onclose = event => {
+      if (this.socket !== ws) return;
+      this.socket = null;
+      this.pushWireTainted = false;
+      this.settlePendingPush(false);
+      this.onlineDevices.clear();
+      this.hasPresenceRoster = false;
+      this.blobs.disconnect();
+      this.followedThreads.clear();
+      this.activeMetaSubs.clear();
+      this.lastDevsAfter = null;
+      this.lastGrantsAfter = null;
+      this.lastDiscsAfter = null;
+      // Clear transient streaming buffers & spinners on disconnect so reconnect never leaves ghosts.
+      // Preserve durable run lifecycle records in `threadRuns` so reconnect catch-up restores authoritative state.
+      for (const [tid, snap] of this.threadsMap.entries()) {
+        let changed = false;
+        const rs = this.threadRuns.get(tid);
+        if (rs) rs.untrackedStreaming = false;
+        if (this.syncThreadStatus(tid, snap)) {
+          changed = true;
+        }
+        for (const item of snap.items) {
+          if (item.kind === "assistant" && item.streaming) {
+            item.streaming = false;
+            changed = true;
+          }
+        }
+        const st = this.threadStreams.get(tid);
+        if (st) {
+          st.assistant = null;
+          st.reasoning = null;
+        }
+        if (changed) this.emit({ type: "thread", threadId: tid });
+      }
+      for (const entry of this.pendingOutboundMeta) {
+        delete entry.inFlightDigest;
+      }
+      for (const [id, waiter] of this.pendingCommands.entries()) {
+        clearTimeout(waiter.timer);
+        void this.localStore.acknowledge(id);
+        waiter.reject(new ProtocolError("disconnected", `连接中断，命令 ${id} 未收到确认`));
+      }
+      this.pendingCommands.clear();
+      const closeCode = typeof (event as { code?: unknown } | undefined)?.code === "number"
+        ? (event as { code: number }).code
+        : undefined;
+      const closeReason = typeof (event as { reason?: unknown } | undefined)?.reason === "string"
+        ? (event as { reason: string }).reason
+        : "";
+      if (closeCode === 4401 || closeCode === 4403) {
+        const code = closeCode === 4403 ? (closeReason === "disabled" ? "disabled" : "revoked") : "unauthorized";
+        const message = closeCode === 4403
+          ? (closeReason === "disabled" ? "该账号已被停用，请重新登录。" : "此设备授权已被移除，请重新登录。")
+          : "会话授权已失效，请重新登录。";
+        this.failAuth(code, message);
+        return;
+      }
+      if (!this.authenticatedOnce && this.authWaiters.length > 0) {
+        const err = new ProtocolError("connect_failed", "未能通过中继身份验证，请检查网络或重新登录。");
+        for (const waiter of this.authWaiters.splice(0)) {
+          waiter.reject(err);
+        }
+      }
+      if (this.closed) return;
+      this.emit({ type: "devices" });
+      this.setState("reconnecting");
+      const delay = Math.min(15_000, 1000 * 2 ** Math.min(this.reconnectAttempt, 4));
+      this.reconnectAttempt++;
+      this.reconnectTimer = setTimeout(() => this.connect(), delay);
+    };
+    ws.onerror = () => {
+      // Handled by onclose reconnect cycle.
+    };
+  }
+
+  private sendWire(message: Record<string, unknown>): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(message));
+    return true;
+  }
+
+  private sendRawWire(rawText: string): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(rawText);
+    return true;
+  }
+
+  private async handleMessage(rawText: string, fromSocket?: WebSocket): Promise<void> {
+    if (fromSocket && this.socket !== fromSocket) return;
+    let msg: Record<string, unknown>;
+    try {
+      msg = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (this.blobs.receive(msg)) return;
+    const type = msg.t;
+
+    if (type === "challenge" && this.device) {
+      const auth = relayAuthResponse(msg, this.socketUrl, this.accountId, this.device.device, this.device.sign.seed);
+      this.sendWire(auth);
+      return;
+    }
+
+    if (type === "error") {
+      const code = typeof msg.code === "string" ? msg.code : "error";
+      if (this.pendingPushAck) {
+        this.settlePendingPush(false);
+      }
+      const fatalAuthCodes = new Set([
+        "unauthorized",
+        "revoked",
+        "revoked_device",
+        "disabled",
+        "stale_recovery_generation",
+      ]);
+      if (fatalAuthCodes.has(code) || (!this.authenticatedOnce && (code === "wrong_account" || code === "invalid"))) {
+        const message =
+          code === "disabled"
+            ? "该账号已被停用，请重新登录。"
+            : code === "revoked" || code === "revoked_device"
+              ? "此设备授权已被移除，请重新登录。"
+              : "会话授权已失效，请重新登录。";
+        this.failAuth(code, message);
+      }
+      return;
+    }
+
+    if (type === "welcome") {
+      this.reconnectAttempt = 0;
+      this.pushWireTainted = false;
+      this.devsSynced = false;
+      this.automationConnectionEpoch += 1;
+      this.automationHydratedEpoch.clear();
+      this.automationHydrationInFlight.clear();
+      this.metaResumeSupported = msg.metaResume === true;
+      this.followedThreads.clear();
+      this.activeMetaSubs.clear();
+      this.lastGrantsAfter = null;
+      this.lastDiscsAfter = null;
+      this.pushWebSupported = msg.pushWeb === true;
+      this.threadDeleteSupported = msg.threadDelete === true;
+      this.pushVapidPublicKey = typeof msg.webPushPublicKey === "string" && msg.webPushPublicKey
+        ? msg.webPushPublicKey
+        : undefined;
+      this.onlineDevices.clear();
+      if (Array.isArray(msg.online)) {
+        this.hasPresenceRoster = true;
+        for (const id of msg.online) {
+          if (typeof id === "string") this.onlineDevices.add(id);
+        }
+        let machinesChanged = false;
+        for (const machine of this.machinesMap.values()) {
+          const nextOnline = this.onlineDevices.has(machine.id);
+          if (machine.online !== nextOnline) {
+            machine.online = nextOnline;
+            machinesChanged = true;
+          }
+        }
+        if (machinesChanged) this.emit({ type: "machines" });
+      }
+      if (this.deviceId) {
+        this.onlineDevices.add(this.deviceId);
+      }
+      this.setState("connected");
+      this.emit({ type: "devices" });
+      this.settleAuthOk();
+      const after = this.list.head?.seq ?? 0;
+      this.lastDevsAfter = after;
+      this.pendingEntries.length = 0;
+      this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+      return;
+    }
+
+    if (type === "presence" && typeof msg.device === "string") {
+      this.hasPresenceRoster = true;
+      const online = msg.online === true;
+      if (online) this.onlineDevices.add(msg.device);
+      else this.onlineDevices.delete(msg.device);
+      const machine = this.machinesMap.get(msg.device);
+      if (machine && machine.online !== online) {
+        machine.online = online;
+        this.emit({ type: "machines" });
+        if (online && this.devsSynced) {
+          this.automationHydratedEpoch.delete(machine.id);
+          this.scheduleMachineAutomationHydration(machine.id);
+        }
+      }
+      this.emit({ type: "devices" });
+      return;
+    }
+
+    if (type === "join_announce") {
+      if (
+        this.device &&
+        msg.role === "client" &&
+        typeof msg.rv === "string" &&
+        typeof msg.device === "string" &&
+        isDeviceId(msg.device) &&
+        typeof msg.expiresAt === "number" &&
+        Number.isSafeInteger(msg.expiresAt) &&
+        !this.seenJoinAnnouncements.has(msg.rv) &&
+        this.list.head &&
+        this.list.isActive(this.device.device)
+      ) {
+        this.seenJoinAnnouncements.add(msg.rv);
+        void this.handleJoinAnnouncement(msg.rv, msg.device, msg.expiresAt);
+      }
+      return;
+    }
+
+    if (type === "push_registered") {
+      if (this.pendingPushAck && (!fromSocket || this.pendingPushAck.socket === fromSocket)) {
+        this.settlePendingPush(true);
+      }
+      return;
+    }
+
+    if (type === "dev") {
+      try {
+        this.list.appendFromRelay(msg);
+        this.emit({ type: "devices" });
+      } catch {
+        this.pendingEntries.push(msg);
+      }
+      return;
+    }
+
+    if (type === "devs_end") {
+      for (const entry of this.pendingEntries.splice(0)) {
+        try {
+          this.list.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied or invalid entries.
+        }
+      }
+      if (msg.more === true) {
+        const next = msg.next;
+        if (
+          typeof next === "number" &&
+          Number.isSafeInteger(next) &&
+          (this.lastDevsAfter === null || next > this.lastDevsAfter)
+        ) {
+          this.lastDevsAfter = next;
+          this.sendWire({ v: 0, t: "devs", account: this.accountId, after: next });
+          return;
+        }
+        // Zero-progress cursor: refuse infinite pagination loop and stop paging `devs`.
+      }
+      this.devsSynced = true;
+      await this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+      this.emit({ type: "devices" });
+      for (const grant of this.pendingGrants.splice(0)) {
+        await this.applyGrant(grant);
+      }
+      // Re-subscribe already-known threads on reconnect before/alongside incremental grants.
+      for (const scope of this.keyrings.keys()) {
+        if (scope.startsWith("thr_") && !this.followedThreads.has(scope)) {
+          await this.followThread(scope);
+        }
+      }
+      this.lastGrantsAfter = this.grantCursor;
+      this.sendWire({ v: 0, t: "grants", after: this.grantCursor });
+      this.lastDiscsAfter = "";
+      this.sendWire({ v: 0, t: "discs", account: this.accountId });
+      this.startAccountSettingsSubscription();
+      this.pruneInactiveAutomationMachines();
+      for (const machine of this.machinesMap.values()) {
+        if (machine.online) {
+          this.scheduleMachineAutomationHydration(machine.id);
+        }
+      }
+      await this.flushOutbox();
+      return;
+    }
+
+    if (type === "grant" && this.device) {
+      if (!this.devsSynced) {
+        this.pendingGrants.push(msg);
+        return;
+      }
+      await this.applyGrant(msg);
+      return;
+    }
+
+    if (type === "grants_end") {
+      const next = msg.next;
+      if (typeof next === "number" && Number.isSafeInteger(next) && next > this.grantCursor) {
+        this.grantCursor = next;
+        await this.localStore.setSetting(this.accountId, SETTING_GRANT_CURSOR, this.grantCursor);
+      }
+      if (msg.more === true) {
+        if (
+          typeof next === "number" &&
+          Number.isSafeInteger(next) &&
+          (this.lastGrantsAfter === null || next > this.lastGrantsAfter)
+        ) {
+          this.lastGrantsAfter = next;
+          this.sendWire({ v: 0, t: "grants", after: next });
+        }
+        // Otherwise zero-progress cursor: stop paging to prevent infinite loop.
+      }
+      return;
+    }
+
+    if (type === "acct" || type === "accts_end") {
+      if (this.accountSettingsSub) this.accountSettingsSub.receive(msg);
+      else this.pendingAcctMessages.push(msg);
+      return;
+    }
+
+    if (type === "disc") {
+      await this.applyDiscovery(msg);
+      return;
+    }
+
+    if (type === "discs_end") {
+      if (msg.more === true) {
+        const next = msg.next;
+        if (
+          typeof next === "string" &&
+          next.length > 0 &&
+          (this.lastDiscsAfter === null || next > this.lastDiscsAfter)
+        ) {
+          this.lastDiscsAfter = next;
+          this.sendWire({ v: 0, t: "discs", account: this.accountId, after: next });
+        }
+        // Otherwise zero-progress cursor: stop paging to prevent infinite loop.
+      }
+      return;
+    }
+
+    if (type === "rec" && typeof msg.thread === "string") {
+      await this.handleRecord(msg.thread, msg);
+      return;
+    }
+
+    if (type === "sub_end" && typeof msg.thread === "string") {
+      if (msg.more !== true) {
+        const snap = this.threadsMap.get(msg.thread);
+        if (snap && this.syncThreadStatus(msg.thread, snap)) {
+          this.emit({ type: "thread", threadId: msg.thread });
+          this.emit({ type: "threads" });
+        }
+      }
+      return;
+    }
+
+    if (type === "frm" && typeof msg.thread === "string") {
+      await this.handleFrame(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta" && typeof msg.thread === "string") {
+      await this.handleIncomingMeta(msg.thread, msg, rawText);
+      return;
+    }
+
+    if (type === "meta_page_end" && typeof msg.thread === "string") {
+      await this.handleMetaPageEnd(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_live" && typeof msg.thread === "string") {
+      await this.handleMetaLive(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_stored" && typeof msg.digest === "string") {
+      await this.handleMetaStored(msg.digest);
+      return;
+    }
+
+    if (type === "meta_rejected" && typeof msg.thread === "string") {
+      await this.handleMetaRejected(msg.thread, msg);
+      return;
+    }
+
+    if (type === "meta_reset_required" && typeof msg.thread === "string") {
+      await this.resetMetaCursorAndResub(msg.thread);
+      return;
+    }
+
+    if (type === "cmd" && typeof msg.id === "string" && typeof msg.from === "string") {
+      this.sendWire({ v: 0, t: "ack", id: msg.id, from: msg.from });
+      if (this.device) {
+        try {
+          const opened = openCommand(msg, { list: this.list, me: this.device });
+          await this.handleIncomingCommand(opened.body as Record<string, unknown>);
+        } catch {
+          // Ignore unverified / unreadable command envelopes.
+        }
+      }
+      return;
+    }
+
+    if ((type === "queued" || type === "cmd_ack") && typeof msg.id === "string") {
+      await this.localStore.acknowledge(msg.id);
+    }
+  }
+
+  private async applyGrant(msg: Record<string, unknown>): Promise<void> {
+    if (!this.device) return;
+    try {
+      const material = openGrant(msg, { list: this.list, reader: this.device });
+      this.rememberOpenedKey(material);
+      const ring = this.keyrings.get(material.scope) ?? new Keyring(material.scope);
+      ring.add(material);
+      this.keyrings.set(material.scope, ring);
+      const sig = typeof msg.sig === "string" ? msg.sig : "";
+      if (sig && !this.verifiedGrantEnvelopes.some(g => g.sig === sig)) {
+        this.verifiedGrantEnvelopes.push(msg);
+        await this.localStore.setSetting(this.accountId, SETTING_GRANTS_CACHE, this.verifiedGrantEnvelopes);
+      }
+      if (material.scope === this.accountId && this.pendingDiscoveries.length > 0) {
+        for (const disc of this.pendingDiscoveries.splice(0)) {
+          await this.applyDiscovery(disc);
+        }
+      }
+      if (material.scope.startsWith("thr_") && !this.followedThreads.has(material.scope)) {
+        await this.followThread(material.scope);
+      }
+    } catch {
+      // Unverified grant ignored.
+    }
+  }
+
+  private async applyDiscovery(msg: Record<string, unknown>): Promise<void> {
+    const accountKeys = this.keyrings.get(this.accountId);
+    if (!accountKeys) {
+      this.pendingDiscoveries.push(msg);
+      return;
+    }
+    try {
+      const opened = openDiscovery(msg, { list: this.list, accountKeys });
+      const inv = opened.inventory;
+      const runtimes = readRuntimeSummaries(inv.runtimes) ?? [];
+      const projects = (readProjectSummaries(inv.projects) ?? []).map(p => ({
+        id: p.id,
+        name: p.name,
+        path: "",
+        ...(p.dirty !== undefined ? { dirty: p.dirty } : {}),
+      }));
+      const rawDisabled = inv.machineSettings?.runtimePreferences?.disabled ?? inv.runtimePreferences?.disabled;
+      const disabledRuntimes = rawDisabled?.filter((id): id is (typeof RUNTIME_IDS)[number] =>
+        (RUNTIME_IDS as readonly string[]).includes(id),
+      );
+      const permissionCaps: Partial<Record<RuntimeId, PermissionMode>> = {};
+      const invAny = inv as Record<string, unknown>;
+      if (invAny.permissionCaps && typeof invAny.permissionCaps === "object") {
+        for (const [rtKey, entry] of Object.entries(invAny.permissionCaps as Record<string, unknown>)) {
+          if ((RUNTIME_IDS as readonly string[]).includes(rtKey) && entry && typeof entry === "object") {
+            const capStr = (entry as Record<string, unknown>).cap;
+            if (typeof capStr === "string") {
+              permissionCaps[rtKey as RuntimeId] = normalizeLiveMode(capStr);
+            }
+          }
+        }
+      }
+      const taskPolicyCap = (inv.machineSettings as Record<string, unknown> | undefined)?.taskPolicy;
+      const policyCapStr = taskPolicyCap && typeof taskPolicyCap === "object"
+        ? (taskPolicyCap as Record<string, unknown>).cap
+        : undefined;
+      const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
+        ? normalizeLiveMode(policyCapStr)
+        : Object.values(permissionCaps)[0];
+      const usage = readUsageSummary(invAny.usage, inv.at);
+      const machine: Machine = {
+        id: opened.envelope.author,
+        name: inv.name || "未命名机器",
+        os: "macOS",
+        online: this.hasPresenceRoster ? this.onlineDevices.has(opened.envelope.author) : true,
+        lastSeen: formatRelativeTime(inv.at),
+        lastSeenAt: inv.at,
+        ...(permissionCap ? { permissionCap } : {}),
+        ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
+        runtimes,
+        ...(disabledRuntimes ? { disabledRuntimes } : {}),
+        ...(usage ? { usage } : {}),
+        projects,
+        supportsWorktree: true,
+        ...(inv.scratchThreads ? { supportsScratch: true } : {}),
+      };
+      this.machinesMap.set(machine.id, machine);
+      this.emit({ type: "machines" });
+      if (machine.online && this.devsSynced) {
+        this.scheduleMachineAutomationHydration(machine.id);
+      }
+    } catch {
+      // Ignore unverified discovery records.
+    }
+  }
+
+  private async handleJoinAnnouncement(rvB64: string, joinerDeviceId: string, expiresAt: number): Promise<void> {
+    const sponsorDevice = this.device;
+    if (!sponsorDevice || this.closed || expiresAt <= Date.now()) return;
+    let rvBytes: Uint8Array;
+    try {
+      rvBytes = fromB64u(rvB64);
+      if (rvBytes.length !== 16) return;
+    } catch {
+      return;
+    }
+
+    const controller = new AbortController();
+    this.activeSponsorControllers.add(controller);
+    const remainingMs = Math.max(1_000, Math.min(PAIR_TTL_MS, expiresAt - Date.now()));
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(remainingMs)]);
+    const rendezvous = new WebSocketRendezvous(this.socketUrl, this.openSocket);
+
+    const awaitUserDecision = (
+      prompt: Omit<PendingDeviceJoin, "id">,
+      abortSignal: AbortSignal,
+    ): Promise<boolean> => {
+      return new Promise<boolean>(resolve => {
+        if (abortSignal.aborted || this.closed) {
+          resolve(false);
+          return;
+        }
+        const finish = (ok: boolean) => {
+          abortSignal.removeEventListener("abort", onAbort);
+          this.pendingJoinResponders.delete(rvB64);
+          if (this.pendingDeviceJoinsMap.delete(rvB64)) {
+            this.emit({ type: "device_joins" });
+          }
+          resolve(ok);
+        };
+        const onAbort = () => finish(false);
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+        this.pendingJoinResponders.set(rvB64, finish);
+        this.pendingDeviceJoinsMap.set(rvB64, { id: rvB64, ...prompt });
+        this.emit({ type: "device_joins" });
+      });
+    };
+
+    const acctClient = new WebAccountClient({
+      relayUrl: this.socketUrl,
+      allowInsecureLoopback: this.allowInsecureLoopback,
+      ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+      openSocket: this.openSocket,
+    });
+    let provSocket: Awaited<ReturnType<WebAccountClient["openDeviceProvisioningSocket"]>> | null = null;
+    const freshKeyMaterials: CommittedKey[] = [];
+    const getProvSocket = async (abortSignal: AbortSignal) => {
+      if (!provSocket) {
+        provSocket = await acctClient.openDeviceProvisioningSocket(this.accountId, sponsorDevice, abortSignal);
+      }
+      return provSocket;
+    };
+    const closeProvSocket = () => {
+      provSocket?.close();
+      provSocket = null;
+    };
+
+    let link: Awaited<ReturnType<WebSocketRendezvous["join"]>> | null = null;
+    try {
+      const workingList = this.list.clone();
+
+      // Pre-refresh our list and grant key set BEFORE joining the rendezvous room so we never
+      // burn an invitation if key fetch fails and the joiner never waits during the handshake.
+      const sock = await getProvSocket(signal);
+      const { entries: latestEntries } = await sock.devices();
+      for (const entry of latestEntries) {
+        try {
+          workingList.appendFromRelay(entry);
+        } catch {
+          // Ignore already-applied entries.
+        }
+      }
+      const rawGrants = await sock.grants();
+      for (const rawGrant of rawGrants) {
+        try {
+          const mat = openGrant(rawGrant, { list: workingList, reader: sponsorDevice });
+          this.rememberOpenedKey(mat);
+          freshKeyMaterials.push(mat);
+        } catch {
+          // Ignore unrelated or unverified grants.
+        }
+      }
+
+      link = await rendezvous.join(rvB64, signal, { proto: 1 });
+
+      await runPairSponsor({
+        mode: {
+          kind: "sas",
+          relay: this.socketUrl,
+          rv: rvBytes,
+          account: this.accountId,
+          joiner: joinerDeviceId,
+          expiresAt,
+        },
+        link,
+        signal,
+        list: workingList,
+        device: sponsorDevice,
+        claimInvitation: id => {
+          if (this.claimedSponsorInvitations.has(id)) return false;
+          this.claimedSponsorInvitations.add(id);
+          return true;
+        },
+        keys: () => [...this.openedKeyMaterials.values()],
+        fetchList: async (_acc, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          const { entries } = await s.devices();
+          return entries;
+        },
+        append: async (entry, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          await s.append(entry);
+        },
+        grant: async (envelope, abortSig) => {
+          const s = await getProvSocket(abortSig);
+          await s.grant(envelope);
+        },
+        confirmPreview: (preview, abortSig) =>
+          awaitUserDecision(
+            {
+              device: preview.device,
+              role: preview.role,
+              name: preview.name,
+              platform: preview.platform,
+              sas: preview.sas,
+              expiresAt,
+            },
+            abortSig,
+          ),
+        compareSas: (digits, abortSig) =>
+          awaitUserDecision(
+            {
+              device: joinerDeviceId,
+              role: "client",
+              name: "新设备",
+              platform: "Bosun",
+              sas: digits,
+              expiresAt,
+            },
+            abortSig,
+          ),
+        confirm: () => true,
+        persistList: () => {
+          for (const entry of workingList.entries) {
+            try {
+              this.list.appendFromRelay(entry);
+            } catch {
+              // Already present.
+            }
+          }
+          void this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+          this.emit({ type: "devices" });
+        },
+      });
+    } catch {
+      // Declined, expired, aborted, or peer disconnected: clean up quietly.
+    } finally {
+      for (const m of freshKeyMaterials) m.secret.fill(0);
+      closeProvSocket();
+      link?.close();
+      this.activeSponsorControllers.delete(controller);
+      this.pendingJoinResponders.delete(rvB64);
+      if (this.pendingDeviceJoinsMap.delete(rvB64)) {
+        this.emit({ type: "device_joins" });
+      }
+    }
+  }
+
+  /**
+   * Requests fresh device list + machine discovery snapshots from the relay so newly paired
+   * or reconnected machines reflect their live online/runtime status immediately.
+   */
+  async refreshMachines(): Promise<void> {
+    if (this.closed || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      throw new ProtocolError("disconnected", "未连接中继，暂无法刷新机器列表");
+    }
+    const after = this.list.head?.seq ?? 0;
+    this.lastDevsAfter = after;
+    this.sendWire({ v: 0, t: "devs", account: this.accountId, after });
+    this.lastDiscsAfter = "";
+    this.sendWire({ v: 0, t: "discs", account: this.accountId });
+  }
+
+  /**
+   * Restores the original `origin/main` `sponsor_invite` machine pairing flow:
+   * opens a single-use 5-minute rendezvous room (`locator = b64u(rv)`), returns the direct
+   * `bosun join --invite <locator> --relay '<origin>'` command, burns/revokes the room on
+   * `close()` or regeneration, and enforces E2EE CPace + 6-digit SAS + explicit machine
+   * fingerprint approval before appending the machine to `DeviceList` and granting account keys.
+   */
+  async inviteMachine(signal?: AbortSignal): Promise<MachineInviteHandle> {
+    if (this.closed || !this.device) {
+      throw new ProtocolError("disconnected", "当前未登录有效客户端设备，无法生成机器配对邀请");
+    }
+    const sponsorDevice = this.device;
+    this.list.requireOpen();
+    this.list.requireActive(sponsorDevice.device, "client");
+
+    const lifetime = new AbortController();
+    this.activeSponsorControllers.add(lifetime);
+    const deadline = Date.now() + PAIR_TTL_MS;
+    const active = signal
+      ? AbortSignal.any([signal, lifetime.signal, AbortSignal.timeout(PAIR_TTL_MS)])
+      : AbortSignal.any([lifetime.signal, AbortSignal.timeout(PAIR_TTL_MS)]);
+
+    const rendezvous = new WebSocketRendezvous(this.socketUrl, this.openSocket);
+    let rv: Uint8Array;
+    let locator: string;
+    let link: RendezvousLink;
+    try {
+      for (;;) {
+        active.throwIfAborted();
+        rv = crypto.getRandomValues(new Uint8Array(16));
+        locator = b64u(rv);
+        try {
+          link = await rendezvous.open(locator, active);
+          break;
+        } catch (err) {
+          if (!(err instanceof ProtocolError) || err.code !== "rv_busy") throw err;
+        }
+      }
+    } catch (err) {
+      this.activeSponsorControllers.delete(lifetime);
+      lifetime.abort();
+      throw err;
+    }
+
+    const expiresAt = Math.min(deadline, link.expiresAt);
+    const command = machineInviteCommand(locator, this.socketUrl);
+    const relayOrigin = new URL(this.socketUrl).origin;
+    if (!command) {
+      this.activeSponsorControllers.delete(lifetime);
+      lifetime.abort();
+      link.close();
+      throw new ProtocolError("invalid_relay", "当前服务器地址格式不支持生成机器配对命令");
+    }
+
+    let closed = false;
+    let completed = false;
+    let comparisonStarted = false;
+    const cleanupResources = () => {
+      this.activeSponsorControllers.delete(lifetime);
+      link.close();
+    };
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      cleanupResources();
+      if (!completed) {
+        lifetime.abort();
+      }
+    };
+
+    const makePrompt = <T,>() => {
+      let resolveReady!: (value: T) => void;
+      let resolveDecision!: (value: boolean) => void;
+      const ready = new Promise<T>(res => {
+        resolveReady = res;
+      });
+      const decision = new Promise<boolean>(res => {
+        resolveDecision = res;
+      });
+      let decided = false;
+      return {
+        ready,
+        ask(value: T, abortSig: AbortSignal): Promise<boolean> {
+          abortSig.throwIfAborted();
+          resolveReady(value);
+          return waitForPair(decision, abortSig);
+        },
+        decide(ok: boolean): void {
+          if (decided) throw new ProtocolError("invalid", "配对确认已提交");
+          decided = true;
+          resolveDecision(ok);
+        },
+      };
+    };
+
+    const receivePrompt = <T,>(ready: Promise<T>, done: Promise<unknown>, abortSig: AbortSignal): Promise<T> =>
+      waitForPair(
+        Promise.race([
+          ready,
+          done.then(() => {
+            throw new ProtocolError("failed", "机器配对意外提前结束");
+          }),
+        ]),
+        abortSig,
+      );
+
+    return {
+      locator,
+      command,
+      relayOrigin,
+      expiresAt,
+      close,
+      compare: async (abort?: AbortSignal): Promise<MachineInviteSasPrompt> => {
+        const waiting = abort ? AbortSignal.any([abort, active]) : active;
+        waiting.throwIfAborted();
+        if (comparisonStarted) {
+          throw new ProtocolError("invalid", "该机器邀请已进入验证阶段");
+        }
+        comparisonStarted = true;
+
+        const comparison = makePrompt<string>();
+        const request = makePrompt<PairRequest>();
+        const acctClient = new WebAccountClient({
+          relayUrl: this.socketUrl,
+          allowInsecureLoopback: this.allowInsecureLoopback,
+          ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+          openSocket: this.openSocket,
+        });
+        let provSocket: Awaited<ReturnType<WebAccountClient["openDeviceProvisioningSocket"]>> | null = null;
+        const freshKeyMaterials: CommittedKey[] = [];
+        const getProvSocket = async (abortSig: AbortSignal) => {
+          if (!provSocket) {
+            provSocket = await acctClient.openDeviceProvisioningSocket(this.accountId, sponsorDevice, abortSig);
+          }
+          return provSocket;
+        };
+        const closeProvSocket = () => {
+          provSocket?.close();
+          provSocket = null;
+        };
+
+        const done = (async () => {
+          try {
+            await link.waitForPeer(waiting);
+            const workingList = this.list.clone();
+            const sock = await getProvSocket(waiting);
+            const { entries: latestEntries } = await sock.devices();
+            for (const entry of latestEntries) {
+              try {
+                workingList.appendFromRelay(entry);
+              } catch {
+                // Ignore already-applied entries.
+              }
+            }
+            const rawGrants = await sock.grants();
+            for (const rawGrant of rawGrants) {
+              try {
+                const mat = openGrant(rawGrant, { list: workingList, reader: sponsorDevice });
+                this.rememberOpenedKey(mat);
+                freshKeyMaterials.push(mat);
+              } catch {
+                // Ignore unrelated or unverified grants.
+              }
+            }
+
+            await runPairSponsor({
+              mode: { kind: "sponsor_invite", relay: this.socketUrl, rv, expiresAt },
+              link,
+              signal: waiting,
+              list: workingList,
+              device: sponsorDevice,
+              claimInvitation: id => {
+                if (this.claimedSponsorInvitations.has(id)) return false;
+                this.claimedSponsorInvitations.add(id);
+                return true;
+              },
+              keys: () => [...this.openedKeyMaterials.values()],
+              fetchList: async (_acc, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                const { entries } = await s.devices();
+                return entries;
+              },
+              append: async (entry, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                await s.append(entry);
+              },
+              grant: async (envelope, abortSig) => {
+                const s = await getProvSocket(abortSig);
+                await s.grant(envelope);
+              },
+              compareSas: (digits, abortSig) => comparison.ask(digits, abortSig),
+              confirm: (incoming, abortSig) => {
+                if (incoming.role !== "machine") {
+                  throw new ProtocolError("wrong_role", "此配对邀请仅允许加入机器设备");
+                }
+                return request.ask(incoming, abortSig);
+              },
+              persistList: () => {
+                for (const entry of workingList.entries) {
+                  try {
+                    this.list.appendFromRelay(entry);
+                  } catch {
+                    // Already present.
+                  }
+                }
+                void this.localStore.setSetting(this.accountId, SETTING_DEVS_CACHE, [...this.list.entries]);
+                this.emit({ type: "devices" });
+              },
+            });
+          } catch (err) {
+            if (Date.now() >= expiresAt) {
+              throw new ProtocolError("expired", "配对邀请已过期，请重新生成");
+            }
+            throw err;
+          } finally {
+            completed = true;
+            for (const m of freshKeyMaterials) m.secret.fill(0);
+            closeProvSocket();
+            cleanupResources();
+          }
+        })();
+        // Prevent unhandled rejection if caller closes before awaiting `done`.
+        done.catch(() => {});
+
+        try {
+          const sas = await receivePrompt(comparison.ready, done, waiting);
+          if (!/^\d{6}$/.test(sas)) {
+            throw new ProtocolError("failed", "配对验证码格式无效");
+          }
+          return {
+            sas,
+            expiresAt,
+            close,
+            confirm: async (matches: boolean, decisionSignal?: AbortSignal): Promise<MachineInviteCandidate | null> => {
+              const stepSig = decisionSignal ? AbortSignal.any([decisionSignal, active]) : active;
+              stepSig.throwIfAborted();
+              const onAbort = () => close();
+              stepSig.addEventListener("abort", onAbort, { once: true });
+              try {
+                comparison.decide(matches);
+                if (!matches) {
+                  try {
+                    await waitForPair(done, stepSig);
+                  } catch (err) {
+                    if (!(err instanceof ProtocolError) || err.code !== "declined") throw err;
+                  }
+                  return null;
+                }
+                const machine = await receivePrompt(request.ready, done, stepSig);
+                return {
+                  device: machine.device,
+                  name: machine.name,
+                  platform: machine.platform,
+                  role: "machine",
+                  expiresAt,
+                  close,
+                  confirm: async (confirmSig?: AbortSignal) => {
+                    const finalSig = confirmSig ? AbortSignal.any([confirmSig, active]) : active;
+                    finalSig.throwIfAborted();
+                    const cancelFinal = () => close();
+                    finalSig.addEventListener("abort", cancelFinal, { once: true });
+                    try {
+                      request.decide(true);
+                      await waitForPair(done, finalSig);
+                      // Refresh devices + discoveries on the live relay so the paired machine shows online promptly.
+                      void this.refreshMachines().catch(() => {});
+                      return { device: machine.device, name: machine.name, platform: machine.platform };
+                    } finally {
+                      finalSig.removeEventListener("abort", cancelFinal);
+                    }
+                  },
+                  decline: async (declineSig?: AbortSignal) => {
+                    const finalSig = declineSig ? AbortSignal.any([declineSig, active]) : active;
+                    finalSig.throwIfAborted();
+                    const cancelFinal = () => close();
+                    finalSig.addEventListener("abort", cancelFinal, { once: true });
+                    try {
+                      request.decide(false);
+                      try {
+                        await waitForPair(done, finalSig);
+                      } catch (err) {
+                        if (!(err instanceof ProtocolError) || err.code !== "declined") throw err;
+                      }
+                    } finally {
+                      finalSig.removeEventListener("abort", cancelFinal);
+                    }
+                  },
+                };
+              } finally {
+                stepSig.removeEventListener("abort", onAbort);
+              }
+            },
+          };
+        } catch (err) {
+          close();
+          throw err;
+        }
+      },
+    };
+  }
+
+  async followThread(threadId: ThreadId): Promise<void> {
+    this.followedThreads.add(threadId);
+    const state = await this.localStore.threadState(threadId);
+    const epoch = state.cursor?.epoch ?? 0;
+    const after = state.cursor?.seq ?? 0;
+    if (this.metaResumeSupported) {
+      let cursor = this.threadMetaCursors.get(threadId);
+      if (!cursor) {
+        const stored = await this.localStore.getSetting(this.accountId, metaCursorSettingKey(threadId));
+        if (stored) {
+          try {
+            cursor = parseMetaStreamCursor(stored);
+          } catch {
+            cursor = { ...EMPTY_META_CURSOR };
+          }
+        } else {
+          cursor = { ...EMPTY_META_CURSOR };
+        }
+        this.threadMetaCursors.set(threadId, cursor);
+      }
+      const id = b64u(crypto.getRandomValues(new Uint8Array(16)));
+      this.activeMetaSubs.set(threadId, { id, live: false, cursor: { ...cursor } });
+      this.sendWire({
+        v: 0,
+        t: "sub",
+        thread: threadId,
+        epoch,
+        after,
+        metaResume: { id, after: cursor, reject: true },
+      });
+    } else {
+      this.sendWire({ v: 0, t: "sub", thread: threadId, epoch, after, meta: true });
+    }
+    const existingSnap = this.threadsMap.get(threadId);
+    if (existingSnap && this.syncThreadStatus(threadId, existingSnap)) {
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    }
+  }
+
+  private streamStateOf(threadId: ThreadId): ThreadStreamState {
+    let st = this.threadStreams.get(threadId);
+    if (!st) {
+      st = { assistant: null, reasoning: null, finalizedItems: new Set() };
+      this.threadStreams.set(threadId, st);
+    }
+    return st;
+  }
+
+  private runStateOf(threadId: ThreadId): ThreadRunState {
+    let rs = this.threadRuns.get(threadId);
+    if (!rs) {
+      rs = { runs: new Map(), latestRunId: null, latestRunPos: null, untrackedStreaming: false };
+      this.threadRuns.set(threadId, rs);
+    }
+    return rs;
+  }
+
+  private observeRunRecord(threadId: ThreadId, runId: string, status: string, pos: ReadPosition): void {
+    const rs = this.runStateOf(threadId);
+    const prev = rs.runs.get(runId);
+    if (!prev || compareReadPosition(pos, prev.pos) >= 0) {
+      rs.runs.set(runId, { status, pos });
+    }
+    if (!rs.latestRunPos || compareReadPosition(pos, rs.latestRunPos) >= 0) {
+      rs.latestRunId = runId;
+      rs.latestRunPos = pos;
+    }
+    rs.untrackedStreaming = false;
+  }
+
+  private computeThreadRunning(threadId: ThreadId): boolean {
+    if (this.state !== "connected" || !this.socket) return false;
+    const rs = this.threadRuns.get(threadId);
+    if (!rs) return false;
+    if (rs.latestRunId !== null) {
+      return isActiveRunStatus(rs.runs.get(rs.latestRunId)?.status);
+    }
+    return rs.untrackedStreaming;
+  }
+
+  private syncThreadStatus(threadId: ThreadId, snap: ThreadSnapshot): boolean {
+    const nextRunning = this.computeThreadRunning(threadId);
+    const nextBadge: ThreadBadge = snap.summary.waiting.length > 0
+      ? "waiting_approval"
+      : nextRunning
+        ? "running"
+        : snap.summary.unread > 0
+          ? "new_result"
+          : null;
+    const changed = snap.summary.running !== nextRunning || snap.summary.badge !== nextBadge;
+    snap.summary.running = nextRunning;
+    snap.summary.badge = nextBadge;
+    return changed;
+  }
+
+  private recomputeThreadFiles(snap: ThreadSnapshot): void {
+    const { fileDiffs, changedFiles } = collectAuthoritativeFileDiffs(snap.items, {
+      ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
+    });
+    if (fileDiffs.length > 0) snap.fileDiffs = fileDiffs;
+    else delete snap.fileDiffs;
+    if (changedFiles.length > 0) snap.changedFiles = changedFiles;
+    else delete snap.changedFiles;
+  }
+
+  private recordPositionSeen(threadId: ThreadId, pos: ReadPosition, body: { kind?: unknown; status?: unknown }): void {
+    const prev = this.threadLatestPos.get(threadId);
+    if (!prev || compareReadPosition(pos, prev) > 0) {
+      this.threadLatestPos.set(threadId, pos);
+    }
+    if (isIncomingUnreadRecord(body)) {
+      const prevIn = this.threadLatestIncomingPos.get(threadId);
+      if (!prevIn || compareReadPosition(pos, prevIn) > 0) {
+        this.threadLatestIncomingPos.set(threadId, pos);
+      }
+    }
+  }
+
+  private applyMetaStateToSummary(threadId: ThreadId, snap: ThreadSnapshot): void {
+    const ms = this.threadMetaStates.get(threadId);
+    if (ms) {
+      if (ms.pinned && typeof ms.pinned.value === "boolean") {
+        snap.summary.pinned = ms.pinned.value;
+      }
+      if (ms.archived && typeof ms.archived.value === "boolean") {
+        snap.summary.archived = ms.archived.value;
+      }
+    }
+    const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
+    const latestIn = this.threadLatestIncomingPos.get(threadId);
+    if (latestIn) {
+      snap.summary.unread = !readUpTo || compareReadPosition(latestIn, readUpTo) > 0 ? 1 : 0;
+    } else if (readUpTo) {
+      snap.summary.unread = 0;
+    }
+  }
+
+  private async persistThreadFlags(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
+    await this.localStore.applyProjection({
+      threads: [{
+        id: threadId,
+        machineId: snap.summary.location.machineId,
+        projectId: snap.summary.location.projectId ?? null,
+        header: { title: snap.summary.title },
+        unread: snap.summary.unread,
+        pinned: Boolean(snap.summary.pinned),
+        archived: Boolean(snap.summary.archived),
+      }],
+    });
+  }
+
+  private async persistPendingMeta(): Promise<void> {
+    const serializable = this.pendingOutboundMeta.map(({ threadId, update }) => ({ threadId, update }));
+    await this.localStore.setSetting(this.accountId, SETTING_PENDING_META, serializable);
+  }
+
+  private async handleIncomingMeta(threadId: ThreadId, raw: Record<string, unknown>, rawText: string): Promise<void> {
+    const digest = metaEnvelopeDigest(new TextEncoder().encode(rawText));
+    const sub = this.activeMetaSubs.get(threadId);
+    if (sub) {
+      sub.cursor = extendMetaCursor(this.accountId, threadId, sub.cursor, digest);
+    }
+    if (this.seenMetaDigests.has(digest)) {
+      await this.handleMetaStored(digest);
+      return;
+    }
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    const state = await this.localStore.threadState(threadId);
+    const headEpoch = state.cursor?.epoch ?? this.threadLatestPos.get(threadId)?.epoch ?? 0;
+    try {
+      const proof = authenticateThreadMeta(raw, { list: this.list, keyring });
+      const update = proof.open(headEpoch);
+      if (!update) return;
+      if (update.hlc.dev !== proof.envelope.author) return;
+      if (update.hlc.wall > Date.now() + META_FUTURE_MS) return;
+      this.seenMetaDigests.add(digest);
+      this.hlcClock?.observe(update.hlc);
+      const prev = this.threadMetaStates.get(threadId) ?? {};
+      const next = mergeMeta(prev, update);
+      this.threadMetaStates.set(threadId, next);
+      await this.localStore.setSetting(this.accountId, metaStateSettingKey(threadId), next);
+      const snap = this.threadsMap.get(threadId);
+      if (snap) {
+        this.applyMetaStateToSummary(threadId, snap);
+        await this.persistThreadFlags(threadId, snap);
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+      }
+      await this.handleMetaStored(digest);
+    } catch {
+      // Unverified, unauthorized, or undecryptable meta envelope ignored.
+    }
+  }
+
+  private async handleMetaPageEnd(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const sub = this.activeMetaSubs.get(threadId);
+    if (!sub || msg.id !== sub.id) return;
+    try {
+      const serverNext = parseMetaStreamCursor(msg.next);
+      if (!equalMetaCursor(sub.cursor, serverNext)) {
+        await this.resetMetaCursorAndResub(threadId);
+        return;
+      }
+      this.threadMetaCursors.set(threadId, { ...sub.cursor });
+      await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), sub.cursor);
+      // Relay rejects `meta_page_ack` once live (`server.ts:926`); only ack catch-up pages.
+      if (!sub.live) {
+        this.sendWire({ v: 0, t: "meta_page_ack", thread: threadId, id: sub.id, next: sub.cursor });
+      }
+    } catch {
+      await this.resetMetaCursorAndResub(threadId);
+    }
+  }
+
+  private async handleMetaLive(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const sub = this.activeMetaSubs.get(threadId);
+    if (!sub || msg.id !== sub.id) return;
+    sub.live = true;
+    this.threadMetaCursors.set(threadId, { ...sub.cursor });
+    await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), sub.cursor);
+    await this.flushPendingMetaForThread(threadId);
+  }
+
+  private async handleMetaStored(digest: string): Promise<void> {
+    const before = this.pendingOutboundMeta.length;
+    this.pendingOutboundMeta = this.pendingOutboundMeta.filter(e => e.inFlightDigest !== digest);
+    if (this.pendingOutboundMeta.length !== before) {
+      await this.persistPendingMeta();
+    }
+  }
+
+  private async handleMetaRejected(threadId: ThreadId, msg: Record<string, unknown>): Promise<void> {
+    const reason = typeof msg.reason === "string" ? msg.reason : "";
+    const digest = typeof msg.digest === "string" ? msg.digest : undefined;
+    if (reason === "stale_key") {
+      for (const entry of this.pendingOutboundMeta) {
+        if (entry.threadId === threadId && (!digest || entry.inFlightDigest === digest)) {
+          delete entry.inFlightDigest;
+        }
+      }
+      await this.flushPendingMetaForThread(threadId);
+    } else if (reason === "outcome_unknown") {
+      await this.resetMetaCursorAndResub(threadId);
+    } else if (digest) {
+      await this.handleMetaStored(digest);
+    }
+  }
+
+  private async resetMetaCursorAndResub(threadId: ThreadId): Promise<void> {
+    const empty = { ...EMPTY_META_CURSOR };
+    this.threadMetaCursors.set(threadId, empty);
+    this.activeMetaSubs.delete(threadId);
+    await this.localStore.setSetting(this.accountId, metaCursorSettingKey(threadId), empty);
+    if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+      await this.followThread(threadId);
+    }
+  }
+
+  private async flushPendingMetaForThread(threadId: ThreadId): Promise<void> {
+    if (!this.device || !this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    try {
+      this.list.requireOpen();
+      this.list.requireActive(this.device.device, "client");
+      if (keyring.writer) this.list.requireActive(keyring.writer, "machine");
+    } catch {
+      return;
+    }
+    const state = await this.localStore.threadState(threadId);
+    const appliedKeyId = state.cursor?.frameKey ?? undefined;
+    const headEpoch = state.cursor?.epoch ?? this.threadLatestPos.get(threadId)?.epoch ?? 0;
+    const heldKey = (appliedKeyId ? keyring.get(appliedKeyId) : undefined)
+      ?? keyring.frameKey(headEpoch)
+      ?? keyring.current;
+    if (!heldKey) return;
+
+    for (const entry of this.pendingOutboundMeta) {
+      if (entry.threadId !== threadId || entry.inFlightDigest) continue;
+      const env = buildMeta({
+        thread: threadId,
+        key: { id: heldKey.key, key: heldKey.secret },
+        author: { deviceId: this.device.device, signingSeed: this.device.sign.seed },
+        update: entry.update,
+      });
+      const rawJson = JSON.stringify(env);
+      const digest = metaEnvelopeDigest(new TextEncoder().encode(rawJson));
+      if (this.sendRawWire(rawJson)) {
+        entry.inFlightDigest = digest;
+      }
+    }
+  }
+
+  private async applyAndPublishMeta(threadId: ThreadId, update: MetaUpdate): Promise<void> {
+    if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    this.list.requireOpen();
+    this.list.requireActive(this.device.device, "client");
+    const snap = this.threadsMap.get(threadId);
+    if (!snap) throw new ProtocolError("unknown_thread", "未找到对应线程");
+
+    const prev = this.threadMetaStates.get(threadId) ?? {};
+    const next = mergeMeta(prev, update);
+    this.threadMetaStates.set(threadId, next);
+    this.applyMetaStateToSummary(threadId, snap);
+    await this.localStore.setSetting(this.accountId, metaStateSettingKey(threadId), next);
+    await this.persistThreadFlags(threadId, snap);
+
+    // Replace any older pending update for the same (threadId, field).
+    this.pendingOutboundMeta = this.pendingOutboundMeta.filter(
+      e => !(e.threadId === threadId && e.update.field === update.field),
+    );
+    this.pendingOutboundMeta.push({ threadId, update });
+    await this.persistPendingMeta();
+
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+
+    const sub = this.activeMetaSubs.get(threadId);
+    const canSendNow = !this.metaResumeSupported || Boolean(sub?.live);
+    if (canSendNow) {
+      await this.flushPendingMetaForThread(threadId);
+    }
+  }
+
+  async markThreadRead(threadId: ThreadId): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    if (!snap || !this.device || !this.hlcClock) return;
+    const pos = this.threadLatestPos.get(threadId) ?? { epoch: 0, seq: 0 };
+    const existingRead = this.threadMetaStates.get(threadId)?.readUpTo?.value as ReadPosition | undefined;
+    if (existingRead && compareReadPosition(pos, existingRead) <= 0 && snap.summary.unread === 0) {
+      return;
+    }
+    const update: MetaUpdate = { field: "readUpTo", value: pos, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  async setThreadPinned(threadId: ThreadId, pinned: boolean): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    const update: MetaUpdate = { field: "pinned", value: pinned, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    const update: MetaUpdate = { field: "archived", value: archived, hlc: this.hlcClock.tick() };
+    await this.applyAndPublishMeta(threadId, update);
+  }
+
+  private async handleIncomingCommand(body: Record<string, unknown>): Promise<void> {
+    if (body.op === "command_result" && typeof body.replyTo === "string") {
+      const waiter = this.pendingCommands.get(body.replyTo);
+      await this.localStore.acknowledge(body.replyTo);
+      if (!waiter) return;
+      this.pendingCommands.delete(body.replyTo);
+      clearTimeout(waiter.timer);
+      if (body.outcome === "accepted") {
+        waiter.resolve(body);
+      } else {
+        const reason = typeof body.reason === "string" && body.reason ? body.reason : "rejected";
+        waiter.reject(new ProtocolError(reason, `命令被拒绝：${reason}`));
+      }
+    }
+  }
+
+  private recomputeThreadWaiting(snap: ThreadSnapshot): void {
+    const waiting: ("approval" | "question" | "plan" | "secret")[] = [];
+    for (const item of snap.items) {
+      if (item.kind === "approval" && item.state === "pending" && !waiting.includes("approval")) {
+        waiting.push("approval");
+      } else if (item.kind === "question" && item.state === "waiting" && !waiting.includes("question")) {
+        waiting.push("question");
+      } else if (item.kind === "plan_review" && item.state === "waiting" && !waiting.includes("plan")) {
+        waiting.push("plan");
+      } else if (item.kind === "secret" && item.state === "waiting" && !waiting.includes("secret")) {
+        waiting.push("secret");
+      }
+    }
+    snap.summary.waiting = waiting;
+  }
+
+  private async handleRecord(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    try {
+      const opened = openThreadRecord(raw, { list: this.list, keyring });
+      if (!opened.supported) return;
+      const writerId = opened.envelope.author;
+      const machineName = this.machinesMap.get(writerId)?.name ?? writerId;
+      await this.localStore.applyProjection({
+        records: [{
+          threadId,
+          epoch: opened.envelope.epoch,
+          seq: opened.envelope.seq,
+          itemId: opened.body.item,
+          item: opened.body,
+        }],
+        cursors: [{
+          threadId,
+          epoch: opened.envelope.epoch,
+          seq: opened.envelope.seq,
+          headHash: b64u(opened.hash),
+          frameKey: opened.envelope.key,
+        }],
+      });
+      let snap = this.threadsMap.get(threadId);
+      if (!snap) {
+        snap = {
+          summary: {
+            id: threadId,
+            title: typeof opened.body.data.title === "string" ? opened.body.data.title : threadId,
+            location: {
+              machineId: writerId,
+              machineName,
+              runtimeId: "claude",
+              runtime: "Claude Code",
+              project: "项目",
+              path: "",
+              branch: "main",
+              workspaceMode: "worktree",
+              model: "",
+              permissionMode: "auto_edit",
+            },
+            updatedAt: opened.body.ts,
+            badge: null,
+            unread: 0,
+            messageCount: 0,
+            waiting: [],
+            running: false,
+          },
+          items: [],
+          queued: [],
+        };
+        this.threadsMap.set(threadId, snap);
+      }
+      const pos: ReadPosition = { epoch: opened.envelope.epoch, seq: opened.envelope.seq };
+      this.recordPositionSeen(threadId, pos, opened.body);
+      const streamState = this.streamStateOf(threadId);
+      if (opened.body.kind === "thread") {
+        const d = (opened.body.data ?? {}) as Record<string, unknown>;
+        const prevRuntimeId = snap.summary.location.runtimeId;
+        if (typeof d.title === "string" && d.title.trim()) {
+          snap.summary.title = d.title;
+        }
+        const rawParentThread =
+          typeof d.parentThread === "string" && d.parentThread.trim()
+            ? d.parentThread.trim()
+            : d.parent && typeof d.parent === "object" && typeof (d.parent as Record<string, unknown>).thread === "string"
+              ? String((d.parent as Record<string, unknown>).thread).trim()
+              : undefined;
+        if (rawParentThread && rawParentThread !== threadId) {
+          snap.summary.parentThreadId = rawParentThread;
+        }
+        let nextRuntimeId = prevRuntimeId;
+        if (typeof d.runtime === "string") {
+          const rtId = normalizeLiveRuntimeId(d.runtime);
+          nextRuntimeId = rtId;
+          snap.summary.location.runtimeId = rtId;
+          snap.summary.location.runtime = runtimeMeta(rtId).label;
+        }
+        const runtimeChanged = nextRuntimeId !== prevRuntimeId;
+        const parsedEpoch =
+          typeof d.runtimeEpoch === "number" && Number.isSafeInteger(d.runtimeEpoch) && d.runtimeEpoch >= 0
+            ? d.runtimeEpoch
+            : 0;
+        snap.summary.runtimeEpoch = parsedEpoch;
+        if (opened.body.status === "completed") {
+          const headerMachine = typeof d.machine === "string" ? d.machine : writerId;
+          if (headerMachine === writerId) {
+            this.verifiedThreadHeaders.set(threadId, {
+              writer: writerId,
+              runtimeId: nextRuntimeId,
+              runtimeEpoch: parsedEpoch,
+              imported: Object.hasOwn(d, "importedFrom"),
+            });
+          }
+        }
+        if (typeof d.mode === "string") {
+          snap.summary.location.permissionMode = normalizeLiveMode(d.mode);
+        }
+        if (typeof d.model === "string") {
+          snap.summary.location.model = d.model;
+        } else if (runtimeChanged) {
+          snap.summary.location.model = "";
+        }
+        if (typeof d.effort === "string" && d.effort) {
+          snap.summary.location.effort = d.effort;
+        } else if (d.effort === null || runtimeChanged) {
+          delete snap.summary.location.effort;
+        }
+        if (typeof d.fast === "boolean") {
+          snap.summary.location.fast = d.fast;
+        } else if (d.fast === null || runtimeChanged) {
+          snap.summary.location.fast = false;
+        }
+        if (d.project === null) {
+          snap.summary.location.workspaceMode = "scratch";
+          snap.summary.location.project = "临时会话";
+          delete snap.summary.location.projectId;
+        } else if (d.project && typeof d.project === "object") {
+          const pObj = d.project as Record<string, unknown>;
+          if (typeof pObj.id === "string") snap.summary.location.projectId = pObj.id;
+          if (typeof pObj.name === "string" && pObj.name) snap.summary.location.project = pObj.name;
+          if (typeof pObj.path === "string") snap.summary.location.path = pObj.path;
+        }
+        snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+        this.recomputeThreadFiles(snap);
+      } else if (opened.body.kind === "run") {
+        this.observeRunRecord(threadId, opened.body.item, opened.body.status, pos);
+        if (isTerminalRunStatus(opened.body.status)) {
+          if (streamState.assistant) streamState.finalizedItems.add(streamState.assistant.itemId);
+          if (streamState.reasoning) streamState.finalizedItems.add(streamState.reasoning.itemId);
+          streamState.assistant = null;
+          streamState.reasoning = null;
+          for (const item of snap.items) {
+            if (item.kind === "assistant" && item.streaming) {
+              streamState.finalizedItems.add(item.id);
+              item.streaming = false;
+              if (opened.body.status === "interrupted" || opened.body.status === "cancelled") {
+                item.interrupted = true;
+              }
+            }
+          }
+        }
+        snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+      } else {
+        const mapped = recordBodyToTimelineItem(opened.body, machineName, {
+          threadId,
+          threadTitle: snap.summary.title,
+          runtimeLabel: snap.summary.location.runtime,
+          machinesMap: this.machinesMap,
+          ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
+        });
+        if (mapped) {
+          const runState = this.runStateOf(threadId);
+          if (mapped.kind === "assistant") {
+            if (opened.body.status === "running") {
+              const existing = snap.items.find(i => i.kind === "assistant" && i.id === mapped.id);
+              if (existing && existing.kind === "assistant" && !mapped.md && existing.md) {
+                mapped.md = existing.md;
+              }
+              if (runState.latestRunId === null) {
+                runState.untrackedStreaming = true;
+              }
+            } else {
+              // Authoritative final record replaces live stream cleanly without duplication or leftover spinner.
+              // Never clear summary.running here when an authoritative daemon run is still active (e.g. mid-run commentary).
+              streamState.finalizedItems.add(mapped.id);
+              const buffered = streamState.assistant?.itemId === mapped.id
+                ? assembleStreamItem(streamState.assistant)
+                : "";
+              if (!mapped.md && buffered && (opened.body.status === "interrupted" || opened.body.status === "cancelled")) {
+                mapped.md = buffered;
+              }
+              if (opened.body.status === "interrupted" || opened.body.status === "cancelled") {
+                mapped.interrupted = true;
+              }
+              mapped.streaming = false;
+              if (streamState.assistant?.itemId === mapped.id) {
+                streamState.assistant = null;
+              }
+              if (streamState.reasoning) {
+                streamState.reasoning = null;
+              }
+              if (runState.latestRunId === null) {
+                runState.untrackedStreaming = false;
+              }
+            }
+          } else if (mapped.kind === "reasoning") {
+            if (opened.body.status !== "running") {
+              streamState.finalizedItems.add(mapped.id);
+              if (streamState.reasoning?.itemId === mapped.id) {
+                streamState.reasoning = null;
+              }
+            }
+          } else if (mapped.kind === "artifact") {
+            const artKey = `${threadId}:${mapped.id}`;
+            const existing = snap.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === mapped.id);
+            if (
+              existing &&
+              (mapped.version < existing.version ||
+                (mapped.version === existing.version && existing.state === "deleted" && mapped.state !== "deleted"))
+            ) {
+              // Preserve monotonic artifact version/deletion state.
+              Object.assign(mapped, existing);
+            } else if (mapped.state === "deleted") {
+              this.verifiedArtifacts.delete(artKey);
+            } else {
+              try {
+                const parsedArt = parseArtifactRecord(opened.body);
+                if (parsedArt.data.state === "active") {
+                  this.verifiedArtifacts.set(artKey, { threadId, data: parsedArt.data });
+                }
+              } catch {
+                // Ignore unparseable artifact metadata.
+              }
+              if (existing && existing.state === "active" && existing.version === mapped.version) {
+                if (existing.previewHtml !== undefined) mapped.previewHtml = existing.previewHtml;
+                if (existing.previewText !== undefined) mapped.previewText = existing.previewText;
+              }
+            }
+          } else if (mapped.kind === "notice" && opened.body.kind === "error") {
+            const errData = (opened.body.data ?? {}) as Record<string, unknown>;
+            const willRetry = errData.willRetry === true || errData.retryable === true;
+            if (!willRetry && runState.latestRunId === null) {
+              runState.untrackedStreaming = false;
+              streamState.assistant = null;
+              streamState.reasoning = null;
+              for (const item of snap.items) {
+                if (item.kind === "assistant" && item.streaming) {
+                  item.streaming = false;
+                  item.interrupted = true;
+                }
+              }
+            }
+          }
+          const idx = snap.items.findIndex(item => item.id === mapped.id);
+          if (idx >= 0) snap.items[idx] = mapped;
+          else snap.items.push(mapped);
+          snap.summary.messageCount = snap.items.length;
+          snap.summary.updatedAt = Math.max(snap.summary.updatedAt, opened.body.ts);
+          this.recomputeThreadWaiting(snap);
+          this.recomputeThreadFiles(snap);
+        }
+      }
+      this.applyMetaStateToSummary(threadId, snap);
+      this.syncThreadStatus(threadId, snap);
+      await this.persistThreadFlags(threadId, snap);
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+      if (this.pendingOutboundMeta.some(e => e.threadId === threadId && !e.inFlightDigest)) {
+        const sub = this.activeMetaSubs.get(threadId);
+        if (!this.metaResumeSupported || sub?.live) {
+          await this.flushPendingMetaForThread(threadId);
+        }
+      }
+    } catch {
+      // Unverified record rejected.
+    }
+  }
+
+  private async handleFrame(threadId: ThreadId, raw: Record<string, unknown>): Promise<void> {
+    const keyring = this.keyrings.get(threadId);
+    if (!keyring) return;
+    const state = await this.localStore.threadState(threadId);
+    const epoch = state.cursor?.epoch ?? 0;
+    const frameKey = state.cursor?.frameKey;
+    if (!frameKey) return;
+    try {
+      const opened = await openThreadFrame(raw, {
+        list: this.list,
+        keyring,
+        appliedEpoch: epoch,
+        appliedKey: frameKey,
+        acceptFrame: ({ thread, author, boot, n, at, now }) =>
+          this.localStore.acceptFrame(thread, author, boot, n, at, now),
+      });
+      const snap = this.threadsMap.get(threadId);
+      if (!snap) return;
+      const body = opened.body as Record<string, unknown>;
+      if (body.kind !== "delta" || typeof body.text !== "string" || typeof body.item !== "string") {
+        return;
+      }
+      const itemId = body.item;
+      const streamState = this.streamStateOf(threadId);
+      // Late frames after the authoritative durable record arrived must never resurrect or duplicate content.
+      if (streamState.finalizedItems.has(itemId)) return;
+
+      const idx = typeof body.idx === "number" && Number.isSafeInteger(body.idx) && body.idx >= 0
+        ? body.idx
+        : null;
+      const at = typeof body.at === "number" ? body.at : Date.now();
+      const part = body.part === "reasoning" ? "reasoning" : "text";
+
+      if (part === "reasoning") {
+        if (!streamState.reasoning || streamState.reasoning.itemId !== itemId) {
+          streamState.reasoning = { itemId, chunks: new Map(), fallback: "", startedAt: at };
+        }
+        if (idx !== null) {
+          if (!streamState.reasoning.chunks.has(idx)) {
+            streamState.reasoning.chunks.set(idx, body.text);
+          }
+        } else {
+          streamState.reasoning.fallback += body.text;
+        }
+        const assembled = assembleStreamItem(streamState.reasoning);
+        const existing = snap.items.find(i => i.kind === "reasoning" && i.id === itemId);
+        if (existing && existing.kind === "reasoning") {
+          existing.text = assembled;
+          existing.durationMs = Math.max(0, Date.now() - streamState.reasoning.startedAt);
+        } else {
+          snap.items.push({
+            kind: "reasoning",
+            id: itemId,
+            summary: "正在思考…",
+            text: assembled,
+            durationMs: 0,
+            ts: at,
+          });
+        }
+        const runState = this.runStateOf(threadId);
+        if (runState.latestRunId === null) runState.untrackedStreaming = true;
+        this.syncThreadStatus(threadId, snap);
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+        return;
+      }
+
+      if (!streamState.assistant || streamState.assistant.itemId !== itemId) {
+        streamState.assistant = { itemId, chunks: new Map(), fallback: "", startedAt: at };
+      }
+      if (idx !== null) {
+        if (!streamState.assistant.chunks.has(idx)) {
+          streamState.assistant.chunks.set(idx, body.text);
+        }
+      } else {
+        streamState.assistant.fallback += body.text;
+      }
+      const assembled = assembleStreamItem(streamState.assistant);
+      const existing = snap.items.find(i => i.kind === "assistant" && i.id === itemId);
+      if (existing && existing.kind === "assistant") {
+        existing.md = assembled;
+        existing.streaming = true;
+        delete existing.interrupted;
+      } else {
+        snap.items.push({
+          kind: "assistant",
+          id: itemId,
+          md: assembled,
+          streaming: true,
+          ts: at,
+        });
+      }
+      const runState = this.runStateOf(threadId);
+      if (runState.latestRunId === null) runState.untrackedStreaming = true;
+      this.syncThreadStatus(threadId, snap);
+      snap.summary.updatedAt = Math.max(snap.summary.updatedAt, at);
+      this.emit({ type: "thread", threadId });
+      this.emit({ type: "threads" });
+    } catch {
+      // Dropped frame error.
+    }
+  }
+
+  private async signDispatchAndAwaitAck(
+    target: string,
+    body: { op: string; [k: string]: unknown },
+    threadId?: string,
+    options?: { persistOutbox?: boolean },
+  ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
+    if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+    }
+    const persistOutbox = options?.persistOutbox !== false;
+    const id = randomCommandId();
+    const envelope = buildCommand({
+      list: this.list,
+      from: this.device,
+      to: target,
+      id,
+      body,
+    });
+    const ackPromise = new Promise<Record<string, unknown>>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        if (this.pendingCommands.delete(id)) {
+          if (persistOutbox) void this.localStore.acknowledge(id);
+          reject(new ProtocolError("timeout", `等待守护进程确认命令 ${body.op} 超时`));
+        }
+      }, this.commandAckTimeoutMs);
+      this.pendingCommands.set(id, { resolve, reject, timer });
+    });
+    if (persistOutbox) {
+      await this.localStore.enqueue({
+        id,
+        target,
+        op: body.op,
+        envelope: { ...envelope },
+        createdAt: Date.now(),
+        ...(threadId ? { threadId } : {}),
+      });
+    }
+    let sent = false;
+    try {
+      sent = this.sendWire({ ...envelope });
+    } catch {
+      sent = false;
+    }
+    if (!sent) {
+      const waiter = this.pendingCommands.get(id);
+      if (waiter) {
+        clearTimeout(waiter.timer);
+        this.pendingCommands.delete(id);
+      }
+      if (persistOutbox) await this.localStore.acknowledge(id);
+      throw new ProtocolError("offline", `当前未连接到 Relay，无法发送 ${body.op}`);
+    }
+    try {
+      const result = await ackPromise;
+      return { envelope, result };
+    } catch (err) {
+      if (persistOutbox) await this.localStore.acknowledge(id);
+      throw err;
+    }
+  }
+
+  private async flushOutbox(): Promise<void> {
+    const pending = await this.localStore.pendingCommands();
+    for (const item of pending) {
+      this.sendWire(item.envelope);
+    }
+  }
+
+  private writerOf(threadId: ThreadId): string {
+    const snap = this.threadsMap.get(threadId);
+    if (!snap) throw new ProtocolError("unknown_thread", "未找到对应线程");
+    return snap.summary.location.machineId;
+  }
+
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const target = this.writerOf(threadId);
+    const uploadedRefs = [];
+    for (const att of attachments ?? []) {
+      if (att.blob) {
+        const bytes = new Uint8Array(await att.blob.arrayBuffer());
+        const ref = await this.blobs.upload(threadId, bytes);
+        uploadedRefs.push({ name: att.name, mime: att.mime, ...ref });
+      }
+    }
+    await this.signDispatchAndAwaitAck(target, {
+      op: "send",
+      thread: threadId,
+      delivery: "new",
+      text,
+      ...(uploadedRefs.length ? { attachments: uploadedRefs } : {}),
+    }, threadId);
+  }
+
+  async steer(threadId: ThreadId, text: string, _attachments?: PendingAttachment[]): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "send",
+      thread: threadId,
+      delivery: "steer",
+      text,
+    }, threadId);
+  }
+
+  async queueMessage(threadId: ThreadId, text: string, _attachments?: PendingAttachment[]): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "send",
+      thread: threadId,
+      delivery: "queue",
+      text,
+    }, threadId);
+  }
+
+  async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "queue_edit",
+      thread: threadId,
+      item: queuedId,
+      action: "text",
+      text,
+    }, threadId);
+  }
+
+  async removeQueued(threadId: ThreadId, queuedId: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "queue_edit",
+      thread: threadId,
+      item: queuedId,
+      action: "cancel",
+    }, threadId);
+  }
+
+  async interrupt(threadId: ThreadId): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "interrupt", thread: threadId }, threadId);
+  }
+
+  async approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is ApprovalItem =>
+      i.kind === "approval" && (i.id === itemId || i.requestId === itemId),
+    );
+    const scope = decision === "approve_session" ? "session" : "once";
+    const { envelope } = await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "approve",
+      thread: threadId,
+      request: item?.requestId ?? itemId,
+      bind: item?.bindDigest ?? "",
+      decision,
+      scope,
+      ...(feedback ? { feedback } : {}),
+    }, threadId);
+    return {
+      decision,
+      by: "当前 Web 设备",
+      at: Date.now(),
+      signaturePreview: envelope.sig.slice(0, 12),
+      ...(feedback ? { feedback } : {}),
+    };
+  }
+
+  async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is QuestionItem =>
+      i.kind === "question" && (i.id === itemId || i.requestId === itemId),
+    );
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "answer",
+      thread: threadId,
+      item: item?.id ?? itemId,
+      request: item?.requestId ?? itemId,
+      bind: item?.bindDigest ?? "",
+      origin: "user",
+      ...(answer === null ? { decline: true, answer: {} } : { answer }),
+    }, threadId);
+  }
+
+  async reviewPlan(
+    threadId: ThreadId,
+    itemId: string,
+    decision:
+      | { start: true; mode: PermissionMode; steps?: string[]; decisions?: Record<string, string> }
+      | { start: false; feedback: string },
+  ): Promise<void> {
+    const snap = this.threadsMap.get(threadId);
+    const item = snap?.items.find((i): i is PlanReviewItem =>
+      i.kind === "plan_review" && (i.id === itemId || i.requestId === itemId),
+    );
+    if (!item) {
+      throw new ProtocolError("unknown_request", "未找到待确认的执行计划");
+    }
+    const planHash = item.planHash
+      ?? b64u(sha256(new TextEncoder().encode(item.steps.map((s, idx) => `${idx + 1}. ${s}`).join("\n"))));
+    const cleanedSteps = decision.start && decision.steps
+      ? decision.steps.map(s => s.trim()).filter(Boolean)
+      : undefined;
+    const payload: { op: string; [k: string]: unknown } = decision.start
+      ? {
+          op: "approve",
+          thread: threadId,
+          request: item.requestId ?? item.id,
+          bind: item.bindDigest ?? "",
+          planHash,
+          decision: "approve_once",
+          scope: "once",
+          mode: decision.mode,
+          ...(cleanedSteps && cleanedSteps.length > 0 ? { planSteps: cleanedSteps } : {}),
+          ...(decision.decisions && Object.keys(decision.decisions).length > 0
+            ? { planDecisions: decision.decisions }
+            : {}),
+        }
+      : {
+          op: "approve",
+          thread: threadId,
+          request: item.requestId ?? item.id,
+          bind: item.bindDigest ?? "",
+          planHash,
+          decision: "decline",
+          scope: "once",
+          feedback: decision.feedback,
+        };
+    // Strictly await real daemon `command_result` ack before reflecting state;
+    // never mutate thread mode on decline or rejection.
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), payload, threadId);
+    if (decision.start) {
+      item.state = "approved";
+      item.chosenMode = decision.mode;
+      item.continuousAutoRun = true;
+      if (cleanedSteps && cleanedSteps.length > 0) {
+        item.steps = cleanedSteps;
+      }
+      if (decision.decisions && item.decisions) {
+        item.decisions = item.decisions.map(d => {
+          const picked = decision.decisions?.[d.id];
+          return picked ? { ...d, chosen: picked } : d;
+        });
+      }
+      if (snap) {
+        snap.summary.location.permissionMode = decision.mode;
+        this.recomputeThreadWaiting(snap);
+      }
+    } else {
+      item.state = "declined";
+      item.feedback = decision.feedback;
+      if (snap) {
+        this.recomputeThreadWaiting(snap);
+      }
+    }
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
+    const target = this.writerOf(threadId);
+    const recipient = this.list.requireActive(target, "machine");
+    const plaintext = new TextEncoder().encode(value);
+    try {
+      const sealed = sealBox(recipient.box, plaintext);
+      await this.signDispatchAndAwaitAck(target, {
+        op: "secret_provide",
+        thread: threadId,
+        item: itemId,
+        delivery,
+        sealed: b64u(sealed),
+      }, threadId);
+    } finally {
+      plaintext.fill(0);
+    }
+  }
+
+  async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "secret_decline", thread: threadId, item: itemId }, threadId);
+  }
+
+  async replyToSubtask(subtaskId: string, text: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_send",
+      taskId: task.id,
+      thread: task.parentThreadId,
+      text,
+    }, task.parentThreadId);
+  }
+
+  async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    await this.approve(task.parentThreadId, subtaskId, decision);
+  }
+
+  async cancelSubtask(subtaskId: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    const attempt = task.attemptId ?? `${task.id}.a${task.attempt ?? 1}`;
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_cancel",
+      thread: task.parentThreadId,
+      task: task.id,
+      attempt,
+      origin: "user",
+    }, task.parentThreadId);
+  }
+
+  async retrySubtask(subtaskId: string): Promise<void> {
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
+    const attempt = task.attemptId ?? `${task.id}.a${task.attempt ?? 1}`;
+    const mode: PermissionMode = task.permissionMode ?? "auto_edit";
+    const action = task.retryActionDigest
+      ?? b64u(sha256(new TextEncoder().encode(`retry:${task.id}:${attempt}:${mode}`)));
+    await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
+      op: "task_retry",
+      thread: task.parentThreadId,
+      task: task.id,
+      attempt,
+      action,
+      mode,
+      origin: "user",
+    }, task.parentThreadId);
+  }
+
+  async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    const descriptor = newThread(this.accountId, input.machineId);
+    const isProfileRuntime = input.runtimeId === "agy";
+    const mode: PermissionMode = isProfileRuntime
+      ? "approval_required"
+      : (input.permissionMode ?? "auto_edit");
+    const isScratch = !input.projectId || input.workspaceMode === "scratch";
+    const createBody: { op: string; [k: string]: unknown } = {
+      op: "thread_create",
+      thread: descriptor.thread,
+      nonce: descriptor.nonce,
+      project: isScratch ? null : input.projectId!,
+      runtime: input.runtimeId,
+      mode,
+      ...(!isScratch ? { workspace: input.workspaceMode === "main" ? "shared" : "worktree" } : {}),
+      ...(input.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    };
+    await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread);
+
+    const machine = this.machinesMap.get(input.machineId);
+    const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
+    if (!this.threadsMap.has(descriptor.thread)) {
+      this.threadsMap.set(descriptor.thread, {
+        summary: {
+          id: descriptor.thread,
+          title: input.text.trim().slice(0, 48) || "新会话",
+          location: {
+            machineId: input.machineId,
+            machineName: machine?.name ?? input.machineId,
+            runtimeId: input.runtimeId,
+            runtime: runtimeMeta(input.runtimeId).label,
+            project: isScratch ? "临时会话" : (projectObj?.name ?? input.projectId!),
+            ...(!isScratch && input.projectId ? { projectId: input.projectId } : {}),
+            path: projectObj?.path ?? "",
+            branch: "main",
+            workspaceMode: isScratch ? "scratch" : input.workspaceMode,
+            model: input.model ?? "",
+            permissionMode: mode,
+          },
+          updatedAt: Date.now(),
+          badge: null,
+          unread: 0,
+          messageCount: 0,
+          waiting: [],
+          running: false,
+        },
+        items: [],
+        queued: [],
+      });
+      this.emit({ type: "threads" });
+    }
+    await this.followThread(descriptor.thread);
+
+    if (input.text.trim().length > 0) {
+      await this.signDispatchAndAwaitAck(input.machineId, {
+        op: "send",
+        thread: descriptor.thread,
+        delivery: "new",
+        text: input.text,
+      }, descriptor.thread);
+    }
+    return descriptor.thread;
+  }
+
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+    const writer = this.writerOf(threadId);
+    const snap = this.threadsMap.get(threadId);
+    const verified = this.verifiedThreadHeaders.get(threadId);
+    const currentRuntimeId = verified?.runtimeId ?? snap?.summary.location.runtimeId;
+    const isRuntimeSwitch = Boolean(
+      choice.runtimeId && currentRuntimeId && choice.runtimeId !== currentRuntimeId,
+    );
+
+    if (isRuntimeSwitch) {
+      if (!verified || verified.writer !== writer) {
+        throw new Error("Verified thread header is unavailable for runtime switch");
+      }
+      if (verified.imported) {
+        throw new Error("Imported thread is read-only");
+      }
+      await this.signDispatchAndAwaitAck(writer, {
+        op: "thread_runtime_switch",
+        thread: threadId,
+        expectedRuntimeEpoch: verified.runtimeEpoch,
+        runtime: choice.runtimeId,
+        ...(choice.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        ...(choice.model ? { model: choice.model } : {}),
+        ...(choice.effort ? { effort: choice.effort } : {}),
+        ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+      }, threadId);
+      return;
+    }
+
+    await this.signDispatchAndAwaitAck(writer, {
+      op: "thread_settings",
+      thread: threadId,
+      ...(choice.model ? { model: choice.model } : {}),
+      ...(choice.effort ? { effort: choice.effort } : {}),
+      ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+    }, threadId);
+  }
+
+  async setThreadPermissionMode(threadId: ThreadId, mode: PermissionMode): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
+      op: "permission_mode_set",
+      thread: threadId,
+      mode,
+    }, threadId);
+  }
+
+  async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
+    await this.signDispatchAndAwaitAck(machineId, {
+      op: "workspace_cleanup_settings",
+      after,
+    });
+  }
+
+  private startAccountSettingsSubscription(): void {
+    let accountKeys = this.keyrings.get(this.accountId);
+    if (!accountKeys) {
+      accountKeys = new Keyring(this.accountId);
+      this.keyrings.set(this.accountId, accountKeys);
+    }
+    this.accountSettingsSub = null;
+    this.pendingAcctMessages.length = 0;
+    const sub = new AccountSettingsSubscription(
+      { list: this.list, accountKeys },
+      after => {
+        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+        this.sendWire({
+          v: 0,
+          t: "accts",
+          account: this.accountId,
+          ...(after ? { after } : {}),
+        });
+        return true;
+      },
+    );
+    this.accountSettingsSub = sub;
+    for (const queued of this.pendingAcctMessages.splice(0)) {
+      sub.receive(queued);
+    }
+  }
+
+  private resolveUserS3Config(storageId: string): UserS3StorageConfig | null {
+    const snap = this.accountSettingsSub?.snapshot();
+    if (!snap) return null;
+    const state = readUserS3StorageSetting(snap);
+    if (state.status !== "configured") return null;
+    // Allow reads even when `enabled === false` (paused) so historical BYOS artifacts remain viewable.
+    return state.config.storageId === storageId ? state.config : null;
+  }
+
+  async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
+    const artKey = `${threadId}:${artifactId}`;
+    const snap = this.threadsMap.get(threadId);
+    const current = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (!snap || !current || current.state !== "active") {
+      throw new ProtocolError("not_found", "未找到可预览的产物");
+    }
+    if (current.previewHtml !== undefined || current.previewText !== undefined) {
+      return;
+    }
+    const verified = this.verifiedArtifacts.get(artKey);
+    if (!verified || verified.threadId !== threadId) {
+      throw new ProtocolError("unavailable", "该产物的正文尚未同步到此客户端，暂无法在此预览");
+    }
+    const data = verified.data;
+    const isSite = data.artifactKind === "site";
+    const isHtml = data.artifactKind === "html";
+    const isTextLike =
+      data.artifactKind === "markdown" ||
+      data.artifactKind === "text";
+    if (!isSite && !isHtml && !isTextLike) {
+      throw new ProtocolError("unsupported", `暂不支持在 Web 端内联预览 ${data.artifactKind} 类型产物`);
+    }
+    const maxBytes = isSite ? MAX_WEB_SITE_ARCHIVE_BYTES : MAX_WEB_SINGLE_ARTIFACT_BYTES;
+    if (data.bytes > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
+      throw new ProtocolError("too_large", `产物超过 ${limitMb} MB 安全上限，暂不支持在 Web 端内联预览`);
+    }
+    if (!data.storageId && this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继，恢复连接后可加载产物");
+    }
+    const inFlight = this.artifactPreviewLoads.get(artKey);
+    if (inFlight) return inFlight;
+
+    const loadTask = (async () => {
+      let plaintext: Uint8Array;
+      if (data.storageId) {
+        const s3Config = this.resolveUserS3Config(data.storageId);
+        if (!s3Config) {
+          throw new ProtocolError(
+            "unsupported",
+            "该产物存储在个人对象存储中，当前账号未同步匹配的对象存储配置（或配置已移除）。",
+          );
+        }
+        const s3Client = this.s3ClientFactory
+          ? this.s3ClientFactory(s3Config)
+          : new UserS3Client(s3Config, {
+              ...(this.fetchImpl ? { fetch: this.fetchImpl as typeof fetch } : {}),
+            });
+        try {
+          plaintext = await s3Client.downloadBlob({
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+            storageId: data.storageId,
+          });
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err;
+          if (err instanceof S3ClientError) {
+            if (err.code === "integrity_failed") {
+              throw new ProtocolError("integrity", "对象存储产物密文完整性校验失败，已阻止显示");
+            }
+            if (err.code === "size_exceeded") {
+              throw new ProtocolError("too_large", "对象存储产物超出声明体积上限，已阻止显示");
+            }
+            if (err.code === "object_not_found") {
+              throw new ProtocolError("not_found", "对象存储中未找到该产物文件");
+            }
+            if (err.code === "network_error" || err.code === "timeout") {
+              throw new ProtocolError(
+                "unavailable",
+                "无法从个人对象存储拉取该产物（请确认存储桶允许当前 Web 域名跨域读取 CORS 且网络可达）",
+              );
+            }
+            throw new ProtocolError("unavailable", err.message);
+          }
+          throw new ProtocolError("unavailable", err instanceof Error ? err.message : "对象存储读取失败");
+        }
+      } else {
+        try {
+          plaintext = await this.blobs.download(threadId, {
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+          });
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err;
+          if (err instanceof BlobIntegrityError) {
+            throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+          }
+          if (err instanceof BlobNotFoundError) {
+            throw new ProtocolError("not_found", "未找到该产物文件或已过期");
+          }
+          if (err instanceof BlobQuotaError) {
+            throw new ProtocolError("unavailable", "产物存储配额受限，暂无法加载");
+          }
+          if (err instanceof BlobStorageUnavailableError || err instanceof BlobNetworkError) {
+            throw new ProtocolError("unavailable", "暂无法从中继存储下载该产物，请稍后重试");
+          }
+          throw new ProtocolError("unavailable", err instanceof Error ? err.message : "产物下载失败");
+        }
+      }
+
+      if (plaintext.byteLength !== data.bytes || b64u(sha256(plaintext)) !== data.sha256) {
+        throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+      }
+      if (this.closed) return;
+
+      let previewHtml: string | undefined;
+      let previewText: string | undefined;
+      if (isSite) {
+        const compiled = await compileStaticSiteBundle(plaintext, {
+          ...(data.entry ? { entry: data.entry } : {}),
+        });
+        previewHtml = compiled.html;
+      } else if (isHtml) {
+        previewHtml = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
+      } else {
+        previewText = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
+      }
+
+      if (this.closed) return;
+      const latestSnap = this.threadsMap.get(threadId);
+      const latestItem = latestSnap?.items.find(
+        (i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId,
+      );
+      if (!latestItem || latestItem.state !== "active" || latestItem.version !== data.version) {
+        return;
+      }
+      if (previewHtml !== undefined) {
+        latestItem.previewHtml = previewHtml;
+      } else if (previewText !== undefined) {
+        latestItem.previewText = previewText;
+      }
+      this.emit({ type: "thread", threadId });
+    })();
+
+    this.artifactPreviewLoads.set(artKey, loadTask);
+    try {
+      await loadTask;
+    } finally {
+      if (this.artifactPreviewLoads.get(artKey) === loadTask) {
+        this.artifactPreviewLoads.delete(artKey);
+      }
+    }
+  }
+
+  async refreshUsage(machineId?: MachineId): Promise<void> {
+    if (this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    const targets = machineId
+      ? (() => {
+          const m = this.machinesMap.get(machineId);
+          return m && m.online ? [m] : [];
+        })()
+      : [...this.machinesMap.values()].filter(m => m.online);
+    if (targets.length === 0) {
+      throw new ProtocolError("offline", "机器离线");
+    }
+    let succeeded = 0;
+    let firstError: unknown = null;
+    for (const machine of targets) {
+      try {
+        await this.signDispatchAndAwaitAck(machine.id, { op: "quota_refresh" });
+        succeeded += 1;
+      } catch (err) {
+        if (firstError === null) firstError = err;
+      }
+    }
+    if (succeeded === 0 && firstError !== null) {
+      throw firstError;
+    }
+  }
+
+  async refreshRuntimes(machineId: MachineId): Promise<void> {
+    if (this.state !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
+    }
+    const m = this.machinesMap.get(machineId);
+    if (!m || !m.online) {
+      throw new ProtocolError("offline", "机器离线");
+    }
+    await this.signDispatchAndAwaitAck(machineId, { op: "runtime_refresh" });
+  }
+
+  getWebPushCapability(): { supported: boolean; vapidPublicKey?: string } {
+    return {
+      supported: this.pushWebSupported,
+      ...(this.pushVapidPublicKey ? { vapidPublicKey: this.pushVapidPublicKey } : {}),
+    };
+  }
+
+  getRegisteredWebPush(): WebPushRegistrationPayload | null {
+    return this.registeredWebPush;
+  }
+
+  isWebPushSessionStale(): boolean {
+    return this.pushWireTainted;
+  }
+
+  /** Establishes a fresh relay connection when a prior push ACK timed out on the old socket. */
+  async reconnectForWebPush(): Promise<boolean> {
+    if (this.closed || !this.device) return false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    const prev = this.socket;
+    this.socket = null;
+    this.pushWireTainted = false;
+    this.settlePendingPush(false);
+    if (prev) {
+      try {
+        prev.close(1000, "push_retry_refresh");
+      } catch {
+        // Ignore close errors.
+      }
+    }
+    this.reconnectAttempt = 0;
+    this.connect();
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => {
+        unsub();
+        resolve(false);
+      }, this.pushAckTimeoutMs);
+      const unsub = this.subscribe(ev => {
+        if (ev.type === "connection" && ev.state === "connected" && !this.pushWireTainted) {
+          clearTimeout(timer);
+          unsub();
+          resolve(true);
+        } else if (ev.type === "auth_error") {
+          clearTimeout(timer);
+          unsub();
+          resolve(false);
+        }
+      });
+    });
+  }
+
+  async registerWebPush(subscription: WebPushRegistrationPayload | null): Promise<boolean> {
+    if (this.closed || this.state !== "connected" || this.pushWireTainted || !this.socket) return false;
+    if (subscription !== null && this.authenticatedOnce && !this.pushWebSupported) {
+      return false;
+    }
+    const targetSocket = this.socket;
+    this.settlePendingPush(false);
+    const sent = this.sendWire(buildWebPushRegisterMessage(subscription));
+    if (!sent) return false;
+    return new Promise<boolean>(resolve => {
+      const timer = setTimeout(() => {
+        // Because `push_register_web` / `push_registered` lacks a wire correlation ID, taint this
+        // socket until a fresh WebSocket session connects so a late ACK from this timed-out request
+        // can NEVER falsely settle a later registration attempt.
+        if (this.socket === targetSocket) {
+          this.pushWireTainted = true;
+        }
+        this.settlePendingPush(false);
+      }, this.pushAckTimeoutMs);
+      this.pendingPushAck = {
+        resolve,
+        timer,
+        payload: subscription,
+        socket: targetSocket,
+      };
+    });
+  }
+
+  // ---- P0 (1)-(4) & P1 (5), (8): Encrypted Automation & Browser Share Commands ----
+
+  private clearAllAutomationCaches(): void {
+    this.wakeJobsByMachine.clear();
+    this.webhooksByMachine.clear();
+    this.plansByMachine.clear();
+    this.decisionsByMachine.clear();
+    this.watchesByMachine.clear();
+    this.browserSharesByMachine.clear();
+    this.wakeOwnerMachine.clear();
+    this.webhookOwnerMachine.clear();
+    this.planOwnerMachine.clear();
+    this.decisionOwnerMachine.clear();
+    this.watchOwnerMachine.clear();
+    this.browserShareOwnerMachine.clear();
+    this.planConfirmationsById.clear();
+    this.watchOutcomesById.clear();
+    this.automationHydratedEpoch.clear();
+    this.automationHydrationInFlight.clear();
+    this.wakeRefreshInFlight.clear();
+    this.wakeMutationGenByMachine.clear();
+  }
+
+  private pruneInactiveAutomationMachines(): void {
+    let changed = false;
+    const allMaps: Array<[Map<MachineId, Array<{ id: string }>>, Map<string, MachineId>]> = [
+      [this.wakeJobsByMachine as Map<MachineId, Array<{ id: string }>>, this.wakeOwnerMachine],
+      [this.webhooksByMachine as Map<MachineId, Array<{ id: string }>>, this.webhookOwnerMachine],
+      [this.plansByMachine as Map<MachineId, Array<{ id: string }>>, this.planOwnerMachine],
+      [this.decisionsByMachine as Map<MachineId, Array<{ id: string }>>, this.decisionOwnerMachine],
+      [this.watchesByMachine as Map<MachineId, Array<{ id: string }>>, this.watchOwnerMachine],
+      [this.browserSharesByMachine as Map<MachineId, Array<{ id: string }>>, this.browserShareOwnerMachine],
+    ];
+    for (const [byMachine, ownerMap] of allMaps) {
+      for (const [machineId, items] of [...byMachine.entries()]) {
+        if (!this.list.isActive(machineId)) {
+          byMachine.delete(machineId);
+          for (const item of items) {
+            if (ownerMap.get(item.id) === machineId) {
+              ownerMap.delete(item.id);
+            }
+          }
+          this.automationHydratedEpoch.delete(machineId);
+          this.wakeMutationGenByMachine.delete(machineId);
+          changed = true;
+        }
+      }
+    }
+    if (changed) this.emit({ type: "automation" });
+  }
+
+  private isRecordObject(value: unknown): value is Record<string, unknown> {
+    return typeof value === "object" && value !== null && !Array.isArray(value);
+  }
+
+  private requireAckRecord<T extends { id: string }>(
+    result: Record<string, unknown>,
+    field: string,
+    op: string,
+  ): T {
+    const raw = result[field];
+    if (!this.isRecordObject(raw) || typeof raw.id !== "string" || raw.id.trim().length === 0) {
+      throw new ProtocolError("invalid_ack", `${op} 确认响应缺少有效的 ${field} 记录`);
+    }
+    return raw as unknown as T;
+  }
+
+  private requireAckRecordArray<T extends { id: string }>(
+    result: Record<string, unknown>,
+    field: string,
+    op: string,
+  ): T[] {
+    const raw = result[field];
+    if (!Array.isArray(raw)) {
+      throw new ProtocolError("invalid_ack", `${op} 确认响应缺少有效的 ${field} 列表`);
+    }
+    for (const item of raw) {
+      if (!this.isRecordObject(item) || typeof item.id !== "string" || item.id.trim().length === 0) {
+        throw new ProtocolError("invalid_ack", `${op} 确认响应中的 ${field} 包含无效记录`);
+      }
+    }
+    return raw as unknown as T[];
+  }
+
+  private requireAckDeleted(result: Record<string, unknown>, op: string): void {
+    if (result.deleted !== true) {
+      throw new ProtocolError("invalid_ack", `${op} 确认响应未确认删除成功`);
+    }
+  }
+
+  private parsePlanConfirmationOutcome(
+    result: Record<string, unknown>,
+  ): PlanConfirmOutcomeRecord {
+    const rawConf = result.confirmation;
+    if (!this.isRecordObject(rawConf)) {
+      throw new ProtocolError("invalid_ack", "plan_lifecycle_confirm 确认响应缺少 confirmation 字段");
+    }
+    if (typeof rawConf.executed !== "boolean") {
+      throw new ProtocolError("invalid_ack", "plan_lifecycle_confirm 的 confirmation.executed 必须为布尔值");
+    }
+    if (typeof rawConf.confirmationDigest !== "string" || !rawConf.confirmationDigest.trim()) {
+      throw new ProtocolError("invalid_ack", "plan_lifecycle_confirm 缺少 confirmationDigest");
+    }
+    const plan = this.requireAckRecord<PlanLifecycleRecord>(
+      { plan: result.plan ?? rawConf.plan },
+      "plan",
+      "plan_lifecycle_confirm",
+    );
+    if (this.isRecordObject(rawConf.plan) && typeof rawConf.plan.id === "string" && rawConf.plan.id !== plan.id) {
+      throw new ProtocolError("invalid_ack", "plan_lifecycle_confirm 的 plan 与 confirmation.plan 不一致");
+    }
+    return {
+      plan,
+      executed: rawConf.executed,
+      confirmationDigest: rawConf.confirmationDigest,
+    };
+  }
+
+  private parseWatchEventOutcome(raw: unknown, op: string): WatchEventOutcomeRecord {
+    if (!this.isRecordObject(raw) || typeof raw.action !== "string") {
+      throw new ProtocolError("invalid_ack", `${op} 确认响应缺少有效的 watchOutcome`);
+    }
+    const action = raw.action;
+    if (action === "still_waiting") {
+      const watch = this.requireAckRecord<DeliveryWatchRecord>(raw, "watch", op);
+      const rawRetry = raw.retryAfterMs !== undefined ? raw.retryAfterMs : raw.retry_after_ms;
+      const retryAfterMs =
+        rawRetry === undefined || rawRetry === null || typeof rawRetry === "number"
+          ? (rawRetry as number | null | undefined)
+          : undefined;
+      return { action, watch, ...(retryAfterMs !== undefined ? { retryAfterMs } : {}) };
+    }
+    if (action === "continue_once") {
+      const watch = this.requireAckRecord<DeliveryWatchRecord>(raw, "watch", op);
+      if (typeof raw.passed !== "boolean") {
+        throw new ProtocolError("invalid_ack", `${op} 的 watchOutcome.passed 必须为布尔值`);
+      }
+      if (!this.isRecordObject(raw.authority)) {
+        throw new ProtocolError("invalid_ack", `${op} 的 watchOutcome 缺少 authority`);
+      }
+      return {
+        action,
+        watch,
+        passed: raw.passed,
+        authority: raw.authority as unknown as DeliveryWatchRecord["authority"],
+      };
+    }
+    if (action === "ignored_stale_commit") {
+      const expectedCommit = raw.expectedCommit ?? raw.expected_commit;
+      const receivedCommit = raw.receivedCommit ?? raw.received_commit;
+      if (typeof expectedCommit !== "string" || typeof receivedCommit !== "string") {
+        throw new ProtocolError("invalid_ack", `${op} 的 watchOutcome 缺少提交哈希比对字段`);
+      }
+      return { action, expectedCommit, receivedCommit };
+    }
+    if (action === "ignored_mismatch") {
+      if (typeof raw.reason !== "string") {
+        throw new ProtocolError("invalid_ack", `${op} 的 watchOutcome 缺少不匹配原因`);
+      }
+      return { action, reason: raw.reason };
+    }
+    if (action === "ignored_duplicate" || action === "ignored_cancelled") {
+      const watch = this.requireAckRecord<DeliveryWatchRecord>(raw, "watch", op);
+      return { action, watch };
+    }
+    throw new ProtocolError("invalid_ack", `${op} 返回了未知的 watchOutcome.action: ${action}`);
+  }
+
+  private applyWatchOutcome(
+    target: MachineId,
+    watchIdHint: string | undefined,
+    outcome: WatchEventOutcomeRecord,
+  ): void {
+    if ("watch" in outcome) {
+      this.upsertMachineRecord(this.watchesByMachine, this.watchOwnerMachine, target, outcome.watch);
+      this.watchOutcomesById.set(outcome.watch.id, outcome);
+      if (outcome.action === "continue_once" && outcome.watch.planId) {
+        // Refresh plan slice in background because daemon synced watch outcome into the linked Plan.
+        void this.signDispatchAndAwaitAck(target, { op: "plan_lifecycle_list" })
+          .then(({ result }) => {
+            const plans = this.requireAckRecordArray<PlanLifecycleRecord>(result, "plans", "plan_lifecycle_list");
+            this.replaceMachineSlice(this.plansByMachine, this.planOwnerMachine, target, plans);
+            this.emit({ type: "automation" });
+          })
+          .catch(() => {
+            // Non-fatal; explicit refreshAutomation can reconcile later.
+          });
+      }
+    } else if (watchIdHint) {
+      this.watchOutcomesById.set(watchIdHint, outcome);
+    }
+  }
+
+  private assertActiveTargetMachine(machineId: MachineId | undefined, context: string): MachineId {
+    if (!machineId || typeof machineId !== "string" || !machineId.trim() || !this.list.isActive(machineId)) {
+      throw new ProtocolError("unknown_target_machine", `无法将 ${context} 路由到未知或未激活的机器`);
+    }
+    return machineId;
+  }
+
+  private resolveAuthoritativeTarget(
+    entityKind: string,
+    id: string,
+    ownerMap: Map<string, MachineId>,
+    fallbackThreadId?: ThreadId,
+  ): MachineId {
+    const owned = ownerMap.get(id);
+    if (owned && this.list.isActive(owned)) {
+      return owned;
+    }
+    if (fallbackThreadId && this.threadsMap.has(fallbackThreadId)) {
+      const writer = this.writerOf(fallbackThreadId);
+      if (this.list.isActive(writer)) {
+        return writer;
+      }
+    }
+    throw new ProtocolError(
+      "unknown_target_machine",
+      `无法确定 ${entityKind}（${id}）所属的执行机器，请先同步机器自动化状态`,
+    );
+  }
+
+  private replaceMachineSlice<T extends { id: string }>(
+    byMachine: Map<MachineId, T[]>,
+    ownerMap: Map<string, MachineId>,
+    machineId: MachineId,
+    records: T[],
+  ): void {
+    const prev = byMachine.get(machineId) ?? [];
+    for (const item of prev) {
+      if (ownerMap.get(item.id) === machineId) {
+        ownerMap.delete(item.id);
+      }
+    }
+    const copy = records.map(r => ({ ...r }));
+    byMachine.set(machineId, copy);
+    for (const item of copy) {
+      ownerMap.set(item.id, machineId);
+    }
+  }
+
+  private upsertMachineRecord<T extends { id: string }>(
+    byMachine: Map<MachineId, T[]>,
+    ownerMap: Map<string, MachineId>,
+    machineId: MachineId,
+    record: T,
+  ): void {
+    const current = byMachine.get(machineId) ?? [];
+    const next = [{ ...record }, ...current.filter(item => item.id !== record.id)];
+    byMachine.set(machineId, next);
+    ownerMap.set(record.id, machineId);
+  }
+
+  private removeMachineRecord<T extends { id: string }>(
+    byMachine: Map<MachineId, T[]>,
+    ownerMap: Map<string, MachineId>,
+    machineId: MachineId,
+    id: string,
+  ): void {
+    const current = byMachine.get(machineId);
+    if (current) {
+      byMachine.set(machineId, current.filter(item => item.id !== id));
+    }
+    if (ownerMap.get(id) === machineId) {
+      ownerMap.delete(id);
+    }
+  }
+
+  private findOwnedRecord<T extends { id: string }>(
+    byMachine: Map<MachineId, T[]>,
+    ownerMap: Map<string, MachineId>,
+    id: string,
+  ): { machineId: MachineId; record: T } | undefined {
+    const machineId = ownerMap.get(id);
+    if (!machineId) return undefined;
+    const record = (byMachine.get(machineId) ?? []).find(item => item.id === id);
+    return record ? { machineId, record } : undefined;
+  }
+
+  private flattenMachineRecords<T>(byMachine: Map<MachineId, T[]>): T[] {
+    const out: T[] = [];
+    for (const items of byMachine.values()) {
+      for (const item of items) {
+        out.push(item);
+      }
+    }
+    return out;
+  }
+
+  private scheduleMachineAutomationHydration(machineId: MachineId): void {
+    if (this.closed || !this.device || !this.devsSynced) return;
+    if (!this.list.isActive(machineId)) return;
+    const epoch = this.automationConnectionEpoch;
+    if (this.automationHydratedEpoch.get(machineId) === epoch) return;
+    if (this.automationHydrationInFlight.has(machineId)) return;
+    this.automationHydrationInFlight.add(machineId);
+    void this.hydrateSingleMachineAutomation(machineId, epoch, false).finally(() => {
+      this.automationHydrationInFlight.delete(machineId);
+    });
+  }
+
+  private bumpWakeMutationGen(machineId: MachineId): void {
+    this.wakeMutationGenByMachine.set(machineId, (this.wakeMutationGenByMachine.get(machineId) ?? 0) + 1);
+  }
+
+  private async hydrateSingleMachineAutomation(
+    machineId: MachineId,
+    epoch: number,
+    strict: boolean,
+  ): Promise<void> {
+    if (this.closed || !this.device || !this.list.isActive(machineId)) return;
+    const wakeStartGen = this.wakeMutationGenByMachine.get(machineId) ?? 0;
+    const queries: Array<{
+      op: string;
+      field: string;
+      apply: (rows: Array<{ id: string }>) => void;
+    }> = [
+      {
+        op: "wake_list",
+        field: "jobs",
+        apply: rows => {
+          if ((this.wakeMutationGenByMachine.get(machineId) ?? 0) !== wakeStartGen) return;
+          this.replaceMachineSlice(this.wakeJobsByMachine, this.wakeOwnerMachine, machineId, rows as WakeJobRecord[]);
+        },
+      },
+      {
+        op: "webhook_list",
+        field: "webhooks",
+        apply: rows => this.replaceMachineSlice(this.webhooksByMachine, this.webhookOwnerMachine, machineId, rows as WebhookBindingRecord[]),
+      },
+      {
+        op: "plan_lifecycle_list",
+        field: "plans",
+        apply: rows => this.replaceMachineSlice(this.plansByMachine, this.planOwnerMachine, machineId, rows as PlanLifecycleRecord[]),
+      },
+      {
+        op: "child_decision_list",
+        field: "decisions",
+        apply: rows => this.replaceMachineSlice(this.decisionsByMachine, this.decisionOwnerMachine, machineId, rows as ChildDecisionRecord[]),
+      },
+      {
+        op: "delivery_watch_list",
+        field: "watches",
+        apply: rows => this.replaceMachineSlice(this.watchesByMachine, this.watchOwnerMachine, machineId, rows as DeliveryWatchRecord[]),
+      },
+      {
+        op: "browser_share_list",
+        field: "sessions",
+        apply: rows => this.replaceMachineSlice(this.browserSharesByMachine, this.browserShareOwnerMachine, machineId, rows as BrowserShareSessionRecord[]),
+      },
+    ];
+
+    let anyUpdated = false;
+    let anySucceeded = false;
+    const results = await Promise.all(
+      queries.map(async q => {
+        try {
+          const { result } = await this.signDispatchAndAwaitAck(
+            machineId,
+            { op: q.op },
+            undefined,
+            { persistOutbox: false },
+          );
+          const rows = this.requireAckRecordArray<{ id: string }>(result, q.field, q.op);
+          return { ok: true as const, q, rows };
+        } catch (err) {
+          return { ok: false as const, q, err };
+        }
+      }),
+    );
+
+    if (this.closed || this.automationConnectionEpoch !== epoch) return;
+
+    for (const entry of results) {
+      if (entry.ok) {
+        entry.q.apply(entry.rows);
+        anyUpdated = true;
+        anySucceeded = true;
+      } else if (strict) {
+        throw entry.err;
+      }
+    }
+
+    if (anySucceeded) {
+      this.automationHydratedEpoch.set(machineId, epoch);
+    }
+    if (anyUpdated) {
+      this.emit({ type: "automation" });
+    }
+  }
+
+  /**
+   * Explicitly refreshes authoritative automation lists (`wake`, `webhook`, `plan`,
+   * `child_decision`, `delivery_watch`, `browser_share`) from `machineId` (or all
+   * currently online active machines when omitted).
+   */
+  async refreshAutomation(machineId?: MachineId): Promise<void> {
+    if (machineId !== undefined) {
+      const target = this.assertActiveTargetMachine(machineId, "refreshAutomation");
+      await this.hydrateSingleMachineAutomation(target, this.automationConnectionEpoch, true);
+      return;
+    }
+    const targets = [...this.machinesMap.values()]
+      .filter(m => m.online && this.list.isActive(m.id))
+      .map(m => m.id);
+    await Promise.all(
+      targets.map(id => this.hydrateSingleMachineAutomation(id, this.automationConnectionEpoch, true)),
+    );
+  }
+
+  wakeJobs(): WakeJobRecord[] {
+    return this.flattenMachineRecords(this.wakeJobsByMachine);
+  }
+
+  private refreshSingleMachineWakeJobs(machineId: MachineId): Promise<void> {
+    if (this.closed || !this.device || this.state !== "connected" || !this.devsSynced) {
+      return Promise.resolve();
+    }
+    if (!this.list.isActive(machineId) || this.machinesMap.get(machineId)?.online !== true) {
+      return Promise.resolve();
+    }
+    const existing = this.wakeRefreshInFlight.get(machineId);
+    if (existing) return existing;
+    if (this.automationHydrationInFlight.has(machineId)) {
+      return Promise.resolve();
+    }
+
+    const epoch = this.automationConnectionEpoch;
+    const startMutGen = this.wakeMutationGenByMachine.get(machineId) ?? 0;
+    const task = (async () => {
+      const { result } = await this.signDispatchAndAwaitAck(
+        machineId,
+        { op: "wake_list" },
+        undefined,
+        { persistOutbox: false },
+      );
+      const rows = this.requireAckRecordArray<WakeJobRecord>(result, "jobs", "wake_list");
+      if (this.closed || this.automationConnectionEpoch !== epoch || !this.list.isActive(machineId)) {
+        return;
+      }
+      if ((this.wakeMutationGenByMachine.get(machineId) ?? 0) !== startMutGen) {
+        return;
+      }
+      const prevJson = JSON.stringify(this.wakeJobsByMachine.get(machineId) ?? []);
+      this.replaceMachineSlice(this.wakeJobsByMachine, this.wakeOwnerMachine, machineId, rows);
+      const nextJson = JSON.stringify(this.wakeJobsByMachine.get(machineId) ?? []);
+      if (prevJson !== nextJson) {
+        this.emit({ type: "automation" });
+      }
+    })();
+
+    this.wakeRefreshInFlight.set(machineId, task);
+    return task.finally(() => {
+      if (this.wakeRefreshInFlight.get(machineId) === task) {
+        this.wakeRefreshInFlight.delete(machineId);
+      }
+    });
+  }
+
+  /**
+   * Reconciles authoritative Wake jobs via read-only `wake_list` only (`persistOutbox: false`).
+   * Coalesces concurrent refreshes per machine, never refreshes unrelated automation lists,
+   * never enqueues persistent outbox records, and never runs local Wake execution.
+   */
+  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+    if (this.closed || !this.device || this.state !== "connected" || !this.devsSynced) {
+      return;
+    }
+    if (machineId !== undefined) {
+      await this.refreshSingleMachineWakeJobs(machineId);
+      return;
+    }
+    const targets = [...this.machinesMap.values()]
+      .filter(m => m.online && this.list.isActive(m.id))
+      .map(m => m.id);
+    if (targets.length === 0) return;
+    await Promise.allSettled(targets.map(id => this.refreshSingleMachineWakeJobs(id)));
+  }
+
+  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+    const target = this.assertActiveTargetMachine(input.machineId, "wake_schedule");
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "wake_schedule",
+        thread: input.threadId,
+        machineId: target,
+        title: input.title,
+        kind: input.kind,
+        ...(input.action ? { action: input.action } : {}),
+        ...(input.continuationPrompt ? { continuationPrompt: input.continuationPrompt } : {}),
+        timezone: input.timezone,
+        ...(input.runAtMs !== undefined ? { runAtMs: input.runAtMs } : {}),
+        ...(input.delayMs !== undefined ? { delayMs: input.delayMs } : {}),
+        ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+        ...(input.cronExpr ? { cronExpr: input.cronExpr } : {}),
+        ...(input.misfirePolicy ? { misfirePolicy: input.misfirePolicy } : {}),
+        ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
+        ...(input.minIntervalMs !== undefined ? { minIntervalMs: input.minIntervalMs } : {}),
+        ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+      },
+      input.threadId,
+    );
+    const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_schedule");
+    this.bumpWakeMutationGen(target);
+    this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
+    this.emit({ type: "automation" });
+    return job;
+  }
+
+  async pauseWake(jobId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, jobId);
+    const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_pause", jobId }, owned?.record.threadId);
+    const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_pause");
+    this.bumpWakeMutationGen(target);
+    this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
+    this.emit({ type: "automation" });
+  }
+
+  async resumeWake(jobId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, jobId);
+    const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_resume", jobId }, owned?.record.threadId);
+    const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_resume");
+    this.bumpWakeMutationGen(target);
+    this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
+    this.emit({ type: "automation" });
+  }
+
+  async cancelWake(jobId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, jobId);
+    const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_cancel", jobId }, owned?.record.threadId);
+    const job = this.requireAckRecord<WakeJobRecord>(result, "job", "wake_cancel");
+    this.bumpWakeMutationGen(target);
+    this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, job);
+    this.emit({ type: "automation" });
+  }
+
+  async deleteWake(jobId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, jobId);
+    const target = this.resolveAuthoritativeTarget("定时唤醒", jobId, this.wakeOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(target, { op: "wake_delete", jobId }, owned?.record.threadId);
+    this.requireAckDeleted(result, "wake_delete");
+    this.bumpWakeMutationGen(target);
+    this.removeMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, jobId);
+    this.emit({ type: "automation" });
+  }
+
+  webhookBindings(): WebhookBindingRecord[] {
+    return this.flattenMachineRecords(this.webhooksByMachine);
+  }
+
+  async createWebhook(input: CreateWebhookInput): Promise<WebhookBindingRecord> {
+    const target = this.assertActiveTargetMachine(input.machineId, "webhook_create");
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "webhook_create",
+        thread: input.threadId,
+        name: input.name,
+        secret: input.secret,
+        allowedEvents: input.allowedEvents,
+        ...(input.projectId ? { projectId: input.projectId } : {}),
+        ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+        ...(input.rateLimitPerMin !== undefined ? { rateLimitPerMin: input.rateLimitPerMin } : {}),
+      },
+      input.threadId,
+    );
+    const binding = this.requireAckRecord<WebhookBindingRecord>(result, "webhook", "webhook_create");
+    this.upsertMachineRecord(this.webhooksByMachine, this.webhookOwnerMachine, target, binding);
+    this.emit({ type: "automation" });
+    return binding;
+  }
+
+  async ingestWebhook(input: IngestWebhookInput): Promise<WebhookIngestOutcomeRecord> {
+    const owned = this.findOwnedRecord(this.webhooksByMachine, this.webhookOwnerMachine, input.bindingId);
+    const target = this.resolveAuthoritativeTarget(
+      "Webhook",
+      input.bindingId,
+      this.webhookOwnerMachine,
+      owned?.record.threadId,
+    );
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "webhook_ingest",
+        bindingId: input.bindingId,
+        deliveryId: input.deliveryId,
+        eventType: input.eventType,
+        timestampMs: input.timestampMs,
+        signature: input.signature,
+        body: input.body,
+      },
+      owned?.record.threadId,
+    );
+    const rawIngest = result.result;
+    if (!this.isRecordObject(rawIngest)) {
+      throw new ProtocolError("invalid_ack", "webhook_ingest 确认响应缺少有效的 result 字段");
+    }
+    let ingestResult: WebhookIngestResultRecord;
+    if (
+      (rawIngest.status === "accepted" || rawIngest.status === "duplicate") &&
+      this.isRecordObject(rawIngest.delivery)
+    ) {
+      ingestResult = rawIngest as unknown as WebhookIngestResultRecord;
+    } else if (rawIngest.outcome === "accepted" || rawIngest.outcome === "duplicate") {
+      const deliveryId = rawIngest.delivery_id ?? rawIngest.deliveryId;
+      if (typeof deliveryId !== "string" || !deliveryId.trim()) {
+        throw new ProtocolError("invalid_ack", "webhook_ingest 确认响应缺少 delivery_id");
+      }
+      const rawWakeJob = rawIngest.wake_job ?? rawIngest.wakeJob;
+      if (
+        rawIngest.outcome === "accepted" &&
+        (!this.isRecordObject(rawWakeJob) || typeof rawWakeJob.id !== "string" || !rawWakeJob.id.trim())
+      ) {
+        throw new ProtocolError("invalid_ack", "webhook_ingest 接受响应缺少有效的 wake_job");
+      }
+      const delivery = {
+        deliveryId,
+        bindingId: input.bindingId,
+        eventType: input.eventType,
+        receivedAtMs: input.timestampMs,
+        status: rawIngest.outcome,
+        summary: rawIngest.outcome === "accepted" ? "已验签并调度唤醒" : "重复投递已去重",
+      } as const;
+      ingestResult = {
+        status: rawIngest.outcome,
+        delivery,
+        ...(rawIngest.outcome === "accepted" && this.isRecordObject(rawWakeJob)
+          ? { wakeJob: rawWakeJob as unknown as WakeJobRecord }
+          : {}),
+      };
+    } else {
+      throw new ProtocolError("invalid_ack", "webhook_ingest 确认响应缺少有效的 result 字段");
+    }
+    if (ingestResult.status === "accepted" && ingestResult.wakeJob && typeof ingestResult.wakeJob.id === "string") {
+      this.bumpWakeMutationGen(target);
+      this.upsertMachineRecord(this.wakeJobsByMachine, this.wakeOwnerMachine, target, ingestResult.wakeJob);
+    }
+    let watchOutcome: WatchEventOutcomeRecord | undefined;
+    if (result.watchOutcome !== undefined) {
+      let watchIdHint: string | undefined;
+      try {
+        const parsedBody = JSON.parse(input.body) as Record<string, unknown>;
+        if (typeof parsedBody.watchId === "string") watchIdHint = parsedBody.watchId;
+      } catch {
+        // Non-JSON webhook body is allowed when not linked to a watch.
+      }
+      watchOutcome = this.parseWatchEventOutcome(result.watchOutcome, "webhook_ingest");
+      this.applyWatchOutcome(target, watchIdHint, watchOutcome);
+    }
+    this.emit({ type: "automation" });
+    return {
+      result: ingestResult,
+      ...(watchOutcome ? { watchOutcome } : {}),
+    };
+  }
+
+  async setWebhookPaused(bindingId: string, paused: boolean): Promise<void> {
+    const owned = this.findOwnedRecord(this.webhooksByMachine, this.webhookOwnerMachine, bindingId);
+    const target = this.resolveAuthoritativeTarget("Webhook", bindingId, this.webhookOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "webhook_pause", bindingId, paused },
+      owned?.record.threadId,
+    );
+    const binding = this.requireAckRecord<WebhookBindingRecord>(result, "webhook", "webhook_pause");
+    this.upsertMachineRecord(this.webhooksByMachine, this.webhookOwnerMachine, target, binding);
+    this.emit({ type: "automation" });
+  }
+
+  async deleteWebhook(bindingId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.webhooksByMachine, this.webhookOwnerMachine, bindingId);
+    const target = this.resolveAuthoritativeTarget("Webhook", bindingId, this.webhookOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "webhook_delete", bindingId },
+      owned?.record.threadId,
+    );
+    this.requireAckDeleted(result, "webhook_delete");
+    this.removeMachineRecord(this.webhooksByMachine, this.webhookOwnerMachine, target, bindingId);
+    this.emit({ type: "automation" });
+  }
+
+  planLifecycles(): PlanLifecycleRecord[] {
+    return this.flattenMachineRecords(this.plansByMachine);
+  }
+
+  lastPlanConfirmation(planId: string): PlanConfirmOutcomeRecord | undefined {
+    return this.planConfirmationsById.get(planId);
+  }
+
+  async updatePlanLifecycle(
+    planId: string,
+    patch: { expectedRevision: number; title?: string; items?: PlanWorkItemRecord[] },
+  ): Promise<PlanLifecycleRecord> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "plan_lifecycle_update",
+        planId,
+        expectedRevision: patch.expectedRevision,
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.items ? { items: patch.items } : {}),
+      },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_update");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+    return updated;
+  }
+
+  async confirmPlanLifecycle(
+    planId: string,
+    expectedRevision: number,
+    mode: PermissionMode,
+  ): Promise<PlanLifecycleRecord> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "plan_lifecycle_confirm",
+        planId,
+        expectedRevision,
+        permissionMode: mode,
+      },
+      owned?.record.threadId,
+    );
+    const outcome = this.parsePlanConfirmationOutcome(result);
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, outcome.plan);
+    this.planConfirmationsById.set(outcome.plan.id, outcome);
+    this.emit({ type: "automation" });
+    return outcome.plan;
+  }
+
+  async requestPlanRevision(planId: string, feedback: string): Promise<PlanLifecycleRecord> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "plan_lifecycle_request_revision", planId, feedback },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_request_revision");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+    return updated;
+  }
+
+  async pausePlan(planId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "plan_lifecycle_pause", planId },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_pause");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+  }
+
+  async resumePlan(planId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "plan_lifecycle_resume", planId },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_resume");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+  }
+
+  async completePlan(planId: string, summary: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "plan_lifecycle_complete", planId, resultSummary: summary },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_complete");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+  }
+
+  async cancelPlan(planId: string, reason?: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.plansByMachine, this.planOwnerMachine, planId);
+    const target = this.resolveAuthoritativeTarget("计划", planId, this.planOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "plan_lifecycle_cancel", planId, ...(reason ? { reason } : {}) },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<PlanLifecycleRecord>(result, "plan", "plan_lifecycle_cancel");
+    this.upsertMachineRecord(this.plansByMachine, this.planOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+  }
+
+  childDecisions(): ChildDecisionRecord[] {
+    return this.flattenMachineRecords(this.decisionsByMachine);
+  }
+
+  async answerChildDecision(
+    decisionId: string,
+    approved: boolean,
+    answer: string,
+    rationale?: string,
+  ): Promise<ChildDecisionRecord> {
+    const owned = this.findOwnedRecord(this.decisionsByMachine, this.decisionOwnerMachine, decisionId);
+    const target = this.resolveAuthoritativeTarget("子任务决策", decisionId, this.decisionOwnerMachine, owned?.record.parentThreadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "child_decision_answer",
+        decisionId,
+        approved,
+        answer,
+        ...(rationale ? { rationale } : {}),
+      },
+      owned?.record.parentThreadId,
+    );
+    const updated = this.requireAckRecord<ChildDecisionRecord>(result, "decision", "child_decision_answer");
+    this.upsertMachineRecord(this.decisionsByMachine, this.decisionOwnerMachine, target, updated);
+    this.emit({ type: "automation" });
+    return updated;
+  }
+
+  deliveryWatches(): DeliveryWatchRecord[] {
+    return this.flattenMachineRecords(this.watchesByMachine);
+  }
+
+  lastWatchOutcome(watchId: string): WatchEventOutcomeRecord | undefined {
+    return this.watchOutcomesById.get(watchId);
+  }
+
+  async submitDeliveryWatchEvent(input: SubmitDeliveryWatchEventInput): Promise<WatchEventOutcomeRecord> {
+    const owned = this.findOwnedRecord(this.watchesByMachine, this.watchOwnerMachine, input.watchId);
+    const target = this.resolveAuthoritativeTarget(
+      "状态监听",
+      input.watchId,
+      this.watchOwnerMachine,
+      owned?.record.threadId,
+    );
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "delivery_watch_event",
+        event: {
+          eventId: input.eventId,
+          watchId: input.watchId,
+          repo: input.repo,
+          commitSha: input.commitSha,
+          workflow: input.workflow,
+          environment: input.environment,
+          ...(input.deploymentVersion !== undefined ? { deploymentVersion: input.deploymentVersion } : {}),
+          status: input.status,
+          ...(input.failureReason !== undefined ? { failureReason: input.failureReason } : {}),
+          ...(input.logUrl !== undefined ? { logUrl: input.logUrl } : {}),
+          ...(input.nextStep !== undefined ? { nextStep: input.nextStep } : {}),
+          ...(input.retryAfterMs !== undefined ? { retryAfterMs: input.retryAfterMs } : {}),
+          observedAtMs: input.observedAtMs ?? Date.now(),
+        },
+      },
+      owned?.record.threadId,
+    );
+    const outcome = this.parseWatchEventOutcome(result.watchOutcome, "delivery_watch_event");
+    this.applyWatchOutcome(target, input.watchId, outcome);
+    this.emit({ type: "automation" });
+    return outcome;
+  }
+
+  async cancelDeliveryWatch(watchId: string): Promise<void> {
+    const owned = this.findOwnedRecord(this.watchesByMachine, this.watchOwnerMachine, watchId);
+    const target = this.resolveAuthoritativeTarget("状态监听", watchId, this.watchOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "delivery_watch_cancel", watchId },
+      owned?.record.threadId,
+    );
+    const updated = this.requireAckRecord<DeliveryWatchRecord>(result, "watch", "delivery_watch_cancel");
+    this.upsertMachineRecord(this.watchesByMachine, this.watchOwnerMachine, target, updated);
+    if (updated.planId) {
+      void this.signDispatchAndAwaitAck(target, { op: "plan_lifecycle_list" })
+        .then(({ result: listRes }) => {
+          const plans = this.requireAckRecordArray<PlanLifecycleRecord>(listRes, "plans", "plan_lifecycle_list");
+          this.replaceMachineSlice(this.plansByMachine, this.planOwnerMachine, target, plans);
+          this.emit({ type: "automation" });
+        })
+        .catch(() => {
+          // Non-fatal; explicit refreshAutomation can reconcile later.
+        });
+    }
+    this.emit({ type: "automation" });
+  }
+
+  browserShares(): BrowserShareSessionRecord[] {
+    return this.flattenMachineRecords(this.browserSharesByMachine);
+  }
+
+  async createBrowserShare(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord> {
+    const target = this.assertActiveTargetMachine(input.targetMachineId, "browser_share_create");
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      {
+        op: "browser_share_create",
+        thread: input.threadId,
+        targetMachineId: target,
+        label: input.label,
+        scope: input.scope,
+        allowedOrigin: input.allowedOrigin,
+        allowedTabId: input.allowedTabId,
+        ...(input.allowedPathPrefix ? { allowedPathPrefix: input.allowedPathPrefix } : {}),
+        ttlMs: input.ttlMs,
+      },
+      input.threadId,
+    );
+    const share = this.requireAckRecord<BrowserShareSessionRecord>(result, "session", "browser_share_create");
+    this.upsertMachineRecord(this.browserSharesByMachine, this.browserShareOwnerMachine, target, share);
+    this.emit({ type: "automation" });
+    return share;
+  }
+
+  async revokeBrowserShare(sessionId: string, reason = "user_revoked"): Promise<void> {
+    const owned = this.findOwnedRecord(this.browserSharesByMachine, this.browserShareOwnerMachine, sessionId);
+    const target = this.resolveAuthoritativeTarget("浏览器共享", sessionId, this.browserShareOwnerMachine, owned?.record.threadId);
+    const { result } = await this.signDispatchAndAwaitAck(
+      target,
+      { op: "browser_share_revoke", sessionId, reason },
+      owned?.record.threadId,
+    );
+    const share = this.requireAckRecord<BrowserShareSessionRecord>(result, "session", "browser_share_revoke");
+    this.upsertMachineRecord(this.browserSharesByMachine, this.browserShareOwnerMachine, target, share);
+    this.emit({ type: "automation" });
+  }
+}

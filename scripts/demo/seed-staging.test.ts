@@ -2,9 +2,9 @@ import { expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { testAccountAuth } from "../../apps/account/src/access-fixture";
-import { startRelay } from "../../apps/account/src/server";
-import { stagingEmails } from "../../apps/account/src/staging-otp";
+import { testAccountAuth } from "../../apps/api/src/access-fixture";
+import { startRelay } from "../../apps/api/src/server";
+import { stagingEmails } from "../../apps/api/src/staging-otp";
 import { seedStaging } from "./seed-staging";
 
 test("seeds complete signed first devices and saves verified recovery codes in one private file", async () => {

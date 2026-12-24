@@ -1,0 +1,436 @@
+//! Account service HTTP client (Email OTP sign-in, device enrollment, login methods, sign-out).
+//! Uses `reqwest` with `rustls-tls`, zero ambient cookie jars, and no automatic redirects.
+
+use std::time::Duration;
+
+use reqwest::{Client, header};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use thiserror::Error;
+use url::Url;
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Error)]
+pub enum AccountHttpError {
+    #[error("Invalid account base URL: {0}")]
+    InvalidUrl(String),
+    #[error("HTTP transport error: {0}")]
+    Transport(#[from] reqwest::Error),
+    #[error("Account service returned HTTP {status}: {message}")]
+    HttpStatus { status: u16, message: String },
+    #[error("Invalid JSON response from account service: {0}")]
+    InvalidJson(String),
+    #[error("Missing session cookie in sign-in response")]
+    MissingSessionCookie,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthProviders {
+    #[serde(default)]
+    pub email: bool,
+    #[serde(default)]
+    pub github: bool,
+    #[serde(default)]
+    pub google: bool,
+    #[serde(default)]
+    pub passkey: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountSession {
+    pub user_id: String,
+    pub email: String,
+    pub session_cookie: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountProfile {
+    pub account_id: String,
+    pub user_id: Option<String>,
+    pub email: Option<String>,
+    #[serde(default)]
+    pub sponsor_online: bool,
+    #[serde(default)]
+    pub sponsor_reachable: bool,
+    #[serde(default)]
+    pub pair_v1: bool,
+    #[serde(default)]
+    pub has_passphrase_vault: bool,
+}
+
+pub const FALLBACK_SERVICE_ORIGIN: &str = "https://relay.bosun.sh";
+
+/// Resolves default `(http_origin, ws_url)` from an optional build-time override (validated via
+/// `normalize_service_endpoints`), falling back to `FALLBACK_SERVICE_ORIGIN` only when unset.
+pub fn resolve_default_service_endpoints(
+    override_raw: Option<&str>,
+) -> Result<(String, String), AccountHttpError> {
+    match override_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => normalize_service_endpoints(raw),
+        None => normalize_service_endpoints(FALLBACK_SERVICE_ORIGIN),
+    }
+}
+
+/// Returns compile-time configured default `(http_origin, ws_url)` from `BOSUN_DEFAULT_API_ORIGIN`
+/// (or `BOSUN_DEFAULT_ACCOUNT_URL` / `BOSUN_DEFAULT_RELAY_URL`), falling back to `relay.bosun.sh`
+/// only when no build-time endpoint was configured.
+pub fn default_service_endpoints() -> (String, String) {
+    let compile_override = option_env!("BOSUN_DEFAULT_API_ORIGIN")
+        .or(option_env!("BOSUN_DEFAULT_ACCOUNT_URL"))
+        .or(option_env!("BOSUN_DEFAULT_RELAY_URL"));
+    resolve_default_service_endpoints(compile_override)
+        .expect("build-time default Bosun service origin must be a valid URL")
+}
+
+/// Normalizes a user-specified Bosun service URL (`https://...`, `wss://...`, loopback `http://`/`ws://`,
+/// or bare host) into a canonical `(http_origin, ws_url)` pair.
+pub fn normalize_service_endpoints(raw: &str) -> Result<(String, String), AccountHttpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(AccountHttpError::InvalidUrl(
+            "Service URL cannot be empty".into(),
+        ));
+    }
+    let with_scheme = if trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("wss://")
+    {
+        trimmed.to_owned()
+    } else {
+        format!("https://{trimmed}")
+    };
+    let parsed =
+        Url::parse(&with_scheme).map_err(|e| AccountHttpError::InvalidUrl(e.to_string()))?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AccountHttpError::InvalidUrl(
+            "Service URL must not include credentials, query parameters, or fragments".into(),
+        ));
+    }
+    let is_loopback = matches!(
+        parsed.host(),
+        Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+    ) || matches!(parsed.host_str(), Some("localhost" | "::1" | "[::1]"));
+    let (http_scheme, ws_scheme) = match parsed.scheme() {
+        "https" | "wss" => ("https", "wss"),
+        "http" | "ws" if is_loopback => ("http", "ws"),
+        "http" | "ws" => {
+            return Err(AccountHttpError::InvalidUrl(
+                "Plaintext http:// or ws:// is only permitted for loopback hosts".into(),
+            ));
+        }
+        other => {
+            return Err(AccountHttpError::InvalidUrl(format!(
+                "Unsupported service URL scheme: {other}"
+            )));
+        }
+    };
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| AccountHttpError::InvalidUrl("Service URL is missing a host".into()))?;
+    let port_suffix = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let http_origin = format!("{http_scheme}://{host}{port_suffix}");
+    let ws_path = match parsed.path() {
+        "" | "/" => "/ws",
+        other => other,
+    };
+    let ws_url = format!("{ws_scheme}://{host}{port_suffix}{ws_path}");
+    Ok((http_origin, ws_url))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeyInfo {
+    pub id: String,
+    pub name: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginMethodsResponse {
+    pub email: Option<String>,
+    #[serde(default)]
+    pub passkeys: Vec<PasskeyInfo>,
+    #[serde(default)]
+    pub github: bool,
+}
+
+/// Stateless HTTP client for Bosun `apps/account` authentication and enrollment routes.
+#[derive(Debug, Clone)]
+pub struct AccountHttpClient {
+    base_url: Url,
+    origin: String,
+    http: Client,
+}
+
+impl AccountHttpClient {
+    pub fn new(base_url: &str) -> Result<Self, AccountHttpError> {
+        let parsed =
+            Url::parse(base_url).map_err(|e| AccountHttpError::InvalidUrl(e.to_string()))?;
+        if !matches!(parsed.scheme(), "https" | "http") || parsed.host().is_none() {
+            return Err(AccountHttpError::InvalidUrl(
+                "Account URL must be http(s) with a valid host".into(),
+            ));
+        }
+        let origin = parsed.origin().ascii_serialization();
+        let http = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(DEFAULT_TIMEOUT)
+            .user_agent("BosunDesktop/0.1")
+            .build()?;
+        Ok(Self {
+            base_url: parsed,
+            origin,
+            http,
+        })
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
+    fn endpoint(&self, path: &str) -> Result<Url, AccountHttpError> {
+        self.base_url
+            .join(path)
+            .map_err(|e| AccountHttpError::InvalidUrl(e.to_string()))
+    }
+
+    /// `GET /v0/auth/providers`
+    pub async fn fetch_auth_providers(&self) -> Result<AuthProviders, AccountHttpError> {
+        let url = self.endpoint("/v0/auth/providers")?;
+        let resp = self
+            .http
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// `POST /api/auth/email-otp/send-verification-otp`
+    pub async fn send_email_otp(&self, email: &str) -> Result<(), AccountHttpError> {
+        let url = self.endpoint("/api/auth/email-otp/send-verification-otp")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .json(&json!({ "email": email, "type": "sign-in" }))
+            .send()
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
+    /// `POST /api/auth/sign-in/email-otp`
+    pub async fn verify_email_otp(
+        &self,
+        email: &str,
+        otp: &str,
+    ) -> Result<AccountSession, AccountHttpError> {
+        let url = self.endpoint("/api/auth/sign-in/email-otp")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .json(&json!({ "email": email, "otp": otp }))
+            .send()
+            .await?;
+        let session_cookie = extract_session_cookie(resp.headers());
+        let body: Value = parse_json_response(resp).await?;
+        let user_id = body
+            .pointer("/user/id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let resolved_email = body
+            .pointer("/user/email")
+            .and_then(Value::as_str)
+            .unwrap_or(email)
+            .to_owned();
+        let session_cookie = session_cookie.ok_or(AccountHttpError::MissingSessionCookie)?;
+        Ok(AccountSession {
+            user_id,
+            email: resolved_email,
+            session_cookie,
+        })
+    }
+
+    /// `GET /v0/accounts` (returns `None` if authenticated user has not enrolled a Bosun account yet).
+    pub async fn get_account(
+        &self,
+        session_cookie: &str,
+    ) -> Result<Option<AccountProfile>, AccountHttpError> {
+        let url = self.endpoint("/v0/accounts")?;
+        let resp = self
+            .http
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, session_cookie)
+            .send()
+            .await?;
+        if resp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let body: Value = parse_json_response(resp).await?;
+        if body.is_null() {
+            return Ok(None);
+        }
+        let Some(account_id) = body.get("accountId").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let sponsor_online = body
+            .get("sponsorOnline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let sponsor_reachable = body
+            .get("sponsorReachable")
+            .and_then(Value::as_bool)
+            .unwrap_or(sponsor_online);
+        let pair_v1 = body
+            .get("pairV1")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_passphrase_vault = body
+            .get("vaults")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                arr.iter()
+                    .any(|v| v.get("slot").and_then(Value::as_str) == Some("passphrase"))
+            });
+        Ok(Some(AccountProfile {
+            account_id: account_id.to_owned(),
+            user_id: body
+                .get("userId")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            email: body.get("email").and_then(Value::as_str).map(str::to_owned),
+            sponsor_online,
+            sponsor_reachable,
+            pair_v1,
+            has_passphrase_vault,
+        }))
+    }
+
+    /// `POST /v0/accounts` with signed genesis device-list entry.
+    pub async fn bind_first_device(
+        &self,
+        session_cookie: &str,
+        genesis_entry: &Value,
+    ) -> Result<String, AccountHttpError> {
+        let url = self.endpoint("/v0/accounts")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, session_cookie)
+            .json(genesis_entry)
+            .send()
+            .await?;
+        let body: Value = parse_json_response(resp).await?;
+        body.get("accountId")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| AccountHttpError::InvalidJson("Missing accountId".into()))
+    }
+
+    /// `POST /v0/join-announcements` (relay returns 204 No Content on success).
+    pub async fn announce_join(
+        &self,
+        session_cookie: &str,
+        announcement: &Value,
+    ) -> Result<(), AccountHttpError> {
+        let url = self.endpoint("/v0/join-announcements")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, session_cookie)
+            .json(announcement)
+            .send()
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+
+    /// `GET /v0/account/login-methods`
+    pub async fn list_login_methods(
+        &self,
+        session_cookie: &str,
+    ) -> Result<LoginMethodsResponse, AccountHttpError> {
+        let url = self.endpoint("/v0/account/login-methods")?;
+        let resp = self
+            .http
+            .get(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::COOKIE, session_cookie)
+            .send()
+            .await?;
+        parse_json_response(resp).await
+    }
+
+    /// `POST /api/auth/sign-out`
+    pub async fn sign_out(&self, session_cookie: &str) -> Result<(), AccountHttpError> {
+        let url = self.endpoint("/api/auth/sign-out")?;
+        let resp = self
+            .http
+            .post(url)
+            .header(header::ACCEPT, "application/json")
+            .header(header::ORIGIN, &self.origin)
+            .header(header::COOKIE, session_cookie)
+            .json(&json!({}))
+            .send()
+            .await?;
+        ensure_success(resp).await?;
+        Ok(())
+    }
+}
+
+fn extract_session_cookie(headers: &header::HeaderMap) -> Option<String> {
+    let mut cookies = Vec::new();
+    for val in headers.get_all(header::SET_COOKIE) {
+        if let Ok(text) = val.to_str()
+            && let Some(pair) = text.split(';').next()
+            && !pair.trim().is_empty()
+        {
+            cookies.push(pair.trim().to_owned());
+        }
+    }
+    if cookies.is_empty() {
+        None
+    } else {
+        Some(cookies.join("; "))
+    }
+}
+
+async fn ensure_success(resp: reqwest::Response) -> Result<reqwest::Response, AccountHttpError> {
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    Err(AccountHttpError::HttpStatus {
+        status,
+        message: text,
+    })
+}
+
+async fn parse_json_response<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+) -> Result<T, AccountHttpError> {
+    let resp = ensure_success(resp).await?;
+    let text = resp.text().await?;
+    serde_json::from_str(&text).map_err(|e| AccountHttpError::InvalidJson(e.to_string()))
+}

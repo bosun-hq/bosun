@@ -13,7 +13,7 @@ import { CommandClient } from "../../apps/client/src/commands/client.ts";
 import { LiveIncomingTasks } from "../../apps/client/src/data/live-incoming-tasks.ts";
 import { incomingTaskRecord } from "../../apps/client/src/data/incoming-tasks.ts";
 import type { DataEvent } from "../../apps/client/src/data/types.ts";
-import { startRelay } from "../../apps/account/src/server.ts";
+import { startRelay } from "../../apps/api/src/server.ts";
 
 const token = "relay-test-fixture";
 const thread = "thr_client_test";

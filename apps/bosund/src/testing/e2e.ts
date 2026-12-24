@@ -18,9 +18,9 @@ import {
   type RecordBody, relayAuthResponse, resultCommandId, ThreadCursor,
 } from "@bosun/protocol";
 import { testFrameReplayStore } from "../../../../packages/identity/src/frame-replay.fixture.ts";
-import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../../account/src/access-fixture.ts";
-import { serveRelay, startRelay, type RelayOptions } from "../../../account/src/server.ts";
-import { Store } from "../../../account/src/store.ts";
+import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "../../../api/src/access-fixture.ts";
+import { serveRelay, startRelay, type RelayOptions } from "../../../api/src/server.ts";
+import { Store } from "../../../api/src/store.ts";
 import { FakeRuntimeAdapter } from "../adapters/fake.ts";
 import { Bosund, type BosundOptions } from "../bosund.ts";
 import { bosunPaths, ensureHome } from "../config.ts";

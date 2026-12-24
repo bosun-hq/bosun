@@ -269,3 +269,50 @@ test("suggestions come from recent sessions and leave out registered projects", 
   // Read-only: suggestions register nothing.
   expect(reg.list().map((p) => p.path)).toEqual([pay]);
 });
+
+test("refreshProjectDirtyStates and refreshLegacyProjects stop launching git probes once shouldStop flips true", async () => {
+  const repoA = join(home, "repo-a");
+  const repoB = join(home, "repo-b");
+  await makeRepo(repoA, "https://github.com/acme/a.git", "main");
+  await makeRepo(repoB, "https://github.com/acme/b.git", "main");
+
+  const seed = await open();
+  await seed.add(repoA);
+  await seed.add(repoB);
+
+  let stopDirty = false;
+  let dirtyRuns = 0;
+  const dirtyReg = new FileProjectRegistry(file, {
+    env,
+    now,
+    run: async (argv, options) => {
+      dirtyRuns += 1;
+      stopDirty = true;
+      return runArgv(argv, options);
+    },
+  });
+  await dirtyReg.refreshProjectDirtyStates({ concurrency: 1, shouldStop: () => stopDirty });
+  expect(dirtyRuns).toBe(1);
+
+  // Legacy project refresh skips git when stop begins during folder access.
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    projects: [{ id: "prj_legacy", path: repoA }],
+  }));
+  let stopLegacy = false;
+  let legacyRuns = 0;
+  const legacyReg = new FileProjectRegistry(file, {
+    env,
+    now,
+    probeDirectory: async path => {
+      stopLegacy = true;
+      return { status: "ready", directory: terminalDirectory(path)! };
+    },
+    run: async (argv, options) => {
+      legacyRuns += 1;
+      return runArgv(argv, options);
+    },
+  });
+  await legacyReg.refreshLegacyProjects({ shouldStop: () => stopLegacy });
+  expect(legacyRuns).toBe(0);
+});

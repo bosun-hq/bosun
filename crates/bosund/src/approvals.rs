@@ -223,6 +223,29 @@ pub const fn strictest_mode(a: PermissionMode, b: PermissionMode) -> PermissionM
     }
 }
 
+/// Returns offered plan-review execution modes up to `ceiling` (strictest -> widest),
+/// never exceeding `ceiling`.
+pub fn plan_modes_for_ceiling(ceiling: PermissionMode) -> Vec<PermissionMode> {
+    match canonical_permission_mode(ceiling) {
+        PermissionMode::ReadOnly => vec![PermissionMode::ReadOnly],
+        PermissionMode::ApprovalRequired => vec![
+            PermissionMode::ReadOnly,
+            PermissionMode::ApprovalRequired,
+        ],
+        PermissionMode::AutoEdit | PermissionMode::Auto => vec![
+            PermissionMode::ReadOnly,
+            PermissionMode::ApprovalRequired,
+            PermissionMode::AutoEdit,
+        ],
+        PermissionMode::FullAccess => vec![
+            PermissionMode::ReadOnly,
+            PermissionMode::ApprovalRequired,
+            PermissionMode::AutoEdit,
+            PermissionMode::FullAccess,
+        ],
+    }
+}
+
 fn is_cursor(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 256
@@ -823,6 +846,8 @@ pub struct ApproveCommand {
     pub scope: ApprovalScope,
     pub plan_hash: Option<String>,
     pub mode: Option<PermissionMode>,
+    pub plan_steps: Option<Vec<String>>,
+    pub plan_decisions: Option<BTreeMap<String, String>>,
     pub feedback: Option<String>,
     pub profile: Option<String>,
 }
@@ -871,6 +896,47 @@ pub fn parse_approve_command(body: &Value) -> Result<ApproveCommand, &'static st
         Some(Value::String(s)) => Some(normalize_permission_mode(s).ok_or("invalid")?),
         Some(_) => return Err("invalid"),
     };
+    let plan_steps = match obj.get("planSteps") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            if arr.len() > 128 {
+                return Err("invalid");
+            }
+            let mut steps = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| is_valid_text(s, false))
+                    .ok_or("invalid")?;
+                steps.push(s.to_owned());
+            }
+            Some(steps)
+        }
+        Some(_) => return Err("invalid"),
+    };
+    let plan_decisions = match obj.get("planDecisions") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(map)) => {
+            if map.len() > 64 {
+                return Err("invalid");
+            }
+            let mut parsed = BTreeMap::new();
+            for (k, v) in map {
+                if !is_valid_text(k, false) {
+                    return Err("invalid");
+                }
+                let val = v
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| is_valid_text(s, false))
+                    .ok_or("invalid")?;
+                parsed.insert(k.clone(), val.to_owned());
+            }
+            Some(parsed)
+        }
+        Some(_) => return Err("invalid"),
+    };
     let feedback = match obj.get("feedback") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if is_valid_text(s, true) => Some(s.clone()),
@@ -889,6 +955,8 @@ pub fn parse_approve_command(body: &Value) -> Result<ApproveCommand, &'static st
         scope,
         plan_hash,
         mode,
+        plan_steps,
+        plan_decisions,
         feedback,
         profile,
     })
@@ -1170,6 +1238,10 @@ pub struct ApprovalResolution {
     pub mode: Option<PermissionMode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_steps: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_decisions: Option<BTreeMap<String, String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1177,6 +1249,54 @@ pub struct ApprovalResolution {
     pub cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
+}
+
+/// Read-only snapshot of an open pending question registered in `InteractionBroker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuestionSnapshot {
+    pub thread: String,
+    pub item_id: String,
+    pub request_id: String,
+    pub bind: String,
+    pub questions: Vec<QuestionDef>,
+    pub declinable: bool,
+}
+
+/// Builds a validated `QuestionAnswerEntry` map for a single-question prompt when `answer_text`
+/// matches an offered option or `allow_other` is enabled. Returns `None` if no valid answer maps.
+pub fn build_question_answer_map(
+    questions: &[QuestionDef],
+    answer_text: &str,
+) -> Option<BTreeMap<String, QuestionAnswerEntry>> {
+    let trimmed = answer_text.trim();
+    if trimmed.is_empty() || questions.len() != 1 {
+        return None;
+    }
+    let q = &questions[0];
+    let mut map = BTreeMap::new();
+    if let Some(opt) = q.options.iter().find(|o| o.label.trim() == trimmed) {
+        map.insert(
+            q.id.clone(),
+            QuestionAnswerEntry {
+                selected: vec![opt.label.clone()],
+                other: None,
+                note: None,
+            },
+        );
+    } else if q.allow_other {
+        map.insert(
+            q.id.clone(),
+            QuestionAnswerEntry {
+                selected: Vec::new(),
+                other: Some(trimmed.to_owned()),
+                note: None,
+            },
+        );
+    } else {
+        return None;
+    }
+    validate_question_answers(questions, &map).ok()?;
+    Some(map)
 }
 
 /// Outcome delivered to the runtime adapter awaiting a user question answer.
@@ -1224,18 +1344,23 @@ struct BrokerState {
     approvals: HashMap<String, PendingApprovalEntry>,
     questions: HashMap<String, PendingQuestionEntry>,
     resolved_approvals: HashSet<String>,
+    resolved_approval_results: HashMap<String, ApprovalResolution>,
     resolved_approvals_order: VecDeque<String>,
     resolved_questions: HashSet<String>,
     resolved_questions_order: VecDeque<String>,
 }
 
 impl BrokerState {
-    fn mark_approval_resolved(&mut self, request_id: String) {
+    fn mark_approval_resolved(&mut self, request_id: String, resolution: Option<ApprovalResolution>) {
+        if let Some(res) = resolution {
+            self.resolved_approval_results.insert(request_id.clone(), res);
+        }
         if self.resolved_approvals.insert(request_id.clone()) {
             self.resolved_approvals_order.push_back(request_id);
             while self.resolved_approvals_order.len() > MAX_RESOLVED_HISTORY {
                 if let Some(old) = self.resolved_approvals_order.pop_front() {
                     self.resolved_approvals.remove(&old);
+                    self.resolved_approval_results.remove(&old);
                 }
             }
         }
@@ -1320,6 +1445,7 @@ impl InteractionBroker {
         let req_id = request_id.into();
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.resolved_approvals.remove(&req_id);
+        guard.resolved_approval_results.remove(&req_id);
         guard.approvals.insert(
             req_id,
             PendingApprovalEntry {
@@ -1337,6 +1463,12 @@ impl InteractionBroker {
     pub fn get_approval_details(&self, request_id: &str) -> Option<PendingApprovalDetails> {
         let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         guard.approvals.get(request_id).map(|e| e.details.clone())
+    }
+
+    /// Returns the most recent settled `ApprovalResolution` for `request_id`, if retained.
+    pub fn resolved_approval(&self, request_id: &str) -> Option<ApprovalResolution> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.resolved_approval_results.get(request_id).cloned()
     }
 
     /// Resolves a pending approval request.
@@ -1370,6 +1502,8 @@ impl InteractionBroker {
             scope,
             None,
             mode,
+            None,
+            None,
             feedback,
             None,
             by,
@@ -1392,6 +1526,8 @@ impl InteractionBroker {
             cmd.scope,
             cmd.plan_hash.as_deref(),
             cmd.mode,
+            cmd.plan_steps.clone(),
+            cmd.plan_decisions.clone(),
             cmd.feedback.clone(),
             cmd.profile.as_deref(),
             by,
@@ -1409,6 +1545,8 @@ impl InteractionBroker {
         scope: ApprovalScope,
         plan_hash_arg: Option<&str>,
         mode: Option<PermissionMode>,
+        plan_steps: Option<Vec<String>>,
+        plan_decisions: Option<BTreeMap<String, String>>,
         feedback: Option<String>,
         profile_arg: Option<&str>,
         by: &str,
@@ -1491,7 +1629,13 @@ impl InteractionBroker {
             }
         }
 
-        let effective_mode = mode.map(|m| {
+        // Never apply or record a mode transition when declining/cancelling a plan review.
+        let resolved_mode = if decision.is_approved() {
+            mode.map(canonical_permission_mode)
+        } else {
+            None
+        };
+        let effective_mode = resolved_mode.map(|m| {
             let cap = self
                 .policy_store
                 .as_ref()
@@ -1552,9 +1696,6 @@ impl InteractionBroker {
         }
 
         let entry = guard.approvals.remove(request_id).unwrap();
-        guard.mark_approval_resolved(request_id.to_owned());
-        drop(guard);
-
         let resolution = ApprovalResolution {
             request: request_id.to_owned(),
             item_id: entry.details.item_id,
@@ -1563,13 +1704,22 @@ impl InteractionBroker {
             scope,
             by: by.to_owned(),
             at: now_ms(),
-            mode: mode.map(canonical_permission_mode),
+            mode: resolved_mode,
             effective_mode,
+            plan_steps: if decision.is_approved() { plan_steps } else { None },
+            plan_decisions: if decision.is_approved() {
+                plan_decisions
+            } else {
+                None
+            },
             feedback,
             rule_id,
             cancelled: false,
             cancel_reason: None,
         };
+        guard.mark_approval_resolved(request_id.to_owned(), Some(resolution.clone()));
+        drop(guard);
+
         let _ = entry.tx.send(resolution.clone());
         Ok(resolution)
     }
@@ -1665,6 +1815,59 @@ impl InteractionBroker {
         Ok(resolution)
     }
 
+    /// Finds an active pending question registered for `thread`.
+    /// When `request_id` is provided, requires exact `(thread, request_id)` match.
+    /// Otherwise requires an unambiguous prompt match (or the sole open question matching `prompt_hint`).
+    pub fn find_pending_question_for_thread(
+        &self,
+        thread: &str,
+        request_id: Option<&str>,
+        prompt_hint: Option<&str>,
+    ) -> Option<PendingQuestionSnapshot> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = guard.questions.get(req_id)?;
+            if entry.thread != thread {
+                return None;
+            }
+            return Some(PendingQuestionSnapshot {
+                thread: entry.thread.clone(),
+                item_id: entry.item_id.clone(),
+                request_id: req_id.to_owned(),
+                bind: entry.bind.clone(),
+                questions: entry.questions.clone(),
+                declinable: entry.declinable,
+            });
+        }
+
+        let hint = prompt_hint.map(str::trim).filter(|s| !s.is_empty());
+        let mut matches: Vec<PendingQuestionSnapshot> = guard
+            .questions
+            .iter()
+            .filter(|(_, e)| e.thread == thread)
+            .filter(|(_, e)| match hint {
+                None => true,
+                Some(h) => e
+                    .questions
+                    .iter()
+                    .any(|q| q.prompt.trim() == h || q.header.as_deref().map(str::trim) == Some(h)),
+            })
+            .map(|(req_id, e)| PendingQuestionSnapshot {
+                thread: e.thread.clone(),
+                item_id: e.item_id.clone(),
+                request_id: req_id.clone(),
+                bind: e.bind.clone(),
+                questions: e.questions.clone(),
+                declinable: e.declinable,
+            })
+            .collect();
+        if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        }
+    }
+
     /// Resolves a parsed `AnswerCommand`.
     pub fn resolve_answer_command(
         &self,
@@ -1690,41 +1893,46 @@ impl InteractionBroker {
         by: &str,
     ) -> Vec<ApprovalResolution> {
         let mut approval_entries = Vec::new();
+        let at = now_ms();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let app_keys: Vec<String> = guard
                 .approvals
                 .iter()
                 .filter(|(_, e)| {
-                    e.thread == thread && !e.manual_only && e.details.profile.is_none()
+                    e.thread == thread
+                        && !e.manual_only
+                        && e.details.profile.is_none()
+                        && e.details.plan_hash.is_none()
                 })
                 .map(|(k, _)| k.clone())
                 .collect();
             for key in app_keys {
                 if let Some(entry) = guard.approvals.remove(&key) {
-                    guard.mark_approval_resolved(key.clone());
-                    approval_entries.push((key, entry));
+                    let resolution = ApprovalResolution {
+                        request: key.clone(),
+                        item_id: entry.details.item_id.clone(),
+                        thread: entry.thread.clone(),
+                        decision: ApprovalChoice::ApproveOnce,
+                        scope: ApprovalScope::Once,
+                        by: by.to_owned(),
+                        at,
+                        mode: None,
+                        effective_mode: None,
+                        plan_steps: None,
+                        plan_decisions: None,
+                        feedback: None,
+                        rule_id: None,
+                        cancelled: false,
+                        cancel_reason: None,
+                    };
+                    guard.mark_approval_resolved(key, Some(resolution.clone()));
+                    approval_entries.push((entry, resolution));
                 }
             }
         }
-        let at = now_ms();
         let mut resolved = Vec::with_capacity(approval_entries.len());
-        for (req_id, entry) in approval_entries {
-            let resolution = ApprovalResolution {
-                request: req_id,
-                item_id: entry.details.item_id,
-                thread: entry.thread,
-                decision: ApprovalChoice::ApproveOnce,
-                scope: ApprovalScope::Once,
-                by: by.to_owned(),
-                at,
-                mode: None,
-                effective_mode: None,
-                feedback: None,
-                rule_id: None,
-                cancelled: false,
-                cancel_reason: None,
-            };
+        for (entry, resolution) in approval_entries {
             let _ = entry.tx.send(resolution.clone());
             resolved.push(resolution);
         }
@@ -1733,7 +1941,8 @@ impl InteractionBroker {
 
     /// Cancels one approval when its native tool call has ended.
     pub(crate) fn cancel_approval(&self, thread: &str, request_id: &str, reason: &str) {
-        let entry = {
+        let at = now_ms();
+        let cancelled = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if guard
                 .approvals
@@ -1745,28 +1954,28 @@ impl InteractionBroker {
             let Some(entry) = guard.approvals.remove(request_id) else {
                 return;
             };
-            guard.mark_approval_resolved(request_id.to_owned());
-            entry
+            let resolution = ApprovalResolution {
+                request: request_id.to_owned(),
+                item_id: entry.details.item_id.clone(),
+                thread: entry.thread.clone(),
+                decision: ApprovalChoice::Cancel,
+                scope: ApprovalScope::Once,
+                by: "system".to_owned(),
+                at,
+                mode: None,
+                effective_mode: None,
+                plan_steps: None,
+                plan_decisions: None,
+                feedback: None,
+                rule_id: None,
+                cancelled: true,
+                cancel_reason: Some(reason.to_owned()),
+            };
+            guard.mark_approval_resolved(request_id.to_owned(), Some(resolution.clone()));
+            (entry, resolution)
         };
-        Self::cancel_pending_approval(request_id.to_owned(), entry, reason);
-    }
-
-    fn cancel_pending_approval(request: String, entry: PendingApprovalEntry, reason: &str) {
-        let _ = entry.tx.send(ApprovalResolution {
-            request,
-            item_id: entry.details.item_id,
-            thread: entry.thread,
-            decision: ApprovalChoice::Cancel,
-            scope: ApprovalScope::Once,
-            by: "system".to_owned(),
-            at: now_ms(),
-            mode: None,
-            effective_mode: None,
-            feedback: None,
-            rule_id: None,
-            cancelled: true,
-            cancel_reason: Some(reason.to_owned()),
-        });
+        let (entry, resolution) = cancelled;
+        let _ = entry.tx.send(resolution);
     }
 
     /// Cancels all pending approvals and questions for `thread`, unblocking every waiter.
@@ -1774,6 +1983,7 @@ impl InteractionBroker {
         let mut cancelled = CancelledThreadInteractions::default();
         let mut approval_entries = Vec::new();
         let mut question_entries = Vec::new();
+        let at = now_ms();
         {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let app_keys: Vec<String> = guard
@@ -1784,9 +1994,26 @@ impl InteractionBroker {
                 .collect();
             for key in app_keys {
                 if let Some(entry) = guard.approvals.remove(&key) {
-                    guard.mark_approval_resolved(key.clone());
-                    cancelled.approvals.push((key.clone(), entry.details.item_id.clone()));
-                    approval_entries.push((key, entry));
+                    let resolution = ApprovalResolution {
+                        request: key.clone(),
+                        item_id: entry.details.item_id.clone(),
+                        thread: entry.thread.clone(),
+                        decision: ApprovalChoice::Cancel,
+                        scope: ApprovalScope::Once,
+                        by: "system".to_owned(),
+                        at,
+                        mode: None,
+                        effective_mode: None,
+                        plan_steps: None,
+                        plan_decisions: None,
+                        feedback: None,
+                        rule_id: None,
+                        cancelled: true,
+                        cancel_reason: Some(reason.to_owned()),
+                    };
+                    guard.mark_approval_resolved(key.clone(), Some(resolution.clone()));
+                    cancelled.approvals.push((key, entry.details.item_id.clone()));
+                    approval_entries.push((entry, resolution));
                 }
             }
             let q_keys: Vec<String> = guard
@@ -1803,9 +2030,8 @@ impl InteractionBroker {
                 }
             }
         }
-        let at = now_ms();
-        for (req_id, entry) in approval_entries {
-            Self::cancel_pending_approval(req_id, entry, reason);
+        for (entry, resolution) in approval_entries {
+            let _ = entry.tx.send(resolution);
         }
         for (req_id, entry) in question_entries {
             let _ = entry.tx.send(QuestionResolution {
@@ -2211,13 +2437,26 @@ pub fn build_plan_review_resolved_record(
         if let Some(eff) = resolution.effective_mode {
             res_obj.insert("effectiveMode".into(), json!(permission_mode_str(eff)));
         }
+        if let Some(steps) = &resolution.plan_steps {
+            res_obj.insert("steps".into(), json!(steps));
+        }
+        if let Some(decisions) = &resolution.plan_decisions {
+            res_obj.insert("decisions".into(), json!(decisions));
+        }
+        if let Some(fb) = &resolution.feedback {
+            res_obj.insert("feedback".into(), json!(fb));
+        }
         obj.insert("resolution".into(), Value::Object(res_obj));
     } else {
         rec.status = "declined".to_owned();
-        obj.insert(
-            "resolution".into(),
-            json!({ "decision": "decline", "by": resolution.by, "at": resolution.at }),
-        );
+        let mut res_obj = Map::new();
+        res_obj.insert("decision".into(), json!("decline"));
+        res_obj.insert("by".into(), json!(resolution.by));
+        res_obj.insert("at".into(), json!(resolution.at));
+        if let Some(fb) = &resolution.feedback {
+            res_obj.insert("feedback".into(), json!(fb));
+        }
+        obj.insert("resolution".into(), Value::Object(res_obj));
     }
     Ok(rec)
 }

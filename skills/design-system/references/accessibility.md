@@ -30,7 +30,7 @@ Purpose: the minimum accessibility contract every screen meets: contrast, focus,
 |---|---|
 | Buttons, links | Enter (and Space for buttons) |
 | Menus, selects | Arrow keys move, Enter selects, Esc closes, typeahead jumps |
-| Tabs, segmented controls | Arrow keys between items, Tab moves out |
+| Tabs, segmented controls | Roving `tabindex` (active `0`, others `-1`); `ArrowLeft` / `ArrowRight` wrap and activate; `Home` / `End` jump to ends; `Tab` moves out; disabled items skipped |
 | Dialogs, drawers | Focus trapped inside, Esc closes (unless destructive work would be lost) |
 | Tables with row actions | Row is a link or has a focusable primary cell; actions reachable by Tab |
 | Switch, checkbox | Space toggles |

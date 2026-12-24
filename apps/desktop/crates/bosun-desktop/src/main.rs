@@ -1,0 +1,175 @@
+//! Native Desktop entrypoint for `bosun-desktop` (macOS & Linux).
+//!
+//! Launches a local-only, token-authenticated loopback host (`DesktopWebHost`) serving Bosun's
+//! ONE shared Web UI (`apps/web/dist`) full-bleed inside a native macOS `WKWebView` attached to
+//! the native window, alongside system-browser Artifact previews (`ArtifactHost`).
+
+use bosun_client_core::{AuthState, ClientAction};
+use bosun_desktop::{
+    BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
+    RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, init_desktop_engine,
+    resolve_web_dist_dir, webview,
+};
+use gpui::{
+    App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
+    WindowOptions, point, px, size,
+};
+use gpui_component::Root;
+use gpui_kit_assets::AllAssets;
+use gpui_platform::application;
+
+fn main() {
+    let config = LaunchConfig::from_args_and_env(
+        std::env::args(),
+        std::env::var("BOSUN_CLIENT_RELAY_URL").ok(),
+        std::env::var("BOSUN_CLIENT_DATA_DIR").ok(),
+        std::env::var("BOSUN_CLIENT_ACCOUNT_ID").ok(),
+        std::env::var("BOSUN_CLIENT_CREDENTIAL_KEY_FILE").ok(),
+    );
+    let (engine, should_auto_connect) = match init_desktop_engine(&config) {
+        Ok(res) => res,
+        Err(err) => {
+            eprintln!("Bosun Desktop failed to open local store or credentials: {err}");
+            std::process::exit(1);
+        }
+    };
+    let bridge = RuntimeBridge::new(engine.clone()).expect("failed to start Bosun Tokio runtime");
+
+    if should_auto_connect {
+        let relay_url = engine.state().settings.relay_url.clone();
+        if let Err(err) = bridge.block_on(engine.dispatch(ClientAction::ConnectLiveRelay {
+            relay_url,
+        })) {
+            eprintln!("Bosun Desktop failed to initiate live relay auto-connect: {err}");
+        }
+    } else if !config.offline
+        && !config.demo
+        && matches!(engine.state().auth_state, AuthState::LocalOnly)
+        && engine.state().settings.local_daemon_running
+    {
+        if let Err(err) = bridge.block_on(engine.dispatch(ClientAction::ConnectLocalRelay {
+            socket_path: None,
+        })) {
+            eprintln!("Bosun Desktop local direct relay connect skipped: {err}");
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    let web_host = {
+        let Some(dist_dir) = resolve_web_dist_dir(config.web_dist_dir.as_deref()) else {
+            eprintln!(
+                "Bosun Desktop could not locate packaged Web UI assets (expected Contents/Resources/web-dist/index.html or --web-dist)."
+            );
+            std::process::exit(1);
+        };
+        match DesktopWebHost::start(&bridge, dist_dir) {
+            Ok(host) => {
+                if config.print_web_url {
+                    println!("BOSUN_DESKTOP_WEB_URL={}", host.base_url());
+                }
+                Some(host)
+            }
+            Err(err) => {
+                eprintln!("Bosun Desktop failed to start local Web UI host: {err}");
+                std::process::exit(1);
+            }
+        }
+    };
+
+    #[cfg(not(target_os = "macos"))]
+    let web_host = resolve_web_dist_dir(config.web_dist_dir.as_deref()).and_then(|dist_dir| {
+        match DesktopWebHost::start(&bridge, dist_dir) {
+            Ok(host) => {
+                if config.print_web_url {
+                    println!("BOSUN_DESKTOP_WEB_URL={}", host.base_url());
+                }
+                Some(host)
+            }
+            Err(err) => {
+                eprintln!("Bosun Desktop failed to start local Web UI host: {err}");
+                None
+            }
+        }
+    });
+
+    application().with_assets(AllAssets).run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        bind_global_keys(cx);
+        cx.on_action(|_: &QuitAppAction, cx| {
+            cx.quit();
+        });
+        cx.on_action(|_: &UndoAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Undo);
+        });
+        cx.on_action(|_: &RedoAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Redo);
+        });
+        cx.on_action(|_: &CutAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Cut);
+        });
+        cx.on_action(|_: &CopyAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Copy);
+        });
+        cx.on_action(|_: &PasteAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::Paste);
+        });
+        cx.on_action(|_: &SelectAllAction, _| {
+            webview::dispatch_edit_action(webview::EditAction::SelectAll);
+        });
+        cx.set_menus(vec![
+            Menu {
+                name: "Bosun".into(),
+                items: vec![MenuItem::action("Quit Bosun", QuitAppAction)],
+                disabled: false,
+            },
+            Menu {
+                name: "Edit".into(),
+                items: vec![
+                    MenuItem::os_action("Undo", UndoAction, OsAction::Undo),
+                    MenuItem::os_action("Redo", RedoAction, OsAction::Redo),
+                    MenuItem::separator(),
+                    MenuItem::os_action("Cut", CutAction, OsAction::Cut),
+                    MenuItem::os_action("Copy", CopyAction, OsAction::Copy),
+                    MenuItem::os_action("Paste", PasteAction, OsAction::Paste),
+                    MenuItem::os_action("Select All", SelectAllAction, OsAction::SelectAll),
+                ],
+                disabled: false,
+            },
+        ]);
+
+        let bounds = Bounds::centered(None, size(px(1440.), px(900.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            window_min_size: Some(size(px(960.), px(600.))),
+            titlebar: Some(TitlebarOptions {
+                title: Some("Bosun".into()),
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(14.))),
+            }),
+            app_id: Some("dev.bosun.client".into()),
+            ..Default::default()
+        };
+
+        let engine_for_win = engine.clone();
+        let bridge_for_win = bridge.clone();
+        let config_for_win = config.clone();
+        let web_host_for_win = web_host.clone();
+
+        cx.open_window(options, move |window, cx| {
+            let app_view = cx.new(|cx| {
+                BosunApp::new(
+                    engine_for_win,
+                    bridge_for_win,
+                    config_for_win,
+                    web_host_for_win,
+                    window,
+                    cx,
+                )
+            });
+            cx.new(|cx| Root::new(app_view, window, cx))
+        })
+        .detach_and_log_err(cx);
+
+        cx.activate(true);
+    });
+}

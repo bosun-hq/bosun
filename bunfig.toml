@@ -1,3 +1,4 @@
 [test]
 # NSH UI tests (`*.test.tsx` importing "nsh/test") run under `nsh test`, not `bun test`.
-pathIgnorePatterns = ["apps/client/**", "tests/client-local-store/**"]
+# Web UI DOM tests (`apps/web/**`) run under Vitest + happy-dom (`bun run --cwd apps/web test`).
+pathIgnorePatterns = ["apps/client/**", "apps/web/**", "tests/client-local-store/**"]

@@ -9,9 +9,9 @@ import {
   verifyRecoveryRotationSupport, verifyRecoveryRotationSupportRequest, type DeviceEntry, type RecoveryRotationSupportRequest,
 } from "@bosun/identity";
 import { b64u, fromB64u, ProtocolError } from "@bosun/protocol";
-import { testAccountAuth } from "../../apps/account/src/access-fixture";
-import { initializeRecoveryCheckpointLedger } from "../../apps/account/src/recovery-checkpoints";
-import { startRelay } from "../../apps/account/src/server";
+import { testAccountAuth } from "../../apps/api/src/access-fixture";
+import { initializeRecoveryCheckpointLedger } from "../../apps/api/src/recovery-checkpoints";
+import { startRelay } from "../../apps/api/src/server";
 import { eraseMaterials, recoverJoinedDevice } from "../../apps/client/src/enrollment/joined-device";
 import { provisioningRelay, recoveryRotationReceipt, type EnrollmentSocket, type RecoveryRotationSession } from "../../apps/client/src/enrollment/provisioning-relay";
 import { bindRecoveryAuthorization, recoveryRotation } from "../../apps/client/src/enrollment/recovery-rotation";

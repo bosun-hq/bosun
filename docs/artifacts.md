@@ -7,7 +7,7 @@ Bosun Artifacts 让运行在任意机器（macOS / Linux）上的 Agent（Claude
 ### 明确边界（已确认）
 
 1. **只做内部，不做对外公开分享**：所有 Artifact 仅归属账号内有该线程密钥的设备；不生成公开 URL、不做匿名访客页、不部署明文托管服务。
-2. **服务端永远看不到明文**：正文（单文件或未压缩 `.tar`）由 `bosund` 分块加密上传到现有 §3.6 对象存储（`ThreadBlobTransfers`），标题、类型、入口页与 `fileKey` 全在线程加密记录内，`bosun-relay` 和 `apps/account` 只见密文和既有明文信封头。
+2. **服务端永远看不到明文**：正文（单文件或未压缩 `.tar`）由 `bosund` 分块加密上传到现有 §3.6 对象存储（`ThreadBlobTransfers`），标题、类型、入口页与 `fileKey` 全在线程加密记录内，`bosun-relay` 和 `apps/api` 只见密文和既有明文信封头。
 3. **时间线卡片 + 右侧/详情页单 WebView 渲染**：聊天消息流里只画轻量原生卡片（遵循 `docs/chart-spec.md`「不在消息流里直接运行自定义 HTML」）；点击卡片在桌面右侧面板（`SplitTab`）或 iPhone 推入页（`MobileRoute`）打开。Markdown / Text 走原生 `TextView` / `CodeText`；HTML / `site` 走双层沙箱 `<WebView>`。
 4. **第一版全量能力**：
    - 单文件 `html`、`markdown`、`text`（≤16 MiB）

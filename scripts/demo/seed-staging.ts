@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, linkSync, lstatSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import { DeviceList, openGrant, parseGrant, restoreAccount } from "@bosun/identity";
-import { stagingAccountEndpoint, stagingEmails, stagingOtp, stagingOtpHeader } from "../../apps/account/src/staging-otp";
+import { stagingAccountEndpoint, stagingEmails, stagingOtp, stagingOtpHeader } from "../../apps/api/src/staging-otp";
 import { firstDevice } from "../../apps/client/src/enrollment/first-device";
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
 

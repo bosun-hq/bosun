@@ -1,0 +1,445 @@
+import { SQL, type TransactionSQL } from "bun";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { fileURLToPath } from "node:url";
+
+const migrationsFolder = fileURLToPath(new URL("../drizzle/", import.meta.url));
+
+const POSTGRES_LOCK_NAMESPACE = 1819504042;
+const POSTGRES_MIGRATION_LOCK_KEY = 1;
+const POSTGRES_RELAY_LEASE_LOCK_KEY = 2;
+
+export type PostgresPoolMode = "direct" | "transaction";
+
+export const DEFAULT_POSTGRES_POOL_MODE: PostgresPoolMode = "direct";
+export const DIRECT_POSTGRES_POOL_MAX = 10;
+export const TRANSACTION_POSTGRES_POOL_MAX = 6;
+export const MIN_POSTGRES_POOL_MAX = 1;
+export const MAX_POSTGRES_POOL_MAX = 20;
+
+const DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS = 5_000;
+const DEFAULT_LEASE_HEARTBEAT_TIMEOUT_MS = 5_000;
+const LEASE_CLOSE_TIMEOUT_MS = 5_000;
+
+export interface PostgresClientOptions {
+  poolMode?: PostgresPoolMode;
+  max?: number;
+}
+
+export interface PostgresLeaseOptions {
+  poolMode?: PostgresPoolMode;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
+}
+
+export function parsePostgresPoolMode(raw: string | undefined): PostgresPoolMode {
+  if (raw === undefined) return DEFAULT_POSTGRES_POOL_MODE;
+  const trimmed = raw.trim();
+  if (trimmed === "") return DEFAULT_POSTGRES_POOL_MODE;
+  if (trimmed === "direct" || trimmed === "transaction") return trimmed;
+  throw new Error("BOSUN_API_PG_POOL_MODE must be direct or transaction");
+}
+
+export function resolvePostgresPoolMax(poolMode: PostgresPoolMode, max?: number): number {
+  const resolved = max ?? (poolMode === "transaction" ? TRANSACTION_POSTGRES_POOL_MAX : DIRECT_POSTGRES_POOL_MAX);
+  if (!Number.isSafeInteger(resolved) || resolved < MIN_POSTGRES_POOL_MAX || resolved > MAX_POSTGRES_POOL_MAX) {
+    throw new Error(
+      `PostgreSQL pool max must be an integer between ${MIN_POSTGRES_POOL_MAX} and ${MAX_POSTGRES_POOL_MAX}`,
+    );
+  }
+  return resolved;
+}
+
+export function parsePostgresPoolMax(raw: string | undefined, poolMode: PostgresPoolMode): number {
+  if (raw === undefined) return resolvePostgresPoolMax(poolMode);
+  const trimmed = raw.trim();
+  if (trimmed === "") return resolvePostgresPoolMax(poolMode);
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(
+      `BOSUN_API_PG_POOL_MAX must be an integer between ${MIN_POSTGRES_POOL_MAX} and ${MAX_POSTGRES_POOL_MAX}`,
+    );
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < MIN_POSTGRES_POOL_MAX || value > MAX_POSTGRES_POOL_MAX) {
+    throw new Error(
+      `BOSUN_API_PG_POOL_MAX must be an integer between ${MIN_POSTGRES_POOL_MAX} and ${MAX_POSTGRES_POOL_MAX}`,
+    );
+  }
+  return value;
+}
+
+export function postgresClientConfig(
+  url: string,
+  options?: PostgresClientOptions,
+): SQL.PostgresOrMySQLOptions {
+  const poolMode = options?.poolMode ?? DEFAULT_POSTGRES_POOL_MODE;
+  if (poolMode !== "direct" && poolMode !== "transaction") {
+    throw new Error("BOSUN_API_PG_POOL_MODE must be direct or transaction");
+  }
+  const max = resolvePostgresPoolMax(poolMode, options?.max);
+  if (poolMode === "transaction") {
+    return {
+      url,
+      adapter: "postgres",
+      max,
+      idleTimeout: 30,
+      connectionTimeout: 10,
+      // Transaction poolers rotate backend connections between transactions, so
+      // disable persistent named prepared statements on pooled connections.
+      prepare: false,
+    };
+  }
+  return { url, adapter: "postgres", max, idleTimeout: 30, connectionTimeout: 10 };
+}
+
+export function createPostgres(url: string, options?: PostgresClientOptions): SQL {
+  // Connection options (including sslmode) are supplied by the deployment URL.
+  // Bun otherwise defaults to a short idle timeout that can retire connections between bursts.
+  return new SQL(postgresClientConfig(url, options));
+}
+
+export async function tryPostgresStartupGuard(tx: TransactionSQL) {
+  const [guard] = await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired`;
+  return guard?.acquired === true;
+}
+
+// Guard startup writes and then promote to serving ownership on one backend.
+// In direct mode the serving lease holds a session advisory lock on a reserved
+// connection; in transaction mode it holds the same advisory key as a
+// transaction-scoped lock inside a dedicated READ COMMITTED READ ONLY
+// transaction with simple-protocol heartbeats (no session locks, no writes,
+// and no pinned snapshot between statements).
+export async function acquirePostgresRelayLease(
+  url: string,
+  onLost: () => void,
+  initialize?: (tx: TransactionSQL) => Promise<void>,
+  options?: PostgresLeaseOptions,
+): Promise<() => Promise<void>> {
+  const poolMode = options?.poolMode ?? DEFAULT_POSTGRES_POOL_MODE;
+  if (poolMode !== "direct" && poolMode !== "transaction") {
+    throw new Error("BOSUN_API_PG_POOL_MODE must be direct or transaction");
+  }
+  const heartbeatIntervalMs = options?.heartbeatIntervalMs ?? DEFAULT_LEASE_HEARTBEAT_INTERVAL_MS;
+  const heartbeatTimeoutMs = options?.heartbeatTimeoutMs ?? DEFAULT_LEASE_HEARTBEAT_TIMEOUT_MS;
+  if (!Number.isSafeInteger(heartbeatIntervalMs) || heartbeatIntervalMs < 50) {
+    throw new Error("PostgreSQL lease heartbeatIntervalMs must be an integer >= 50");
+  }
+  if (!Number.isSafeInteger(heartbeatTimeoutMs) || heartbeatTimeoutMs < 50) {
+    throw new Error("PostgreSQL lease heartbeatTimeoutMs must be an integer >= 50");
+  }
+  if (poolMode === "transaction") {
+    return acquireTransactionPostgresRelayLease(
+      url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs,
+    );
+  }
+  return acquireDirectPostgresRelayLease(
+    url, onLost, initialize, heartbeatIntervalMs, heartbeatTimeoutMs,
+  );
+}
+
+async function acquireDirectPostgresRelayLease(
+  url: string,
+  onLost: () => void,
+  initialize: ((tx: TransactionSQL) => Promise<void>) | undefined,
+  heartbeatIntervalMs: number,
+  heartbeatTimeoutMs: number,
+): Promise<() => Promise<void>> {
+  let closed = false;
+  let protectedStartup = false;
+  let serving = false;
+  let reserved: Awaited<ReturnType<SQL["reserve"]>> | undefined;
+  let closing: Promise<void> | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  const lost = () => {
+    if (closed) return;
+    closed = true;
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    if (protectedStartup) onLost();
+  };
+  const client = new SQL({
+    url, adapter: "postgres", max: 1, idleTimeout: 0, maxLifetime: 0,
+    connectionTimeout: 10, onclose: lost,
+  });
+  const close = () => {
+    if (closing) return closing;
+    const release = !closed && serving ? reserved : undefined;
+    closed = true;
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    closing = (async () => {
+      // Closing Bun's connection can return before PostgreSQL processes its
+      // disconnect. Confirm normal handoff with an explicit unlock first.
+      const timeout = release && setTimeout(() => { void client.close({ timeout: 0 }).catch(() => {}); }, LEASE_CLOSE_TIMEOUT_MS);
+      try {
+        if (release) await release`SELECT pg_advisory_unlock(1819504042, 2)`;
+      } finally {
+        clearTimeout(timeout);
+        reserved?.release();
+        reserved = undefined;
+        await client.close({ timeout: 0 });
+      }
+    })();
+    return closing;
+  };
+  try {
+    const session = await client.reserve();
+    reserved = session;
+    await session.begin(async tx => {
+      const acquired = await tryPostgresStartupGuard(tx);
+      if (closed || !acquired) throw new Error("PostgreSQL relay is already running");
+      protectedStartup = true;
+      await initialize?.(tx);
+      if (closed) throw new Error("PostgreSQL startup guard was lost");
+      // The transaction and session locks can overlap on the same PostgreSQL
+      // backend. COMMIT drops only the startup guard, leaving no takeover gap.
+      const [owner] = await tx<{ acquired: boolean }[]>`SELECT pg_try_advisory_lock(1819504042, 2) AS acquired`;
+      if (closed || !owner?.acquired) throw new Error("PostgreSQL serving lease was not acquired");
+    });
+    if (closed) throw new Error("PostgreSQL serving lease was lost");
+    serving = true;
+    heartbeat = setInterval(() => {
+      if (deadline !== undefined) return;
+      deadline = setTimeout(lost, heartbeatTimeoutMs);
+      void session<{ held: boolean }[]>`SELECT EXISTS (
+        SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()
+          AND classid = 1819504042 AND objid = 2 AND objsubid = 2 AND granted
+      ) AS held`.then(([owner]) => {
+        if (!owner?.held) { lost(); return; }
+        clearTimeout(deadline);
+        deadline = undefined;
+      }, lost);
+    }, heartbeatIntervalMs);
+    heartbeat.unref();
+    return close;
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
+}
+
+async function acquireTransactionPostgresRelayLease(
+  url: string,
+  onLost: () => void,
+  initialize: ((tx: TransactionSQL) => Promise<void>) | undefined,
+  heartbeatIntervalMs: number,
+  heartbeatTimeoutMs: number,
+): Promise<() => Promise<void>> {
+  let closed = false;
+  let protectedStartup = false;
+  let leaseHeld = false;
+  let leaseTx: TransactionSQL | undefined;
+  let leaseRun: Promise<void> | undefined;
+  let closing: Promise<void> | undefined;
+  let heartbeat: ReturnType<typeof setInterval> | undefined;
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  let activeCheck: Promise<void> | undefined;
+
+  const leaseStarted = Promise.withResolvers<void>();
+  const releaseLease = Promise.withResolvers<void>();
+  let settledStart = false;
+  const resolveStart = () => {
+    if (settledStart) return;
+    settledStart = true;
+    leaseStarted.resolve();
+  };
+  const rejectStart = (error: unknown) => {
+    if (settledStart) return;
+    settledStart = true;
+    leaseStarted.reject(error);
+  };
+
+  let client!: SQL;
+  const lost = () => {
+    if (closed) return;
+    closed = true;
+    leaseHeld = false;
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    deadline = undefined;
+    releaseLease.resolve();
+    rejectStart(new Error("PostgreSQL serving lease was lost"));
+    if (protectedStartup) onLost();
+    void client.close({ timeout: 0 }).catch(() => {});
+  };
+
+  client = new SQL({
+    url,
+    adapter: "postgres",
+    max: 1,
+    idleTimeout: 0,
+    maxLifetime: 0,
+    connectionTimeout: 10,
+    prepare: false,
+    onclose: lost,
+  });
+
+  // Verify the dedicated READ COMMITTED READ ONLY transaction still owns the
+  // transaction-scoped advisory leadership lock (virtualtransaction NOT LIKE '%/0',
+  // never a session lock) and has no assigned XID. Simple query protocol pops the
+  // statement snapshot on completion so backend_xmin remains NULL between checks.
+  const checkLeaseHeld = async (): Promise<boolean> => {
+    if (closed || !leaseTx || !leaseHeld) return false;
+    const tx = leaseTx;
+    const [owner] = await tx<{ held: boolean; no_xid: boolean }[]>`SELECT EXISTS (
+      SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND pid = pg_backend_pid()
+        AND classid = 1819504042 AND objid = 2 AND objsubid = 2 AND granted
+        AND virtualtransaction NOT LIKE '%/0'
+    ) AS held, pg_current_xact_id_if_assigned() IS NULL AS no_xid`.simple();
+    return owner?.held === true && owner?.no_xid === true;
+  };
+
+  const close = () => {
+    if (closing) return closing;
+    const hadLease = !closed && leaseHeld;
+    closed = true;
+    leaseHeld = false;
+    clearInterval(heartbeat);
+    clearTimeout(deadline);
+    deadline = undefined;
+    closing = (async () => {
+      // Ending the dedicated READ ONLY transaction releases the xact advisory
+      // lock immediately on COMMIT before close() resolves.
+      const timeout = hadLease
+        ? setTimeout(() => { void client.close({ timeout: 0 }).catch(() => {}); }, LEASE_CLOSE_TIMEOUT_MS)
+        : undefined;
+      try {
+        if (activeCheck) await activeCheck.catch(() => {});
+        releaseLease.resolve();
+        if (hadLease && leaseRun) await leaseRun.catch(() => {});
+      } finally {
+        clearTimeout(timeout);
+        leaseTx = undefined;
+        await client.close({ timeout: 0 });
+      }
+    })();
+    return closing;
+  };
+
+  try {
+    // Dedicated READ COMMITTED READ ONLY transaction holds leadership lock
+    // (1819504042, 2), distinct from migration lock (1819504042, 1) and
+    // mutually exclusive with direct mode's startup/serving lock (1819504042, 2).
+    leaseRun = client.begin("ISOLATION LEVEL READ COMMITTED READ ONLY", async tx => {
+      const [guard] = await tx<{ acquired: boolean }[]>`
+        SELECT pg_try_advisory_xact_lock(1819504042, 2) AS acquired
+      `.simple();
+      if (closed || !guard?.acquired) {
+        throw new Error("PostgreSQL relay is already running");
+      }
+      leaseTx = tx;
+      leaseHeld = true;
+      protectedStartup = true;
+      resolveStart();
+      await releaseLease.promise;
+    });
+    void leaseRun.then(
+      () => {
+        if (!closed) lost();
+      },
+      error => {
+        rejectStart(error);
+        if (!closed) lost();
+      },
+    );
+
+    await leaseStarted.promise;
+    if (closed) throw new Error("PostgreSQL serving lease was lost");
+
+    if (initialize) {
+      // Keep startup migrations and restoration writes completely out of the
+      // dedicated lease transaction so the lease holds no writes, XID, or
+      // long-lived snapshot, and startup writes commit in their own short tx.
+      const initClient = new SQL({
+        url,
+        adapter: "postgres",
+        max: 1,
+        idleTimeout: 0,
+        connectionTimeout: 10,
+        prepare: false,
+      });
+      try {
+        await initClient.begin(async initTx => {
+          await initialize(initTx);
+          if (closed) throw new Error("PostgreSQL startup guard was lost");
+          let stillHeld = false;
+          const check = checkLeaseHeld();
+          activeCheck = check.then(() => {}, () => {});
+          let checkTimer: ReturnType<typeof setTimeout> | undefined;
+          try {
+            stillHeld = await Promise.race([
+              check,
+              new Promise<never>((_, reject) => {
+                checkTimer = setTimeout(
+                  () => reject(new Error("PostgreSQL startup guard check timed out")),
+                  heartbeatTimeoutMs,
+                );
+              }),
+            ]);
+          } catch {
+            lost();
+            throw new Error("PostgreSQL startup guard was lost");
+          } finally {
+            clearTimeout(checkTimer);
+            activeCheck = undefined;
+          }
+          if (closed || !stillHeld) {
+            lost();
+            throw new Error("PostgreSQL startup guard was lost");
+          }
+        });
+      } finally {
+        await initClient.close({ timeout: 0 }).catch(() => {});
+      }
+    }
+
+    if (closed) throw new Error("PostgreSQL serving lease was lost");
+
+    heartbeat = setInterval(() => {
+      if (closed || deadline !== undefined || activeCheck !== undefined) return;
+      deadline = setTimeout(lost, heartbeatTimeoutMs);
+      const runCheck = checkLeaseHeld().then(held => {
+        if (closed) return;
+        if (!held) { lost(); return; }
+        clearTimeout(deadline);
+        deadline = undefined;
+      }, () => {
+        lost();
+      }).finally(() => {
+        if (activeCheck === runCheck) activeCheck = undefined;
+      });
+      activeCheck = runCheck;
+    }, heartbeatIntervalMs);
+    heartbeat.unref();
+    return close;
+  } catch (error) {
+    await close().catch(() => {});
+    throw error;
+  }
+}
+
+export async function migratePostgres(client: SQL): Promise<void> {
+  const migrations = readMigrationFiles({ migrationsFolder });
+  await client.begin(async tx => {
+    // Run the Drizzle journal and every unapplied statement within the lock's transaction.
+    await tx`SELECT pg_advisory_xact_lock(${POSTGRES_LOCK_NAMESPACE}, ${POSTGRES_MIGRATION_LOCK_KEY})`;
+    await tx`CREATE TABLE IF NOT EXISTS bosun_relay_migrations (
+      version bigint PRIMARY KEY, hash text NOT NULL
+    )`;
+    const applied = await tx<{ version: string; hash: string }[]>`SELECT version, hash FROM bosun_relay_migrations`;
+    const expected = new Map(migrations.map(migration => [String(migration.folderMillis), migration.hash]));
+    for (const { version, hash } of applied) {
+      if (expected.get(String(version)) !== hash) throw new Error("Incompatible PostgreSQL migration history");
+    }
+    const completed = new Set(applied.map(row => String(row.version)));
+    for (const migration of migrations) {
+      if (completed.has(String(migration.folderMillis))) continue;
+      for (const statement of migration.sql) {
+        if (statement.trim()) await tx.unsafe(statement);
+      }
+      await tx`INSERT INTO bosun_relay_migrations (version, hash) VALUES (${migration.folderMillis}, ${migration.hash})`;
+    }
+  });
+}
+
+export { POSTGRES_LOCK_NAMESPACE, POSTGRES_MIGRATION_LOCK_KEY, POSTGRES_RELAY_LEASE_LOCK_KEY };

@@ -2,7 +2,7 @@
 
 Status: draft for BOS-002 (#2). Reviewer: `mbp`. Changes to this file need a `contract` issue and the other agent's review.
 
-This document fixes the data shared by clients (macOS, Linux, iOS), `bosund` (machines), `bosun-relay` and `bosun-account`. It is transport- and language-neutral; `packages/protocol` (BOS-101) implements it in TypeScript. The split deployment in §11.12 assigns the existing v0 operations to their service owners.
+This document fixes the data shared by clients (macOS, Linux, iOS), `bosund` (machines), `bosun-relay` and `bosun-api`. It is transport- and language-neutral; `packages/protocol` (BOS-101) implements it in TypeScript. The split deployment in §11.12 assigns the existing v0 operations to their service owners.
 
 ## 1. Terms
 
@@ -8996,9 +8996,9 @@ support bodies, the generation, or account membership details.
 In combined deployments, the combined service fills the account-service role
 described in this section.
 
-**Visibility.** The account service sees the authenticated account, recipient, writer, APNs tokens, notification kind, the two activity flags, timing and ciphertext size. APNs and the gateway see the destination token, fixed kind and event, delivery timing and padded size. They receive no account, writer or thread identifiers, titles, counts, approval details or plaintext status (hard rule 1). Encryption and verification occur on enrolled devices.
+**Visibility.** `bosun-api` (the account/API service) sees the authenticated account, recipient, writer, APNs tokens, notification kind, the two activity flags, timing and ciphertext size. Push delivery runs in-process inside `bosun-api`, and APNs sees only the destination token, fixed kind and event, delivery timing and padded size. Neither `bosun-api` nor APNs receives plaintext titles, counts, approval details or status (hard rule 1). Encryption and verification occur on enrolled devices.
 
-**Registration.** A configured account service advertises `push:true` on a device socket's `welcome`. The active iOS client sends the closed frame `push_register {v:0,t,notification,activity,update}`, replacing its own registration. Each token is lowercase hex of 1–256 bytes. `notification` is the ordinary token or `null`. `activity` is `null` or `{token,key,issued,expires,sig}`, where `token` is the push-to-start token. `update` is the activity-specific token or `null`, and requires `activity`. Each token has exactly one account, device and role across the account service. An existing owner must release a token before another registration can claim it.
+**Registration.** When APNs is configured, `bosun-api` advertises `push:true` on a client device socket's `welcome` (machine sockets receive `push:true` whenever any push provider is configured). The active iOS client sends the closed frame `push_register {v:0,t,notification,activity,update}`, replacing its own registration. Each token is lowercase hex of 1–256 bytes. `notification` is the ordinary token or `null`. `activity` is `null` or `{token,key,issued,expires,sig}`, where `token` is the push-to-start token. `update` is the activity-specific token or `null`, and requires `activity`. Each token has exactly one account, device and role across `bosun-api`. An existing owner must release a token before another registration can claim it.
 
 - The dedicated X25519 private key never leaves the device. The app and widget use a stable Keychain access group, with an after-first-unlock, ThisDeviceOnly, non-synchronizable item that is excluded from backup. Restore generates a new key. The app supplies the widget the public machine keys from its locally verified §11.2 device list, removing the keys of revoked machines. The private device signing and enrollment keys stay outside the widget group.
 - `key` is the 32-byte activity public key as canonical unpadded base64url. The client device signs `JCS(["bosun.activity.key.v0",account,device,key,issued,expires])`. Require an active client, a valid signature and X25519 key, `issued <= now + 30000`, `expires > now` and `0 < expires - issued <= 86400000`, all times in Unix milliseconds.
@@ -9026,18 +9026,19 @@ Alert titles are `Bosun`. Fixed banners have the default sound. Activity start h
 - Context is `JCS(["bosun.activity.row.v0",account,to,key])`. Derive 32 bytes using X25519 with a fresh ephemeral key, then HKDF-SHA256 with empty salt and the context as info. Seal under ChaCha20-Poly1305 with a fresh 12-byte nonce and the context as AAD. Let `bytes` be the concatenation of the 32-byte ephemeral public key, the nonce, ciphertext and 16-byte tag. The writer signs `uint32be(context byte length) || context || bytes` with Ed25519. Append the 64-byte signature. `sealed` is canonical unpadded base64url of the result, at most 1,050 decoded bytes (1,400 encoded characters). The account service MUST verify the signature with the authenticated writer's public key. The widget opens the sealed row, uses the enclosed writer to resolve a locally verified public key, verifies the same signature and validates the context, expiry and monotonic state before rendering. Missing keys or invalid or expired data render only a generic Bosun status.
 - APNs receives no writer IDs in the clear. Its `content-state` is `{sealed}`. The encoded string contains a binary bundle: one flags byte (bit 0 means partial, all other bits zero), one row-count byte, then each raw signed row preceded by its uint16 big-endian byte length. Pad with zero bytes to 768, 1,536 or 2,688 bytes, then encode with unpadded base64url. Include at most eight whole rows, alerting first, then newest, breaking ties by writer ID. Set the partial flag whenever a live writer row is omitted. An end uses zero rows. The largest bucket is 3,584 encoded bytes and the full APNs payload must be at most 4,096 bytes. Start and update set a stale date four minutes after dispatch; clients still enforce each row's expiry.
 
-**Gateway.** `POST /v1/push` accepts exactly `{token,kind}` for wake and banners, or `{token,kind:"activity",event,sealed}` for `start`, `update` and `end`. A start uses attributes type `BosunActivityAttributes`, empty attributes and the fixed alert. The gateway validates the closed request shape and padded size, treats the bundle as opaque and rate limits by authenticated account-service identity and at 10 deliveries per token per rolling minute across those identities. Each account service MUST load its bearer from a private mounted file. The gateway checks credentials in constant time and permits overlap of current and replacement credentials during rotation, sharing one budget for both. Credentials never appear in argv, URLs, logs or the repo. Return `204` for APNs acceptance, `410` for permanently invalid tokens, `429` for rate limiting and `503` for temporary delivery failures. Retry transient failures only within a bounded window. Never log tokens, credentials, payloads or APNs response bodies. Approvals remain signed client commands and require opening the app for review.
+**In-process delivery.** Push delivery runs directly inside `bosun-api` with no standalone push gateway process, inter-service credential, or `POST /v1/push` HTTP route. The internal delivery service accepts only typed `{token,kind}` for wake and fixed banners, or `{token,kind:"activity",event,sealed}` for `start`, `update` and `end`. A start uses attributes type `BosunActivityAttributes`, empty attributes and the fixed alert. It validates the closed shape and padded size, treats the bundle as opaque and enforces both a process-wide burst/refill limit (60 burst, 1/s refill) and a rolling limit of 10 deliveries per destination token per minute (keyed by SHA-256 digest). Provider signing keys are loaded from private mounted files (`0400`/`0600`) and never appear in argv, URLs, logs or the repo. APNs `200` is treated as accepted, `410` or `400` (`BadDeviceToken`/`DeviceTokenNotForTopic`) clears the matching token, throttling defers within a bounded retry window, and transient errors retry within the same bounded window. Never log tokens, credentials, payloads or provider response bodies. Approvals remain signed client commands and require opening the app for review.
 
 ### 11.12 Account service and live relay (#561)
 
 Section 11.13 extends this transport with configurable capacity, explicit
 overload handling, and an optional private-network path.
 
-Bosun deploys two services. `bosun-account` owns sign-in, membership and the
-durable encrypted sync state used by existing clients. It runs PostgreSQL via
-Drizzle. `bosun-relay` verifies short-lived account-issued credentials and
-forwards sealed messages to online peers. It has no SQL, durable state, account
-or push credentials, or connection to the account service or object store.
+Bosun deploys two backend services. `bosun-api` owns sign-in, membership,
+optional in-process push delivery and the durable encrypted sync state used by
+existing clients. It runs PostgreSQL via Drizzle. `bosun-relay` verifies
+short-lived account-issued credentials and forwards sealed messages to online
+peers. It has no SQL, durable state, account or push credentials, or connection
+to `bosun-api` or object store.
 T3 Connect similarly keeps ordinary peer traffic out of its hosted identity and
 discovery service. See [T3 Connect’s transport design](https://github.com/pingdotgg/t3code/blob/ca1680bec6923c9488d8533570e5320b1ef1dba7/docs/internals/06_t3-connect.md).
 
@@ -9091,9 +9092,10 @@ development only and cannot get a live relay token. Account socket responsibilit
   authenticated device mode.
 - Commands and delivery via `cmd`, `ack`, `revoke` and `mailbox_end` (§9).
   Attachment control via `blob_put`, `blob_commit`, `blob_get`, `blob_touch`
-  (§§3.6, 7.1). Push via `push_register`, `push_register_fcm`, `push_targets`,
-  `push_notify`, `push_activity` (§§11.11, 11.14). The push gateway authorizes the account service to call
-  `POST /v1/push` using its own mounted credential.
+  (§§3.6, 7.1). Push via `push_register`, `push_register_fcm`, `push_register_web`,
+  `push_targets`, `push_notify`, `push_activity` (§§11.11, 11.14), delivered
+  directly in-process by `bosun-api`'s internal push service when provider
+  credentials are mounted.
 - Live relay credentials via `relay_token_request`, as specified below.
 - Public token verification keys for direct-capable daemons via
   `relay_keys_request` (§11.13).
@@ -9759,39 +9761,40 @@ one of `notices:true` or a valid activity proof. A clear uses
   It MUST prioritize terminal rows, then alerting rows, then newest rows and finally
   writer ID, and MUST apply the same padding and partial flag as §11.11. A terminal row
   contains zero counts and no display rows.
-- FCM requests to the authenticated `POST /v1/push` gateway have exactly
-  `{provider:"fcm",token,kind}` for the six generic kinds or
+- In-process FCM delivery inside `bosun-api` accepts only closed
+  `{provider:"fcm",token,kind}` for the generic kinds or
   `{provider:"fcm",token,kind:"activity",sealed}` for a padded snapshot.
-  The gateway sends FCM HTTP v1 data-only messages. The entire `data` object is
+  It sends FCM HTTP v1 data-only messages whose entire `data` object is
   `{v:"0",kind}`, with the `sealed` string additionally required for activity.
-  The gateway MUST use a 60-second TTL for `approval` and `task`, and a zero
-  TTL for other kinds. The activity collapse key MUST be `bosun-activity`.
-  Silent wakes and activity snapshots MUST use normal priority. Fixed notices
-  MUST use high priority and the client MUST post those notices immediately
-  where OS permission allows. The client MUST reject unknown data fields and
-  any provider notification body. Fixed notices MUST build all visible strings
-  locally from the §11.11 title and text. Alerts about activity rows MUST use
-  generic text. The serialized data MUST fit in 4,096 bytes. Gateway
-  authentication and rate limits from §11.11 apply, with provider-scoped tokens.
-- The gateway MUST return `204` on FCM acceptance and `410` for typed FCM
-  `UNREGISTERED`, `SENDER_ID_MISMATCH`, or `INVALID_ARGUMENT` accompanied by
-  a token-only field violation. `QUOTA_EXCEEDED` or HTTP 429 MUST return `429`.
-  Other provider failures, including `UNAVAILABLE`, `INTERNAL`, HTTP 5xx and
-  authentication or authorization failures, MUST return `503`. For HTTP 401 or
-  403 that indicates provider credentials or permissions, signal the operator
-  with a fixed diagnostic. FCM retries MUST use exponential full jitter, honor
-  `Retry-After`, and stay within the existing bounded retry window.
+  It MUST use a 60-second TTL for `approval`, `task`, `device_join`, and
+  `account_recovery`, and a zero TTL for other kinds. The activity collapse key
+  MUST be `bosun-activity`. Silent wakes and activity snapshots MUST use normal
+  priority. Fixed notices MUST use high priority and the client MUST post those
+  notices immediately where OS permission allows. The client MUST reject unknown
+  data fields and any provider notification body. Fixed notices MUST build all
+  visible strings locally from the §11.11 title and text. Alerts about activity
+  rows MUST use generic text. The serialized data MUST fit in 4,096 bytes. The
+  §11.11 in-process rate limits apply, with provider-scoped tokens.
+- Typed FCM `UNREGISTERED`, `SENDER_ID_MISMATCH`, or `INVALID_ARGUMENT`
+  accompanied by a token-only field violation MUST be classified as permanently
+  invalid so the matching registration is cleared. `QUOTA_EXCEEDED` or HTTP 429
+  MUST propagate `Retry-After` backoff. Other provider failures, including
+  `UNAVAILABLE`, `INTERNAL`, HTTP 5xx and authentication or authorization
+  failures, MUST be treated as transient delivery failures. For HTTP 401 or 403
+  indicating provider credentials or permissions, emit a fixed non-secret
+  diagnostic. FCM retries MUST use exponential full jitter, honor `Retry-After`,
+  and stay within the existing bounded retry window.
 - Production FCM calls MUST use TLS and an OAuth access token scoped to
-  `https://www.googleapis.com/auth/firebase.messaging`, valid for at most one hour,
-  refreshed before expiry and retained only in memory. The private mounted
-  service-account credential MUST exist only in the push gateway deployment.
+  `https://www.googleapis.com/auth/firebase.messaging`, valid for at most one
+  hour, refreshed before expiry and retained only in memory. The private mounted
+  service-account credential MUST exist only in the `bosun-api` deployment.
   Credentials, tokens, payloads and provider response bodies MUST NOT be logged.
-- FCM and the gateway learn the registration token, fixed kind, timing and
-  padded size. The account service sees the authenticated account, recipient,
-  writer, FCM token, registered capabilities, kind, existing routing flags, timing,
-  and ciphertext size. No provider payload carries a thread, account, writer,
-  count, title, plaintext progress or approval detail. The live relay does not
-  participate. Product telemetry and delivery metrics export MUST be disabled.
+- FCM learns only the registration token, fixed kind, timing and padded size.
+  `bosun-api` sees the authenticated account, recipient, writer, FCM token,
+  registered capabilities, kind, existing routing flags, timing, and ciphertext
+  size. No provider payload carries a thread, account, writer, count, title,
+  plaintext progress or approval detail. `bosun-relay` does not participate.
+  Product telemetry and delivery metrics export MUST be disabled.
 - The activity private key and replay fences MUST use credential-encrypted
   device-local storage excluded from backup. The activity key MUST be protected
   by Android Keystore without per-use authentication and separate from signing

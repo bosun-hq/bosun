@@ -7,8 +7,8 @@ import { ProtocolError } from "@bosun/protocol";
 import { DeviceRemoval, type DeviceRemovalOptions } from "../../apps/client/src/enrollment/device-removal";
 
 import { provisioningRelay } from "../../apps/client/src/enrollment/provisioning-relay";
-import { testAccountAuth } from "../../apps/account/src/access-fixture";
-import { startRelay } from "../../apps/account/src/server";
+import { testAccountAuth } from "../../apps/api/src/access-fixture";
+import { startRelay } from "../../apps/api/src/server";
 
 function fixture() {
   const { keys } = createAccount();

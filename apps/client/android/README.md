@@ -39,8 +39,8 @@ Set `BOSUN_ANDROID_FIREBASE_CONFIG` to a JSON object with `applicationId`
 (the Firebase Android app ID, `mobilesdk_app_id`), `apiKey`, `projectId`, and
 `gcmSenderId` (the Firebase project number). The local build reads this
 configuration from the environment and embeds the client identifiers in the
-bundle. Keep the Firebase service-account key in the push gateway's private
-mounted secret.
+bundle. Keep the Firebase service-account key in `bosun-api`'s private
+mounted secret (`BOSUN_PUSH_FCM_CREDENTIALS_FILE`).
 
 The app explicitly requests a registration token once notifications are enabled
 and allowed by Android and the account service advertises FCM. Builds without
@@ -49,9 +49,10 @@ Analytics, delivery metrics export, and automatic token registration are disable
 The Gradle build also disables heartbeat collection and export in the pinned
 Firebase Common class. Firebase still handles the installation and registration
 requests needed to issue the provider token.
-After provisioning the gateway, set `BOSUN_ACCOUNT_PUSH_FCM=1` on the account
-service. Test foreground, background, locked and post-restart delivery with the
-app enrolled as a signed client.
+After mounting `BOSUN_PUSH_FCM_CREDENTIALS_FILE` on `bosun-api` (see
+[API service operations](../../api/README.md#push-notifications-in-process)),
+`bosun-api` automatically advertises FCM capability. Test foreground, background,
+locked and post-restart delivery with the app enrolled as a signed client.
 
 ## Google Play internal testing
 

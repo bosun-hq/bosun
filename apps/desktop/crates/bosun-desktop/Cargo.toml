@@ -1,0 +1,52 @@
+[package]
+name = "bosun-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Native GPUI desktop client for Bosun (macOS & Linux)"
+
+[lib]
+name = "bosun_desktop"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bosun-desktop"
+path = "src/main.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+gui = [
+    "dep:gpui",
+    "dep:gpui-component",
+    "dep:gpui-kit-assets",
+    "dep:gpui_platform",
+]
+
+[dependencies]
+bosun-client-core.workspace = true
+bosun-crypto.workspace = true
+bosun-protocol.workspace = true
+
+async-channel.workspace = true
+chrono.workspace = true
+gpui = { workspace = true, optional = true }
+gpui-component = { workspace = true, optional = true }
+gpui-kit-assets = { workspace = true, optional = true }
+gpui_platform = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", features = ["NSGeometry", "NSString", "NSURL", "NSURLRequest"] }
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio-tungstenite.workspace = true

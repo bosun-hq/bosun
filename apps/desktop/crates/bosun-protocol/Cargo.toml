@@ -1,0 +1,17 @@
+[package]
+name = "bosun-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Wire-compatible Bosun v0 protocol types, identity verification, grants, keyring, and envelopes"
+
+[dependencies]
+bosun-crypto.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true

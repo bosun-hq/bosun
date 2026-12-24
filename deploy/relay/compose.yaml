@@ -7,7 +7,7 @@ services:
     security_opt: [no-new-privileges:true]
     ports: ["127.0.0.1:3000:3000"]
     environment:
-      BOSUN_ACCOUNT_ORIGIN: ${BOSUN_ACCOUNT_ORIGIN:?Set BOSUN_ACCOUNT_ORIGIN}
+      BOSUN_API_ORIGIN: ${BOSUN_API_ORIGIN:-${BOSUN_ACCOUNT_ORIGIN:?Set BOSUN_API_ORIGIN (or legacy BOSUN_ACCOUNT_ORIGIN)}}
       BOSUN_LIVE_RELAY_ORIGIN: ${BOSUN_LIVE_RELAY_ORIGIN:?Set BOSUN_LIVE_RELAY_ORIGIN}
       BOSUN_RELAY_PUBLIC_KEYS_FILE: /etc/bosun/relay-public-keys.json
     volumes:

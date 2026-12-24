@@ -18,8 +18,9 @@ use tracing::{debug, info, warn};
 use crate::approvals::{
     build_answer_reply, build_approve_reply, build_mcp_reply, build_permission_reply,
     is_mcp_client_op, is_permission_client_op, parse_answer_command, parse_approve_command,
-    PermissionCommandResponse, PermissionResult, NATIVE_RULE_REVOKE_OP,
+    ApprovalChoice, PermissionCommandResponse, PermissionResult, NATIVE_RULE_REVOKE_OP,
 };
+use crate::automation_dispatch::{handle_automation_command, is_automation_op};
 use crate::config::{save_config, user_home, TaskPolicyPeer, UsageConsentConfig};
 use crate::crypto::{
     b64u, base32_encode, build_command, command_digest, from_b64u, genesis_hash, is_device_id,
@@ -131,7 +132,7 @@ pub(crate) async fn dispatch_command(
         "queue_edit" => {
             handle_queue_edit(session, shared, queue_engine, sender, cmd_id, body).await
         }
-        "approve" => handle_approve(session, shared, sender, cmd_id, body),
+        "approve" => handle_approve(session, shared, sender, cmd_id, body).await,
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
@@ -253,6 +254,11 @@ pub(crate) async fn dispatch_command(
         "task_reassign" => handle_task_reassign(session, shared, sender, cmd_id, body),
         "task_abandon" => handle_task_abandon(session, shared, sender, cmd_id, body).await,
         "task_ack" => handle_task_ack(session, shared, sender, cmd_id, body),
+
+        // --- Automation, Plan Lifecycle, Delivery Watch & Browser Share Ops ---
+        op if is_automation_op(op) => {
+            handle_automation_command(session, shared, sender, cmd_id, op, body).await
+        }
 
         _ => {
             session.send_rejected(shared, sender, cmd_id, "unsupported_op");
@@ -1056,7 +1062,7 @@ async fn handle_queue_edit(
     }
 }
 
-fn handle_approve(
+async fn handle_approve(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -1080,6 +1086,21 @@ fn handle_approve(
         Ok(res) => {
             if res.rule_id.is_some() {
                 shared.discovery_notify.notify_one();
+            }
+            if res.decision == ApprovalChoice::ApproveOnce {
+                if let Some(eff_mode) = res.effective_mode {
+                    let applied = shared.permissions.set_thread_mode(&parsed.thread, eff_mode);
+                    {
+                        let mut threads = shared.threads.lock().unwrap();
+                        if let Some(st) = threads.get_mut(&parsed.thread) {
+                            st.mode = applied;
+                        }
+                    }
+                    if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
+                        adapter.update_mode(applied);
+                    }
+                    emit_thread_header_update(shared, &parsed.thread);
+                }
             }
             let reply = build_approve_reply(cmd_id, now_ms, Ok(()), ckpt.as_ref());
             session.send_command_result_value(shared, sender, cmd_id, &reply);
@@ -1781,10 +1802,13 @@ async fn handle_thread_delete(
         return send_del_rejected(session, "unknown_thread");
     }
 
-    // Stop runtime adapter, cancel interactions, clear pending queue, expire session rules.
+    // Stop runtime adapter, cancel interactions, clear pending queue, cancel active wakes, expire session rules.
     let _ = shared
         .interactions
         .cancel_thread(&parsed.thread, "thread_deleted");
+    let _ = shared
+        .wake_store
+        .cancel_jobs_for_thread(&parsed.thread, now_ms);
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
         let _ = adapter.shutdown().await;
     }
@@ -3055,6 +3079,10 @@ async fn handle_machine_task_policy_set(
     }
 
     let mut new_auto_accept: Option<bool> = None;
+    let mut new_cap: Option<PermissionMode> = None;
+    let mut new_default_decision: Option<String> = None;
+    let mut new_projects: Option<Option<Vec<String>>> = None;
+    let mut new_peer_policy: Option<(String, String)> = None;
     {
         let mut cfg = shared.config.lock().unwrap();
         if let Some(expected_rev) = body.get("ifRevision").and_then(Value::as_u64) {
@@ -3072,6 +3100,7 @@ async fn handle_machine_task_policy_set(
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
             cfg.task_approval_cap = Some(cap_mode);
+            new_cap = Some(cap_mode);
             applied_any = true;
         }
         if let Some(def_val) = patch.get("default") {
@@ -3089,11 +3118,13 @@ async fn handle_machine_task_policy_set(
                 cfg.trusted_auto_accept = auto;
                 cfg.task_policy_default_decision = Some(dec.to_owned());
                 new_auto_accept = Some(auto);
+                new_default_decision = Some(dec.to_owned());
                 applied_any = true;
             }
             if let Some(proj_val) = def_obj.get("projects") {
                 if proj_val.as_str() == Some("all") {
                     cfg.task_policy_projects = None;
+                    new_projects = Some(None);
                     applied_any = true;
                 } else if let Some(arr) = proj_val.as_array() {
                     let mut ids = Vec::with_capacity(arr.len());
@@ -3105,7 +3136,8 @@ async fn handle_machine_task_policy_set(
                             ids.push(pid.to_owned());
                         }
                     }
-                    cfg.task_policy_projects = Some(ids);
+                    cfg.task_policy_projects = Some(ids.clone());
+                    new_projects = Some(Some(ids));
                     applied_any = true;
                 } else {
                     return session.send_rejected(shared, sender, cmd_id, "invalid");
@@ -3140,6 +3172,7 @@ async fn handle_machine_task_policy_set(
             }
             cfg.task_policy_peers
                 .sort_by(|a, b| a.source.cmp(&b.source));
+            new_peer_policy = Some((source.to_owned(), dec.to_owned()));
             applied_any = true;
         }
 
@@ -3153,9 +3186,21 @@ async fn handle_machine_task_policy_set(
         }
     }
 
-    if let Some(auto) = new_auto_accept {
-        if let Some(orch) = shared.current_orchestrator() {
+    if let Some(orch) = shared.current_orchestrator() {
+        if let Some(auto) = new_auto_accept {
             orch.set_trusted_auto_accept(auto);
+        }
+        if let Some(cap_mode) = new_cap {
+            orch.set_task_approval_cap(cap_mode);
+        }
+        if let Some(def_dec) = new_default_decision {
+            orch.set_default_decision(Some(def_dec));
+        }
+        if let Some(projs) = new_projects {
+            orch.set_allowed_projects(projs);
+        }
+        if let Some((source, dec)) = new_peer_policy {
+            orch.set_peer_decision(source, dec);
         }
     }
 
@@ -3371,7 +3416,9 @@ fn launch_admitted_incoming_task(
         effort: entry.effort.clone(),
         prompt: entry.text.clone(),
         peers: Vec::new(),
+        depends_on: Vec::new(),
         created_at: now_ms,
+        not_after_ms: None,
     };
     let record = orch
         .register_authorized_spawn(spawn_req)
@@ -3947,7 +3994,7 @@ fn handle_task_spawn(
         .get("mode")
         .and_then(Value::as_str)
         .and_then(|s| parse_permission_mode_strict(s).ok())
-        .unwrap_or(PermissionMode::Auto);
+        .unwrap_or(PermissionMode::AutoEdit);
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -3975,6 +4022,17 @@ fn handle_task_spawn(
                 .collect()
         })
         .unwrap_or_default();
+    let depends_on: Vec<String> = body
+        .get("dependsOn")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let not_after_ms = body.get("notAfter").and_then(Value::as_i64);
 
     let source_machine = if sender.role == DeviceRole::Machine {
         sender.device.clone()
@@ -3997,7 +4055,9 @@ fn handle_task_spawn(
         effort: effort.clone(),
         prompt: prompt.to_owned(),
         peers,
+        depends_on,
         created_at: Utc::now().timestamp_millis(),
+        not_after_ms,
     };
 
     if let crate::orchestration::SpawnPolicyDecision::Reject { reason } = orch.evaluate_spawn(&req)
@@ -4007,6 +4067,7 @@ fn handle_task_spawn(
 
     let disabled = shared.config.lock().unwrap().disabled_runtimes.clone();
     let current = orch.get_task(&task_id);
+    let already_exists = current.is_some();
     let admission = {
         // Child headers are restored from signed grants even when the in-memory
         // orchestrator was recreated, or has already advanced to another attempt.
@@ -4026,7 +4087,7 @@ fn handle_task_spawn(
         return session.send_rejected(shared, sender, cmd_id, reason);
     }
 
-    if target_machine == shared.identity.device {
+    if target_machine == shared.identity.device && !already_exists {
         if let Err(reason) = provision_child_thread_for_subtask(
             shared,
             &ChildThreadProvisionInput {
@@ -4394,19 +4455,21 @@ async fn handle_policy_set(
         _ => return session.send_rejected(shared, sender, cmd_id, "invalid"),
     }
 
-    let (new_revision, new_auto_accept) = {
+    let (new_revision, new_auto_accept, new_projects) = {
         let mut cfg = shared.config.lock().unwrap();
         if if_revision != cfg.task_policy_revision {
             return session.send_rejected(shared, sender, cmd_id, "stale_revision");
         }
         let mut auto_opt = None;
+        let mut projects_updated = None;
         if source == "default" {
             let auto = decision == "accept";
             cfg.trusted_auto_accept = auto;
             cfg.task_policy_default_decision = Some(decision.to_owned());
             cfg.task_approval_cap = Some(max_mode);
-            cfg.task_policy_projects = projects_opt;
+            cfg.task_policy_projects = projects_opt.clone();
             auto_opt = Some(auto);
+            projects_updated = Some(projects_opt);
         } else {
             if let Some(peer) = cfg.task_policy_peers.iter_mut().find(|p| p.source == source) {
                 peer.decision = decision.to_owned();
@@ -4423,12 +4486,19 @@ async fn handle_policy_set(
         if save_config(&shared.paths, &cfg).is_err() {
             return session.send_rejected(shared, sender, cmd_id, "unavailable");
         }
-        (cfg.task_policy_revision, auto_opt)
+        (cfg.task_policy_revision, auto_opt, projects_updated)
     };
 
-    if let Some(auto) = new_auto_accept {
-        if let Some(orch) = shared.current_orchestrator() {
+    if let Some(orch) = shared.current_orchestrator() {
+        if let Some(auto) = new_auto_accept {
             orch.set_trusted_auto_accept(auto);
+            orch.set_task_approval_cap(max_mode);
+            orch.set_default_decision(Some(decision.to_owned()));
+            if let Some(projs) = new_projects {
+                orch.set_allowed_projects(projs);
+            }
+        } else {
+            orch.set_peer_decision(source, decision);
         }
     }
     let _ = session.publish_discovery(shared, false).await;
@@ -5252,7 +5322,9 @@ mod client_spawn_tests {
             effort: None,
             prompt: "probe".into(),
             peers: vec![],
+            depends_on: vec![],
             created_at: 1,
+            not_after_ms: None,
         }
     }
 

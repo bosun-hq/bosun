@@ -16,16 +16,15 @@ Bosun 是一款连接自己机器上编码 Agent 的原生客户端。在 Mac �
 | --- | --- |
 | [原生客户端](apps/client/README.md) | 在桌面和移动设备上聊天、审批、查看文件与历史 |
 | [`bosund`](apps/bosund) 和 `bosun` CLI | 运行本机 Agent、管理项目和配对机器 |
-| [账号服务](apps/account/README.md) | 处理登录和设备注册，保存加密的历史记录和附件 |
-| [实时中继](deploy/relay/README.md) | 通过 WebSocket 在已注册设备之间转发密文 |
-| [推送网关](apps/push/README.md) | 向移动设备发送通知 |
+| [API 服务（`bosun-api`）](apps/api/README.md) | 处理登录与设备注册、保存加密的历史记录与附件，并可选内置推送通知 |
+| [实时中继（`bosun-relay`）](deploy/relay/README.md) | 通过 WebSocket 在已注册设备之间转发密文 |
 
 ## 功能
 
 - **跨机器工作。** 在已配对的机器上选择项目和 Agent。在任意已注册客户端继续对话，Agent 仍在选定的机器上运行。
 - **在自己的设备上审批。** 审批由客户端设备签名。委派任务同时受调用方权限和目标机器设置限制。
 - **加密同步对话和文件。** 消息、工具输出、附件和审批内容端到端加密。服务处理路由和账号元数据。[威胁模型](docs/threat-model.md)说明服务和设备各自能看到的信息。
-- **自托管。** 可以自行部署[账号服务](apps/account/README.md)和[实时中继](deploy/relay/README.md)。需要移动端通知时，参阅[推送网关指南](apps/push/README.md)。
+- **自托管。** 只需部署两个后端服务：[API 服务（`bosun-api`）](apps/api/README.md)（包含可选的进程内 APNs、FCM 与 Web Push 推送）和[实时中继（`bosun-relay`）](deploy/relay/README.md)。
 
 ## 安装
 
@@ -53,7 +52,7 @@ bun run typecheck
 
 iOS job 会把签名的 IPA 上传到 TestFlight。Google Play 内测由单独的手动工作流上传 tag 构建生成的 AAB。打 tag 前需要在发布环境配置 `BOSUN_PRODUCTION_RELAY_URL`。具体配置和产物见[发布指南](docs/packaging.md#tag-release-candidates)。
 
-[服务端镜像工作流](.github/workflows/relay-image.yml)发布 Linux amd64 和 arm64 镜像 `ghcr.io/bosun-hq/bosun-relay` 与 `ghcr.io/bosun-hq/bosun-account`。在 `bosun-hq/bosun` 推送 `relay-vMAJOR.MINOR.PATCH` tag，或从该仓库的 `main` 手动运行工作流。首次发布涉及包可见性设置，见 [GHCR 发布说明](deploy/relay/README.md#publish-the-images)。
+[服务端镜像工作流](.github/workflows/relay-image.yml)发布 Linux amd64 和 arm64 镜像 `ghcr.io/bosun-hq/bosun-relay` 与 `ghcr.io/bosun-hq/bosun-api`。在 `bosun-hq/bosun` 推送 `relay-vMAJOR.MINOR.PATCH` tag，或从该仓库的 `main` 手动运行工作流。首次发布涉及包可见性设置，见 [GHCR 发布说明](deploy/relay/README.md#publish-the-images)。
 
 ## 文档
 
@@ -61,7 +60,7 @@ iOS job 会把签名的 IPA 上传到 TestFlight。Google Play 内测由单独�
 | --- | --- |
 | [打包与安装](docs/packaging.md) | 构建、签名、安装和升级 Bosun |
 | [原生客户端](apps/client/README.md)和 [Linux 指南](docs/linux-client.md) | 客户端开发、原生测试和 Linux 配对 |
-| [账号服务](apps/account/README.md)和[中继服务](deploy/relay/README.md) | 自托管服务的部署与运维 |
+| [API 服务（`bosun-api`）](apps/api/README.md)和[中继服务（`bosun-relay`）](deploy/relay/README.md) | 自托管服务的部署与运维 |
 | [协议](docs/protocol.md)和[威胁模型](docs/threat-model.md) | 加密、设备信任和服务可见的数据 |
 | [贡献指南](CONTRIBUTING.md) | 报告问题和提交改动 |
 

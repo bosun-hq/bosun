@@ -10,6 +10,7 @@ Purpose: the pre-ship pass for any new or changed screen. Every item is checked 
 - [ ] Primary is near-black in light and near-white in dark; accent is not used for product actions.
 - [ ] Status colors appear only for status; each element uses one family (`-bg`, `-border`, `-fg` together).
 - [ ] Spacing, radius and sizes come from the scales (4px steps; 8/12/16/20–24/pill radii).
+- [ ] All horizontal in-content tabs and segmented switchers reuse the unified animated capsule `SegmentedControl` (`border-radius: 999px` rail & gliding `surface-strong` indicator, `205ms` transition, instant initial paint/resize/count re-sync, stable `ResizeObserver`, `prefers-reduced-motion` instant snap, `44px` touch hit targets on `36px` touch rail); no boxy or bespoke tab variants.
 - [ ] Typography uses the defined styles; families match roles (Onest, Lato, Geist Mono); headings 500.
 - [ ] Icons are Lucide at 1.8 stroke, sized per context, inheriting `currentColor`.
 - [ ] Missing tokens were added at the token layer, not invented in a component.

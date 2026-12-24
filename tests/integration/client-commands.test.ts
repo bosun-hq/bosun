@@ -14,7 +14,7 @@ import { timelineItem } from "../../apps/client/src/data/record-view.ts";
 import type { DataSource } from "../../apps/client/src/data/source.ts";
 import type { DataEvent, ThreadSnapshot } from "../../apps/client/src/data/types.ts";
 
-import { parseCommand, validText } from "../../apps/account/src/wire.ts";
+import { parseCommand, validText } from "../../apps/api/src/wire.ts";
 import { account, ACCOUNT_KEY, ACTIVE, fixtureEntries, mac, mini, phone, vm } from "../../packages/identity/src/fixture.ts";
 
 const THREAD = "thr_client";

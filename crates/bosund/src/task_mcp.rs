@@ -49,15 +49,17 @@ use crate::thread_ops::{
 pub const TASK_MCP_NAME: &str = "bosun";
 pub const TASK_TOOL_TIMEOUT_SEC: u64 = 180;
 const TASK_APPROVAL_TIMEOUT: Duration = Duration::from_secs(TASK_TOOL_TIMEOUT_SEC - 5);
+pub const MAX_NESTED_SUBTASK_DEPTH: u8 = 3;
 const MAX_HTTP_HEADER_BYTES: usize = 32 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SPAWN_TEXT_BYTES: usize = 64 * 1024;
 const MAX_BATCH_TASKS: usize = 16;
+const MAX_TURN_IDEMPOTENCY_ENTRIES: usize = 256;
 
 pub const ORCHESTRATION_GUIDANCE: &str = "Bosun orchestration v1\n\
 Follow system instructions and the user's explicit directions before this guidance.\n\
 Child completion wakes you. Yield and do not poll.\n\
-A child must not spawn another task.\n\
+Respect depth and permission bounds when delegating subtasks.\n\
 Keep secrets out of task text and schemas.\n\
 A failed check is a result. Report it with the outcome.\n\
 If you are the parent, fix small findings yourself.\n";
@@ -79,13 +81,22 @@ pub fn is_bosun_task_tool(name: &str) -> bool {
     BOSUN_TASK_TOOLS.contains(&name)
 }
 
+pub fn is_bosun_readonly_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_targets" | "task_status" | "read_ref" | "read_peer_inbox"
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveTurnBinding {
     pub thread_id: String,
     pub run_id: String,
     pub mode: PermissionMode,
     pub runtime_gen: String,
+    pub project_id: Option<String>,
     pub is_child: bool,
+    pub depth: u8,
     pub task_id: Option<String>,
     pub attempt_id: Option<String>,
 }
@@ -103,6 +114,8 @@ struct ThreadMcpSlot {
     catalog_id: String,
     is_child: bool,
     active_turn: Option<ActiveMcpTurn>,
+    /// Per-turn idempotency cache keyed by JSON-RPC request ID -> `(args_digest, response)`.
+    idempotency: HashMap<String, (String, Value)>,
 }
 
 /// Embedded loopback HTTP MCP server shared across all threads in a running daemon.
@@ -199,6 +212,7 @@ impl TaskMcpServer {
                 catalog_id: b64u(&random_bytes::<16>()),
                 is_child,
                 active_turn: None,
+                idempotency: HashMap::new(),
             });
         slot.is_child = is_child;
         TaskMcpEndpointConfig {
@@ -221,6 +235,13 @@ impl TaskMcpServer {
         {
             let mut guard = self.slots_by_thread.lock().unwrap();
             if let Some(slot) = guard.get_mut(&thread_id) {
+                let run_changed = slot
+                    .active_turn
+                    .as_ref()
+                    .is_none_or(|prev| prev.binding.run_id != run_id);
+                if run_changed {
+                    slot.idempotency.clear();
+                }
                 slot.is_child = binding.is_child;
                 let next = ActiveMcpTurn { binding, ended: watch::Sender::new(None) };
                 if let Some(old) = slot.active_turn.replace(next) {
@@ -278,6 +299,31 @@ impl TaskMcpServer {
             }
         }
         None
+    }
+
+    fn lookup_idempotency(&self, thread_id: &str, run_id: &str, req_key: &str, digest: &str) -> Option<Result<Value, &'static str>> {
+        let guard = self.slots_by_thread.lock().unwrap();
+        let slot = guard.get(thread_id)?;
+        if slot.active_turn.as_ref().map(|t| t.binding.run_id.as_str()) != Some(run_id) {
+            return None;
+        }
+        let (saved_digest, saved_val) = slot.idempotency.get(req_key)?;
+        if same_bind(saved_digest, digest) {
+            Some(Ok(saved_val.clone()))
+        } else {
+            Some(Err("duplicate request id with different arguments"))
+        }
+    }
+
+    fn store_idempotency(&self, thread_id: &str, run_id: &str, req_key: String, digest: String, reply: Value) {
+        let mut guard = self.slots_by_thread.lock().unwrap();
+        if let Some(slot) = guard.get_mut(thread_id) {
+            if slot.active_turn.as_ref().map(|t| t.binding.run_id.as_str()) == Some(run_id)
+                && slot.idempotency.len() < MAX_TURN_IDEMPOTENCY_ENTRIES
+            {
+                slot.idempotency.insert(req_key, (digest, reply));
+            }
+        }
     }
 
     fn refresh_slot(&self, thread_id: &str) -> Option<ThreadMcpSlot> {
@@ -728,8 +774,9 @@ async fn handle_mcp_rpc(
                     "error": { "code": -32601, "message": format!("Unknown tool: {tool_name}") }
                 }));
             }
+            let req_key = id.to_string();
             let (result, pending_receipt) =
-                execute_bosun_tool(server, &slot.thread_id, tool_name, args).await;
+                execute_bosun_tool(server, &slot.thread_id, &req_key, tool_name, args).await;
             McpRpcOutcome {
                 response: json!({
                     "jsonrpc": "2.0",
@@ -932,6 +979,7 @@ fn build_tool_catalog() -> Value {
 async fn execute_bosun_tool(
     server: &Arc<TaskMcpServer>,
     thread_id: &str,
+    request_key: &str,
     tool_name: &str,
     args: Value,
 ) -> (Value, Option<(String, Vec<crate::engine::PendingTaskStatusReceipt>)>) {
@@ -947,7 +995,26 @@ async fn execute_bosun_tool(
         .permissions
         .effective_thread_mode(&caller.thread_id, caller.mode);
 
-    match tool_name {
+    // Per-turn idempotency for mutating orchestration tools (reconnect / transport retry safe).
+    let idempotency_digest = if !is_bosun_readonly_tool(tool_name) {
+        let canonical = canonicalize_value(&json!({ "tool": tool_name, "args": &args }))
+            .unwrap_or_default();
+        let digest = sha256_b64u(&canonical);
+        if let Some(hit) = server.lookup_idempotency(thread_id, &caller.run_id, request_key, &digest) {
+            return (
+                match hit {
+                    Ok(cached) => cached,
+                    Err(msg) => mcp_err("invalid", Some(msg)),
+                },
+                None,
+            );
+        }
+        Some(digest)
+    } else {
+        None
+    };
+
+    let (reply, pending_receipt) = match tool_name {
         "list_targets" => (handle_list_targets(&server.shared), None),
         "spawn_task" => {
             let batch = json!({ "tasks": [args] });
@@ -965,10 +1032,30 @@ async fn execute_bosun_tool(
         "send_to_peer" => (handle_send_to_peer(&server.shared, &caller, args), None),
         "read_peer_inbox" => (handle_read_peer_inbox(&server.shared, &caller), None),
         "cancel_task" => (handle_cancel_task(&server.shared, &caller, args).await, None),
-        "retry_task" => (handle_retry_task(&server.shared, &caller, args).await, None),
+        "retry_task" => (
+            handle_retry_task(server, &caller, turn.ended.subscribe(), args).await,
+            None,
+        ),
         "read_ref" => (handle_read_ref(&server.shared, &caller, args), None),
         _ => (mcp_err("unknown_tool", None), None),
+    };
+
+    if let Some(digest) = idempotency_digest {
+        // Cache ONLY successful (non-error) mutating responses so replayed transport retries
+        // never duplicate spawns, while rejected calls (e.g. read_only before live mode upgrade)
+        // can be retried after policy changes.
+        if !reply.get("isError").and_then(Value::as_bool).unwrap_or(false) {
+            server.store_idempotency(
+                thread_id,
+                &caller.run_id,
+                request_key.to_owned(),
+                digest,
+                reply.clone(),
+            );
+        }
     }
+
+    (reply, pending_receipt)
 }
 
 pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
@@ -1273,6 +1360,11 @@ struct PreparedSpawnEntry {
     child_secret: [u8; 32],
     client_key: Option<String>,
     target: String,
+    is_local: bool,
+    has_peer_inventory: bool,
+    same_workspace: bool,
+    target_trusted_auto_accept: bool,
+    target_cap: PermissionMode,
     project_id: String,
     runtime: RuntimeId,
     profile: Option<String>,
@@ -1282,10 +1374,123 @@ struct PreparedSpawnEntry {
     text: String,
     workspace: Option<String>,
     base: Option<String>,
+    not_after_ms: Option<i64>,
     raw_peers: Vec<String>,
     raw_deps: Vec<String>,
     resolved_peers: Vec<String>,
     resolved_deps: Vec<String>,
+}
+
+/// Target descriptor evaluated by `evaluate_caller_spawn_gate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallerSpawnGateTarget {
+    pub machine_id: String,
+    pub project_id: String,
+    pub is_local: bool,
+    /// True ONLY when targeting the parent thread's own authorized workspace/project on this machine.
+    pub same_workspace: bool,
+    /// True ONLY when an explicit remote trust policy (`trusted_auto_accept: true`) authorizes the remote peer.
+    pub target_trusted_auto_accept: bool,
+    /// True when the operator explicitly configured an `"ask"` policy for this target/machine.
+    pub explicit_ask_policy: bool,
+}
+
+/// Pure, unit-testable caller-side authorization gate for `spawn_task` / `spawn_tasks` / `retry_task`.
+///
+/// Layer 1 invariants:
+/// - `ReadOnly` is always rejected (never spawned).
+/// - Nested child spawns require `allow_child_spawn == true` and `depth < MAX_NESTED_SUBTASK_DEPTH`.
+/// - `ApprovalRequired` (strict caller mode) ALWAYS requires explicit user confirmation.
+/// - Profile runtimes (`agy_native_default`) ALWAYS require signed profile consent.
+/// - Unrelated local projects (`is_local && !same_workspace`) are NEVER auto-granted just because they
+///   are registered — they require explicit consolidated scope confirmation.
+/// - Explicit `"ask"` policy on local or remote targets is NEVER silently bypassed.
+/// - New / untrusted remote machines (`!is_local && !target_trusted_auto_accept`) ALWAYS require confirmation.
+/// - Previously declined tasks (`previously_declined == true`) ALWAYS require fresh confirmation on retry.
+/// - `AutoEdit` / `Auto` / `FullAccess` callers spawning routine in-scope subtasks within authorized bounds
+///   on the same authorized workspace OR onto a verified, explicitly trusted same-account remote machine
+///   auto-dispatch with 0 repetitive approval popups (NEVER by mapping `AutoEdit` to `FullAccess`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CallerSpawnGateDecision {
+    AutoDispatch,
+    RequireConsolidatedApproval { reasons: Vec<String> },
+}
+
+pub fn evaluate_caller_spawn_gate(
+    caller_mode: PermissionMode,
+    batch_profile: Option<&str>,
+    previously_declined: bool,
+    targets: &[CallerSpawnGateTarget],
+) -> CallerSpawnGateDecision {
+    let mut reasons: Vec<String> = Vec::new();
+    let mut push_unique = |r: String| {
+        if !reasons.contains(&r) {
+            reasons.push(r);
+        }
+    };
+
+    if caller_mode == PermissionMode::ApprovalRequired {
+        push_unique("strict_caller_mode".to_owned());
+    }
+    if let Some(prof) = batch_profile {
+        push_unique(format!("profile_consent_required:{prof}"));
+    }
+    if previously_declined {
+        push_unique("previously_declined_retry".to_owned());
+    }
+    for t in targets {
+        if t.explicit_ask_policy {
+            push_unique(format!("explicit_ask_policy:{}", t.machine_id));
+        }
+        if t.is_local {
+            if !t.same_workspace {
+                push_unique(format!("cross_workspace_project:{}", t.project_id));
+            }
+        } else if !t.target_trusted_auto_accept {
+            push_unique(format!("untrusted_remote_target:{}", t.machine_id));
+        }
+    }
+    if reasons.is_empty()
+        && matches!(
+            caller_mode,
+            PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess
+        )
+    {
+        CallerSpawnGateDecision::AutoDispatch
+    } else {
+        if reasons.is_empty() {
+            reasons.push("explicit_confirmation_required".to_owned());
+        }
+        CallerSpawnGateDecision::RequireConsolidatedApproval { reasons }
+    }
+}
+
+/// Reads the live parent permission mode from `PermissionPolicyStore`, falling back to `caller.mode`.
+fn live_caller_mode(shared: &EngineShared, caller: &ActiveTurnBinding) -> PermissionMode {
+    shared
+        .permissions
+        .thread_mode(&caller.thread_id)
+        .unwrap_or(caller.mode)
+}
+
+/// Resolves the live parent thread's authorized project ID (from `EngineShared::threads` or `caller.project_id`).
+fn live_caller_project(shared: &EngineShared, caller: &ActiveTurnBinding) -> Option<String> {
+    shared
+        .threads
+        .lock()
+        .unwrap()
+        .get(&caller.thread_id)
+        .and_then(|st| st.project_id.clone())
+        .or_else(|| caller.project_id.clone())
+}
+
+/// Checks whether the parent turn is still active (`active_turn.binding.run_id == caller.run_id`).
+fn caller_turn_is_live(server: &TaskMcpServer, caller: &ActiveTurnBinding) -> bool {
+    server.refresh_slot(&caller.thread_id).is_some_and(|s| {
+        s.active_turn
+            .as_ref()
+            .is_some_and(|t| t.binding.run_id == caller.run_id)
+    })
 }
 
 fn new_task_uuid() -> String {
@@ -1465,11 +1670,54 @@ async fn handle_spawn_batch(
     single_mode: bool,
 ) -> Value {
     let shared = &server.shared;
-    if caller.is_child {
-        return mcp_err("child_cannot_spawn", Some("A child subtask cannot spawn another task"));
+    if !caller_turn_is_live(server, caller) {
+        return mcp_err("cancelled", Some("Parent turn is no longer active"));
     }
-    if caller.mode == PermissionMode::ReadOnly {
+    let current_mode = live_caller_mode(shared, caller);
+    if current_mode == PermissionMode::ReadOnly {
         return mcp_err("read_only", Some("Cannot spawn subtasks in read_only mode"));
+    }
+    let parent_project = live_caller_project(shared, caller);
+
+    let (
+        allow_child_spawn,
+        max_active_children,
+        disabled_runtimes,
+        local_default_decision,
+        local_self_peer_decision,
+        local_task_cap,
+        local_allowed_projects,
+    ) = {
+        let cfg = shared.config.lock().unwrap();
+        let self_peer_dec = cfg
+            .task_policy_peers
+            .iter()
+            .find(|p| p.source == shared.identity.device)
+            .map(|p| p.decision.clone());
+        (
+            cfg.allow_child_spawn.unwrap_or(true),
+            cfg.max_active_children.unwrap_or(8) as usize,
+            cfg.disabled_runtimes.clone(),
+            cfg.task_policy_default_decision.clone(),
+            self_peer_dec,
+            cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
+            cfg.task_policy_projects.clone(),
+        )
+    };
+    let local_explicit_reject = local_self_peer_decision.as_deref() == Some("reject")
+        || (local_self_peer_decision.is_none()
+            && local_default_decision.as_deref() == Some("reject"));
+    let local_explicit_ask = local_self_peer_decision.as_deref() == Some("ask")
+        || (local_self_peer_decision.is_none()
+            && local_default_decision.as_deref() == Some("ask"));
+
+    if caller.is_child {
+        if !allow_child_spawn {
+            return mcp_err("child_spawn_denied", Some("Nested child subtask spawning is disabled by policy"));
+        }
+        if caller.depth >= MAX_NESTED_SUBTASK_DEPTH {
+            return mcp_err("max_depth_exceeded", Some("Maximum subtask nesting depth reached"));
+        }
     }
 
     let Some(orch) = shared.current_orchestrator() else {
@@ -1486,7 +1734,18 @@ async fn handle_spawn_batch(
         return mcp_err("invalid", Some("tasks must contain 1..=16 entries"));
     }
 
-    let disabled_runtimes = shared.config.lock().unwrap().disabled_runtimes.clone();
+    let active_for_parent = orch
+        .list_tasks()
+        .into_iter()
+        .filter(|t| t.root_thread == caller.thread_id && !t.state.is_terminal())
+        .count();
+    if active_for_parent + raw_tasks.len() > max_active_children {
+        return mcp_err(
+            "queue_full",
+            Some("Maximum active subtasks limit reached for this thread"),
+        );
+    }
+
     let account = shared.current_account_id();
     let device_list = shared.terminal_device_list.lock().unwrap().clone();
     let allow_legacy = shared.active_route() == crate::upgrade::DirectRouteTarget::Local;
@@ -1494,6 +1753,7 @@ async fn handle_spawn_batch(
         .account_key_for_publication(allow_legacy)
         .map(str::to_owned);
     let peer_inventories = shared.peer_inventories.lock().unwrap().clone();
+    let now_ms = Utc::now().timestamp_millis();
 
     let mut prepared: Vec<PreparedSpawnEntry> = Vec::with_capacity(raw_tasks.len());
     let mut key_to_task: HashMap<String, String> = HashMap::new();
@@ -1531,6 +1791,11 @@ async fn handle_spawn_batch(
             return mcp_err("invalid", Some("non-empty text within 64 KiB is required"));
         };
 
+        let not_after_ms = obj.get("notAfter").and_then(Value::as_i64);
+        if not_after_ms.is_some_and(|exp| now_ms > exp) {
+            return mcp_err("expired", Some("Subtask spawn request has already expired"));
+        }
+
         let model = obj
             .get("model")
             .and_then(Value::as_str)
@@ -1549,10 +1814,10 @@ async fn handle_spawn_batch(
             Some(_) => return mcp_err("invalid", Some("effort must be a string")),
         };
 
-        let requested_mode = match obj.get("mode") {
-            None | Some(Value::Null) => caller.mode,
+        let explicit_mode = match obj.get("mode") {
+            None | Some(Value::Null) => None,
             Some(Value::String(s)) => match normalize_permission_mode(s) {
-                Some(m) => m,
+                Some(m) => Some(m),
                 None => return mcp_err("invalid", Some("invalid permission mode")),
             },
             Some(_) => return mcp_err("invalid", Some("mode must be a string")),
@@ -1564,94 +1829,171 @@ async fn handle_spawn_batch(
         }
 
         let is_local = target == shared.identity.device;
-        let (project_id, target_mode_cap) = if is_local {
-            if disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
-                return mcp_err("runtime_unavailable", Some("target runtime is disabled"));
-            }
-            let Some(pid) = resolve_local_project_id(shared, project_raw) else {
-                return mcp_err(
-                    "unknown_project",
-                    Some("project ID is not registered on target machine"),
-                );
-            };
-            (pid, shared.permissions.mode_cap())
-        } else {
-            // Remote target validation against verified active DeviceList + DiscoveryEnvelope.
-            if device_list
-                .require_active(target, Some(crate::crypto::DeviceRole::Machine))
-                .is_err()
-            {
-                return mcp_err(
-                    "unknown_target",
-                    Some("remote target machine is not active in this account"),
-                );
-            }
-            let Some(peer_inv) = peer_inventories.get(target) else {
-                return mcp_err(
-                    "unknown_target",
-                    Some("remote target machine has no verified discovery inventory"),
-                );
-            };
-            if peer_inv.account != account {
-                return mcp_err(
-                    "unknown_target",
-                    Some("remote target machine belongs to a different account"),
-                );
-            }
-            if let Some(ref exp_key) = expected_key {
-                if &peer_inv.key != exp_key {
+        let (project_id, same_workspace, target_cap, target_trusted_auto_accept, has_peer_inventory) =
+            if is_local {
+                if local_explicit_reject {
+                    return mcp_err("policy_rejected", Some("Local machine policy rejects subtask spawns"));
+                }
+                if disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+                    return mcp_err("runtime_unavailable", Some("target runtime is disabled"));
+                }
+                let Some(pid) = resolve_local_project_id(shared, project_raw) else {
+                    return mcp_err(
+                        "unknown_project",
+                        Some("project ID is not registered on target machine"),
+                    );
+                };
+                if let Some(ref allowed) = local_allowed_projects {
+                    if !allowed.iter().any(|a| a == &pid) {
+                        return mcp_err(
+                            "policy_rejected",
+                            Some("project is not allowed by local task policy"),
+                        );
+                    }
+                }
+                // Only the parent thread's own authorized project/workspace qualifies as in-scope!
+                let in_parent_workspace = parent_project.as_deref() == Some(pid.as_str());
+                let local_cap = PermissionMode::strictest(local_task_cap, shared.permissions.mode_cap());
+                (pid, in_parent_workspace, local_cap, !local_explicit_ask, false)
+            } else if let Some(peer_inv) = peer_inventories.get(target) {
+                // Verified remote peer path against active DeviceList + signed DiscoveryEnvelope.
+                if device_list
+                    .require_active(target, Some(crate::crypto::DeviceRole::Machine))
+                    .is_err()
+                {
                     return mcp_err(
                         "unknown_target",
-                        Some("remote target discovery key does not match active account key"),
+                        Some("remote target machine is not active in this account"),
                     );
                 }
-            }
-            match peer_policy_decision(&peer_inv.inventory, &shared.identity.device) {
-                "reject" => {
-                    return mcp_err(
-                        "policy_rejected",
-                        Some("target machine policy rejects incoming tasks from this machine"),
-                    );
-                }
-                "accept" | "ask" => {}
-                _ => {
+                if peer_inv.account != account {
                     return mcp_err(
                         "unknown_target",
-                        Some("target machine has not advertised a task policy"),
+                        Some("remote target machine belongs to a different account"),
                     );
                 }
-            }
-            let Some(pid) = resolve_remote_project_id(&peer_inv.inventory, project_raw) else {
-                return mcp_err(
-                    "unknown_project",
-                    Some("project ID is not registered on remote target machine"),
-                );
-            };
-            if let Err((code, msg)) = validate_remote_runtime_and_model(
-                &peer_inv.inventory,
-                runtime,
-                profile.as_deref(),
-                model.as_deref(),
-            ) {
-                return mcp_err(code, Some(msg));
-            }
-            (
-                pid,
-                PermissionMode::strictest(
+                if let Some(ref exp_key) = expected_key {
+                    if &peer_inv.key != exp_key {
+                        return mcp_err(
+                            "unknown_target",
+                            Some("remote target discovery key does not match active account key"),
+                        );
+                    }
+                }
+                let peer_dec = peer_policy_decision(&peer_inv.inventory, &shared.identity.device);
+                match peer_dec {
+                    "reject" => {
+                        return mcp_err(
+                            "policy_rejected",
+                            Some("target machine policy rejects incoming tasks from this machine"),
+                        );
+                    }
+                    "accept" | "ask" => {}
+                    _ => {
+                        return mcp_err(
+                            "unknown_target",
+                            Some("target machine has not advertised a task policy"),
+                        );
+                    }
+                }
+                let Some(pid) = resolve_remote_project_id(&peer_inv.inventory, project_raw) else {
+                    return mcp_err(
+                        "unknown_project",
+                        Some("project ID is not registered on remote target machine"),
+                    );
+                };
+                if let Err((code, msg)) = validate_remote_runtime_and_model(
+                    &peer_inv.inventory,
+                    runtime,
+                    profile.as_deref(),
+                    model.as_deref(),
+                ) {
+                    return mcp_err(code, Some(msg));
+                }
+                let rp = orch.remote_target_policy(target);
+                let cap = PermissionMode::strictest(
                     shared.permissions.mode_cap(),
                     peer_mode_cap(&peer_inv.inventory),
-                ),
-            )
-        };
+                );
+                let trusted = peer_dec == "accept" || (rp.trusted_auto_accept && peer_dec != "ask");
+                (pid, false, cap, trusted, true)
+            } else {
+                // No verified DiscoveryEnvelope for `target`: reject real DeviceList peers missing
+                // discovery, and enforce strict same-account active peer checks for orchestrator peers.
+                let Some(peer) = orch.known_peer(target) else {
+                    return mcp_err(
+                        "unknown_target",
+                        Some("remote target machine is not active in this account"),
+                    );
+                };
+                if peer.account_id != account {
+                    return mcp_err(
+                        "wrong_account",
+                        Some("cross-account subtask dispatch is forbidden"),
+                    );
+                }
+                if !peer.active {
+                    return mcp_err(
+                        "unknown_target",
+                        Some("remote target machine is revoked or inactive"),
+                    );
+                }
+                if device_list
+                    .require_active(target, Some(crate::crypto::DeviceRole::Machine))
+                    .is_ok()
+                {
+                    return mcp_err(
+                        "unknown_target",
+                        Some("remote target machine has no verified discovery inventory"),
+                    );
+                }
+                let rp = orch.remote_target_policy(target);
+                if rp.explicit_reject {
+                    return mcp_err(
+                        "policy_rejected",
+                        Some("remote target machine policy rejects subtask spawns"),
+                    );
+                }
+                if !rp.online {
+                    return mcp_err(
+                        "target_offline",
+                        Some("remote target machine is currently offline"),
+                    );
+                }
+                if !rp.runtimes.is_empty() && !rp.runtimes.contains(&runtime) {
+                    return mcp_err(
+                        "runtime_unavailable",
+                        Some("target runtime is unavailable or disabled on remote machine"),
+                    );
+                }
+                if !rp.projects.is_empty() && !rp.projects.iter().any(|p| p == project_raw) {
+                    return mcp_err(
+                        "unknown_project",
+                        Some("project ID is not registered on remote machine"),
+                    );
+                }
+                (project_raw.to_owned(), false, rp.cap, rp.trusted_auto_accept, false)
+            };
 
-        // Narrow child mode by caller mode, machine/peer cap, and profile cap (agy -> approval_required).
+        // Explicit privilege escalation above LIVE caller mode or target machine cap is strictly rejected!
+        if let Some(req_mode) = explicit_mode {
+            if !req_mode.within_cap(current_mode) || !req_mode.within_cap(target_cap) {
+                return mcp_err(
+                    "policy_rejected",
+                    Some("requested child permission mode exceeds caller mode or machine task_approval_cap"),
+                );
+            }
+        }
+        let requested_mode = explicit_mode.unwrap_or(current_mode);
+
+        // Narrow child mode by live caller mode, target machine/peer cap, and profile cap (agy -> approval_required).
         let profile_cap = if profile.is_some() {
             PermissionMode::ApprovalRequired
         } else {
             PermissionMode::FullAccess
         };
         let cap = PermissionMode::strictest(
-            PermissionMode::strictest(caller.mode, target_mode_cap),
+            PermissionMode::strictest(current_mode, target_cap),
             profile_cap,
         );
         let effective_mode = PermissionMode::strictest(requested_mode, cap);
@@ -1717,6 +2059,11 @@ async fn handle_spawn_batch(
             child_secret,
             client_key,
             target: target.to_owned(),
+            is_local,
+            has_peer_inventory,
+            same_workspace,
+            target_trusted_auto_accept,
+            target_cap,
             project_id,
             runtime,
             profile,
@@ -1726,6 +2073,7 @@ async fn handle_spawn_batch(
             text: text.to_owned(),
             workspace,
             base,
+            not_after_ms,
             raw_peers,
             raw_deps,
             resolved_peers: Vec::new(),
@@ -1767,26 +2115,69 @@ async fn handle_spawn_batch(
         return mcp_err("cancelled", Some("Parent turn ended before child dispatch"));
     }
 
-    // Signed Daemon Task Authorization (`Bosun 子任务授权`, `data.native: null`).
-    // Required whenever caller is not in `full_access`, OR any child uses a profile runtime (`agy`).
-    let requires_approval = caller.mode != PermissionMode::FullAccess || batch_profile.is_some();
-    if requires_approval {
+    // Layer 1 Caller Spawn Authorization Gate:
+    // Routine in-scope subtasks in `AutoEdit` / `Auto` / `FullAccess` within authorized bounds on the
+    // parent's own workspace OR onto a verified, explicitly trusted same-account remote machine
+    // auto-dispatch with 0 extra popups. Strict mode (`ApprovalRequired`), unrelated local projects,
+    // explicit `ask` policy, profile runtimes (`agy_native_default`), or untrusted remote targets
+    // consolidate the whole batch into ONE clear scope confirmation card.
+    let gate_targets: Vec<CallerSpawnGateTarget> = prepared
+        .iter()
+        .map(|e| CallerSpawnGateTarget {
+            machine_id: e.target.clone(),
+            project_id: e.project_id.clone(),
+            is_local: e.is_local,
+            same_workspace: e.same_workspace,
+            target_trusted_auto_accept: e.target_trusted_auto_accept,
+            explicit_ask_policy: e.is_local && local_explicit_ask,
+        })
+        .collect();
+    if let CallerSpawnGateDecision::RequireConsolidatedApproval { reasons } =
+        evaluate_caller_spawn_gate(current_mode, batch_profile.as_deref(), false, &gate_targets)
+    {
         let approved = request_daemon_spawn_approval(
             shared,
             caller,
             turn_ended.clone(),
+            current_mode,
             tool_name,
             single_mode,
             &prepared,
             batch_profile.as_deref(),
+            &reasons,
         )
         .await;
         if !approved {
             return mcp_err("declined", Some("Task delegation was declined or cancelled"));
         }
     }
-    if turn_ended.borrow().is_some() {
+
+    // ALWAYS re-verify live parent mode, turn liveness, and expiry right before dispatching!
+    let dispatch_now_ms = Utc::now().timestamp_millis();
+    if prepared
+        .iter()
+        .any(|e| e.not_after_ms.is_some_and(|exp| dispatch_now_ms > exp))
+    {
+        return mcp_err("expired", Some("Subtask authorization expired before dispatch"));
+    }
+    if turn_ended.borrow().is_some() || !caller_turn_is_live(server, caller) {
         return mcp_err("cancelled", Some("Parent turn ended before child dispatch"));
+    }
+    let live_mode_at_dispatch = live_caller_mode(shared, caller);
+    if live_mode_at_dispatch == PermissionMode::ReadOnly {
+        return mcp_err(
+            "read_only",
+            Some("Parent thread narrowed to read_only before dispatch"),
+        );
+    }
+    if prepared
+        .iter()
+        .any(|e| !e.effective_mode.within_cap(live_mode_at_dispatch))
+    {
+        return mcp_err(
+            "policy_rejected",
+            Some("Parent permission mode narrowed below child effective mode before dispatch"),
+        );
     }
 
     let device_list = shared.terminal_device_list.lock().unwrap().clone();
@@ -1795,12 +2186,10 @@ async fn handle_spawn_batch(
         hash: b64u(&hash),
     });
     let parent_route = shared.thread_route(&caller.thread_id);
-    let now_ms = Utc::now().timestamp_millis();
     let mut spawned_results: Vec<Value> = Vec::with_capacity(prepared.len());
 
     for entry in prepared {
-        let is_local = entry.target == shared.identity.device;
-        let state_str = if is_local {
+        let state_str = if entry.is_local {
             let prov_res = provision_child_thread_for_subtask(
                 shared,
                 &ChildThreadProvisionInput {
@@ -1836,8 +2225,7 @@ async fn handle_spawn_batch(
                 if let Some(ref b) = entry.base {
                     ws_req["base"] = json!(b);
                 }
-                if let Ok(ws_res) = crate::files::apply_workspace_action(&ws_req, &shared.projects)
-                {
+                if let Ok(ws_res) = crate::files::apply_workspace_action(&ws_req, &shared.projects) {
                     if let Some(path_str) = ws_res.get("path").and_then(Value::as_str) {
                         let wt_path = std::path::PathBuf::from(path_str);
                         if wt_path.is_dir() {
@@ -1859,7 +2247,7 @@ async fn handle_spawn_batch(
                     item: new_interaction_id("itm"),
                     kind: "user_message".to_owned(),
                     run: None,
-                    ts: now_ms,
+                    ts: dispatch_now_ms,
                     status: "completed".to_owned(),
                     data: json!({
                         "text": entry.text,
@@ -1885,7 +2273,9 @@ async fn handle_spawn_batch(
                 effort: entry.effort.clone(),
                 prompt: entry.text.clone(),
                 peers: entry.resolved_peers.clone(),
-                created_at: now_ms,
+                depends_on: entry.resolved_deps.clone(),
+                created_at: dispatch_now_ms,
+                not_after_ms: entry.not_after_ms,
             };
 
             let record = match orch.register_authorized_spawn(spawn_req) {
@@ -1905,6 +2295,7 @@ async fn handle_spawn_batch(
                 "taskId": entry.task_id,
                 "attemptId": entry.attempt_id,
                 "runtime": entry.runtime.as_str(),
+                "depth": caller.depth.saturating_add(1),
             });
             if let Some(ref m) = entry.model {
                 payload["model"] = json!(m);
@@ -1917,8 +2308,8 @@ async fn handle_spawn_batch(
                 return mcp_err("unavailable", Some("Failed to enqueue child task"));
             }
             "accepted"
-        } else {
-            // Remote target machine: seal & send canonical `op: "task_spawn"` CommandEnvelope.
+        } else if entry.has_peer_inventory {
+            // Verified remote peer machine: seal & send canonical `op: "task_spawn"` CommandEnvelope.
             let mut wire = Map::new();
             wire.insert("op".into(), json!("task_spawn"));
             wire.insert("task".into(), json!(entry.task_id));
@@ -1944,7 +2335,10 @@ async fn handle_spawn_batch(
                     "secret": b64u(&entry.child_secret),
                 }),
             );
-            wire.insert("notAfter".into(), json!(now_ms + 24 * 60 * 60 * 1000));
+            wire.insert(
+                "notAfter".into(),
+                json!(entry.not_after_ms.unwrap_or(dispatch_now_ms + 24 * 60 * 60 * 1000)),
+            );
             wire.insert(
                 "orchestrationVersion".into(),
                 json!(if entry.profile.is_some() { 2 } else { 1 }),
@@ -1981,7 +2375,9 @@ async fn handle_spawn_batch(
                 effort: entry.effort.clone(),
                 prompt: entry.text.clone(),
                 peers: entry.resolved_peers.clone(),
-                created_at: now_ms,
+                depends_on: entry.resolved_deps.clone(),
+                created_at: dispatch_now_ms,
+                not_after_ms: entry.not_after_ms,
             };
             let record = match orch.register_remote_spawn(spawn_req) {
                 Ok(rec) => rec,
@@ -2036,6 +2432,48 @@ async fn handle_spawn_batch(
                 Some(caller.run_id.clone()),
             );
             "requested"
+        } else {
+            let ckpt = ckpt_opt.clone().unwrap_or_else(|| Checkpoint {
+                seq: 0,
+                hash: String::new(),
+            });
+            let spawn_req = TaskSpawnRequest {
+                task_id: entry.task_id.clone(),
+                attempt_id: entry.attempt_id.clone(),
+                parent_thread: caller.thread_id.clone(),
+                child_thread: entry.child_thread.clone(),
+                source_account: account.clone(),
+                source_machine: shared.identity.device.clone(),
+                target_machine: entry.target.clone(),
+                project: entry.project_id.clone(),
+                runtime: entry.runtime,
+                mode: entry.effective_mode,
+                model: entry.model.clone(),
+                effort: entry.effort.clone(),
+                prompt: entry.text.clone(),
+                peers: entry.resolved_peers.clone(),
+                depends_on: entry.resolved_deps.clone(),
+                created_at: dispatch_now_ms,
+                not_after_ms: entry.not_after_ms,
+            };
+            let (_peer_id, envelope) = match orch.seal_remote_spawn(&spawn_req, ckpt) {
+                Ok(sealed) => sealed,
+                Err(err) => return mcp_err("policy_rejected", Some(&err.to_string())),
+            };
+            if let Ok(raw) = serde_json::to_string(&envelope) {
+                shared.send_raw_envelope(raw);
+            }
+            let record = match orch.register_authorized_spawn(spawn_req) {
+                Ok(rec) => rec,
+                Err(err) => return mcp_err("unavailable", Some(&err.to_string())),
+            };
+            emit_task_card_if_tracked_with_run(
+                shared,
+                &orch,
+                &record,
+                Some(caller.run_id.clone()),
+            );
+            "accepted"
         };
 
         let mut item = json!({
@@ -2056,6 +2494,9 @@ async fn handle_spawn_batch(
         }
         if !entry.resolved_peers.is_empty() {
             item["peers"] = json!(entry.resolved_peers);
+        }
+        if !entry.resolved_deps.is_empty() {
+            item["dependencies"] = json!(entry.resolved_deps);
         }
         spawned_results.push(item);
     }
@@ -2117,6 +2558,8 @@ impl SpawnApproval<'_> {
             at: Utc::now().timestamp_millis(),
             mode: None,
             effective_mode: None,
+            plan_steps: None,
+            plan_decisions: None,
             feedback: None,
             rule_id: None,
             cancelled: true,
@@ -2137,10 +2580,12 @@ async fn request_daemon_spawn_approval(
     shared: &EngineShared,
     caller: &ActiveTurnBinding,
     mut turn_ended: watch::Receiver<Option<&'static str>>,
+    effective_caller_mode: PermissionMode,
     tool_name: &str,
     single_mode: bool,
     entries: &[PreparedSpawnEntry],
     batch_profile: Option<&str>,
+    reasons: &[String],
 ) -> bool {
     let apr_id = new_interaction_id("apr");
     let item_id = new_interaction_id("itm");
@@ -2171,6 +2616,34 @@ async fn request_daemon_spawn_approval(
         Value::Object(obj)
     };
 
+    let scope_targets: Vec<Value> = entries
+        .iter()
+        .map(|e| {
+            json!({
+                "machine": e.target,
+                "local": e.is_local,
+                "sameWorkspace": e.same_workspace,
+                "trustedAutoAccept": e.target_trusted_auto_accept,
+                "project": e.project_id,
+                "runtime": e.runtime.as_str(),
+                "mode": permission_mode_wire_str(e.effective_mode),
+                "cap": permission_mode_wire_str(e.target_cap),
+                "workspace": e.workspace.as_deref().unwrap_or("shared"),
+            })
+        })
+        .collect();
+    let scope_summary = json!({
+        "taskCount": entries.len(),
+        "callerMode": permission_mode_wire_str(effective_caller_mode),
+        "reasons": reasons,
+        "targets": scope_targets,
+        "impact": format!(
+            "Dispatch {} subtask(s) across {} target machine(s)",
+            entries.len(),
+            entries.iter().map(|e| e.target.as_str()).collect::<HashSet<_>>().len(),
+        ),
+    });
+
     // Match `apps/bosund/src/subtasks/approval.ts` & `apps/client/src/data/native-profiles.ts:377-412`
     // (`approvalProfileOf`) 100% so profile cards validate as `bound` and require signed profile consent!
     let input = if single_mode {
@@ -2178,6 +2651,7 @@ async fn request_daemon_spawn_approval(
             .as_object()
             .cloned()
             .unwrap_or_default();
+        obj.insert("scopeSummary".into(), scope_summary.clone());
         let canonical = canonicalize_value(&Value::Object(obj.clone())).unwrap_or_default();
         obj.insert("digest".into(), json!(sha256_b64u(&canonical)));
         if let Some(p) = batch_profile {
@@ -2188,6 +2662,7 @@ async fn request_daemon_spawn_approval(
         let tasks_val: Vec<Value> = entries.iter().map(build_entry_json).collect();
         let mut obj = Map::new();
         obj.insert("tasks".into(), Value::Array(tasks_val));
+        obj.insert("scopeSummary".into(), scope_summary.clone());
         if let Some(p) = batch_profile {
             obj.insert("profile".into(), json!(p));
         }
@@ -2202,6 +2677,11 @@ async fn request_daemon_spawn_approval(
         "input": input,
     });
 
+    let human_reason = format!(
+        "Confirmed scope for {} subtask(s): {}",
+        entries.len(),
+        reasons.join(", "),
+    );
     let details = PendingApprovalDetails {
         item_id: item_id.clone(),
         run_id: Some(caller.run_id.clone()),
@@ -2216,8 +2696,8 @@ async fn request_daemon_spawn_approval(
         project: None,
         workspace: None,
         runtime: None,
-        reason: None,
-        title: None,
+        reason: Some(human_reason),
+        title: Some(format!("Bosun 子任务范围授权 ({} 项)", entries.len())),
         cwd: None,
         path: None,
         command: None,
@@ -2637,10 +3117,53 @@ async fn handle_cancel_task(
 }
 
 async fn handle_retry_task(
-    shared: &EngineShared,
+    server: &Arc<TaskMcpServer>,
     caller: &ActiveTurnBinding,
+    turn_ended: watch::Receiver<Option<&'static str>>,
     args: Value,
 ) -> Value {
+    let shared = &server.shared;
+    if !caller_turn_is_live(server, caller) {
+        return mcp_err("cancelled", Some("Parent turn is no longer active"));
+    }
+    let current_mode = live_caller_mode(shared, caller);
+    if current_mode == PermissionMode::ReadOnly {
+        return mcp_err("read_only", Some("Cannot retry subtasks in read_only mode"));
+    }
+    let (
+        allow_child_spawn,
+        disabled_runtimes,
+        local_default_decision,
+        local_self_peer_decision,
+        local_task_cap,
+    ) = {
+        let cfg = shared.config.lock().unwrap();
+        let self_peer_dec = cfg
+            .task_policy_peers
+            .iter()
+            .find(|p| p.source == shared.identity.device)
+            .map(|p| p.decision.clone());
+        (
+            cfg.allow_child_spawn.unwrap_or(true),
+            cfg.disabled_runtimes.clone(),
+            cfg.task_policy_default_decision.clone(),
+            self_peer_dec,
+            cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
+        )
+    };
+    if caller.is_child {
+        if !allow_child_spawn {
+            return mcp_err("child_spawn_denied", Some("Nested child subtask retry is disabled by policy"));
+        }
+        if caller.depth >= MAX_NESTED_SUBTASK_DEPTH {
+            return mcp_err("max_depth_exceeded", Some("Maximum subtask nesting depth reached"));
+        }
+    }
+    let not_after_ms = args.get("notAfter").and_then(Value::as_i64);
+    if not_after_ms.is_some_and(|exp| Utc::now().timestamp_millis() > exp) {
+        return mcp_err("expired", Some("Subtask retry request has already expired"));
+    }
+
     let Some(orch) = shared.current_orchestrator() else {
         return mcp_err("unavailable", None);
     };
@@ -2656,11 +3179,84 @@ async fn handle_retry_task(
     if existing.root_thread != caller.thread_id {
         return mcp_err("unknown_task", None);
     }
+
+    let is_local = existing.target_machine == shared.identity.device;
+    let project_id = orch
+        .task_project(&existing.task_id)
+        .unwrap_or_else(|| "prj_unknown".to_owned());
+    let parent_project = live_caller_project(shared, caller);
+    let local_explicit_reject = local_self_peer_decision.as_deref() == Some("reject")
+        || (local_self_peer_decision.is_none()
+            && local_default_decision.as_deref() == Some("reject"));
+    let local_explicit_ask = local_self_peer_decision.as_deref() == Some("ask")
+        || (local_self_peer_decision.is_none()
+            && local_default_decision.as_deref() == Some("ask"));
+
+    let (target_cap, target_trusted_auto_accept, same_workspace) = if is_local {
+        if local_explicit_reject {
+            return mcp_err("policy_rejected", Some("Local machine policy rejects subtask retries"));
+        }
+        if disabled_runtimes.iter().any(|d| d == existing.runtime.as_str()) {
+            return mcp_err("runtime_unavailable", Some("target runtime is disabled"));
+        }
+        let in_scope = parent_project.as_deref() == Some(project_id.as_str());
+        let cap = PermissionMode::strictest(local_task_cap, shared.permissions.mode_cap());
+        (cap, !local_explicit_ask, in_scope)
+    } else {
+        let account = shared.current_account_id();
+        let Some(peer) = orch.known_peer(&existing.target_machine) else {
+            return mcp_err("unknown_target", Some("remote target machine is not a verified peer"));
+        };
+        if peer.account_id != account {
+            return mcp_err("wrong_account", Some("cross-account subtask retry is forbidden"));
+        }
+        if !peer.active {
+            return mcp_err("unknown_target", Some("remote target machine is revoked or inactive"));
+        }
+        let rp = orch.remote_target_policy(&existing.target_machine);
+        if rp.explicit_reject {
+            return mcp_err("policy_rejected", Some("remote machine policy rejects subtask retries"));
+        }
+        if !rp.online {
+            return mcp_err("target_offline", Some("remote target machine is currently offline"));
+        }
+        if !rp.runtimes.is_empty() && !rp.runtimes.contains(&existing.runtime) {
+            return mcp_err("runtime_unavailable", Some("target runtime is disabled on remote machine"));
+        }
+        (rp.cap, rp.trusted_auto_accept, false)
+    };
+
+    let explicit_mode = match args.get("mode") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => match normalize_permission_mode(s) {
+            Some(m) => Some(m),
+            None => return mcp_err("invalid", Some("invalid permission mode")),
+        },
+        Some(_) => return mcp_err("invalid", Some("mode must be a string")),
+    };
+    if let Some(req_mode) = explicit_mode {
+        if !req_mode.within_cap(current_mode) || !req_mode.within_cap(target_cap) {
+            return mcp_err(
+                "policy_rejected",
+                Some("requested retry mode exceeds caller mode or machine task_approval_cap"),
+            );
+        }
+    }
+    let profile = profile_for_runtime(existing.runtime).map(str::to_owned);
+    let profile_cap = if profile.is_some() {
+        PermissionMode::ApprovalRequired
+    } else {
+        PermissionMode::FullAccess
+    };
+    let effective_mode = PermissionMode::strictest(
+        explicit_mode.unwrap_or(existing.mode),
+        PermissionMode::strictest(
+            PermissionMode::strictest(current_mode, target_cap),
+            profile_cap,
+        ),
+    );
+
     let next_att = next_attempt_id(&existing.task_id, &existing.attempt_id);
-    let next_mode = args
-        .get("mode")
-        .and_then(Value::as_str)
-        .and_then(normalize_permission_mode);
     let prompt = args
         .get("text")
         .and_then(Value::as_str)
@@ -2668,22 +3264,150 @@ async fn handle_retry_task(
         .map(str::to_owned)
         .unwrap_or_else(|| format!("Retry task {}", existing.task_id));
 
-    match orch.retry_task(&existing.task_id, &next_att, None, next_mode) {
-        Ok(updated) => {
+    let previously_declined = existing.state == crate::protocol::TaskState::Declined;
+    let gate_target = CallerSpawnGateTarget {
+        machine_id: existing.target_machine.clone(),
+        project_id: project_id.clone(),
+        is_local,
+        same_workspace,
+        target_trusted_auto_accept,
+        explicit_ask_policy: is_local && local_explicit_ask,
+    };
+    let mut explicitly_approved = false;
+    if let CallerSpawnGateDecision::RequireConsolidatedApproval { reasons } =
+        evaluate_caller_spawn_gate(
+            current_mode,
+            profile.as_deref(),
+            previously_declined,
+            &[gate_target],
+        )
+    {
+        let retry_entry = PreparedSpawnEntry {
+            task_id: existing.task_id.clone(),
+            attempt_id: next_att.clone(),
+            child_thread: existing.child_thread.clone(),
+            tnonce: String::new(),
+            child_secret: [0u8; 32],
+            client_key: None,
+            target: existing.target_machine.clone(),
+            is_local,
+            has_peer_inventory: false,
+            same_workspace,
+            target_trusted_auto_accept,
+            target_cap,
+            project_id: project_id.clone(),
+            runtime: existing.runtime,
+            profile: profile.clone(),
+            effective_mode,
+            model: existing.model.clone(),
+            effort: existing.effort.clone(),
+            text: prompt.clone(),
+            workspace: None,
+            base: None,
+            not_after_ms,
+            raw_peers: Vec::new(),
+            raw_deps: Vec::new(),
+            resolved_peers: existing.peers.iter().cloned().collect(),
+            resolved_deps: existing.depends_on.clone(),
+        };
+        let approved = request_daemon_spawn_approval(
+            shared,
+            caller,
+            turn_ended.clone(),
+            current_mode,
+            "retry_task",
+            true,
+            &[retry_entry],
+            profile.as_deref(),
+            &reasons,
+        )
+        .await;
+        if !approved {
+            return mcp_err("declined", Some("Task retry was declined or cancelled"));
+        }
+        explicitly_approved = true;
+    }
+
+    // Re-verify live parent mode, liveness, and expiry right before dispatching retry!
+    if not_after_ms.is_some_and(|exp| Utc::now().timestamp_millis() > exp) {
+        return mcp_err("expired", Some("Subtask retry authorization expired before dispatch"));
+    }
+    if !caller_turn_is_live(server, caller) {
+        return mcp_err("cancelled", Some("Parent turn ended before retry dispatch"));
+    }
+    let live_mode_at_dispatch = live_caller_mode(shared, caller);
+    if live_mode_at_dispatch == PermissionMode::ReadOnly {
+        return mcp_err("read_only", Some("Parent thread narrowed to read_only before retry"));
+    }
+    if !effective_mode.within_cap(live_mode_at_dispatch) {
+        return mcp_err(
+            "policy_rejected",
+            Some("Parent permission mode narrowed below retry mode before dispatch"),
+        );
+    }
+
+    match orch.retry_task(&existing.task_id, &next_att, None, Some(effective_mode)) {
+        Ok(mut updated) => {
+            if updated.state == crate::protocol::TaskState::PendingPolicy && explicitly_approved {
+                if let Ok(approved_rec) = orch.approve_pending_task(&updated.task_id) {
+                    updated = approved_rec;
+                }
+            }
             emit_task_card_if_tracked_with_run(shared, &orch, &updated, Some(caller.run_id.clone()));
-            let payload = json!({
-                "text": prompt,
-                "taskId": updated.task_id,
-                "attemptId": updated.attempt_id,
-                "runtime": updated.runtime.as_str(),
-            });
-            let _ = queue_engine.enqueue(&updated.child_thread, &payload, QueueVia::Agent);
+            if updated.state == crate::protocol::TaskState::Accepted {
+                if is_local {
+                    let payload = json!({
+                        "text": prompt,
+                        "taskId": updated.task_id,
+                        "attemptId": updated.attempt_id,
+                        "runtime": updated.runtime.as_str(),
+                        "depth": caller.depth.saturating_add(1),
+                    });
+                    let _ = queue_engine.enqueue(&updated.child_thread, &payload, QueueVia::Agent);
+                } else {
+                    let device_list = shared.terminal_device_list.lock().unwrap().clone();
+                    let ckpt = device_list
+                        .head()
+                        .map(|(seq, hash)| Checkpoint {
+                            seq,
+                            hash: b64u(&hash),
+                        })
+                        .unwrap_or_else(|| Checkpoint {
+                            seq: 0,
+                            hash: String::new(),
+                        });
+                    let retry_req = TaskSpawnRequest {
+                        task_id: updated.task_id.clone(),
+                        attempt_id: updated.attempt_id.clone(),
+                        parent_thread: caller.thread_id.clone(),
+                        child_thread: updated.child_thread.clone(),
+                        source_account: shared.current_account_id(),
+                        source_machine: shared.identity.device.clone(),
+                        target_machine: updated.target_machine.clone(),
+                        project: project_id,
+                        runtime: updated.runtime,
+                        mode: updated.mode,
+                        model: updated.model.clone(),
+                        effort: updated.effort.clone(),
+                        prompt,
+                        peers: updated.peers.iter().cloned().collect(),
+                        depends_on: updated.depends_on.clone(),
+                        created_at: Utc::now().timestamp_millis(),
+                        not_after_ms,
+                    };
+                    if let Ok((_peer, envelope)) = orch.seal_remote_spawn(&retry_req, ckpt) {
+                        if let Ok(raw) = serde_json::to_string(&envelope) {
+                            shared.send_raw_envelope(raw);
+                        }
+                    }
+                }
+            }
             shared.task_wait_notify.notify_waiters();
             mcp_ok(json!({
                 "task": updated.task_id,
                 "attempt": updated.attempt_id,
                 "childThread": updated.child_thread,
-                "state": "accepted",
+                "state": serde_json::to_value(updated.state).unwrap_or_else(|_| json!("pending_policy")),
             }))
         }
         Err(err) => mcp_err("invalid", Some(&err.to_string())),
@@ -2753,5 +3477,145 @@ mod tests {
         for expected in BOSUN_TASK_TOOLS {
             assert!(names.contains(expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn caller_spawn_gate_auto_edit_routine_vs_cross_workspace_ask_strict_untrusted_and_profile() {
+        let local_in_scope = CallerSpawnGateTarget {
+            machine_id: "dev_local".into(),
+            project_id: "prj_parent".into(),
+            is_local: true,
+            same_workspace: true,
+            target_trusted_auto_accept: true,
+            explicit_ask_policy: false,
+        };
+
+        // 1. AutoEdit spawning 3 local in-scope routine subtasks -> 0 approval cards (AutoDispatch)
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                false,
+                &[local_in_scope.clone(), local_in_scope.clone(), local_in_scope.clone()],
+            ),
+            CallerSpawnGateDecision::AutoDispatch
+        );
+
+        // 2. AutoEdit targeting an UNRELATED local registered project -> MUST NOT auto-grant!
+        let local_other_proj = CallerSpawnGateTarget {
+            machine_id: "dev_local".into(),
+            project_id: "prj_unrelated".into(),
+            is_local: true,
+            same_workspace: false,
+            target_trusted_auto_accept: true,
+            explicit_ask_policy: false,
+        };
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                false,
+                &[local_other_proj],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["cross_workspace_project:prj_unrelated".to_owned()],
+            }
+        );
+
+        // 3. Explicit local "ask" policy -> MUST NOT silently bypass!
+        let local_explicit_ask = CallerSpawnGateTarget {
+            explicit_ask_policy: true,
+            ..local_in_scope.clone()
+        };
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                false,
+                &[local_explicit_ask],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["explicit_ask_policy:dev_local".to_owned()],
+            }
+        );
+
+        // 4. AutoEdit targeting a verified trusted remote machine -> 0 approval cards
+        let remote_trusted = CallerSpawnGateTarget {
+            machine_id: "dev_gpu_trusted".into(),
+            project_id: "prj_gpu".into(),
+            is_local: false,
+            same_workspace: false,
+            target_trusted_auto_accept: true,
+            explicit_ask_policy: false,
+        };
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                false,
+                &[remote_trusted],
+            ),
+            CallerSpawnGateDecision::AutoDispatch
+        );
+
+        // 5. AutoEdit targeting an UNTRUSTED / new remote machine -> 1 consolidated scope approval
+        let remote_untrusted = CallerSpawnGateTarget {
+            machine_id: "dev_new_box".into(),
+            project_id: "prj_new".into(),
+            is_local: false,
+            same_workspace: false,
+            target_trusted_auto_accept: false,
+            explicit_ask_policy: false,
+        };
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                false,
+                &[remote_untrusted.clone(), remote_untrusted],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["untrusted_remote_target:dev_new_box".to_owned()],
+            }
+        );
+
+        // 6. Strict ApprovalRequired parent -> still gated (1 consolidated scope approval)
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::ApprovalRequired,
+                None,
+                false,
+                &[local_in_scope.clone()],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["strict_caller_mode".to_owned()],
+            }
+        );
+
+        // 7. Profile runtime (agy) even under AutoEdit -> still requires signed profile consent
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                Some("agy_native_default"),
+                false,
+                &[local_in_scope.clone()],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["profile_consent_required:agy_native_default".to_owned()],
+            }
+        );
+
+        // 8. Retrying a previously declined task -> always requires fresh confirmation
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                None,
+                true,
+                &[local_in_scope],
+            ),
+            CallerSpawnGateDecision::RequireConsolidatedApproval {
+                reasons: vec!["previously_declined_retry".to_owned()],
+            }
+        );
     }
 }

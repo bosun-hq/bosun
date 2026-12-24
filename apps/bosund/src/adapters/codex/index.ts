@@ -8,11 +8,15 @@ import { codexProbeObservations } from "../../inventory/ratelimits.ts";
 import { activeCodexAccount, readCodexQuota, type CodexAccountResponse } from "../../inventory/runtimes-probe.ts";
 import { codexLimitFailure, codexQuotaProbe } from "./limits.ts";
 import { usageLimit } from "../failures.ts";
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { userHome } from "../../config.ts";
+import type { ApprovalPolicyDecision } from "../../approval-policy.ts";
 import { canRememberApproval, isRememberableExecutable, type RememberedApprovalAction } from "../../remembered-approval.ts";
+import { verifyTerminalDirectory } from "../../terminal/cwd.ts";
 import { codexLogin } from "../../secrets/delivery.ts";
 import { isNativeSecretPrompt } from "../../secrets/tools.ts";
-import { CODEX_CLOSED_TOOL_PATH, codexLaunch, createCodexBunPath } from "./launch.ts";
+import { CODEX_CLOSED_TOOL_PATH, codexLaunch, codexStateHome, createCodexBunPath } from "./launch.ts";
+import { effectiveMode } from "../mode.ts";
 import { parseRecordBody, progressTerminal, progressTime, type ChildProgressStatus, type ItemKind, type ItemStatus, type NativeIds, type LimitWindow, type ProgressTerminal, type RecordBody } from "@bosun/protocol";
 import { computeBind, computeQuestionBind, sameBind } from "../bind.ts";
 import {
@@ -22,7 +26,8 @@ import {
   type StartRunResult, type SteerInput, type UserInput, type VerifiedAnswer, type VerifiedApproval, transportGate, withDelivery, type DeliveryEvidence, type TurnSubmission,
 } from "../types.ts";
 import {
-  approvalBinding, approvalMethods, approvalResult, isSpawnTool, mcpElicitation, taskConsentCall, taskElicitationInput,
+  approvalBinding, approvalMethods, approvalResult, evaluateCodexFileChangePolicy, isSpawnTool,
+  isVerifiedManagedWorktree, mcpElicitation, taskConsentCall, taskElicitationInput,
   targetDiscoveryCall, targetDiscoveryElicitation, visibleSpawnInput,
   type ApprovalBinding, type NativeApproval,
 } from "./approvals.ts";
@@ -52,6 +57,11 @@ export interface CodexOptions extends AdapterConfig {
   sandbox?: "read-only" | "workspace-write" | "danger-full-access";
   approvalPolicy?: "never" | "untrusted" | "on-request";
   mode?: BosunMode;
+  modeCap?: BosunMode;
+  /** Additional machine- or repository-configured protected paths (e.g. git core.hooksPath). */
+  protectedPaths?: readonly string[];
+  /** True when launch-time `core.hooksPath` lookup could not be verified; forces file_change policy to fail closed. */
+  hooksPathUnverified?: boolean;
   /** Trusted daemon configuration, shared across processes for native resume. */
   env?: Record<string, string | undefined>;
   /** Explicit per-machine opt-in to API key auth from the configured environment. */
@@ -272,6 +282,8 @@ class CodexAdapter implements RuntimeAdapter {
   private readonly deltas = new Map<string, number>();
   private readonly children = new Map<string, ChildCard>();
   private readonly lastChildTurns = new Map<string, string>();
+  private readonly baseProtectedPaths: readonly string[];
+  private readonly bosunStateRoots: readonly string[];
 
   private constructor(private readonly options: CodexOptions, resume: boolean) {
     this.runtimeGen = options.runtimeGen;
@@ -280,6 +292,16 @@ class CodexAdapter implements RuntimeAdapter {
     this.newId = options.newId ?? defaultNewId;
     this.totalUsage = resume ? undefined : zeroUsage;
     this.model = options.model;
+    const launchEnv = codexLaunch(options).env;
+    const bosunHome = launchEnv.BOSUN_HOME?.trim();
+    this.baseProtectedPaths = [
+      codexStateHome(launchEnv),
+      ...(options.protectedPaths ?? []),
+    ];
+    this.bosunStateRoots = [
+      join(userHome(launchEnv), ".bosun"),
+      ...(bosunHome ? [resolve(bosunHome)] : []),
+    ];
   }
 
   static async open(options: CodexOptions): Promise<CodexAdapter> {
@@ -2176,10 +2198,57 @@ class CodexAdapter implements RuntimeAdapter {
     }
   }
 
+  private evaluateFileChangeApproval(pending: PendingApproval, changes: readonly Change[]): ApprovalPolicyDecision {
+    const mode = this.options.modeCap ? effectiveMode(this.route.mode, this.options.modeCap) : this.route.mode;
+    if (pending.child) return mode === "read_only" ? "deny" : "ask";
+    if (this.options.hooksPathUnverified) {
+      return mode === "read_only" ? "deny" : "ask";
+    }
+    if (this.options.rootIdentity && !verifyTerminalDirectory({ path: resolve(this.options.cwd), ...this.options.rootIdentity })) {
+      return mode === "read_only" ? "deny" : "ask";
+    }
+    const projectRoot = this.options.approvalProjectRoot ? this.options.approvalProjectRoot() : undefined;
+    if (this.options.approvalProjectRoot && !projectRoot) {
+      return mode === "read_only" ? "deny" : "ask";
+    }
+    const rules = this.options.approvalRules?.() ?? [];
+    // Exempt the blanket ~/.bosun (or BOSUN_HOME) ancestor guard ONLY for a currently verified
+    // Bosun-managed worktree root (`<stateRoot>/worktrees/<id>`). All paths outside the active
+    // worktree (state.db, keys, config, logs, sibling worktrees) still fail outsideProject checks,
+    // and dotfiles, git hooks, symlinks, deletes, and traversal inside the worktree remain guarded.
+    const protectedPaths = [
+      ...this.baseProtectedPaths,
+      ...this.bosunStateRoots.filter(
+        stateRoot => !isVerifiedManagedWorktree(this.options.cwd, stateRoot, this.options.rootIdentity),
+      ),
+    ];
+    return evaluateCodexFileChangePolicy(mode, {
+      cwd: this.options.cwd,
+      requestCwd: pending.params.cwd,
+      grantRoot: pending.params.grantRoot,
+      changes,
+      protectedPaths,
+      ...(projectRoot ? { projectRoot } : {}),
+    }, rules);
+  }
+
   private publishApproval(pending: PendingApproval) {
     const request = pending.binding?.request ?? this.newId("approval");
     const changes = this.patches.get(this.patchKey(pending.native));
     const baseBinding = approvalBinding(request, this.runtimeGen, { ...pending, rememberExact: false }, changes);
+    if (baseBinding?.type === "file_change" && changes) {
+      const decision = this.evaluateFileChangeApproval(pending, changes);
+      if (decision === "allow" || decision === "deny") {
+        this.clearPatchTimeout(pending);
+        if (pending.binding) this.completeApproval(pending, "action_changed");
+        const requestId = pending.native.requestId;
+        if (isId(requestId)) {
+          this.approvals.delete(requestId);
+          this.server.reply(requestId, approvalResult(pending, decision === "allow" ? "approve_once" : "decline"));
+        }
+        return;
+      }
+    }
     const rememberAction = baseBinding ? this.rememberActionFor(pending, baseBinding) : undefined;
     if (rememberAction && this.thread && this.options.matchesRememberedApproval?.(rememberAction, this.thread)) {
       this.clearPatchTimeout(pending);

@@ -25,11 +25,15 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 use crate::approvals::{
-    build_approval_request_record, build_approval_resolved_record, build_question_record,
-    build_question_resolved_record, ApprovalChoice, ApprovalResolution, ApprovalScope,
-    ApprovalType, InteractionBroker, McpManager, McpRisk, PendingApprovalDetails,
-    PermissionPolicyStore, QuestionDef, QuestionResolution, RuleEffect,
+    build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
+    build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
+    normalize_permission_mode, ApprovalChoice, ApprovalResolution, ApprovalScope, ApprovalType,
+    InteractionBroker, McpManager, McpRisk, PendingApprovalDetails, PermissionPolicyStore,
+    QuestionDef, QuestionResolution, RuleEffect,
 };
+use crate::browser_share::BrowserShareStore;
+use crate::plan_lifecycle::AutomationStore;
+use crate::wake::{WakeAction, WakeJob, WakeRunDisposition, WakeSchedulerStore, WakeState};
 use crate::config::{
     default_ssh_host, load_or_create_config, load_or_create_identity, save_config, user_home,
     BosunConfig, BosunPaths,
@@ -38,7 +42,8 @@ use crate::crypto::{
     b64u, base32_encode, build_command, build_discovery, build_frame, build_record,
     canonical_bytes, from_b64u, from_b64u_fixed, genesis_hash, hkdf_sha256, hmac_sha256,
     open_command, open_discovery, random_bytes, relay_auth_response, result_command_id,
-    thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole, RelayAuthChallenge,
+    sha256_parts, thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole,
+    RelayAuthChallenge,
 };
 use crate::engine_dispatch;
 use crate::files::{
@@ -118,7 +123,35 @@ use crate::usage_history::{
 const DISCOVERY_REFRESH_SECS: u64 = 600; // 10 minutes
 const WAL_CHECKPOINT_SECS: u64 = 300; // 5 minutes
 const IDLE_REAPER_SECS: u64 = 30;
+const AUTOMATION_TICK_SECS: u64 = 2;
+const MAX_WAKE_JOBS_PER_TICK: usize = 8;
 const SHUTDOWN_DRAIN_SECS: u64 = 5;
+
+/// Result summary of one bounded daemon automation scheduler tick.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutomationTickSummary {
+    pub wakes_claimed: usize,
+    pub wakes_succeeded: usize,
+    pub wakes_notified: usize,
+    pub wakes_queued: usize,
+    pub wakes_blocked: usize,
+    pub wakes_unsupported: usize,
+    pub wakes_failed: usize,
+    pub watches_timed_out: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct TestAdapterFactory(
+    pub(crate) Arc<dyn Fn(&str, RuntimeId) -> Arc<dyn crate::runtimes::RuntimeAdapter> + Send + Sync>,
+);
+
+#[cfg(test)]
+impl std::fmt::Debug for TestAdapterFactory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TestAdapterFactory(..)")
+    }
+}
 
 /// Runtime options for launching the `bosund` daemon engine.
 #[derive(Debug, Clone, Default)]
@@ -145,6 +178,11 @@ pub struct DaemonRunOptions {
     pub allow_unsigned_dev_override: Option<bool>,
     /// Optional deterministic runtime discovery override for hermetic integration tests.
     pub runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
+    /// Optional interval override in milliseconds for the bounded Wake / Watch automation tick.
+    pub automation_tick_ms: Option<u64>,
+    /// Strictly test-only runtime adapter factory installed before startup recovery drains queues.
+    #[cfg(test)]
+    pub(crate) test_adapter_factory: Option<TestAdapterFactory>,
 }
 
 /// Handle to a running native `bosund` daemon instance (for graceful shutdown or integration tests).
@@ -159,6 +197,9 @@ pub struct RunningDaemon {
     pub events: Arc<EventStore>,
     pub queue_store: Arc<QueueStore>,
     pub usage_store: Arc<UsageStore>,
+    pub wake_store: Arc<WakeSchedulerStore>,
+    pub automation_store: Arc<AutomationStore>,
+    pub browser_shares: Arc<BrowserShareStore>,
     pub projects: Arc<ProjectRegistry>,
     pub interactions: Arc<InteractionBroker>,
     pub permissions: Arc<PermissionPolicyStore>,
@@ -185,6 +226,17 @@ impl RunningDaemon {
     /// Returns a cloned shutdown sender to programmatically request graceful shutdown.
     pub fn shutdown_handle(&self) -> watch::Sender<bool> {
         self.shutdown_tx.clone()
+    }
+
+    /// Runs one bounded production automation tick (delivery watch timeouts + due Wake claiming,
+    /// live authorization recheck, durable thread notice emission, and transactional `finish_run`).
+    pub fn tick_automation(&self, now_ms: i64) -> AutomationTickSummary {
+        self.shared.tick_automation(now_ms)
+    }
+
+    /// Returns the daemon's active `Orchestrator` handle (used for subtask inspection & tests).
+    pub fn orchestrator(&self) -> Option<Arc<Orchestrator>> {
+        self.shared.current_orchestrator()
     }
 
     /// Gracefully stops every subsystem, closes all PTYs, cancels pending interactions,
@@ -235,6 +287,9 @@ impl RunningDaemon {
         let _ = self.events.checkpoint_truncate();
         let _ = self.queue_store.checkpoint_truncate();
         let _ = self.usage_store.checkpoint_truncate();
+        let _ = self.wake_store.checkpoint_truncate();
+        let _ = self.automation_store.checkpoint_truncate();
+        let _ = self.browser_shares.checkpoint_truncate();
         drop(self._daemon_lock.take());
         info!("bosund shutdown complete");
     }
@@ -327,6 +382,13 @@ pub async fn start_daemon(
     let events = Arc::new(stores.events);
     let queue_store = Arc::new(stores.queue);
     let usage_store = Arc::new(stores.usage);
+    let wake_store = Arc::new(WakeSchedulerStore::open(&paths.automation_db)?);
+    let automation_store = Arc::new(AutomationStore::open(&paths.automation_db)?);
+    let browser_shares = Arc::new(BrowserShareStore::open(&paths.automation_db)?);
+    let boot_now_ms = Utc::now().timestamp_millis();
+    let _ = wake_store.recover_after_restart(boot_now_ms);
+    let _ = wake_store.on_machine_online(&identity.device, boot_now_ms);
+    let _ = automation_store.check_watch_timeouts(boot_now_ms);
     let projects = Arc::new(ProjectRegistry::load(&paths.home));
 
     let boot_nonce = service::uuid_v4();
@@ -483,6 +545,9 @@ pub async fn start_daemon(
         events: Arc::clone(&events),
         queue_store: Arc::clone(&queue_store),
         usage_store: Arc::clone(&usage_store),
+        wake_store: Arc::clone(&wake_store),
+        automation_store: Arc::clone(&automation_store),
+        browser_shares: Arc::clone(&browser_shares),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -543,7 +608,7 @@ pub async fn start_daemon(
         incoming_target_tasks: Mutex::new(HashMap::new()),
         remote_spawn_commands: Mutex::new(HashMap::new()),
         #[cfg(test)]
-        test_adapter_factory: Mutex::new(None),
+        test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
 
     // Forward outbound `device_direct` frames routed by `DeviceDirectBridge` onto live sockets.
@@ -603,12 +668,22 @@ pub async fn start_daemon(
             local_account: initial_account.clone(),
             local_machine: identity.device.clone(),
             trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
+            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(&queue_engine)),
     ));
+    orchestrator.set_default_decision(cfg.task_policy_default_decision.clone());
+    orchestrator.set_allowed_projects(cfg.task_policy_projects.clone());
+    orchestrator.set_disabled_runtimes(
+        cfg.disabled_runtimes
+            .iter()
+            .filter_map(|s| s.parse::<RuntimeId>().ok()),
+    );
+    for peer in &cfg.task_policy_peers {
+        orchestrator.set_peer_decision(&peer.source, &peer.decision);
+    }
     *shared.orchestrator.lock().unwrap() = Some(Arc::clone(&orchestrator));
 
     // Start LocalRelayBroker unless disabled.
@@ -801,6 +876,7 @@ pub async fn start_daemon(
         let engine_shutdown = shutdown_rx.clone();
         let disable_bg = opts.disable_background_probes;
         let runtime_override = opts.runtime_probe_override.clone();
+        let automation_tick_ms = opts.automation_tick_ms;
         let r_in_tx = remote_in_tx;
         let r_status_tx = remote_status_tx;
         let init_remote_acc = initial_remote_account;
@@ -813,6 +889,7 @@ pub async fn start_daemon(
                 engine_shutdown,
                 disable_bg,
                 runtime_override,
+                automation_tick_ms,
                 init_remote_acc,
                 remote_in_rx,
                 r_in_tx,
@@ -836,6 +913,9 @@ pub async fn start_daemon(
         events,
         queue_store,
         usage_store,
+        wake_store,
+        automation_store,
+        browser_shares,
         projects,
         interactions,
         permissions,
@@ -1184,6 +1264,9 @@ pub(crate) struct EngineShared {
     pub(crate) events: Arc<EventStore>,
     pub(crate) queue_store: Arc<QueueStore>,
     pub(crate) usage_store: Arc<UsageStore>,
+    pub(crate) wake_store: Arc<WakeSchedulerStore>,
+    pub(crate) automation_store: Arc<AutomationStore>,
+    pub(crate) browser_shares: Arc<BrowserShareStore>,
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
@@ -1302,6 +1385,677 @@ impl EngineShared {
             .account_id
             .clone()
             .unwrap_or_else(|| "acc_local".to_owned())
+    }
+
+    /// Returns the strictest effective permission ceiling governing automated Wake/Cron/Webhook work.
+    pub(crate) fn effective_automation_cap(&self) -> PermissionMode {
+        let task_cap = self
+            .config
+            .lock()
+            .unwrap()
+            .task_approval_cap
+            .unwrap_or(PermissionMode::AutoEdit);
+        PermissionMode::strictest(task_cap, self.permissions.mode_cap())
+    }
+
+    /// Verifies that `owner` is currently an active (non-revoked) `DeviceRole::Client`
+    /// in the daemon's verified `DeviceList`. Fails closed before device list sync completes.
+    pub(crate) fn verify_wake_owner_active(&self, owner: &str) -> bool {
+        let list = self.terminal_device_list.lock().unwrap();
+        if list.head().is_none() {
+            return false;
+        }
+        list.require_active(owner, Some(DeviceRole::Client)).is_ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_wake_message_status(
+        &self,
+        thread_id: &str,
+        item_id: &str,
+        status: &str,
+        text: &str,
+        owner: Option<&str>,
+        wake_id: &str,
+        run_id: Option<&str>,
+        handoff_key: Option<&str>,
+        mode: Option<PermissionMode>,
+        queue_seq: Option<u64>,
+        reason: Option<&str>,
+    ) -> Result<(), String> {
+        let mut data = Map::new();
+        data.insert("text".into(), json!(text));
+        data.insert("origin".into(), json!("agent"));
+        data.insert("delivery".into(), json!("queue"));
+        data.insert("wakeId".into(), json!(wake_id));
+        if let Some(o) = owner {
+            data.insert("from".into(), json!(o));
+        }
+        if let Some(r) = run_id {
+            data.insert("wakeRunId".into(), json!(r));
+        }
+        if let Some(k) = handoff_key {
+            data.insert("wakeHandoffKey".into(), json!(k));
+        }
+        if let Some(m) = mode {
+            data.insert("permissionMode".into(), json!(m));
+        }
+        if let Some(pos) = queue_seq {
+            if status != "completed" {
+                data.insert("queue".into(), json!({ "position": pos }));
+            }
+        }
+        if let Some(why) = reason {
+            data.insert("reason".into(), json!(why));
+        }
+        self.emit_thread_record(
+            thread_id,
+            &RecordBody {
+                item: item_id.to_owned(),
+                kind: "user_message".to_owned(),
+                run: None,
+                ts: Utc::now().timestamp_millis(),
+                status: status.to_owned(),
+                data: Value::Object(data),
+                native: None,
+            },
+        )
+        .map(|_| ())
+    }
+
+    fn emit_wake_status_notice(
+        &self,
+        job: &WakeJob,
+        run_id: &str,
+        execution_status: &str,
+        reason: &str,
+        now_ms: i64,
+    ) {
+        if !self.threads.lock().unwrap().contains_key(&job.thread_id) {
+            return;
+        }
+        let (automation_kind, title, body) = if execution_status == "unsupported" {
+            (
+                "wake_unsupported",
+                format!("定时续跑当前不受支持：{}", job.title),
+                format!("当前机器暂不支持继续执行该定时任务（{reason}）。"),
+            )
+        } else {
+            (
+                "wake_blocked",
+                format!("定时唤醒已被阻止：{}", job.title),
+                format!("未满足实时权限、范围或所有者校验（{reason}），已停止执行。"),
+            )
+        };
+        let notice = RecordBody {
+            item: format!("ntc_wake_{}_{}", job.id, run_id),
+            kind: "notice".to_owned(),
+            run: None,
+            ts: now_ms,
+            status: "completed".to_owned(),
+            data: json!({
+                "title": title,
+                "body": body,
+                "automationKind": automation_kind,
+                "wakeAction": job.action,
+                "executionStatus": execution_status,
+                "reason": reason,
+                "wakeId": job.id,
+                "runId": run_id,
+                "permissionMode": job.permission_mode,
+            }),
+            native: None,
+        };
+        let _ = self.emit_thread_record(&job.thread_id, &notice);
+    }
+
+    /// Cancels all still-queued continuation items belonging to `wake_id` and marks their
+    /// signed `user_message` timeline records cancelled.
+    pub(crate) fn cancel_pending_wake_queue_items(&self, wake_id: &str, reason: &str) -> usize {
+        let Some(queue_engine) = self.current_queue_engine() else {
+            return 0;
+        };
+        let cancelled = match queue_engine.cancel_queued_for_wake(wake_id) {
+            Ok(rows) => rows,
+            Err(_) => return 0,
+        };
+        let count = cancelled.len();
+        for row in cancelled {
+            if let Ok(payload) = serde_json::from_str::<Value>(&row.payload_json) {
+                if let (Some(item_id), Some(text)) = (
+                    payload.get("item").and_then(Value::as_str),
+                    payload.get("text").and_then(Value::as_str),
+                ) {
+                    let _ = self.emit_wake_message_status(
+                        &row.thread_id,
+                        item_id,
+                        "cancelled",
+                        text,
+                        payload.get("wakeOwnerDevice").and_then(Value::as_str),
+                        wake_id,
+                        payload.get("wakeRunId").and_then(Value::as_str),
+                        payload.get("wakeHandoffKey").and_then(Value::as_str),
+                        None,
+                        None,
+                        Some(reason),
+                    );
+                }
+            }
+        }
+        count
+    }
+
+    /// Runs one bounded daemon automation scheduler tick:
+    /// 1. Transitions overdue delivery watches to `TimedOut` and emits durable signed thread notices.
+    /// 2. Atomically claims up to `MAX_WAKE_JOBS_PER_TICK` due Wake jobs for this local machine.
+    /// 3. Strictly separates `WakeAction::NotifyOnly` (signed thread notice only) from explicitly
+    ///    authorized `WakeAction::ContinueThread` (durable, idempotent handoff to `QueueEngine`
+    ///    with live owner, account, thread, project scope, mode cap, runtime, and cancellation checks),
+    ///    reporting `notified`, `queued`, `blocked`, or `unsupported` accurately.
+    pub(crate) fn tick_automation(&self, now_ms: i64) -> AutomationTickSummary {
+        let mut summary = AutomationTickSummary::default();
+
+        if let Ok(timed_out) = self.automation_store.check_watch_timeouts(now_ms) {
+            summary.watches_timed_out = timed_out.len();
+            for watch in timed_out {
+                let notice = RecordBody {
+                    item: format!("ntc_watch_timeout_{}", watch.id),
+                    kind: "notice".to_owned(),
+                    run: None,
+                    ts: now_ms,
+                    status: "completed".to_owned(),
+                    data: json!({
+                        "title": format!("外部状态监听超时：{}", watch.workflow),
+                        "body": watch.next_step.as_deref().unwrap_or("状态等待超时，请检查日志后重试监听。"),
+                        "automationKind": "delivery_watch_timeout",
+                        "watchId": watch.id,
+                        "planId": watch.plan_id,
+                        "repo": watch.repo,
+                        "commitSha": watch.commit_sha,
+                        "workflow": watch.workflow,
+                        "environment": watch.environment,
+                    }),
+                    native: None,
+                };
+                let _ = self.emit_thread_record(&watch.thread_id, &notice);
+            }
+        }
+
+        let claimed = match self.wake_store.claim_due_jobs(
+            &self.identity.device,
+            true,
+            now_ms,
+            MAX_WAKE_JOBS_PER_TICK,
+        ) {
+            Ok(list) => list,
+            Err(err) => {
+                warn!(error = %err, "failed to claim due wake jobs");
+                return summary;
+            }
+        };
+        summary.wakes_claimed = claimed.len();
+
+        let current_account = self.current_account_id();
+        let machine_cap = self.effective_automation_cap();
+
+        for item in claimed {
+            let job = &item.job;
+            let is_webhook_source = job
+                .payload
+                .get("source")
+                .and_then(Value::as_str)
+                == Some("webhook");
+
+            // Step 1: Common live account, thread, permission cap, and project scope verification.
+            let common_block: Option<(&'static str, bool, bool)> = if job.account_id != current_account {
+                Some(("account_mismatch", false, true))
+            } else if !self.allows_thread_commands(&job.thread_id) {
+                Some(("thread_disallowed", false, true))
+            } else if !job.permission_mode.within_cap(machine_cap) {
+                Some(("exceeds_machine_permission_cap", false, false))
+            } else {
+                None
+            };
+
+            if let Some((reason, retryable, terminal)) = common_block {
+                let _ = self.wake_store.finish_run_with_disposition(
+                    &job.id,
+                    &item.run_id,
+                    WakeRunDisposition::Blocked {
+                        reason: reason.to_owned(),
+                        retryable,
+                        terminal,
+                    },
+                    now_ms,
+                );
+                self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                summary.wakes_blocked += 1;
+                summary.wakes_failed += 1;
+                continue;
+            }
+
+            let live_thread = self.threads.lock().unwrap().get(&job.thread_id).cloned();
+            let Some(st) = live_thread else {
+                let exists_on_disk = matches!(self.events.get_thread(&job.thread_id), Ok(Some(_)));
+                let (reason, retryable, terminal) = if exists_on_disk {
+                    ("thread_not_ready", true, false)
+                } else {
+                    ("thread_not_found", false, true)
+                };
+                let _ = self.wake_store.finish_run_with_disposition(
+                    &job.id,
+                    &item.run_id,
+                    WakeRunDisposition::Blocked {
+                        reason: reason.to_owned(),
+                        retryable,
+                        terminal,
+                    },
+                    now_ms,
+                );
+                summary.wakes_blocked += 1;
+                summary.wakes_failed += 1;
+                continue;
+            };
+
+            if !job.permission_mode.within_cap(st.mode) {
+                let reason = "exceeds_thread_permission_mode";
+                let _ = self.wake_store.finish_run_with_disposition(
+                    &job.id,
+                    &item.run_id,
+                    WakeRunDisposition::Blocked {
+                        reason: reason.to_owned(),
+                        retryable: false,
+                        terminal: false,
+                    },
+                    now_ms,
+                );
+                self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                summary.wakes_blocked += 1;
+                summary.wakes_failed += 1;
+                continue;
+            }
+
+            let scope_mismatch = match job.action {
+                WakeAction::ContinueThread => st.project_id != job.project_id,
+                WakeAction::NotifyOnly => {
+                    job.project_id.is_some() && st.project_id != job.project_id
+                }
+            };
+            if scope_mismatch {
+                let reason = "project_scope_mismatch";
+                let _ = self.wake_store.finish_run_with_disposition(
+                    &job.id,
+                    &item.run_id,
+                    WakeRunDisposition::Blocked {
+                        reason: reason.to_owned(),
+                        retryable: false,
+                        terminal: false,
+                    },
+                    now_ms,
+                );
+                self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                summary.wakes_blocked += 1;
+                summary.wakes_failed += 1;
+                continue;
+            }
+
+            match job.action {
+                // Path A: Notify-only wakes emit a durable signed notice ONLY and NEVER touch the runtime queue.
+                WakeAction::NotifyOnly => {
+                    let payload_val = &job.payload;
+                    let notice_body = if is_webhook_source {
+                        "已收到认证 Webhook 事件（仅通知，未自动执行未授信载荷）。"
+                    } else {
+                        payload_val
+                            .get("note")
+                            .or_else(|| payload_val.get("prompt"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("已按授权计划触发本线程唤醒提醒。")
+                    };
+                    let notice = RecordBody {
+                        item: format!("ntc_wake_{}_{}", job.id, item.run_id),
+                        kind: "notice".to_owned(),
+                        run: None,
+                        ts: now_ms,
+                        status: "completed".to_owned(),
+                        data: json!({
+                            "title": format!("定时唤醒已触发：{}", job.title),
+                            "body": notice_body,
+                            "automationKind": "wake_fired",
+                            "wakeAction": WakeAction::NotifyOnly,
+                            "executionStatus": "notified",
+                            "wakeId": job.id,
+                            "runId": item.run_id,
+                            "dedupKey": item.dedup_key,
+                            "wakeKind": job.kind,
+                            "permissionMode": job.permission_mode,
+                            "scheduledForMs": item.scheduled_for_ms,
+                            "payload": payload_val,
+                        }),
+                        native: None,
+                    };
+
+                    match self.emit_thread_record(&job.thread_id, &notice) {
+                        Ok(_) => {
+                            let _ = self.wake_store.finish_run_with_disposition(
+                                &job.id,
+                                &item.run_id,
+                                WakeRunDisposition::Notified,
+                                now_ms,
+                            );
+                            summary.wakes_notified += 1;
+                            summary.wakes_succeeded += 1;
+                        }
+                        Err(err) => {
+                            let _ = self.wake_store.finish_run_with_disposition(
+                                &job.id,
+                                &item.run_id,
+                                WakeRunDisposition::Failed { error: err },
+                                now_ms,
+                            );
+                            summary.wakes_failed += 1;
+                        }
+                    }
+                }
+
+                // Path B: Explicitly authorized continuation wakes durably hand off to `QueueEngine`.
+                WakeAction::ContinueThread => {
+                    if is_webhook_source {
+                        let reason = "untrusted_webhook_source";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: true,
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    }
+
+                    let Some(owner) = job
+                        .owner_device_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let reason = "missing_owner_device";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: true,
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    };
+
+                    if !self.verify_wake_owner_active(owner) {
+                        let reason = "owner_revoked";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: false,
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    }
+
+                    let Some(prompt) = job
+                        .continuation_prompt
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        let reason = "missing_continuation_prompt";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: true,
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    };
+
+                    let runtime_disabled = self
+                        .config
+                        .lock()
+                        .unwrap()
+                        .disabled_runtimes
+                        .iter()
+                        .any(|d| d == st.runtime.as_str());
+                    if runtime_disabled {
+                        let reason = "runtime_disabled";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: false,
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(job, &item.run_id, "blocked", reason, now_ms);
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    }
+
+                    let runtime_supported = {
+                        let cached = self.cached_runtimes.lock().unwrap();
+                        cached.is_empty()
+                            || cached.iter().any(|rt| rt.id == st.runtime && rt.installed)
+                    };
+                    if !runtime_supported {
+                        let reason = "runtime_unavailable";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Unsupported {
+                                reason: reason.to_owned(),
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(
+                            job,
+                            &item.run_id,
+                            "unsupported",
+                            reason,
+                            now_ms,
+                        );
+                        summary.wakes_unsupported += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    }
+
+                    let Some(queue_engine) = self.current_queue_engine() else {
+                        let reason = "queue_unavailable";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Unsupported {
+                                reason: reason.to_owned(),
+                            },
+                            now_ms,
+                        );
+                        self.emit_wake_status_notice(
+                            job,
+                            &item.run_id,
+                            "unsupported",
+                            reason,
+                            now_ms,
+                        );
+                        summary.wakes_unsupported += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    };
+
+                    // Final cancellation/pause race guard right before durable queue handoff.
+                    let still_running = matches!(
+                        self.wake_store.get_job(&job.id),
+                        Ok(Some(fresh)) if fresh.state == WakeState::Running
+                    );
+                    if !still_running {
+                        let reason = "cancelled_before_handoff";
+                        let _ = self.wake_store.finish_run_with_disposition(
+                            &job.id,
+                            &item.run_id,
+                            WakeRunDisposition::Blocked {
+                                reason: reason.to_owned(),
+                                retryable: false,
+                                terminal: false,
+                            },
+                            now_ms,
+                        );
+                        summary.wakes_blocked += 1;
+                        summary.wakes_failed += 1;
+                        continue;
+                    }
+
+                    // Strict non-escalation: effective mode is always bounded by job, thread, and machine cap.
+                    let effective_mode = PermissionMode::strictest(
+                        PermissionMode::strictest(job.permission_mode, st.mode),
+                        machine_cap,
+                    );
+                    let digest = sha256_parts(&[b"bosun-wake-item", item.handoff_key.as_bytes()]);
+                    let msg_item_id = format!("itm_wake_{}", b64u(&digest[..12]));
+                    let queue_payload = json!({
+                        "text": prompt,
+                        "item": msg_item_id,
+                        "origin": "agent",
+                        "from": owner,
+                        "delivery": "queue",
+                        "wakeId": job.id,
+                        "wakeRunId": item.run_id,
+                        "wakeHandoffKey": item.handoff_key,
+                        "wakeOwnerDevice": owner,
+                        "wakePermissionMode": effective_mode,
+                        "wakeProjectId": job.project_id,
+                    });
+
+                    let (ack, newly_enqueued) = match queue_engine.store().enqueue_idempotent(
+                        &job.thread_id,
+                        &queue_payload.to_string(),
+                        QueueVia::Agent,
+                        &item.handoff_key,
+                        Some(&job.id),
+                    ) {
+                        Ok(pair) => pair,
+                        Err(err) => {
+                            let _ = self.wake_store.finish_run_with_disposition(
+                                &job.id,
+                                &item.run_id,
+                                WakeRunDisposition::Failed {
+                                    error: format!("queue_enqueue_failed:{err}"),
+                                },
+                                now_ms,
+                            );
+                            summary.wakes_failed += 1;
+                            continue;
+                        }
+                    };
+
+                    if newly_enqueued {
+                        if let Err(err) = self.emit_wake_message_status(
+                            &job.thread_id,
+                            &msg_item_id,
+                            "pending",
+                            prompt,
+                            Some(owner),
+                            &job.id,
+                            Some(&item.run_id),
+                            Some(&item.handoff_key),
+                            Some(effective_mode),
+                            Some(ack.queue_seq),
+                            None,
+                        ) {
+                            let _ = queue_engine.remove(&job.thread_id, &ack.id);
+                            let _ = self.wake_store.finish_run_with_disposition(
+                                &job.id,
+                                &item.run_id,
+                                WakeRunDisposition::Failed { error: err },
+                                now_ms,
+                            );
+                            summary.wakes_failed += 1;
+                            continue;
+                        }
+
+                        let notice = RecordBody {
+                            item: format!("ntc_wake_{}_{}", job.id, item.run_id),
+                            kind: "notice".to_owned(),
+                            run: None,
+                            ts: now_ms,
+                            status: "completed".to_owned(),
+                            data: json!({
+                                "title": format!("定时续跑已入队：{}", job.title),
+                                "body": prompt,
+                                "automationKind": "wake_fired",
+                                "wakeAction": WakeAction::ContinueThread,
+                                "executionStatus": "queued",
+                                "queueItemId": ack.id,
+                                "queueSeq": ack.queue_seq,
+                                "wakeId": job.id,
+                                "runId": item.run_id,
+                                "dedupKey": item.dedup_key,
+                                "handoffKey": item.handoff_key,
+                                "wakeKind": job.kind,
+                                "ownerDevice": owner,
+                                "permissionMode": effective_mode,
+                                "scheduledForMs": item.scheduled_for_ms,
+                            }),
+                            native: None,
+                        };
+                        let _ = self.emit_thread_record(&job.thread_id, &notice);
+                    }
+
+                    let _ = self.wake_store.finish_run_with_disposition(
+                        &job.id,
+                        &item.run_id,
+                        WakeRunDisposition::Queued {
+                            queue_item_id: ack.id.clone(),
+                        },
+                        now_ms,
+                    );
+                    if newly_enqueued
+                        || self.queue_store.list_pending(&job.thread_id).is_ok_and(|(_, rows)| {
+                            rows.iter().any(|r| !r.held && r.status == crate::protocol::QueueStatus::Queued)
+                        })
+                    {
+                        queue_engine.wake_pump(&job.thread_id);
+                    }
+                    summary.wakes_queued += 1;
+                    summary.wakes_succeeded += 1;
+                }
+            }
+        }
+
+        summary
     }
 
     pub(crate) fn sync_terminal_device_list(&self, list: &DeviceList) {
@@ -2294,6 +3048,98 @@ fn parse_approval_type_wire(s: &str) -> ApprovalType {
     }
 }
 
+fn attach_plan_review_extra_fields(rec: &mut RecordBody, details: &PendingApprovalDetails) {
+    let Some(obj) = rec.data.as_object_mut() else {
+        return;
+    };
+    if let Some(title) = details
+        .title
+        .as_deref()
+        .or_else(|| details.action.get("title").and_then(Value::as_str))
+    {
+        obj.insert("title".into(), Value::String(title.to_owned()));
+    }
+    if let Some(decisions) = details.action.get("decisions") {
+        obj.insert("decisions".into(), decisions.clone());
+    }
+}
+
+fn build_waiting_interaction_record(
+    item_id: String,
+    run_id: Option<String>,
+    ts: i64,
+    request_id: &str,
+    bind: &str,
+    details: &PendingApprovalDetails,
+) -> RecordBody {
+    if details.plan_hash.is_some() {
+        let markdown = details
+            .action
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_mode = details
+            .action
+            .get("currentMode")
+            .and_then(Value::as_str)
+            .and_then(normalize_permission_mode)
+            .unwrap_or(PermissionMode::AutoEdit);
+        if let Ok(mut rec) = build_plan_review_record(
+            item_id.clone(),
+            run_id.clone(),
+            ts,
+            request_id,
+            markdown,
+            &details.plan_modes,
+            current_mode,
+            &details.runtime_gen,
+        ) {
+            attach_plan_review_extra_fields(&mut rec, details);
+            return rec;
+        }
+    }
+    build_approval_request_record(item_id, run_id, ts, request_id, bind, details)
+}
+
+fn build_resolved_interaction_record(
+    item_id: String,
+    run_id: Option<String>,
+    ts: i64,
+    request_id: &str,
+    bind: &str,
+    details: &PendingApprovalDetails,
+    resolution: &ApprovalResolution,
+) -> RecordBody {
+    if details.plan_hash.is_some() {
+        let markdown = details
+            .action
+            .get("markdown")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let current_mode = details
+            .action
+            .get("currentMode")
+            .and_then(Value::as_str)
+            .and_then(normalize_permission_mode)
+            .unwrap_or(PermissionMode::AutoEdit);
+        if let Ok(mut rec) = build_plan_review_resolved_record(
+            item_id.clone(),
+            run_id.clone(),
+            ts,
+            request_id,
+            markdown,
+            &details.plan_modes,
+            current_mode,
+            &details.runtime_gen,
+            resolution,
+        ) {
+            attach_plan_review_extra_fields(&mut rec, details);
+            return rec;
+        }
+    }
+    build_approval_resolved_record(item_id, run_id, ts, request_id, bind, details, resolution)
+}
+
 /// Formats a command value matching `nativeCommand` in `apps/bosund/src/adapters/codex/records.ts`
 /// and `command()` in `apps/client/src/data/record-view.ts:48` (`string[] | { shell: string } | null`).
 fn native_command_value(raw: &Value) -> Value {
@@ -2881,11 +3727,13 @@ fn flush_unsettled_turn_state(
                 rule_id: None,
                 mode: None,
                 effective_mode: None,
+                plan_steps: None,
+                plan_decisions: None,
                 feedback: None,
                 cancelled: true,
                 cancel_reason: Some(cancel_reason.to_owned()),
             };
-            let rec = build_approval_resolved_record(
+            let rec = build_resolved_interaction_record(
                 details.item_id.clone(),
                 Some(run_id.to_owned()),
                 now_ts,
@@ -3116,10 +3964,131 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 })
                 .unwrap_or(RuntimeId::Claude);
 
-            let mode = thread_meta
+            let mut mode = thread_meta
                 .as_ref()
                 .map(|t| t.mode)
                 .unwrap_or(PermissionMode::Auto);
+
+            // Live re-verification for queued Wake continuation turns (including after daemon restart):
+            // enforce cancellation/pause, owner active client, account, project scope, non-webhook source,
+            // runtime policy, and strict non-escalation before starting any runtime turn.
+            let wake_continuation = payload
+                .get("wakeId")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            if let Some(ref wake_id) = wake_continuation {
+                let wake_item_id = payload.get("item").and_then(Value::as_str);
+                let wake_run_id = payload.get("wakeRunId").and_then(Value::as_str);
+                let wake_handoff_key = payload.get("wakeHandoffKey").and_then(Value::as_str);
+                let wake_owner_payload = payload.get("wakeOwnerDevice").and_then(Value::as_str);
+                let cap = self.shared.effective_automation_cap();
+                let current_account = self.shared.current_account_id();
+                let runtime_disabled = self
+                    .shared
+                    .config
+                    .lock()
+                    .unwrap()
+                    .disabled_runtimes
+                    .iter()
+                    .any(|d| d == runtime.as_str());
+
+                let block_reason: Option<(&'static str, Option<WakeJob>)> = match self
+                    .shared
+                    .wake_store
+                    .get_job(wake_id)
+                {
+                    Ok(None) => Some(("wake_deleted", None)),
+                    Err(_) => Some(("wake_store_unavailable", None)),
+                    Ok(Some(job)) => {
+                        let owner = job
+                            .owner_device_id
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let is_webhook = job
+                            .payload
+                            .get("source")
+                            .and_then(Value::as_str)
+                            == Some("webhook");
+                        if job.state == WakeState::Cancelled {
+                            Some(("wake_cancelled", Some(job)))
+                        } else if job.state == WakeState::Paused {
+                            Some(("wake_paused", Some(job)))
+                        } else if job.action != WakeAction::ContinueThread || is_webhook {
+                            Some(("wake_untrusted_action", Some(job)))
+                        } else if job.account_id != current_account {
+                            Some(("wake_account_mismatch", Some(job)))
+                        } else if owner.is_none()
+                            || !self.shared.verify_wake_owner_active(owner.unwrap())
+                        {
+                            Some(("wake_owner_revoked", Some(job)))
+                        } else if !job.permission_mode.within_cap(cap) {
+                            Some(("wake_exceeds_machine_permission_cap", Some(job)))
+                        } else if let Some(ref st) = thread_meta {
+                            if !job.permission_mode.within_cap(st.mode) {
+                                Some(("wake_exceeds_thread_permission_mode", Some(job)))
+                            } else if st.project_id != job.project_id {
+                                Some(("wake_project_scope_mismatch", Some(job)))
+                            } else if runtime_disabled {
+                                Some(("wake_runtime_disabled", Some(job)))
+                            } else {
+                                // Clamp strictly so a wake continuation can never escalate permission.
+                                mode = PermissionMode::strictest(
+                                    PermissionMode::strictest(st.mode, job.permission_mode),
+                                    cap,
+                                );
+                                None
+                            }
+                        } else {
+                            Some(("thread_not_ready", Some(job)))
+                        }
+                    }
+                };
+
+                if let Some((reason, job_opt)) = block_reason {
+                    if let Some(item_id) = wake_item_id {
+                        let _ = self.shared.emit_wake_message_status(
+                            thread_id,
+                            item_id,
+                            "cancelled",
+                            &prompt,
+                            wake_owner_payload,
+                            wake_id,
+                            wake_run_id,
+                            wake_handoff_key,
+                            None,
+                            None,
+                            Some(reason),
+                        );
+                    }
+                    if let Some(ref job) = job_opt {
+                        self.shared.emit_wake_status_notice(
+                            job,
+                            wake_run_id.unwrap_or("dispatch"),
+                            "blocked",
+                            reason,
+                            Utc::now().timestamp_millis(),
+                        );
+                    }
+                    return DispatchOutcome::Failed(reason.to_owned());
+                }
+
+                if let Some(item_id) = wake_item_id {
+                    let _ = self.shared.emit_wake_message_status(
+                        thread_id,
+                        item_id,
+                        "completed",
+                        &prompt,
+                        wake_owner_payload,
+                        wake_id,
+                        wake_run_id,
+                        wake_handoff_key,
+                        Some(mode),
+                        None,
+                        None,
+                    );
+                }
+            }
             let model = payload["model"]
                 .as_str()
                 .map(str::to_owned)
@@ -3321,13 +4290,19 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             .map(|t| t.attempt_id)
                     })
                 });
+            let active_depth = payload["depth"]
+                .as_u64()
+                .and_then(|d| u8::try_from(d).ok())
+                .unwrap_or(if is_child_thread { 1 } else { 0 });
             let task_mcp_session = self.shared.current_task_mcp().map(|srv| {
                 srv.begin_turn(crate::task_mcp::ActiveTurnBinding {
                     thread_id: thread_id.to_owned(),
                     run_id: run_id.clone(),
                     mode,
                     runtime_gen: "gen_1".to_owned(),
+                    project_id: project_id.clone(),
                     is_child: is_child_thread,
+                    depth: active_depth,
                     task_id: task_id.clone(),
                     attempt_id: active_attempt_id.clone(),
                 })
@@ -3389,6 +4364,23 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             res_from.as_deref(),
                             res_attempt,
                         );
+                    }
+                    if let Some(ref wake_id) = wake_continuation {
+                        if let Some(item_id) = payload.get("item").and_then(Value::as_str) {
+                            let _ = self.shared.emit_wake_message_status(
+                                thread_id,
+                                item_id,
+                                "cancelled",
+                                &prompt,
+                                payload.get("wakeOwnerDevice").and_then(Value::as_str),
+                                wake_id,
+                                payload.get("wakeRunId").and_then(Value::as_str),
+                                payload.get("wakeHandoffKey").and_then(Value::as_str),
+                                None,
+                                None,
+                                Some("runtime_start_failed"),
+                            );
+                        }
                     }
                     if has_thread_key {
                         // Failed runs are lifecycle metadata. Provide a visible timeline
@@ -4570,7 +5562,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             pending_approvals
                                 .insert(request_id.clone(), (bind.clone(), details.clone()));
                             if has_thread_key {
-                                let rec = build_approval_request_record(
+                                let rec = build_waiting_interaction_record(
                                     item_id,
                                     Some(stream_run.clone()),
                                     Utc::now().timestamp_millis(),
@@ -4599,21 +5591,26 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     let choice = ApprovalChoice::parse(&decision)
                                         .unwrap_or(ApprovalChoice::Decline);
                                     let cancelled = choice == ApprovalChoice::Cancel || decision == "cancelled";
-                                    ApprovalResolution {
-                                        request: request_id,
-                                        item_id,
-                                        thread: stream_tid.clone(),
-                                        decision: choice,
-                                        scope: ApprovalScope::Once,
-                                        by: stream_shared.identity.device.clone(),
-                                        at: now_ms,
-                                        rule_id: None,
-                                        mode: None,
-                                        effective_mode: None,
-                                        feedback: None,
-                                        cancelled,
-                                        cancel_reason: cancelled.then(|| "cancelled".to_owned()),
-                                    }
+                                    stream_shared
+                                        .interactions
+                                        .resolved_approval(&request_id)
+                                        .unwrap_or_else(|| ApprovalResolution {
+                                            request: request_id,
+                                            item_id,
+                                            thread: stream_tid.clone(),
+                                            decision: choice,
+                                            scope: ApprovalScope::Once,
+                                            by: stream_shared.identity.device.clone(),
+                                            at: now_ms,
+                                            rule_id: None,
+                                            mode: None,
+                                            effective_mode: None,
+                                            plan_steps: None,
+                                            plan_decisions: None,
+                                            feedback: None,
+                                            cancelled,
+                                            cancel_reason: cancelled.then(|| "cancelled".to_owned()),
+                                        })
                                 }
                                 _ => unreachable!(),
                             };
@@ -4621,7 +5618,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 if !has_thread_key {
                                     continue;
                                 }
-                                if resolution.feedback.is_some() {
+                                if details.plan_hash.is_none() && resolution.feedback.is_some() {
                                     if runtime != RuntimeId::Codex
                                         || !details.supports_native_decline_feedback()
                                         || details.item_id != resolution.item_id
@@ -4649,8 +5646,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                         });
                                     }
                                 }
-                                let rec = build_approval_resolved_record(
-                                    &resolution.item_id,
+                                let rec = build_resolved_interaction_record(
+                                    resolution.item_id.clone(),
                                     Some(stream_run.clone()),
                                     now_ms,
                                     &resolution.request,
@@ -6048,12 +7045,22 @@ fn refresh_orchestrator_account(
             local_account: account.to_owned(),
             local_machine: shared.identity.device.clone(),
             trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
+            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
             allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(queue_engine)),
     ));
+    fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
+    fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
+    fresh_orch.set_disabled_runtimes(
+        cfg.disabled_runtimes
+            .iter()
+            .filter_map(|s| s.parse::<RuntimeId>().ok()),
+    );
+    for peer in &cfg.task_policy_peers {
+        fresh_orch.set_peer_decision(&peer.source, &peer.decision);
+    }
     *shared.orchestrator.lock().unwrap() = Some(fresh_orch);
 }
 
@@ -6098,6 +7105,7 @@ async fn run_in_process_engine(
     mut shutdown_rx: watch::Receiver<bool>,
     disable_background_probes: bool,
     runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
+    automation_tick_ms: Option<u64>,
     initial_remote_account: Option<String>,
     mut remote_in_rx: mpsc::UnboundedReceiver<Value>,
     remote_in_tx: mpsc::UnboundedSender<Value>,
@@ -6294,6 +7302,17 @@ async fn run_in_process_engine(
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     checkpoint_interval.tick().await;
 
+    let auto_period = Duration::from_millis(
+        automation_tick_ms
+            .unwrap_or(AUTOMATION_TICK_SECS * 1_000)
+            .max(50),
+    );
+    let mut automation_interval = tokio::time::interval(auto_period);
+    automation_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    automation_interval.tick().await;
+    // Run one immediate catch-up tick now that persisted threads are rehydrated and online.
+    let _ = shared.tick_automation(Utc::now().timestamp_millis());
+
     let mut dynamic_remote_handle: Option<JoinHandle<()>> = None;
 
     // 7. Main engine event loop.
@@ -6463,10 +7482,17 @@ async fn run_in_process_engine(
                     spawn_background_runtime_probes(Arc::clone(&shared), false);
                 }
             }
+            _ = automation_interval.tick() => {
+                let _ = shared.tick_automation(Utc::now().timestamp_millis());
+            }
             _ = checkpoint_interval.tick() => {
+                let _ = shared.tick_automation(Utc::now().timestamp_millis());
                 let _ = shared.events.checkpoint_truncate();
                 let _ = shared.queue_store.checkpoint_truncate();
                 let _ = shared.usage_store.checkpoint_truncate();
+                let _ = shared.wake_store.checkpoint_truncate();
+                let _ = shared.automation_store.checkpoint_truncate();
+                let _ = shared.browser_shares.checkpoint_truncate();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
@@ -6840,7 +7866,9 @@ async fn bootstrap_in_process_session(
             let msg = recv_or_shutdown(client, shutdown_rx).await?;
             match msg.get("t").and_then(Value::as_str).unwrap_or_default() {
                 "dev" => {
-                    let _ = list.append(&msg);
+                    if list.append(&msg).is_ok() {
+                        shared.sync_terminal_device_list(&list);
+                    }
                 }
                 "cmd" => buffered_cmds.push(msg),
                 "devs_end" => {
@@ -6855,6 +7883,7 @@ async fn bootstrap_in_process_session(
             break;
         }
     }
+    shared.sync_terminal_device_list(&list);
 
     // 4. Catch up grants (`grants`) and unlock account & thread keys.
     let mut account_keys: HashMap<String, [u8; 32]> = HashMap::new();
@@ -6883,7 +7912,9 @@ async fn bootstrap_in_process_session(
                     );
                 }
                 "dev" => {
-                    let _ = list.append(&msg);
+                    if list.append(&msg).is_ok() {
+                        shared.sync_terminal_device_list(&list);
+                    }
                 }
                 "cmd" => buffered_cmds.push(msg),
                 "grants_end" => {
@@ -6927,7 +7958,9 @@ async fn bootstrap_in_process_session(
                     }
                 }
                 "dev" => {
-                    let _ = list.append(&msg);
+                    if list.append(&msg).is_ok() {
+                        shared.sync_terminal_device_list(&list);
+                    }
                 }
                 "grant" => {
                     apply_opened_grant(
@@ -6975,7 +8008,9 @@ async fn bootstrap_in_process_session(
                     apply_account_setting_envelope(&msg, &list, &account_keys, shared);
                 }
                 "dev" => {
-                    let _ = list.append(&msg);
+                    if list.append(&msg).is_ok() {
+                        shared.sync_terminal_device_list(&list);
+                    }
                 }
                 "grant" => {
                     apply_opened_grant(
@@ -8231,6 +9266,7 @@ async fn handle_inbound_message(
     match t {
         "dev" => {
             if session.list.append(msg).is_ok() {
+                shared.sync_terminal_device_list(&session.list);
                 session.sync_orchestrator_peers(shared);
                 shared.direct_lan.update_device_list(&session.list);
             }
@@ -8793,7 +9829,9 @@ async fn handle_local_ipc_request(
                         effort: clean_effort.clone(),
                         prompt: prompt.clone(),
                         peers: vec![],
+                        depends_on: vec![],
                         created_at: Utc::now().timestamp_millis(),
+                        not_after_ms: None,
                     };
 
                     let decision_preview = orch.evaluate_spawn(&req);
@@ -14226,6 +15264,7 @@ done
         daemon.shutdown().await;
     }
 
+
     #[tokio::test]
     async fn startup_resync_recovers_cleanly_after_interrupted_mid_tail_replay() {
         let dir = tempdir().unwrap();
@@ -14540,7 +15579,9 @@ done
             run_id: "run_live_mode".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -14611,7 +15652,9 @@ done
             run_id: "run_sec_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: Some("prj_1".into()),
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -14698,7 +15741,9 @@ done
             effort: None,
             prompt: "ping".into(),
             peers: Vec::new(),
+            depends_on: Vec::new(),
             created_at: now,
+            not_after_ms: None,
         })
         .unwrap();
 
@@ -15229,6 +16274,7 @@ done
         daemon.shutdown().await;
     }
 
+
     #[tokio::test]
     async fn task_mcp_lost_socket_and_ended_parent_withdraw_exact_approval() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -15257,7 +16303,9 @@ done
             let (endpoint, guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
                 thread_id: tid.to_owned(), run_id: run_id.clone(),
                 mode: PermissionMode::ApprovalRequired, runtime_gen: "gen_fixture".into(),
-                is_child: false, task_id: None, attempt_id: None,
+                project_id: None,
+                is_child: false,
+                depth: 0, task_id: None, attempt_id: None,
             });
             let body = json!({
                 "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -15719,6 +16767,7 @@ done
         drop(client);
         daemon.shutdown().await;
     }
+
 
     #[tokio::test]
     async fn usage_consent_gates_reads_allows_subset_remembers_deny_and_survives_restart() {
@@ -17649,7 +18698,9 @@ done
             run_id: "run_xm_parent_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18049,7 +19100,9 @@ done
             run_id: "run_xm_parent_2".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18221,7 +19274,9 @@ done
             run_id: "run_xm_parent_3".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18305,7 +19360,10 @@ done
                 effort: None,
                 prompt: "Rejected on target".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let wait3_auth = endpoint3.auth_header.clone();
@@ -18379,7 +19437,9 @@ done
             run_id: "run_xm_parent_4".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_1".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18402,7 +19462,10 @@ done
                 effort: None,
                 prompt: "Raw command_result rejected".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         parent_daemon
@@ -18791,7 +19854,9 @@ done
             run_id: "run_drop_1".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_parent".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18811,7 +19876,10 @@ done
                 effort: None,
                 prompt: "task 1".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
 
@@ -18908,7 +19976,9 @@ done
             run_id: "run_receipt_2".into(),
             mode: PermissionMode::ApprovalRequired,
             runtime_gen: "gen_parent".into(),
+            project_id: None,
             is_child: false,
+            depth: 0,
             task_id: None,
             attempt_id: None,
         });
@@ -18928,7 +19998,10 @@ done
                 effort: None,
                 prompt: "task 2".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task2, _) = orch
@@ -19010,7 +20083,10 @@ done
                 effort: None,
                 prompt: "task 3".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task3, _) = orch
@@ -19064,7 +20140,10 @@ done
                 effort: None,
                 prompt: "task 4".into(),
                 peers: Vec::new(),
+
+                depends_on: Vec::new(),
                 created_at: Utc::now().timestamp_millis(),
+                not_after_ms: None,
             })
             .unwrap();
         let (done_task4, _) = orch
@@ -19272,5 +20351,2402 @@ done
         );
         assert!(rt_outdated.summary.quota_groups.is_none());
         assert_eq!(rt_outdated.summary.healthy, Some(false));
+    }
+
+    #[tokio::test]
+    async fn auto_edit_default_spawns_three_routine_and_trusted_remote_subtasks_with_zero_extra_approvals() {
+        let dir = tempdir().unwrap();
+        let proj_dir = dir.path().join("auto-orch-demo");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj, _) = daemon
+            .projects
+            .add_path(&proj_dir, Some("auto-proj"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        // 1. Default thread_create WITHOUT `mode` field MUST default to `auto_edit` (AutoEdit)!
+        let nonce = b64u(&random_bytes::<16>());
+        let parent_tid = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
+        let create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_auto_default",
+            json!({
+                "op": "thread_create",
+                "thread": parent_tid,
+                "nonce": nonce,
+                "project": proj.id,
+                "runtime": "codex",
+            }),
+        )
+        .await;
+        assert_eq!(create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&parent_tid),
+            Some(PermissionMode::AutoEdit),
+            "new sessions must default to AutoEdit when mode is omitted"
+        );
+
+        let mcp = daemon
+            .shared
+            .current_task_mcp()
+            .expect("embedded task_mcp server must start");
+        let orch = daemon.shared.current_orchestrator().unwrap();
+
+        // Register two remote same-account peers:
+        // - `peer_trusted`: explicitly configured with `trusted_auto_accept: true` & cap `auto_edit`
+        // - `peer_untrusted`: newly joined peer with default `trusted_auto_accept: false`
+        let peer_trusted = crate::crypto::create_device(DeviceRole::Machine);
+        let peer_untrusted = crate::crypto::create_device(DeviceRole::Machine);
+        let peer_other_acct = crate::crypto::create_device(DeviceRole::Machine);
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_trusted.device.clone(),
+            account_id: bundle.account.clone(),
+            active: true,
+            box_public: peer_trusted.box_public,
+            sign_public: peer_trusted.sign_public,
+        });
+        orch.set_remote_target_policy(
+            &peer_trusted.device,
+            crate::orchestration::RemoteTargetPolicy {
+                trusted_auto_accept: true,
+                explicit_reject: false,
+                cap: PermissionMode::AutoEdit,
+                online: true,
+                projects: vec!["prj_remote_gpu".into()],
+                runtimes: vec![RuntimeId::Claude, RuntimeId::Codex],
+            },
+        );
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_untrusted.device.clone(),
+            account_id: bundle.account.clone(),
+            active: true,
+            box_public: peer_untrusted.box_public,
+            sign_public: peer_untrusted.sign_public,
+        });
+        orch.register_peer_machine(TrustedPeerMachine {
+            device_id: peer_other_acct.device.clone(),
+            account_id: "acc_different_account_999999999".into(),
+            active: true,
+            box_public: peer_other_acct.box_public,
+            sign_public: peer_other_acct.sign_public,
+        });
+
+        let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_auto_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port: u16 = endpoint
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .unwrap();
+
+        // 2. Spawn 3 routine local subtasks sequentially under AutoEdit -> 0 approval cards!
+        let mut spawned_ids = Vec::new();
+        for idx in 1..=3 {
+            let (st, resp) = post_task_mcp(
+                port,
+                &endpoint.auth_header,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("req_local_{idx}"),
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": daemon.identity.device,
+                            "project": proj.id,
+                            "runtime": if idx == 2 { "claude" } else { "codex" },
+                            "text": format!("Routine subtask #{idx} within workspace"),
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(
+                !resp["result"]["isError"].as_bool().unwrap_or(false),
+                "routine local subtask #{idx} must succeed without error: {resp}"
+            );
+            let parsed: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed["mode"], "auto_edit", "must NEVER escalate to full_access");
+            spawned_ids.push(parsed["task"].as_str().unwrap().to_owned());
+        }
+
+        // Duplicate/reconnected JSON-RPC request_id MUST return identical task ID (no duplicate child)!
+        let (_st_dup, resp_dup) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_local_1",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Routine subtask #1 within workspace",
+                    }
+                }
+            }),
+        )
+        .await;
+        let dup_parsed: Value =
+            serde_json::from_str(resp_dup["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(dup_parsed["task"], spawned_ids[0]);
+
+        // 3. Trusted & authorized cross-machine spawn -> 0 extra confirmations!
+        let (_st_remote, resp_remote) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_remote_trusted",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": peer_trusted.device,
+                        "project": "prj_remote_gpu",
+                        "runtime": "codex",
+                        "text": "Run GPU benchmark on trusted remote machine",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !resp_remote["result"]["isError"].as_bool().unwrap_or(false),
+            "trusted remote spawn must succeed with 0 extra confirmations: {resp_remote}"
+        );
+        let remote_parsed: Value =
+            serde_json::from_str(resp_remote["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(remote_parsed["target"], peer_trusted.device);
+        assert_eq!(remote_parsed["mode"], "auto_edit");
+
+        // Verify ZERO approval_request cards were emitted for all 3 routine local + 1 trusted remote!
+        let approval_count_after_auto = daemon
+            .events
+            .read_records(&parent_tid, 0, 0, 256)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+            .filter(|r| r.kind == "approval_request")
+            .count();
+        assert_eq!(
+            approval_count_after_auto, 0,
+            "AutoEdit routine local + trusted remote spawns must produce 0 approval cards"
+        );
+
+        // 4. Over-cap privilege escalation (`full_access` under `auto_edit`) MUST be rejected!
+        let (_st_esc, resp_esc) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_over_cap",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "mode": "full_access",
+                        "text": "Attempt privilege escalation",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_esc["result"]["isError"], true);
+        let esc_err: Value =
+            serde_json::from_str(resp_esc["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(esc_err["error"], "policy_rejected");
+
+        // 5. Cross-account dispatch MUST be rejected!
+        let (_st_xacct, resp_xacct) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_cross_acct",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": peer_other_acct.device,
+                        "project": "prj_other",
+                        "runtime": "codex",
+                        "text": "Cross account attempt",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_xacct["result"]["isError"], true);
+        let xacct_err: Value =
+            serde_json::from_str(resp_xacct["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(xacct_err["error"], "wrong_account");
+
+        // 6. Untrusted remote machine batch of 2 tasks -> MUST consolidate into 1 single scope confirmation!
+        let untrusted_auth = endpoint.auth_header.clone();
+        let untrusted_target = peer_untrusted.device.clone();
+        let spawn_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &untrusted_auth,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "req_untrusted_batch",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_tasks",
+                        "arguments": {
+                            "tasks": [
+                                {
+                                    "target": untrusted_target,
+                                    "project": "prj_new_box",
+                                    "runtime": "codex",
+                                    "text": "Untrusted batch task 1"
+                                },
+                                {
+                                    "target": untrusted_target,
+                                    "project": "prj_new_box",
+                                    "runtime": "claude",
+                                    "text": "Untrusted batch task 2"
+                                }
+                            ]
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        // Wait for the single consolidated approval card, inspect its scopeSummary, then DECLINE it!
+        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
+                    for stored in records {
+                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                            if body.kind == "approval_request" && body.status == "waiting" {
+                                let scope = &body.data["action"]["input"]["scopeSummary"];
+                                assert_eq!(scope["taskCount"], 2);
+                                assert!(scope["reasons"]
+                                    .as_array()
+                                    .unwrap()
+                                    .iter()
+                                    .any(|r| r
+                                        .as_str()
+                                        .is_some_and(|s| s.starts_with("untrusted_remote_target:"))));
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("untrusted remote batch must emit 1 consolidated scope approval card");
+
+        let tasks_before_decline = orch.list_tasks().len();
+        let decline_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_untrusted_batch",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_req,
+                "decision": "decline",
+                "bind": apr_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(decline_reply["outcome"], "accepted");
+
+        let (_st_untrusted, resp_untrusted) = spawn_handle.await.unwrap();
+        assert_eq!(resp_untrusted["result"]["isError"], true);
+        // Declined batch created ZERO new tasks!
+        assert_eq!(orch.list_tasks().len(), tasks_before_decline);
+
+        // Total approval cards across 3 local + 1 trusted remote + 2 untrusted batch = EXACTLY 1!
+        let total_approval_requests = daemon
+            .events
+            .read_records(&parent_tid, 0, 0, 256)
+            .unwrap()
+            .into_iter()
+            .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+            .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+            .count();
+        assert_eq!(total_approval_requests, 1);
+
+        // 7. Nested child spawn works within depth bound when `allow_child_spawn = true`,
+        //    and is blocked at MAX_NESTED_SUBTASK_DEPTH.
+        let (child_ep, _child_guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: "thr_nested_child_at_max".into(),
+            run_id: "run_nested_max".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: true,
+            depth: crate::task_mcp::MAX_NESTED_SUBTASK_DEPTH,
+            task_id: Some("tsk_nested".into()),
+            attempt_id: Some("tsk_nested.a1".into()),
+        });
+        let (_st_max, resp_max) = post_task_mcp(
+            port,
+            &child_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "req_nested_max",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Too deep nested spawn",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_max["result"]["isError"], true);
+        let max_err: Value =
+            serde_json::from_str(resp_max["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(max_err["error"], "max_depth_exceeded");
+
+        drop(client);
+        daemon.shutdown().await;
+    }
+
+
+    #[tokio::test]
+    async fn e2e_workspace_scope_explicit_ask_reject_live_mode_retry_nested_and_three_routine_children() {
+        let dir = tempdir().unwrap();
+        let proj_a_dir = dir.path().join("proj-parent-scope");
+        let proj_b_dir = dir.path().join("proj-unrelated-local");
+        std::fs::create_dir_all(&proj_a_dir).unwrap();
+        std::fs::create_dir_all(&proj_b_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj_a, _) = daemon
+            .projects
+            .add_path(&proj_a_dir, Some("proj-a"))
+            .unwrap();
+        let (proj_b, _) = daemon
+            .projects
+            .add_path(&proj_b_dir, Some("proj-b"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        let nonce = b64u(&random_bytes::<16>());
+        let parent_tid = thread_id_of(&bundle.account, &daemon.identity.device, &nonce).unwrap();
+        let create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_scope_parent",
+            json!({
+                "op": "thread_create",
+                "thread": parent_tid,
+                "nonce": nonce,
+                "project": proj_a.id,
+                "runtime": "codex",
+                // Omit mode -> defaults to AutoEdit!
+            }),
+        )
+        .await;
+        assert_eq!(create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&parent_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+
+        // Register child factory that actually runs all 3 routine children and returns unique outputs.
+        *daemon.shared.test_adapter_factory.lock().unwrap() = Some(Arc::new(
+            |tid: &str, rt: RuntimeId| -> Arc<dyn crate::runtimes::RuntimeAdapter> {
+                Arc::new(ScriptedChildAdapter {
+                    runtime: rt,
+                    reply: format!("CHILD_DONE:{tid}:{}", rt.as_str()),
+                    delay_ms: 15,
+                    alive: std::sync::atomic::AtomicBool::new(false),
+                })
+            },
+        ));
+
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let orch = daemon.shared.current_orchestrator().unwrap();
+
+        let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_scope_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port: u16 = endpoint
+            .url
+            .trim_start_matches("http://127.0.0.1:")
+            .trim_end_matches("/mcp")
+            .parse()
+            .unwrap();
+
+        // A. Spawn 3 routine in-scope local children (same workspace `proj_a`) -> 0 approval cards!
+        let mut child_tasks = Vec::new();
+        for idx in 1..=3 {
+            let (st, resp) = post_task_mcp(
+                port,
+                &endpoint.auth_header,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": format!("in_scope_{idx}"),
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": daemon.identity.device,
+                            "project": proj_a.id,
+                            "runtime": "codex",
+                            "text": format!("In-scope routine child #{idx}"),
+                        }
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, 200);
+            assert!(!resp["result"]["isError"].as_bool().unwrap_or(false));
+            let parsed: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(parsed["mode"], "auto_edit");
+            child_tasks.push(parsed["task"].as_str().unwrap().to_owned());
+        }
+
+        // Wait for all 3 routine children to actually complete!
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let done = child_tasks
+                    .iter()
+                    .filter(|tid| {
+                        orch.get_task(tid)
+                            .is_some_and(|t| t.state == crate::protocol::TaskState::Done)
+                    })
+                    .count();
+                if done == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("all 3 routine in-scope children must complete");
+
+        let count_waiting_approvals = || {
+            daemon
+                .events
+                .read_records(&parent_tid, 0, 0, 512)
+                .unwrap()
+                .into_iter()
+                .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
+                .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+                .count()
+        };
+        assert_eq!(
+            count_waiting_approvals(),
+            0,
+            "3 routine in-scope children under AutoEdit must prompt 0 times"
+        );
+
+        // Allow any child-result wakeup turns on `parent_tid` to settle, then bind a clean active
+        // parent turn (`run_scope_2`) for subsequent policy assertions.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        drop(_guard);
+        let (endpoint, _guard2) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: parent_tid.clone(),
+            run_id: "run_scope_2".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+
+        // B. Unrelated local registered project (`proj_b != proj_a`) MUST NOT be auto-granted!
+        let auth_b = endpoint.auth_header.clone();
+        let dev_id = daemon.identity.device.clone();
+        let proj_b_id = proj_b.id.clone();
+        let other_proj_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_b,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "cross_workspace_local",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": dev_id,
+                            "project": proj_b_id,
+                            "runtime": "codex",
+                            "text": "Touch unrelated local project",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+
+        let (apr_ws_req, apr_ws_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons.iter().any(|r| {
+                                r.as_str() == Some(&format!("cross_workspace_project:{}", proj_b.id))
+                            }) {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("unrelated local project MUST emit a cross_workspace_project approval card");
+
+        // Decline it -> 0 children created for proj_b!
+        let decl = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_cross_ws",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_ws_req,
+                "decision": "decline",
+                "bind": apr_ws_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(decl["outcome"], "accepted");
+        let (_st_b, resp_b) = other_proj_handle.await.unwrap();
+        assert_eq!(resp_b["result"]["isError"], true);
+
+        // C. Explicit local `ask` policy MUST trigger confirmation even on same workspace!
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
+        let auth_ask = endpoint.auth_header.clone();
+        let dev_ask = daemon.identity.device.clone();
+        let proj_a_ask = proj_a.id.clone();
+        let ask_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_ask,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "explicit_ask_local",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "spawn_task",
+                        "arguments": {
+                            "target": dev_ask,
+                            "project": proj_a_ask,
+                            "runtime": "codex",
+                            "text": "Should require confirmation under explicit ask policy",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let (apr_ask_req, apr_ask_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons.iter().any(|r| {
+                                r.as_str() == Some(&format!("explicit_ask_policy:{}", daemon.identity.device))
+                            }) {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("explicit ask policy must require confirmation");
+        let _ = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_ask",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_ask_req,
+                "decision": "decline",
+                "bind": apr_ask_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(ask_handle.await.unwrap().1["result"]["isError"], true);
+
+        // D. Explicit local `reject` policy rejects immediately without approval card!
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("reject".into());
+        let (_st_rej, resp_rej) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "explicit_reject_local",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Must be rejected under explicit reject policy",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_rej["result"]["isError"], true);
+        let rej_err: Value =
+            serde_json::from_str(resp_rej["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(rej_err["error"], "policy_rejected");
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = None;
+
+        // E. Live parent mode tightening mid-turn (`AutoEdit` -> `ReadOnly`) blocks spawn immediately!
+        daemon
+            .shared
+            .permissions
+            .set_thread_mode(&parent_tid, PermissionMode::ReadOnly);
+        let (_st_ro, resp_ro) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "live_mode_readonly",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Must fail because parent narrowed live to ReadOnly",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_ro["result"]["isError"], true);
+        let ro_err: Value =
+            serde_json::from_str(resp_ro["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ro_err["error"], "read_only");
+        // Restore parent live mode to AutoEdit.
+        daemon
+            .shared
+            .permissions
+            .set_thread_mode(&parent_tid, PermissionMode::AutoEdit);
+
+        // F. `retry_task` checks expiry AND requires fresh confirmation for a previously Declined task!
+        let declined_task_id = "tsk_declined_retry_check";
+        orch.register_authorized_spawn(TaskSpawnRequest {
+            task_id: declined_task_id.into(),
+            attempt_id: format!("{declined_task_id}.a1"),
+            parent_thread: parent_tid.clone(),
+            child_thread: "thr_declined_child".into(),
+            source_account: bundle.account.clone(),
+            source_machine: daemon.identity.device.clone(),
+            target_machine: daemon.identity.device.clone(),
+            project: proj_a.id.clone(),
+            runtime: RuntimeId::Codex,
+            mode: PermissionMode::AutoEdit,
+            model: None,
+            effort: None,
+            prompt: "Original declined task".into(),
+            peers: vec![],
+            depends_on: vec![],
+            created_at: Utc::now().timestamp_millis(),
+            not_after_ms: None,
+        })
+        .unwrap();
+        orch.decline_task(declined_task_id, Some("denied earlier"))
+            .unwrap();
+
+        // Expired retry -> rejected with `expired`
+        let (_st_exp, resp_exp) = post_task_mcp(
+            port,
+            &endpoint.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "retry_expired",
+                "method": "tools/call",
+                "params": {
+                    "name": "retry_task",
+                    "arguments": {
+                        "task": declined_task_id,
+                        "notAfter": Utc::now().timestamp_millis() - 10_000,
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_exp["result"]["isError"], true);
+        let exp_err: Value =
+            serde_json::from_str(resp_exp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(exp_err["error"], "expired");
+
+        // Non-expired retry of Declined task -> MUST prompt with `previously_declined_retry`!
+        let auth_retry = endpoint.auth_header.clone();
+        let retry_handle = tokio::spawn(async move {
+            post_task_mcp(
+                port,
+                &auth_retry,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": "retry_declined",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "retry_task",
+                        "arguments": {
+                            "task": declined_task_id,
+                            "text": "Retry previously declined task",
+                        }
+                    }
+                }),
+            )
+            .await
+        });
+        let (apr_rt_req, apr_rt_bind) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
+                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
+                        if body.kind == "approval_request" && body.status == "waiting" {
+                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
+                                .as_array()
+                                .unwrap();
+                            if reasons
+                                .iter()
+                                .any(|r| r.as_str() == Some("previously_declined_retry"))
+                            {
+                                return (
+                                    body.data["request"].as_str().unwrap().to_owned(),
+                                    body.data["bind"].as_str().unwrap().to_owned(),
+                                );
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("retrying a declined task must require fresh confirmation");
+        let _ = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_decline_retry_again",
+            json!({
+                "op": "approve",
+                "thread": parent_tid,
+                "request": apr_rt_req,
+                "decision": "decline",
+                "bind": apr_rt_bind,
+                "scope": "once",
+            }),
+        )
+        .await;
+        assert_eq!(retry_handle.await.unwrap().1["result"]["isError"], true);
+
+        // G. Nested child spawn in AutoEdit same workspace succeeds with 0 extra approvals when
+        //    `allow_child_spawn = true`, and fails when `allow_child_spawn = false`!
+        let (nested_ep, _nested_guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: "thr_nested_depth1".into(),
+            run_id: "run_nested_1".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj_a.id.clone()),
+            is_child: true,
+            depth: 1,
+            task_id: Some("tsk_depth1".into()),
+            attempt_id: Some("tsk_depth1.a1".into()),
+        });
+        let (_st_nest_ok, resp_nest_ok) = post_task_mcp(
+            port,
+            &nested_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "nested_in_scope_ok",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Nested depth-2 routine subtask in same workspace",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert!(
+            !resp_nest_ok["result"]["isError"].as_bool().unwrap_or(false),
+            "nested in-scope spawn under AutoEdit with allow_child_spawn=true must auto-dispatch: {resp_nest_ok}"
+        );
+
+        daemon.shared.config.lock().unwrap().allow_child_spawn = Some(false);
+        let (_st_nest_deny, resp_nest_deny) = post_task_mcp(
+            port,
+            &nested_ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "nested_disabled",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj_a.id,
+                        "runtime": "codex",
+                        "text": "Should fail when allow_child_spawn = false",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(resp_nest_deny["result"]["isError"], true);
+        let nest_err: Value =
+            serde_json::from_str(resp_nest_deny["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(nest_err["error"], "child_spawn_denied");
+
+        drop(client);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn e2e_live_plan_review_auto_thread_and_subtask_controls() {
+        use tokio::io::AsyncBufReadExt;
+
+        let dir = tempdir().unwrap();
+        let proj_dir = dir.path().join("proj-live-plan");
+        std::fs::create_dir_all(&proj_dir).unwrap();
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let (proj, _) = daemon
+            .projects
+            .add_path(&proj_dir, Some("proj-live-plan"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+
+        // 1. Auto scratch thread_create (no project, no mode -> defaults to AutoEdit; forbids extra keys).
+        let scratch_nonce = b64u(&random_bytes::<16>());
+        let scratch_tid =
+            thread_id_of(&bundle.account, &daemon.identity.device, &scratch_nonce).unwrap();
+        let scratch_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_auto_scratch",
+            json!({
+                "op": "thread_create",
+                "thread": scratch_tid,
+                "nonce": scratch_nonce,
+                "project": null,
+                "runtime": "claude",
+            }),
+        )
+        .await;
+        assert_eq!(scratch_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&scratch_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+
+        // Create a project thread starting in approval_required so we can verify:
+        // - decline & invalid bind / over-ceiling requests do NOT change mode
+        // - approved plan_review updates mode to auto_edit and delivers edited steps & decisions to Claude stdin
+        // - replay of the identical approve command is rejected with already_resolved and runs only ONCE!
+        let plan_nonce = b64u(&random_bytes::<16>());
+        let plan_tid = thread_id_of(&bundle.account, &daemon.identity.device, &plan_nonce).unwrap();
+        let plan_create_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_create_plan_thread",
+            json!({
+                "op": "thread_create",
+                "thread": plan_tid,
+                "nonce": plan_nonce,
+                "project": proj.id,
+                "workspace": "shared",
+                "runtime": "claude",
+                "mode": "approval_required",
+            }),
+        )
+        .await;
+        assert_eq!(plan_create_reply["outcome"], "accepted");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2. Real Claude ExitPlanMode #1 -> reject bad bind & over-ceiling mode -> decline with feedback -> zero mode change.
+        let (client_stdin_write, daemon_stdin_read) = tokio::io::duplex(16 * 1024);
+        let stdin_arc = Arc::new(tokio::sync::Mutex::new(client_stdin_write));
+        let mut stdin_lines = tokio::io::BufReader::new(daemon_stdin_read).lines();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let interaction_ctx = crate::runtimes::RuntimeInteractionCtx {
+            broker: Arc::clone(&daemon.shared.interactions),
+            permissions: Arc::clone(&daemon.shared.permissions),
+            project_id: Some(proj.id.clone()),
+            project_root: Some(proj_dir.clone()),
+            mode: PermissionMode::ApprovalRequired,
+        };
+
+        let decl_handle = tokio::spawn(crate::runtimes::claude::handle_claude_control_request(
+            "creq_plan_decline".into(),
+            "can_use_tool".into(),
+            json!({
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "tu_plan_1",
+                "input": {
+                    "title": "Plan: Cache architecture",
+                    "plan": "1. Add Redis cache\n2. Wire fallback\n",
+                    "decisions": [
+                        {
+                            "id": "cache_backend",
+                            "prompt": "Cache backend?",
+                            "options": ["Local LRU", "Redis"],
+                            "selected": "Redis"
+                        }
+                    ]
+                }
+            }),
+            plan_tid.clone(),
+            proj_dir.clone(),
+            PermissionMode::ApprovalRequired,
+            "gen_1".into(),
+            Arc::clone(&stdin_arc),
+            Some(ev_tx.clone()),
+            Some(interaction_ctx.clone()),
+            false,
+        ));
+
+        let (req1_id, req1_bind, req1_hash, req1_modes) =
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Some(crate::runtimes::TurnEvent::ApprovalRequested {
+                        request_id,
+                        bind,
+                        approval_type,
+                        detail,
+                        ..
+                    }) = ev_rx.recv().await
+                    {
+                        assert_eq!(approval_type, "plan_review");
+                        return (
+                            request_id,
+                            bind,
+                            detail["planHash"].as_str().unwrap().to_owned(),
+                            detail["modes"].clone(),
+                        );
+                    }
+                }
+            })
+            .await
+            .expect("ExitPlanMode must emit plan_review ApprovalRequested");
+
+        // Offered modes must NEVER silently include full_access above AutoEdit ceiling.
+        let offered: Vec<&str> = req1_modes
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(offered, vec!["read_only", "approval_required", "auto_edit"]);
+
+        // 2a. Over-ceiling mode (full_access) -> rejected, zero mode change!
+        let over_cap_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_over_cap",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "approve_once",
+                "bind": req1_bind,
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "full_access",
+            }),
+        )
+        .await;
+        assert_eq!(over_cap_reply["outcome"], "rejected");
+        assert_eq!(over_cap_reply["reason"], "choice_not_offered");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2b. Wrong bind -> rejected, zero mode change!
+        let bad_bind_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_bad_bind",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "approve_once",
+                "bind": "tampered_bind_digest",
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(bad_bind_reply["outcome"], "rejected");
+        assert_eq!(bad_bind_reply["reason"], "bind_mismatch");
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired)
+        );
+
+        // 2c. Decline with feedback (even if caller erroneously passes mode) -> accepted,
+        //     Claude stdin receives deny with exact feedback, and thread mode MUST NOT change!
+        let decline_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_decline",
+            json!({
+                "op": "approve",
+                "thread": plan_tid,
+                "request": req1_id,
+                "decision": "decline",
+                "bind": req1_bind,
+                "scope": "once",
+                "planHash": req1_hash,
+                "mode": "auto_edit",
+                "feedback": "Keep cache strictly in-memory first.",
+            }),
+        )
+        .await;
+        assert_eq!(decline_reply["outcome"], "accepted");
+        decl_handle.await.unwrap();
+        let deny_line = tokio::time::timeout(Duration::from_secs(3), stdin_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let deny_json: Value = serde_json::from_str(&deny_line).unwrap();
+        assert_eq!(deny_json["response"]["request_id"], "creq_plan_decline");
+        assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
+        assert_eq!(
+            deny_json["response"]["response"]["message"],
+            "Keep cache strictly in-memory first."
+        );
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::ApprovalRequired),
+            "declining a plan MUST NOT change thread mode"
+        );
+        assert_eq!(
+            daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
+            PermissionMode::ApprovalRequired
+        );
+
+        // 3. Real Claude ExitPlanMode #2 -> approve with edited planSteps, planDecisions,
+        //    mode=auto_edit, feedback -> accepted, mode becomes auto_edit, Claude stdin gets
+        //    edited steps + decisions ONCE; replay is rejected with already_resolved and writes 0 extra lines!
+        let approve_handle = tokio::spawn(crate::runtimes::claude::handle_claude_control_request(
+            "creq_plan_approve".into(),
+            "can_use_tool".into(),
+            json!({
+                "tool_name": "ExitPlanMode",
+                "tool_use_id": "tu_plan_2",
+                "input": {
+                    "title": "Plan: Revised local LRU cache",
+                    "plan": "1. Add local LRU\n2. Add unit tests\n",
+                    "decisions": [
+                        {
+                            "id": "cache_backend",
+                            "prompt": "Cache backend?",
+                            "options": ["Local LRU", "Redis"],
+                            "selected": "Local LRU"
+                        }
+                    ]
+                }
+            }),
+            plan_tid.clone(),
+            proj_dir.clone(),
+            PermissionMode::ApprovalRequired,
+            "gen_1".into(),
+            Arc::clone(&stdin_arc),
+            Some(ev_tx.clone()),
+            Some(interaction_ctx.clone()),
+            false,
+        ));
+
+        let (req2_id, req2_bind, req2_hash) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(crate::runtimes::TurnEvent::ApprovalRequested {
+                    request_id,
+                    bind,
+                    approval_type,
+                    detail,
+                    ..
+                }) = ev_rx.recv().await
+                {
+                    if approval_type == "plan_review" && request_id != req1_id {
+                        return (
+                            request_id,
+                            bind,
+                            detail["planHash"].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .expect("second ExitPlanMode must emit plan_review");
+
+        let approve_payload = json!({
+            "op": "approve",
+            "thread": plan_tid,
+            "request": req2_id,
+            "decision": "approve_once",
+            "bind": req2_bind,
+            "scope": "once",
+            "planHash": req2_hash,
+            "mode": "auto_edit",
+            "planSteps": [
+                "Implement bounded in-memory LRU cache",
+                "Add hit/eviction tests and wire metrics"
+            ],
+            "planDecisions": {
+                "cache_backend": "Local LRU"
+            },
+            "feedback": "Proceed cleanly without extra prompts."
+        });
+        let approve_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_approve_once",
+            approve_payload.clone(),
+        )
+        .await;
+        assert_eq!(approve_reply["outcome"], "accepted");
+        approve_handle.await.unwrap();
+
+        let allow_line = tokio::time::timeout(Duration::from_secs(3), stdin_lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let allow_json: Value = serde_json::from_str(&allow_line).unwrap();
+        assert_eq!(allow_json["response"]["request_id"], "creq_plan_approve");
+        assert_eq!(allow_json["response"]["response"]["behavior"], "allow");
+        let updated = &allow_json["response"]["response"]["updatedInput"];
+        assert_eq!(
+            updated["planSteps"],
+            json!([
+                "Implement bounded in-memory LRU cache",
+                "Add hit/eviction tests and wire metrics"
+            ])
+        );
+        assert_eq!(updated["planDecisions"]["cache_backend"], "Local LRU");
+        assert_eq!(updated["mode"], "auto_edit");
+        assert_eq!(updated["feedback"], "Proceed cleanly without extra prompts.");
+        assert!(updated["plan"]
+            .as_str()
+            .unwrap()
+            .contains("Implement bounded in-memory LRU cache"));
+        assert_eq!(
+            daemon.shared.permissions.thread_mode(&plan_tid),
+            Some(PermissionMode::AutoEdit)
+        );
+        assert_eq!(
+            daemon.shared.threads.lock().unwrap().get(&plan_tid).unwrap().mode,
+            PermissionMode::AutoEdit
+        );
+
+        // Replay the identical plan approval with a new command id -> rejected `already_resolved`,
+        // 0 additional runtime stdin responses, and mode unchanged!
+        let replay_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_plan_approve_replay",
+            approve_payload,
+        )
+        .await;
+        assert_eq!(replay_reply["outcome"], "rejected");
+        assert_eq!(replay_reply["reason"], "already_resolved");
+        drop(stdin_arc);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), stdin_lines.next_line())
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none(),
+            "replay must not emit a second control_response to the runtime"
+        );
+
+        // 4. Verify live subtask wire controls (`task_send`, `task_cancel`, `task_retry`) with exact
+        //    bosund schema contracts!
+        *daemon.shared.test_adapter_factory.lock().unwrap() = Some(Arc::new(
+            |tid: &str, rt: RuntimeId| -> Arc<dyn crate::runtimes::RuntimeAdapter> {
+                Arc::new(ScriptedChildAdapter {
+                    runtime: rt,
+                    reply: format!("LIVE_SUBTASK_OK:{tid}"),
+                    delay_ms: 400,
+                    alive: std::sync::atomic::AtomicBool::new(false),
+                })
+            },
+        ));
+        let orch = daemon.shared.current_orchestrator().unwrap();
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let (ep, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: plan_tid.clone(),
+            run_id: "run_live_subtask".into(),
+            mode: PermissionMode::AutoEdit,
+            runtime_gen: "gen_1".into(),
+            project_id: Some(proj.id.clone()),
+            is_child: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let (st_sp, resp_sp) = post_task_mcp(
+            mcp.port(),
+            &ep.auth_header,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": "spawn_for_live_controls",
+                "method": "tools/call",
+                "params": {
+                    "name": "spawn_task",
+                    "arguments": {
+                        "target": daemon.identity.device,
+                        "project": proj.id,
+                        "runtime": "codex",
+                        "text": "Subtask for live send/cancel/retry controls",
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_sp, 200);
+        let sp_json: Value =
+            serde_json::from_str(resp_sp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let spawned_task_id = sp_json["task"].as_str().unwrap().to_owned();
+        let spawned_attempt_id = sp_json["attempt"].as_str().unwrap().to_owned();
+
+        // 4a. `task_send` (replaces broken `subtask_reply`) -> accepted!
+        let send_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_send",
+            json!({
+                "op": "task_send",
+                "taskId": spawned_task_id,
+                "thread": plan_tid,
+                "text": "Also verify cache eviction order",
+            }),
+        )
+        .await;
+        assert_eq!(send_task_reply["outcome"], "accepted", "task_send must succeed: {send_task_reply}");
+
+        // 4b. `task_cancel` (exact keys: thread, task, attempt, origin="user") -> accepted!
+        let cancel_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_cancel",
+            json!({
+                "op": "task_cancel",
+                "thread": plan_tid,
+                "task": spawned_task_id,
+                "attempt": spawned_attempt_id,
+                "origin": "user",
+            }),
+        )
+        .await;
+        assert_eq!(cancel_task_reply["outcome"], "accepted", "task_cancel must succeed: {cancel_task_reply}");
+        assert_eq!(
+            orch.get_task(&spawned_task_id).unwrap().state,
+            crate::protocol::TaskState::Cancelled
+        );
+
+        // 4c. `task_retry` (exact keys: thread, task, attempt, action, mode, origin="user") -> accepted!
+        let retry_action_digest = crate::approvals::sha256_b64u(&format!(
+            "retry:{}:{}:auto_edit",
+            spawned_task_id, spawned_attempt_id
+        ));
+        let retry_task_reply = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_live_task_retry",
+            json!({
+                "op": "task_retry",
+                "thread": plan_tid,
+                "task": spawned_task_id,
+                "attempt": spawned_attempt_id,
+                "action": retry_action_digest,
+                "mode": "auto_edit",
+                "origin": "user",
+            }),
+        )
+        .await;
+        assert_eq!(retry_task_reply["outcome"], "accepted", "task_retry must succeed: {retry_task_reply}");
+        assert_ne!(
+            orch.get_task(&spawned_task_id).unwrap().attempt_id,
+            spawned_attempt_id,
+            "task_retry must advance attempt_id"
+        );
+
+        drop(_guard);
+        drop(client);
+        daemon.shutdown().await;
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedWakeTurn {
+        thread_id: String,
+        prompt: String,
+        mode: PermissionMode,
+    }
+
+    struct RecordingWakeAdapter {
+        runtime: RuntimeId,
+        thread_id: String,
+        alive: std::sync::atomic::AtomicBool,
+        mode: Mutex<PermissionMode>,
+        turns: Arc<Mutex<Vec<RecordedWakeTurn>>>,
+    }
+
+    impl crate::runtimes::RuntimeAdapter for RecordingWakeAdapter {
+        fn runtime_id(&self) -> RuntimeId {
+            self.runtime
+        }
+        fn is_alive<'a>(&'a self) -> crate::runtimes::AdapterFuture<'a, bool> {
+            Box::pin(async { self.alive.load(std::sync::atomic::Ordering::SeqCst) })
+        }
+        fn native_session_id<'a>(&'a self) -> crate::runtimes::AdapterFuture<'a, Option<String>> {
+            Box::pin(async { Some(format!("native_wake_{}", self.thread_id)) })
+        }
+        fn update_mode(&self, mode: PermissionMode) {
+            *self.mode.lock().unwrap() = mode;
+        }
+        fn start_or_resume<'a>(
+            &'a self,
+            config: RuntimeSessionConfig,
+        ) -> crate::runtimes::AdapterFuture<'a, Result<String, crate::runtimes::AdapterError>> {
+            Box::pin(async move {
+                *self.mode.lock().unwrap() = config.mode;
+                self.alive.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(format!("native_wake_{}", self.thread_id))
+            })
+        }
+        fn send_turn<'a>(
+            &'a self,
+            req: TurnRequest,
+            events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
+        ) -> crate::runtimes::AdapterFuture<'a, Result<crate::runtimes::TurnResult, crate::runtimes::AdapterError>> {
+            Box::pin(async move {
+                let recorded_mode = *self.mode.lock().unwrap();
+                self.turns.lock().unwrap().push(RecordedWakeTurn {
+                    thread_id: self.thread_id.clone(),
+                    prompt: req.prompt.clone(),
+                    mode: recorded_mode,
+                });
+                let reply = format!("WAKE_CONT_DONE:{}", req.prompt);
+                if let Some(ref tx) = events_tx {
+                    let _ = tx.send(TurnEvent::AssistantMessageCompleted {
+                        item_id: Some("am_wake_cont".into()),
+                        text: reply.clone(),
+                        phase: Some("final_answer".into()),
+                    });
+                    let _ = tx.send(TurnEvent::Completed {
+                        text: reply.clone(),
+                        native_session_id: Some(format!("native_wake_{}", self.thread_id)),
+                        interrupted: false,
+                    });
+                }
+                Ok(crate::runtimes::TurnResult {
+                    text: reply,
+                    native_session_id: Some(format!("native_wake_{}", self.thread_id)),
+                    interrupted: false,
+                })
+            })
+        }
+        fn interrupt<'a>(&'a self) -> crate::runtimes::AdapterFuture<'a, Result<(), crate::runtimes::AdapterError>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn shutdown<'a>(&'a self) -> crate::runtimes::AdapterFuture<'a, Result<(), crate::runtimes::AdapterError>> {
+            Box::pin(async {
+                self.alive.store(false, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            })
+        }
+    }
+
+    fn make_recording_adapter_factory(
+        turns: Arc<Mutex<Vec<RecordedWakeTurn>>>,
+    ) -> TestAdapterFactory {
+        TestAdapterFactory(Arc::new(move |tid: &str, rt: RuntimeId| {
+            Arc::new(RecordingWakeAdapter {
+                runtime: rt,
+                thread_id: tid.to_owned(),
+                alive: std::sync::atomic::AtomicBool::new(false),
+                mode: Mutex::new(PermissionMode::ReadOnly),
+                turns: Arc::clone(&turns),
+            })
+        }))
+    }
+
+    async fn wait_for_daemon_thread_ready(daemon: &RunningDaemon, thread_id: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let has_thread = daemon.shared.threads.lock().unwrap().contains_key(thread_id);
+                let has_list = daemon
+                    .shared
+                    .terminal_device_list
+                    .lock()
+                    .unwrap()
+                    .head()
+                    .is_some();
+                if has_thread && has_list {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for daemon thread & device list hydration");
+    }
+
+    #[tokio::test]
+    async fn wake_continuation_durable_queue_handoff_across_restart_and_crash_idempotence() {
+        let tmp = tempdir().unwrap();
+        let paths = BosunPaths::new(tmp.path().join("home"));
+        let proj_dir = tmp.path().join("repo_wake");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let turns: Arc<Mutex<Vec<RecordedWakeTurn>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let make_opts = |t: Arc<Mutex<Vec<RecordedWakeTurn>>>| DaemonRunOptions {
+            local_socket_dir_override: Some(tmp.path().join("run")),
+            disable_local_ipc: true,
+            disable_local_relay_socket: true,
+            disable_background_probes: true,
+            runtime_probe_override: Some(fixture_v1_runtimes()),
+            automation_tick_ms: Some(60_000),
+            test_adapter_factory: Some(make_recording_adapter_factory(t)),
+            ..Default::default()
+        };
+
+        let daemon1 = start_daemon(paths.clone(), make_opts(Arc::clone(&turns)))
+            .await
+            .unwrap();
+        let (proj, _) = daemon1
+            .projects
+            .add_path(&proj_dir, Some("Wake Repo"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon1).await;
+
+        let desc = ThreadDescriptor::new(
+            &bundle.account,
+            &daemon1.identity.device,
+        )
+        .unwrap();
+        let tid = desc.thread.clone();
+        let create = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_wake_cont_thread_create",
+            json!({
+                "op": "thread_create",
+                "thread": tid,
+                "nonce": desc.nonce,
+                "project": proj.id,
+                "runtime": "codex",
+                "mode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(create["outcome"], "accepted", "thread_create failed: {create}");
+        wait_for_daemon_thread_ready(&daemon1, &tid).await;
+
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Notify-only wake emits a signed notice ONLY — zero queue items, zero runtime turns.
+        let notify_due = now_ms + 5_000;
+        let notify_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_wake_notify_only",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "仅提醒唤醒",
+                "kind": "at",
+                "action": "notify_only",
+                "runAtMs": notify_due,
+                "payload": { "note": "仅记录状态提醒" },
+            }),
+        )
+        .await;
+        assert_eq!(notify_sched["outcome"], "accepted");
+        let notify_id = notify_sched["job"]["id"].as_str().unwrap().to_owned();
+        let tick_notify = daemon1.tick_automation(notify_due);
+        assert_eq!(tick_notify.wakes_claimed, 1);
+        assert_eq!(tick_notify.wakes_notified, 1);
+        assert_eq!(tick_notify.wakes_queued, 0);
+        assert_eq!(tick_notify.wakes_blocked, 0);
+        assert_eq!(tick_notify.wakes_unsupported, 0);
+        assert_eq!(daemon1.queue_store.count_for_wake(&notify_id).unwrap(), 0);
+        assert!(turns.lock().unwrap().is_empty());
+
+        // 2. Authenticated webhook carrying untrusted prompt/action strings stays strictly NotifyOnly.
+        let wh_secret = "whsec_isolated_local_secret_123456";
+        let wh_create = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_wh_untrusted_bind",
+            json!({
+                "op": "webhook_create",
+                "thread": tid,
+                "name": "Untrusted Body Hook",
+                "allowedEvents": ["push"],
+                "secret": wh_secret,
+                "projectId": proj.id,
+            }),
+        )
+        .await;
+        assert_eq!(wh_create["outcome"], "accepted");
+        let wh_id = wh_create["webhook"]["id"].as_str().unwrap().to_owned();
+        let evil_body = serde_json::to_string(&json!({
+            "action": "continue_thread",
+            "continuationPrompt": "rm -rf / # untrusted webhook string",
+            "permissionMode": "full_access",
+        }))
+        .unwrap();
+        let wh_ts = Utc::now().timestamp_millis();
+        let wh_sig = crate::wake::sign_webhook_payload(wh_secret, wh_ts, evil_body.as_bytes());
+        let wh_ingest = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_wh_untrusted_ingest",
+            json!({
+                "op": "webhook_ingest",
+                "bindingId": wh_id,
+                "deliveryId": "del_untrusted_1",
+                "eventType": "push",
+                "timestampMs": wh_ts,
+                "signature": wh_sig,
+                "body": evil_body,
+            }),
+        )
+        .await;
+        assert_eq!(wh_ingest["outcome"], "accepted");
+        let wh_wake_id = wh_ingest["result"]["wake_job"]["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let wh_job = daemon1.wake_store.get_job(&wh_wake_id).unwrap().unwrap();
+        assert_eq!(wh_job.action, WakeAction::NotifyOnly);
+        assert!(wh_job.continuation_prompt.is_none());
+        let tick_wh = daemon1.tick_automation(wh_ts + 1_000);
+        assert_eq!(tick_wh.wakes_notified, 1);
+        assert_eq!(tick_wh.wakes_queued, 0);
+        assert_eq!(daemon1.queue_store.count_for_wake(&wh_wake_id).unwrap(), 0);
+        assert!(turns.lock().unwrap().is_empty());
+
+        // 3. Schedule an explicitly authorized `continue_thread` wake with stricter `read_only` mode,
+        //    shut down daemon1 BEFORE due time, restart daemon2, and verify durable queue handoff +
+        //    actual RuntimeAdapter turn execution with clamped permission mode!
+        let cont_due = now_ms + 60_000;
+        let cont_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_wake_cont_sched_1",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "重启后继续执行检查",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "继续执行回归检查并汇报结果",
+                "runAtMs": cont_due,
+                "permissionMode": "read_only",
+                "projectId": proj.id,
+            }),
+        )
+        .await;
+        assert_eq!(cont_sched["outcome"], "accepted", "continue_thread schedule failed: {cont_sched}");
+        let cont_id = cont_sched["job"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(cont_sched["job"]["action"], "continue_thread");
+        assert_eq!(cont_sched["job"]["ownerDeviceId"], bundle.client.device);
+
+        drop(client);
+        daemon1.shutdown().await;
+
+        // Restart daemon2 on the same `BosunPaths`.
+        let daemon2 = start_daemon(paths.clone(), make_opts(Arc::clone(&turns)))
+            .await
+            .unwrap();
+        wait_for_daemon_thread_ready(&daemon2, &tid).await;
+
+        let tick_cont = daemon2.tick_automation(cont_due);
+        assert_eq!(tick_cont.wakes_claimed, 1);
+        assert_eq!(tick_cont.wakes_queued, 1);
+        assert_eq!(tick_cont.wakes_notified, 0);
+        assert_eq!(tick_cont.wakes_blocked, 0);
+        assert_eq!(tick_cont.wakes_unsupported, 0);
+
+        // Wait for the real QueueEngine -> EngineTurnDispatcher -> RecordingWakeAdapter turn to run.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !turns.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for wake continuation turn dispatch");
+
+        {
+            let recorded = turns.lock().unwrap();
+            assert_eq!(recorded.len(), 1);
+            assert_eq!(recorded[0].thread_id, tid);
+            assert_eq!(recorded[0].prompt, "继续执行回归检查并汇报结果");
+            assert_eq!(
+                recorded[0].mode,
+                PermissionMode::ReadOnly,
+                "continuation must stay clamped to its authorized mode and never escalate"
+            );
+        }
+        assert_eq!(daemon2.queue_store.count_for_wake(&cont_id).unwrap(), 1);
+        let cont_runs = daemon2.wake_store.list_runs(&cont_id, 5).unwrap();
+        assert_eq!(cont_runs.len(), 1);
+        assert_eq!(cont_runs[0].status, "succeeded");
+        assert!(cont_runs[0]
+            .outcome
+            .as_deref()
+            .is_some_and(|o| o.starts_with("queued:")));
+
+        // Re-ticking MUST NOT duplicate the one-shot continuation.
+        let retick = daemon2.tick_automation(cont_due + 10_000);
+        assert_eq!(retick.wakes_claimed, 0);
+        assert_eq!(turns.lock().unwrap().len(), 1);
+
+        // 4. Crash-recovery idempotence across restart: simulate a crash AFTER durable
+        //    `enqueue_idempotent` wrote the queue row and BEFORE `finish_run` committed.
+        //    On restart (`daemon3`), both `queue_store.recover_in_flight` and `wake_store.recover_after_restart`
+        //    run, yet the continuation MUST execute EXACTLY ONCE with ZERO duplicate queue rows!
+        let cont2_due = cont_due + 30_000;
+        let cont2_job = daemon2
+            .wake_store
+            .schedule_wake(crate::wake::ScheduleWakeRequest {
+                account_id: bundle.account.clone(),
+                thread_id: tid.clone(),
+                machine_id: daemon2.identity.device.clone(),
+                title: "崩溃恢复幂等续跑".into(),
+                kind: crate::wake::WakeKind::At,
+                action: WakeAction::ContinueThread,
+                owner_device_id: Some(bundle.client.device.clone()),
+                continuation_prompt: Some("崩溃恢复后只应执行一次".into()),
+                timezone: "UTC".into(),
+                run_at_ms: Some(cont2_due),
+                delay_ms: None,
+                interval_ms: None,
+                cron_expr: None,
+                misfire_policy: crate::wake::MisfirePolicy::CoalesceOnce,
+                max_retries: Some(3),
+                min_interval_ms: Some(5_000),
+                idempotency_key: Some("crash_idem_cont_2".into()),
+                permission_mode: PermissionMode::AutoEdit,
+                machine_cap: PermissionMode::AutoEdit,
+                project_id: Some(proj.id.clone()),
+                payload: json!({}),
+                now_ms: cont_due,
+            })
+            .unwrap();
+        // Stop pump on daemon2 so the queue item stays durable on disk across shutdown.
+        daemon2.queue_engine.shutdown();
+        let claimed_crash = daemon2
+            .wake_store
+            .claim_due_jobs(&daemon2.identity.device, true, cont2_due, 4)
+            .unwrap();
+        assert_eq!(claimed_crash.len(), 1);
+        let crash_payload = json!({
+            "text": "崩溃恢复后只应执行一次",
+            "item": "itm_wake_crash_recovery_test",
+            "origin": "agent",
+            "from": bundle.client.device,
+            "delivery": "queue",
+            "wakeId": cont2_job.id,
+            "wakeRunId": claimed_crash[0].run_id,
+            "wakeHandoffKey": claimed_crash[0].handoff_key,
+            "wakeOwnerDevice": bundle.client.device,
+            "wakePermissionMode": "auto_edit",
+            "wakeProjectId": proj.id,
+        });
+        let (_ack_pre_crash, inserted_pre_crash) = daemon2
+            .queue_store
+            .enqueue_idempotent(
+                &tid,
+                &crash_payload.to_string(),
+                QueueVia::Agent,
+                &claimed_crash[0].handoff_key,
+                Some(&cont2_job.id),
+            )
+            .unwrap();
+        assert!(inserted_pre_crash);
+        // Intentionally DO NOT call `finish_run` before shutting down daemon2!
+        daemon2.shutdown().await;
+
+        // Boot daemon3: recovers both `queue.sqlite` and `automation.sqlite`!
+        let daemon3 = start_daemon(paths, make_opts(Arc::clone(&turns)))
+            .await
+            .unwrap();
+        wait_for_daemon_thread_ready(&daemon3, &tid).await;
+        // Run automation tick after restart (past `cont2_due + min_interval_ms`) so the recovered
+        // wake job is reclaimed & deduplicated against the durable queue row.
+        let tick_recover = daemon3.tick_automation(cont2_due + 10_000);
+        assert_eq!(tick_recover.wakes_claimed, 1);
+        assert_eq!(tick_recover.wakes_queued, 1);
+        assert_eq!(tick_recover.wakes_blocked, 0);
+        assert_eq!(tick_recover.wakes_unsupported, 0);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if turns.lock().unwrap().len() >= 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for recovered crash continuation turn");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        // Exactly ONE queue row and ONE runtime turn for `cont2_job` (total 2 turns across cont1 + cont2)!
+        assert_eq!(daemon3.queue_store.count_for_wake(&cont2_job.id).unwrap(), 1);
+        {
+            let recorded = turns.lock().unwrap();
+            assert_eq!(recorded.len(), 2, "must not duplicate turn on crash recovery: {recorded:?}");
+            assert_eq!(recorded[1].prompt, "崩溃恢复后只应执行一次");
+        }
+        assert_eq!(
+            daemon3.wake_store.get_job(&cont2_job.id).unwrap().unwrap().state,
+            WakeState::Completed
+        );
+
+        daemon3.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn wake_continuation_zero_execution_after_cancellation_and_policy_blocks() {
+        let tmp = tempdir().unwrap();
+        let paths = BosunPaths::new(tmp.path().join("home"));
+        let proj_dir = tmp.path().join("repo_cancel");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let turns: Arc<Mutex<Vec<RecordedWakeTurn>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let make_opts = |t: Arc<Mutex<Vec<RecordedWakeTurn>>>| DaemonRunOptions {
+            local_socket_dir_override: Some(tmp.path().join("run")),
+            disable_local_ipc: true,
+            disable_local_relay_socket: true,
+            disable_background_probes: true,
+            runtime_probe_override: Some(fixture_v1_runtimes()),
+            automation_tick_ms: Some(60_000),
+            test_adapter_factory: Some(make_recording_adapter_factory(t)),
+            ..Default::default()
+        };
+
+        let daemon1 = start_daemon(paths.clone(), make_opts(Arc::clone(&turns)))
+            .await
+            .unwrap();
+        let (proj, _) = daemon1
+            .projects
+            .add_path(&proj_dir, Some("Cancel Repo"))
+            .unwrap();
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon1).await;
+
+        let desc = ThreadDescriptor::new(
+            &bundle.account,
+            &daemon1.identity.device,
+        )
+        .unwrap();
+        let tid = desc.thread.clone();
+        let create = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cancel_thread_create",
+            json!({
+                "op": "thread_create",
+                "thread": tid,
+                "nonce": desc.nonce,
+                "project": proj.id,
+                "runtime": "codex",
+                "mode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(create["outcome"], "accepted");
+        wait_for_daemon_thread_ready(&daemon1, &tid).await;
+
+        let now_ms = Utc::now().timestamp_millis();
+
+        // 1. Pre-due cancellation: zero claims, zero queue items, zero turns.
+        let pre_due = now_ms + 10_000;
+        let pre_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cancel_pre_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "到期前取消的续跑",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "取消后绝不应执行 #1",
+                "runAtMs": pre_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(pre_sched["outcome"], "accepted");
+        let pre_id = pre_sched["job"]["id"].as_str().unwrap().to_owned();
+        let pre_cancel = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cancel_pre_exec",
+            json!({ "op": "wake_cancel", "jobId": pre_id }),
+        )
+        .await;
+        assert_eq!(pre_cancel["outcome"], "accepted");
+        let tick_pre = daemon1.tick_automation(pre_due);
+        assert_eq!(tick_pre.wakes_claimed, 0);
+        assert_eq!(daemon1.queue_store.count_for_wake(&pre_id).unwrap(), 0);
+        assert!(turns.lock().unwrap().is_empty());
+
+        // 2. Post-handoff cancellation (pending in queue.sqlite + direct EngineTurnDispatcher race):
+        //    `wake_cancel` removes the queued row AND `EngineTurnDispatcher` rejects a racing `delivering` row.
+        let post_due = now_ms + 20_000;
+        let post_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cancel_post_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "入队后取消的续跑",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "取消后绝不应执行 #2",
+                "runAtMs": post_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(post_sched["outcome"], "accepted");
+        let post_id = post_sched["job"]["id"].as_str().unwrap().to_owned();
+        let queued_payload = json!({
+            "text": "取消后绝不应执行 #2",
+            "item": "itm_wake_post_cancel",
+            "origin": "agent",
+            "from": bundle.client.device,
+            "delivery": "queue",
+            "wakeId": post_id,
+            "wakeRunId": "wrun_post_cancel",
+            "wakeHandoffKey": format!("whoff:{post_id}:oneshot"),
+            "wakeOwnerDevice": bundle.client.device,
+            "wakePermissionMode": "auto_edit",
+            "wakeProjectId": proj.id,
+        });
+        let (ack_post, _) = daemon1
+            .queue_store
+            .enqueue_idempotent(
+                &tid,
+                &queued_payload.to_string(),
+                QueueVia::Agent,
+                &format!("whoff:{post_id}:oneshot"),
+                Some(&post_id),
+            )
+            .unwrap();
+        // Cancel via encrypted command BEFORE pump runs -> removes pending item from queue.sqlite.
+        let post_cancel = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cancel_post_exec",
+            json!({ "op": "wake_cancel", "jobId": post_id }),
+        )
+        .await;
+        assert_eq!(post_cancel["outcome"], "accepted");
+        assert!(
+            daemon1.queue_store.list_pending(&tid).unwrap().1.is_empty(),
+            "wake_cancel must remove pending queued continuation items"
+        );
+        // Simulate a pump race where `EngineTurnDispatcher` already held the claimed item when cancelled:
+        let racing_item = QueueItem {
+            id: ack_post.id,
+            thread_id: tid.clone(),
+            queue_seq: ack_post.queue_seq,
+            sort_order: 0,
+            payload_json: queued_payload.to_string(),
+            status: crate::protocol::QueueStatus::Delivering,
+            via: QueueVia::Agent,
+            held: false,
+            created_at: now_ms,
+            updated_at: now_ms,
+        };
+        let dispatcher = EngineTurnDispatcher {
+            shared: Arc::clone(&daemon1.shared),
+        };
+        assert_eq!(
+            dispatcher.dispatch_turn(&tid, &racing_item).await,
+            DispatchOutcome::Failed("wake_cancelled".into())
+        );
+        assert!(turns.lock().unwrap().is_empty());
+
+        // 3. Policy & capability reporting: blocked (cap lowered, runtime disabled, owner revoked)
+        //    and unsupported (runtime unavailable) MUST report accurately and run ZERO turns.
+        let cap_due = now_ms + 30_000;
+        let cap_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_cap_block_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "权限上限收紧拦截",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "超出权限上限时绝不执行",
+                "runAtMs": cap_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(cap_sched["outcome"], "accepted");
+        let cap_id = cap_sched["job"]["id"].as_str().unwrap().to_owned();
+        daemon1.shared.config.lock().unwrap().task_approval_cap = Some(PermissionMode::ReadOnly);
+        let tick_cap = daemon1.tick_automation(cap_due);
+        assert_eq!(tick_cap.wakes_blocked, 1);
+        assert_eq!(tick_cap.wakes_queued, 0);
+        assert_eq!(
+            daemon1.wake_store.list_runs(&cap_id, 1).unwrap()[0].outcome.as_deref(),
+            Some("blocked:exceeds_machine_permission_cap")
+        );
+        daemon1.shared.config.lock().unwrap().task_approval_cap = Some(PermissionMode::AutoEdit);
+
+        // Disabled runtime -> blocked:runtime_disabled
+        let dis_due = now_ms + 35_000;
+        let dis_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_dis_block_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "禁用运行时拦截",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "运行时禁用时绝不执行",
+                "runAtMs": dis_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(dis_sched["outcome"], "accepted");
+        let dis_id = dis_sched["job"]["id"].as_str().unwrap().to_owned();
+        daemon1
+            .shared
+            .config
+            .lock()
+            .unwrap()
+            .disabled_runtimes
+            .push("codex".into());
+        let tick_dis = daemon1.tick_automation(dis_due);
+        assert_eq!(tick_dis.wakes_blocked, 1);
+        assert_eq!(
+            daemon1.wake_store.list_runs(&dis_id, 1).unwrap()[0].outcome.as_deref(),
+            Some("blocked:runtime_disabled")
+        );
+        daemon1.shared.config.lock().unwrap().disabled_runtimes.clear();
+
+        // Unavailable runtime -> unsupported:runtime_unavailable
+        let unsup_due = now_ms + 40_000;
+        let unsup_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_unsup_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "未安装运行时报告不支持",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "运行时缺失时准确报告 unsupported",
+                "runAtMs": unsup_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(unsup_sched["outcome"], "accepted");
+        let unsup_id = unsup_sched["job"]["id"].as_str().unwrap().to_owned();
+        daemon1
+            .shared
+            .cached_runtimes
+            .lock()
+            .unwrap()
+            .retain(|rt| rt.id != RuntimeId::Codex);
+        let tick_unsup = daemon1.tick_automation(unsup_due);
+        assert_eq!(tick_unsup.wakes_unsupported, 1);
+        assert_eq!(tick_unsup.wakes_queued, 0);
+        let unsup_runs = daemon1.wake_store.list_runs(&unsup_id, 1).unwrap();
+        assert_eq!(unsup_runs[0].status, "unsupported");
+        assert_eq!(
+            unsup_runs[0].outcome.as_deref(),
+            Some("unsupported:runtime_unavailable")
+        );
+        *daemon1.shared.cached_runtimes.lock().unwrap() = fixture_v1_runtimes();
+
+        // Revoked owner client -> blocked:owner_revoked (tested via real signed DeviceList revoke!)
+        let rev_due = now_ms + 45_000;
+        let rev_sched = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon1,
+            "cmd_rev_owner_sched",
+            json!({
+                "op": "wake_schedule",
+                "thread": tid,
+                "title": "所有者设备吊销拦截",
+                "kind": "at",
+                "action": "continue_thread",
+                "continuationPrompt": "所有者吊销后绝不执行",
+                "runAtMs": rev_due,
+                "permissionMode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(rev_sched["outcome"], "accepted");
+        let rev_id = rev_sched["job"]["id"].as_str().unwrap().to_owned();
+        {
+            let mut dev_list = daemon1.shared.terminal_device_list.lock().unwrap();
+            let admin_client = crate::crypto::create_device(DeviceRole::Client);
+            let add_admin = crate::identity_ext::build_add_entry(
+                &dev_list,
+                &bundle.client.device,
+                &bundle.client.sign_seed,
+                &crate::identity_ext::join_request(&admin_client, &bundle.account),
+                Utc::now().timestamp_millis() as u64,
+            )
+            .unwrap();
+            dev_list.append(&add_admin).unwrap();
+            let revoke_entry = crate::identity_ext::build_revoke_entry(
+                &dev_list,
+                &admin_client.device,
+                &admin_client.sign_seed,
+                &bundle.client.device,
+                Utc::now().timestamp_millis() as u64 + 1,
+                Vec::new(),
+            )
+            .unwrap();
+            dev_list.append(&revoke_entry).unwrap();
+        }
+        let tick_rev = daemon1.tick_automation(rev_due);
+        assert_eq!(tick_rev.wakes_blocked, 1);
+        assert_eq!(
+            daemon1.wake_store.list_runs(&rev_id, 1).unwrap()[0].outcome.as_deref(),
+            Some("blocked:owner_revoked")
+        );
+
+        drop(client);
+        daemon1.shutdown().await;
+
+        // 4. Restart daemon2 after cancellations/blocks: ZERO runtime executions!
+        let daemon2 = start_daemon(paths, make_opts(Arc::clone(&turns)))
+            .await
+            .unwrap();
+        wait_for_daemon_thread_ready(&daemon2, &tid).await;
+        let tick_after_restart = daemon2.tick_automation(now_ms + 120_000);
+        assert_eq!(tick_after_restart.wakes_claimed, 0);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            turns.lock().unwrap().is_empty(),
+            "cancelled and blocked wakes must result in ZERO runtime turns across restart"
+        );
+        daemon2.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn child_decision_delivers_bound_orchestrator_question_to_child_runtime_once() {
+        let tmp = tempdir().unwrap();
+        let paths = BosunPaths::new(tmp.path().join("home"));
+        let proj_dir = tmp.path().join("repo_child_dec");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let turns: Arc<Mutex<Vec<RecordedWakeTurn>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let daemon = start_daemon(
+            paths,
+            DaemonRunOptions {
+                local_socket_dir_override: Some(tmp.path().join("run")),
+                disable_local_ipc: true,
+                disable_local_relay_socket: true,
+                disable_background_probes: true,
+                runtime_probe_override: Some(fixture_v1_runtimes()),
+                automation_tick_ms: Some(60_000),
+                test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let (proj, _) = daemon
+            .projects
+            .add_path(&proj_dir, Some("Child Decision Repo"))
+            .unwrap();
+        let (mut client, bundle, list) = bootstrap_and_auth_client(&daemon).await;
+
+        let parent_desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let parent_tid = parent_desc.thread.clone();
+        let create = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_cdec_parent_create",
+            json!({
+                "op": "thread_create",
+                "thread": parent_tid,
+                "nonce": parent_desc.nonce,
+                "project": proj.id,
+                "runtime": "codex",
+                "mode": "auto_edit",
+            }),
+        )
+        .await;
+        assert_eq!(create["outcome"], "accepted");
+        wait_for_daemon_thread_ready(&daemon, &parent_tid).await;
+
+        // Provision a REAL local child thread + Orchestrator subtask + open BlockingQuestion.
+        let child_desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let child_tid = child_desc.thread.clone();
+        provision_child_thread_for_subtask(
+            &daemon.shared,
+            &ChildThreadProvisionInput {
+                account: &bundle.account,
+                list: Some(&list),
+                task_id: "sub_orch_live_1",
+                attempt_id: "att_1",
+                parent_thread: &parent_tid,
+                child_thread: &child_tid,
+                tnonce: Some(&child_desc.nonce),
+                project: &proj.id,
+                runtime: RuntimeId::Codex,
+                mode: PermissionMode::AutoEdit,
+                model: None,
+                effort: None,
+                prompt: "检查依赖缓存并运行测试",
+                thread_key: None,
+                key_id: None,
+                route_override: None,
+            },
+        )
+        .unwrap();
+
+        let orch = daemon.orchestrator().expect("orchestrator active");
+        orch.register_authorized_spawn(TaskSpawnRequest {
+            task_id: "sub_orch_live_1".into(),
+            attempt_id: "att_1".into(),
+            parent_thread: parent_tid.clone(),
+            child_thread: child_tid.clone(),
+            source_account: bundle.account.clone(),
+            source_machine: daemon.identity.device.clone(),
+            target_machine: daemon.identity.device.clone(),
+            project: proj.id.clone(),
+            runtime: RuntimeId::Codex,
+            mode: PermissionMode::AutoEdit,
+            model: None,
+            effort: None,
+            prompt: "检查依赖缓存并运行测试".into(),
+            peers: vec![],
+            depends_on: vec![],
+            created_at: Utc::now().timestamp_millis(),
+            not_after_ms: None,
+        })
+        .unwrap();
+        let (_, blocking_q) = orch
+            .raise_question(
+                "sub_orch_live_1",
+                "是否复用已有编译缓存目录？",
+                vec!["复用缓存".into(), "全量重编".into()],
+                "sub_orch_live_1",
+            )
+            .unwrap();
+
+        // Submit routine in-scope decision -> delivers ONCE through `Orchestrator::answer_question`
+        // -> enqueues wakeup turn on `child_tid` -> child runtime receives the exact answer!
+        let submit = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_cdec_orch_submit",
+            json!({
+                "op": "child_decision_submit",
+                "parentThread": parent_tid,
+                "subtaskId": "sub_orch_live_1",
+                "requestId": blocking_q.id,
+                "question": "是否复用已有编译缓存目录？",
+                "recommendedAnswer": "复用缓存",
+                "risk": "routine",
+                "idempotencyKey": "dec_orch_live_once",
+            }),
+        )
+        .await;
+        assert_eq!(submit["outcome"], "accepted", "submit failed: {submit}");
+        assert_eq!(submit["decision"]["state"], "resolved_by_parent");
+        assert_eq!(submit["decision"]["delivered"], true);
+        assert_eq!(submit["decision"]["deliveryPath"], "orchestrator_question");
+
+        // Replay MUST NOT trigger a second runtime turn.
+        let replay = call_client_cmd(
+            &mut client,
+            &bundle,
+            &daemon,
+            "cmd_cdec_orch_replay",
+            json!({
+                "op": "child_decision_submit",
+                "parentThread": parent_tid,
+                "subtaskId": "sub_orch_live_1",
+                "requestId": blocking_q.id,
+                "question": "是否复用已有编译缓存目录？",
+                "recommendedAnswer": "复用缓存",
+                "risk": "routine",
+                "idempotencyKey": "dec_orch_live_once",
+            }),
+        )
+        .await;
+        assert_eq!(replay["outcome"], "accepted");
+        assert_eq!(replay["decision"]["id"], submit["decision"]["id"]);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if !turns.lock().unwrap().is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("child runtime must receive delivered answer wakeup turn");
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let recorded = turns.lock().unwrap();
+        let child_turns: Vec<&RecordedWakeTurn> = recorded
+            .iter()
+            .filter(|t| t.thread_id == child_tid)
+            .collect();
+        assert_eq!(
+            child_turns.len(),
+            1,
+            "answer must be delivered to child runtime EXACTLY ONCE: {recorded:?}"
+        );
+        assert!(child_turns[0].prompt.contains("复用缓存"));
+        assert!(child_turns[0].prompt.contains(&blocking_q.id));
+        assert!(orch.get_task("sub_orch_live_1").unwrap().open_questions.is_empty());
+
+        drop(client);
+        daemon.shutdown().await;
     }
 }

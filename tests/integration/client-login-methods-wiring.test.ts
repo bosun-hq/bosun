@@ -1,6 +1,6 @@
 // 管理登录方式 through the production wiring against a REAL in-process account service: `buildLoginMethodsPort` over the native login-methods
 // client (`provisioningRelay(...).loginMethods`, the factory the app's desktop host uses) and the device-side recovery rotation. The
-// service is `startRelay` from apps/account, as in apps/account/src/login-methods.test.ts and client-recovery-rotation.test.ts.
+// service is `startRelay` from apps/account, as in apps/api/src/login-methods.test.ts and client-recovery-rotation.test.ts.
 // Also the runtime half of the "no web page for account management" rule: every request the port makes is recorded, and none goes to /admin.
 import { expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs"; // Bun has no temporary-directory API.
@@ -10,9 +10,9 @@ import {
   accountKey, addEntry, createAccount, createDevice, DeviceList, deviceSigner, genesisEntry, joinRequest, keyActiveEntry,
 } from "@bosun/identity";
 import { b64u, ProtocolError } from "@bosun/protocol";
-import { testAccountAuth } from "../../apps/account/src/access-fixture";
-import { initializeRecoveryCheckpointLedger } from "../../apps/account/src/recovery-checkpoints";
-import { startRelay } from "../../apps/account/src/server";
+import { testAccountAuth } from "../../apps/api/src/access-fixture";
+import { initializeRecoveryCheckpointLedger } from "../../apps/api/src/recovery-checkpoints";
+import { startRelay } from "../../apps/api/src/server";
 import { LoginMethodsFailure } from "../../apps/client/src/enrollment/login-methods";
 import { buildLoginMethodsPort, type PasskeyPlatform } from "../../apps/client/src/enrollment/login-methods-port";
 import { eraseMaterials, recoverJoinedDevice } from "../../apps/client/src/enrollment/joined-device";

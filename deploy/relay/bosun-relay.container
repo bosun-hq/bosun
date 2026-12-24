@@ -9,7 +9,7 @@ ReadOnly=true
 DropCapability=all
 NoNewPrivileges=true
 PublishPort=127.0.0.1:3000:3000
-Environment=BOSUN_ACCOUNT_ORIGIN=https://accounts.example.test
+Environment=BOSUN_API_ORIGIN=https://accounts.example.test
 Environment=BOSUN_LIVE_RELAY_ORIGIN=wss://relay.example.test
 Environment=BOSUN_RELAY_PUBLIC_KEYS_FILE=/etc/bosun/relay-public-keys.json
 Volume=%h/.config/bosun/relay-public-keys.json:/etc/bosun/relay-public-keys.json:ro,Z

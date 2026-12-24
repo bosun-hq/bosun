@@ -116,12 +116,12 @@ Expose these as semantic tokens (CSS variables or utility classes) and consume o
 
 - 100ms for hover and focus, 200ms for menus and tooltips, 300ms for structural changes.
 - Ease-out to enter, ease-in to exit, ease-in-out to move.
-- Animate opacity and transform only. No bounce, no hover scale, no long fades.
+- Animate opacity and transform only (exceptions: hover color transitions, determinate progress bar width, and the shared `SegmentedControl` capsule indicator transitioning `width` alongside `transform` over `205ms` to match the active label). No bounce, no hover scale, no long fades.
 
 ## Components
 
 - **Button**: pill, 40px high (32px small). Primary is near-black in light and near-white in dark, not brand color. Secondary uses `fill`, tertiary is text-only with a hover fill.
-- **Tabs & Segmented Control (unified)**: soft-rounded `fill-weak` track (`8px` radius, `2px` padding, `28–32px` high; `10px` radius for `36–40px`) with raised `surface-strong` active thumb (`6px` radius, `0 1px 2px rgba(0,0,0,.06)`, `text-title` 500; inactive `text-description` 500). Use this one style consistently for all horizontal tabs and segmented switchers across desktop and mobile.
+- **Tabs & Segmented Control (unified animated capsule)**: compact recessed capsule rail (`fill-weak`, `1px` `border-light`, `border-radius: 999px`, `3px` padding, `width: fit-content` by default or full-width/equal grid when needed; `xs`/`sm`/`md` shell `min-height` `28/32/36px` -> actual outer height `30/34/36px` from `22/26/28px` items + `8px` vertical padding & border, plus fixed `36px` touch rail with `44px` centered touch hit targets via `margin: -8px 0`) with ONE softly raised full-capsule `surface-strong` active indicator (`border-radius: 999px`, `0 1px 2px` shadow + `0.5px` hairline ring) that positions instantaneously on first paint, resize, orientation, count changes, and scroll, and glides smoothly (`205ms cubic-bezier(0.22, 1, 0.36, 1)`) on active value transitions (`prefers-reduced-motion: reduce` disables movement). Active text `text-title` 600, inactive `text-description` 500, plain tabular counts in `text-helper`/`text-description`. Reuse the single shared `SegmentedControl` primitive for all horizontal in-content tabs and segmented switchers across desktop and mobile; never invent bespoke or boxy tab variants.
 - **Status**: a 6px colored dot plus a neutral label. Color lives only on the dot. In-progress states pulse the dot.
 - **Badge**: only for states that need attention. Tinted `-bg`, `-border`, `-fg` of one status color, short text, optional 12px icon.
 - **Chip**: neutral `fill` background for categories, repos and tags. Dashed border for fallback or inherited values. Monospace for IDs.

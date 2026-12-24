@@ -63,6 +63,7 @@ const AUDIT: Record<string, [number, string]> = {
   "refs/index.ts projectGit(": [1, "P: reference base lookup"],
   "runtime-updates/status.ts blocked(": [3, "none: why a release is held back, no directory"],
   "runtimes/claude-open.ts projectGit(": [1, "P at launch: the runtime's root, checked before its first input"],
+  "runtimes/codex-open.ts projectGit(": [1, "P at launch: core.hooksPath lookup bracketed by rootIdentity (fails closed if unverified), checked before its first input"],
   "scratch/removal.ts info.cwd": [1, "none: scratch directories"],
   "scratch/removal.ts owns(": [4, "none: scratch ownership"],
   "store.ts info.cwd": [1, "none: storage"],

@@ -178,3 +178,56 @@ test("LocalRelayBroker configures SQLite memory PRAGMAs and checkpoints cleanly 
     await broker.stop();
   }
 });
+
+test("LocalRelayBroker local_status reports verified paired account/relay and still blocks local_bootstrap when paired", async () => {
+  const home = tempDir("bosun-relay-paired-status-");
+  const daemon = createDevice("machine");
+  const pairedAcc = "acc_12345678901234567890123456";
+  const pairedUrl = "wss://beta.example.test/ws";
+  const broker = new LocalRelayBroker({
+    home,
+    daemon,
+    isPaired: () => true,
+    pairedInfo: () => ({ account: pairedAcc, relay: pairedUrl }),
+  });
+  try {
+    const ws = broker.openInProcessWebSocket("ws://127.0.0.1/ws");
+    if (ws.readyState !== 1) {
+      await new Promise<void>((resolve) => {
+        ws.onopen = () => resolve();
+      });
+    }
+    const inbox: Record<string, unknown>[] = [];
+    const waiters: Array<(msg: Record<string, unknown>) => void> = [];
+    ws.onmessage = (ev) => {
+      const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
+      const w = waiters.shift();
+      if (w) w(parsed);
+      else inbox.push(parsed);
+    };
+    const nextMsg = () =>
+      inbox.length
+        ? Promise.resolve(inbox.shift()!)
+        : new Promise<Record<string, unknown>>((resolve) => waiters.push(resolve));
+
+    ws.send(JSON.stringify({ v: 0, t: "local_status", account: pairedAcc }));
+    const status = await nextMsg();
+    expect(status.t).toBe("local_status_result");
+    expect(status.device).toBe(daemon.device);
+    expect(status.paired).toBe(true);
+    expect(status.account).toBe(pairedAcc);
+    expect(status.pairedAccount).toBe(pairedAcc);
+    expect(status.pairedRelay).toBe(pairedUrl);
+    expect(status.localMode).toBe(false);
+    expect(status.joinRequest).toBeUndefined();
+
+    // local_bootstrap MUST stay strictly rejected when cloud-paired.
+    ws.send(JSON.stringify({ v: 0, t: "local_bootstrap", account: pairedAcc, entries: [], grants: [] }));
+    const boot = await nextMsg();
+    expect(boot.t).toBe("error");
+    expect(boot.code).toBe("already_paired");
+    ws.close();
+  } finally {
+    await broker.stop();
+  }
+});

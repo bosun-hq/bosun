@@ -27,6 +27,32 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
+      - name: Install the pinned Rust toolchain for cross-language desktop relay tests
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null; then
+            rustup toolchain install 1.100.0 --profile minimal
+          else
+            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
+            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
+              --output "$rustup_dir/rustup-init.sh"
+            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+            rm -rf -- "$rustup_dir"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      - name: Run Web UI tests (Vitest DOM)
+        timeout-minutes: 5
+        run: bun run --cwd apps/web test
+      - name: Build shared Web UI bundle
+        timeout-minutes: 5
+        run: bun run --cwd apps/web build
+      - name: Prepare Rust relay E2E probe binaries
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path apps/desktop/Cargo.toml -p bosun-client-core --example live_relay_smoke
+          cargo build --locked --no-default-features --manifest-path apps/desktop/Cargo.toml -p bosun-desktop --example desktop_sync_probe
       - name: Run Bun unit and integration tests
         timeout-minutes: 25
         run: bun test
@@ -56,11 +82,11 @@ jobs:
         with:
           bun-version: 1.4.3
       - run: bun install --frozen-lockfile
-      - name: Run account tests with PostgreSQL
+      - name: Run API tests with PostgreSQL
         timeout-minutes: 8
         env:
           BOSUN_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/postgres
-        run: bun test apps/account --timeout 15000
+        run: bun test apps/api --timeout 15000
   linux-client:
     if: github.event_name == 'push'
     runs-on: ubuntu-latest

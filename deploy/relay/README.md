@@ -4,13 +4,13 @@ The image runs the stateless Bosun WebSocket relay as UID/GID `65532` with a rea
 
 The `latest` tag tracks the last stable release that passed the registry smoke test. Prereleases have their own version tags. Use a version tag or digest for repeatable deployments.
 
-Set the account service's HTTPS origin and the relay's public WSS origin without paths or trailing slashes. The account service must issue relay access tokens with the exact public WSS origin as their audience. Put a TLS reverse proxy on the same host and forward `/ws` with WebSocket upgrades to `127.0.0.1:3000`.
+Set the API service's HTTPS origin (`BOSUN_API_ORIGIN`, or legacy `BOSUN_ACCOUNT_ORIGIN`) and the relay's public WSS origin without paths or trailing slashes. The API service (`bosun-api`) must issue relay access tokens with the exact public WSS origin as their audience. Put a TLS reverse proxy on the same host and forward `/ws` with WebSocket upgrades to `127.0.0.1:3000`.
 
-Save the account service's relay verification keys as `relay-public-keys.json`, readable by the container. The file is a JSON object mapping each signing key ID to the unpadded base64url encoding of its raw 32-byte Ed25519 **public** key. Keep the signing key on the account service.
+Save the API service's relay verification keys as `relay-public-keys.json`, readable by the container. The file is a JSON object mapping each signing key ID to the unpadded base64url encoding of its raw 32-byte Ed25519 **public** key. Keep the signing key on `bosun-api`.
 
 ```sh
 export BOSUN_RELAY_IMAGE=ghcr.io/bosun-hq/bosun-relay:latest
-export BOSUN_ACCOUNT_ORIGIN=https://accounts.example.test
+export BOSUN_API_ORIGIN=https://accounts.example.test
 export BOSUN_LIVE_RELAY_ORIGIN=wss://relay.example.test
 chmod 0644 relay-public-keys.json
 ```
@@ -21,7 +21,7 @@ chmod 0644 relay-public-keys.json
 docker run -d --name bosun-relay --read-only --cap-drop ALL \
   --security-opt no-new-privileges:true --stop-timeout 15 \
   --restart unless-stopped --publish 127.0.0.1:3000:3000 \
-  -e BOSUN_ACCOUNT_ORIGIN -e BOSUN_LIVE_RELAY_ORIGIN \
+  -e BOSUN_API_ORIGIN -e BOSUN_LIVE_RELAY_ORIGIN \
   -e BOSUN_RELAY_PUBLIC_KEYS_FILE=/etc/bosun/relay-public-keys.json \
   --mount "type=bind,source=$PWD/relay-public-keys.json,target=/etc/bosun/relay-public-keys.json,readonly" \
   "$BOSUN_RELAY_IMAGE"
@@ -41,7 +41,7 @@ services:
     security_opt: [no-new-privileges:true]
     ports: ["127.0.0.1:3000:3000"]
     environment:
-      BOSUN_ACCOUNT_ORIGIN: ${BOSUN_ACCOUNT_ORIGIN:?Set BOSUN_ACCOUNT_ORIGIN}
+      BOSUN_API_ORIGIN: ${BOSUN_API_ORIGIN:-${BOSUN_ACCOUNT_ORIGIN:?Set BOSUN_API_ORIGIN (or legacy BOSUN_ACCOUNT_ORIGIN)}}
       BOSUN_LIVE_RELAY_ORIGIN: ${BOSUN_LIVE_RELAY_ORIGIN:?Set BOSUN_LIVE_RELAY_ORIGIN}
       BOSUN_RELAY_PUBLIC_KEYS_FILE: /etc/bosun/relay-public-keys.json
     volumes:
@@ -71,7 +71,7 @@ ReadOnly=true
 DropCapability=all
 NoNewPrivileges=true
 PublishPort=127.0.0.1:3000:3000
-Environment=BOSUN_ACCOUNT_ORIGIN=https://accounts.example.test
+Environment=BOSUN_API_ORIGIN=https://accounts.example.test
 Environment=BOSUN_LIVE_RELAY_ORIGIN=wss://relay.example.test
 Environment=BOSUN_RELAY_PUBLIC_KEYS_FILE=/etc/bosun/relay-public-keys.json
 Volume=%h/.config/bosun/relay-public-keys.json:/etc/bosun/relay-public-keys.json:ro,Z
@@ -96,7 +96,7 @@ Check readiness with `curl --fail http://127.0.0.1:3000/health`. When a key file
 ## Publish the images
 
 The [server image workflow](https://github.com/bosun-hq/bosun/blob/main/.github/workflows/relay-image.yml) in `bosun-hq/bosun` publishes
-`ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-account` for Linux
+`ghcr.io/bosun-hq/bosun-relay` and `ghcr.io/bosun-hq/bosun-api` for Linux
 amd64 and arm64 on `relay-v*` tag pushes or manual dispatch from `main`. The
 publishing job uses the repository's automatic `GITHUB_TOKEN` with
 `packages: write` and promotes each verified stable digest to `latest`.

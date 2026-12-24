@@ -218,6 +218,8 @@ export interface LocalRelayOptions {
   log?: (line: string) => void;
   /** Returns true when state.db is already pinned or paired to an account (blocks local_bootstrap). */
   isPaired?: () => boolean;
+  /** Returns verified paired account & relay URL from state.db when cloud-paired (never mutates state). */
+  pairedInfo?: () => { account: string | null; relay: string | null };
   /** Serialize a fresh local identity with any legacy pairing for this same machine key. */
   reserveBootstrap?(): (() => void) | null;
   /**
@@ -1120,6 +1122,10 @@ export class LocalRelayBroker {
     if (msg.t === "local_status") {
       const existing = this.activeAccount();
       const paired = this.opts.isPaired?.() === true;
+      const info = paired ? this.opts.pairedInfo?.() : undefined;
+      const pairedAccount = info?.account ?? null;
+      const pairedRelay = info?.relay ?? null;
+      const statusAccount = existing ?? pairedAccount;
       const requestedAccount = typeof msg.account === "string" && isAccountId(msg.account) ? msg.account : null;
       let daemonJoinRequest: ReturnType<typeof joinRequest> | undefined;
       if (requestedAccount && !paired && (existing === null || existing === requestedAccount)) {
@@ -1135,8 +1141,11 @@ export class LocalRelayBroker {
         build: this.opts.build ?? 0,
         commit: this.opts.commit ?? "",
         device: this.opts.daemon.device,
-        account: existing,
+        account: statusAccount,
         localMode: this.isLocalMode(),
+        paired,
+        ...(pairedAccount ? { pairedAccount } : {}),
+        ...(pairedRelay ? { pairedRelay } : {}),
         ...(daemonJoinRequest ? { joinRequest: daemonJoinRequest } : {}),
       });
       return;

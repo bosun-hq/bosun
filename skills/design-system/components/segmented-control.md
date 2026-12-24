@@ -14,94 +14,117 @@ Picks one value from 2–5 short, visible peer options (a mode, period, view or 
 
 ## Anatomy
 
-1. **Shell**: soft-rounded track (`8px` radius for compact 28–32px; `10px` for 36–40px) with `fill-weak` background and `2px` padding.
-2. **Items**: equal-height soft-rounded segments (`6px` radius inside `8px` shell; `8px` inside `10px` shell); text, icon plus text, or icon only.
-3. **Selected indicator**: a raised `surface-strong` segment (`0 1px 2px rgba(0, 0, 0, .06)`) behind the selected item.
-4. **Count** (optional): a plain number after the label.
+1. **Shell (capsule rail)**: compact full-pill track (`border-radius: 999px`, `padding: 3px`, `1px solid var(--hairline)`, `background: var(--fill-weak)`, `width: fit-content` by default; `display: flex; width: 100%` for `fullWidth`, or `display: grid; width: 100%` for `equal`).
+2. **Items**: centered capsule segments (`border-radius: 999px`, transparent background) holding text, optional leading icon, and optional plain tabular count.
+3. **Gliding indicator**: ONE absolutely positioned raised full-capsule pill (`top: 3px; bottom: 3px; left: 0; border-radius: 999px; background: var(--surface-strong); box-shadow: 0 1px 2px var(--segment-shadow), 0 0 0 0.5px var(--hairline)`) positioned with `transform: translate3d(left, 0, 0)` and `width` matched to the active item.
+4. **Count** (optional): a plain tabular number (`11px`, `500`, `text-helper` inactive / `text-description` active) after the label.
+
+Always reuse the single shared `SegmentedControl` primitive (`apps/web/src/components/Primitives.tsx`) across every horizontal switcher and tab bar on desktop and mobile. Never build bespoke tab strips or boxy track variants.
 
 ## Sizes
 
-| Size | Shell height | Shell padding | Item gap | Item height | Item padding x | Shell / Item Radius | Font | Icon | Icon ↔ text |
-|---|---|---|---|---|---|---|---|---|---|
-| 28 (compact toolbar) | 28px | 2px | 2px | 24px | 10px | 8px / 6px | Body 12/16, 500 | 13px | 4px |
-| 32 (default dense) | 32px | 2px | 2px | 28px | 10px | 8px / 6px | Body 12/16, 500 | 14px | 5px |
-| 36 | 36px | 2px | 2px | 32px | 12px | 10px / 8px | Body 14/20, 500 | 14px | 6px |
-| 40 (mobile / touch) | 40px | 2px | 2px | 36px | 12px | 10px / 8px | Body 14/20, 500 | 16px | 6px |
+| Size | Shell `min-height` | Actual outer height | Shell padding + border | Item `min-height` | Item padding x | Shell / Indicator radius | Font | Gap |
+|---|---|---|---|---|---|---|---|---|
+| `xs` (compact dense: sidebar, right split pane) | 28px | 30px (`22 + 8`) | 3px padding + 1px border (8px vertical) | 22px | 8px | `999px` / `999px` | 11.5px, 500 | 4px |
+| `sm` (default toolbar & desktop tabs) | 32px | 34px (`26 + 8`) | 3px padding + 1px border (8px vertical) | 26px | 10px | `999px` / `999px` | 12.5px, 500 | 4px |
+| `md` (standard controls) | 36px | 36px (`28 + 8`) | 3px padding + 1px border (8px vertical) | 28px | 11px | `999px` / `999px` | 13px, 500 | 5px |
+| `touch` (mobile / touch rail) | 36px (fixed `height: 36px`, `margin: 4px 0`) | 36px visual rail | 3px padding + 1px border (8px vertical -> 28px inner box) | 44px hit button (`margin: -8px 0`, vertically centered with 0px offset) | 12px (`6px` in `equal` grid) | `999px` / `999px` | 12.5–13px, 500 | 4–5px |
 
-- Icon-only items are square (min width = item height) and need an accessible name.
-- Count: Body 12/16, 500, `text-description`, tabular figures, 6px after the label.
-- **Distribution**: content width by default. "Equal" stretches to the caller's width and gives each item `flex: 1`; use it in narrow panels, dialogs and on mobile.
-- Match the height of neighboring controls (a 40px segmented control beside 40px buttons).
+- **Outer height vs `min-height` math**: `.segmented` uses `padding: 3px` + `border: 1px solid var(--hairline)` (`8px` vertical chrome total). On non-touch rails (`xs`/`sm`/`md`), `min-height` sets the floor while `item min-height + 8px` determines the rendered outer height (`xs`: `22 + 8 = 30px`, `sm`: `26 + 8 = 34px`, `md`: `28 + 8 = 36px`). Keep the verified CSS untouched and budget `30 / 34 / 36px` in surrounding toolbars.
+
+- **Touch alignment math**: the `36px` touch rail has `3px` padding + `1px` border on top and bottom (`28px` content box). Giving `.segmented--touch .segmented__btn` `height: 44px; min-height: 44px; margin: -8px 0` yields `(44 - 28) / 2 = 8px`, centering the `44px` touch target mathematically at `0px` vertical offset inside the `36px` capsule rail without inflating the visual track height.
+- **Distribution**: `width: fit-content` hugging content by default. Use `equal` (`display: grid; grid-template-columns: repeat(N, minmax(0, 1fr))`) when 4–5 segments must all stay visible on narrow phones (`320–430px`), pairing with `hideCountsWhenTight` to hide secondary counts at `<= 400px`. Use `scrollable` when an intrinsically sized rail may overflow horizontally.
+- **Fallback (SSR / pre-measurement)**: before `offsetWidth > 0`, `.segmented--fallback .segmented__btn--active` paints the exact `surface-strong` raised capsule directly so initial paint never appears unselected.
 
 ## States
 
 | State | Item text / icon | Item background |
 |---|---|---|
-| Default | `text-description` | transparent |
-| Hover | `text-title` | transparent |
+| Default | `text-description` (`500`) | transparent |
+| Hover | `text-subtitle` | transparent |
 | Pressed | `text-title` | transparent |
-| Selected | `text-title` | Indicator: `surface-strong` with `shadow-default` |
-| Focus-visible | unchanged | Ring `0 0 0 2px var(--background), 0 0 0 4px var(--focus)` on the item |
-| Disabled item | `text-disabled`, no hover change | transparent |
-| Selected + disabled | `text-disabled` | Indicator stays |
+| Selected | `text-title` (`600`) | Gliding capsule indicator: `surface-strong` with `0 1px 2px var(--segment-shadow), 0 0 0 0.5px var(--hairline)` |
+| Focus-visible | unchanged | Clean focus ring (`box-shadow: 0 0 0 2px var(--composer-focus-ring)`), no native blue rectangle |
+| Disabled item | `opacity: 0.45`, `cursor: not-allowed` | transparent |
+| Selected + disabled | `opacity: 0.45` | Indicator stays |
 
-Shell: `fill-weak` background, `border-light` 1px inset ring, in every state.
+Shell: `fill-weak` background, `1px solid var(--hairline)`, `border-radius: 999px`, `isolation: isolate`.
 
-Motion: text color 100ms ease-out. The indicator slides to the new item over 150ms ease-out when the user clicks; it moves instantly on keyboard selection, programmatic changes and initial render. Reduced motion: instant everywhere. No spring.
+## Motion, Initial Render, Resize & Reduced Motion
+
+- **Active value transition**: the raised capsule indicator glides smoothly to the new segment while adapting width over `205ms cubic-bezier(0.22, 1, 0.36, 1)` (`transform` and `width` transitions only; no spring, bounce, or overshoot). Text color transitions over `160ms var(--ease-out)`.
+- **Instant positioning (no fly-in or mid-flight cancellation)**:
+  - On **first paint**, **resize**, **orientation change**, **font load (`document.fonts.ready`)**, **scroll**, or **label/count width change**, position the indicator immediately (`data-animate="false"`, `transition: none`).
+  - Keep the measurement callback and `ResizeObserver` / `document.fonts.ready` subscriptions **stable across selection changes** (store active value in a ref) and ignore callbacks when `(left, width)` is unchanged — never rebind observers on selection, which cancels an in-flight glide.
+- **Reduced motion**: under `@media (prefers-reduced-motion: reduce)`, both CSS (`transition: none !important`) and JS (`data-animate="false"`) disable glide motion completely; changes remain instantaneous and clear.
 
 ## Behavior
 
-- It's a radio group: one value is always selected. Clicking the selected item does nothing.
-- Tab focuses the selected item; Left/Right arrows move and select (wrapping at the ends); Home/End select first/last. Disabled items are skipped. RTL reverses arrow direction.
-- The change applies immediately to the content it controls; no Apply button.
-- Labels never wrap or truncate. If labels don't fit at a width, switch to "equal" distribution with shorter labels, or use a select below 360px.
-- Keep the option order stable; don't reorder by selection.
+- Works with either `role="tablist"` (`role="tab"`, `aria-selected`) for horizontal view/category tabs or `role="radiogroup"` (`role="radio"`, `aria-checked`) for mutually exclusive option/filter switchers.
+- **Keyboard**: roving `tabIndex` (`0` on the selected item, `-1` on others); `ArrowLeft` / `ArrowRight` move and activate (wrapping at the ends); `Home` / `End` jump to first / last enabled item; `Tab` moves focus into/out of the rail. Disabled items are skipped.
+- Changes apply immediately in place; no Apply button.
+- Labels never wrap onto two lines. Keep option order stable.
 
 ## Accessibility
 
-- `role="radiogroup"` with `aria-label` or `aria-labelledby` ("Time range"); items are `role="radio"` with `aria-checked`. Use buttons with `aria-pressed` only for a toolbar view toggle.
-- Icon-only items have `aria-label`; icons are `aria-hidden="true"`.
-- Selection is shown by the raised indicator and the text change, not by color alone.
-- Selected `text-title` on `surface-strong` meets 4.5:1; default `text-description` on `fill-weak` must meet 4.5:1 too, so don't lighten it to `text-helper`.
+- Provide a descriptive `aria-label` on the rail (`role="tablist"` or `role="radiogroup"`).
+- Indicator is strictly decorative (`aria-hidden="true"`, `pointer-events: none`).
+- Selection is communicated by both the raised `surface-strong` capsule and stronger `text-title` contrast, never color alone.
+- Selected `text-title` on `surface-strong` and inactive `text-description` on `fill-weak` must pass contrast in both light and dark themes.
+- Touch targets meet `>= 44px` height on touch surfaces via the `touch` prop without increasing visual track bulk.
+
+## Regression Coverage
+
+Every change touching `SegmentedControl` or its CSS must verify:
+1. Instant first paint (`data-animate="false"`) and smooth active-value glide (`data-animate="true"`) with width adaptation.
+2. Stabilized `ResizeObserver` (selection change does not re-instantiate observers; unchanged-geometry observer ticks mid-glide do not cancel `data-animate="true"`).
+3. Instant re-sync (`data-animate="false"`) when dynamic counts or container width change.
+4. `prefers-reduced-motion: reduce` keeps `data-animate="false"` and disables CSS indicator transitions.
+5. Keyboard `ArrowLeft` / `ArrowRight` / `Home` / `End` + roving `tabIndex`.
+6. Narrow phone widths (`320`, `375`, `430px`) keep all equal segments visible without horizontal overflow and keep `44px` touch alignment exact.
 
 ## Do / Don't
 
 **Do**
-- Use short, parallel labels: "Day / Week / Month", "List / Grid".
-- Put counts as plain numbers: "Open 12".
-- Show the controlled content directly under or beside the control.
+- Reuse the single shared `SegmentedControl` primitive for every horizontal in-content tab strip and segmented switcher.
+- Use short, parallel labels ("全部 / 会话 / 消息 / 产物 / 项目", "列表 / 编排图", "24h / 7d / 30d / 90d").
+- Render counts as plain tabular numbers (`tabular-nums`).
 
 **Don't**
-- `primary` or brand `accent` filled selected segments, gradient indicators, or colored glow.
-- Colored count pills inside segments.
-- ALL CAPS segment labels or emoji icons.
-- Hover scale or bounce on the indicator.
-- Using it as page navigation between unrelated screens; use tabs.
-- More than 5 segments, or segments with two-line labels.
+- Introduce boxy/soft-rounded (`8px/6px` or `10px/8px`) tab tracks, underline tabs, or one-off CSS tab variants.
+- Use `primary` or brand `accent` fills, gradients, or colored count pills inside segments.
+- Rebind `ResizeObserver` or `document.fonts.ready` on active selection changes.
+- Shrink touch targets below 44px on mobile or inflate the visual capsule height to achieve touch targets.
 
 ## Example
 
 ```html
-<div class="seg" role="radiogroup" aria-label="Time range">
-  <button class="seg__item" role="radio" aria-checked="false" type="button">Day</button>
-  <button class="seg__item" role="radio" aria-checked="true" type="button">Week</button>
-  <button class="seg__item" role="radio" aria-checked="false" type="button">Month <span class="seg__count">3</span></button>
+<div class="segmented segmented--sm" role="radiogroup" aria-label="时间范围">
+  <span class="segmented__indicator segmented__indicator--animate" aria-hidden="true"
+        style="width: 68px; transform: translate3d(3px, 0, 0);"></span>
+  <button class="segmented__btn segmented__btn--active" role="radio" aria-checked="true" tabindex="0" type="button">
+    <span class="segmented__label">7 天</span>
+  </button>
+  <button class="segmented__btn" role="radio" aria-checked="false" tabindex="-1" type="button">
+    <span class="segmented__label">30 天</span>
+    <span class="segmented__count tabular">12</span>
+  </button>
 </div>
 
 <style>
-.seg { display: inline-flex; align-items: center; gap: 2px; height: 28px; padding: 2px;
-  border-radius: 8px; background: var(--fill-weak); }
-.seg__item { display: inline-flex; align-items: center; justify-content: center; gap: 5px;
-  height: 24px; min-width: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent;
-  font: 500 12px/16px var(--font-body); color: var(--text-description); white-space: nowrap; cursor: pointer;
-  transition: color 100ms ease-out, background-color 150ms ease-out; }
-.seg__item:hover { color: var(--text-title); }
-.seg__item[aria-checked="true"] { color: var(--text-title); background: var(--surface-strong); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
-.seg__item:focus-visible { outline: none; box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--focus); }
-.seg__item:disabled { color: var(--text-disabled); cursor: default; }
-.seg__count { font: 500 12px/16px var(--font-body); color: var(--text-description); font-variant-numeric: tabular-nums; }
-@media (prefers-reduced-motion: reduce) { .seg__item { transition: none; } }
+.segmented { position: relative; display: inline-flex; align-items: center; width: fit-content; max-width: 100%;
+  padding: 3px; border-radius: 999px; border: 1px solid var(--hairline); background: var(--fill-weak); isolation: isolate; }
+.segmented__indicator { position: absolute; top: 3px; bottom: 3px; left: 0; border-radius: 999px;
+  background: var(--surface-strong); box-shadow: 0 1px 2px var(--segment-shadow), 0 0 0 0.5px var(--hairline);
+  pointer-events: none; z-index: 0; transition: none; will-change: transform, width; }
+.segmented__indicator--animate { transition: transform 205ms cubic-bezier(0.22, 1, 0.36, 1), width 205ms cubic-bezier(0.22, 1, 0.36, 1); }
+.segmented__btn { position: relative; z-index: 1; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 28px; padding: 0 11px; border: 0; border-radius: 999px; background: transparent;
+  font: 500 13px/1 var(--font-sans); color: var(--description); white-space: nowrap; cursor: pointer;
+  transition: color 160ms var(--ease-out); }
+.segmented__btn--active { color: var(--title); font-weight: 600; }
+.segmented--touch { box-sizing: border-box; height: 36px; min-height: 36px; margin: 4px 0; }
+.segmented--touch .segmented__btn { min-height: 44px; height: 44px; margin: -8px 0; padding: 0 12px; line-height: 1; }
+@media (prefers-reduced-motion: reduce) { .segmented__indicator, .segmented__indicator--animate { transition: none !important; } }
 </style>
 ```
-
-This example uses a background swap instead of a sliding indicator; a sliding indicator is an absolutely positioned pill with the same tokens that moves with `transform`.

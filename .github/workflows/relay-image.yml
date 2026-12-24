@@ -6,7 +6,7 @@ on:
       - ".github/workflows/relay-image.yml"
       - ".github/scripts/smoke-server-image.sh"
       - "apps/relay/Containerfile*"
-      - "apps/account/Containerfile*"
+      - "apps/api/Containerfile*"
   push:
     tags: ["relay-v*"]
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        service: [relay, account]
+        service: [relay, api]
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -59,7 +59,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        service: [relay, account]
+        service: [relay, api]
     concurrency:
       group: publish-bosun-${{ matrix.service }}-image
       cancel-in-progress: false

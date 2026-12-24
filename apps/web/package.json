@@ -1,0 +1,38 @@
+{
+  "name": "@bosun/web",
+  "license": "AGPL-3.0-only",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@bosun/client-core": "workspace:*",
+    "@bosun/crypto": "workspace:*",
+    "@bosun/identity": "workspace:*",
+    "@bosun/protocol": "workspace:*",
+    "highlight.js": "11.11.1",
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-markdown": "^10.1.0",
+    "remark-cjk-friendly": "^2.0.0",
+    "remark-gfm": "^4.0.1"
+  },
+  "devDependencies": {
+    "@testing-library/jest-dom": "^6.6.3",
+    "@testing-library/react": "^16.3.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@vitejs/plugin-react": "^4.4.1",
+    "happy-dom": "^17.4.4",
+    "typescript": "6.0.3",
+    "vite": "^6.3.5",
+    "vitest": "^3.1.4"
+  }
+}

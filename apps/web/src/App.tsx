@@ -1,0 +1,2162 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
+import {
+  clearAllPendingOtp,
+  clearPersistedSessionPointer,
+  clearPersistedWebSession,
+  DesktopBridgeDataSource,
+  getDesktopBridgeConfig,
+  hasPersistedSessionHint,
+  IndexedDbLocalStore,
+  loadPendingOtp,
+  recordTrackedSelfDevice,
+  resolveAuthorizedSubtaskChild,
+  restoreValidatedWebSession,
+  validateDesktopBridgeConfig,
+  validateRelayUrl,
+  WebAccountClient,
+  WebDeviceKeys,
+  WebRecoverySyncStore,
+  type ArtifactItem,
+  type BosunDataSource,
+  type DeviceKeyStore,
+  type MachineId,
+  type PendingAttachment,
+  type RecoverySyncKeyStore,
+  type RuntimeLabel,
+  type SubtaskItem,
+  type ThreadId,
+  type UsageRange,
+  type UsageViewTab,
+  type WebLocalStore,
+  type WebPushEnvironment,
+} from "@bosun/client-core";
+import {
+  CommandPalette,
+  DesktopSidebar,
+  DesktopSplitPane,
+  DesktopStatusBar,
+  DesktopTopBar,
+  DetailsPopover,
+  TerminalDock,
+  type DesktopRoute,
+  type RightSplitArtifactTab,
+  type RightSplitChildTab,
+} from "./components/DesktopChrome.tsx";
+import { ArtifactPreviewPane } from "./components/ArtifactPreviewPane.tsx";
+import { ConnectMachineDialog } from "./components/ConnectMachineDialog.tsx";
+import {
+  DesktopSettingsPage,
+  type DesktopSettingsSection,
+} from "./components/DesktopSettingsPage.tsx";
+import { DeviceApprovalModal } from "./components/DeviceApprovalModal.tsx";
+import { NotificationBanners, type LocalNotificationBanner } from "./components/NotificationBanners.tsx";
+import { MobileDockNav } from "./components/Primitives.tsx";
+import { SessionCheckSkeleton } from "./components/SessionSkeleton.tsx";
+import { NewThreadScreen } from "./screens/NewThreadScreen.tsx";
+import { SettingsTab, type SettingsSubpage } from "./screens/SettingsTab.tsx";
+import {
+  isLoopbackBrowserOrigin,
+  SignInScreen,
+  type WebAuthServices,
+} from "./screens/SignInScreen.tsx";
+import { TasksTab, type TaskCenterTab } from "./screens/TasksTab.tsx";
+import { ThreadScreen } from "./screens/ThreadScreen.tsx";
+import { ThreadsTab } from "./screens/ThreadsTab.tsx";
+import {
+  usageAvailableWidth,
+  UsageBarActions,
+  UsageBarLeft,
+  UsageTab,
+  usageToolbarLayout,
+  type UsageController,
+} from "./screens/UsageTab.tsx";
+import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
+import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
+
+type MainTab = "threads" | "tasks" | "usage" | "settings";
+
+function useWindowWidth(): number {
+  const [width, setWidth] = useState<number>(() =>
+    typeof window !== "undefined" ? window.innerWidth : 390,
+  );
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onResize = () => setWidth(window.innerWidth);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, []);
+  return width;
+}
+
+interface ParsedDeepLink {
+  tab: MainTab;
+  threadId: ThreadId | null;
+  itemId: string | null;
+  settingsSection?: DesktopSettingsSection;
+}
+
+function parseInitialDeepLink(pathname: string, search: string, hash: string): ParsedDeepLink {
+  const effectivePath =
+    pathname && pathname !== "/"
+      ? pathname
+      : hash.startsWith("#/")
+        ? hash.slice(1)
+        : "/";
+  const [cleanPath = "/", hashSearch = ""] = effectivePath.split("?");
+  const params = new URLSearchParams(search || hashSearch);
+  const threadMatch = /^\/thread\/([^/]+)$/.exec(cleanPath);
+  if (threadMatch?.[1]) {
+    return {
+      tab: "threads",
+      threadId: decodeURIComponent(threadMatch[1]),
+      itemId: params.get("item"),
+    };
+  }
+  const threadParam = params.get("thread");
+  if (threadParam) {
+    return {
+      tab: "threads",
+      threadId: threadParam,
+      itemId: params.get("item"),
+    };
+  }
+  if (cleanPath === "/tasks" || cleanPath.startsWith("/tasks/")) {
+    return { tab: "tasks", threadId: null, itemId: null };
+  }
+  if (cleanPath === "/usage" || cleanPath.startsWith("/usage/")) {
+    return { tab: "usage", threadId: null, itemId: null };
+  }
+  if (cleanPath === "/settings" || cleanPath.startsWith("/settings/")) {
+    return { tab: "settings", threadId: null, itemId: null, settingsSection: "chat" };
+  }
+  return { tab: "threads", threadId: null, itemId: null };
+}
+
+type AuthGateState =
+  | { status: "checking" }
+  | { status: "unauthenticated"; notice: string | null; canRetryRestore: boolean }
+  | {
+      status: "authenticated";
+      source: BosunDataSource;
+      nativeLocal: boolean;
+      dataStore?: WebLocalStore;
+    };
+
+export interface BosunAppProps {
+  /** Isolated test injection ONLY. Production browser/PWA launches never pass this prop. */
+  initialSource?: BosunDataSource;
+  /** Isolated test flag paired with `initialSource`. */
+  initialSignedIn?: boolean;
+  /** Isolated test flag indicating `initialSource` represents packaged Mac native local mode. */
+  initialNativeLocal?: boolean;
+  /** Isolated test hooks for Web auth storage, relay transport, and bridge validation. */
+  authServices?: WebAuthServices;
+  pushEnvOverride?: WebPushEnvironment;
+}
+
+function BosunShell({
+  initialSource,
+  initialSignedIn,
+  initialNativeLocal = false,
+  authServices,
+  pushEnvOverride,
+}: BosunAppProps) {
+  const windowWidth = useWindowWidth();
+  const isDesktop = windowWidth >= 900;
+
+  // Hide floating phone dock automatically when soft keyboard shrinks viewport while typing
+  useEffect(() => {
+    if (isDesktop || typeof window === "undefined") {
+      setMobileKeyboardOpen(false);
+      return;
+    }
+    const check = () => {
+      const vv = window.visualViewport;
+      const active = document.activeElement;
+      const editing =
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        (active instanceof HTMLElement && active.isContentEditable);
+      const shrunk = vv ? vv.height < window.innerHeight - 120 : false;
+      setMobileKeyboardOpen(Boolean(editing && shrunk));
+    };
+    const vv = window.visualViewport;
+    vv?.addEventListener("resize", check);
+    document.addEventListener("focusin", check);
+    document.addEventListener("focusout", check);
+    check();
+    return () => {
+      vv?.removeEventListener("resize", check);
+      document.removeEventListener("focusin", check);
+      document.removeEventListener("focusout", check);
+    };
+  }, [isDesktop]);
+  const {
+    theme,
+    resolvedTheme,
+    setTheme,
+    notifyShowContentForAccount,
+    isThreadMuted,
+    toggleThreadMuted,
+  } = usePreferences();
+
+  const initialDeepLink = useMemo<ParsedDeepLink>(() => {
+    if (typeof window === "undefined") return { tab: "threads", threadId: null, itemId: null };
+    return parseInitialDeepLink(window.location.pathname, window.location.search, window.location.hash);
+  }, []);
+
+  const authStoreRef = useRef<WebLocalStore | null>(null);
+  const keyStoreRef = useRef<DeviceKeyStore | null>(null);
+  const recoverySyncRef = useRef<RecoverySyncKeyStore | null>(null);
+  const getAuthStore = useCallback((): WebLocalStore => {
+    if (authServices?.authStore) return authServices.authStore;
+    if (!authStoreRef.current) authStoreRef.current = new IndexedDbLocalStore();
+    return authStoreRef.current;
+  }, [authServices]);
+  const getKeyStore = useCallback((): DeviceKeyStore => {
+    if (authServices?.keyStore) return authServices.keyStore;
+    if (!keyStoreRef.current) keyStoreRef.current = new WebDeviceKeys();
+    return keyStoreRef.current;
+  }, [authServices]);
+  const getRecoverySync = useCallback((): RecoverySyncKeyStore => {
+    if (authServices?.recoverySync) return authServices.recoverySync;
+    if (!recoverySyncRef.current) recoverySyncRef.current = new WebRecoverySyncStore();
+    return recoverySyncRef.current;
+  }, [authServices]);
+
+  // Validated packaged desktop bridge (when running inside macOS WKWebView host).
+  const desktopBridgeRef = useRef<DesktopBridgeDataSource | null>(
+    initialSource instanceof DesktopBridgeDataSource ? initialSource : null,
+  );
+  // If a validated native local bridge opens sign-in, preserve a reference ONLY for returning to that verified bridge.
+  const nativeBridgeSourceRef = useRef<BosunDataSource | null>(
+    initialSource && initialNativeLocal ? initialSource : null,
+  );
+  const [restoreAttempt, setRestoreAttempt] = useState(0);
+  const authEpochRef = useRef(0);
+  const bootWithPendingOtpRef = useRef<boolean>(
+    !initialSource && !getDesktopBridgeConfig() && Boolean(loadPendingOtp()),
+  );
+
+  const [auth, setAuth] = useState<AuthGateState>(() => {
+    if (initialSource) {
+      if (initialSignedIn === false) {
+        return { status: "unauthenticated", notice: null, canRetryRestore: false };
+      }
+      return { status: "authenticated", source: initialSource, nativeLocal: initialNativeLocal };
+    }
+    // Keep active pending OTP visible immediately on reload without covering it with a fullscreen check.
+    if (bootWithPendingOtpRef.current) {
+      return { status: "unauthenticated", notice: null, canRetryRestore: false };
+    }
+    // Standalone browser Web & packaged desktop bridge BOTH start in `checking` (layout-matched skeleton)
+    // so there is ZERO unauthorized workspace flash.
+    return { status: "checking" };
+  });
+
+  const [tick, setTick] = useState(0);
+  const [tab, setTab] = useState<MainTab>(initialDeepLink.tab);
+  const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
+  const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
+  const [creatingThread, setCreatingThread] = useState(false);
+  const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
+  const [newThreadDraft, setNewThreadDraft] = useState("");
+  const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
+  const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
+  const seenAttentionIdsRef = useRef<Set<string> | null>(null);
+  const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
+  const [taskCenterRequest, setTaskCenterRequest] = useState<{ tab: TaskCenterTab; seq: number } | null>(null);
+  const [desktopSettings, setDesktopSettings] = useState<{
+    section: DesktopSettingsSection;
+    machineId?: string;
+  } | null>(() =>
+    initialDeepLink.settingsSection ? { section: initialDeepLink.settingsSection } : null,
+  );
+
+  // Shared Usage toolbar & view state so DesktopTopBar owns the single UsageBar cleanly
+  const [usageTab, setUsageTab] = useState<UsageViewTab>("cost");
+  const [usageRange, setUsageRange] = useState<UsageRange>("30d");
+  const [usageMachineId, setUsageMachineId] = useState<MachineId | null>(null);
+  const [usageRuntime, setUsageRuntime] = useState<RuntimeLabel | null>(null);
+  const [usageRefreshing, setUsageRefreshing] = useState(false);
+
+  // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [rightSplitByParent, setRightSplitByParent] = useState<
+    Record<
+      ThreadId,
+      {
+        open: boolean;
+        activeTab: string;
+        childTabs: RightSplitChildTab[];
+        artifactTabs: RightSplitArtifactTab[];
+      }
+    >
+  >({});
+  const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
+  const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
+  const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
+  const [mobileArtifact, setMobileArtifact] = useState<{ threadId: ThreadId; artifactId: string } | null>(null);
+  const [artifactLoadByKey, setArtifactLoadByKey] = useState<
+    Record<string, { loading: boolean; error: string | null }>
+  >({});
+  const artifactLoadSeqRef = useRef(0);
+  const [findOpen, setFindOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [connectMachineOpen, setConnectMachineOpen] = useState(false);
+  const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
+  const [history, setHistory] = useState<ThreadId[]>([]);
+  const [historyIdx, setHistoryIdx] = useState(-1);
+
+  // Sync auth state when a caller/test swaps `initialSource` (e.g., account switch).
+  useEffect(() => {
+    if (!initialSource) return;
+    if (initialSignedIn === false) {
+      setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
+      return;
+    }
+    setAuth(prev =>
+      prev.status === "authenticated" && prev.source === initialSource && prev.nativeLocal === initialNativeLocal
+        ? prev
+        : { status: "authenticated", source: initialSource, nativeLocal: initialNativeLocal },
+    );
+  }, [initialSource, initialSignedIn, initialNativeLocal]);
+
+  // Boot validation: packaged Mac desktop bridge OR strictly validated standalone Web session restore.
+  useEffect(() => {
+    if (initialSource) return;
+    let cancelled = false;
+    const myEpoch = ++authEpochRef.current;
+    const keepPendingOtpVisible = restoreAttempt === 0 && bootWithPendingOtpRef.current;
+    if (!keepPendingOtpVisible) {
+      setAuth({ status: "checking" });
+    }
+
+    const runBootAuth = async () => {
+      // 1. Packaged Mac native desktop bridge ONLY when present AND validated live against loopback `/api/desktop/state`.
+      const bridgeCfg = getDesktopBridgeConfig();
+      if (bridgeCfg) {
+        try {
+          const snapshot = await validateDesktopBridgeConfig(bridgeCfg, {
+            ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+          });
+          if (cancelled || authEpochRef.current !== myEpoch) return;
+          const ds = new DesktopBridgeDataSource(bridgeCfg, snapshot, {
+            ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+          });
+          ds.startEvents();
+          desktopBridgeRef.current = ds;
+          const authKind = ds.authStateKind();
+          if (authKind === "signed_out") {
+            nativeBridgeSourceRef.current = null;
+            setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
+            return;
+          }
+          const isLocalOnly = authKind === "local_only";
+          nativeBridgeSourceRef.current = isLocalOnly ? ds : null;
+          setAuth({ status: "authenticated", source: ds, nativeLocal: isLocalOnly });
+          return;
+        } catch {
+          if (cancelled || authEpochRef.current !== myEpoch) return;
+          desktopBridgeRef.current = null;
+          nativeBridgeSourceRef.current = null;
+          setAuth({
+            status: "unauthenticated",
+            notice: "桌面桥接验证失败，请登录 Bosun 账号。",
+            canRetryRestore: true,
+          });
+          return;
+        }
+      }
+
+      // 2. Standalone browser Web (mobile/PWA & desktop width): strictly require validated real session.
+      const allowLoopback = authServices?.allowInsecureLoopback ?? isLoopbackBrowserOrigin();
+      const restored = await restoreValidatedWebSession({
+        authStore: getAuthStore(),
+        ...(authServices?.resolveAccountStore ? { resolveAccountStore: authServices.resolveAccountStore } : {}),
+        keyStore: getKeyStore(),
+        allowInsecureLoopback: allowLoopback,
+        ...(authServices?.openSocket ? { openSocket: authServices.openSocket } : {}),
+        ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+        ...(authServices?.authTimeoutMs ? { authTimeoutMs: authServices.authTimeoutMs } : {}),
+      });
+      if (cancelled || authEpochRef.current !== myEpoch) {
+        if (restored.ok) restored.session.close();
+        return;
+      }
+      if (restored.ok) {
+        clearAllPendingOtp();
+        setAuth({
+          status: "authenticated",
+          source: restored.session,
+          nativeLocal: false,
+          dataStore: restored.dataStore,
+        });
+      } else if (!keepPendingOtpVisible) {
+        setAuth({
+          status: "unauthenticated",
+          notice: restored.message ?? null,
+          canRetryRestore: restored.canRetry,
+        });
+      }
+    };
+
+    void runBootAuth();
+    return () => {
+      cancelled = true;
+    };
+  }, [initialSource, restoreAttempt, authServices, getAuthStore, getKeyStore]);
+
+  const activeSource = auth.status === "authenticated" ? auth.source : null;
+  const isNativeLocal = auth.status === "authenticated" && auth.nativeLocal && !auth.source.accountId;
+
+  // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
+  const activeIdentityKey = activeSource
+    ? `${activeSource.mode}:${activeSource.accountId ?? ""}:${activeSource.deviceId ?? ""}`
+    : "";
+  const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
+  const workspace = useWorkspaceLayout(workspaceAccountKey);
+
+  const resetTransientUi = useCallback(() => {
+    setDesktopSettings(null);
+    setPaletteOpen(false);
+    setConnectMachineOpen(false);
+    setDetailsOpen(false);
+    setTerminalOpen(false);
+    setRightSplitByParent({});
+    setSubtaskNotice(null);
+    setMobileReturnParentId(null);
+    setMobileArtifact(null);
+    artifactLoadSeqRef.current += 1;
+    setArtifactLoadByKey({});
+    setFindOpen(false);
+    setCreatingThread(false);
+    setNewThreadDraft("");
+    setNewThreadAttachments([]);
+    workspace.clearDrafts();
+    setInAppBanners([]);
+    seenAttentionIdsRef.current = null;
+    setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
+  }, [workspace.clearDrafts]);
+
+  const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
+  useEffect(() => {
+    if (prevIdentityKeyRef.current !== activeIdentityKey) {
+      prevIdentityKeyRef.current = activeIdentityKey;
+      setNewThreadDraft("");
+      setNewThreadAttachments([]);
+      setConnectMachineOpen(false);
+      workspace.clearDrafts();
+      setRightSplitByParent({});
+      setSubtaskNotice(null);
+      setMobileReturnParentId(null);
+      setMobileArtifact(null);
+      artifactLoadSeqRef.current += 1;
+      setArtifactLoadByKey({});
+      setInAppBanners([]);
+      seenAttentionIdsRef.current = null;
+    }
+  }, [activeIdentityKey, workspace.clearDrafts]);
+
+  // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute
+  // and `notifyShowContent` privacy setting) without spamming on initial boot or sending plaintext remotely.
+  useEffect(() => {
+    if (!activeSource || !activeIdentityKey) return;
+    const items = activeSource.attentionItems();
+    if (seenAttentionIdsRef.current === null) {
+      seenAttentionIdsRef.current = new Set(items.map(i => i.id));
+      return;
+    }
+    const visibleThreadIds = new Set<ThreadId>();
+    if (!desktopSettings && !creatingThread && tab === "threads") {
+      if (isDesktop) {
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const fallbackId = topT.find(t => !t.archived)?.id ?? topT[0]?.id ?? allT[0]?.id ?? null;
+        for (const pane of workspace.activeDesktop.panes) {
+          const tid = pane.threadId ?? activeThreadId ?? fallbackId;
+          if (tid) visibleThreadIds.add(tid);
+        }
+        const focusedTid = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+        const focusedSplit = focusedTid ? rightSplitByParent[focusedTid] : undefined;
+        if (focusedSplit?.open && focusedSplit.activeTab.startsWith("child:")) {
+          visibleThreadIds.add(focusedSplit.activeTab.slice(6));
+        }
+      } else if (activeThreadId) {
+        visibleThreadIds.add(activeThreadId);
+      }
+    }
+    const seen = seenAttentionIdsRef.current;
+    const fresh: LocalNotificationBanner[] = [];
+    for (const item of items) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      if (isThreadMuted(activeIdentityKey, item.threadId)) continue;
+      if (visibleThreadIds.has(item.threadId)) continue;
+      fresh.push({
+        id: item.id,
+        threadId: item.threadId,
+        itemId: item.itemId,
+        title: item.threadTitle || item.title,
+        body: item.subtitle || item.title,
+        ts: item.ts,
+      });
+    }
+    const activeIds = new Set(items.map(i => i.id));
+    setInAppBanners(prev => {
+      const kept = prev.filter(
+        b => activeIds.has(b.id) && !isThreadMuted(activeIdentityKey, b.threadId),
+      );
+      if (fresh.length === 0) {
+        return kept.length === prev.length ? prev : kept;
+      }
+      const next = [...fresh, ...kept];
+      return next.slice(0, 3);
+    });
+  }, [
+    activeSource,
+    activeIdentityKey,
+    tick,
+    isDesktop,
+    isThreadMuted,
+    desktopSettings,
+    creatingThread,
+    tab,
+    activeThreadId,
+    workspace.activeDesktop.panes,
+    workspace.focusedPane.threadId,
+    rightSplitByParent,
+  ]);
+
+  // Explicit Sign-Out: closes live session immediately, clears persisted session + device keys +
+  // signed-out account store, and NEVER silently retains an active workspace on cleanup failure.
+  const handleSignOut = useCallback(async () => {
+    authEpochRef.current += 1;
+    const current = auth.status === "authenticated" ? auth : null;
+    resetTransientUi();
+    setActiveThreadId(null);
+    setFocusItemId(null);
+    setTab("threads");
+
+    if (current) {
+      const desktopSource = current.source instanceof DesktopBridgeDataSource ? current.source : null;
+      if (current.nativeLocal && !current.source.accountId) {
+        // Native local user clicked "登录以同步到其他设备": open SignInScreen while keeping validated bridge return option.
+        if (desktopSource) {
+          desktopBridgeRef.current = desktopSource;
+        }
+        nativeBridgeSourceRef.current = current.source;
+        setAuth({ status: "unauthenticated", notice: null, canRetryRestore: false });
+        return;
+      }
+
+      if (desktopSource) {
+        desktopBridgeRef.current = desktopSource;
+        nativeBridgeSourceRef.current = null;
+        let signOutError: string | null = null;
+        try {
+          await desktopSource.signOutDesktop();
+        } catch (err) {
+          signOutError =
+            err instanceof Error && err.message
+              ? `退出登录清理未完成：${err.message}`
+              : "退出登录清理未完成，请重试。";
+        }
+        setAuth({
+          status: "unauthenticated",
+          notice: signOutError ?? "已退出登录。",
+          canRetryRestore: false,
+        });
+        return;
+      }
+
+      const relayUrl = current.source.relayUrl;
+      const signingOutAccountId = current.source.accountId;
+      const signingOutDeviceId = current.source.deviceId;
+      const allowLoopback = authServices?.allowInsecureLoopback ?? isLoopbackBrowserOrigin();
+      current.source.close?.();
+      nativeBridgeSourceRef.current = null;
+      // Transition out of the workspace immediately so an active session is never retained.
+      setAuth({ status: "unauthenticated", notice: "正在退出登录…", canRetryRestore: false });
+
+      if (!initialSource && relayUrl && signingOutAccountId && signingOutDeviceId) {
+        try {
+          const validated = validateRelayUrl(relayUrl, allowLoopback);
+          await recordTrackedSelfDevice(
+            getRecoverySync(),
+            validated.socketUrl,
+            signingOutAccountId,
+            signingOutDeviceId,
+          );
+        } catch {
+          // Best-effort tracking of the departing browser device ID.
+        }
+      }
+
+      let cleanupError: string | null = null;
+      if (!initialSource) {
+        try {
+          await clearPersistedWebSession(getAuthStore(), getKeyStore(), current.dataStore);
+        } catch (err) {
+          cleanupError =
+            err instanceof Error && err.message
+              ? `退出登录时未能完全清除本地凭据：${err.message}`
+              : "退出登录时未能完全清除本地会话或设备密钥，请重试或清除站点数据。";
+        }
+      }
+      if (relayUrl) {
+        try {
+          const client = new WebAccountClient({
+            relayUrl,
+            allowInsecureLoopback: allowLoopback,
+            ...(authServices?.fetchImpl ? { fetchImpl: authServices.fetchImpl } : {}),
+          });
+          await client.signOut();
+        } catch {
+          // Best-effort server cookie sign-out; local session & device keys have been handled above.
+        }
+      }
+      setAuth({
+        status: "unauthenticated",
+        notice: cleanupError ?? "已退出登录。",
+        canRetryRestore: false,
+      });
+      return;
+    }
+    nativeBridgeSourceRef.current = null;
+    setAuth({ status: "unauthenticated", notice: "已退出登录。", canRetryRestore: false });
+  }, [auth, initialSource, resetTransientUi, getAuthStore, getKeyStore, getRecoverySync, authServices]);
+
+  // Subscribe to active source data updates AND runtime auth rejections (`4401`/`4403`/`revoked`/`disabled`).
+  useEffect(() => {
+    if (!activeSource) return;
+    return activeSource.subscribe(event => {
+      if (event.type === "auth_error") {
+        activeSource.close?.();
+        resetTransientUi();
+        setActiveThreadId(null);
+        setFocusItemId(null);
+        setTab("threads");
+        if (!initialSource) {
+          // Clear ONLY the rejected session pointer; preserve local history/outbox on unexpected error.
+          void clearPersistedSessionPointer(getAuthStore());
+        }
+        setAuth({
+          status: "unauthenticated",
+          notice: event.message || "登录授权已失效，请重新登录。",
+          canRetryRestore: false,
+        });
+        return;
+      }
+      setTick(t => t + 1);
+    });
+  }, [activeSource, initialSource, resetTransientUi, getAuthStore]);
+
+  // Listen to Service Worker push notification deep-link messages (`/thread/:id?item=:item`)
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("serviceWorker" in navigator)) return;
+    const sw = navigator.serviceWorker;
+    if (!sw || typeof sw.addEventListener !== "function") return;
+    const onMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; url?: string } | null;
+      if (data?.type === "bosun:navigate" && typeof data.url === "string") {
+        const parsedUrl = new URL(data.url, window.location.origin);
+        const route = parseInitialDeepLink(parsedUrl.pathname, parsedUrl.search, parsedUrl.hash);
+        // Updates pending route state only; auth gate still blocks workspace rendering until authenticated.
+        setTab(route.tab);
+        setCreatingThread(false);
+        setActiveThreadId(route.threadId);
+        setFocusItemId(route.itemId);
+      }
+    };
+    sw.addEventListener("message", onMessage);
+    return () => sw.removeEventListener?.("message", onMessage);
+  }, []);
+
+  // Global shortcuts (`apps/client/src/data/shortcuts.ts`):
+  // ⌘K works on both desktop and mobile; remaining shortcuts apply on desktop shell.
+  useEffect(() => {
+    if (!activeSource) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      const key = e.key.toLowerCase();
+      if (key === "k" && !desktopSettings) {
+        e.preventDefault();
+        setPaletteOpen(v => !v);
+        return;
+      }
+      if (!isDesktop) return;
+      if (key === "n") {
+        e.preventDefault();
+        setDesktopSettings(null);
+        setPaletteOpen(false);
+        setTab("threads");
+        setCreatingThread(true);
+        setNewThreadFocusSeq(n => n + 1);
+      } else if (key === ",") {
+        e.preventDefault();
+        setPaletteOpen(false);
+        setDesktopSettings(prev => (prev ? null : { section: "chat" }));
+      } else if (key === "b" && !desktopSettings) {
+        e.preventDefault();
+        setSidebarOpen(v => !v);
+      } else if (key === "\\" && !desktopSettings && tab === "threads" && !creatingThread) {
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const targetId =
+          workspace.focusedPane.threadId ??
+          activeThreadId ??
+          topT.find(t => !t.archived)?.id ??
+          topT[0]?.id ??
+          allT[0]?.id ??
+          null;
+        if (targetId) {
+          e.preventDefault();
+          setRightSplitByParent(prev => {
+            const cur = prev[targetId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+            return { ...prev, [targetId]: { ...cur, open: !cur.open } };
+          });
+        }
+      } else if (key === "j" && !desktopSettings && tab === "threads" && !creatingThread) {
+        e.preventDefault();
+        setTerminalOpen(v => !v);
+      } else if (key === "w" && !desktopSettings && tab === "threads" && !creatingThread) {
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const targetId =
+          workspace.focusedPane.threadId ??
+          activeThreadId ??
+          topT.find(t => !t.archived)?.id ??
+          topT[0]?.id ??
+          allT[0]?.id ??
+          null;
+        const curSplit = targetId ? rightSplitByParent[targetId] : undefined;
+        if (targetId && curSplit?.open) {
+          e.preventDefault();
+          setRightSplitByParent(prev => {
+            const cur = prev[targetId];
+            if (!cur?.open) return prev;
+            if (cur.activeTab.startsWith("artifact:")) {
+              const aid = cur.activeTab.slice(9);
+              const remainingArtifacts = cur.artifactTabs.filter(a => a.artifactId !== aid);
+              if (remainingArtifacts.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `artifact:${remainingArtifacts[remainingArtifacts.length - 1]!.artifactId}`,
+                    artifactTabs: remainingArtifacts,
+                  },
+                };
+              }
+              if (cur.childTabs.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `child:${cur.childTabs[cur.childTabs.length - 1]!.threadId}`,
+                    artifactTabs: [],
+                  },
+                };
+              }
+              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] } };
+            }
+            if (cur.activeTab.startsWith("child:")) {
+              const cid = cur.activeTab.slice(6);
+              const remaining = cur.childTabs.filter(c => c.threadId !== cid);
+              if (remaining.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `child:${remaining[remaining.length - 1]!.threadId}`,
+                    childTabs: remaining,
+                  },
+                };
+              }
+              if (cur.artifactTabs.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `artifact:${cur.artifactTabs[cur.artifactTabs.length - 1]!.artifactId}`,
+                    childTabs: [],
+                  },
+                };
+              }
+              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] } };
+            }
+            return { ...prev, [targetId]: { ...cur, open: false } };
+          });
+        }
+      } else if (key === "f" && !desktopSettings && tab === "threads" && !creatingThread) {
+        e.preventDefault();
+        setFindOpen(true);
+      } else if (key === "a" && e.shiftKey && !desktopSettings) {
+        const next = activeSource.attentionItems()[0];
+        if (next) {
+          e.preventDefault();
+          setTab("threads");
+          setCreatingThread(false);
+          setActiveThreadId(next.threadId);
+          setFocusItemId(next.itemId);
+        }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    isDesktop,
+    activeSource,
+    tab,
+    creatingThread,
+    desktopSettings,
+    rightSplitByParent,
+    workspace.focusedPane.threadId,
+    activeThreadId,
+  ]);
+
+  const attentionCount = useMemo(() => {
+    void tick;
+    return activeSource ? activeSource.attentionItems().length : 0;
+  }, [activeSource, tick]);
+
+  const activeTasksCount = useMemo(() => {
+    void tick;
+    return activeSource
+      ? activeSource
+          .subtasks()
+          .filter(s => s.state === "running" || s.state === "waiting_approval" || s.state === "waiting_input").length
+      : 0;
+  }, [activeSource, tick]);
+
+  // ---- AUTH GATE 1: Delayed Layout-Matched Session Skeleton (ZERO workspace flash) ----
+  if (auth.status === "checking") {
+    const skeletonVariant =
+      hasPersistedSessionHint() || Boolean(getDesktopBridgeConfig()) ? "workspace" : "auth";
+    return (
+      <SessionCheckSkeleton
+        variant={skeletonVariant}
+        desktop={isDesktop}
+        onRetry={() => {
+          bootWithPendingOtpRef.current = false;
+          setRestoreAttempt(v => v + 1);
+        }}
+        onOpenSignIn={() => {
+          authEpochRef.current += 1;
+          setAuth({ status: "unauthenticated", notice: null, canRetryRestore: true });
+        }}
+      />
+    );
+  }
+
+  // ---- AUTH GATE 2: Mandatory Real Sign-In (NO demo/anonymous bypass on standalone Web) ----
+  if (auth.status === "unauthenticated") {
+    const validatedNativeBridge = nativeBridgeSourceRef.current;
+    const activeDesktopBridge = desktopBridgeRef.current;
+    return (
+      <SignInScreen
+        notice={auth.notice}
+        canRetryRestore={auth.canRetryRestore}
+        {...(auth.canRetryRestore && !initialSource
+          ? {
+              onRetryRestore: () => {
+                bootWithPendingOtpRef.current = false;
+                setRestoreAttempt(v => v + 1);
+              },
+            }
+          : {})}
+        {...(authServices ? { authServices } : {})}
+        {...(activeDesktopBridge
+          ? {
+              desktopBridge: activeDesktopBridge,
+              onDesktopAuthenticated: bridge => {
+                authEpochRef.current += 1;
+                clearAllPendingOtp();
+                desktopBridgeRef.current = bridge;
+                nativeBridgeSourceRef.current = null;
+                setAuth({
+                  status: "authenticated",
+                  source: bridge,
+                  nativeLocal: false,
+                });
+              },
+            }
+          : {})}
+        onAuthenticated={(session, meta) => {
+          authEpochRef.current += 1;
+          clearAllPendingOtp();
+          nativeBridgeSourceRef.current = null;
+          setAuth({
+            status: "authenticated",
+            source: session,
+            nativeLocal: false,
+            dataStore: meta.dataStore,
+          });
+        }}
+        {...(validatedNativeBridge
+          ? {
+              onReturnToNativeLocal: () => {
+                authEpochRef.current += 1;
+                setAuth({
+                  status: "authenticated",
+                  source: validatedNativeBridge,
+                  nativeLocal: !validatedNativeBridge.accountId,
+                });
+              },
+            }
+          : {})}
+      />
+    );
+  }
+
+  const source = auth.source;
+
+  const openThread = (threadId: ThreadId, itemId?: string, pushHistory = true) => {
+    setTab("threads");
+    setCreatingThread(false);
+    setActiveThreadId(threadId);
+    setFocusItemId(itemId ?? null);
+    setSubtaskNotice(null);
+    setMobileReturnParentId(null);
+    setMobileArtifact(null);
+    artifactLoadSeqRef.current += 1;
+    setArtifactLoadByKey({});
+    setFindOpen(false);
+    workspace.assignThreadToFocusedPane(threadId, itemId ?? null);
+    if (pushHistory) {
+      setHistory(prev => {
+        const sliced = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
+        if (sliced[sliced.length - 1] === threadId) return sliced;
+        const next = [...sliced, threadId].slice(-30);
+        setHistoryIdx(next.length - 1);
+        return next;
+      });
+    }
+    void source.markThreadRead?.(threadId);
+  };
+
+  const toggleRightSplitFor = (parentId: ThreadId | null) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open: !cur.open } };
+    });
+  };
+
+  const setRightSplitOpenFor = (parentId: ThreadId | null, open: boolean) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open } };
+    });
+  };
+
+  const setRightSplitTabFor = (parentId: ThreadId | null, activeTab: string) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: true, activeTab: "files", childTabs: [], artifactTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open: true, activeTab } };
+    });
+  };
+
+  const closeRightChildTabFor = (parentId: ThreadId, childThreadId: ThreadId) => {
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId];
+      if (!cur) return prev;
+      const remaining = cur.childTabs.filter(c => c.threadId !== childThreadId);
+      const closingActive = cur.activeTab === `child:${childThreadId}`;
+      if (!closingActive) {
+        return { ...prev, [parentId]: { ...cur, childTabs: remaining } };
+      }
+      if (remaining.length > 0) {
+        const nextChild = remaining[remaining.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `child:${nextChild.threadId}`, childTabs: remaining },
+        };
+      }
+      if (cur.artifactTabs.length > 0) {
+        const nextArt = cur.artifactTabs[cur.artifactTabs.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `artifact:${nextArt.artifactId}`, childTabs: [] },
+        };
+      }
+      return {
+        ...prev,
+        [parentId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] },
+      };
+    });
+  };
+
+  const closeRightArtifactTabFor = (parentId: ThreadId, artifactId: string) => {
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId];
+      if (!cur) return prev;
+      const remaining = cur.artifactTabs.filter(a => a.artifactId !== artifactId);
+      const closingActive = cur.activeTab === `artifact:${artifactId}`;
+      if (!closingActive) {
+        return { ...prev, [parentId]: { ...cur, artifactTabs: remaining } };
+      }
+      if (remaining.length > 0) {
+        const nextArt = remaining[remaining.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `artifact:${nextArt.artifactId}`, artifactTabs: remaining },
+        };
+      }
+      if (cur.childTabs.length > 0) {
+        const nextChild = cur.childTabs[cur.childTabs.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `child:${nextChild.threadId}`, artifactTabs: [] },
+        };
+      }
+      return {
+        ...prev,
+        [parentId]: { open: false, activeTab: "files", childTabs: [], artifactTabs: [] },
+      };
+    });
+  };
+
+  const triggerArtifactPreviewLoad = (targetThreadId: ThreadId, artifactId: string) => {
+    if (!source.loadArtifactPreview) return;
+    const snap = source.thread(targetThreadId);
+    const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (!art || art.state !== "active" || art.previewHtml || art.previewText) return;
+    const key = `${targetThreadId}:${artifactId}`;
+    const generation = artifactLoadSeqRef.current;
+    setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: true, error: null } }));
+    void source
+      .loadArtifactPreview(targetThreadId, artifactId)
+      .then(() => {
+        if (artifactLoadSeqRef.current !== generation) return;
+        setArtifactLoadByKey(prev => {
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+      })
+      .catch(err => {
+        if (artifactLoadSeqRef.current !== generation) return;
+        const message = err instanceof Error && err.message ? err.message : "无法加载产物内容，请稍后重试。";
+        setArtifactLoadByKey(prev => ({ ...prev, [key]: { loading: false, error: message } }));
+      });
+  };
+
+  const openArtifactPreview = (targetThreadId: ThreadId, artifactId: string) => {
+    const snap = source.thread(targetThreadId);
+    const art = snap?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (art?.state === "deleted") return;
+    triggerArtifactPreviewLoad(targetThreadId, artifactId);
+
+    if (isDesktop) {
+      const allThreads = source.threads();
+      const topThreads = allThreads.filter(t => !t.parentThreadId);
+      const fallbackId = topThreads.find(t => !t.archived)?.id ?? topThreads[0]?.id ?? allThreads[0]?.id ?? null;
+      const currentLeftThreadId = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+      // If the artifact belongs to a child thread already open in the current parent's right split,
+      // host its tab on that parent without disturbing the left parent conversation!
+      const hostOnCurrentParent =
+        currentLeftThreadId &&
+        currentLeftThreadId !== targetThreadId &&
+        Boolean(rightSplitByParent[currentLeftThreadId]?.childTabs.some(c => c.threadId === targetThreadId));
+      const ownerId = hostOnCurrentParent ? currentLeftThreadId : targetThreadId;
+
+      if (!hostOnCurrentParent) {
+        const alreadyViewingTarget =
+          tab === "threads" && !creatingThread && currentLeftThreadId === targetThreadId;
+        if (!alreadyViewingTarget) {
+          openThread(targetThreadId, artifactId);
+        }
+      }
+      setRightSplitByParent(prev => {
+        const cur = prev[ownerId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+        const entry: RightSplitArtifactTab = {
+          artifactId,
+          threadId: targetThreadId,
+          title: art?.title ?? "产物",
+          artifactKind: art?.artifactKind ?? "html",
+        };
+        const exists = cur.artifactTabs.some(a => a.artifactId === artifactId);
+        const nextArtifactTabs = exists
+          ? cur.artifactTabs.map(a => (a.artifactId === artifactId ? entry : a))
+          : [...cur.artifactTabs, entry];
+        return {
+          ...prev,
+          [ownerId]: {
+            ...cur,
+            open: true,
+            activeTab: `artifact:${artifactId}`,
+            artifactTabs: nextArtifactTabs,
+          },
+        };
+      });
+      setRightChildFocusSeq(v => v + 1);
+      return;
+    }
+
+    // Mobile (`< 900px`): single-view artifact preview with clean Back/Close to the owning thread.
+    setTab("threads");
+    setCreatingThread(false);
+    setActiveThreadId(targetThreadId);
+    setFindOpen(false);
+    setMobileArtifact({ threadId: targetThreadId, artifactId });
+  };
+
+  const openSubtaskSplit = (parentThreadId: ThreadId, subtask: SubtaskItem) => {
+    const resolved = resolveAuthorizedSubtaskChild(source, parentThreadId, subtask);
+    if (!resolved.ok) {
+      setSubtaskNotice({ parentThreadId, message: resolved.message });
+      return;
+    }
+    setSubtaskNotice(null);
+    const { childThreadId } = resolved;
+
+    if (isDesktop) {
+      // Keep parent visible on the LEFT without remounting/clearing its draft, scroll, or running state!
+      const allThreads = source.threads();
+      const topThreads = allThreads.filter(t => !t.parentThreadId);
+      const fallbackId = topThreads.find(t => !t.archived)?.id ?? topThreads[0]?.id ?? allThreads[0]?.id ?? null;
+      const currentLeftThreadId = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+      const alreadyViewingParent =
+        tab === "threads" && !creatingThread && currentLeftThreadId === parentThreadId;
+      if (!alreadyViewingParent) {
+        openThread(parentThreadId);
+      }
+      setRightSplitByParent(prev => {
+        const cur = prev[parentThreadId] ?? { open: false, activeTab: "files", childTabs: [], artifactTabs: [] };
+        const exists = cur.childTabs.some(c => c.threadId === childThreadId);
+        const nextTabs = exists
+          ? cur.childTabs.map(c =>
+              c.threadId === childThreadId
+                ? { ...c, title: subtask.title, runtime: subtask.runtime }
+                : c,
+            )
+          : [
+              ...cur.childTabs,
+              {
+                threadId: childThreadId,
+                subtaskId: subtask.id,
+                title: subtask.title,
+                runtime: subtask.runtime,
+              },
+            ];
+        return {
+          ...prev,
+          [parentThreadId]: {
+            ...cur,
+            open: true,
+            activeTab: `child:${childThreadId}`,
+            childTabs: nextTabs,
+          },
+        };
+      });
+      setRightChildFocusSeq(v => v + 1);
+      void source.markThreadRead?.(childThreadId);
+      return;
+    }
+
+    // Mobile (`< 900px`): single-view navigation to child while remembering exact parent to return to!
+    setTab("threads");
+    setCreatingThread(false);
+    setMobileArtifact(null);
+    setMobileReturnParentId(parentThreadId);
+    setActiveThreadId(childThreadId);
+    setFocusItemId(null);
+    setFindOpen(false);
+    void source.markThreadRead?.(childThreadId);
+  };
+
+  const goBack = () => {
+    if (historyIdx > 0) {
+      const nextIdx = historyIdx - 1;
+      setHistoryIdx(nextIdx);
+      openThread(history[nextIdx]!, undefined, false);
+    }
+  };
+
+  const goForward = () => {
+    if (historyIdx >= 0 && historyIdx < history.length - 1) {
+      const nextIdx = historyIdx + 1;
+      setHistoryIdx(nextIdx);
+      openThread(history[nextIdx]!, undefined, false);
+    }
+  };
+
+  const openMachineSettings = (machineId?: string) => {
+    if (isDesktop) {
+      setPaletteOpen(false);
+      setDesktopSettings(machineId ? { section: "machines", machineId } : { section: "machines" });
+      return;
+    }
+    setTab("settings");
+    setCreatingThread(false);
+    setSettingsSubpage(machineId ? { kind: "machine", machineId } : { kind: "root" });
+  };
+
+  const openConnectMachine = () => {
+    setPaletteOpen(false);
+    setConnectMachineOpen(true);
+  };
+
+  const openNewThread = () => {
+    setDesktopSettings(null);
+    setPaletteOpen(false);
+    setFindOpen(false);
+    setMobileArtifact(null);
+    setTab("threads");
+    setCreatingThread(true);
+    if (!isDesktop) {
+      setActiveThreadId(null);
+    }
+    setNewThreadFocusSeq(n => n + 1);
+  };
+
+  const openManageWakes = () => {
+    setTaskCenterRequest(prev => ({ tab: "schedules", seq: (prev?.seq ?? 0) + 1 }));
+    setPaletteOpen(false);
+    setFindOpen(false);
+    setMobileArtifact(null);
+    setDesktopSettings(null);
+    setCreatingThread(false);
+    setTab("tasks");
+  };
+
+  const navigateDesktop = (route: DesktopRoute) => {
+    if (route === "settings") {
+      setPaletteOpen(false);
+      setDesktopSettings({ section: "chat" });
+      return;
+    }
+    if (route === "new") {
+      openNewThread();
+      return;
+    }
+    setDesktopSettings(null);
+    setCreatingThread(false);
+    setTab(route);
+  };
+
+  // ---- DESKTOP SHELL (`>= 900px`): exact port of original `apps/client/src/AppShell.tsx` ----
+  const pendingDeviceJoins = source.pendingDeviceJoins?.() ?? [];
+  const deviceApprovalDialog =
+    pendingDeviceJoins.length > 0 && source.respondDeviceJoin ? (
+      <DeviceApprovalModal
+        joins={pendingDeviceJoins}
+        onRespond={(id, approve) => source.respondDeviceJoin!(id, approve)}
+      />
+    ) : null;
+
+  const notificationBannersOverlay = (
+    <NotificationBanners
+      banners={inAppBanners}
+      showContent={notifyShowContentForAccount(activeIdentityKey)}
+      onOpen={banner => {
+        setInAppBanners(prev => prev.filter(b => b.id !== banner.id));
+        setDesktopSettings(null);
+        openThread(banner.threadId, banner.itemId);
+      }}
+      onDismiss={id => setInAppBanners(prev => prev.filter(b => b.id !== id))}
+      onMuteThread={threadId => {
+        toggleThreadMuted(activeIdentityKey, threadId);
+        setInAppBanners(prev => prev.filter(b => b.threadId !== threadId));
+      }}
+    />
+  );
+
+  const connectMachineDialog = (
+    <ConnectMachineDialog
+      open={connectMachineOpen}
+      desktop={isDesktop}
+      source={source}
+      onClose={() => setConnectMachineOpen(false)}
+      {...(!desktopSettings && !(tab === "settings" && !isDesktop)
+        ? { onOpenSettings: () => openMachineSettings() }
+        : {})}
+    />
+  );
+
+  if (isDesktop) {
+    if (desktopSettings) {
+      return (
+        <div className="bosun-desktop-app" data-testid="bosun-app-shell">
+          <DesktopSettingsPage
+            source={source}
+            accountKey={activeIdentityKey}
+            initialSection={desktopSettings.section}
+            activeThreadId={activeThreadId}
+            {...(desktopSettings.machineId ? { initialMachineId: desktopSettings.machineId } : {})}
+            onClose={() => setDesktopSettings(null)}
+            onOpenUsage={() => {
+              setDesktopSettings(null);
+              setCreatingThread(false);
+              setTab("usage");
+            }}
+            onSwitchToSignIn={() => void handleSignOut()}
+            onOpenConnectMachine={openConnectMachine}
+            {...(pushEnvOverride ? { pushEnvOverride } : {})}
+          />
+          {connectMachineDialog}
+          {notificationBannersOverlay}
+          {deviceApprovalDialog}
+        </div>
+      );
+    }
+
+    const threads = source.threads();
+    const topLevelThreads = threads.filter(t => !t.parentThreadId);
+    const defaultThreadId =
+      topLevelThreads.find(t => !t.archived)?.id ?? topLevelThreads[0]?.id ?? threads[0]?.id ?? null;
+    const activeDesktop = workspace.activeDesktop;
+    const focusedPane = workspace.focusedPane;
+    const isMultiPane = activeDesktop.panes.length > 1;
+    const showWorkspaceStrip = workspace.layout.desktops.length > 1 || isMultiPane;
+    const resolvedFocusedThreadId = focusedPane.threadId ?? activeThreadId ?? defaultThreadId;
+    const effectiveThreadId =
+      tab === "threads" && !creatingThread ? resolvedFocusedThreadId : activeThreadId;
+    const activeRightSplit = effectiveThreadId ? rightSplitByParent[effectiveThreadId] : undefined;
+    const splitOpen = Boolean(activeRightSplit?.open);
+    const activeRightChildId =
+      splitOpen && activeRightSplit?.activeTab.startsWith("child:")
+        ? activeRightSplit.activeTab.slice(6)
+        : null;
+    const activeRightArtifactId =
+      splitOpen && activeRightSplit?.activeTab.startsWith("artifact:")
+        ? activeRightSplit.activeTab.slice(9)
+        : null;
+    const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
+    const activeThreadSummary = activeSnapshot?.summary ?? null;
+    const activeMachine = activeThreadSummary
+      ? source.machines().find(m => m.id === activeThreadSummary.location.machineId) ?? null
+      : null;
+    const activeThreadSubtasks = effectiveThreadId
+      ? source.subtasks().filter(s => s.parentThreadId === effectiveThreadId)
+      : [];
+    const desktopRoute: DesktopRoute = creatingThread ? "new" : tab === "settings" ? "threads" : tab;
+
+    const mainW = usageAvailableWidth(windowWidth, sidebarOpen, true, 280);
+    const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
+    const usageBaseSnap =
+      desktopRoute === "usage"
+        ? source.usage({ range: usageRange, machineId: null, runtime: null })
+        : null;
+    const usageCaps = usageBaseSnap?.capabilities ?? {
+      ranges: ["24h", "7d", "30d", "90d"] as readonly UsageRange[],
+      machineFilter: true,
+    };
+    const usageController: UsageController = {
+      tab: usageTab,
+      setTab: setUsageTab,
+      range: usageCaps.ranges.includes(usageRange) ? usageRange : (usageCaps.ranges[usageCaps.ranges.length - 1] ?? "30d"),
+      setRange: setUsageRange,
+      machineId: usageCaps.machineFilter ? usageMachineId : null,
+      setMachineId: setUsageMachineId,
+      runtime: usageRuntime,
+      setRuntime: setUsageRuntime,
+      refreshing: usageRefreshing,
+      onRefresh: async () => {
+        setUsageRefreshing(true);
+        try {
+          await source.refreshUsage();
+        } catch {
+          // Handled via connection/status state without unhandled promise rejections.
+        } finally {
+          setUsageRefreshing(false);
+        }
+      },
+      onClose: () => {
+        setCreatingThread(false);
+        setTab("threads");
+      },
+    };
+    const usageAvailableRuntimes: RuntimeLabel[] =
+      usageBaseSnap && usageBaseSnap.activeRuntimes.length > 0
+        ? usageBaseSnap.activeRuntimes
+        : (["Claude Code", "Codex", "Antigravity"] as RuntimeLabel[]);
+
+    return (
+      <div className="bosun-desktop-app" data-testid="bosun-app-shell">
+        {sidebarOpen && (
+          <DesktopSidebar
+            source={source}
+            activeRoute={desktopRoute}
+            activeThreadId={effectiveThreadId}
+            activeRightChildId={activeRightChildId}
+            canGoBack={historyIdx > 0}
+            canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
+            onGoBack={goBack}
+            onGoForward={goForward}
+            onCollapse={() => setSidebarOpen(false)}
+            onNewThread={() => navigateDesktop("new")}
+            onOpenSearch={() => setPaletteOpen(true)}
+            onSelectThread={(id, itemId) => openThread(id, itemId)}
+            onOpenSubtask={openSubtaskSplit}
+            onNavigate={navigateDesktop}
+            onOpenMachineSettings={openMachineSettings}
+            onOpenProjectsSettings={() => {
+              setPaletteOpen(false);
+              setDesktopSettings({ section: "projects" });
+            }}
+            {...(isNativeLocal ? { onSignIn: () => void handleSignOut() } : {})}
+          />
+        )}
+
+        <div className="bosun-desktop-main">
+          <DesktopTopBar
+            sidebarOpen={sidebarOpen}
+            activeRoute={desktopRoute}
+            thread={activeThreadSummary}
+            detailsOpen={detailsOpen}
+            terminalOpen={terminalOpen}
+            splitOpen={splitOpen}
+            canGoBack={historyIdx > 0}
+            canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
+            onExpandSidebar={() => setSidebarOpen(true)}
+            onGoBack={goBack}
+            onGoForward={goForward}
+            onOpenSearch={() => setPaletteOpen(true)}
+            onFindInThread={() => setFindOpen(true)}
+            {...(activeThreadSummary && source.setThreadPinned
+              ? { onTogglePin: () => void source.setThreadPinned!(activeThreadSummary.id, !activeThreadSummary.pinned) }
+              : {})}
+            {...(activeThreadSummary && source.markThreadRead
+              ? { onMarkRead: () => void source.markThreadRead!(activeThreadSummary.id) }
+              : {})}
+            {...(activeThreadSummary && source.setThreadArchived
+              ? { onToggleArchive: () => void source.setThreadArchived!(activeThreadSummary.id, !activeThreadSummary.archived) }
+              : {})}
+            onToggleDetails={() => setDetailsOpen(v => !v)}
+            onToggleTerminal={() => setTerminalOpen(v => !v)}
+            onToggleSplit={() => toggleRightSplitFor(effectiveThreadId)}
+            canAddPane={workspace.canAddPane}
+            canAddDesktop={workspace.canAddDesktop}
+            onAddSessionPane={() => {
+              const used = new Set(activeDesktop.panes.map(p => p.threadId).filter(Boolean));
+              const nextThread = topLevelThreads.find(t => !t.archived && !used.has(t.id))?.id ?? effectiveThreadId;
+              // Ensure existing primary pane is pinned to the current thread before adding the split pane
+              if (!focusedPane.threadId && effectiveThreadId) {
+                workspace.assignThreadToPane(focusedPane.id, effectiveThreadId);
+              }
+              workspace.addPane(nextThread);
+            }}
+            onAddDesktop={() => {
+              const nextThread = topLevelThreads.find(t => !t.archived && t.id !== effectiveThreadId)?.id ?? defaultThreadId;
+              workspace.addDesktop(nextThread);
+            }}
+            {...(desktopRoute === "usage"
+              ? {
+                  usageLeft: (
+                    <UsageBarLeft
+                      source={source}
+                      controller={usageController}
+                      machineFilterSupported={usageCaps.machineFilter}
+                      availableRuntimes={usageAvailableRuntimes}
+                    />
+                  ),
+                  usageActions: (
+                    <UsageBarActions
+                      controller={usageController}
+                      stacked={usageStacked}
+                      supportedRanges={usageCaps.ranges}
+                    />
+                  ),
+                }
+              : {})}
+          />
+
+          <div className="bosun-desktop-workspace-row">
+            {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
+            <main className="bosun-workspace-card" data-testid="desktop-workspace-card">
+              {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
+              {desktopRoute === "threads" && showWorkspaceStrip && (
+                <div className="bosun-workspace-strip" data-testid="workspace-desktop-strip">
+                  <div className="bosun-workspace-strip__tabs" role="tablist" aria-label="工作桌面">
+                    {workspace.layout.desktops.map(desk => {
+                      const active = desk.id === activeDesktop.id;
+                      return (
+                        <div
+                          key={desk.id}
+                          className={`bosun-workspace-tab${active ? " bosun-workspace-tab--active" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            data-testid={`desktop-tab:${desk.id}`}
+                            className="bosun-workspace-tab__btn"
+                            onClick={() => workspace.switchDesktop(desk.id)}
+                          >
+                            <span>{desk.name}</span>
+                            {desk.panes.length > 1 && (
+                              <span className="tabular" style={{ fontSize: 10.5, color: "var(--helper)" }}>
+                                {desk.panes.length} 窗格
+                              </span>
+                            )}
+                          </button>
+                          {workspace.layout.desktops.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label={`关闭 ${desk.name}`}
+                              data-testid={`desktop-close:${desk.id}`}
+                              className="bosun-workspace-tab__close"
+                              onClick={() => workspace.closeDesktop(desk.id)}
+                            >
+                              <X size={11} strokeWidth={2} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {workspace.canAddDesktop && (
+                      <button
+                        type="button"
+                        className="bosun-workspace-strip__btn"
+                        data-testid="desktop-add-btn"
+                        onClick={() => workspace.addDesktop(defaultThreadId)}
+                      >
+                        <Plus size={12} />
+                        <span>新桌面</span>
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {workspace.canAddPane && (
+                      <button
+                        type="button"
+                        className="bosun-workspace-strip__btn"
+                        data-testid="pane-add-btn"
+                        onClick={() => {
+                          const used = new Set(activeDesktop.panes.map(p => p.threadId).filter(Boolean));
+                          const nextThread = topLevelThreads.find(t => !t.archived && !used.has(t.id))?.id ?? defaultThreadId;
+                          workspace.addPane(nextThread);
+                        }}
+                      >
+                        <Columns2 size={12} />
+                        <span>分屏 ({activeDesktop.panes.length}/3)</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {subtaskNotice && (
+                <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                  <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                  <button
+                    type="button"
+                    className="bosun-chrome-icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    aria-label="关闭提示"
+                    onClick={() => setSubtaskNotice(null)}
+                  >
+                    <X size={13} strokeWidth={1.8} />
+                  </button>
+                </div>
+              )}
+
+              {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId)) && (
+                <NewThreadScreen
+                  source={source}
+                  desktop
+                  draft={newThreadDraft}
+                  onDraftChange={setNewThreadDraft}
+                  attachments={newThreadAttachments}
+                  onAttachmentsChange={setNewThreadAttachments}
+                  focusRequest={newThreadFocusSeq}
+                  onBack={() => setCreatingThread(false)}
+                  onCreated={id => openThread(id)}
+                  onOpenMachineSettings={openMachineSettings}
+                  onOpenConnectMachine={openConnectMachine}
+                />
+              )}
+
+              {desktopRoute === "threads" && effectiveThreadId && !isMultiPane && (
+                <ThreadScreen
+                  key={`${focusedPane.id}:${effectiveThreadId}`}
+                  source={source}
+                  threadId={effectiveThreadId}
+                  focusItemId={focusedPane.focusItemId ?? focusItemId}
+                  showBackButton={false}
+                  desktop
+                  findOpen={findOpen}
+                  activeRightChildId={activeRightChildId}
+                  activeRightArtifactId={activeRightArtifactId}
+                  draft={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).text}
+                  onDraftChange={next => workspace.setPaneDraftText(focusedPane.id, effectiveThreadId, next)}
+                  attachments={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).attachments}
+                  onAttachmentsChange={updater => workspace.setPaneDraftAttachments(focusedPane.id, effectiveThreadId, updater)}
+                  onCloseFind={() => setFindOpen(false)}
+                  onBack={() => setActiveThreadId(null)}
+                  onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
+                  onOpenArtifact={openArtifactPreview}
+                  onNewThread={openNewThread}
+                  onToggleTerminal={() => setTerminalOpen(v => !v)}
+                  onOpenMachineSettings={openMachineSettings}
+                  onManageWakes={openManageWakes}
+                />
+              )}
+
+              {desktopRoute === "threads" && isMultiPane && (
+                <div
+                  className="bosun-pane-grid"
+                  data-testid="multi-pane-grid"
+                  style={{ gridTemplateColumns: `repeat(${activeDesktop.panes.length}, minmax(0, 1fr))` }}
+                >
+                  {activeDesktop.panes.map(pane => {
+                    const paneThreadId = pane.threadId ?? defaultThreadId;
+                    const paneFocused = pane.id === focusedPane.id;
+                    return (
+                      <div
+                        key={pane.id}
+                        data-testid={`pane:${pane.id}`}
+                        data-pane-focused={String(paneFocused)}
+                        className={`bosun-pane-cell${paneFocused ? " bosun-pane-cell--focused" : ""}`}
+                        onMouseDown={() => workspace.setFocusedPane(pane.id)}
+                      >
+                        {paneThreadId ? (
+                          <ThreadScreen
+                            key={`${pane.id}:${paneThreadId}`}
+                            source={source}
+                            threadId={paneThreadId}
+                            focusItemId={pane.focusItemId ?? null}
+                            showBackButton={false}
+                            desktop
+                            findOpen={findOpen && paneFocused}
+                            activeRightChildId={paneFocused ? activeRightChildId : null}
+                            activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
+                            draft={workspace.getPaneDraft(pane.id, paneThreadId).text}
+                            onDraftChange={next => workspace.setPaneDraftText(pane.id, paneThreadId, next)}
+                            attachments={workspace.getPaneDraft(pane.id, paneThreadId).attachments}
+                            onAttachmentsChange={updater => workspace.setPaneDraftAttachments(pane.id, paneThreadId, updater)}
+                            paneId={pane.id}
+                            paneFocused={paneFocused}
+                            canClosePane
+                            availableThreads={topLevelThreads.filter(t => !t.archived)}
+                            onFocusPane={() => workspace.setFocusedPane(pane.id)}
+                            onClosePane={() => workspace.removePane(pane.id)}
+                            onSwitchPaneThread={tid => workspace.assignThreadToPane(pane.id, tid)}
+                            onCloseFind={() => setFindOpen(false)}
+                            onBack={() => workspace.removePane(pane.id)}
+                            onOpenThread={id => workspace.assignThreadToPane(pane.id, id)}
+                            onOpenSubtask={openSubtaskSplit}
+                            onOpenArtifact={openArtifactPreview}
+                            onNewThread={openNewThread}
+                            onToggleTerminal={() => setTerminalOpen(v => !v)}
+                            onOpenMachineSettings={openMachineSettings}
+                            onManageWakes={openManageWakes}
+                          />
+                        ) : (
+                          <NewThreadScreen
+                            source={source}
+                            desktop
+                            draft={newThreadDraft}
+                            onDraftChange={setNewThreadDraft}
+                            attachments={newThreadAttachments}
+                            onAttachmentsChange={setNewThreadAttachments}
+                            focusRequest={newThreadFocusSeq}
+                            onBack={() => workspace.removePane(pane.id)}
+                            onCreated={id => workspace.assignThreadToPane(pane.id, id)}
+                            onOpenMachineSettings={openMachineSettings}
+                            onOpenConnectMachine={openConnectMachine}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {desktopRoute === "tasks" && (
+                <TasksTab
+                  source={source}
+                  desktop
+                  requestedTab={taskCenterRequest}
+                  onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
+                  onOpenMachineSettings={() => openMachineSettings()}
+                  onOpenConnectMachine={openConnectMachine}
+                />
+              )}
+
+              {desktopRoute === "usage" && (
+                <UsageTab
+                  source={source}
+                  desktop
+                  controller={usageController}
+                  availableWidth={mainW}
+                  sidebarOpen={sidebarOpen}
+                  dataVersion={tick}
+                />
+              )}
+
+              {/* Floating DetailsPopover over top-right of workspace card */}
+              {desktopRoute === "threads" && detailsOpen && activeSnapshot && (
+                <DetailsPopover
+                  snapshot={activeSnapshot}
+                  machine={activeMachine}
+                  subtasks={activeThreadSubtasks}
+                  onClose={() => setDetailsOpen(false)}
+                  onOpenMachineSettings={openMachineSettings}
+                  onOpenSubtask={openSubtaskSplit}
+                />
+              )}
+
+              {/* Collapsible bottom TerminalDock */}
+              {desktopRoute === "threads" && terminalOpen && activeSnapshot && (
+                <TerminalDock snapshot={activeSnapshot} onClose={() => setTerminalOpen(false)} />
+              )}
+            </main>
+
+            {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, HTML previews, AND linked child conversations) */}
+            {desktopRoute === "threads" && splitOpen && activeSnapshot && (
+              <DesktopSplitPane
+                snapshot={activeSnapshot}
+                subtasks={activeThreadSubtasks}
+                activeTab={activeRightSplit?.activeTab ?? "files"}
+                onActiveTabChange={nextTab => {
+                  setRightSplitTabFor(activeSnapshot.summary.id, nextTab);
+                  if (nextTab.startsWith("artifact:")) {
+                    const aid = nextTab.slice(9);
+                    const artTab = activeRightSplit?.artifactTabs.find(a => a.artifactId === aid);
+                    if (artTab && !artifactLoadByKey[`${artTab.threadId}:${artTab.artifactId}`]) {
+                      triggerArtifactPreviewLoad(artTab.threadId, artTab.artifactId);
+                    }
+                  }
+                }}
+                childTabs={activeRightSplit?.childTabs ?? []}
+                artifactTabs={activeRightSplit?.artifactTabs ?? []}
+                theme={resolvedTheme}
+                revealSeq={rightChildFocusSeq}
+                onCloseChildTab={childId => closeRightChildTabFor(activeSnapshot.summary.id, childId)}
+                onCloseArtifactTab={artifactId => closeRightArtifactTabFor(activeSnapshot.summary.id, artifactId)}
+                onOpenSubtask={openSubtaskSplit}
+                onOpenArtifact={openArtifactPreview}
+                resolveArtifact={artTab => {
+                  const allowedThread =
+                    artTab.threadId === activeSnapshot.summary.id ||
+                    (activeRightSplit?.childTabs ?? []).some(c => c.threadId === artTab.threadId);
+                  if (!allowedThread) return undefined;
+                  const ownerSnap =
+                    artTab.threadId === activeSnapshot.summary.id
+                      ? activeSnapshot
+                      : source.thread(artTab.threadId);
+                  return ownerSnap?.items.find(
+                    (i): i is ArtifactItem => i.kind === "artifact" && i.id === artTab.artifactId,
+                  );
+                }}
+                artifactLoadState={(tid, aid) => artifactLoadByKey[`${tid}:${aid}`] ?? { loading: false, error: null }}
+                {...(source.loadArtifactPreview
+                  ? { onRetryArtifactLoad: (tid, aid) => triggerArtifactPreviewLoad(tid, aid) }
+                  : {})}
+                renderChildPane={child => (
+                  <ThreadScreen
+                    key={`right-split:${child.threadId}`}
+                    source={source}
+                    threadId={child.threadId}
+                    showBackButton={false}
+                    desktop
+                    secondary
+                    focusSeq={rightChildFocusSeq}
+                    activeRightArtifactId={activeRightArtifactId}
+                    draft={workspace.getPaneDraft("right-split", child.threadId).text}
+                    onDraftChange={next => workspace.setPaneDraftText("right-split", child.threadId, next)}
+                    attachments={workspace.getPaneDraft("right-split", child.threadId).attachments}
+                    onAttachmentsChange={updater => workspace.setPaneDraftAttachments("right-split", child.threadId, updater)}
+                    onBack={() => closeRightChildTabFor(activeSnapshot.summary.id, child.threadId)}
+                    onOpenThread={id => openThread(id)}
+                    onOpenSubtask={openSubtaskSplit}
+                    onOpenArtifact={openArtifactPreview}
+                    onOpenMachineSettings={openMachineSettings}
+                    onManageWakes={openManageWakes}
+                  />
+                )}
+                onClose={() => setRightSplitOpenFor(activeSnapshot.summary.id, false)}
+                {...(source.openArtifactExternal
+                  ? {
+                      onOpenArtifactExternal: (targetThreadId: ThreadId, artifactId: string) =>
+                        source.openArtifactExternal!(targetThreadId, artifactId),
+                    }
+                  : {})}
+              />
+            )}
+          </div>
+
+          {/* Bottom 32px StatusBar under the main right column ONLY */}
+          <DesktopStatusBar
+            source={source}
+            mainWidth={mainW}
+            onJumpToAttention={item => openThread(item.threadId, item.itemId)}
+            onOpenUsage={() => {
+              setUsageTab("limits");
+              navigateDesktop("usage");
+            }}
+            onOpenTasks={() => navigateDesktop("tasks")}
+            onOpenMachineSettings={openMachineSettings}
+            onOpenConnectMachine={openConnectMachine}
+            onOpenThread={id => openThread(id)}
+          />
+        </div>
+
+        <CommandPalette
+          open={paletteOpen}
+          source={source}
+          theme={theme}
+          sidebarOpen={sidebarOpen}
+          threadOpen={desktopRoute === "threads" && Boolean(activeThreadSummary)}
+          splitOpen={splitOpen}
+          terminalOpen={terminalOpen}
+          canArchiveCurrent={Boolean(
+            desktopRoute === "threads" &&
+              activeThreadSummary &&
+              !activeThreadSummary.archived &&
+              source.setThreadArchived &&
+              (source.mode === "demo" || source.connection() === "connected"),
+          )}
+          onClose={() => setPaletteOpen(false)}
+          onSelectThread={(id, itemId) => openThread(id, itemId)}
+          onSelectArtifact={openArtifactPreview}
+          onNewThread={openNewThread}
+          onNextAttention={() => {
+            const next = source.attentionItems()[0];
+            if (next) openThread(next.threadId, next.itemId);
+          }}
+          onOpenMachines={() => {
+            setPaletteOpen(false);
+            setDesktopSettings({ section: "machines" });
+          }}
+          {...(activeThreadSummary && source.setThreadArchived
+            ? {
+                onArchiveCurrent: () => void source.setThreadArchived!(activeThreadSummary.id, true),
+              }
+            : {})}
+          onToggleSidebar={() => setSidebarOpen(v => !v)}
+          onToggleTerminal={() => setTerminalOpen(v => !v)}
+          onToggleSplit={() => toggleRightSplitFor(effectiveThreadId)}
+          onSetTheme={setTheme}
+          onNavigate={navigateDesktop}
+        />
+        {connectMachineDialog}
+        {notificationBannersOverlay}
+        {deviceApprovalDialog}
+      </div>
+    );
+  }
+
+  // ---- MOBILE SHELL (`< 900px`): responsive 4-tab layout with slim floating rounded dock ----
+  const navItems: readonly { id: MainTab; label: string; icon: React.ReactNode; count?: number }[] = [
+    { id: "threads", label: "对话", icon: <MessageSquare size={19} strokeWidth={1.8} />, ...(attentionCount > 0 ? { count: attentionCount } : {}) },
+    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(activeTasksCount > 0 ? { count: activeTasksCount } : {}) },
+    { id: "usage", label: "用量", icon: <BarChart3 size={19} strokeWidth={1.8} /> },
+    { id: "settings", label: "设置", icon: <Settings size={19} strokeWidth={1.8} /> },
+  ];
+
+  const mobileInDetail =
+    (tab === "threads" && (activeThreadId !== null || creatingThread || mobileArtifact !== null)) ||
+    (tab === "settings" && settingsSubpage.kind !== "root");
+  const showMobileDock = !mobileInDetail && !paletteOpen && !mobileKeyboardOpen;
+  const mobileArtifactItem = mobileArtifact
+    ? source
+        .thread(mobileArtifact.threadId)
+        ?.items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === mobileArtifact.artifactId)
+    : undefined;
+
+  return (
+    <div className={`app-shell${showMobileDock ? " app-shell--has-dock" : ""}`} data-testid="bosun-app-shell">
+      <main className="shell-main">
+        {tab === "threads" && (
+          <>
+            {!activeThreadId && !creatingThread && (
+              <div className="shell-list-pane">
+                <ThreadsTab
+                  source={source}
+                  activeThreadId={activeThreadId}
+                  onSelectThread={openThread}
+                  onNewThread={openNewThread}
+                  onOpenSearch={() => setPaletteOpen(true)}
+                />
+              </div>
+            )}
+
+            {creatingThread && (
+              <div className="shell-detail-pane">
+                <NewThreadScreen
+                  source={source}
+                  draft={newThreadDraft}
+                  onDraftChange={setNewThreadDraft}
+                  attachments={newThreadAttachments}
+                  onAttachmentsChange={setNewThreadAttachments}
+                  focusRequest={newThreadFocusSeq}
+                  onBack={() => setCreatingThread(false)}
+                  onCreated={id => openThread(id)}
+                  onOpenMachineSettings={openMachineSettings}
+                  onOpenConnectMachine={openConnectMachine}
+                />
+              </div>
+            )}
+
+            {!creatingThread && mobileArtifact && (
+              <div className="shell-detail-pane" data-testid="mobile-artifact-screen">
+                <ArtifactPreviewPane
+                  item={mobileArtifactItem}
+                  theme={resolvedTheme}
+                  mobile
+                  loading={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.loading ?? false}
+                  loadError={artifactLoadByKey[`${mobileArtifact.threadId}:${mobileArtifact.artifactId}`]?.error ?? null}
+                  {...(source.loadArtifactPreview
+                    ? {
+                        onRetryLoad: () =>
+                          triggerArtifactPreviewLoad(mobileArtifact.threadId, mobileArtifact.artifactId),
+                      }
+                    : {})}
+                  onClose={() => setMobileArtifact(null)}
+                  {...(source.openArtifactExternal && mobileArtifactItem?.state === "active"
+                    ? {
+                        onOpenExternal: (artifactId: string) =>
+                          source.openArtifactExternal!(mobileArtifact.threadId, artifactId),
+                      }
+                    : {})}
+                />
+              </div>
+            )}
+
+            {!creatingThread && !mobileArtifact && activeThreadId && (
+              <div className="shell-detail-pane">
+                {subtaskNotice && (
+                  <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                    <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                    <button
+                      type="button"
+                      className="bosun-chrome-icon-btn"
+                      style={{ width: 24, height: 24 }}
+                      aria-label="关闭提示"
+                      onClick={() => setSubtaskNotice(null)}
+                    >
+                      <X size={13} strokeWidth={1.8} />
+                    </button>
+                  </div>
+                )}
+                {(workspace.layout.desktops.length > 1 || workspace.activeDesktop.panes.length > 1) && (
+                  <div className="bosun-mobile-workspace-switcher" data-testid="mobile-workspace-switcher">
+                    {workspace.layout.desktops.map(desk => (
+                      <button
+                        key={desk.id}
+                        type="button"
+                        data-testid={`mobile-desktop-tab:${desk.id}`}
+                        className={`bosun-pill-btn${desk.id === workspace.activeDesktop.id ? " bosun-pill-btn--active" : ""}`}
+                        onClick={() => {
+                          workspace.switchDesktop(desk.id);
+                          const targetPane = desk.panes.find(p => p.id === desk.focusedPaneId) ?? desk.panes[0];
+                          if (targetPane?.threadId) setActiveThreadId(targetPane.threadId);
+                        }}
+                      >
+                        {desk.name}
+                      </button>
+                    ))}
+                    {workspace.activeDesktop.panes.length > 1 &&
+                      workspace.activeDesktop.panes.map((pane, idx) => (
+                        <button
+                          key={pane.id}
+                          type="button"
+                          data-testid={`mobile-pane-tab:${pane.id}`}
+                          className={`bosun-pill-btn${pane.id === workspace.focusedPane.id ? " bosun-pill-btn--active" : ""}`}
+                          onClick={() => {
+                            workspace.setFocusedPane(pane.id);
+                            if (pane.threadId) setActiveThreadId(pane.threadId);
+                          }}
+                        >
+                          窗格 {idx + 1}
+                        </button>
+                      ))}
+                  </div>
+                )}
+                <ThreadScreen
+                  key={`${workspace.focusedPane.id}:${activeThreadId}`}
+                  source={source}
+                  threadId={activeThreadId}
+                  focusItemId={focusItemId}
+                  showBackButton
+                  {...(mobileReturnParentId && mobileReturnParentId !== activeThreadId
+                    ? {
+                        parentBreadcrumb: {
+                          title: source.thread(mobileReturnParentId)?.summary.title ?? "父会话",
+                          onBackToParent: () => {
+                            const parentId = mobileReturnParentId;
+                            setMobileReturnParentId(null);
+                            setActiveThreadId(parentId);
+                            setFocusItemId(null);
+                            setSubtaskNotice(null);
+                          },
+                        },
+                      }
+                    : {})}
+                  draft={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).text}
+                  onDraftChange={next => workspace.setPaneDraftText(workspace.focusedPane.id, activeThreadId, next)}
+                  attachments={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).attachments}
+                  onAttachmentsChange={updater =>
+                    workspace.setPaneDraftAttachments(workspace.focusedPane.id, activeThreadId, updater)
+                  }
+                  onBack={() => {
+                    if (mobileReturnParentId && mobileReturnParentId !== activeThreadId) {
+                      const parentId = mobileReturnParentId;
+                      setMobileReturnParentId(null);
+                      setActiveThreadId(parentId);
+                      setFocusItemId(null);
+                      return;
+                    }
+                    setActiveThreadId(null);
+                    setFocusItemId(null);
+                  }}
+                  onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
+                  onOpenArtifact={openArtifactPreview}
+                  onOpenMachineSettings={openMachineSettings}
+                  onManageWakes={openManageWakes}
+                />
+              </div>
+            )}
+          </>
+        )}
+
+        {tab === "tasks" && (
+          <div className="shell-detail-pane">
+            {subtaskNotice && (
+              <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                <button
+                  type="button"
+                  className="bosun-chrome-icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  aria-label="关闭提示"
+                  onClick={() => setSubtaskNotice(null)}
+                >
+                  <X size={13} strokeWidth={1.8} />
+                </button>
+              </div>
+            )}
+            <TasksTab
+              source={source}
+              requestedTab={taskCenterRequest}
+              onOpenThread={id => openThread(id)}
+              onOpenSubtask={openSubtaskSplit}
+              onOpenMachineSettings={() => openMachineSettings()}
+              onOpenConnectMachine={openConnectMachine}
+            />
+          </div>
+        )}
+
+        {tab === "usage" && (
+          <div className="shell-detail-pane">
+            <UsageTab source={source} dataVersion={tick} />
+          </div>
+        )}
+
+        {tab === "settings" && (
+          <div className="shell-detail-pane">
+            <SettingsTab
+              source={source}
+              accountKey={activeIdentityKey}
+              subpage={settingsSubpage}
+              activeThreadId={activeThreadId}
+              onNavigate={setSettingsSubpage}
+              onSwitchToSignIn={() => void handleSignOut()}
+              onOpenConnectMachine={openConnectMachine}
+              {...(pushEnvOverride ? { pushEnvOverride } : {})}
+            />
+          </div>
+        )}
+      </main>
+
+      {showMobileDock && (
+        <MobileDockNav<MainTab>
+          items={navItems}
+          activeId={tab}
+          onSelect={nextTab => {
+            setTab(nextTab);
+            setMobileArtifact(null);
+            if (nextTab === "threads") {
+              setCreatingThread(false);
+              setActiveThreadId(null);
+            } else if (nextTab === "settings") {
+              setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
+            }
+          }}
+        />
+      )}
+      <CommandPalette
+        open={paletteOpen}
+        source={source}
+        theme={theme}
+        sidebarOpen={false}
+        threadOpen={tab === "threads" && Boolean(activeThreadId) && !creatingThread}
+        splitOpen={false}
+        terminalOpen={false}
+        canArchiveCurrent={Boolean(
+          tab === "threads" &&
+            activeThreadId &&
+            !creatingThread &&
+            source.setThreadArchived &&
+            !source.thread(activeThreadId)?.summary.archived &&
+            (source.mode === "demo" || source.connection() === "connected"),
+        )}
+        isMobile
+        onClose={() => setPaletteOpen(false)}
+        onSelectThread={(id, itemId) => openThread(id, itemId)}
+        onSelectArtifact={openArtifactPreview}
+        onNewThread={openNewThread}
+        onNextAttention={() => {
+          const next = source.attentionItems()[0];
+          if (next) openThread(next.threadId, next.itemId);
+        }}
+        onOpenMachines={() => {
+          setPaletteOpen(false);
+          openMachineSettings();
+        }}
+        {...(activeThreadId && source.setThreadArchived
+          ? {
+              onArchiveCurrent: () => void source.setThreadArchived!(activeThreadId, true),
+            }
+          : {})}
+        onSetTheme={setTheme}
+        onNavigate={route => {
+          setPaletteOpen(false);
+          if (route === "new") {
+            openNewThread();
+            return;
+          }
+          setCreatingThread(false);
+          if (route === "settings") {
+            setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
+          } else {
+            setActiveThreadId(null);
+          }
+          setTab(route);
+        }}
+      />
+      {connectMachineDialog}
+      {notificationBannersOverlay}
+      {deviceApprovalDialog}
+    </div>
+  );
+}
+
+export function App(props: BosunAppProps) {
+  return (
+    <PreferencesProvider>
+      <BosunShell {...props} />
+    </PreferencesProvider>
+  );
+}

@@ -8,10 +8,15 @@ if (suppliedLegacyKeys.length) {
   throw new Error(`Live relay does not run the legacy account service. Remove legacy variables: ${suppliedLegacyKeys.join(", ")}`);
 }
 
-const issuer = Bun.env.BOSUN_ACCOUNT_ORIGIN;
+const apiOrigin = Bun.env.BOSUN_API_ORIGIN;
+const legacyAccountOrigin = Bun.env.BOSUN_ACCOUNT_ORIGIN;
+if (apiOrigin !== undefined && legacyAccountOrigin !== undefined && apiOrigin !== legacyAccountOrigin) {
+  throw new Error("Conflicting settings for BOSUN_API_ORIGIN and BOSUN_ACCOUNT_ORIGIN; set only BOSUN_API_ORIGIN");
+}
+const issuer = apiOrigin ?? legacyAccountOrigin;
 const origin = Bun.env.BOSUN_LIVE_RELAY_ORIGIN;
 const path = Bun.env.BOSUN_RELAY_PUBLIC_KEYS_FILE;
-if (!issuer || !origin || !path) throw new Error("Account origin, live relay origin and public keys file are required");
+if (!issuer || !origin || !path) throw new Error("API origin, live relay origin and public keys file are required");
 
 async function loadKeys(path: string) {
   const file = Bun.file(path);

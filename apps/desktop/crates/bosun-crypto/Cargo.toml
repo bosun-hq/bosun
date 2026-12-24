@@ -1,0 +1,28 @@
+[package]
+name = "bosun-crypto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Wire-compatible E2E cryptography matching @bosun/crypto"
+
+[dependencies]
+base64.workspace = true
+blake2.workspace = true
+chacha20poly1305.workspace = true
+crypto_box.workspace = true
+curve25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+x25519-dalek.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+hex.workspace = true
