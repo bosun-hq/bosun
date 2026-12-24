@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
 import {
   buildProjectHomes,
@@ -29,6 +29,7 @@ import {
   type RuntimeLabel,
   type SubtaskItem,
   type ThreadId,
+  type ThreadSummary,
   type UsageRange,
   type UsageViewTab,
   type WebLocalStore,
@@ -273,6 +274,10 @@ function BosunShell({
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
+  /** What was typed on a project's own pages: `start:` its first message, `thread:` a new Thread in it. */
+  const [projectDrafts, setProjectDrafts] = useState<Readonly<Record<string, ProjectDraft>>>({});
+  /** The project whose main chat is being created, or could not be created completely. */
+  const [projectStart, setProjectStart] = useState<{ key: string; failed: boolean } | null>(null);
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
@@ -446,6 +451,8 @@ function BosunShell({
     setCreatingThread(false);
     setNewThreadDraft("");
     setNewThreadAttachments([]);
+    setProjectDrafts({});
+    setProjectStart(null);
     workspace.clearDrafts();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
@@ -459,6 +466,8 @@ function BosunShell({
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
+      setProjectDrafts({});
+      setProjectStart(null);
       setConnectMachineOpen(false);
       workspace.clearDrafts();
       setRightSplitByParent({});
@@ -932,10 +941,47 @@ function BosunShell({
 
   const homes = buildProjectHomes(source.machines(), source.threads());
 
+  const draftProps = (draftKey: string) => {
+    const change = (next: (cur: ProjectDraft) => ProjectDraft) =>
+      setProjectDrafts(prev => ({ ...prev, [draftKey]: next(prev[draftKey] ?? NO_DRAFT) }));
+    const { text, attachments } = projectDrafts[draftKey] ?? NO_DRAFT;
+    return {
+      draft: text,
+      onDraftChange: (next: string) => change(cur => ({ ...cur, text: next })),
+      attachments,
+      onAttachmentsChange: (next: React.SetStateAction<PendingAttachment[]>) =>
+        change(cur => ({ ...cur, attachments: typeof next === "function" ? next(cur.attachments) : next })),
+    };
+  };
+
+  /** Opens a main chat, with what was written for it before it existed on this device. */
+  const openMainChat = (home: ProjectHome & { chat: ThreadSummary }) => {
+    const chatId = home.chat.id;
+    openThread(chatId);
+    const draftKey = `start:${home.key}`;
+    const written = projectDrafts[draftKey];
+    // While the first message is on its way, its text is not a draft to send again.
+    if (projectStart?.key === home.key && !projectStart.failed) return;
+    if (written && (written.text.trim() || written.attachments.length > 0)) {
+      const paneId = workspace.focusedPane.id;
+      const present = workspace.getPaneDraft(paneId, chatId).text;
+      workspace.setPaneDraftText(paneId, chatId, [present, written.text].filter(t => t.trim()).join("\n\n"));
+      workspace.setPaneDraftAttachments(paneId, chatId, prev => [...prev, ...written.attachments]);
+      setProjectDrafts(({ [draftKey]: _, ...rest }) => rest);
+      setSubtaskNotice({
+        parentThreadId: chatId,
+        message: projectStart?.key === home.key
+          ? "项目已经建好对话，但第一条消息没有发送成功。内容还在输入框里，可以重新发送。"
+          : "这个项目已经在别处开始了对话。你写的内容还在输入框里。",
+      });
+    }
+    setProjectStart(null);
+  };
+
   const openProject = (key: string, view: ProjectView = "chat") => {
     const home = homes.byKey.get(key);
     if (!home) return;
-    if (home.chat) openThread(home.chat.id);
+    if (hasChat(home)) openMainChat(home);
     else {
       setDesktopSettings(null);
       setTab("threads");
@@ -985,6 +1031,7 @@ function BosunShell({
           home={home}
           tabs={tabs}
           desktop={isDesktop}
+          {...draftProps(`thread:${home.key}`)}
           onBack={onClose}
           onCreated={id => openThread(id)}
           onOpenMachineSettings={openMachineSettings}
@@ -1010,17 +1057,24 @@ function BosunShell({
 
   const renderProjectStart = (home: ProjectHome) =>
     renderProject(home, tabs => (
+      // The chat can appear while this page is open: made on another device, or here with a first message that failed.
+      hasChat(home) && (projectStart?.key !== home.key || projectStart.failed) ? (
+      <OnMount key={home.chat.id} run={() => openMainChat(home)} />
+      ) : (
       <NewThreadScreen
         key={`start:${home.key}`}
         source={source}
         project={home}
         tabs={tabs}
         desktop={isDesktop}
+        {...draftProps(`start:${home.key}`)}
         onBack={() => setEmptyProjectKey(null)}
+        onCreateState={state => setProjectStart(state === "done" ? null : { key: home.key, failed: state === "failed" })}
         onCreated={id => openThread(id)}
         onOpenMachineSettings={openMachineSettings}
         onOpenConnectMachine={openConnectMachine}
       />
+      )
     ));
 
   const newProjectDialog = newProjectOpen && (
@@ -1730,6 +1784,7 @@ function BosunShell({
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
+                  followNewest={Boolean(homes.ofChat(effectiveThreadId))}
                   key={`${focusedPane.id}:${effectiveThreadId}`}
                   source={source}
                   threadId={effectiveThreadId}
@@ -1737,7 +1792,6 @@ function BosunShell({
                   showBackButton={false}
                   desktop
                   findOpen={findOpen}
-                  activeRightChildId={activeRightChildId}
                   activeRightArtifactId={activeRightArtifactId}
                   draft={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).text}
                   onDraftChange={next => workspace.setPaneDraftText(focusedPane.id, effectiveThreadId, next)}
@@ -1778,6 +1832,7 @@ function BosunShell({
                           renderPane(paneThreadId, tabs => (
                           <ThreadScreen
                             tabs={tabs}
+                            followNewest={Boolean(homes.ofChat(paneThreadId))}
                             key={`${pane.id}:${paneThreadId}`}
                             source={source}
                             threadId={paneThreadId}
@@ -1785,7 +1840,6 @@ function BosunShell({
                             showBackButton={false}
                             desktop
                             findOpen={findOpen && paneFocused}
-                            activeRightChildId={paneFocused ? activeRightChildId : null}
                             activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
                             draft={workspace.getPaneDraft(pane.id, paneThreadId).text}
                             onDraftChange={next => workspace.setPaneDraftText(pane.id, paneThreadId, next)}
@@ -2148,6 +2202,7 @@ function BosunShell({
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
+                  followNewest={Boolean(homes.ofChat(activeThreadId))}
                   key={`${workspace.focusedPane.id}:${activeThreadId}`}
                   source={source}
                   threadId={activeThreadId}
@@ -2322,6 +2377,25 @@ function BosunShell({
       {deviceApprovalDialog}
     </div>
   );
+}
+
+interface ProjectDraft {
+  text: string;
+  attachments: PendingAttachment[];
+}
+
+const NO_DRAFT: ProjectDraft = { text: "", attachments: [] };
+
+const hasChat = (home: ProjectHome): home is ProjectHome & { chat: ThreadSummary } => home.chat !== undefined;
+
+/** Leaves the page it is drawn on as soon as it shows. */
+function OnMount({ run }: { run: () => void }) {
+  const done = useRef(false);
+  useLayoutEffect(() => {
+    if (!done.current) run();
+    done.current = true;
+  }, []);
+  return null;
 }
 
 export function App(props: BosunAppProps) {

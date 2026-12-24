@@ -67,7 +67,8 @@ export function NewProjectDialog({
 
   const machine = machines.find(m => m.id === machineId);
   const folder = machine?.projects.find(p => p.id === folderId);
-  const existing = folder
+  // Once this dialog created its project, the directory belongs to that one, and a retry has to finish it.
+  const existing = folder && !createdId.current
     ? homes.list.find(h => h.chat && h.members.some(x => x.machineId === machineId && x.projectId === folder.id))
     : undefined;
   const catalog = runtimeCatalogs(machine ?? null)[0];
@@ -156,12 +157,13 @@ export function NewProjectDialog({
   ];
   const addContext = (value: string) => {
     setNote(null);
+    setError(null);
     if (value === "files") fileInput.current?.click();
     else if (value === "register") onAddFolder();
     else setFolderId(value.slice("folder:".length));
   };
 
-  const caption = existing ? `这个目录已经属于项目“${existing.name}”。` : (error ?? blocked ?? note);
+  const caption = error ?? (existing ? `这个目录已经属于项目“${existing.name}”。` : (blocked ?? note));
 
   return (
     <div

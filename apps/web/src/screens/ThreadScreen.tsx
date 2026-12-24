@@ -63,7 +63,6 @@ export function ThreadScreen({
   paneFocused = true,
   canClosePane = false,
   availableThreads,
-  activeRightChildId,
   activeRightArtifactId,
   parentBreadcrumb,
   onFocusPane,
@@ -79,6 +78,7 @@ export function ThreadScreen({
   onOpenMachineSettings,
   onOpenProjectTool,
   tabs,
+  followNewest = false,
 }: {
   source: BosunDataSource;
   threadId: ThreadId;
@@ -96,7 +96,6 @@ export function ThreadScreen({
   paneFocused?: boolean;
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
-  activeRightChildId?: ThreadId | null;
   activeRightArtifactId?: string | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
@@ -113,6 +112,8 @@ export function ThreadScreen({
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
+  /** Opens at the newest message and follows new ones, unless the user scrolled up to read. */
+  followNewest?: boolean;
 }) {
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
@@ -127,12 +128,9 @@ export function ThreadScreen({
     [source, snapshot?.summary.location.machineId],
   );
 
-  const pendingApprovals = useMemo<ApprovalItem[]>(
-    () =>
-      snapshot
-        ? snapshot.items.filter((i): i is ApprovalItem => i.kind === "approval" && i.state === "pending")
-        : [],
-    [snapshot],
+  // A live source changes the snapshot and its items in place, so nothing derived from them can be memoized on them.
+  const pendingApprovals = (snapshot?.items ?? []).filter(
+    (i): i is ApprovalItem => i.kind === "approval" && i.state === "pending",
   );
 
   const jumpToItem = (itemId: string) => {
@@ -170,15 +168,16 @@ export function ThreadScreen({
     }
   }, [focusSeq, threadId]);
 
-  // A project's main chat opens at its newest message and follows new ones, unless the user scrolled up to read.
-  const followsNewest = Boolean(tabs);
   const atNewest = useRef(true);
+  const lastItem = snapshot?.items.at(-1);
+  // Changes whenever a message is added or the newest one grows.
+  const newest = followNewest && lastItem ? `${snapshot!.items.length}:${lastItem.id}:${JSON.stringify(lastItem).length}` : "";
   useLayoutEffect(() => {
     const el = scrollRef.current;
-    if (followsNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
-  }, [followsNewest, focusItemId, snapshot]);
+    if (followNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
+  }, [followNewest, focusItemId, newest]);
 
-  const mentionFiles = useMemo(() => {
+  const mentionFiles = (() => {
     if (!snapshot) return [];
     const set = new Set<string>(snapshot.changedFiles ?? []);
     for (const item of snapshot.items) {
@@ -191,7 +190,7 @@ export function ThreadScreen({
       }
     }
     return [...set];
-  }, [snapshot]);
+  })();
 
   if (!snapshot) {
     return (
@@ -241,7 +240,7 @@ export function ThreadScreen({
   };
 
   const findNeedle = findQuery.trim().toLowerCase();
-  const visibleItems = useMemo(() => {
+  const visibleItems = (() => {
     if (!findNeedle) return items;
     return items.filter(item => {
       if (item.kind === "user" || item.kind === "assistant") {
@@ -265,9 +264,9 @@ export function ThreadScreen({
       }
       return true;
     });
-  }, [items, findNeedle]);
+  })();
 
-  const dispatchedGroups = useMemo(() => groupDispatched(visibleItems), [visibleItems]);
+  const dispatchedGroups = groupDispatched(visibleItems);
 
   const workspaceLabel =
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :

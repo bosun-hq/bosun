@@ -16,7 +16,7 @@ import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 
 /** The first line of what the user asked for names the Thread. */
-function threadTitle(text: string, attachments: readonly PendingAttachment[]): string {
+export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
   const line = text.trim().split("\n")[0]!.trim() || attachments[0]?.name || "新线程";
   return [...line].slice(0, 48).join("");
 }
@@ -44,6 +44,7 @@ export function NewThreadScreen({
   onAttachmentsChange,
   focusRequest = 0,
   onBack,
+  onCreateState,
   onCreated,
   onOpenMachineSettings,
   onOpenConnectMachine,
@@ -61,6 +62,7 @@ export function NewThreadScreen({
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   focusRequest?: number;
   onBack: () => void;
+  onCreateState?: (state: "creating" | "failed" | "done") => void;
   onCreated: (threadId: ThreadId) => void;
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
@@ -136,6 +138,7 @@ export function NewThreadScreen({
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
     if (!activeMachine || !effectiveChoice) return;
     if (workspaceMode !== "scratch" && !activeProject) return;
+    onCreateState?.("creating");
     const id = await source.createThread({
       machineId: activeMachine.id,
       ...(workspaceMode !== "scratch" && activeProject ? { projectId: activeProject.id } : {}),
@@ -149,7 +152,11 @@ export function NewThreadScreen({
       ...(inProject ? { home: home!.chat!.id, title: threadTitle(text, attachments) } : {}),
       text,
       attachments,
+    }).catch((err: unknown) => {
+      onCreateState?.("failed");
+      throw err;
     });
+    onCreateState?.("done");
     onCreated(id);
   };
 
@@ -220,6 +227,12 @@ export function NewThreadScreen({
       {tabs}
       <div className="bosun-new-thread-desktop" data-testid={project ? "project-start" : "new-thread-screen"}>
         <div className="bosun-new-thread-desktop__col">
+          {home && (
+            <button type="button" className="btn btn--ghost btn--sm bosun-new-thread-desktop__back" data-testid="new-thread-back" onClick={onBack}>
+              <ArrowLeft size={16} strokeWidth={1.8} aria-hidden="true" />
+              <span>返回线程列表</span>
+            </button>
+          )}
           <h1 className="bosun-new-thread-desktop__title">{desktopTitle}</h1>
           {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
 

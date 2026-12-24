@@ -8891,13 +8891,6 @@ button.settings-row:hover {
   color: var(--description);
 }
 
-.bosun-auto-machine-pills {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
 .bosun-auto-list {
   display: flex;
   flex-direction: column;
@@ -8964,28 +8957,6 @@ button.settings-row:hover {
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.bosun-auto-collapse-box {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.bosun-auto-collapse-btn {
-  width: 100%;
-  min-height: 38px;
-  padding: 0 12px;
-  border-radius: 10px;
-  border: 1px solid var(--hairline);
-  background: var(--fill-weak);
-  color: var(--subtitle);
-  font-size: 12.5px;
-  font-weight: 500;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .bosun-auto-section {
@@ -11085,6 +11056,14 @@ button.settings-row:hover {
   gap: 4px;
 }
 
+.bosun-project-context__edited {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
 .bosun-project-context__decision p {
   margin: 0;
   font-size: 14px;
@@ -11138,6 +11117,13 @@ button.settings-row:hover {
   font-size: 12px;
   line-height: 16px;
   color: var(--description);
+}
+
+.bosun-new-thread-desktop__back {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 /* The closing summary at the end of a Thread */
