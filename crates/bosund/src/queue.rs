@@ -61,6 +61,12 @@ pub trait TurnDispatcher: Send + Sync + 'static {
         let _ = (thread_id, item);
         Box::pin(async { false })
     }
+
+    /// Whether the thread may take its next message now. Its queue stays as it is until it is woken
+    /// after this changed.
+    fn ready(&self, _thread_id: &str) -> bool {
+        true
+    }
 }
 
 struct ThreadPump {
@@ -314,7 +320,11 @@ impl QueueEngine {
             }
             let claim = {
                 let _guard = pump.mutation.lock().await;
-                self.store.claim_next_queued(&thread_id)
+                if self.dispatcher.ready(&thread_id) {
+                    self.store.claim_next_queued(&thread_id)
+                } else {
+                    Ok(None)
+                }
             };
             let next = match claim {
                 Ok(Some(item)) => item,
@@ -322,7 +332,8 @@ impl QueueEngine {
                     // Release active flag and double-check in case an enqueue raced before exit.
                     pump.active.store(false, Ordering::Release);
                     let has_more = self.store.list_pending(&thread_id).is_ok_and(|(_, rows)|
-                        rows.iter().any(|r| !r.held && r.status == crate::protocol::QueueStatus::Queued));
+                        rows.iter().any(|r| !r.held && r.status == crate::protocol::QueueStatus::Queued))
+                        && self.dispatcher.ready(&thread_id);
                     if has_more
                         && !self.shutdown.load(Ordering::SeqCst)
                         && pump

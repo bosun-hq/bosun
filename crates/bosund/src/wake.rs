@@ -9,7 +9,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Mutex;
 use thiserror::Error;
@@ -1096,6 +1096,32 @@ impl WakeSchedulerStore {
         now_ms: i64,
         limit: usize,
     ) -> Result<Vec<ClaimedWake>, WakeError> {
+        self.claim_due_jobs_except(machine_id, machine_online, now_ms, limit, &HashSet::new())
+    }
+
+    /// The threads that have a due job.
+    pub fn due_threads(&self, machine_id: &str, now_ms: i64) -> Result<HashSet<String>, WakeError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT thread_id FROM wake_jobs
+             WHERE machine_id = ?1 AND state = 'scheduled'
+               AND next_run_at_ms IS NOT NULL AND next_run_at_ms <= ?2",
+        )?;
+        let threads = stmt
+            .query_map(params![machine_id, now_ms], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(threads)
+    }
+
+    /// Like [`claim_due_jobs`](Self::claim_due_jobs). Jobs of the threads in `skip` stay due.
+    pub fn claim_due_jobs_except(
+        &self,
+        machine_id: &str,
+        machine_online: bool,
+        now_ms: i64,
+        limit: usize,
+        skip: &HashSet<String>,
+    ) -> Result<Vec<ClaimedWake>, WakeError> {
         if !machine_online {
             let _ = self.mark_machine_offline_waits(machine_id, now_ms)?;
             return Ok(Vec::new());
@@ -1113,12 +1139,18 @@ impl WakeSchedulerStore {
                    AND state = 'scheduled'
                    AND next_run_at_ms IS NOT NULL
                    AND next_run_at_ms <= ?2
-                 ORDER BY next_run_at_ms ASC
-                 LIMIT ?3"
+                 ORDER BY next_run_at_ms ASC"
             ))?;
-            let rows = stmt.query_map(params![machine_id, now_ms, limit as i64], row_to_job)?;
+            let rows = stmt.query_map(params![machine_id, now_ms], row_to_job)?;
             for r in rows {
-                due.push(r?);
+                let job = r?;
+                if skip.contains(&job.thread_id) {
+                    continue;
+                }
+                if due.len() >= limit {
+                    break;
+                }
+                due.push(job);
             }
         }
 

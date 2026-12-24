@@ -71,6 +71,7 @@ use crate::thread_ops::{
     RuntimeSwitchRecordInput, SendDelivery, ThreadGenesisInput, WorkspaceSelection,
 };
 use crate::secrets::is_secret_op;
+use crate::thread_move;
 use crate::upgrade::DirectRouteTarget;
 use crate::usage_history::{
     parse_machine_usage_source_action, parse_machine_usage_source_add,
@@ -126,9 +127,19 @@ pub(crate) async fn dispatch_command(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
+    if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
+        return thread_move::reject(session, shared, sender, cmd_id, reason, to);
+    }
+    if sender.role == DeviceRole::Client && op != "thread_move" {
+        thread_move::client_command(shared, body);
+    }
+
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
+        "thread_move" => {
+            thread_move::handle_thread_move(session, shared, queue_engine, sender, cmd_id, body).await
+        }
         "send" => handle_send(session, shared, queue_engine, sender, cmd_id, body).await,
         "queue_edit" => {
             handle_queue_edit(session, shared, queue_engine, sender, cmd_id, body).await
@@ -396,8 +407,8 @@ pub(crate) async fn handle_device_direct_message(
 // ---------------------------------------------------------------------------
 
 async fn handle_thread_create(
-    session: &mut EngineSession,
-    shared: &EngineShared,
+    session: &EngineSession,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
@@ -406,10 +417,32 @@ async fn handle_thread_create(
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
+    if !admit_thread_create(session, shared, sender, cmd_id, &parsed) {
+        return;
+    }
+    if parsed.continues.as_ref().is_some_and(|c| c.package.is_some()) {
+        thread_move::create_from_package(session, shared, sender, cmd_id, parsed);
+    } else {
+        finish_thread_create(session, shared, sender, cmd_id, parsed, None).await;
+    }
+}
 
+/// Checks a creation before it changes anything. Answers and returns `false` when it can't go on
+/// or when the thread exists already.
+pub(crate) fn admit_thread_create(
+    session: &EngineSession,
+    shared: &EngineShared,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    parsed: &ParsedThreadCreate,
+) -> bool {
+    let reject = |reason: &str| {
+        session.send_rejected(shared, sender, cmd_id, reason);
+        false
+    };
     match thread_id_of(&session.account, &shared.identity.device, &parsed.nonce) {
         Ok(expected) if expected == parsed.thread => {}
-        _ => return session.send_rejected(shared, sender, cmd_id, "bad_thread_id"),
+        _ => return reject("bad_thread_id"),
     }
 
     let disabled = {
@@ -419,16 +452,14 @@ async fn handle_thread_create(
             .any(|d| d == parsed.runtime.as_str())
     };
     if disabled {
-        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+        return reject("runtime_unavailable");
     }
 
     // Enforce profile validity when specified.
     if let Some(ref prof) = parsed.profile {
         match profile_for_runtime(parsed.runtime) {
-            None => return session.send_rejected(shared, sender, cmd_id, "invalid"),
-            Some(expected) if prof != expected => {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            }
+            None => return reject("invalid"),
+            Some(expected) if prof != expected => return reject("unsupported_setting"),
             Some(_) => {}
         }
     }
@@ -441,16 +472,63 @@ async fn handle_thread_create(
                 && st.project_id == parsed.project
                 && st.mode == parsed.mode
                 && st.is_project_chat() == parsed.project_chat
+                && st.last_header.as_ref().and_then(|h| h.data["continues"].as_str())
+                    == parsed.continues.as_ref().map(|c| c.thread.as_str())
             {
                 let mut extra = Map::new();
                 extra.insert("item".into(), json!("itm_thread"));
                 extra.insert("thread".into(), json!(parsed.thread));
-                return session.send_accepted(shared, sender, cmd_id, "applied", extra);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+                return false;
             }
-            return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+            return reject("thread_exists");
         }
     }
+    true
+}
 
+/// Creates an admitted thread and answers. A thread that takes over another one leaves nothing
+/// behind when this fails.
+pub(crate) async fn finish_thread_create(
+    session: &EngineSession,
+    shared: &EngineShared,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    parsed: ParsedThreadCreate,
+    carried: Option<thread_move::Carried>,
+) {
+    let continues = parsed.continues.is_some();
+    if carried.is_none() {
+        if let Err(reason) = thread_move::note_history(shared, &sender.device, &parsed) {
+            return session.send_rejected(shared, sender, cmd_id, reason);
+        }
+    }
+    let thread = parsed.thread.clone();
+    match create_thread(session, shared, parsed, carried) {
+        Ok(()) => {
+            if continues {
+                thread_move::start_queue(shared, &thread).await;
+            }
+            let mut extra = Map::new();
+            extra.insert("item".into(), json!("itm_thread"));
+            extra.insert("thread".into(), json!(thread));
+            session.send_accepted(shared, sender, cmd_id, "applied", extra);
+        }
+        Err(reason) => {
+            if continues {
+                thread_move::undo_arrival(shared, &thread).await;
+            }
+            session.send_rejected(shared, sender, cmd_id, reason);
+        }
+    }
+}
+
+fn create_thread(
+    session: &EngineSession,
+    shared: &EngineShared,
+    parsed: ParsedThreadCreate,
+    carried: Option<thread_move::Carried>,
+) -> Result<(), &'static str> {
     enum CreatedWorkspaceMeta {
         None,
         OwnedWorktree {
@@ -465,12 +543,13 @@ async fn handle_thread_create(
         },
     }
 
+    let restored = carried.and_then(|c| c.snapshot.map(|snapshot| (snapshot, c.dest)));
     let (project_id, project_name, cwd, workspace_root, worktree_id, ws_meta) =
         match &parsed.project {
             None => {
                 let scratch = shared.paths.home.join("scratch").join(&parsed.thread);
                 if service::create_private_dir(&scratch).is_err() {
-                    return session.send_rejected(shared, sender, cmd_id, "unavailable");
+                    return Err("unavailable");
                 }
                 (
                     None,
@@ -483,11 +562,26 @@ async fn handle_thread_create(
             }
             Some(pid) => {
                 let Some(proj) = shared.projects.resolve(pid) else {
-                    return session.send_rejected(shared, sender, cmd_id, "unknown_project");
+                    return Err("unknown_project");
                 };
                 let proj_path = PathBuf::from(&proj.path);
                 let proj_name = Some(proj.name.clone());
                 match &parsed.workspace {
+                    WorkspaceSelection::Worktree { .. } if restored.is_some() => {
+                        let (snapshot, path) = restored.clone().ok_or("invalid")?;
+                        shared.refresh_worktrees_bytes_async();
+                        (
+                            Some(proj.id),
+                            proj_name,
+                            path.clone(),
+                            Some(path),
+                            Some(parsed.thread.clone()),
+                            CreatedWorkspaceMeta::OwnedWorktree {
+                                branch: format!("bosun/{}", parsed.thread),
+                                base_commit: snapshot.head.unwrap_or_default(),
+                            },
+                        )
+                    }
                     WorkspaceSelection::Shared => (
                         Some(proj.id),
                         proj_name,
@@ -540,7 +634,7 @@ async fn handle_thread_create(
                                     },
                                 )
                             }
-                            Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+                            Err(code) => return Err(code),
                         }
                     }
                     WorkspaceSelection::Attach { worktree } => {
@@ -594,7 +688,7 @@ async fn handle_thread_create(
                                     },
                                 )
                             }
-                            Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+                            Err(code) => return Err(code),
                         }
                     }
                 }
@@ -613,11 +707,11 @@ async fn handle_thread_create(
         &shared.identity,
     ) {
         Ok(c) => c,
-        Err(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
+        Err(_) => return Err("invalid"),
     };
     let grants = match build_thread_grant(&committed, &session.list, &shared.identity) {
         Ok(g) => g,
-        Err(e) => return session.send_rejected(shared, sender, cmd_id, e.code()),
+        Err(e) => return Err(e.code()),
     };
     session.send_thread_grants(shared, &grants);
 
@@ -659,6 +753,9 @@ async fn handle_thread_create(
     }
     if parsed.project_chat {
         data.insert("role".into(), json!(PROJECT_CHAT_ROLE));
+    }
+    if let Some(ref continues) = parsed.continues {
+        data.insert("continues".into(), json!(continues.thread));
     }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
@@ -727,7 +824,7 @@ async fn handle_thread_create(
     if let Err(err) = shared.emit_thread_record(&parsed.thread, &genesis) {
         warn!(thread = %parsed.thread, error = %err, "failed to emit genesis record");
         shared.threads.lock().unwrap().remove(&parsed.thread);
-        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+        return Err("unavailable");
     }
 
     match ws_meta {
@@ -735,7 +832,8 @@ async fn handle_thread_create(
             branch,
             base_commit,
         } if !base_commit.is_empty() => {
-            let ws_rec = RecordBody {
+            let work = thread_move::workspace_work(&cwd);
+            let mut ws_rec = RecordBody {
                 item: "itm_workspace".to_owned(),
                 kind: "workspace".to_owned(),
                 run: None,
@@ -752,6 +850,10 @@ async fn handle_thread_create(
                 }),
                 native: None,
             };
+            if let Some((dirty, unpushed)) = work {
+                ws_rec.data["dirty"] = json!(dirty);
+                ws_rec.data["unpushed"] = json!(unpushed);
+            }
             if let Err(err) = shared.emit_thread_record(&parsed.thread, &ws_rec) {
                 warn!(thread = %parsed.thread, error = %err, "failed to emit workspace record");
             }
@@ -789,10 +891,7 @@ async fn handle_thread_create(
         _ => {}
     }
 
-    let mut extra = Map::new();
-    extra.insert("item".into(), json!("itm_thread"));
-    extra.insert("thread".into(), json!(parsed.thread));
-    session.send_accepted(shared, sender, cmd_id, "applied", extra);
+    Ok(())
 }
 
 async fn handle_send(
@@ -1827,6 +1926,7 @@ async fn handle_thread_delete(
     shared.mcp.expire_session(&parsed.thread, None);
     shared.context_usages.lock().unwrap().remove(&parsed.thread);
     let removed_state = shared.threads.lock().unwrap().remove(&parsed.thread);
+    thread_move::forget(shared, &parsed.thread);
 
     // Emit signed `thread_deleted` relay marker whenever we have tnonce + head.
     let tnonce = removed_state.as_ref().and_then(|s| s.nonce.clone());
@@ -2212,7 +2312,8 @@ async fn handle_workspace_action(
     cmd_id: &str,
     body: &Value,
 ) {
-    match files::apply_workspace_action(body, &shared.projects) {
+    let keep = |workspace: &str, discard| thread_move::keeps_worktree(shared, workspace, discard);
+    match files::apply_workspace_action_unless(body, &shared.projects, keep) {
         Ok(_) => {
             let cfg = files::WorkspaceCleanupConfig::load(&shared.paths.home);
             let action = body.get("action").and_then(Value::as_str).unwrap_or("");
@@ -2271,6 +2372,9 @@ async fn handle_workspace_action(
                         });
                         if cleaned {
                             data["bytes"] = json!(0u64);
+                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd) {
+                            data["dirty"] = json!(dirty);
+                            data["unpushed"] = json!(unpushed);
                         }
                         let _ = shared.emit_thread_record(
                             ws_id,
@@ -2339,7 +2443,9 @@ fn handle_scratch_remove(
 ) {
     let now_ms = Utc::now().timestamp_millis();
     match files::handle_scratch_remove(body, &shared.paths.home, now_ms, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.interactions.has_pending(tid)
+            || shared.terminals.has_thread(tid)
+            || thread_move::keeps_worktree(shared, tid, true).is_some()
     }) {
         Ok(val) => {
             let mut extra = Map::new();

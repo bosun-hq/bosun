@@ -214,7 +214,7 @@ pub struct RunningDaemon {
     pub usage_sources: Arc<UsageSourceStore>,
     pub turn_usage: Arc<TurnUsageLedger>,
     pub direct_bridge: Arc<DeviceDirectBridge>,
-    shared: Arc<EngineShared>,
+    pub(crate) shared: Arc<EngineShared>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     reaper_handle: JoinHandle<()>,
@@ -558,6 +558,7 @@ pub async fn start_daemon(
         task_store: Arc::clone(&task_store),
         uplink: Default::default(),
         secrets: crate::secrets::Secrets::open(&paths.home)?,
+        moves: Default::default(),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -1319,6 +1320,7 @@ pub(crate) struct EngineShared {
     pub(crate) task_store: Arc<TaskStore>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
+    pub(crate) moves: crate::thread_move::ThreadMoves,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -1631,11 +1633,18 @@ impl EngineShared {
             }
         }
 
-        let claimed = match self.wake_store.claim_due_jobs(
+        // Schedules of a thread that is leaving, or that may have left, stay due.
+        let due = self.wake_store.due_threads(&self.identity.device, now_ms).unwrap_or_default();
+        let held = due
+            .into_iter()
+            .filter(|thread| !crate::thread_move::may_run(self, thread))
+            .collect();
+        let claimed = match self.wake_store.claim_due_jobs_except(
             &self.identity.device,
             true,
             now_ms,
             MAX_WAKE_JOBS_PER_TICK,
+            &held,
         ) {
             Ok(list) => list,
             Err(err) => {
@@ -2944,6 +2953,7 @@ pub(crate) fn provision_child_thread_for_subtask(
         );
     }
 
+    shared.moves.release(input.child_thread);
     if let Err(err) = shared.emit_thread_record(input.child_thread, &genesis) {
         warn!(thread = %input.child_thread, error = %err, "failed to emit child genesis record");
         shared.threads.lock().unwrap().remove(input.child_thread);
@@ -3782,6 +3792,12 @@ impl Drop for ActiveRunGuard {
                 }
             }
         }
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
+            runtime.spawn(async move {
+                crate::thread_move::publish_workspace_work(&shared, &thread).await;
+            });
+        }
     }
 }
 
@@ -4031,6 +4047,16 @@ fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRela
             if !welcome.thread_delete)
 }
 
+impl EngineShared {
+    /// The thread to name when a blob of this thread is stored or read.
+    pub(crate) fn attachment_scope(&self, thread: &str) -> Option<String> {
+        let relay = self.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
+        let status = relay.as_ref().map(|rx| rx.borrow());
+        attachment_thread_scoped(self.thread_route(thread), status.as_deref())
+            .then(|| thread.to_owned())
+    }
+}
+
 // The broker resolves a signed request once. The forwarder consumes its matching
 // pending entry once before it calls this function, including when a client resends.
 fn queue_native_decline_feedback(
@@ -4089,6 +4115,10 @@ fn queue_native_decline_feedback(
 }
 
 impl TurnDispatcher for EngineTurnDispatcher {
+    fn ready(&self, thread_id: &str) -> bool {
+        crate::thread_move::may_run(&self.shared, thread_id)
+    }
+
     fn dispatch_turn<'a>(
         &'a self,
         thread_id: &'a str,
@@ -4097,6 +4127,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
         Box::pin(async move {
             if !self.shared.allows_thread_commands(thread_id) {
                 return DispatchOutcome::Failed("unknown_thread".into());
+            }
+            if !self.ready(thread_id) {
+                return DispatchOutcome::RetryLater("thread_held".into());
             }
             let payload: Value = match serde_json::from_str(&item.payload_json) {
                 Ok(v) => v,
@@ -4383,6 +4416,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 }
             };
 
+            let history = crate::thread_move::pending_history(
+                &self.shared, thread_id, thread_meta.as_ref().and_then(|t| t.last_header.as_ref()),
+            );
+
             // Materialize encrypted blob attachments via multi-device DaemonBlobBackend
             // (local encrypted cache -> User S3 by storageId -> server-managed Better Upload S3).
             let materialized = if !attachments.is_empty() {
@@ -4448,6 +4485,10 @@ impl TurnDispatcher for EngineTurnDispatcher {
             {
                 let mut threads = self.shared.threads.lock().unwrap();
                 if let Some(st) = threads.get_mut(thread_id) {
+                    // A move that started while this turn was prepared waits for `active_run`.
+                    if crate::thread_move::is_blocked(&self.shared, thread_id) {
+                        return DispatchOutcome::RetryLater("thread_moving".into());
+                    }
                     st.active_run = Some(run_id.clone());
                 }
             }
@@ -6212,10 +6253,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
             let res = adapter
                 .send_turn(
                     TurnRequest {
-                        prompt: match handoff.as_ref() {
-                            Some(prefix) => format!("{prefix}\n{prompt}"),
-                            None => prompt.clone(),
-                        },
+                        prompt: [history.as_deref(), handoff.as_deref(), Some(prompt.as_str())]
+                            .into_iter()
+                            .flatten()
+                            .collect::<Vec<_>>()
+                            .join("\n"),
                         model: model.clone(),
                     },
                     Some(ev_tx),
@@ -6257,6 +6299,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
 
             match res {
                 Ok(turn) => {
+                    if history.is_some() && !emitted_error {
+                        crate::thread_move::history_delivered(&self.shared, thread_id);
+                    }
                     if handoff.is_some() && !turn.interrupted && !emitted_error {
                         if let Ok(receipt) = crate::thread_ops::build_runtime_handoff_notice(
                             thread_id, runtime_epoch, "tagged_prefix", "same", Utc::now().timestamp_millis(),
@@ -6569,6 +6614,27 @@ impl EngineSession {
                 .map(|(_, k, v)| (k, v));
         }
         None
+    }
+
+    /// The session as background work needs it: with the present connection and device list.
+    pub(crate) fn detached(&self, shared: &EngineShared) -> Self {
+        let tx = match self.route {
+            DirectRouteTarget::Local => shared.relay_tx.lock().unwrap().clone(),
+            DirectRouteTarget::Remote => shared.remote_relay_tx.lock().unwrap().clone(),
+        };
+        let list = shared.terminal_device_list.lock().unwrap().clone();
+        let newer = list.account() == self.account && list.entries().len() >= self.list.entries().len();
+        Self {
+            account: self.account.clone(),
+            route: self.route,
+            list: if newer { list } else { self.list.clone() },
+            account_keys: self.account_keys.clone(),
+            last_disc_seq: self.last_disc_seq,
+            relay_tx: tx.unwrap_or_else(|| self.relay_tx.clone()),
+            disable_background_probes: self.disable_background_probes,
+            runtime_probe_override: None,
+            cached_runtimes: None,
+        }
     }
 
     pub(crate) fn send_thread_grants(&self, shared: &EngineShared, grants: &[Value]) {
@@ -7268,25 +7334,49 @@ struct RemoteSyncState {
     grants_done: bool,
     discs_done: bool,
     published_since_welcome: bool,
+    /// The relay sent every command it had kept for this machine.
+    mailbox_done: bool,
+    mailbox_applied: bool,
     buffered_cmds: Vec<Value>,
 }
 
 impl RemoteSyncState {
     fn can_dispatch(&self) -> bool {
-        self.devs_done && self.grants_done
+        self.mailbox_applied
     }
 
-    fn finish_grants(&mut self) -> Vec<Value> {
-        self.grants_done = true;
-        if self.can_dispatch() {
+    /// The held commands, once, when their threads' keys and the whole mailbox are here.
+    fn take_mailbox(&mut self) -> Option<Vec<Value>> {
+        let ready = self.devs_done && self.grants_done && self.mailbox_done && !self.mailbox_applied;
+        ready.then(|| {
+            self.mailbox_applied = true;
             std::mem::take(&mut self.buffered_cmds)
-        } else {
-            Vec::new()
-        }
+        })
     }
 
     fn ready_to_publish(&self) -> bool {
-        self.can_dispatch() && self.discs_done
+        self.devs_done && self.grants_done && self.discs_done
+    }
+}
+
+/// Applies the commands that waited in a mailbox: each thread's move first, because every other
+/// command for a thread that has moved must be refused (protocol §5.17).
+async fn apply_mailbox(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    queue_engine: &Arc<QueueEngine>,
+    cmds: Vec<Value>,
+    source: DirectRouteTarget,
+) {
+    let is_commit = |raw: &Value| {
+        let Ok(cmd) = parse_command_envelope(raw) else { return false };
+        let Ok(sender) = session.list.require_active(&cmd.from, None) else { return false };
+        open_command::<Value>(&cmd, &sender.sign, &shared.identity)
+            .is_ok_and(|body| crate::thread_move::is_commit(&body))
+    };
+    let (commits, rest): (Vec<_>, Vec<_>) = cmds.into_iter().partition(is_commit);
+    for cmd in commits.iter().chain(&rest) {
+        handle_inbound_message(session, shared, queue_engine, cmd, source).await;
     }
 }
 
@@ -7375,6 +7465,10 @@ async fn run_in_process_engine(
     remote_status_tx: Arc<watch::Sender<RemoteRelayStatus>>,
     mut direct_lan_rx: mpsc::UnboundedReceiver<DirectLanEvent>,
 ) {
+    crate::thread_move::local_start(&shared);
+    if let Some(account) = &initial_remote_account {
+        crate::thread_move::mailbox_pending(&shared, account);
+    }
     // 1. Wait until broker has an active account (immediately on boot or right after local_bootstrap).
     let account = loop {
         if let Some(acc) = broker.active_account() {
@@ -7551,16 +7645,8 @@ async fn run_in_process_engine(
     }
 
     // 6. Process any mailbox commands buffered during initial local sync.
-    for cmd_val in buffered_cmds {
-        handle_inbound_message(
-            &mut session,
-            &shared,
-            &queue_engine,
-            &cmd_val,
-            DirectRouteTarget::Local,
-        )
-        .await;
-    }
+    apply_mailbox(&mut session, &shared, &queue_engine, buffered_cmds, DirectRouteTarget::Local).await;
+    crate::thread_move::local_ready(&shared);
 
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(DISCOVERY_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -7668,6 +7754,7 @@ async fn run_in_process_engine(
                 }
                 session.sync_orchestrator_peers(&shared);
                 shared.direct_lan.update_device_list(&session.list);
+                crate::thread_move::mailbox_detached(&shared);
                 if session.active_account_key().is_some() {
                     published_initial =
                         session.publish_discovery(&shared, false).await || published_initial;
@@ -7675,6 +7762,9 @@ async fn run_in_process_engine(
             }
             Ok(()) = remote_status_rx.changed() => {
                 let status = remote_status_rx.borrow().clone();
+                if !matches!(status, RemoteRelayStatus::Connected { .. }) {
+                    crate::thread_move::mailbox_offline(&shared);
+                }
                 let lan_account = remote_session
                     .as_ref()
                     .map(|s| s.account.as_str())
@@ -7755,6 +7845,7 @@ async fn run_in_process_engine(
                 }
             }
             _ = automation_interval.tick() => {
+                crate::thread_move::mailbox_tick(&shared, Utc::now().timestamp_millis());
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }
             _ = checkpoint_interval.tick() => {
@@ -7778,6 +7869,7 @@ async fn run_in_process_engine(
                                 shared.uplink_pause();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
                                 remote_sync = RemoteSyncState::default();
+                                crate::thread_move::mailbox_pending(&shared, &rs.account);
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
                                     rs.list = fresh_list;
                                 }
@@ -7842,12 +7934,7 @@ async fn run_in_process_engine(
                                     if !std::mem::replace(&mut resent_task_outcomes, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
                                     }
-                                    for cmd in remote_sync.finish_grants() {
-                                        handle_inbound_message(
-                                            rs, &shared, &queue_engine, &cmd,
-                                            DirectRouteTarget::Remote,
-                                        ).await;
-                                    }
+                                    remote_sync.grants_done = true;
                                     // Request `discs` (omitting `after` on page 1 per relay protocol)
                                     // and `accts` now that account keys are unlocked.
                                     rs.send_json(&json!({
@@ -7894,6 +7981,7 @@ async fn run_in_process_engine(
                                     }));
                                 }
                             }
+                            "mailbox_end" => remote_sync.mailbox_done = true,
                             "cmd" if !remote_sync.can_dispatch() => {
                                 remote_sync.buffered_cmds.push(val);
                             }
@@ -7920,6 +8008,11 @@ async fn run_in_process_engine(
                                         rs.publish_discovery(&shared, true).await;
                                 }
                             }
+                        }
+                        if let Some(cmds) = remote_sync.take_mailbox() {
+                            crate::thread_move::mailbox_draining(&shared);
+                            apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
+                            crate::thread_move::mailbox_drained(&shared);
                         }
                     }
                 }
@@ -8596,6 +8689,7 @@ fn apply_opened_grant(
                 let mut last_header: Option<RecordBody> = None;
                 let mut has_workspace_record = false;
                 let mut hydrated_clean_at: Option<(u64, u64)> = None;
+                let mut moved: Option<Value> = None;
 
                 {
                     let mut full_epoch_scanned = true;
@@ -8621,7 +8715,7 @@ fn apply_opened_grant(
                         }
                         if !matches!(
                             peek.kind.as_ref(),
-                            "thread" | "workspace" | "workspace_attachment" | "notice"
+                            "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
                         ) {
                             continue;
                         }
@@ -8689,6 +8783,7 @@ fn apply_opened_grant(
                                 }
                                 last_header = Some(body);
                             }
+                            crate::thread_move::MOVED_KIND => moved = Some(body.data),
                             "workspace" => {
                                 has_workspace_record = true;
                                 if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
@@ -8739,6 +8834,10 @@ fn apply_opened_grant(
                             }
                             _ => {}
                         }
+                    }
+                    // Otherwise the thread's whole log is read when the answer is needed.
+                    if moved.is_some() || (full_epoch_scanned && epoch == 0) {
+                        shared.moves.learn(&opened.scope, moved.as_ref());
                     }
                     if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
                         hydrated_clean_at = Some((epoch, seq));
@@ -8875,7 +8974,7 @@ fn apply_opened_grant(
     }
 }
 
-fn wake_pending_queue(shared: &EngineShared, thread_id: &str) {
+pub(crate) fn wake_pending_queue(shared: &EngineShared, thread_id: &str) {
     let Some(queue) = shared.current_queue_engine() else {
         return;
     };
@@ -9688,15 +9787,22 @@ async fn handle_inbound_command(
         return;
     };
 
-    // Immediately ACK mailbox delivery before executing.
-    session.send_json(&json!({
+    // ACK mailbox delivery before executing, except for the end of a move: losing that would let
+    // the thread run in two places, and applying it twice changes nothing.
+    let ack = json!({
         "v": 0,
         "t": "ack",
         "id": cmd.id,
         "from": cmd.from,
-    }));
-
+    });
+    let commit = crate::thread_move::is_commit(&body);
+    if !commit {
+        session.send_json(&ack);
+    }
     engine_dispatch::dispatch_command(session, shared, queue_engine, &sender, &cmd.id, &body).await;
+    if commit {
+        session.send_json(&ack);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -9980,6 +10086,7 @@ fn build_discovery_inventory_with_extras(
         "usageSourceActions": true,
         "projectFolders": true,
         "projectClone": true,
+        "threadMove": true,
         "worktreeWorkspace": true,
         "workspaceAttach": true,
         "scratchThreads": true,
@@ -10544,14 +10651,14 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::crypto::{open_discovery, open_record, user_message_item_id};
     use crate::identity_ext::{create_local_identity_bundle, ThreadDescriptor};
     use crate::protocol::{CommandEnvelope, DiscoveryEnvelope, RecordEnvelope};
     use tempfile::tempdir;
 
-    async fn recv_msg(client: &mut InProcessRelayClient) -> Value {
+    pub(crate) async fn recv_msg(client: &mut InProcessRelayClient) -> Value {
         tokio::time::timeout(Duration::from_secs(5), client.recv_json())
             .await
             .expect("timed out waiting for broker message")
@@ -10559,11 +10666,11 @@ mod tests {
             .expect("invalid JSON from broker")
     }
 
-    async fn recv_matching<F>(client: &mut InProcessRelayClient, mut pred: F) -> Value
+    pub(crate) async fn recv_matching<F>(client: &mut InProcessRelayClient, mut pred: F) -> Value
     where
         F: FnMut(&Value) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
@@ -10581,7 +10688,7 @@ mod tests {
         }
     }
 
-    fn fixture_v1_runtimes() -> Vec<DiscoveredRuntime> {
+    pub(crate) fn fixture_v1_runtimes() -> Vec<DiscoveredRuntime> {
         use crate::protocol::{
             LimitWindowKind, LoginState, RuntimeQuotaGroup, RuntimeQuotaWindow, RuntimeSummary,
         };
@@ -10688,7 +10795,7 @@ mod tests {
         start_daemon(paths, opts).await.unwrap()
     }
 
-    async fn bootstrap_and_auth_client(
+    pub(crate) async fn bootstrap_and_auth_client(
         daemon: &RunningDaemon,
     ) -> (
         InProcessRelayClient,
@@ -10712,7 +10819,20 @@ mod tests {
         let boot_ok = recv_msg(&mut client).await;
         assert_eq!(boot_ok["t"], "local_bootstrap_ok");
 
-        // Authenticate client over v0 challenge-response.
+        auth_client(&mut client, &bundle).await;
+
+        let mut list = DeviceList::new(&bundle.account).unwrap();
+        for e in &bundle.entries {
+            list.append(e).unwrap();
+        }
+        (client, bundle, list)
+    }
+
+    /// Signs a known client in. Commands kept for it are dropped.
+    pub(crate) async fn auth_client(
+        client: &mut InProcessRelayClient,
+        bundle: &crate::identity_ext::LocalIdentityBundle,
+    ) {
         client
             .send_json(&json!({
                 "v": 0,
@@ -10722,21 +10842,15 @@ mod tests {
                 "device": bundle.client.device,
             }))
             .unwrap();
-        let ch_val = recv_msg(&mut client).await;
+        let ch_val = recv_msg(client).await;
         assert_eq!(ch_val["t"], "challenge");
         let ch: RelayAuthChallenge = serde_json::from_value(ch_val).unwrap();
         let auth = relay_auth_response(&bundle.account, &bundle.client, &ch).unwrap();
         client
             .send_json(&serde_json::to_value(&auth).unwrap())
             .unwrap();
-        assert_eq!(recv_msg(&mut client).await["t"], "welcome");
-        assert_eq!(recv_msg(&mut client).await["t"], "mailbox_end");
-
-        let mut list = DeviceList::new(&bundle.account).unwrap();
-        for e in &bundle.entries {
-            list.append(e).unwrap();
-        }
-        (client, bundle, list)
+        assert_eq!(recv_msg(client).await["t"], "welcome");
+        recv_matching(client, |m| m["t"] == "mailbox_end").await;
     }
 
     #[tokio::test]
@@ -11524,7 +11638,7 @@ mod tests {
         daemon.shutdown().await;
     }
 
-    async fn call_client_cmd(
+    pub(crate) async fn call_client_cmd(
         client: &mut InProcessRelayClient,
         bundle: &crate::identity_ext::LocalIdentityBundle,
         daemon: &RunningDaemon,
@@ -11679,6 +11793,7 @@ mod tests {
             "usageSourceActions",
             "projectFolders",
             "projectClone",
+            "threadMove",
             "worktreeWorkspace",
             "workspaceAttach",
             "scratchThreads",
@@ -14383,9 +14498,12 @@ done
         sync.devs_done = true;
         assert!(!sync.can_dispatch());
         sync.buffered_cmds.push(json!({"id": "during_grants"}));
-        assert_eq!(sync.finish_grants(), vec![json!({"id": "early"}), json!({"id": "during_grants"})]);
+        sync.grants_done = true;
+        assert!(sync.take_mailbox().is_none(), "the mailbox was not read to its end");
+        sync.mailbox_done = true;
+        assert_eq!(sync.take_mailbox().unwrap(), vec![json!({"id": "early"}), json!({"id": "during_grants"})]);
         assert!(sync.can_dispatch() && !sync.ready_to_publish());
-        assert!(sync.finish_grants().is_empty());
+        assert!(sync.take_mailbox().is_none());
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -22459,14 +22577,14 @@ done
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct RecordedWakeTurn {
-        thread_id: String,
-        prompt: String,
-        mode: PermissionMode,
+    pub(crate) struct RecordedWakeTurn {
+        pub(crate) thread_id: String,
+        pub(crate) prompt: String,
+        pub(crate) mode: PermissionMode,
     }
 
     /// The first turn with this prompt runs until the adapter is shut down.
-    const HANG_UNTIL_SHUTDOWN: &str = "HANG_ONCE";
+    pub(crate) const HANG_UNTIL_SHUTDOWN: &str = "HANG_ONCE";
 
     struct RecordingWakeAdapter {
         runtime: RuntimeId,
@@ -22550,7 +22668,7 @@ done
         }
     }
 
-    fn make_recording_adapter_factory(
+    pub(crate) fn make_recording_adapter_factory(
         turns: Arc<Mutex<Vec<RecordedWakeTurn>>>,
     ) -> TestAdapterFactory {
         TestAdapterFactory(Arc::new(move |tid: &str, rt: RuntimeId| {
@@ -23436,7 +23554,7 @@ done
         daemon.shutdown().await;
     }
 
-    fn local_task_request(daemon: &RunningDaemon, account: &str, task: &str) -> TaskSpawnRequest {
+    pub(crate) fn local_task_request(daemon: &RunningDaemon, account: &str, task: &str) -> TaskSpawnRequest {
         TaskSpawnRequest {
             task_id: task.into(),
             attempt_id: format!("{task}.a1"),

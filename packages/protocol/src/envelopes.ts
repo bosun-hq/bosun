@@ -3,6 +3,7 @@ import type { GitHubPreview } from "./github-preview.ts";
 import { parseMcpAuthResult, type McpAuthResult } from "./mcp.ts";
 import { parseScratchDirectories, type ScratchDirectory } from "./scratch.ts";
 import { readProjectFolders, type ProjectFolders } from "./project-folders.ts";
+import { parseThreadMoveResult, type ThreadMoveResult } from "./thread-move.ts";
 import { readProjectWorkspaces, type ProjectWorkspaces } from "./workspace.ts";
 import { readCodexResetCreditDetailsResult, type CodexResetCreditDetails } from "./runtime-quota.ts";
 // Envelope size budget (§2), ids derived from authenticated commands (§5.1) and command results (§5.5).
@@ -83,6 +84,9 @@ export const RESULT_REASONS = [
   "retry_limit", "queue_full", "breaker_open", "read_only", "child_spawn_denied", "unknown_target", "policy_rejected",
   // §8.1b give-up and §8.8 carried context.
   "target_not_revoked", "carry_secret",
+  // §5.17 thread moves, with what a workspace snapshot can run into.
+  "moving", "open_subtasks", "is_subtask", "workspace_attached", "package_unavailable",
+  "not_repo_root", "submodules", "git_lfs", "git_filter", "git_operation", "shallow_repository", "timeout", "exists", "missing_commits",
 ] as const;
 export type ResultReason = (typeof RESULT_REASONS)[number];
 
@@ -120,6 +124,10 @@ export interface CommandResultBody extends Partial<TaskPolicyResultFields> {
   retryAt?: number;
   projectFolders?: ProjectFolders;
   projectWorkspaces?: ProjectWorkspaces;
+  /** `thread_move` (§5.17). */
+  move?: ThreadMoveResult;
+  /** With the reasons `moving` and `closed`: the thread that takes over. */
+  to?: string;
 }
 
 export function parseCommandResult(body: Record<string, unknown>): CommandResultBody {
@@ -202,6 +210,14 @@ export function parseCommandResult(body: Record<string, unknown>): CommandResult
     const checkout = parsePrCheckoutReply(body, out.thread);
     if (checkout.outcome !== "accepted") return fail("result prCheckout");
     out.prCheckout = checkout.prCheckout;
+  }
+  if (Object.hasOwn(body, "move")) {
+    if (outcome !== "accepted" || out.disposition !== "applied") return fail("result move");
+    out.move = parseThreadMoveResult(body.move);
+  }
+  // Another device chose the thread that `to` names, so a reader checks it before it follows it.
+  if ((out.reason === "moving" || out.reason === "closed") && typeof body.to === "string" && /^thr_[A-Za-z0-9_-]{1,100}$/.test(body.to)) {
+    out.to = body.to;
   }
   return { ...out, ...parseTaskPolicyResult(body) };
 }
