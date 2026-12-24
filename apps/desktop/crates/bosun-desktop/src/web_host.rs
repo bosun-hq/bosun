@@ -840,6 +840,12 @@ enum DesktopBridgeAction {
         #[serde(rename = "openBrowser", default = "default_true")]
         open_browser: bool,
     },
+    LoadArtifactPreview {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "artifactId")]
+        artifact_id: String,
+    },
     SendEmailOtp {
         #[serde(rename = "serviceUrl")]
         service_url: String,
@@ -1365,6 +1371,13 @@ async fn handle_bridge_action(
             artifact_id,
             open_browser,
         },
+        DesktopBridgeAction::LoadArtifactPreview {
+            thread_id,
+            artifact_id,
+        } => ClientAction::LoadArtifactPreview {
+            thread_id,
+            artifact_id,
+        },
         DesktopBridgeAction::SendEmailOtp { service_url, email } => {
             ClientAction::SendEmailOtp { service_url, email }
         }
@@ -1499,6 +1512,14 @@ async fn handle_bridge_action(
                     "shellUrl": info.shell_url,
                     "contentUrl": info.content_url
                 }),
+                // Verified content travels in this one answer only: the snapshot is re-sent on
+                // every state change and must not carry it.
+                ActionOutcome::ArtifactPreview {
+                    artifact_id,
+                    version,
+                    html,
+                    text,
+                } => artifact_preview_outcome_json(&artifact_id, version, html, text),
                 ActionOutcome::SearchResults(hits) => json!({ "kind": "searchResults", "hits": hits }),
                 ActionOutcome::SignedIn { account_id, email } => {
                     json!({ "kind": "signedIn", "accountId": account_id, "email": email })
@@ -1587,6 +1608,28 @@ async fn handle_bridge_action(
             .await
         }
     }
+}
+
+/// `{ kind: "artifactPreview", artifactId, version, html?, text? }`: exactly one of `html` /
+/// `text` is present, the other key is absent.
+fn artifact_preview_outcome_json(
+    artifact_id: &str,
+    version: u64,
+    html: Option<String>,
+    text: Option<String>,
+) -> Value {
+    let mut out = json!({
+        "kind": "artifactPreview",
+        "artifactId": artifact_id,
+        "version": version,
+    });
+    if let Some(html) = html {
+        out["html"] = json!(html);
+    }
+    if let Some(text) = text {
+        out["text"] = json!(text);
+    }
+    out
 }
 
 fn sanitize_relative_path(raw_path: &str) -> Result<PathBuf, &'static str> {
@@ -2987,6 +3030,103 @@ mod tests {
             assert_eq!(st, 400, "{resp}");
             assert!(resp.contains("already_resolved"), "{resp}");
         });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_web_host_bridges_artifact_previews_with_a_stable_json_shape() {
+        // Wire shape of the request...
+        let parsed: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "loadArtifactPreview", "threadId": "thr_1", "artifactId": "art_1",
+        }))
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            DesktopBridgeAction::LoadArtifactPreview { ref thread_id, ref artifact_id }
+                if thread_id == "thr_1" && artifact_id == "art_1"
+        ));
+        assert!(
+            serde_json::from_value::<DesktopBridgeAction>(
+                json!({ "kind": "loadArtifactPreview", "threadId": "thr_1" })
+            )
+            .is_err(),
+            "the artifact id is required"
+        );
+        // ...and of the answer: the kind of content decides which single key carries it.
+        assert_eq!(
+            artifact_preview_outcome_json("art_1", 3, Some("<h1>x</h1>".into()), None),
+            json!({ "kind": "artifactPreview", "artifactId": "art_1", "version": 3, "html": "<h1>x</h1>" })
+        );
+        assert_eq!(
+            artifact_preview_outcome_json("art_2", 1, None, Some("# notes".into())),
+            json!({ "kind": "artifactPreview", "artifactId": "art_2", "version": 1, "text": "# notes" })
+        );
+
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_artifact_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let bridge = RuntimeBridge::new(ClientEngine::new_demo()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |payload: Value, with_token: bool| -> (u16, Value) {
+                let body = payload.to_string();
+                let token_hdr = if with_token {
+                    format!("X-Bosun-Desktop-Token: {token}\r\n")
+                } else {
+                    String::new()
+                };
+                let (status, _, resp) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\n{token_hdr}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str(&resp).unwrap_or(Value::Null))
+            };
+            let load = |artifact: &str| {
+                json!({
+                    "kind": "loadArtifactPreview",
+                    "threadId": "thr_gpui_migration",
+                    "artifactId": artifact,
+                })
+            };
+
+            // Artifact content sits behind the same token check as every other bridge action.
+            let (status, resp) = act(load("art_perf_report"), false).await;
+            assert_eq!(status, 401);
+            assert!(resp.get("outcome").is_none());
+
+            let (status, resp) = act(load("art_perf_report"), true).await;
+            assert_eq!(status, 200);
+            assert_eq!(resp["ok"], true);
+            let outcome = resp["outcome"].as_object().expect("outcome object");
+            assert_eq!(outcome.len(), 4, "{:?}", outcome.keys().collect::<Vec<_>>());
+            assert_eq!(outcome["kind"], "artifactPreview");
+            assert_eq!(outcome["artifactId"], "art_perf_report");
+            assert_eq!(outcome["version"], 1);
+            let html = outcome["html"].as_str().expect("html content");
+            assert!(html.contains("<html") && html.len() > 200);
+            assert!(!outcome.contains_key("text"));
+
+            let (status, resp) = act(load("art_missing"), true).await;
+            assert_eq!(status, 400);
+            assert_eq!(resp["ok"], false);
+            assert_eq!(resp["error"], "Artifact not found: art_missing");
+        });
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

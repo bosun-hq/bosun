@@ -171,8 +171,8 @@ impl ArtifactHost {
         let sha = bosun_crypto::b64u(&bosun_crypto::sha256(html_bytes));
         let path = write_cache_file("inline", &safe_id, 1, &sha, html_bytes)
             .map_err(ArtifactHostError::Io)?;
-        let info = self.start(ArtifactStartOptions {
-            file_path: path.clone(),
+        self.start_owned_file(ArtifactStartOptions {
+            file_path: path,
             kind: ArtifactHostKind::Html,
             entry: None,
             artifact_id: safe_id,
@@ -180,12 +180,34 @@ impl ArtifactHost {
             theme_css,
             color_scheme,
             storage_seed_json: None,
-        })?;
-        self.temp_files
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(info.id, path);
-        Ok(info)
+        })
+    }
+
+    /// Starts a session for a file written with `write_cache_file` that only this session
+    /// needs: the file is removed when the session stops, or at once when it cannot start.
+    pub fn start_owned_file(
+        &self,
+        opts: ArtifactStartOptions,
+    ) -> Result<ArtifactSessionInfo, ArtifactHostError> {
+        let path = opts.file_path.clone();
+        match self.start(opts) {
+            Ok(info) => {
+                self.temp_files
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(info.id, path);
+                Ok(info)
+            }
+            Err(err) => {
+                let _ = fs::remove_file(path);
+                Err(err)
+            }
+        }
+    }
+
+    /// Whether session `id` is still being served.
+    pub fn is_active(&self, id: u32) -> bool {
+        self.lookup(id).is_some()
     }
 
     pub fn update_theme(

@@ -8,8 +8,10 @@ use std::time::Duration;
 
 use bosun_crypto::{
     BlobReference, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, genesis_hash,
-    is_blob_id, random_bytes, recovery_code_of, seal_blob, sha256,
+    blob_ciphertext_bytes, is_blob_id, open_blob, random_bytes, recovery_code_of, seal_blob,
+    sha256,
 };
+use bosun_protocol::ArtifactKind;
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
@@ -32,12 +34,16 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::account_http::{
     AccountHttpClient, AccountHttpError, AccountSession, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
-    OAuthProvider, default_service_endpoints, normalize_service_endpoints,
-    oauth_state_from_poll_secret,
+    BlobDownloadError, OAuthProvider, default_service_endpoints, download_presigned_blob,
+    normalize_service_endpoints, oauth_state_from_poll_secret,
 };
 use crate::artifact_host::{
-    ArtifactHost, ArtifactHostError, ArtifactSessionInfo, open_in_system_browser,
-    validate_browser_url,
+    ArtifactHost, ArtifactHostError, ArtifactHostKind, ArtifactSessionInfo, ArtifactStartOptions,
+    clear_cache_dir, open_in_system_browser, validate_browser_url, write_cache_file,
+};
+use crate::live_records::{
+    ActiveArtifact, ArtifactRecord, MAX_ARTIFACT_FILE_BYTES, MAX_ARTIFACT_SITE_ARCHIVE_BYTES,
+    parse_artifact_record, validate_blob_download_url,
 };
 use crate::credentials::{
     CredentialError, CredentialKey, CredentialStore, MemoryCredentialStore, add_self_device,
@@ -119,6 +125,11 @@ pub enum EngineError {
     /// `rejected`, `timeout` or `transfer`.
     #[error("Attachment upload failed ({code}): {message}")]
     AttachmentUpload { code: String, message: String },
+    /// An artifact's content could not be fetched and verified. `code` is machine-readable:
+    /// `not_found`, `not_synced`, `unsupported`, `too_large`, `offline`, `storage_unavailable`,
+    /// `integrity`, `timeout` or `transfer`.
+    #[error("Artifact unavailable ({code}): {message}")]
+    ArtifactLoad { code: String, message: String },
     #[error("Editor/daemon error: {0}")]
     Editor(#[from] EditorError),
 }
@@ -279,6 +290,11 @@ pub enum ClientAction {
         artifact_id: String,
         /// When `true`, launches the OS system browser at the loopback `shell_url`.
         open_browser: bool,
+    },
+    /// Fetches, verifies and returns an artifact's content for an inline preview.
+    LoadArtifactPreview {
+        thread_id: String,
+        artifact_id: String,
     },
     SetRuntimeEnabled {
         machine_id: String,
@@ -551,6 +567,14 @@ impl std::fmt::Debug for ClientAction {
                 .field("artifact_id", artifact_id)
                 .field("open_browser", open_browser)
                 .finish(),
+            Self::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => f
+                .debug_struct("LoadArtifactPreview")
+                .field("thread_id", thread_id)
+                .field("artifact_id", artifact_id)
+                .finish(),
             Self::SetRuntimeEnabled {
                 machine_id,
                 runtime,
@@ -703,6 +727,14 @@ pub enum ActionOutcome {
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     ArtifactOpened(ArtifactSessionInfo),
+    /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
+    /// for `markdown` / `text`.
+    ArtifactPreview {
+        artifact_id: String,
+        version: u64,
+        html: Option<String>,
+        text: Option<String>,
+    },
     SearchResults(Vec<SearchHit>),
     RelayConnecting,
     SignedIn {
@@ -816,6 +848,291 @@ fn attachment_error(code: &str, message: impl Into<String>) -> EngineError {
         code: code.to_owned(),
         message: message.into(),
     }
+}
+
+fn artifact_error(code: &str, message: impl Into<String>) -> EngineError {
+    EngineError::ArtifactLoad {
+        code: code.to_owned(),
+        message: message.into(),
+    }
+}
+
+/// Why one request/reply exchange with the relay's blob storage produced no usable answer. The
+/// caller decides how to present it: an upload and a download word the same failure differently.
+#[derive(Debug)]
+enum BlobExchangeError {
+    /// The local device was revoked from the account.
+    Revoked(String),
+    /// Not connected to the account relay (a local daemon socket has no object storage).
+    Offline,
+    /// The relay connection went away during the exchange.
+    Closed,
+    /// Too many exchanges are already waiting for an answer.
+    Busy,
+    Timeout,
+    /// The relay answered `rejected` with this code.
+    Rejected(String),
+    /// The relay answered with a frame this operation does not expect.
+    Unexpected,
+}
+
+impl BlobExchangeError {
+    fn into_attachment_error(self, op: &str) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => attachment_error(
+                "offline",
+                "attachments need a connection to the account relay",
+            ),
+            Self::Closed => attachment_error("offline", "the relay connection closed"),
+            Self::Busy => attachment_error("transfer", "too many uploads in progress"),
+            Self::Timeout => attachment_error("timeout", format!("no answer to {op}")),
+            Self::Rejected(code) => match code.as_str() {
+                "quota" => attachment_error("quota", "attachment storage for this account is full"),
+                "storage_unavailable" | "unsupported" | "disabled" => attachment_error(
+                    "storage_unavailable",
+                    "this server has no attachment storage",
+                ),
+                other => attachment_error("rejected", format!("{op} was refused ({other})")),
+            },
+            Self::Unexpected => attachment_error("rejected", format!("unexpected reply to {op}")),
+        }
+    }
+
+    fn into_artifact_error(self) -> EngineError {
+        match self {
+            Self::Revoked(device) => EngineError::DeviceRevoked(device),
+            Self::Offline => artifact_error(
+                "offline",
+                "artifacts need a connection to the account relay",
+            ),
+            Self::Closed => artifact_error("offline", "the relay connection closed"),
+            Self::Busy => artifact_error("transfer", "too many transfers in progress"),
+            Self::Timeout => artifact_error("timeout", "the relay did not answer"),
+            Self::Rejected(code) => match code.as_str() {
+                "not_found" | "thread_deleted" => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                "storage_unavailable" | "unsupported" | "disabled" => artifact_error(
+                    "storage_unavailable",
+                    "this server has no artifact storage",
+                ),
+                other => artifact_error("transfer", format!("the download was refused ({other})")),
+            },
+            Self::Unexpected => artifact_error("transfer", "unexpected reply from the relay"),
+        }
+    }
+}
+
+/// Verified plaintext of one artifact version, kept in memory for previews.
+#[derive(Clone)]
+struct LoadedArtifact {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    bytes: Arc<Vec<u8>>,
+}
+
+/// A loopback preview session serving one verified Live artifact version.
+#[derive(Clone)]
+struct LiveArtifactSession {
+    thread_id: String,
+    artifact: String,
+    version: u64,
+    info: ArtifactSessionInfo,
+}
+
+/// Verified artifact contents kept in memory at once; the oldest is dropped first.
+const MAX_CACHED_ARTIFACTS: usize = 6;
+/// Memory the cached contents may take together. The newest entry always stays, so one large
+/// site archive is still served from memory when it is opened right after being previewed.
+const MAX_CACHED_ARTIFACT_BYTES: usize = 64 * 1024 * 1024;
+/// A change of the verified version during a download restarts it at most this many times.
+const MAX_ARTIFACT_LOAD_ATTEMPTS: usize = 3;
+
+fn escape_html_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
+    for c in raw.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// A minimal page showing a `markdown` / `text` artifact as plain text. The content is escaped:
+/// nothing in it is ever interpreted as markup.
+fn text_artifact_page(title: &str, text: &str) -> Vec<u8> {
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\">\
+         <meta name=\"color-scheme\" content=\"light dark\"><title>{}</title>\
+         <style>body{{margin:24px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;\
+         font:13px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}}</style></head>\
+         <body><pre>{}</pre></body></html>\n",
+        escape_html_text(title),
+        escape_html_text(text),
+    )
+    .into_bytes()
+}
+
+/// Drops the cached content and preview sessions of one artifact (new version or deletion). The
+/// sessions are stopped by `ClientEngine::stop_retired_artifact_sessions`.
+fn forget_artifact_content(d: &mut EngineData, thread_id: &str, artifact_id: &str) {
+    d.live_artifact_content
+        .retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+    let mut kept = Vec::with_capacity(d.live_artifact_sessions.len());
+    for session in d.live_artifact_sessions.drain(..) {
+        if session.thread_id == thread_id && session.artifact == artifact_id {
+            d.retired_artifact_sessions.push(session.info.id);
+        } else {
+            kept.push(session);
+        }
+    }
+    d.live_artifact_sessions = kept;
+}
+
+/// Latest verified metadata of a Live artifact, or why there is nothing to load.
+fn verified_artifact_in(
+    d: &EngineData,
+    thread_id: &str,
+    artifact_id: &str,
+) -> Result<ActiveArtifact, EngineError> {
+    if let Some(meta) = d
+        .verified_artifacts
+        .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+    {
+        return Ok(meta.clone());
+    }
+    let deleted = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id: aid, deleted: true, .. }
+                    if aid == artifact_id
+            )
+        })
+    });
+    Err(if deleted {
+        artifact_error("not_found", "the artifact was deleted")
+    } else {
+        artifact_error(
+            "not_synced",
+            "this client has no verified record of the artifact yet",
+        )
+    })
+}
+
+/// Forgets every Live artifact (sign-out, leaving Live mode); open sessions are retired.
+fn clear_live_artifacts(d: &mut EngineData) {
+    d.verified_artifacts.clear();
+    d.live_artifact_content.clear();
+    let retired = d.live_artifact_sessions.drain(..).map(|s| s.info.id);
+    d.retired_artifact_sessions.extend(retired);
+}
+
+/// Whether a validated `artifact` record may replace what its card shows. Versions only move
+/// forward: an older record, or an active record at the version that was already deleted, does
+/// not (the same rule as the web client).
+fn artifact_record_applies(d: &EngineData, thread_id: &str, record: &ArtifactRecord) -> bool {
+    let incoming_active = matches!(record, ArtifactRecord::Active(_));
+    let superseded = d.thread_details.get(thread_id).is_some_and(|detail| {
+        detail.timeline.iter().any(|it| {
+            matches!(
+                it,
+                TimelineItemView::ArtifactCard { artifact_id, version: shown, deleted, .. }
+                    if artifact_id == record.artifact()
+                        && (record.version() < *shown
+                            || (record.version() == *shown && *deleted && incoming_active))
+            )
+        })
+    });
+    !superseded
+}
+
+/// An `artifact` record the projection refuses: invalid, or behind what its card shows. Such a
+/// record must not replace the stored record of its item either, or the next cold start would
+/// replay it in place of the one the card was built from.
+fn is_refused_artifact_record(d: &EngineData, thread_id: &str, body: &Value) -> bool {
+    body.get("kind").and_then(Value::as_str) == Some("artifact")
+        && parse_artifact_record(body)
+            .is_none_or(|record| !artifact_record_applies(d, thread_id, &record))
+}
+
+/// Projects one validated `artifact` record onto its card.
+fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRecord) {
+    if !artifact_record_applies(d, thread_id, &record) {
+        return;
+    }
+    let artifact_id = record.artifact().to_owned();
+    let version = record.version();
+    let key = (thread_id.to_owned(), artifact_id.clone());
+    let Some(detail) = d.thread_details.get_mut(thread_id) else {
+        return;
+    };
+    let slot = detail.timeline.iter().position(|it| {
+        matches!(it, TimelineItemView::ArtifactCard { artifact_id: aid, .. } if aid == &artifact_id)
+    });
+    let kept_preview_url = match slot.map(|i| &detail.timeline[i]) {
+        Some(TimelineItemView::ArtifactCard { preview_url, .. }) => preview_url.clone(),
+        _ => None,
+    };
+    // The same record delivered again (reconnect, replay) keeps what was already loaded.
+    let unchanged = match &record {
+        ArtifactRecord::Active(active) => d.verified_artifacts.get(&key) == Some(active),
+        ArtifactRecord::Deleted { .. } => false,
+    };
+    let view = match &record {
+        ArtifactRecord::Active(active) => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: active.title.clone(),
+            artifact_kind: active.kind,
+            entry: active.entry.clone(),
+            byte_len: active.bytes,
+            preview_url: kept_preview_url.filter(|_| unchanged),
+            version,
+            deleted: false,
+            ts_ms: active.updated_at,
+        },
+        ArtifactRecord::Deleted {
+            title,
+            kind,
+            updated_at,
+            ..
+        } => TimelineItemView::ArtifactCard {
+            id: artifact_id.clone(),
+            artifact_id: artifact_id.clone(),
+            title: title.clone(),
+            artifact_kind: *kind,
+            entry: None,
+            byte_len: 0,
+            preview_url: None,
+            version,
+            deleted: true,
+            ts_ms: *updated_at,
+        },
+    };
+    match slot.or_else(|| detail.timeline.iter().position(|it| it.id() == artifact_id)) {
+        Some(index) => detail.timeline[index] = view,
+        None => detail.timeline.push(view),
+    }
+    if unchanged {
+        return;
+    }
+    match record {
+        ArtifactRecord::Active(active) => {
+            d.verified_artifacts.insert(key, active);
+        }
+        ArtifactRecord::Deleted { .. } => {
+            d.verified_artifacts.remove(&key);
+        }
+    }
+    forget_artifact_content(d, thread_id, &artifact_id);
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1064,6 +1381,14 @@ struct EngineData {
     state: AppState,
     thread_details: HashMap<String, ThreadDetailView>,
     artifact_blobs: HashMap<String, (String, Vec<u8>)>,
+    /// Latest verified active version of each artifact keyed by `(thread_id, artifact_id)`.
+    verified_artifacts: HashMap<(String, String), ActiveArtifact>,
+    /// Downloaded and verified artifact plaintext, oldest first (at most `MAX_CACHED_ARTIFACTS`).
+    live_artifact_content: Vec<LoadedArtifact>,
+    /// Loopback sessions serving the current version of Live artifacts, oldest first.
+    live_artifact_sessions: Vec<LiveArtifactSession>,
+    /// Sessions whose artifact was replaced or deleted and that still have to be stopped.
+    retired_artifact_sessions: Vec<u32>,
     /// Local device identity used for Ed25519 signing (approval receipts, relay auth, commands).
     identity: DeviceIdentity,
     /// Verified append-only Bosun device list for the active account (§11.2).
@@ -1270,6 +1595,10 @@ impl ClientEngine {
                 state: world.state,
                 thread_details: world.thread_details,
                 artifact_blobs: world.artifact_blobs,
+                verified_artifacts: HashMap::new(),
+                live_artifact_content: Vec::new(),
+                live_artifact_sessions: Vec::new(),
+                retired_artifact_sessions: Vec::new(),
                 identity,
                 device_list: None,
                 keyring: None,
@@ -1634,6 +1963,10 @@ impl ClientEngine {
             state,
             thread_details: HashMap::new(),
             artifact_blobs: HashMap::new(),
+            verified_artifacts: HashMap::new(),
+            live_artifact_content: Vec::new(),
+            live_artifact_sessions: Vec::new(),
+            retired_artifact_sessions: Vec::new(),
             identity,
             device_list: initial_device_list,
             keyring: initial_keyring,
@@ -4232,25 +4565,35 @@ impl ClientEngine {
                 artifact_id,
                 open_browser,
             } => {
-                let (title, html_bytes, color_scheme) = {
+                let demo = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
-                        return Err(EngineError::ArtifactNotFound(artifact_id));
-                    };
-                    let scheme = match guard.state.theme_mode {
-                        ThemeMode::Dark => "dark",
-                        _ => "light",
-                    };
-                    (title.clone(), bytes.clone(), scheme.to_owned())
+                    if guard.mode == EngineMode::Demo {
+                        let Some((title, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let scheme = match guard.state.theme_mode {
+                            ThemeMode::Dark => "dark",
+                            _ => "light",
+                        };
+                        Some((title.clone(), bytes.clone(), scheme.to_owned()))
+                    } else {
+                        None
+                    }
                 };
 
-                let session = self.inner.artifact_host.start_inline_html(
-                    artifact_id.clone(),
-                    Some(title),
-                    &html_bytes,
-                    None,
-                    Some(color_scheme),
-                )?;
+                let session = match demo {
+                    Some((title, html_bytes, color_scheme)) => {
+                        self.inner.artifact_host.start_inline_html(
+                            artifact_id.clone(),
+                            Some(title),
+                            &html_bytes,
+                            None,
+                            Some(color_scheme),
+                        )?
+                    }
+                    // Live: only content that matched the signed record is ever served.
+                    None => self.open_live_artifact(&thread_id, &artifact_id).await?,
+                };
 
                 if open_browser {
                     open_in_system_browser(&session.shell_url)?;
@@ -4276,6 +4619,73 @@ impl ClientEngine {
                 })?;
 
                 Ok(ActionOutcome::ArtifactOpened(session))
+            }
+
+            ClientAction::LoadArtifactPreview {
+                thread_id,
+                artifact_id,
+            } => {
+                let unsupported = || {
+                    artifact_error(
+                        "unsupported",
+                        "this kind of artifact has no inline preview; open it in the browser",
+                    )
+                };
+                let inline = |kind: ArtifactKind| {
+                    matches!(
+                        kind,
+                        ArtifactKind::Html | ArtifactKind::Markdown | ArtifactKind::Text
+                    )
+                };
+                // Demo artifacts are answered from the built-in blobs; Live ones only after the
+                // kind is known to be previewable, so a site archive is never downloaded for this.
+                let demo = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.mode == EngineMode::Demo {
+                        let Some((_, bytes)) = guard.artifact_blobs.get(&artifact_id) else {
+                            return Err(EngineError::ArtifactNotFound(artifact_id));
+                        };
+                        let shown = guard.thread_details.get(&thread_id).and_then(|detail| {
+                            detail.timeline.iter().find_map(|it| match it {
+                                TimelineItemView::ArtifactCard {
+                                    artifact_id: aid,
+                                    artifact_kind,
+                                    version,
+                                    ..
+                                } if aid == &artifact_id => Some((*artifact_kind, *version)),
+                                _ => None,
+                            })
+                        });
+                        let (kind, version) = shown.unwrap_or((ArtifactKind::Html, 1));
+                        Some((kind, version, Arc::new(bytes.clone())))
+                    } else if !inline(verified_artifact_in(&guard, &thread_id, &artifact_id)?.kind)
+                    {
+                        return Err(unsupported());
+                    } else {
+                        None
+                    }
+                };
+                let (kind, version, bytes) = match demo {
+                    Some(found) => found,
+                    None => {
+                        let (meta, bytes) =
+                            self.load_live_artifact(&thread_id, &artifact_id).await?;
+                        (meta.kind, meta.version, bytes)
+                    }
+                };
+                // Lossy, like the web client: an artifact with a stray byte still previews.
+                let content = String::from_utf8_lossy(&bytes).into_owned();
+                let (html, text) = match kind {
+                    ArtifactKind::Html => (Some(content), None),
+                    ArtifactKind::Markdown | ArtifactKind::Text => (None, Some(content)),
+                    _ => return Err(unsupported()),
+                };
+                Ok(ActionOutcome::ArtifactPreview {
+                    artifact_id,
+                    version,
+                    html,
+                    text,
+                })
             }
 
             ClientAction::SetRuntimeEnabled {
@@ -4826,8 +5236,10 @@ impl ClientEngine {
                 d.state = world.state;
                 d.thread_details = world.thread_details;
                 d.artifact_blobs = world.artifact_blobs;
+                clear_live_artifacts(d);
                 Ok(ActionOutcome::Ok)
-            }),
+            })
+            .inspect(|_| self.stop_retired_artifact_sessions()),
 
             ClientAction::DismissToast { toast_id } => self.mutate(|d| {
                 d.state.toasts.retain(|t| t.id != toast_id);
@@ -5649,6 +6061,7 @@ impl ClientEngine {
             d.wake_mutation_gen.clear();
             d.thread_details.clear();
             d.artifact_blobs.clear();
+            clear_live_artifacts(d);
             let _ = power::set_keep_awake(false);
             d.state.auth_state = AuthState::SignedOut;
             d.state.connection_state = ConnectionState::Disconnected;
@@ -5664,6 +6077,11 @@ impl ClientEngine {
             d.state.pending_device_joins.clear();
             Ok(())
         })?;
+        // Verified artifact content of the departing account is no longer served or kept.
+        self.stop_retired_artifact_sessions();
+        if let Some(acc) = previous_account.as_deref() {
+            clear_cache_dir(Some(acc));
+        }
 
         // 2. Delete active device keys & staged enrollment while preserving the separate
         // `RecoverySync` slot for direct re-login. Propagate errors so logout never silently
@@ -6552,7 +6970,8 @@ impl ClientEngine {
                 &["blob_put_ticket", "blob_exists"],
                 BLOB_EXCHANGE_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|e| e.into_attachment_error("blob_put"))?;
         if ticket_reply.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
             return Err(attachment_error("rejected", "blob reservation answered for another object"));
         }
@@ -6605,7 +7024,8 @@ impl ClientEngine {
                 &["blob_committed"],
                 BLOB_COMMIT_TIMEOUT,
             )
-            .await?;
+            .await
+            .map_err(|e| e.into_attachment_error("blob_commit"))?;
         if committed.get("blob").and_then(Value::as_str) != Some(blob.as_str()) {
             return Err(attachment_error("rejected", "blob commit answered for another object"));
         }
@@ -6613,7 +7033,8 @@ impl ClientEngine {
     }
 
     /// One request/reply exchange with the account relay's blob storage. The reply is matched by
-    /// a fresh `blob:<uuid>` id; a `rejected` reply becomes an `AttachmentUpload` error.
+    /// a fresh `blob:<uuid>` id. The failure is neutral: an upload turns it into an
+    /// `AttachmentUpload` error, an artifact download into an `ArtifactLoad` error.
     async fn blob_exchange(
         &self,
         op: &str,
@@ -6621,29 +7042,26 @@ impl ClientEngine {
         body: Value,
         expected: &[&str],
         timeout: Duration,
-    ) -> Result<Value, EngineError> {
+    ) -> Result<Value, BlobExchangeError> {
         let id = format!("{BLOB_EXCHANGE_ID_PREFIX}{}", Uuid::new_v4());
         let (tx, rx) = oneshot::channel::<Value>();
         let (relay_handle, scoped) = {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             if guard.local_device_revoked {
-                return Err(EngineError::DeviceRevoked(guard.identity.device.clone()));
+                return Err(BlobExchangeError::Revoked(guard.identity.device.clone()));
             }
             // The local daemon socket has no object storage behind it.
             if guard.state.connection_state != ConnectionState::Connected
                 || guard.local_direct_account_id.is_some()
             {
-                return Err(attachment_error(
-                    "offline",
-                    "attachments need a connection to the account relay",
-                ));
+                return Err(BlobExchangeError::Offline);
             }
             let relay_handle = guard
                 .relay_handle
                 .clone()
-                .ok_or_else(|| attachment_error("offline", "not connected to the account relay"))?;
+                .ok_or(BlobExchangeError::Offline)?;
             if guard.pending_blob_exchanges.len() >= MAX_PENDING_BLOB_EXCHANGES {
-                return Err(attachment_error("transfer", "too many uploads in progress"));
+                return Err(BlobExchangeError::Busy);
             }
             guard.pending_blob_exchanges.insert(id.clone(), tx);
             (relay_handle, guard.relay_thread_delete)
@@ -6665,35 +7083,328 @@ impl ClientEngine {
         }
         if relay_handle.send(RelayOutbound::Raw(frame)).await.is_err() {
             forget(&id);
-            return Err(attachment_error("offline", "the relay connection closed"));
+            return Err(BlobExchangeError::Closed);
         }
 
         let reply = match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(reply)) => reply,
-            Ok(Err(_)) => {
-                return Err(attachment_error("offline", "the relay connection closed"));
-            }
+            Ok(Err(_)) => return Err(BlobExchangeError::Closed),
             Err(_) => {
                 forget(&id);
-                return Err(attachment_error("timeout", format!("no answer to {op}")));
+                return Err(BlobExchangeError::Timeout);
             }
         };
         let kind = reply.get("t").and_then(Value::as_str).unwrap_or_default();
         if kind == "rejected" {
             let code = reply.get("code").and_then(Value::as_str).unwrap_or("rejected");
-            return Err(match code {
-                "quota" => attachment_error("quota", "attachment storage for this account is full"),
-                "storage_unavailable" | "unsupported" | "disabled" => attachment_error(
-                    "storage_unavailable",
-                    "this server has no attachment storage",
-                ),
-                other => attachment_error("rejected", format!("{op} was refused ({other})")),
-            });
+            return Err(BlobExchangeError::Rejected(code.to_owned()));
         }
         if !expected.contains(&kind) {
-            return Err(attachment_error("rejected", format!("unexpected reply to {op}")));
+            return Err(BlobExchangeError::Unexpected);
         }
         Ok(reply)
+    }
+
+    /// Stops the loopback sessions of artifacts that were replaced, deleted or signed out of.
+    fn stop_retired_artifact_sessions(&self) {
+        let retired = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut guard.retired_artifact_sessions)
+        };
+        for id in retired {
+            self.inner.artifact_host.stop(id);
+        }
+    }
+
+    /// Returns the verified plaintext of a Live artifact at its currently verified version,
+    /// downloading it through the account relay unless it is already in memory. Content is only
+    /// ever returned or cached after its ciphertext, length and plaintext hash all matched the
+    /// signed record; if the record moves on while a download is in flight, that download is
+    /// discarded and the new version is fetched instead.
+    async fn load_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<(ActiveArtifact, Arc<Vec<u8>>), EngineError> {
+        let key = (thread_id.to_owned(), artifact_id.to_owned());
+        for _ in 0..MAX_ARTIFACT_LOAD_ATTEMPTS {
+            let (meta, cached) = {
+                let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+                let cached = guard
+                    .live_artifact_content
+                    .iter()
+                    .find(|c| {
+                        c.thread_id == thread_id
+                            && c.artifact == artifact_id
+                            && c.version == meta.version
+                    })
+                    .map(|c| Arc::clone(&c.bytes));
+                (meta, cached)
+            };
+            if let Some(bytes) = cached {
+                return Ok((meta, bytes));
+            }
+            let bytes = Arc::new(self.download_artifact(thread_id, &meta).await?);
+
+            let still_current = {
+                let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let still_current = guard.verified_artifacts.get(&key) == Some(&meta);
+                if still_current {
+                    let cache = &mut guard.live_artifact_content;
+                    cache.retain(|c| !(c.thread_id == thread_id && c.artifact == artifact_id));
+                    cache.push(LoadedArtifact {
+                        thread_id: thread_id.to_owned(),
+                        artifact: artifact_id.to_owned(),
+                        version: meta.version,
+                        bytes: Arc::clone(&bytes),
+                    });
+                    while cache.len() > MAX_CACHED_ARTIFACTS
+                        || (cache.len() > 1
+                            && cache.iter().map(|c| c.bytes.len()).sum::<usize>()
+                                > MAX_CACHED_ARTIFACT_BYTES)
+                    {
+                        cache.remove(0);
+                    }
+                }
+                still_current
+            };
+            if still_current {
+                return Ok((meta, bytes));
+            }
+        }
+        Err(artifact_error(
+            "transfer",
+            "the artifact kept changing while it was loading",
+        ))
+    }
+
+    /// Fetches one artifact version from the account relay's object storage and authenticates
+    /// it against the signed record: `blob_get` yields a short-lived presigned link, the object
+    /// behind it must be exactly the announced ciphertext, every chunk must open with the file
+    /// key, and the plaintext must have the recorded length and SHA-256.
+    async fn download_artifact(
+        &self,
+        thread_id: &str,
+        meta: &ActiveArtifact,
+    ) -> Result<Vec<u8>, EngineError> {
+        // The user's own object storage needs credentials this client does not hold.
+        if meta.storage_id.is_some() {
+            return Err(artifact_error(
+                "unsupported",
+                "the artifact is kept in the account's own object storage, which this client cannot read",
+            ));
+        }
+        let limit = if meta.kind == ArtifactKind::Site {
+            MAX_ARTIFACT_SITE_ARCHIVE_BYTES
+        } else {
+            MAX_ARTIFACT_FILE_BYTES
+        };
+        let too_large = || artifact_error("too_large", "the artifact exceeds the size limit");
+        let size = usize::try_from(meta.bytes)
+            .ok()
+            .filter(|_| meta.bytes <= limit)
+            .ok_or_else(too_large)?;
+        let ciphertext_len = blob_ciphertext_bytes(size).map_err(|_| too_large())?;
+
+        let reply = self
+            .blob_exchange(
+                "blob_get",
+                thread_id,
+                json!({ "blob": meta.blob }),
+                &["blob_get_url"],
+                BLOB_EXCHANGE_TIMEOUT,
+            )
+            .await
+            .map_err(BlobExchangeError::into_artifact_error)?;
+        if reply.get("blob").and_then(Value::as_str) != Some(meta.blob.as_str()) {
+            return Err(artifact_error("transfer", "the relay answered for another object"));
+        }
+        let expires_at = reply.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
+        if expires_at <= now_ms().max(0) as u64 {
+            return Err(artifact_error("transfer", "the download link already expired"));
+        }
+        // The link is a bearer capability on a host the relay chose: it is checked before use and
+        // never logged or repeated in an error. Plain HTTP is only followed to loopback, and only
+        // when the account service itself is a loopback development server.
+        let insecure_loopback = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            normalize_service_endpoints(&guard.state.settings.relay_url)
+                .is_ok_and(|(http_origin, _)| http_origin.starts_with("http://"))
+        };
+        let url = reply
+            .get("url")
+            .and_then(Value::as_str)
+            .and_then(|raw| validate_blob_download_url(raw, insecure_loopback).ok())
+            .ok_or_else(|| {
+                artifact_error("transfer", "the relay returned an unusable download link")
+            })?;
+
+        let ciphertext = download_presigned_blob(url, ciphertext_len)
+            .await
+            .map_err(|e| match e {
+                BlobDownloadError::NotFound => {
+                    artifact_error("not_found", "the stored object no longer exists")
+                }
+                BlobDownloadError::Integrity => {
+                    artifact_error("integrity", "the stored object has an unexpected size")
+                }
+                BlobDownloadError::Transfer => artifact_error("transfer", "the download failed"),
+            })?;
+        let reference = BlobReference {
+            blob: meta.blob.clone(),
+            file_key: meta.file_key.clone(),
+            size,
+            storage_id: None,
+        };
+        let plaintext = open_blob(&reference, &ciphertext, false).map_err(|_| {
+            artifact_error("integrity", "the stored object failed authentication")
+        })?;
+        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
+            return Err(artifact_error(
+                "integrity",
+                "the content does not match the signed record",
+            ));
+        }
+        Ok(plaintext)
+    }
+
+    /// Serves the current verified version of a Live artifact from a loopback session: `html`
+    /// as is, a `site` archive through the tar host, `markdown` / `text` as an escaped plain-text
+    /// page. Opening the same version again reuses its session.
+    async fn open_live_artifact(
+        &self,
+        thread_id: &str,
+        artifact_id: &str,
+    ) -> Result<ArtifactSessionInfo, EngineError> {
+        self.stop_retired_artifact_sessions();
+        let host = &self.inner.artifact_host;
+        let (reusable, color_scheme, account) = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let meta = verified_artifact_in(&guard, thread_id, artifact_id)?;
+            // A session someone stopped through `artifact_host()` is no longer worth keeping.
+            guard
+                .live_artifact_sessions
+                .retain(|s| host.is_active(s.info.id));
+            let reusable = guard
+                .live_artifact_sessions
+                .iter()
+                .find(|s| {
+                    s.thread_id == thread_id
+                        && s.artifact == artifact_id
+                        && s.version == meta.version
+                })
+                .map(|s| s.info.clone());
+            let scheme = match guard.state.theme_mode {
+                ThemeMode::Dark => "dark",
+                _ => "light",
+            };
+            (reusable, scheme.to_owned(), active_account_id(&guard))
+        };
+        if let Some(info) = reusable {
+            let _ = host.update_theme(info.id, String::new(), &color_scheme);
+            return Ok(info);
+        }
+
+        let (meta, bytes) = self.load_live_artifact(thread_id, artifact_id).await?;
+        let start = || -> Result<ArtifactSessionInfo, EngineError> {
+            match meta.kind {
+                ArtifactKind::Html => Ok(host.start_inline_html(
+                    artifact_id,
+                    Some(meta.title.clone()),
+                    &bytes,
+                    None,
+                    Some(color_scheme.clone()),
+                )?),
+                ArtifactKind::Site => {
+                    // The tar host reads from a file: an owner-only one that exists only for
+                    // as long as this session serves it.
+                    let file_path = write_cache_file(
+                        if account.is_empty() { "live" } else { account.as_str() },
+                        artifact_id,
+                        u32::try_from(meta.version).unwrap_or(u32::MAX),
+                        &meta.sha256,
+                        &bytes,
+                    )
+                    .map_err(ArtifactHostError::Io)?;
+                    Ok(host.start_owned_file(ArtifactStartOptions {
+                        file_path,
+                        kind: ArtifactHostKind::Site,
+                        entry: meta.entry.clone(),
+                        artifact_id: artifact_id.to_owned(),
+                        title: Some(meta.title.clone()),
+                        theme_css: None,
+                        color_scheme: Some(color_scheme.clone()),
+                        storage_seed_json: None,
+                    })?)
+                }
+                ArtifactKind::Markdown | ArtifactKind::Text => {
+                    let page = text_artifact_page(&meta.title, &String::from_utf8_lossy(&bytes));
+                    if page.len() as u64 > MAX_ARTIFACT_FILE_BYTES {
+                        return Err(artifact_error(
+                            "too_large",
+                            "the text is too large to show as a page",
+                        ));
+                    }
+                    Ok(host.start_inline_html(
+                        artifact_id,
+                        Some(meta.title.clone()),
+                        &page,
+                        None,
+                        Some(color_scheme.clone()),
+                    )?)
+                }
+                _ => Err(artifact_error(
+                    "unsupported",
+                    "this kind of artifact cannot be opened here",
+                )),
+            }
+        };
+        let info = match start() {
+            // Every slot is taken: give up the oldest Live session and try once more.
+            Err(EngineError::ArtifactHost(ArtifactHostError::TooManySessions)) => {
+                let oldest = {
+                    let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    (!guard.live_artifact_sessions.is_empty())
+                        .then(|| guard.live_artifact_sessions.remove(0).info.id)
+                };
+                match oldest {
+                    Some(id) => {
+                        host.stop(id);
+                        start()?
+                    }
+                    None => return Err(ArtifactHostError::TooManySessions.into()),
+                }
+            }
+            other => other?,
+        };
+
+        // The record may have moved on while the content was being prepared: a session is only
+        // kept for the version that is still the verified one.
+        let current = {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let current = guard
+                .verified_artifacts
+                .get(&(thread_id.to_owned(), artifact_id.to_owned()))
+                == Some(&meta);
+            if current {
+                guard.live_artifact_sessions.push(LiveArtifactSession {
+                    thread_id: thread_id.to_owned(),
+                    artifact: artifact_id.to_owned(),
+                    version: meta.version,
+                    info: info.clone(),
+                });
+            }
+            current
+        };
+        if !current {
+            host.stop(info.id);
+            return Err(artifact_error(
+                "transfer",
+                "the artifact changed while it was being opened",
+            ));
+        }
+        Ok(info)
     }
 
     async fn send_live_command_and_await_ack(
@@ -7456,6 +8167,7 @@ impl ClientEngine {
                 let _ = engine.reconcile_local_machine().await;
             });
         }
+        self.stop_retired_artifact_sessions();
     }
 }
 
@@ -8308,6 +9020,7 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                     })
                     .or_insert(pos);
             }
+            let refused_artifact = is_refused_artifact_record(d, &env.thread, &body_val);
             apply_verified_record_body(d, &env.thread, &env.author, &body_val);
             recompute_thread_unread_from_meta(d, &env.thread);
 
@@ -8336,20 +9049,24 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_owned();
-                proj.records.push(StoredRecord {
-                    thread_id: env.thread.clone(),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                    first_epoch: None,
-                    first_seq: None,
-                    item_id: body.item.clone(),
-                    item: body_val,
-                    searchable,
-                    seed: false,
-                    seed_order: None,
-                });
+                // The chain position always advances; the stored item only when the record was
+                // not a refused artifact record.
+                if !refused_artifact {
+                    proj.records.push(StoredRecord {
+                        thread_id: env.thread.clone(),
+                        position: LogPosition {
+                            epoch: env.epoch as i64,
+                            seq: env.seq as i64,
+                        },
+                        first_epoch: None,
+                        first_seq: None,
+                        item_id: body.item.clone(),
+                        item: body_val,
+                        searchable,
+                        seed: false,
+                        seed_order: None,
+                    });
+                }
                 let _ = store.apply_projection(proj);
             }
         }
@@ -10598,6 +11315,12 @@ fn apply_verified_record_body(
                         }
                     }
                 }
+            }
+        }
+        "artifact" => {
+            // Machine-authored metadata is validated once; a rejected record leaves no card.
+            if let Some(record) = parse_artifact_record(body) {
+                apply_artifact_record(d, thread_id, record);
             }
         }
         "notice" | "error" => {
