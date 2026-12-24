@@ -21,12 +21,14 @@ blake2 = "0.10"
 chacha20poly1305 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 clap = { version = "4", features = ["derive"] }
+curve25519-dalek = { version = "4", default-features = false, features = ["digest"] }
 crypto_box = { version = "0.9", features = ["seal", "salsa20"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }
 futures-util = "0.3"
 hkdf = "0.12"
 hmac = "0.12"
 libc = "0.2"
+qrcodegen = "1"
 rand = "0.8"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

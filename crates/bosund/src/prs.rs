@@ -498,7 +498,8 @@ struct CmdOutput {
 }
 
 async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> CmdOutput {
-    let mut cmd = Command::new(program);
+    let gh = std::env::var("BOSUN_GH_EXECUTABLE").ok().filter(|v| program == "gh" && !v.is_empty());
+    let mut cmd = Command::new(gh.as_deref().unwrap_or(program));
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -1090,63 +1091,68 @@ pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'sta
         validate_deadline(Some(exp), now_ms, 90_000)?;
     }
 
-    let status_out = run_cmd("git", &["status", "--porcelain"], cwd, SUBPROCESS_TIMEOUT).await;
-    if status_out.status_code != Some(0) {
+    let thread = obj.get("thread").and_then(Value::as_str).ok_or("invalid")?;
+    let git = |args: Vec<String>| async move {
+        // A pull request's own hooks must not run by checking it out.
+        let mut all = vec!["-c", "core.hooksPath=/dev/null"];
+        all.extend(args.iter().map(String::as_str));
+        run_cmd("git", &all, cwd, SUBPROCESS_TIMEOUT).await
+    };
+    let words = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+
+    // As written in the config: `remote get-url` would apply the user's URL rewrites.
+    let remote = git(words("config --get remote.origin.url")).await;
+    if parse_github_remote(remote.stdout.trim()).as_deref() != Some(repo.as_str()) {
+        return Err("not_found");
+    }
+    let status = git(words("status --porcelain")).await;
+    if status.status_code != Some(0) {
         return Err("unavailable");
     }
-    if !status_out.stdout.trim().is_empty() {
+    if !status.stdout.trim().is_empty() {
         return Err("conflict");
     }
 
-    let refspec = format!("pull/{number}/head");
-    let fetch_out = run_cmd(
-        "git",
-        &["fetch", "--no-tags", "origin", &refspec],
-        cwd,
-        SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    if fetch_out.status_code != Some(0) {
-        let lower = fetch_out.stderr.to_ascii_lowercase();
+    let applied = json!({ "prCheckout": { "repo": repo, "number": number, "headSha": expected_sha } });
+    // One branch per thread, pull request and head, so that no branch of the user is ever moved.
+    let branch = format!("bosun/pr-checkout/{thread}/{number}/{expected_sha}");
+    let head = git(words("rev-parse HEAD")).await;
+    let on = git(words("symbolic-ref --quiet --short HEAD")).await;
+    if git(words(&format!("show-ref --verify --quiet refs/heads/{branch}"))).await.status_code == Some(0) {
+        let there = on.stdout.trim() == branch && head.stdout.trim() == expected_sha;
+        return if there { Ok(applied) } else { Err("conflict") };
+    }
+    if on.status_code != Some(0) {
+        // Leaving a detached commit that no branch holds would lose it.
+        let held = git(words("for-each-ref --count=1 --contains=HEAD refs/heads/")).await;
+        if held.status_code != Some(0) || held.stdout.trim().is_empty() {
+            return Err("conflict");
+        }
+    }
+
+    let fetch = git(words(&format!("fetch --no-tags --no-recurse-submodules origin pull/{number}/head"))).await;
+    if fetch.status_code != Some(0) {
+        let lower = fetch.stderr.to_ascii_lowercase();
         if lower.contains("couldn't find remote ref") || lower.contains("not found") {
             return Err("not_found");
         }
         return Err("unavailable");
     }
-
-    let rev_out = run_cmd(
-        "git",
-        &["rev-parse", "FETCH_HEAD"],
-        cwd,
-        SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    if rev_out.status_code != Some(0) {
+    let fetched = git(words("rev-parse FETCH_HEAD")).await;
+    if fetched.status_code != Some(0) {
         return Err("unavailable");
     }
-    let fetched_sha = rev_out.stdout.trim();
-    if fetched_sha != expected_sha {
+    if fetched.stdout.trim() != expected_sha {
         return Err("stale");
     }
-
-    let branch_name = format!("pr-{number}");
-    let co_out = run_cmd(
-        "git",
-        &["checkout", "-B", &branch_name, "FETCH_HEAD"],
-        cwd,
-        SUBPROCESS_TIMEOUT,
-    )
+    let switch = git(words(&format!(
+        "checkout --no-overwrite-ignore --no-guess --no-track --no-recurse-submodules -b {branch} {expected_sha} --"
+    )))
     .await;
-    if co_out.status_code != Some(0) {
+    if switch.status_code != Some(0) {
         return Err("conflict");
     }
-    Ok(json!({
-        "prCheckout": {
-            "repo": repo,
-            "number": number,
-            "headSha": expected_sha,
-        }
-    }))
+    Ok(applied)
 }
 
 /// On-demand `github.preview` / `github.previewPage` handler returning exact `githubPreview`
@@ -2481,6 +2487,59 @@ cargo   12345 user   26u  IPv4 0x1234567890abcd03      0t0  TCP *:4000 (LISTEN)
                 { "title": "Bonus B", "expiresAt": 1_700_020_000_000i64 }
             ])
         );
+    }
+
+    #[tokio::test]
+    async fn pr_checkout_keeps_every_commit_and_branch_of_the_user() {
+        let dir = TempDir::new().unwrap();
+        let (origin, work) = (dir.path().join("origin"), dir.path().join("work"));
+        fs::create_dir(&origin).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        git(&origin, &["init", "-q", "-b", "main"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(dir.path(), &["clone", "-q", "origin", "work"]);
+        git(&origin, &["commit", "-q", "--allow-empty", "-m", "change"]);
+        let sha = git(&origin, &["rev-parse", "HEAD"]);
+        git(&origin, &["update-ref", "refs/pull/7/head", "HEAD"]);
+        let rewrite = format!("url.{}.insteadOf", origin.display());
+        git(&work, &["config", &rewrite, "https://github.com/acme/app"]);
+        git(&work, &["config", "remote.origin.url", "https://github.com/acme/app"]);
+
+        let body = |repo: &str, sha: &str| {
+            json!({ "op": "pr.checkout", "thread": "thr_a", "repo": repo, "number": 7, "expectedHeadSha": sha, "origin": "user" })
+        };
+        let wanted = body("acme/app", &sha);
+        assert_eq!(handle_pr_checkout(&body("acme/other", &sha), &work).await, Err("not_found"));
+        assert_eq!(handle_pr_checkout(&body("acme/app", &"a".repeat(40)), &work).await, Err("stale"));
+
+        // The user's own branch with a commit of its own, under the name this used to reset.
+        git(&work, &["checkout", "-q", "-b", "pr-7"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "mine"]);
+        let mine = git(&work, &["rev-parse", "HEAD"]);
+        git(&work, &["checkout", "-q", "--detach"]);
+        git(&work, &["commit", "-q", "--allow-empty", "-m", "unnamed"]);
+        assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
+        git(&work, &["checkout", "-q", "pr-7"]);
+
+        let result = handle_pr_checkout(&wanted, &work).await.unwrap();
+        assert_eq!(result["prCheckout"]["headSha"], sha.as_str());
+        assert_eq!(git(&work, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(git(&work, &["branch", "--show-current"]), format!("bosun/pr-checkout/thr_a/7/{sha}"));
+        assert_eq!(git(&work, &["rev-parse", "pr-7"]), mine);
+        assert!(handle_pr_checkout(&wanted, &work).await.is_ok(), "a repeat is a no-op");
+        git(&work, &["checkout", "-q", "pr-7"]);
+        assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
+        fs::write(work.join("new"), "x").unwrap();
+        assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
     }
 
     #[tokio::test]

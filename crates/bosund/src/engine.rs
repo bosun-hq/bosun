@@ -54,7 +54,7 @@ use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
     parse_command_envelope, verify_account_setting_envelope, DeviceInfo, DeviceList,
 };
-use crate::local_pairing::{ensure_local_identity, LocalPairing};
+use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
     DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
@@ -366,6 +366,7 @@ pub async fn start_daemon(
     if daemon_lock.is_none() {
         return Err("another bosund instance already holds .daemon.lock in BOSUN_HOME".into());
     }
+    crate::sign_out::finish_pending_as_daemon(&paths)?;
 
     let identity = load_or_create_identity(&paths)?;
     let mut cfg = load_or_create_config(&paths, &identity)?;
@@ -582,6 +583,8 @@ pub async fn start_daemon(
         context_usages: Mutex::new(HashMap::new()),
         stored_refs: Mutex::new(HashMap::new()),
         local_broker: Mutex::new(None),
+        account_joining: Mutex::new(None),
+        identity_notify: Arc::new(Notify::new()),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
         s3_setting_hlc: Mutex::new(None),
@@ -689,6 +692,12 @@ pub async fn start_daemon(
 
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
     settle_tasks_after_restart(&shared);
+    crate::local_changes::watch_local_changes(
+        Arc::clone(&projects),
+        Arc::clone(&terminals),
+        Arc::clone(&shared.discovery_notify),
+        shutdown_rx.clone(),
+    );
     {
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
@@ -701,7 +710,7 @@ pub async fn start_daemon(
     }
 
     // Start LocalRelayBroker unless disabled.
-    let identity_notify = Arc::new(Notify::new());
+    let identity_notify = Arc::clone(&shared.identity_notify);
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
@@ -773,6 +782,7 @@ pub async fn start_daemon(
         let broker = LocalRelayBroker::new(broker_opts)?;
         ensure_local_identity(&broker, &identity)?;
         *shared.local_broker.lock().unwrap() = Some(Arc::clone(&broker));
+        *shared.account_joining.lock().unwrap() = Some((Arc::clone(&broker), Arc::clone(&upgrade_ctx)));
         let backend = Arc::new(DaemonBlobBackend::new(
             Arc::clone(&shared.user_s3),
             Arc::clone(broker.blobs()),
@@ -843,6 +853,10 @@ pub async fn start_daemon(
         None
     };
 
+    if let Err(err) = crate::editor::serve_editor(&paths.home, &identity.device, shutdown_rx.clone()) {
+        warn!(error = %err, "opening files in a local editor is unavailable");
+    }
+
     // Inbound channel bridging RemoteRelaySession frames (`cmd`/`dev`/`grant`/`device_direct`)
     // directly into the main engine loop.
     let (remote_in_tx, remote_in_rx) = mpsc::unbounded_channel::<Value>();
@@ -857,9 +871,9 @@ pub async fn start_daemon(
     let env_live_relay = env::var("BOSUN_LIVE_RELAY_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let env_account_relay = env::var("BOSUN_RELAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let env_account_relay = ["BOSUN_ACCOUNT_URL", "BOSUN_RELAY_URL"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|s| !s.trim().is_empty()));
     let live_relay_url = env_live_relay.or_else(|| cfg.live_relay.clone());
     let (remote_relay_url, initial_remote_account) = if let Some(ref url) = opts.relay_override {
         let acc = attached_account
@@ -1342,6 +1356,9 @@ pub(crate) struct EngineShared {
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
     pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
+    /// What `bosund join` needs to add this machine to an account.
+    account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
+    identity_notify: Arc<Notify>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
     pub(crate) s3_setting_hlc: Mutex<Option<(u64, u64, String)>>,
@@ -4039,7 +4056,7 @@ struct EngineTurnDispatcher {
     shared: Arc<EngineShared>,
 }
 
-fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
+pub(crate) fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
     // Match the desktop's supportsThreadDeletion(). A missing connection is not
     // evidence of a legacy account, and a 400 or 403 must never change scope.
     !matches!((route, status),
@@ -10179,6 +10196,25 @@ async fn handle_local_ipc_request(
             "version": crate::VERSION,
             "runtimes": RuntimeId::ALL,
         })),
+        LocalIpcRequest::ArtifactPush { thread_id, artifact } => {
+            shared.publish_artifact(&thread_id, artifact).await.into()
+        }
+        LocalIpcRequest::ArtifactList { thread_id, include_deleted } => {
+            LocalIpcResponse::ok(shared.list_artifacts(&thread_id, include_deleted))
+        }
+        LocalIpcRequest::ArtifactRemove { thread_id, id } => shared.delete_artifact(&thread_id, &id).into(),
+        LocalIpcRequest::JoinCommit { account, relay, checkpoint } => {
+            let Some((broker, upgrade)) = shared.account_joining.lock().unwrap().clone() else {
+                return LocalIpcResponse::err("this daemon has no local relay");
+            };
+            match commit_join(&broker, &upgrade, &account, &relay, checkpoint).await {
+                Ok(()) => {
+                    shared.identity_notify.notify_one();
+                    LocalIpcResponse::ok(json!({ "account": account }))
+                }
+                Err(err) => LocalIpcResponse::err(err.to_string()),
+            }
+        }
         LocalIpcRequest::TaskList => {
             let tasks = shared
                 .current_orchestrator()

@@ -1,145 +1,200 @@
+// The web app's data source against two real Rust daemons, through a real relay.
+// Build one first with `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  MemoryDeviceKeyStore,
-  MemoryLocalStore,
-  MemoryRecoverySyncStore,
-  saveDeviceKeys,
-  WebAccountClient,
-  WebLiveSession,
-} from "../../packages/client-core/src/index.ts";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
-import { bosunPaths } from "../../apps/bosund/src/config.ts";
-import { joinMachine } from "../../apps/bosund/src/join.ts";
+import type { WebLiveSession } from "../../packages/client-core/src/index.ts";
+import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
+import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
-// The web app's data source against the real Rust daemon, through a real relay.
-// Build it first: cargo build --manifest-path crates/bosund/Cargo.toml
-const BOSUND = process.env.BOSUND_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
-const ORIGIN = "http://localhost:5173";
+const BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../crates/bosund/target/debug/bosund");
 const EMAIL = "projects@example.test";
 
 async function until<T>(label: string, read: () => T | undefined | null | false, ms = 15_000): Promise<T> {
-  const deadline = Date.now() + ms;
-  while (Date.now() < deadline) {
-    const value = read();
-    if (value) return value;
-    await Bun.sleep(25);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
+  let value: T | undefined | null | false;
+  await waitUntil(() => Boolean((value = read())), ms, label);
+  return value as T;
 }
 
-describe.skipIf(!existsSync(BOSUND))("projects in the web app with the Rust daemon", () => {
-  const home = mkdtempSync(join(tmpdir(), "bosun-rust-projects-"));
+function git(cwd: string, ...args: string[]): string {
+  const run = Bun.spawnSync(["git", "-c", "user.name=t", "-c", "user.email=t@example.test", ...args], { cwd });
+  if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
+  return run.stdout.toString().trim();
+}
+
+describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons", () => {
+  const root = mkdtempSync(join(tmpdir(), "bosun-rust-projects-"));
+  const origin = join(root, "origin.git");
   const auth = testAccountAuth("open");
-  const relay = startRelay({ dbPath: ":memory:", accountAuth: auth.options, webOrigins: [ORIGIN] });
+  // The relay names its upload address before it listens, so its port is chosen here.
+  const free = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = free.port!;
+  free.stop(true);
+  const webOrigin = "http://localhost:5173";
+  const store = startLocalBlobStore({ folder: join(root, "blobs"), relayOrigin: `http://127.0.0.1:${port}`, webOrigin });
+  const relay = startRelay({
+    hostname: "127.0.0.1", port, dbPath: ":memory:", accountAuth: auth.options, webOrigins: [webOrigin], blobs: store.blobs,
+  });
   let session: WebLiveSession;
-  let daemon: ReturnType<typeof Bun.spawn>;
-  let machineId = "";
+
+  /** A computer with its own home, a clone of the repository and a daemon that joined the account. */
+  class Computer {
+    readonly home: string;
+    readonly repo: string;
+    readonly env: Record<string, string>;
+    id = "";
+    private proc: Bun.Subprocess | undefined;
+
+    constructor(readonly name: string) {
+      this.home = join(root, name);
+      this.repo = join(this.home, "app");
+      this.env = {
+        HOME: this.home, BOSUN_HOME: join(this.home, ".bosun"), CODEX_HOME: join(this.home, ".codex"),
+        XDG_RUNTIME_DIR: join(this.home, "run"), PATH: `${join(this.home, "bin")}:${process.env.PATH}`,
+        RUST_LOG: process.env.RUST_LOG ?? "warn",
+      };
+      for (const dir of ["bin", ".codex", "run"]) mkdirSync(join(this.home, dir), { recursive: true });
+      writeFileSync(join(this.home, ".codex/auth.json"), "{}");
+      symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(this.home, "bin/codex"));
+      git(root, "clone", "-q", origin, this.repo);
+    }
+
+    async join() {
+      const invite = await session.inviteMachine();
+      let screen = "";
+      const answers: [RegExp, string][] = [[/match the approving device\?/, "y"], [/Join account acc_\w+ through/, "y"]];
+      const args = invite.command.replaceAll("'", "").split(" ").slice(1);
+      const joining = Bun.spawn([BOSUND, ...args], {
+        env: this.env,
+        terminal: {
+          cols: 120, rows: 60,
+          data(term, bytes) {
+            screen += new TextDecoder().decode(bytes);
+            while (answers[0]?.[0].test(screen)) term.write(`${answers.shift()![1]}\r`);
+          },
+        },
+      });
+      const candidate = await (await invite.compare()).confirm(true);
+      this.id = (await candidate!.confirm()).device;
+      expect(await joining.exited).toBe(0);
+      expect(Bun.spawnSync([BOSUND, "project", "add", this.repo], { env: this.env }).exitCode).toBe(0);
+    }
+
+    async start() {
+      const log = process.env.BOSUND_LOG;
+      this.proc = Bun.spawn([BOSUND, "daemon"], { env: this.env, stdout: "ignore", stderr: log ? Bun.file(`${log}.${this.name}`) : "ignore" });
+      await until(`${this.name} with a runtime and its repository`, () => {
+        void session.refreshMachines().catch(() => {});
+        const machine = this.machine();
+        return machine?.online && machine.projects.length > 0 && machine.runtimes.some(r => r.id === "codex" && r.login === "logged_in");
+      });
+    }
+
+    async stop() {
+      this.proc?.kill();
+      await this.proc?.exited;
+      this.proc = undefined;
+    }
+
+    machine = () => session.machines().find(m => m.id === this.id);
+    project = () => this.machine()!.projects[0]!.id;
+  }
+
+  let studio: Computer;
+  let server: Computer;
 
   beforeAll(async () => {
     await relay.ready;
-    const relayUrl = `ws://127.0.0.1:${relay.port}/ws`;
-    const cookies = new Map<string, string>();
-    const fetchImpl = async (input: string | URL | Request, init?: RequestInit) => {
-      const headers = new Headers(init?.headers);
-      headers.set("Origin", ORIGIN);
-      if (cookies.size) headers.set("Cookie", [...cookies].map(([k, v]) => `${k}=${v}`).join("; "));
-      const res = await fetch(input, { ...init, headers });
-      for (const line of res.headers.getSetCookie()) {
-        const [, name, value] = /^([^=]+)=([^;]*)/.exec(line) ?? [];
-        if (name) cookies.set(name, value!);
-      }
-      return res;
-    };
-    const account = new WebAccountClient({ relayUrl, allowInsecureLoopback: true, fetchImpl });
-    await account.sendEmailOtp(EMAIL);
-    await account.verifyEmailOtp(EMAIL, auth.sent.get(EMAIL)!);
-    const keyStore = new MemoryDeviceKeyStore();
-    const enrolled = await account.completeFirstDeviceDirectly({
-      recoverySync: new MemoryRecoverySyncStore(),
-      loginIdentity: EMAIL,
-      expectedAccountId: null,
-      onDeviceReady: device => saveDeviceKeys(keyStore, device),
-    });
-    session = new WebLiveSession({
-      relayUrl,
-      accountId: enrolled.accountId,
-      keyStore,
-      localStore: new MemoryLocalStore(),
-      allowInsecureLoopback: true,
-      requireExistingKeys: true,
-      fetchImpl,
-      initialDeviceEntries: enrolled.list.entries,
-    });
-    await session.start();
-    await session.waitForAuth(5_000);
-
-    const env = {
-      HOME: home,
-      BOSUN_HOME: join(home, ".bosun"),
-      CODEX_HOME: join(home, ".codex"),
-      PATH: `${join(home, "bin")}:${process.env.PATH}`,
-    };
-    mkdirSync(join(home, "bin"));
-    mkdirSync(env.CODEX_HOME);
-    writeFileSync(join(env.CODEX_HOME, "auth.json"), "{}");
-    symlinkSync(join(import.meta.dir, "rust-daemon.fixture.ts"), join(home, "bin/codex"));
-
-    const invite = await session.inviteMachine();
-    const joined = joinMachine({
-      paths: bosunPaths(env.BOSUN_HOME),
-      env,
-      platform: "linux",
-      wordsOnly: false,
-      invite: invite.locator,
-      relayOverride: invite.relayOrigin,
-      confirm: async () => true,
-      out: () => {},
-      err: () => {},
-    });
-    const candidate = await (await invite.compare()).confirm(true);
-    machineId = (await candidate!.confirm()).device;
-    await joined;
-
-    daemon = Bun.spawn([BOSUND, "daemon", "--relay", relayUrl], {
-      env: { ...env, RUST_LOG: process.env.RUST_LOG ?? "warn" },
-      stdout: "ignore",
-      stderr: process.env.BOSUND_LOG ? Bun.file(process.env.BOSUND_LOG) : "ignore",
-    });
-    await until("the machine with a runtime", () => {
-      void session.refreshMachines().catch(() => {});
-      return session.machines().find(m => m.id === machineId && m.online && m.runtimes.some(r => r.id === "codex" && r.login === "logged_in"));
-    });
-  }, 40_000);
+    git(root, "init", "-q", "--bare", "-b", "main", origin);
+    const seed = join(root, "seed");
+    git(root, "clone", "-q", origin, seed);
+    writeFileSync(join(seed, "README.md"), "hello\n");
+    git(seed, "add", ".");
+    git(seed, "commit", "-qm", "first");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    ({ session } = await createSignedInWebSession(relay.port!, EMAIL, auth.sent));
+    studio = new Computer("studio");
+    server = new Computer("server");
+    for (const computer of [studio, server]) await computer.join();
+    await Promise.all([studio.start(), server.start()]);
+  }, 60_000);
 
   afterAll(async () => {
     session?.close();
-    daemon?.kill();
-    await daemon?.exited;
+    await Promise.all([studio?.stop(), server?.stop()]);
     await relay.stop();
-    rmSync(home, { recursive: true, force: true });
+    await store.stop();
+    rmSync(root, { recursive: true, force: true });
   });
 
   const text = (id: string) =>
     (session.thread(id)?.items ?? []).flatMap(i => (i.kind === "assistant" ? [i.md] : [])).join("\n");
-  const base = () => ({ machineId, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "approval_required" }) as const;
+  const base = (on: Computer) => ({ machineId: on.id, runtimeId: "codex", permissionMode: "approval_required" }) as const;
+  const inRepo = (on: Computer) => ({ ...base(on), projectId: on.project(), workspaceMode: "worktree" }) as const;
+  const worktree = (id: string) => until("the worktree", () => {
+    const path = session.thread(id)?.summary.location.path;
+    return path && existsSync(path) && path;
+  });
+  const listed = () => session.threads().map(t => t.id);
 
   test("talks in a project's main chat", async () => {
-    expect(session.machines().find(m => m.id === machineId)?.supportsProjectChat).toBe(true);
-    const chat = await session.createThread({ ...base(), role: "project", title: "接口性能", text: "" });
+    expect(studio.machine()?.supportsProjectChat).toBe(true);
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "接口性能", text: "" });
     await session.sendMessage(chat, "第一步做什么", []);
     await until("a reply in the main chat", () => text(chat).includes("第一步做什么"));
     expect(session.thread(chat)?.summary).toMatchObject({ role: "project", title: "接口性能" });
   }, 40_000);
 
   test("approves a command", async () => {
-    const thread = await session.createThread({ ...base(), text: "需要审批" });
+    const thread = await session.createThread({ ...base(studio), workspaceMode: "scratch", text: "需要审批" });
     const request = await until("the approval", () => session.attentionItems().find(a => a.threadId === thread));
     await session.approve(thread, request.itemId, "approve_once");
     await until("the command's result", () => text(thread).includes("命令已运行"));
     expect(session.attentionItems().filter(a => a.threadId === thread)).toEqual([]);
   }, 40_000);
+
+  test("moves a Thread with its unfinished work to another computer", async () => {
+    const old = await session.createThread({ ...inRepo(studio), text: "先看看代码" });
+    await until("the first reply", () => text(old).includes("先看看代码"));
+    const from = await worktree(old);
+    writeFileSync(join(from, "done.txt"), "committed\n");
+    git(from, "add", ".");
+    git(from, "commit", "-qm", "not pushed");
+    writeFileSync(join(from, "README.md"), "half done\n");
+    writeFileSync(join(from, ".env"), "TOKEN=1\n");
+
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
+    const moved = await session.moveThread(old, { machineId, projectId, runtimeId, permissionMode });
+    expect(moved).toMatchObject({ skipped: [".env"], offline: false });
+    await until("one Thread in the list", () => listed().includes(moved.threadId) && !listed().includes(old));
+    const to = await worktree(moved.threadId);
+    expect(to.startsWith(server.home)).toBe(true);
+    expect(git(to, "log", "-1", "--format=%s")).toBe("not pushed");
+    expect(readFileSync(join(to, "README.md"), "utf8")).toBe("half done\n");
+    expect(existsSync(join(to, ".env"))).toBe(false);
+
+    await session.sendMessage(old, "接着做", []);
+    await until("a reply on the new computer", () => text(moved.threadId).includes("接着做"));
+    expect(text(old)).not.toContain("接着做");
+  }, 60_000);
+
+  test("goes on elsewhere while its computer is off, and the old one stays closed", async () => {
+    const old = await session.createThread({ ...inRepo(studio), text: "开始" });
+    await until("the first reply", () => text(old).includes("开始"));
+    await studio.stop();
+    await until("the computer to be offline", () => studio.machine()?.online === false);
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
+    const moved = await session.moveThread(old, { machineId, projectId, runtimeId, permissionMode });
+    expect(moved.offline).toBe(true);
+    await session.sendMessage(moved.threadId, "离线时继续", []);
+    await until("a reply on the new computer", () => text(moved.threadId).includes("离线时继续"));
+
+    await studio.start();
+    await until("the old one to close", () => session.thread(old)?.summary.move?.state === "moved");
+    expect(session.thread(old)?.summary.move?.to).toBe(moved.threadId);
+    expect(listed()).not.toContain(old);
+  }, 60_000);
 });

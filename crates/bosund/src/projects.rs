@@ -5,15 +5,20 @@
 
 use chrono::Utc;
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::{Map, Value};
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::service::{atomic_write_private, create_private_dir, sha256_bytes_hex};
+use tracing::warn;
+
+use crate::service::{
+    atomic_write_private, create_private_dir, sha256_bytes_hex, try_private_file_lock, FileLockGuard,
+};
 
 const PROJECTS_FILE_NAME: &str = "projects.json";
 const MAX_PROJECT_NAME_LEN: usize = 120;
@@ -44,6 +49,9 @@ pub struct ProjectEntry {
     pub source: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default_i64")]
     pub added_at: i64,
+    /// Fields other versions wrote (`branch`, `terminalIdentity`, `lastUsedAt`); a rewrite keeps them.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Wire-compatible with `packages/identity/src/discovery.ts` (`readProjectSummaries`).
@@ -58,12 +66,29 @@ pub struct ProjectSummary {
     pub dirty: Option<bool>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProjectsFile {
     #[serde(default = "default_version")]
     version: u32,
-    #[serde(default)]
     projects: Vec<ProjectEntry>,
+    /// `pickedHistoryRoots` and `retirement`, kept across a rewrite.
+    #[serde(flatten)]
+    extra: Map<String, Value>,
+}
+
+impl Default for ProjectsFile {
+    fn default() -> Self {
+        Self { version: 1, projects: Vec::new(), extra: Map::new() }
+    }
+}
+
+/// What a write replaces: `atomic_write_private` renames, so every write changes the inode.
+type FileStamp = Option<(u64, u64, i64, i64)>;
+
+#[derive(Default)]
+struct Cached {
+    doc: ProjectsFile,
+    stamp: FileStamp,
 }
 
 const fn default_version() -> u32 {
@@ -515,34 +540,46 @@ fn probe_git_dirty(dir: &Path) -> Option<bool> {
 // ProjectRegistry
 // ---------------------------------------------------------------------------
 
+/// Reads always see the file as it is now, so `bosun project add` works while the daemon runs.
 pub struct ProjectRegistry {
     bosun_home: PathBuf,
     file_path: PathBuf,
-    entries: Mutex<Vec<ProjectEntry>>,
+    cached: Mutex<Cached>,
 }
 
 impl ProjectRegistry {
-    /// Loads the project registry from `<bosun_home>/projects.json`.
-    /// Missing files initialize an empty registry.
+    /// Opens the registry at `<bosun_home>/projects.json`. A missing file is an empty registry.
     pub fn load(bosun_home: &Path) -> Self {
-        let file_path = bosun_home.join(PROJECTS_FILE_NAME);
-        let entries = read_entries_from_disk(&file_path);
-        Self {
+        let registry = Self {
             bosun_home: bosun_home.to_path_buf(),
-            file_path,
-            entries: Mutex::new(entries),
-        }
+            file_path: bosun_home.join(PROJECTS_FILE_NAME),
+            cached: Mutex::new(Cached::default()),
+        };
+        drop(registry.current());
+        registry
     }
 
     pub fn file_path(&self) -> &Path {
         &self.file_path
     }
 
+    /// The registry as it is on disk. A malformed file leaves the last good projects in place;
+    /// `change` refuses to replace it.
+    fn current(&self) -> MutexGuard<'_, Cached> {
+        let mut cached = self.cached.lock().unwrap_or_else(|e| e.into_inner());
+        let stamp = file_stamp(&self.file_path);
+        if stamp != cached.stamp {
+            match read_projects_file(&self.file_path) {
+                Ok(doc) => cached.doc = doc,
+                Err(error) => warn!(%error, "keeping the last project list"),
+            }
+            cached.stamp = stamp;
+        }
+        cached
+    }
+
     pub fn list(&self) -> Vec<ProjectEntry> {
-        self.entries
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default()
+        self.current().doc.projects.clone()
     }
 
     pub fn summaries(&self) -> Vec<ProjectSummary> {
@@ -564,9 +601,9 @@ impl ProjectRegistry {
     }
 
     pub fn resolve(&self, id: &str) -> Option<ProjectEntry> {
-        self.entries
-            .lock()
-            .ok()?
+        self.current()
+            .doc
+            .projects
             .iter()
             .rev()
             .find(|e| e.id == id)
@@ -583,117 +620,157 @@ impl ProjectRegistry {
         path: &Path,
         source: Option<&str>,
     ) -> Result<(ProjectEntry, bool), String> {
+        self.add_path_as(path, source, None)
+    }
+
+    /// `add_path` with the id the operator chose (`bosun project add PATH --id ID`).
+    pub fn add_path_as(
+        &self,
+        path: &Path,
+        source: Option<&str>,
+        id: Option<&str>,
+    ) -> Result<(ProjectEntry, bool), String> {
+        if id.is_some_and(|id| !is_valid_project_id(id)) {
+            return Err("project id must look like prj_name".into());
+        }
         let canonical = fs::canonicalize(path)
             .map_err(|e| format!("cannot resolve path {}: {e}", path.display()))?;
         if !canonical.is_dir() {
             return Err(format!("not a directory: {}", canonical.display()));
         }
         let canonical_str = canonical.to_string_lossy().into_owned();
-
-        // Fast-path dedup check before invoking git probes.
-        {
-            let guard = self
-                .entries
-                .lock()
-                .map_err(|_| "project registry lock poisoned".to_owned())?;
-            if let Some(existing) = guard.iter().find(|e| e.path == canonical_str) {
-                return Ok((existing.clone(), true));
-            }
+        let registered = |entries: &[ProjectEntry]| {
+            entries
+                .iter()
+                .find(|e| e.path == canonical_str && id.map_or(true, |id| e.id == id))
+                .cloned()
+        };
+        if let Some(existing) = registered(&self.list()) {
+            return Ok((existing, true));
         }
 
-        // Probe git outside the mutex so concurrent readers are never blocked.
+        // Probe git outside the lock so concurrent readers are never blocked.
         let remote = probe_git_remote(&canonical);
         let dirty = probe_git_dirty(&canonical);
 
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| "project registry lock poisoned".to_owned())?;
-        if let Some(existing) = guard.iter().find(|e| e.path == canonical_str) {
-            return Ok((existing.clone(), true));
-        }
-
-        let id = compute_project_id(&canonical, &guard);
-        let raw_name = canonical
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(&id);
-        let name = sanitize_project_name(raw_name, &id);
-        let entry = ProjectEntry {
-            id,
-            name,
-            path: canonical_str,
-            remote,
-            dirty,
-            source: source.map(str::to_owned),
-            added_at: Utc::now().timestamp_millis(),
-        };
-
-        guard.push(entry.clone());
-        if let Err(err) = self.persist_locked(&guard) {
-            guard.pop();
-            return Err(err);
-        }
-        Ok((entry, false))
+        self.change(|entries| {
+            if let Some(existing) = registered(entries) {
+                return Ok(((existing, true), false));
+            }
+            let id = match id {
+                Some(id) if entries.iter().any(|e| e.id == id) => {
+                    return Err("project id is unavailable for this directory".into());
+                }
+                Some(id) => id.to_owned(),
+                None => compute_project_id(&canonical, entries),
+            };
+            let raw_name = canonical
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&id);
+            let entry = ProjectEntry {
+                name: sanitize_project_name(raw_name, &id),
+                id,
+                path: canonical_str.clone(),
+                remote,
+                dirty,
+                source: source.map(str::to_owned),
+                added_at: Utc::now().timestamp_millis(),
+                extra: Map::new(),
+            };
+            entries.push(entry.clone());
+            Ok(((entry, false), true))
+        })
     }
 
     /// Removes the registered project with `id`, persisting atomically (`0600`).
     /// Returns `Ok(true)` if an entry was removed, `Ok(false)` if not found.
     pub fn remove(&self, id: &str) -> Result<bool, String> {
-        let mut guard = self
-            .entries
-            .lock()
-            .map_err(|_| "project registry lock poisoned".to_owned())?;
-        let before = guard.len();
-        let snapshot = guard.clone();
-        guard.retain(|e| e.id != id);
-        if guard.len() == before {
-            return Ok(false);
-        }
-        if let Err(err) = self.persist_locked(&guard) {
-            *guard = snapshot;
-            return Err(err);
-        }
-        Ok(true)
+        self.change(|entries| {
+            let before = entries.len();
+            entries.retain(|e| e.id != id);
+            let removed = entries.len() != before;
+            Ok((removed, removed))
+        })
     }
 
     pub fn normalize_git_remote(raw: &str) -> Option<String> {
         normalize_git_remote(raw)
     }
 
-    fn persist_locked(&self, entries: &[ProjectEntry]) -> Result<(), String> {
+    /// Read, change and replace under a lock the CLI and the daemon share, so neither loses the
+    /// other's project. `edit` returns its result and whether the list changed.
+    fn change<T>(
+        &self,
+        edit: impl FnOnce(&mut Vec<ProjectEntry>) -> Result<(T, bool), String>,
+    ) -> Result<T, String> {
         create_private_dir(&self.bosun_home).map_err(|e| e.to_string())?;
-        let doc = ProjectsFile {
-            version: 1,
-            projects: entries.to_vec(),
-        };
-        let mut json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
-        json.push('\n');
-        atomic_write_private(&self.file_path, json.as_bytes(), 0o600).map_err(|e| e.to_string())
+        let _lock = self.write_lock()?;
+        let mut doc = read_projects_file(&self.file_path)?;
+        let (result, changed) = edit(&mut doc.projects)?;
+        if changed {
+            let mut json = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+            json.push('\n');
+            atomic_write_private(&self.file_path, json.as_bytes(), 0o600)
+                .map_err(|e| e.to_string())?;
+            drop(self.current());
+        }
+        Ok(result)
+    }
+
+    fn write_lock(&self) -> Result<FileLockGuard, String> {
+        let path = self.bosun_home.join("projects.json.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(lock) = try_private_file_lock(&path).map_err(|e| e.to_string())? {
+                return Ok(lock);
+            }
+            if Instant::now() >= deadline {
+                return Err("another process is changing the project list; try again".into());
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }
 
-fn read_entries_from_disk(file_path: &Path) -> Vec<ProjectEntry> {
-    let Ok(raw) = fs::read_to_string(file_path) else {
-        return Vec::new();
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).ok()?;
+    Some((meta.ino(), meta.size(), meta.mtime(), meta.mtime_nsec()))
+}
+
+#[cfg(not(unix))]
+fn file_stamp(path: &Path) -> FileStamp {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((0, meta.len(), modified.as_secs() as i64, i64::from(modified.subsec_nanos())))
+}
+
+fn read_projects_file(file_path: &Path) -> Result<ProjectsFile, String> {
+    let raw = match fs::read_to_string(file_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ProjectsFile::default()),
+        Err(e) => return Err(format!("projects.json: {e}")),
     };
-    let Ok(doc) = serde_json::from_str::<ProjectsFile>(&raw) else {
-        return Vec::new();
-    };
-    doc.projects
-        .into_iter()
-        .filter(|e| is_valid_project_id(&e.id) && Path::new(&e.path).is_absolute())
-        .map(|mut e| {
-            if e.name.trim().is_empty() {
-                let fallback = Path::new(&e.path)
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&e.id);
-                e.name = sanitize_project_name(fallback, &e.id);
-            }
-            e
-        })
-        .collect()
+    let mut doc: ProjectsFile =
+        serde_json::from_str(&raw).map_err(|e| format!("projects.json: {e}"))?;
+    for (i, entry) in doc.projects.iter_mut().enumerate() {
+        if !is_valid_project_id(&entry.id) {
+            return Err(format!("projects.json: projects[{i}].id is not a project id"));
+        }
+        if !Path::new(&entry.path).is_absolute() {
+            return Err(format!("projects.json: projects[{i}].path must be absolute"));
+        }
+        if entry.name.trim().is_empty() {
+            let fallback = Path::new(&entry.path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&entry.id);
+            entry.name = sanitize_project_name(fallback, &entry.id);
+        }
+    }
+    Ok(doc)
 }
 
 #[cfg(test)]
@@ -845,5 +922,57 @@ mod tests {
         assert_eq!(list[0].dirty, Some(false));
         assert_eq!(list[1].id, "prj_minimal");
         assert_eq!(list[1].name, "minimal-repo");
+
+        // Another write keeps what this version does not use.
+        reg.remove("prj_minimal").unwrap();
+        let kept: Value =
+            serde_json::from_str(&fs::read_to_string(reg.file_path()).unwrap()).unwrap();
+        assert_eq!(kept["pickedHistoryRoots"], serde_json::json!(["/tmp/berth"]));
+        assert_eq!(kept["projects"][0]["branch"], "main");
+    }
+
+    #[test]
+    fn two_registries_on_one_file_see_and_keep_each_others_projects() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join(".bosun");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let daemon = ProjectRegistry::load(&home);
+        let cli = ProjectRegistry::load(&home);
+
+        let (first, _) = cli.add_path_as(&a, None, Some("prj_mine")).unwrap();
+        assert_eq!(first.id, "prj_mine");
+        assert_eq!(daemon.resolve("prj_mine"), Some(first));
+        daemon.add_path(&b, None).unwrap();
+        assert_eq!(cli.list().len(), 2);
+        assert!(cli.remove("prj_mine").unwrap());
+        assert_eq!(daemon.resolve("prj_mine"), None);
+
+        assert_eq!(
+            cli.add_path_as(&a, None, Some("nope")).unwrap_err(),
+            "project id must look like prj_name"
+        );
+        let taken = cli.list()[0].id.clone();
+        assert_eq!(
+            cli.add_path_as(&a, None, Some(&taken)).unwrap_err(),
+            "project id is unavailable for this directory"
+        );
+    }
+
+    #[test]
+    fn a_malformed_file_is_never_replaced_by_an_empty_list() {
+        let dir = tempdir().unwrap();
+        let home = dir.path().join(".bosun");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        let reg = ProjectRegistry::load(&home);
+        reg.add_path(&a, None).unwrap();
+
+        fs::write(reg.file_path(), "{ half a fi").unwrap();
+        assert_eq!(reg.list().len(), 1);
+        assert!(reg.add_path(&b, None).unwrap_err().starts_with("projects.json:"));
+        assert_eq!(fs::read_to_string(reg.file_path()).unwrap(), "{ half a fi");
     }
 }

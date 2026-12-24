@@ -417,7 +417,7 @@ fn resume_all(shared: &Arc<EngineShared>) {
 // `thread_move`
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MovePhase {
     Prepare { expires_at: i64 },
     Commit(MoveClock),
