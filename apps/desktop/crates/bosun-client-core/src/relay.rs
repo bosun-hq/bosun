@@ -887,7 +887,12 @@ impl RelayHandle {
     pub async fn submit_command(&self, envelope: &CommandEnvelope) -> Result<(), RelayError> {
         let env = serde_json::to_value(envelope)
             .map_err(|e| RelayError::Protocol(e.to_string()))?;
-        self.send(RelayOutbound::Raw(env)).await
+        self.submit_command_raw(env).await
+    }
+
+    /// Sends a signed envelope that was already serialized, for example to repeat it after a reconnect.
+    pub async fn submit_command_raw(&self, envelope: Value) -> Result<(), RelayError> {
+        self.send(RelayOutbound::Raw(envelope)).await
     }
 
     pub async fn acknowledge(&self, id: impl Into<String>) -> Result<(), RelayError> {

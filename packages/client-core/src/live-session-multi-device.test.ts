@@ -1,0 +1,624 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  addEntry,
+  buildCommand,
+  buildGrant,
+  commitThreadKey,
+  createAccount,
+  createDevice,
+  DeviceList,
+  deviceSigner,
+  genesisEntry,
+  joinRequest,
+  newKey,
+  newThread,
+  openCommand,
+  type DeviceIdentity,
+} from "@bosun/identity";
+import {
+  b64u,
+  buildFrame,
+  buildMeta,
+  buildRecord,
+  genesisHash,
+  type FrameBody,
+  type MetaUpdate,
+  type RecordBody,
+} from "@bosun/protocol";
+import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, WebLiveSession } from "./index.ts";
+
+type Wire = Record<string, unknown>;
+
+const sessions: WebLiveSession[] = [];
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.close();
+});
+
+/** One account with two clients and a writer machine, behind a relay that stores and pages like `apps/api`. */
+async function createAccountHarness() {
+  const { keys } = createAccount();
+  const phone = createDevice("client");
+  const laptop = createDevice("client");
+  const machine = createDevice("machine");
+  const list = DeviceList.verify([genesisEntry(keys, joinRequest(phone, keys.account), Date.now())], {
+    account: keys.account,
+  });
+  for (const device of [laptop, machine]) {
+    list.append(addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now()));
+  }
+  const thr = newThread(keys.account, machine.device);
+  const k1 = newKey(thr.thread);
+  const k2 = newKey(thr.thread, { key: "k2", fromEpoch: 1 });
+  let key = k1;
+  let epoch = 0;
+  let seq = 0;
+  let prev = genesisHash();
+  let frameN = 0;
+  const boot = b64u(new Uint8Array(16).fill(3));
+  const records: { epoch: number; seq: number; raw: Wire }[] = [];
+  const metas: Wire[] = [];
+  const grantedKeys = [k1];
+  const sockets = new Set<RelaySocket>();
+  const received: { from: string; msg: Wire }[] = [];
+  const mailbox = new Map<string, Wire>();
+  let onCommand: ((envelope: Wire, socket: RelaySocket) => void) | null = null;
+
+  const grantFor = (material: typeof k1, to: DeviceIdentity) =>
+    buildGrant(commitThreadKey(material, thr, machine), { id: to.device, box: to.box.publicKey }, machine, list) as unknown as Wire;
+
+  class RelaySocket {
+    readyState: number = WebSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onclose: ((e: { code: number; reason: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+
+    constructor(readonly device: DeviceIdentity) {
+      sockets.add(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+
+    push(payload: Wire) {
+      if (this.readyState === WebSocket.OPEN) this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+
+    send(raw: string) {
+      const msg = JSON.parse(raw) as Wire;
+      received.push({ from: this.device.device, msg });
+      switch (msg.t) {
+        case "hello":
+          return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
+        case "auth":
+          this.push({ v: 0, t: "welcome", online: [this.device.device, machine.device] });
+          for (const envelope of mailbox.values()) if (envelope.to === this.device.device) this.push(envelope);
+          return;
+        case "ack":
+          mailbox.delete(String(msg.id));
+          return;
+        case "devs":
+          for (const entry of list.entries) this.push(entry as unknown as Wire);
+          return this.push({ v: 0, t: "devs_end", more: false });
+        case "grants": {
+          const after = msg.after as number;
+          for (const material of grantedKeys.slice(after)) this.push(grantFor(material, this.device));
+          return this.push({ v: 0, t: "grants_end", next: grantedKeys.length, more: false });
+        }
+        case "discs":
+          return this.push({ v: 0, t: "discs_end", more: false });
+        case "sub": {
+          const from = { epoch: (msg.epoch as number) ?? 0, seq: (msg.after as number) ?? 0 };
+          const page = records.filter(r => r.epoch > from.epoch || (r.epoch === from.epoch && r.seq > from.seq));
+          for (const record of page) this.push(record.raw);
+          this.push({ v: 0, t: "page_end", thread: thr.thread, more: false });
+          for (const meta of metas) this.push(meta);
+          return;
+        }
+        case "cmd":
+          return onCommand?.(msg, this);
+      }
+    }
+
+    drop() {
+      this.readyState = WebSocket.CLOSED;
+      sockets.delete(this);
+      this.onclose?.({ code: 1006, reason: "network" });
+    }
+
+    close() {
+      this.readyState = WebSocket.CLOSED;
+      sockets.delete(this);
+    }
+  }
+
+  const broadcast = (payload: Wire) => {
+    for (const socket of [...sockets]) socket.push(payload);
+  };
+
+  const h = {
+    thread: thr.thread,
+    phone,
+    laptop,
+    machine,
+    received,
+    /** Appends to the relay log without delivering, as when the reader is offline or the delivery is lost. */
+    append(body: Partial<RecordBody> & { item: string; kind: string }) {
+      seq += 1;
+      const built = buildRecord({
+        thread: thr.thread,
+        epoch,
+        seq,
+        prev,
+        threadKey: { id: key.key, key: key.secret },
+        writer: { deviceId: machine.device, signingSeed: machine.sign.seed },
+        body: { status: "completed", ts: Date.now(), data: {}, ...body } as RecordBody,
+      });
+      prev = built.hash;
+      const raw = built.envelope as unknown as Wire;
+      records.push({ epoch, seq, raw });
+      return raw;
+    },
+    publish(body: Partial<RecordBody> & { item: string; kind: string }) {
+      const raw = h.append(body);
+      broadcast(raw);
+      return raw;
+    },
+    header(data: Wire = {}, ts = Date.now()) {
+      return h.append({
+        item: "itm_thread",
+        kind: "thread",
+        ts,
+        data: { title: "记录标题", machine: machine.device, runtime: "codex", mode: "read_only", model: "gpt-5", project: { id: "prj_1", name: "bosun", path: "/p" }, ...data },
+      });
+    },
+    text(item: string, text: string, status: RecordBody["status"] = "completed") {
+      return { item, kind: "assistant_message", status, data: { text } } as const;
+    },
+    /** A device was revoked: the writer opens the next epoch under a new key. */
+    rotate() {
+      const headHash = b64u(prev);
+      const upToSeq = seq;
+      key = k2;
+      epoch = 1;
+      seq = 0;
+      grantedKeys.push(k2);
+      return h.append({
+        item: "itm_snapshot_1",
+        kind: "snapshot",
+        data: { fromEpoch: 0, upToSeq, headHash, items: 0, state: { carry: true }, meta: { inline: [] } },
+      });
+    },
+    frame(body: Wire) {
+      broadcast(buildFrame({
+        thread: thr.thread,
+        key: { id: key.key, key: key.secret },
+        author: { deviceId: machine.device, signingSeed: machine.sign.seed },
+        body: { ...body, at: Date.now(), fctr: { boot, n: frameN++ } } as unknown as FrameBody,
+      }) as unknown as Wire);
+    },
+    delta: (item: string, idx: number, text: string) => h.frame({ kind: "delta", item, part: "text", idx, text }),
+    meta(field: string, value: unknown, author = laptop, wall = Date.now()) {
+      const envelope = buildMeta({
+        thread: thr.thread,
+        key: { id: key.key, key: key.secret },
+        author: { deviceId: author.device, signingSeed: author.sign.seed },
+        update: { field, value, hlc: { wall, n: 0, dev: author.device } } as MetaUpdate,
+      }) as unknown as Wire;
+      metas.push(envelope);
+      broadcast(envelope);
+    },
+    broadcast,
+    /** Adds a device and grants it nothing. The entry is returned, not delivered. */
+    addDevice(device: DeviceIdentity) {
+      const entry = addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now());
+      list.append(entry);
+      return entry as unknown as Wire;
+    },
+    grantLate: () => broadcast(grantFor(k2, phone)),
+    onCommand(handler: typeof onCommand) {
+      onCommand = handler;
+    },
+    reply(envelope: Wire, extra: Wire = {}) {
+      const result = buildCommand({
+        list,
+        from: machine,
+        to: String(envelope.from),
+        id: `res_${String(envelope.id)}`,
+        body: { op: "command_result", replyTo: envelope.id, outcome: "accepted", disposition: "applied", at: Date.now(), ...extra },
+      }) as unknown as Wire;
+      mailbox.set(String(result.id), result);
+      for (const socket of sockets) if (socket.device.device === envelope.from) socket.push(result);
+    },
+    openBody: (envelope: Wire) => openCommand(envelope, { list, me: machine }).body as Wire,
+    drop() {
+      for (const socket of [...sockets]) socket.drop();
+    },
+    async connect(device: DeviceIdentity, localStore = new MemoryLocalStore(), options: { commandAckTimeoutMs?: number } = {}) {
+      const keyStore = new MemoryDeviceKeyStore();
+      await saveDeviceKeys(keyStore, device);
+      const session = new WebLiveSession({
+        relayUrl: "ws://127.0.0.1:49997/ws",
+        accountId: keys.account,
+        keyStore,
+        localStore,
+        allowInsecureLoopback: true,
+        openSocket: () => new RelaySocket(device) as unknown as WebSocket,
+        ...options,
+      });
+      sessions.push(session);
+      await session.start();
+      return session;
+    },
+    items: (session: WebLiveSession) => (session.thread(thr.thread)?.items ?? []).map(item => item.id),
+    md(session: WebLiveSession, id: string) {
+      const item = session.thread(thr.thread)?.items.find(entry => entry.id === id);
+      return item && "md" in item ? item.md : undefined;
+    },
+  };
+  return h;
+}
+
+async function until(predicate: () => boolean, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) await Bun.sleep(5);
+  expect(predicate()).toBe(true);
+}
+
+const settle = () => Bun.sleep(40);
+
+describe("record log across devices", () => {
+  test("a device that was offline during a key rotation still gets every message", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "before"));
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).includes("a1"));
+
+    h.drop();
+    h.rotate();
+    h.append(h.text("a2", "written while the phone was offline"));
+    await until(() => session.connection() === "connected");
+    await until(() => h.items(session).includes("a2"));
+    h.publish(h.text("a3", "live"));
+    await until(() => h.items(session).includes("a3"));
+    expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
+  });
+
+  test("records that arrive before their new key are fetched once the grant lands", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    h.broadcast(h.rotate());
+    h.publish(h.text("a1", "one"));
+    h.publish(h.text("a2", "two"));
+    await settle();
+    h.grantLate();
+    await until(() => h.items(session).includes("a2"));
+    expect(h.items(session)).toEqual(["a1", "a2"]);
+  });
+
+  test("a missing delivery is refetched instead of leaving a hole", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => h.items(session).includes("a1"));
+    h.append(h.text("a2", "lost on the way"));
+    h.publish(h.text("a3", "three"));
+    await until(() => h.items(session).includes("a3"));
+    expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
+    expect((await store.threadState(h.thread)).cursor).toMatchObject({ epoch: 0, seq: 4 });
+  });
+
+  test("a replayed older version never overwrites a newer one", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const old = h.append(h.text("a1", "draft", "running"));
+    h.append(h.text("a1", "final"));
+    const session = await h.connect(h.phone);
+    await until(() => h.md(session, "a1") === "final");
+    h.broadcast(old);
+    await settle();
+    expect(h.md(session, "a1")).toBe("final");
+  });
+
+  test("two tabs sharing one local store both show messages sent while one was disconnected", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const store = new MemoryLocalStore();
+    const first = await h.connect(h.phone, store);
+    await until(() => first.thread(h.thread) !== undefined);
+    h.drop();
+    h.append(h.text("a1", "missed by the first tab"));
+    const second = await h.connect(h.phone, store);
+    await until(() => h.items(second).includes("a1"));
+    await until(() => first.connection() === "connected");
+    await until(() => h.items(first).includes("a1"));
+  });
+
+  test("a cache written by an older version, with a hole in it, repairs itself in order", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    h.append(h.text("a2", "skipped by the old version"));
+    const last = h.append(h.text("a3", "three"));
+    const store = new MemoryLocalStore();
+    const seed = await h.connect(h.phone, store);
+    await until(() => h.items(seed).includes("a3"));
+    const { cursor, records, header } = await store.threadState(h.thread);
+    seed.close();
+
+    const { contiguous: _, ...legacyCursor } = cursor!;
+    const old = new MemoryLocalStore();
+    await old.applyProjection({ threads: [header!], records: records.filter(row => row.itemId !== "a2"), cursors: [legacyCursor] });
+    const session = await h.connect(h.phone, old);
+    expect(h.items(session)).toEqual(["a1", "a3"]);
+    await until(() => h.items(session).includes("a2"));
+    expect(h.items(session)).toEqual(["a1", "a2", "a3"]);
+    await until(() => session.connection() === "connected");
+    await settle();
+    expect((await old.threadState(h.thread)).cursor).toMatchObject({ seq: last.seq, contiguous: true });
+  });
+
+  test("a cached head that is not in the relay's log is replaced by a full read", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    const store = new MemoryLocalStore();
+    const first = await h.connect(h.phone, store);
+    await until(() => h.items(first).includes("a1"));
+    const { cursor } = await store.threadState(h.thread);
+    first.close();
+    await store.applyProjection({ cursors: [{ ...cursor!, headHash: b64u(new Uint8Array(32).fill(9)) }] });
+    h.append(h.text("a2", "two"));
+    const second = await h.connect(h.phone, store);
+    await until(() => h.items(second).includes("a2"));
+    expect(h.items(second)).toEqual(["a1", "a2"]);
+  });
+
+  test("messages still show when local storage is full, and are fetched again after a restart", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => h.items(session).includes("a1"));
+    await settle();
+    const write = store.applyProjection.bind(store);
+    store.applyProjection = async () => { throw new Error("QuotaExceededError"); };
+    h.publish(h.text("a2", "two"));
+    await until(() => h.items(session).includes("a2"));
+    store.applyProjection = write;
+    h.publish(h.text("a3", "three"));
+    await until(() => h.items(session).includes("a3"));
+    session.close();
+    const restarted = await h.connect(h.phone, store);
+    await until(() => h.items(restarted).includes("a3"));
+    expect(h.items(restarted)).toEqual(["a1", "a2", "a3"]);
+  });
+});
+
+describe("what a device shows after a restart", () => {
+  test("title, mode, model, parent and time come back from the cache without a relay", async () => {
+    const h = await createAccountHarness();
+    const ts = Date.now() - 86_400_000;
+    h.header({ parentThread: "thr_parent" }, ts);
+    const store = new MemoryLocalStore();
+    const live = await h.connect(h.phone, store);
+    await until(() => live.thread(h.thread)?.summary.location.model === "gpt-5");
+    await settle();
+    const before = live.thread(h.thread)!.summary;
+    live.close();
+
+    const cached = await h.connect(h.phone, store);
+    const after = cached.thread(h.thread)!.summary;
+    expect(after.location).toEqual(before.location);
+    expect(after.parentThreadId).toBe("thr_parent");
+    expect(after.updatedAt).toBe(ts);
+  });
+
+  test("a queued message sits where it was sent, in the same order on every device", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const store = new MemoryLocalStore();
+    const live = await h.connect(h.phone, store);
+    const user = (status: RecordBody["status"], text = "next") => ({
+      item: "msg_q",
+      kind: "user_message" as const,
+      status,
+      data: { text, origin: "user", delivery: "queue", ...(status === "completed" ? {} : { queue: { position: 1 } }) },
+    });
+    h.publish(user("pending"));
+    await until(() => live.thread(h.thread)?.queued.length === 1);
+    expect(h.items(live)).toEqual([]);
+    h.publish(user("pending", "edited elsewhere"));
+    await until(() => live.thread(h.thread)?.queued[0]?.text === "edited elsewhere");
+    h.publish(h.text("a1", "previous answer"));
+    h.publish(user("completed", "edited elsewhere"));
+    h.publish(h.text("a2", "next answer"));
+    await until(() => h.items(live).includes("a2"));
+    expect(live.thread(h.thread)?.queued).toEqual([]);
+    expect(h.items(live)).toEqual(["a1", "msg_q", "a2"]);
+
+    const other = await h.connect(h.laptop);
+    await until(() => h.items(other).includes("a2"));
+    expect(h.items(other)).toEqual(["a1", "msg_q", "a2"]);
+    live.close();
+    const cached = await h.connect(h.phone, store);
+    expect(h.items(cached)).toEqual(["a1", "msg_q", "a2"]);
+  });
+
+  test("a queued message removed on one device disappears from the others", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const data = { text: "never mind", origin: "user", queue: { position: 1 } };
+    h.append({ item: "msg_q", kind: "user_message", status: "pending", data });
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => session.thread(h.thread)?.queued.length === 1);
+    h.publish({ item: "msg_q", kind: "user_message", status: "cancelled", data });
+    await until(() => session.thread(h.thread)?.queued.length === 0);
+    expect(h.items(session)).toEqual([]);
+    session.close();
+    const cached = await h.connect(h.phone, store);
+    expect(cached.thread(h.thread)?.queued).toEqual([]);
+    expect(h.items(cached)).toEqual([]);
+  });
+});
+
+describe("streaming text on a second device", () => {
+  test("a device that joins mid-reply never shows text with a missing start", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "", "running"));
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).includes("a1"));
+    h.delta("a1", 5, "world");
+    await settle();
+    expect(h.md(session, "a1")).toBe("");
+    h.frame({ kind: "delta_snapshot", item: "a1", part: "text", through: 5, text: "hello world" });
+    h.delta("a1", 6, "!");
+    await until(() => h.md(session, "a1") === "hello world!");
+    // A snapshot behind the current text changes nothing.
+    h.frame({ kind: "delta_snapshot", item: "a1", part: "text", through: 3, text: "hello" });
+    await settle();
+    expect(h.md(session, "a1")).toBe("hello world!");
+    h.publish(h.text("a1", "hello world! Done."));
+    await until(() => h.md(session, "a1") === "hello world! Done.");
+  });
+
+  test("two tabs of one device both show the whole reply", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "", "running"));
+    const store = new MemoryLocalStore();
+    const first = await h.connect(h.phone, store);
+    const second = await h.connect(h.phone, store);
+    await until(() => h.items(first).includes("a1") && h.items(second).includes("a1"));
+    for (const [idx, text] of ["one ", "two ", "three"].entries()) h.delta("a1", idx, text);
+    await until(() => h.md(first, "a1") === "one two three");
+    await until(() => h.md(second, "a1") === "one two three");
+  });
+
+  test("a reconnect mid-reply keeps the text already shown", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "", "running"));
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).includes("a1"));
+    h.delta("a1", 0, "hello ");
+    await until(() => h.md(session, "a1") === "hello ");
+    h.drop();
+    await until(() => session.connection() === "connected");
+    await settle();
+    h.delta("a1", 4, "tail");
+    await settle();
+    expect(h.md(session, "a1")).toBe("hello ");
+  });
+});
+
+describe("metadata set on another device", () => {
+  test("a rename shows here, survives a new thread header and a restart", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const store = new MemoryLocalStore();
+    const session = await h.connect(h.phone, store);
+    await until(() => session.thread(h.thread) !== undefined);
+    h.meta("title", "在笔记本上改的名字");
+    await until(() => session.thread(h.thread)?.summary.title === "在笔记本上改的名字");
+    h.broadcast(h.header({ model: "gpt-6" }));
+    await until(() => session.thread(h.thread)?.summary.location.model === "gpt-6");
+    expect(session.thread(h.thread)?.summary.title).toBe("在笔记本上改的名字");
+    session.close();
+    const cached = await h.connect(h.phone, store);
+    expect(cached.thread(h.thread)?.summary.title).toBe("在笔记本上改的名字");
+    h.meta("title", null);
+    await until(() => cached.thread(h.thread)?.summary.title === "记录标题");
+  });
+
+  test("a change sealed under a key this device receives later is applied once the key arrives", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    h.broadcast(h.rotate());
+    h.meta("pinned", true);
+    await settle();
+    expect(session.thread(h.thread)?.summary.pinned).toBeFalsy();
+    h.grantLate();
+    await until(() => session.thread(h.thread)?.summary.pinned === true);
+  });
+});
+
+describe("changes to the device list", () => {
+  test("a rename by a device this one has not heard of yet is applied once its entry arrives", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    const tablet = createDevice("client");
+    const entry = h.addDevice(tablet);
+    h.meta("title", "平板改的名字", tablet);
+    await settle();
+    expect(session.thread(h.thread)?.summary.title).toBe("记录标题");
+    h.broadcast(entry);
+    await until(() => session.thread(h.thread)?.summary.title === "平板改的名字");
+  });
+
+  test("a key granted before the matching device entry arrives is kept", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    h.addDevice(createDevice("client"));
+    h.broadcast(h.rotate());
+    h.publish(h.text("a1", "after the rotation"));
+    h.grantLate();
+    await until(() => h.items(session).includes("a1"));
+  });
+});
+
+describe("sending while the connection drops", () => {
+  test("a send survives a reconnect under the same id, so it neither fails nor runs twice", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    const seen: Wire[] = [];
+    h.onCommand((envelope, socket) => {
+      seen.push(envelope);
+      if (seen.length === 1) socket.drop();
+      else h.reply(envelope, { disposition: "dispatched" });
+    });
+    await session.sendMessage(h.thread, "ship it");
+    expect(seen.length).toBe(2);
+    expect(seen[1]).toEqual(seen[0]!);
+  });
+
+  test("an unanswered send says the result is unknown instead of failed", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone, new MemoryLocalStore(), { commandAckTimeoutMs: 50 });
+    await until(() => session.thread(h.thread) !== undefined);
+    const error = await session.sendMessage(h.thread, "hi").catch(err => err as Error & { code?: string });
+    expect(error).toMatchObject({ code: "delivery_unknown" });
+  });
+
+  test("steering and sending a queued message now name the active run", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append({ item: "run_1", kind: "run", status: "running", run: "run_1" });
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread)?.summary.running === true);
+    const bodies: Wire[] = [];
+    h.onCommand(envelope => {
+      bodies.push(h.openBody(envelope));
+      h.reply(envelope);
+    });
+    await session.steer(h.thread, "also this");
+    await session.promoteQueued(h.thread, "msg_q");
+    expect(bodies[0]).toMatchObject({ op: "send", delivery: "steer", expectedRun: "run_1" });
+    expect(bodies[1]).toMatchObject({ op: "queue_edit", queuedItem: "msg_q", promote: true, expectedRun: "run_1" });
+  });
+});
