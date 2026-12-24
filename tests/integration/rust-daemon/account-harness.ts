@@ -8,6 +8,7 @@ import {
   exportDevice, genesisEntry, joinRequest, keyActiveEntry, revokeEntry, threadIdOf,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
+import { accountStorage } from "./account-storage.ts";
 import { type Fixture, fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
 
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
@@ -71,6 +72,7 @@ export class Daemon {
   readonly home: string;
   readonly dir: string;
   projectId = "";
+  storage: Awaited<ReturnType<typeof accountStorage>> | undefined;
 
   /** `received`: what the relay got from every device. */
   private constructor(readonly fx: Fixture, readonly received: string[]) {
@@ -91,10 +93,15 @@ export class Daemon {
     writeFileSync(join(this.home, "identity"), JSON.stringify(exportDevice(fx.machine)), { mode: 0o600 });
   }
 
-  static async create({ paired = true, push }: { paired?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"] } = {}): Promise<Daemon> {
+  static async create({ paired = true, push, storage: withStorage = false }: {
+    paired?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
+  } = {}): Promise<Daemon> {
     const received: string[] = [];
+    const storage = withStorage ? await accountStorage() : undefined;
     const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(push && { push }),
+      ...(storage && { port: storage.port, blobs: storage.blobs, metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
+    if (storage) daemon.storage = storage;
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({
@@ -230,6 +237,7 @@ export class Daemon {
     await this.stop("SIGKILL");
     if (process.env.KEEP_LOGS && existsSync(this.logFile)) writeFileSync(process.env.KEEP_LOGS, this.log());
     await this.fx.cleanup();
+    await this.storage?.stop();
   }
 }
 export { until };

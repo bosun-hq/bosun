@@ -625,6 +625,7 @@ pub async fn start_daemon(
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
         blob_renewal: Arc::default(),
+        snapshots: Arc::default(),
         push: push::Push::default(),
         local_broker: Mutex::new(None),
         account_joining: Mutex::new(None),
@@ -1142,6 +1143,7 @@ fn spawn_remote_relay_bridge(
     });
 
     let bridge = Arc::clone(&shared.direct_bridge);
+    let snapshots = Arc::clone(&shared.snapshots);
     let mut read_shutdown = shutdown_rx;
     Some(tokio::spawn(async move {
         loop {
@@ -1159,6 +1161,7 @@ fn spawn_remote_relay_bridge(
                         continue;
                     };
                     bridge.observe_presence(DirectRouteTarget::Remote, &val);
+                    snapshots.metadata.observe(&val, &line);
                     let _ = remote_in_tx.send(val);
                 }
             }
@@ -1473,6 +1476,7 @@ pub(crate) struct EngineShared {
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
     pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
+    pub(crate) snapshots: Arc<crate::snapshots::Snapshots>,
     pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     /// What `bosund join` needs to add this machine to an account.
@@ -8123,6 +8127,7 @@ async fn run_in_process_engine(
     thread_limit::spawn(&shared);
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
+    crate::snapshots::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

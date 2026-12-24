@@ -3,7 +3,7 @@
 
 use rusqlite::{params, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::files::StoredRefEntry;
 use crate::store::{EventStore, StoreError, StoredRecord};
@@ -14,6 +14,11 @@ pub(crate) const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS account_copies (
   copy_id  TEXT PRIMARY KEY,
   original TEXT NOT NULL
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS copy_snapshots (
+  copy_id TEXT NOT NULL,
+  epoch   INTEGER NOT NULL,
+  PRIMARY KEY (copy_id, epoch)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS unsent_blobs (
   thread_id TEXT NOT NULL,
@@ -121,6 +126,29 @@ impl EventStore {
         )?)
     }
 
+    /// Epochs of a copy that a snapshot opened. They keep the key of the epoch before.
+    pub(crate) fn copy_snapshots(&self, copy: &str) -> Result<BTreeSet<u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT epoch FROM copy_snapshots WHERE copy_id = ?1")?;
+        let rows = stmt.query_map(params![copy], |r| Ok(r.get::<_, i64>(0)? as u64))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn put_copy_snapshot(&self, copy: &str, epoch: u64) -> Result<(), StoreError> {
+        self.change("INSERT OR IGNORE INTO copy_snapshots VALUES (?1, ?2)", params![copy, epoch as i64])
+    }
+
+    pub(crate) fn remove_copy_snapshot(&self, copy: &str, epoch: u64) -> Result<(), StoreError> {
+        self.change("DELETE FROM copy_snapshots WHERE copy_id = ?1 AND epoch = ?2", params![copy, epoch as i64])
+    }
+
+    /// When the first record of an epoch was written.
+    pub(crate) fn opened_at(&self, thread: &str, epoch: u64) -> Result<Option<i64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let sql = "SELECT appended_at FROM records WHERE thread_id = ?1 AND epoch = ?2 AND seq = 1";
+        Ok(conn.query_row(sql, params![thread, epoch as i64], |r| r.get(0)).optional()?)
+    }
+
     pub(crate) fn put_unsent_blobs(&self, thread: &str, blobs: &[String]) -> Result<(), StoreError> {
         for blob in blobs {
             self.change("INSERT OR IGNORE INTO unsent_blobs VALUES (?1, ?2)", params![thread, blob])?;
@@ -190,7 +218,7 @@ impl EventStore {
         )?)
     }
 
-    /// The files of a thread's artifacts that the account server keeps.
+    /// The files of a thread's artifacts and of its last snapshot that the account server keeps.
     pub(crate) fn artifact_blobs(&self, thread: &str) -> Result<Vec<String>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -200,7 +228,16 @@ impl EventStore {
         )?;
         let rows = stmt.query_map(params![thread], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let latest: HashMap<String, Option<String>> = rows.collect::<rusqlite::Result<_>>()?;
-        Ok(latest.into_values().flatten().collect())
+        let mut parts = conn.prepare(
+            "SELECT json_extract(part.value, '$.blob') FROM
+               (SELECT payload_json FROM records WHERE thread_id = ?1 AND epoch > 0 AND seq = 1
+                AND json_extract(payload_json, '$.data.state.carry') IS NULL ORDER BY epoch DESC LIMIT 1) AS opener,
+               json_each(json_array(json_extract(payload_json, '$.data.state.parts'),
+                 json_extract(payload_json, '$.data.meta.parts'))) AS list, json_each(list.value) AS part
+             WHERE json_extract(part.value, '$.storageId') IS NULL",
+        )?;
+        let parts = parts.query_map(params![thread], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(latest.into_values().flatten().chain(parts).collect())
     }
 
     pub(crate) fn latest_run(&self, thread: &str) -> Result<Option<String>, StoreError> {
@@ -382,6 +419,7 @@ impl EventStore {
             "DELETE FROM uplink_grants WHERE scope = ?1",
             "DELETE FROM granted_keys WHERE scope = ?1",
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
+            "DELETE FROM copy_snapshots WHERE copy_id = ?1",
             // With the passages that its parent shared with it.
             "DELETE FROM thread_refs WHERE thread_id = ?1 OR substr(ref_id, 1, length(?1) + 1) = ?1 || '/'",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",

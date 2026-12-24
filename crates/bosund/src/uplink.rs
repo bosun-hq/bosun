@@ -103,6 +103,7 @@ impl EngineShared {
         }
         self.push_connect();
         self.blobs_connected();
+        self.snapshots_connected();
     }
 
     pub(crate) fn uplink_is_stopped(&self, thread: &str) -> bool {

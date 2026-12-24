@@ -3,10 +3,17 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { signActivityKey, type PushDelivery } from "@bosun/identity";
-import { b64u, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
+import { openBlob, type BlobReference } from "@bosun/crypto";
+import { buildThreadMeta, openThreadRecord, signActivityKey, stageThreadMetaProofs, type PushDelivery } from "@bosun/identity";
+import {
+  b64u, EMPTY_META_CURSOR, matchesForkNotice, parseForkedFrom, sealMetaCheckpointPart, signMetaCheckpoint, SnapshotProjection, stageSnapshot,
+  type RecordBody,
+} from "@bosun/protocol";
+import { BlobTransfer } from "@bosun/crypto/blob-transfer";
+import { relayUrl } from "../../apps/bosund/src/testing/e2e.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
+import { liveClient } from "./rust-daemon/live-client.ts";
 
 let daemon: Daemon;
 afterEach(async () => { await daemon?.cleanup(); });
@@ -280,6 +287,126 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  for (const kind of ["thread of the account", "copy of a local thread"] as const) {
+    test(`a new device starts at the snapshot of a ${kind}`, async () => {
+      const copied = kind === "copy of a local thread";
+      daemon = await Daemon.create({ paired: !copied, storage: true });
+      const { client, account } = daemon.fx;
+      daemon.start();
+      let thread: string;
+      if (copied) {
+        const local = await daemon.openLocal();
+        const original = await daemon.createThread(local, { workspace: "shared" });
+        await daemon.pair();
+        thread = await accountCopy(client, original);
+      } else thread = await daemon.createThread(client, { workspace: "shared" });
+      const say = async (text: string, expected = `ok: ${text}`) => {
+        const { run } = await daemon.send(client, thread, text);
+        await client.waitFor(thread, body => body.kind === "assistant_message" && String(body.data.text).startsWith(expected), text, 15_000);
+        await client.waitFor(thread, body => body.kind === "run" && body.item === run && body.status === "completed", "end", 5000);
+      };
+      await say("first question");
+      // Replies that do not fit into one record together go to the account's storage.
+      if (!copied) for (let n = 0; n < 2; n++) await say("LARGE 700000", "xxx");
+      const title = buildThreadMeta({ field: "title", value: "Named by a person", hlc: { wall: Date.now(), n: 0, dev: client.keys.device } },
+        { list: client.list, keyring: client.keyrings.get(thread)!, author: client.keys, headEpoch: 0 });
+      client.ws!.send(JSON.stringify(title));
+      await until(() => daemon.fx.relay.store.metadata.head(account, thread).seq === 1, 5000, "the title");
+
+      // A day later.
+      const epoch = () => Number(daemon.fx.relay.store.head(thread, account)!.epoch);
+      const nextSnapshot = async () => {
+        await until(() => events(daemon, db => db.query("SELECT 1 FROM uplink_outbox WHERE thread_id = ?").get(thread)) === null, 5000, "confirmed records");
+        await daemon.stop();
+        events(daemon, db => db.run("UPDATE records SET appended_at = appended_at - 90000000 WHERE thread_id = ?", [thread]));
+        const before = epoch();
+        daemon.start();
+        await until(() => epoch() === before + 1, 20_000, "snapshot");
+      };
+      await nextSnapshot();
+      const opener = await client.waitFor(thread, body => body.kind === "snapshot", "snapshot", 5000);
+      const state = opener.data.state as { inline?: unknown[]; parts?: BlobReference[] };
+      expect(Array.isArray(copied ? state.inline : state.parts)).toBe(true);
+
+      // The same records give the same items here.
+      const context = { list: client.list, keyring: client.keyrings.get(thread)! };
+      const envelopes = daemon.fx.relay.store.db.query<{ envelope: string }, [string]>(
+        "SELECT envelope FROM records WHERE thread = ? ORDER BY epoch, seq").all(thread).map(row => openThreadRecord(JSON.parse(row.envelope), context));
+      const written = envelopes.pop()!;
+      const projection = new SnapshotProjection(thread);
+      for (const record of envelopes) await projection.apply(record);
+      if (!written.supported) throw new Error("unreadable snapshot");
+      const staged = await stageSnapshot(written, {
+        async download(part) {
+          const [, bytes] = [...daemon.storage!.objects].find(([key]) => key.includes(part.blob))!;
+          return openBlob(part, bytes);
+        },
+      }, raws => stageThreadMetaProofs(raws, context, 1));
+      expect(staged).toEqual({ items: projection.items(), proofs: [title] });
+
+      // A second one after more work, with what was said since and the title.
+      await say("second question");
+      await nextSnapshot();
+      await say("third question");
+      const added = await daemon.addClient();
+      await until(() => added.keyrings.has(thread), 5000, "key for the new device");
+      const fresh = await liveClient(added.keys, account, relayUrl(daemon.fx.relay.port!));
+      try {
+        await until(() => fresh.items(thread).some(reply("ok: third question")), 15_000, "the whole thread");
+        const records = fresh.records(thread);
+        expect(records[0]).toMatchObject({ epoch: 2, seq: 1 });
+        expect(records.length).toBeLessThan(client.bodies(thread).length / 2);
+        const content = (bodies: RecordBody[]) => bodies.filter(body => body.kind !== "snapshot");
+        await until(() => fresh.items(thread).length >= content(client.items(thread)).length, 5000, "all items");
+        const sorted = (bodies: RecordBody[]) => content(bodies).sort((a, b) => a.item < b.item ? -1 : 1);
+        expect(sorted(fresh.items(thread))).toEqual(sorted(client.items(thread)));
+        const deadline = Date.now() + 5000;
+        const named = async () => (await fresh.live.threadMeta(thread)).fields.title?.value;
+        while (await named() !== "Named by a person" && Date.now() < deadline) await Bun.sleep(20);
+        expect(await named()).toBe("Named by a person");
+        expect(fresh.issues).toEqual([]);
+      } finally { fresh.stop(); }
+      expect(client.alerts).toEqual([]);
+    }, 90_000);
+  }
+
+  test("a snapshot has the metadata that clients replaced by a checkpoint", async () => {
+    daemon = await Daemon.create({ storage: true });
+    const { client, account, relay } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const context = { list: client.list, keyring: client.keyrings.get(thread)!, author: client.keys, headEpoch: 0 };
+    const hlc = { wall: Date.now(), n: 0, dev: client.keys.device };
+    const [title, pinned] = [buildThreadMeta({ field: "title", value: "Kept", hlc }, context), buildThreadMeta({ field: "pinned", value: true, hlc }, context)];
+    const send = (message: object) => { client.ws!.send(JSON.stringify(message)); return true; };
+    const base = () => relay.store.metadata.head(account, thread);
+    send(title);
+    await until(() => base().seq === 1, 5000, "the title");
+    const key = context.keyring.current!;
+    const { part, ciphertext } = sealMetaCheckpointPart([title], key.secret);
+    const transfer = new BlobTransfer(relayUrl(relay.port!), message => send({ ...message, thread }), fetch, { allowInsecureLoopback: true });
+    client.ws!.addEventListener("message", event => transfer.receive(JSON.parse(String(event.data))));
+    await transfer.uploadCiphertext(part.blob, ciphertext);
+    send(signMetaCheckpoint({ v: 0, t: "meta_checkpoint", account, thread, from: EMPTY_META_CURSOR, base: base(),
+      author: client.keys.device, ckpt: client.list.checkpoint(), key: key.key, parts: [part] }, client.keys.sign.seed));
+    await until(() => client.inbox.some(message => message.t === "meta_checkpoint_stored"), 5000, "the checkpoint");
+    const [id, at] = [b64u(crypto.getRandomValues(new Uint8Array(16))), base()];
+    const answer = (t: string) => until(() => client.inbox.some(message => message.t === t && message.id === id), 5000, t);
+    send({ v: 0, t: "sub", thread, epoch: 0, after: client.cursors.get(thread)!.lastAppliedSeq, metaResume: { id, after: at, compact: true, reject: true } });
+    await answer("meta_page_end");
+    send({ v: 0, t: "meta_page_ack", thread, id, next: at });
+    await answer("meta_live");
+    send({ v: 0, t: "meta_publish", thread, id, since: at, envelope: JSON.stringify(pinned) });
+    await until(() => base().seq === 2, 5000, "the later change");
+
+    await daemon.stop();
+    events(daemon, db => db.run("UPDATE records SET appended_at = 0 WHERE thread_id = ?", [thread]));
+    daemon.start();
+    const opener = await client.waitFor(thread, body => body.kind === "snapshot", "snapshot", 20_000);
+    expect(opener.data.meta).toEqual({ inline: [title, pinned] });
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
@@ -400,6 +527,12 @@ function unacknowledged(d: Daemon): number {
 /** What the relay does when the acknowledgement of a command never reached it. */
 function deliverAgain(d: Daemon, id: string, envelope: string): void {
   relayDb(d, db => db.run("UPDATE mailbox SET acked_at = NULL, delivered_at = NULL, envelope = ? WHERE id = ?", [envelope, id]));
+}
+
+function events<T>(d: Daemon, use: (db: Database) => T): T {
+  using db = new Database(join(d.home, "eventlog.sqlite"));
+  db.run("PRAGMA busy_timeout = 2000");
+  return use(db);
 }
 
 function relayDb<T>(d: Daemon, use: (db: Database) => T): T {
