@@ -583,7 +583,19 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
             .await
             .is_ok()
             {
-                if let Ok(rl) = read_rpc_response(&mut lines, rl_id).await {
+                // The answer names the workspace at most, never the user, who can have changed since.
+                let same_user = |after: &Value| {
+                    after["userId"] == acc_res["userId"] && after["workspaceRouting"] == acc_res["workspaceRouting"]
+                };
+                let limits = read_rpc_response(&mut lines, rl_id).await;
+                let ask = json!({ "id": rl_id + 1, "method": "account/read", "params": { "refreshToken": false } });
+                let after = match write_json_line(&mut stdin, &ask).await {
+                    Ok(()) => read_rpc_response(&mut lines, rl_id + 1).await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+                if !same_user(&after) {
+                    probe.account_id = None;
+                } else if let Ok(rl) = limits {
                     let now_ms = Utc::now().timestamp_millis();
                     probe.limits = parse_bound_codex_rate_limits(
                         &rl,
@@ -1406,6 +1418,31 @@ done
 "#)).unwrap();
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert_eq!(probe_codex_live(&binary, 10).await.login, login, "{config}");
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_that_cross_a_change_of_account_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (second_user, kept) in [("user_a", 1), ("user_b", 0)] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+user=user_a
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":{{"type":"chatgpt"}},"userId":"%s","workspaceRouting":{{"chatgptAccountId":"ws"}}}}}}\n' "$id" "$user" ;;
+    *'"method":"account/rateLimits/read"'*) user={second_user}; printf '{{"id":%s,"result":{{"rateLimits":{{"primary":{{"usedPercent":5,"windowDurationMins":300,"resetsAt":4000000000}}}}}}}}\n' "$id" ;;
+    *'"id":'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probe = probe_codex_live_with_usage(&binary, 10, true).await;
+            assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
         }
     }
 }
