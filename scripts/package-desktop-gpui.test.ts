@@ -14,7 +14,7 @@ import {
   packageDesktopGpui,
   parseArgs,
   resolveMacosIconPng,
-  verifyStandaloneTsCliBinary,
+  verifyDaemonBinary,
   writeBundledHelperManifest,
 } from "./package-desktop-gpui.ts";
 
@@ -101,44 +101,44 @@ describe("package-desktop-gpui.ts", () => {
     expect(localOpts.embedBosunCli).toBe(false);
   });
 
-  test("refuses Rust-only, unverified, or stale-sha256 binaries and refreshes helper manifest after signing", async () => {
+  test("refuses TypeScript, unverified, or stale-sha256 binaries and refreshes helper manifest after signing", async () => {
     const dir = makeTempDir("bosun-pkg-cli-");
-    const rustBin = join(dir, "bosund-rust");
-    writeFileSync(rustBin, "#!/bin/sh\necho rust\n", { mode: 0o755 });
-    writeFileSync(`${rustBin}.build.json`, JSON.stringify({ runtime: "rust", target: "darwin-arm64" }));
-    expect(() => verifyStandaloneTsCliBinary(rustBin)).toThrow(/bun-standalone-ts/);
+    const tsBin = join(dir, "bosun-ts");
+    writeFileSync(tsBin, "#!/bin/sh\necho ts\n", { mode: 0o755 });
+    writeFileSync(`${tsBin}.build.json`, JSON.stringify({ runtime: "bun-standalone-ts", target: "darwin-arm64" }));
+    expect(() => verifyDaemonBinary(tsBin)).toThrow(/Rust daemon/);
 
     const missingManifestBin = join(dir, "bosun-no-manifest");
     writeFileSync(missingManifestBin, "#!/bin/sh\necho x\n", { mode: 0o755 });
-    expect(() => verifyStandaloneTsCliBinary(missingManifestBin)).toThrow(/\.build\.json/);
+    expect(() => verifyDaemonBinary(missingManifestBin)).toThrow(/\.build\.json/);
 
-    const validTsBin = join(dir, "bosun-darwin-arm64");
-    writeFileSync(validTsBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
+    const validBin = join(dir, "bosun-darwin-arm64");
+    writeFileSync(validBin, "#!/bin/sh\necho ok\n", { mode: 0o755 });
     writeFileSync(
-      `${validTsBin}.build.json`,
+      `${validBin}.build.json`,
       JSON.stringify({
-        runtime: "bun-standalone-ts",
+        runtime: "rust",
         target: "darwin-arm64",
         version: "0.1.4",
         sha256: "0".repeat(64),
       }),
     );
-    expect(() => verifyStandaloneTsCliBinary(validTsBin)).toThrow(/sha256 mismatch/);
+    expect(() => verifyDaemonBinary(validBin)).toThrow(/sha256 mismatch/);
 
     // Simulate helper signing mutating binary bytes, then refreshing bosun.build.json.
-    const refreshed = await writeBundledHelperManifest(validTsBin, {
-      runtime: "bun-standalone-ts",
+    const refreshed = await writeBundledHelperManifest(validBin, {
+      runtime: "rust",
       target: "darwin-arm64",
       version: "0.1.4",
     });
     expect(refreshed.sha256).toMatch(/^[a-f0-9]{64}$/);
-    const onDisk = JSON.parse(readFileSync(`${validTsBin}.build.json`, "utf8")) as {
+    const onDisk = JSON.parse(readFileSync(`${validBin}.build.json`, "utf8")) as {
       runtime: string;
       sha256: string;
     };
-    expect(onDisk.runtime).toBe("bun-standalone-ts");
+    expect(onDisk.runtime).toBe("rust");
     expect(onDisk.sha256).toBe(refreshed.sha256);
-    expect(() => verifyStandaloneTsCliBinary(validTsBin)).not.toThrow();
+    expect(() => verifyDaemonBinary(validBin)).not.toThrow();
   });
 
   test("helper codesign plan preserves allow-jit entitlement, runtime hardening, and strict verification", () => {
@@ -208,6 +208,7 @@ describe("package-desktop-gpui.ts", () => {
     expect(logs.some(line => line.includes("Contents/Resources/bosun.build.json"))).toBe(true);
     expect(logs.some(line => line.includes("Contents/Helpers/bosun.build.json"))).toBe(false);
     expect(logs.some(line => line.includes("Contents/Helpers/bosund"))).toBe(false);
+    expect(logs.some(line => line.includes("build-bosund.ts darwin-arm64"))).toBe(true);
 
     if (process.platform === "darwin" && iconPng) {
       const workDir = makeTempDir("bosun-icns-out-");
@@ -304,10 +305,10 @@ describe("package-desktop-gpui.ts", () => {
     const hostTarget = `darwin-${process.arch}`;
     const refreshed = await writeBundledHelperManifest(
       destHelper,
-      { runtime: "bun-standalone-ts", target: hostTarget, version: opts.version },
+      { runtime: "rust", target: hostTarget, version: opts.version },
       helperManifest,
     );
-    expect(() => verifyStandaloneTsCliBinary(destHelper, helperManifest)).not.toThrow();
+    expect(() => verifyDaemonBinary(destHelper, helperManifest)).not.toThrow();
     expect(refreshed.sha256).toMatch(/^[a-f0-9]{64}$/);
 
     // Helpers directory MUST contain ONLY the signed Mach-O helper binary `bosun`!

@@ -15,6 +15,7 @@ pub mod engine;
 mod engine_dispatch;
 pub mod files;
 pub mod identity_ext;
+mod local_pairing;
 pub mod local_relay;
 pub mod orchestration;
 pub mod plan_lifecycle;

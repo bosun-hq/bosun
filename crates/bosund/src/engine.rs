@@ -54,6 +54,7 @@ use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
     parse_command_envelope, verify_account_setting_envelope, DeviceInfo, DeviceList,
 };
+use crate::local_pairing::{ensure_local_identity, LocalPairing};
 use crate::local_relay::{
     DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
@@ -765,9 +766,11 @@ pub async fn start_daemon(
         broker_opts.on_identity_committed = Some(Arc::new(move |_account, _local_mode| {
             notify_cb.notify_one();
         }));
-        broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::new(upgrade_ctx)));
+        let upgrade_ctx = Arc::new(upgrade_ctx);
+        broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
         let broker = LocalRelayBroker::new(broker_opts)?;
+        ensure_local_identity(&broker, &identity)?;
         *shared.local_broker.lock().unwrap() = Some(Arc::clone(&broker));
         let backend = Arc::new(DaemonBlobBackend::new(
             Arc::clone(&shared.user_s3),
@@ -782,6 +785,17 @@ pub async fn start_daemon(
                 .local_socket_dir_override
                 .clone()
                 .unwrap_or_else(|| default_local_socket_dir(channel, &paths.home));
+            if broker.attached_account().is_none() && (cfg.relay.is_none() || broker.is_local_mode()) {
+                let pairing = LocalPairing {
+                    broker: Arc::clone(&broker),
+                    upgrade: upgrade_ctx,
+                    machine_name: cfg.machine_name.clone(),
+                    identity_notify: Arc::clone(&identity_notify),
+                };
+                if let Err(err) = pairing.serve(&socket_dir, shutdown_rx.clone()) {
+                    warn!(dir = %socket_dir.display(), error = %err, "failed to bind pair.sock");
+                }
+            }
             match broker.listen_unix_socket(&socket_dir, LOCAL_RELAY_SOCKET, shutdown_rx.clone()) {
                 Ok((p, h)) => (Some(p), Some(h)),
                 Err(err) => {
