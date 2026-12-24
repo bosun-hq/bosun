@@ -57,6 +57,12 @@ pub(super) fn stop(data_dir: &Path, version: &str, breach: &Breach) {
     save(&file, &held[&file]);
 }
 
+/// Whether this process stopped `version`, in this thread or another.
+pub(super) fn stopped(data_dir: &Path, version: &str) -> bool {
+    let held = held().lock().unwrap_or_else(|e| e.into_inner());
+    held.get(&data_dir.join(FILE)).is_some_and(|records| records.iter().any(|r| r.version == version))
+}
+
 fn save(file: &Path, held: &[Record]) {
     let saved = read(file).and_then(|mut records| {
         for record in held {

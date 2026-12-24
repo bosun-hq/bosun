@@ -22,11 +22,12 @@ use crate::service::{
     atomic_write_private, create_private_dir, current_process_identity, current_uid,
     existing_file_lock_held, is_account_id, is_device_id, is_hex_lowercase,
     is_valid_staging_relay, is_valid_team_id, launchctl_bootout, launchctl_bootstrap,
-    launchctl_is_loaded, launchctl_kickstart, prepare_daemon_log, read_pid_record,
+    launchctl_is_loaded, launchctl_kickstart, managed_footer, prepare_daemon_log, read_pid_record,
     read_process_uid, render_managed_launchd_plist, service_path, sha256_file_hex,
     signal_process, try_private_file_lock, uuid_v4, is_process_alive,
-    AppReadyRecord, LaunchdJobStatus, LaunchdPlistSpec, STAGING_LAUNCHD_LABEL,
+    AppReadyRecord, LaunchdJobStatus, LaunchdPlistSpec, ServicePlatform, STAGING_LAUNCHD_LABEL,
 };
+use crate::service_manager::xml_unescape;
 
 pub const LOCAL_RELAY_SOCKET_NAME: &str = "local-relay.sock";
 pub const HELPER_REPLY_MAX_BYTES: usize = 4096;
@@ -393,6 +394,19 @@ fn copy_binary_atomic(
     result
 }
 
+/// Whether Bosun wrote this LaunchAgent. The first releases wrote theirs without an ownership footer.
+fn is_own_plist(text: &str, team_id: &str, ops: &TakeoverOps<'_>) -> bool {
+    let body_end = text.strip_suffix('\n').and_then(|t| t.rfind('\n')).map_or(0, |at| at + 1);
+    let (body, footer) = text.split_at(body_end);
+    let legacy = !["BOSUN_STAGING_APP_MANAGED", "BOSUN_LOCAL_INSTANCE_ID"].iter().any(|key| text.contains(key));
+    let program = text
+        .split_once("<key>ProgramArguments</key>")
+        .and_then(|(_, rest)| rest.split_once("<string>")?.1.split_once("</string>"))
+        .map(|(program, _)| xml_unescape(program));
+    (legacy || footer == managed_footer(ServicePlatform::Launchd, body))
+        && program.is_some_and(|program| (ops.verify_codesign)(Path::new(&program), STAGING_LAUNCHD_LABEL, team_id))
+}
+
 struct TakeoverBackup {
     dir: PathBuf,
     prev_bin: Option<PathBuf>,
@@ -590,7 +604,16 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
         return failed_reply("signature_invalid");
     }
 
-    let loc = BundledStagingLocations::for_home(&ops.home);
+    let mut loc = BundledStagingLocations::for_home(&ops.home);
+    // Data of an account that is signed in there stays as it is.
+    let mut other_data_dirs = Vec::new();
+    let Ok(config) = read_config(&BosunPaths::new(&loc.data_dir)) else {
+        return failed_reply("state_unreadable");
+    };
+    if config.is_some_and(|config| config.account_id.is_some()) {
+        other_data_dirs.push(json!({ "path": loc.data_dir, "reason": "other_account" }));
+        loc.data_dir = loc.local_root.join("identities/local");
+    }
     if create_private_dir(&loc.staging_root).is_err()
         || create_private_dir(&loc.run_dir).is_err()
         || create_private_dir(&loc.local_root).is_err()
@@ -640,6 +663,7 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
                         .as_deref()
                         == Some(req.sha256.as_str());
                     if active.sha256 == req.sha256
+                        && Path::new(&active.data_dir) == loc.data_dir
                         && active.build == build_u64
                         && target_matches
                         && live.instance_id == m.instance_id
@@ -657,7 +681,7 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
                             "mode": "launchd",
                             "reused": true,
                             "tookOver": false,
-                            "otherDataDirs": []
+                            "otherDataDirs": other_data_dirs
                         });
                     }
                 }
@@ -674,6 +698,13 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
         return disabled_reply();
     }
     let was_loaded = job_status.loaded;
+    let own = match fs::read_to_string(&loc.plist_path) {
+        Ok(text) => is_own_plist(&text, &req.team_id, ops),
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound && !was_loaded,
+    };
+    if !own {
+        return failed_reply("foreign_installation");
+    }
 
     // 3. Save pre-takeover backup of previous target_bin & plist_path for atomic rollback.
     let backup = match TakeoverBackup::create(&loc.local_root, &loc.target_bin, &loc.plist_path) {
@@ -768,7 +799,7 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
             socket_dir: run_dir_str.clone(),
         }),
         previous: prev_manifest.as_ref().and_then(|m| m.active.clone()),
-        other_data_dirs: Vec::new(),
+        other_data_dirs: other_data_dirs.clone(),
     };
     if let Err(reason) = write_manifest(&loc.manifest_path, &switching_manifest) {
         return rollback_takeover(&loc, &backup, prev_manifest.as_ref(), was_loaded, reason, ops);
@@ -882,7 +913,7 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
         }),
         pending: None,
         previous: None,
-        other_data_dirs: Vec::new(),
+        other_data_dirs: other_data_dirs.clone(),
     };
     let _ = write_manifest(&loc.manifest_path, &committed);
     backup.cleanup();
@@ -901,7 +932,7 @@ pub fn run_local_app_takeover_with_ops(stdin_json: &str, ops: &TakeoverOps<'_>) 
         "mode": "launchd",
         "reused": false,
         "tookOver": took_over,
-        "otherDataDirs": []
+        "otherDataDirs": other_data_dirs
     })
 }
 
@@ -1721,8 +1752,8 @@ mod tests {
         let old_bytes = b"working-old-build-7";
         fs::write(&loc.target_bin, old_bytes).unwrap();
         let old_digest = sha256_file_hex(&loc.target_bin).unwrap();
-        let old_plist = "<?xml version=\"1.0\"?><plist><dict><key>Old</key><true/></dict></plist>\n";
-        fs::write(&loc.plist_path, old_plist).unwrap();
+        let old_plist = own_plist(&loc);
+        fs::write(&loc.plist_path, &old_plist).unwrap();
 
         let prev_manifest = LocalDaemonManifest {
             v: 1,
@@ -1778,6 +1809,56 @@ mod tests {
         // Old binary and plist restored identically!
         assert_eq!(fs::read(&loc.target_bin).unwrap(), old_bytes);
         assert_eq!(fs::read_to_string(&loc.plist_path).unwrap(), old_plist);
+    }
+
+    fn own_plist(loc: &BundledStagingLocations) -> String {
+        let command = vec![loc.target_bin.to_string_lossy().into_owned(), "daemon".to_owned()];
+        let mut spec = LaunchdPlistSpec::new(&loc.label, command, "/Users/someone", &loc.data_dir, "/tmp/log");
+        spec.staging_local = true;
+        spec.local_instance_id = Some("inst-old".into());
+        render_managed_launchd_plist(&spec)
+    }
+
+    #[test]
+    fn takeover_leaves_a_foreign_launch_agent_alone() {
+        let dir = tempdir().unwrap();
+        let (exe, digest) = make_dummy_binary(dir.path(), "bosund-v8", b"native-bosund-build-8");
+        let commit = "a".repeat(40);
+        let loc = BundledStagingLocations::for_home(dir.path());
+        fs::create_dir_all(loc.plist_path.parent().unwrap()).unwrap();
+        let edited = own_plist(&loc).replace("inst-old", "inst-new");
+        for (text, signed) in [("<plist/>\n", true), (edited.as_str(), true), (own_plist(&loc).as_str(), false)] {
+            fs::write(&loc.plist_path, text).unwrap();
+            let mut ops = test_ops(dir.path(), &exe, Some(&commit));
+            ops.verify_codesign = Box::new(|bin, _, _| signed || bin == exe);
+            ops.launchctl_bootout = Box::new(|_, _, _| panic!("must not stop a foreign job"));
+            ops.send_shutdown = Box::new(|_| panic!("must not stop a foreign job"));
+            let reply = run_local_app_takeover_with_ops(&base_request(&commit, 8, &digest), &ops);
+            assert_eq!((&reply["state"], &reply["reason"]), (&json!("failed"), &json!("foreign_installation")));
+            assert_eq!(fs::read_to_string(&loc.plist_path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn takeover_leaves_the_data_of_an_account_alone() {
+        let dir = tempdir().unwrap();
+        let (exe, digest) = make_dummy_binary(dir.path(), "bosund-v8", b"native-bosund-build-8");
+        let commit = "a".repeat(40);
+        let loc = BundledStagingLocations::for_home(dir.path());
+        create_private_dir(&loc.data_dir).unwrap();
+        let account = format!("acc_{}", "a".repeat(26));
+        let config = json!({ "version": 1, "machineName": "mac", "accountId": account, "relay": null,
+            "device": { "id": format!("dev_{}", "a".repeat(26)), "placeholder": false } });
+        fs::write(loc.data_dir.join("config.json"), config.to_string()).unwrap();
+        let mut ops = test_ops(dir.path(), &exe, Some(&commit));
+        ops.probe_status = Box::new(|_| {
+            let instance_id = read_manifest(&loc.manifest_path).ok()??.instance_id;
+            Some(LocalStatusProbe { device: "dev_a".into(), version: "1".into(), build: 1, instance_id })
+        });
+        let reply = run_local_app_takeover_with_ops(&base_request(&commit, 8, &digest), &ops);
+        assert_eq!(reply["state"], "ready");
+        assert_eq!(reply["dataDir"], json!(loc.local_root.join("identities/local")));
+        assert_eq!(reply["otherDataDirs"], json!([{ "path": loc.data_dir, "reason": "other_account" }]));
     }
 
     #[test]

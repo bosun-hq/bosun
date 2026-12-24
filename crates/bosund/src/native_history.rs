@@ -67,7 +67,7 @@ pub(crate) fn codex_home() -> PathBuf {
     std::env::var_os("CODEX_HOME").filter(|dir| !dir.is_empty()).map_or_else(|| user_home().join(".codex"), PathBuf::from)
 }
 
-fn claude_home() -> PathBuf {
+pub(crate) fn claude_home() -> PathBuf {
     std::env::var_os("CLAUDE_CONFIG_DIR")
         .filter(|dir| !dir.is_empty())
         .map_or_else(|| user_home().join(".claude"), PathBuf::from)
@@ -292,5 +292,20 @@ mod tests {
         let own = text.replace(r#""type":"user","#, r#""type":"user","entrypoint":"bosun","#);
         assert!(parse(RuntimeId::Claude, &own, 5).unwrap().is_none());
         assert!(parse(RuntimeId::Claude, "{", 5).is_err());
+    }
+    #[test]
+    fn a_real_claude_file_gives_what_was_said_and_the_pin_of_its_branch() {
+        let text = include_str!("../tests/fixtures/claude-2.1.358/compacted.jsonl");
+        let session = parse(RuntimeId::Claude, text, 5).unwrap().unwrap();
+        let said: Vec<_> = session.messages.iter().map(|m| (m.index, m.from_user, m.text.as_str())).collect();
+        assert_eq!(said, [
+            (6, true, "one fish"), (21, false, "Reply to: one fish"),
+            (30, true, "two fish"), (32, false, "Reply to: two fish"),
+            (35, true, "three fish"), (37, false, "Reply to: three fish"),
+            (53, true, "four fish"), (68, false, "Reply to: four fish"),
+        ]);
+        assert_eq!(session.cwd.as_deref(), Some(Path::new("/fixture/project")));
+        let transcript = crate::claude_transcript::Transcript::parse(text).unwrap();
+        assert_eq!((session.len(), session.digest(session.len())), (transcript.rows.len(), transcript.digest));
     }
 }

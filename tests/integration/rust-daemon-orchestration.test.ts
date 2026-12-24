@@ -898,6 +898,59 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(results(source)).toEqual([`[result of ${task}]\nsurvived`]);
     }, 90_000);
 
+    test("a target that stopped before it saved its answers takes repeated commands once", async () => {
+      await start();
+      const edit = (machine: typeof source, file: string, work: (db: Database) => void) => {
+        const db = new Database(join(machine.dir, "bosun", file));
+        try { work(db); } finally { db.close(); }
+      };
+      const outgoing = () => {
+        const rows: { id: string; body: string }[] = [];
+        edit(source, "tasks.sqlite", db => rows.push(...db.query("SELECT id, body FROM orchestration WHERE kind = 'outgoing'").all() as typeof rows));
+        return rows;
+      };
+      // The commands wait on the source while the target is off.
+      await target.stop();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "first" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      const [spawn] = outgoing();
+      target.start();
+      await settled(parent, task, "running");
+      await target.stop();
+      await source.send(parent, run({ call: "send_to_task", args: { task, text: "more" } }, { say: "sent" }), { delivery: "queue" });
+      const send = await (async () => {
+        await until(() => outgoing().some(row => row.id.startsWith("cmd_task_send_")), 10_000, "follow-up");
+        return outgoing().find(row => row.id.startsWith("cmd_task_send_"))!;
+      })();
+      target.start();
+      target.release("go");
+      await until(() => target.prompts().includes("more"), 20_000, "the follow-up runs");
+      await settled(parent, task, "done", 30_000);
+      const prompts = target.prompts();
+
+      // As if both daemons had stopped right after the target did the work.
+      await Promise.all([source.stop("SIGKILL"), target.stop("SIGKILL")]);
+      edit(target, "commands.sqlite", db => {
+        const reset = db.query("UPDATE command_ledger SET done = 0, result_id = NULL, result = NULL, result_queued = 0 WHERE id IN (?, ?)")
+          .run(spawn!.id, send.id);
+        expect(reset.changes).toBe(2);
+      });
+      edit(source, "tasks.sqlite", db => {
+        for (const row of [spawn!, send]) db.query("INSERT INTO orchestration (kind, id, body) VALUES ('outgoing', ?, ?)").run(row.id, row.body);
+      });
+      // The relay keeps what nobody acknowledged.
+      t.fx.relay.store.db.run("DELETE FROM mailbox");
+      source.start();
+      target.start();
+      await until(() => outgoing().length === 0, 30_000, "both answers");
+      await Bun.sleep(1000);
+      expect(target.prompts()).toEqual(prompts);
+      expect(prompts.filter(p => p === "more").length).toBe(1);
+      const stored: any[] = [];
+      edit(target, "commands.sqlite", db => stored.push(...db.query("SELECT done FROM command_ledger WHERE id IN (?, ?)").all(spawn!.id, send.id)));
+      expect(stored).toEqual([{ done: 1 }, { done: 1 }]);
+    }, 120_000);
+
     test("work goes on without the relay, and nothing asked meanwhile is lost", async () => {
       await start();
       await source.send(parent, run(

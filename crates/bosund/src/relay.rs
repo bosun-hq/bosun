@@ -14,6 +14,7 @@ use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tracing::{debug, info, warn};
 
+use crate::agent_session;
 use crate::crypto::{relay_auth_response, DeviceIdentity, RelayAuthChallenge};
 use crate::identity_ext::ListCheckpoint;
 use crate::protocol::{
@@ -437,6 +438,7 @@ impl LocalPeerServer {
 }
 
 async fn handle_local_stream(stream: UnixStream, handler: LocalIpcHandler) {
+    let caller = stream.peer_cred().ok().and_then(|peer| peer.pid()).and_then(|pid| u32::try_from(pid).ok());
     let (read_half, mut write_half) = stream.into_split();
     let mut lines = BufReader::new(read_half).lines();
     while let Ok(Some(line)) = lines.next_line().await {
@@ -444,7 +446,14 @@ async fn handle_local_stream(stream: UnixStream, handler: LocalIpcHandler) {
             continue;
         }
         let resp = match serde_json::from_str::<LocalIpcRequest>(&line) {
-            Ok(req) => handler(req).await,
+            Ok(req) => {
+                let session = serde_json::from_str::<Value>(&line).ok();
+                let session = session.as_ref().and_then(|raw| raw["session"].as_str());
+                match agent_session::refusal(caller, session, &req) {
+                    Some(refused) => LocalIpcResponse::err(refused),
+                    None => handler(req).await,
+                }
+            }
             Err(err) => LocalIpcResponse::err(format!("invalid local IPC request: {err}")),
         };
         let encoded = serde_json::to_string(&resp)
@@ -475,7 +484,10 @@ pub async fn send_local_ipc_on_stream(
     request: &LocalIpcRequest,
 ) -> Result<LocalIpcResponse, RelayError> {
     let (read_half, mut write_half) = stream.into_split();
-    let line = serde_json::to_string(request)?;
+    let mut line = serde_json::to_value(request)?;
+    if let Some(session) = std::env::var(agent_session::TOKEN_ENV).ok().filter(|session| !session.is_empty()) {
+        line["session"] = session.into();
+    }
     write_half
         .write_all(format!("{line}\n").as_bytes())
         .await?;

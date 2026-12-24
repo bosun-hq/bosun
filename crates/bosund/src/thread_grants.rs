@@ -80,6 +80,10 @@ impl ThreadKeys {
         *self.loading.lock().unwrap() = Loading::default();
     }
 
+    pub(crate) fn by_id(&self, thread: &str, state: &ThreadRuntimeState, id: &str) -> Option<[u8; 32]> {
+        self.all(thread, state).into_values().find(|key| key.id == id).map(|key| key.secret)
+    }
+
     pub(crate) fn all(&self, thread: &str, state: &ThreadRuntimeState) -> BTreeMap<u64, ThreadKey> {
         let mut keys = self.keys.lock().unwrap().get(thread).cloned().unwrap_or_default();
         if !keys.values().any(|key| key.id == state.key_id) {

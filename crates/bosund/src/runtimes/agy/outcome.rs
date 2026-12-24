@@ -11,6 +11,7 @@ pub(super) const RULES: &str = "Antigravity cannot enforce Bosun approval rules"
 pub(super) const DRIFT: &str = "Antigravity left its approval mode; the turn was stopped";
 pub(super) const UNMEDIATED: &str =
     "Antigravity reported an action that did not match Bosun's answer to its request";
+pub(super) const QUARANTINED: &str = "This Antigravity version was stopped on this writer";
 pub(super) const MODE: &str = "Antigravity did not confirm its approval mode";
 
 pub(super) fn failed(class: FailureClass, retryable: bool, message: impl Into<String>) -> AdapterError {

@@ -20,6 +20,7 @@ use tokio::process::Command;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+use crate::worktree_cleanup;
 use crate::config::user_home;
 use crate::local_relay::{
     bind_private_socket, read_local_peer_credentials, remove_stale_unix_socket, LocalRelayError,
@@ -198,16 +199,38 @@ impl EditorServer {
             return 422;
         };
         let program = discover_editor(editor, &self.path);
-        let Some(argv) = editor_argv(editor, destination, line, program.as_deref(), custom.as_ref()) else {
+        let Some(mut argv) = editor_argv(editor, destination, line, program.as_deref(), custom.as_ref()) else {
             return 422;
         };
-        match launch(&argv, &real_root) {
-            Ok(mut child) => match tokio::time::timeout(LAUNCH_WINDOW, child.wait()).await {
-                Ok(Ok(status)) if !status.success() => 422,
-                Ok(Err(_)) => 422,
-                _ => 204,
-            },
-            Err(_) => 422,
+        // An editor that is open in a worktree keeps it. Its launcher must stay for that as long as the window does.
+        let worktree = worktree_cleanup::containing(&self.directory, &real_root);
+        if editor != "custom" && worktree.as_ref().is_some_and(|(_, whole)| *whole) {
+            argv.insert(1, "--wait".to_owned());
+        }
+        let Ok(mut child) = launch(&argv, &real_root) else { return 422 };
+        let lease = worktree.and_then(|(id, _)| {
+            let pid = child.id()?;
+            worktree_cleanup::editor_opened(&self.directory, &id, pid).ok()?;
+            Some((id, pid))
+        });
+        let close = move |directory: &Path| {
+            if let Some((id, pid)) = lease {
+                worktree_cleanup::editor_closed(directory, &id, pid);
+            }
+        };
+        match tokio::time::timeout(LAUNCH_WINDOW, child.wait()).await {
+            Ok(result) => {
+                close(&self.directory);
+                if result.is_ok_and(|status| status.success()) { 204 } else { 422 }
+            }
+            Err(_) => {
+                let directory = self.directory.clone();
+                tokio::spawn(async move {
+                    let _ = child.wait().await;
+                    close(&directory);
+                });
+                204
+            }
         }
     }
 
@@ -481,6 +504,21 @@ mod tests {
         assert_eq!(f.argv(), ["--goto", "--", &format!("{}:7:1", file.display())]);
         assert_eq!(f.open("emacs", &f.project, &file).await, 422);
         assert_eq!(f.server.open(&json!({ "editor": "vscode", "root": f.project, "path": file, "line": 0 })).await, 400);
+    }
+
+    #[tokio::test]
+    async fn an_editor_in_a_worktree_stays_and_keeps_it() {
+        let f = fixture("code", "sleep 1");
+        let thread = "thr_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let worktree = f.server.directory.join("worktrees").join(thread);
+        fs::create_dir_all(worktree.join("src")).unwrap();
+        assert_eq!(f.open("vscode", &worktree, &worktree).await, 204);
+        assert_eq!(f.argv(), ["--wait", "--", worktree.to_str().unwrap()]);
+        let leases = || fs::read_to_string(f.server.directory.join(format!("worktree-cleanup/{thread}.json"))).unwrap();
+        assert!(!leases().contains("\"editors\": []"), "{}", leases());
+        while !leases().contains("\"editors\": []") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     #[test]

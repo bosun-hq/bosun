@@ -1522,7 +1522,7 @@ fn arrival_path(shared: &EngineShared, thread: &str) -> PathBuf {
     moves_dir(shared).join(format!("{thread}.in.json"))
 }
 
-struct RemoveFile(PathBuf);
+pub(crate) struct RemoveFile(pub(crate) PathBuf);
 
 impl Drop for RemoveFile {
     fn drop(&mut self) {

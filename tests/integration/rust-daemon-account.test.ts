@@ -2,19 +2,22 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { appendFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { openBlob, type BlobReference } from "@bosun/crypto";
-import { buildThreadMeta, openThreadRecord, readDiscoveredProjects, readNativeImportReport, readRuntimeSummaries, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
+import { buildPortMessage, buildThreadMeta, openPortMessage, openThreadRecord, readDiscoveredProjects, readNativeImportReport, readRuntimeSummaries, signActivityKey, stageThreadMetaProofs, threadIdOf, type PushDelivery } from "@bosun/identity";
 import {
-  b64u, EMPTY_META_CURSOR, matchesForkNotice, parseForkedFrom, sealMetaCheckpointPart, signMetaCheckpoint, SnapshotProjection, stageSnapshot,
-  type RecordBody,
+  b64u, buildMeta, EMPTY_META_CURSOR, matchesForkNotice, parseForkedFrom, parseGitHubPreviewReply, sealMetaCheckpointPart, signMetaCheckpoint, SnapshotProjection, stageSnapshot,
+  type GitHubPage, type GitHubPreviewOp, type GitHubPreviewRequest, type RecordBody,
 } from "@bosun/protocol";
 import { BlobTransfer } from "@bosun/crypto/blob-transfer";
+import { claudeNativeFork } from "../../apps/bosund/src/adapters/claude/native-fork.ts";
 import { relayUrl } from "../../apps/bosund/src/testing/e2e.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { importProjectChange, projectedContinuation, projectedImport, resolveImportedResume } from "../../apps/client/src/data/t3.ts";
-import { Daemon, hasRustDaemon, until } from "./rust-daemon/account-harness.ts";
+import { LiveDevelopmentPorts } from "../../apps/client/src/data/live-development-ports.ts";
+import type { VerifiedServerSnapshot } from "../../apps/client/src/data/server-discovery.ts";
+import { Daemon, hasRustDaemon, RUST_BOSUND, until } from "./rust-daemon/account-harness.ts";
 import { liveClient } from "./rust-daemon/live-client.ts";
 
 let daemon: Daemon;
@@ -247,6 +250,126 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(JSON.parse(renewal()!)).toMatchObject({ t: "blob_touch", blobs: [blob] });
   }, 60_000);
 
+  for (const paired of [true, false]) test(`an agent cannot publish from an archived thread, ${paired ? "with" : "without"} an account`, async () => {
+    daemon = await Daemon.create({ paired });
+    daemon.start();
+    const client = paired ? daemon.fx.client : await daemon.openLocal();
+    const thread = await daemon.createThread(client);
+    writeFileSync(join(daemon.project, "page.html"), "<h1>hi</h1>");
+    const publish = async () => {
+      const cli = Bun.spawn([RUST_BOSUND, "artifact", "push", "page.html"],
+        { cwd: daemon.project, env: { ...daemon.env(), BOSUN_THREAD_ID: thread }, stdout: "pipe", stderr: "pipe" });
+      return await new Response(cli.stdout).text() + await new Response(cli.stderr).text();
+    };
+    let wall = Date.now();
+    const archive = (value: boolean) => {
+      const { device, sign } = client.keys;
+      const { key, secret } = client.keyrings.get(thread)!.current!;
+      const update = { field: "archived" as const, value, hlc: { wall: wall++, n: 0, dev: device } };
+      client.ws!.send(JSON.stringify(buildMeta({ thread, key: { id: key, key: secret }, author: { deviceId: device, signingSeed: sign.seed }, update })));
+    };
+    const refusal = "Archived threads cannot publish artifacts.";
+    archive(true);
+    while (!(await publish()).includes(refusal)) await Bun.sleep(50);
+    archive(false);
+    while ((await publish()).includes(refusal)) await Bun.sleep(50);
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("the pull request of a branch stays current in its thread and is merged as confirmed", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd: daemon.project }).exitCode).toBe(0);
+    git("remote", "add", "origin", "https://github.com/acme/app.git");
+    const pr = join(daemon.dir, "pr.json");
+    const head = "a".repeat(40);
+    const show = (change: object) => writeFileSync(pr, JSON.stringify({ number: 7, title: "Change", url: "https://github.com/acme/app/pull/7",
+      state: "OPEN", isDraft: false, headRefName: "main", headRefOid: head, baseRefName: "trunk", closedAt: null, mergeStateStatus: "CLEAN",
+      reviewDecision: null, latestReviews: [], statusCheckRollup: [], ...change }));
+    show({});
+    writeFileSync(join(daemon.dir, "bin/gh"), `#!/bin/sh
+case "$*" in
+  "pr view 7"*) cat ${pr} ;;
+  *merge_method=squash*) echo "$*" >> ${pr}.merges; printf 'HTTP/2 200 OK\n\n{"merged":true,"sha":"${"b".repeat(40)}"}' ;;
+  *state=open*) printf 'HTTP/2 200 OK\n\n[{"number":7,"head":{"ref":"main","repo":{"full_name":"Acme/app"}}}]' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "hello");
+    const notice = (state: string) => (body: RecordBody) => body.data.code === "pr_snapshot" && (body.data.snapshot as { state?: string })?.state === state;
+    expect((await client.waitFor(thread, notice("OPEN"), "pull request", 15_000)).item).toBe("itm_pr_snapshot");
+
+    const target = async () => {
+      const { id } = await client.call({ op: "pr.mergeTarget", thread }, { resultTimeoutMs: 15_000 });
+      return client.replies.get(id)![0]!.body.pr as Record<string, unknown>;
+    };
+    const confirmed = await target();
+    expect(confirmed).toMatchObject({ op: "pr.merge", thread, repo: "acme/app", number: 7, method: "squash", expectedHeadSha: head });
+    expect(await client.call({ ...confirmed, challenge: "guess" }, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected", reason: "stale" });
+    // The branch moved after the user looked.
+    show({ headRefOid: "c".repeat(40) });
+    expect(await client.call(confirmed, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected", reason: "stale" });
+    expect(existsSync(`${pr}.merges`)).toBe(false);
+    show({});
+    expect(await client.call(await target(), { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted" });
+    expect(readFileSync(`${pr}.merges`, "utf8").trim().split("\n")).toHaveLength(1);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("a client pages through a linked issue on GitHub", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    const mode = join(daemon.dir, "mode");
+    const at = "2026-11-27T00:00:00Z";
+    const issue = { number: 10, title: "Fixture", body: "text", state: "OPEN", author: { login: "someone" }, createdAt: at, updatedAt: at };
+    const comments = (count: number) => JSON.stringify(Array.from({ length: count }, (_, index) =>
+      ({ node_id: `c${count}-${index}`, body: "comment", user: { login: "someone" }, created_at: at })));
+    writeFileSync(mode, "ok");
+    writeFileSync(join(daemon.dir, "bin/gh"), `#!/bin/sh
+mode=$(cat ${mode})
+[ "$1" = auth ] && { [ $mode = out ] && exit 1; [ $mode = other ] && echo other || echo token; exit 0; }
+[ $mode = limited ] && { printf 'HTTP/2 429 Too Many\\nRetry-After: 90\\n\\n{}'; exit 1; }
+printf 'HTTP/2 200 OK\\n\\n'
+case "$*" in
+  *"-- graphql") echo '${JSON.stringify({ data: { repository: { nameWithOwner: "Fixture/Repo", issue } } })}' ;;
+  *"comments?per_page=25&page=1") echo '${comments(25)}' ;;
+  *"comments?per_page=25&page=2") echo '${comments(2)}' ;;
+  *) echo '[]' ;;
+esac
+`, { mode: 0o755 });
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const ask = async (op: GitHubPreviewOp, more: object = {}) => {
+      const body = { op, kind: "issue", repo: "fixture/repo", number: 10, thread, expiresAt: Date.now() + 60_000, ...more };
+      const { id } = await client.call(body as GitHubPreviewRequest, { resultTimeoutMs: 15_000 });
+      const reply = client.replies.get(id)![0]!.body;
+      return { reason: reply.reason, ...parseGitHubPreviewReply(reply, op) };
+    };
+    const { snapshot } = (await ask("github.preview")).githubPreview!;
+    const page = (cursor: string | null, more: object = {}) => ask("github.previewPage", { section: "comments", snapshot, cursor, ...more });
+    const first = (await page(null)).githubPreview as GitHubPage;
+    expect(first.items).toHaveLength(25);
+    const second = (await page(first.next)).githubPreview as GitHubPage;
+    expect(second).toMatchObject({ next: null, truncated: false, fetchedAt: first.fetchedAt });
+    expect(second.items).toHaveLength(2);
+    expect((await page("r3")).reason).toBe("stale");
+    expect((await page(null, { number: 11 })).reason).toBe("stale");
+    // Another account signed in on this computer.
+    writeFileSync(mode, "other");
+    expect((await page(null)).reason).toBe("stale");
+    writeFileSync(mode, "out");
+    expect((await ask("github.preview")).reason).toBe("gh_not_logged_in");
+    writeFileSync(mode, "limited");
+    const limited = await ask("github.preview");
+    expect(limited.reason).toBe("rate_limited");
+    expect(limited.retryAt!).toBeGreaterThan(Date.now() + 60_000);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
   test("a reference to a message is still there after a restart", async () => {
     daemon = await Daemon.create();
     const { client } = daemon.fx;
@@ -262,6 +385,55 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     daemon.start();
     const read = await client.call({ op: "read_ref", ref: captured.item }, { resultTimeoutMs: 15_000 });
     expect(client.replies.get(read.id)![0]!.body).toMatchObject({ outcome: "accepted", reference: { text: "quote" } });
+  }, 60_000);
+
+  test("works with a development relay that takes a shared token", async () => {
+    daemon = await Daemon.create({ sharedToken: true });
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    await daemon.stop();
+    rmSync(join(daemon.home, "relay-token"));
+    const refused = Bun.spawnSync([RUST_BOSUND, "run"], { env: { ...daemon.env(), BOSUN_SHARED_TOKEN_RELAY: "1" }, timeout: 15_000 });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr.toString()).toContain("relay token missing: set BOSUN_RELAY_TOKEN or write BOSUN_HOME/relay-token");
+  }, 60_000);
+
+  test("a client previews the web server of a thread's agent", async () => {
+    daemon = await Daemon.create();
+    daemon.extraEnv = { BOSUN_DEV_PORTS: "1" };
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const other = await daemon.createThread(client);
+    await daemon.send(client, thread, "SERVE WAIT");
+    const ports = new LiveDevelopmentPorts({
+      current: () => client.ws?.readyState === WebSocket.OPEN,
+      send: (scope, id, body) => { client.ws!.send(buildPortMessage(client.list, client.keys, scope.machineId, body, id)); return true; },
+      open: async (raw, invalid, badHint) => openPortMessage(raw, client.list, client.keys, invalid, badHint),
+      previews: () => true,
+    });
+    client.ws!.addEventListener("message", (event: MessageEvent) => {
+      const raw = JSON.parse(String(event.data));
+      if (raw.t === "device_direct") void ports.receive(raw);
+    });
+    const target = { threadId: thread, machineId: daemon.fx.machine.device };
+    let snapshot: VerifiedServerSnapshot | undefined;
+    let unwatch = ports.watch(target, value => { snapshot = value; });
+    try {
+      await until(() => snapshot?.listeners.length === 1, 15_000, "the listener of the thread");
+      expect(await ports.preview(target, snapshot!.listeners[0]!)).toMatch(/^HTTP\/1\.[01] 200 OK\n\nBosun HTTP fixture$/);
+      unwatch();
+      snapshot = undefined;
+      unwatch = ports.watch({ ...target, threadId: other }, value => { snapshot = value; });
+      await until(() => snapshot !== undefined, 5000, "the other thread's list");
+      expect(snapshot!.listeners).toEqual([]);
+    } finally {
+      unwatch();
+      await client.call({ op: "interrupt", thread });
+    }
   }, 60_000);
 
   test("a relay that forgot devices gets nothing until it knows them again", async () => {
@@ -592,6 +764,74 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(daemon.nativeThreads()).toEqual([session!, session!]);
   }, 90_000);
 
+  // The daemon branches nothing while any Claude Code runs on the computer.
+  test.skipIf(claudeRuns())("a Claude session from the terminal goes on natively and stays as it was there", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    const claude = join(daemon.dir, "bin/claude");
+    writeFileSync(claude, `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "rust-daemon/scripted-claude.ts")} ${daemon.dir} "$@"\n`, { mode: 0o755 });
+    const source = claudeSession(daemon, ["from the <terminal> é", "yes"]);
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 20_000, "import");
+    const [sourceThread] = client.keyrings.keys();
+    const before = readFileSync(source.path, "utf8");
+    const thread = await daemon.createThread(client, { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "native" });
+    await until(() => client.items(thread).length > 0, 5000, "header");
+    expect(projectedContinuation(client.items(thread)[0]!, thread as never, machine.device as never))
+      .toEqual({ continuedFrom: { threadId: sourceThread, method: "native" } } as never);
+    expect(readdirSync(dirname(source.path))).toHaveLength(1);
+    await daemon.send(client, thread, "go on");
+    await client.waitFor(thread, reply("ok: go on"), "reply", 20_000);
+    expect(readFileSync(source.path, "utf8")).toBe(before);
+
+    // The TypeScript daemon would take the same branch, and the Agent SDK writes the same rows.
+    const provider = claudeNativeFork({ CLAUDE_CONFIG_DIR: join(daemon.dir, ".claude") }, claude, async () => null, async () => true);
+    const { files } = await provider.scan(daemon.project, Date.now());
+    const [branch, ...more] = [...files.values()].filter(file => file.session !== source.id);
+    expect(more).toEqual([]);
+    const text = readFileSync(branch!.path, "utf8");
+    const marker = JSON.parse(text.trimEnd().split("\n").at(-1)!).customTitle;
+    const pin = { highWater: 2, prefixDigest: new Bun.CryptoHasher("sha256").update(before).digest("hex") };
+    const snapshot = await provider.source(files.get(source.id)!, source.id, daemon.project, pin);
+    expect(await provider.matches(branch!, snapshot, source.id, marker)).toBe(true);
+    const sdk = join(daemon.dir, "sdk");
+    mkdirSync(sdk);
+    const copy = await provider.fork(snapshot, source.id, daemon.project, sdk, marker, async () => {});
+    expect(rowsOf(text)).toEqual(rowsOf(readFileSync(join(sdk, `${copy}.jsonl`), "utf8")));
+
+    await daemon.stop();
+    daemon.start();
+    await daemon.send(client, thread, "and on");
+    await client.waitFor(thread, reply("ok: and on"), "reply after a restart", 20_000);
+    expect(resumed(daemon)).toEqual([branch!.session, branch!.session]);
+    expect(client.alerts).toEqual([]);
+  }, 90_000);
+
+  // The TypeScript daemon still offers only the text of such a session.
+  test.skipIf(claudeRuns())("a file that Claude Code really wrote goes on natively", async () => {
+    daemon = await Daemon.create();
+    const { client, machine, account } = daemon.fx;
+    writeFileSync(join(daemon.dir, "bin/claude"), `#!/bin/sh\nexec ${process.execPath} ${join(import.meta.dir, "rust-daemon/scripted-claude.ts")} ${daemon.dir} "$@"\n`, { mode: 0o755 });
+    const rows = readFileSync(join(import.meta.dir, "../../crates/bosund/tests/fixtures/claude-2.1.358/terminal.jsonl"), "utf8")
+      .replaceAll("/fixture/project", daemon.project).trimEnd().split("\n").map(line => JSON.parse(line));
+    const directory = join(daemon.dir, ".claude/projects", daemon.project.replace(/[^a-zA-Z0-9]/g, "-"));
+    const source = sessionFile(join(directory, `${rows[0].sessionId}.jsonl`), row => JSON.parse(row), rows.map(row => JSON.stringify(row)));
+    daemon.start();
+    await allowImports(daemon, account, machine.device);
+    await until(() => client.keyrings.size === 1, 20_000, "import");
+    const [sourceThread] = client.keyrings.keys();
+    const before = readFileSync(source.path, "utf8");
+    const thread = await daemon.createThread(client, { op: "thread_continue_import", project: daemon.projectId, sourceThread, method: "native" });
+    await daemon.send(client, thread, "go on");
+    await client.waitFor(thread, reply("ok: go on"), "reply", 20_000);
+    expect(readFileSync(source.path, "utf8")).toBe(before);
+    const [session] = resumed(daemon);
+    const branch = readFileSync(join(directory, `${session}.jsonl`), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+    const told = (rows: any[]) => rows.filter(row => ["user", "assistant", "system", "attachment"].includes(row.type)).map(row => row.message ?? row.attachment ?? row.subtype);
+    expect(told(branch)).toEqual(told(rows));
+  }, 90_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
@@ -792,10 +1032,30 @@ function codexSession(daemon: Daemon, said: string[], { cwd = daemon.project, mi
 }
 
 function claudeSession(daemon: Daemon, said: string[]) {
-  const sessionId = crypto.randomUUID();
+  const id = crypto.randomUUID();
   const timestamp = new Date(Date.now() - 3_600_000).toISOString();
-  return sessionFile(join(daemon.dir, `.claude/projects/-work/${sessionId}.jsonl`), (content, fromUser) => {
-    const role = fromUser ? "user" : "assistant";
-    return { type: role, sessionId, cwd: daemon.project, timestamp, entrypoint: "cli", message: { role, content } };
-  }, said);
+  let parentUuid: string | null = null;
+  const directory = daemon.project.replace(/[^a-zA-Z0-9]/g, "-");
+  return { id, ...sessionFile(join(daemon.dir, `.claude/projects/${directory}/${id}.jsonl`), (content, fromUser) => {
+    const [type, uuid] = [fromUser ? "user" : "assistant", crypto.randomUUID()];
+    const row = { parentUuid, isSidechain: false, type, message: { role: type, content }, uuid, timestamp, entrypoint: "cli", cwd: daemon.project, sessionId: id };
+    parentUuid = uuid;
+    return row;
+  }, said) };
+}
+
+function claudeRuns(): boolean {
+  return Bun.spawnSync(["/bin/ps", "-axo", "comm="]).stdout.toString().split("\n").some(line => basename(line.trim()) === "claude");
+}
+
+/** The sessions that the turns of the scripted Claude went on in. */
+function resumed(daemon: Daemon): string[] {
+  return readFileSync(daemon.turnsLog, "utf8").split("\n").filter(Boolean).map(line => JSON.parse(line).resume);
+}
+
+/** The lines of a branch, without the ids and times that every branch has its own of. */
+function rowsOf(text: string): string[] {
+  const rows = text.trimEnd().split("\n").map(line => JSON.parse(line));
+  rows.forEach((row, n) => { text = text.replaceAll(row.uuid, `row-${n}`); });
+  return text.replaceAll(rows[0].sessionId, "session").replaceAll(rows.at(-1).timestamp, "now").split("\n");
 }
