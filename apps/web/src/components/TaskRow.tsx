@@ -148,7 +148,7 @@ function useOpenedPullRequests(source: BosunDataSource, threads: readonly Thread
   const cache = useRef(new Map<ThreadId, { source: BosunDataSource; updatedAt: number; prs: WorkTaskPullRequest[] }>());
   return useMemo(() => {
     const opened = new Map<ThreadId, WorkTaskPullRequest[]>();
-    for (const thread of threads) {
+    for (const thread of threads.flatMap(t => [...(t.earlier ?? []), t])) {
       let entry = cache.current.get(thread.id);
       if (!entry || entry.source !== source || entry.updatedAt !== thread.updatedAt) {
         const snapshot = source.thread(thread.id);

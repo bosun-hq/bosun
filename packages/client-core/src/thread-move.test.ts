@@ -1,0 +1,545 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import {
+  accountKey, addEntry, buildCommand, buildDiscovery, buildGrant, commitThreadKey, createAccount, createDevice, DeviceList,
+  deviceSigner, genesisEntry, joinRequest, newKey, newThread, openCommand, signThreadDeleted, type DeviceIdentity,
+} from "@bosun/identity";
+import { b64u, buildRecord, genesisHash, type RecordBody } from "@bosun/protocol";
+import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, WebLiveSession, type MoveThreadInput } from "./index.ts";
+
+type Wire = Record<string, unknown>;
+
+const sessions: WebLiveSession[] = [];
+afterEach(() => {
+  for (const session of sessions.splice(0)) session.close();
+});
+
+interface FakeThread {
+  machine: DeviceIdentity;
+  nonce: string;
+  key: ReturnType<typeof newKey>;
+  seq: number;
+  prev: Uint8Array;
+  records: Wire[];
+  metas: Wire[];
+  move?: { state: string; to: string };
+}
+
+/** Two clients and three machines that follow §7.3, behind a relay with mailboxes. */
+async function createWorld() {
+  const { keys } = createAccount();
+  const [phone, laptop] = [createDevice("client"), createDevice("client")];
+  const [mac, mini, box] = [createDevice("machine"), createDevice("machine"), createDevice("machine")];
+  const machines = [mac, mini, box];
+  const list = DeviceList.verify([genesisEntry(keys, joinRequest(phone, keys.account), Date.now())], { account: keys.account });
+  for (const device of [laptop, ...machines]) {
+    list.append(addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now()));
+  }
+  const account = accountKey({ list, author: phone, at: Date.now(), signer: deviceSigner(phone) });
+  list.append(account.entry);
+
+  const online = new Set(machines.map(m => m.device));
+  const threads = new Map<string, FakeThread>();
+  const sockets = new Set<Socket>();
+  const mailbox: Wire[] = [];
+  const deletions: Wire[] = [];
+  /** Every command a machine worked on, in order. */
+  const handled: { machine: string; body: Wire }[] = [];
+  let intercept: ((body: Wire, machine: DeviceIdentity) => Wire | "silent" | undefined) | null = null;
+
+  const grants = (to: DeviceIdentity): Wire[] => [
+    ...(account.grants as unknown as Wire[]).filter(g => g.to === to.device),
+    ...[...threads].map(([id, t]) => grant(id, t, to)),
+  ];
+  const grant = (id: string, t: FakeThread, to: DeviceIdentity) =>
+    buildGrant(
+      commitThreadKey(t.key, { account: keys.account, writer: t.machine.device, nonce: t.nonce }, t.machine),
+      { id: to.device, box: to.box.publicKey }, t.machine, list,
+    ) as unknown as Wire & { scope: typeof id };
+  const discovery = (m: DeviceIdentity, threadMove = true) => buildDiscovery({
+    account: keys.account, author: m, seq: 1, accountKey: account.material,
+    inventory: { at: Date.now(), name: `m${machines.indexOf(m)}`, runtimes: [], projects: [], ...(threadMove ? { threadMove: true } : {}) } as never,
+  }) as unknown as Wire;
+
+  class Socket {
+    readyState: number = WebSocket.OPEN;
+    onopen: (() => void) | null = null;
+    onmessage: ((e: { data: string }) => void) | null = null;
+    onclose: ((e: { code: number; reason: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(readonly device: DeviceIdentity) {
+      sockets.add(this);
+      queueMicrotask(() => this.onopen?.());
+    }
+    push(payload: Wire) {
+      if (this.readyState === WebSocket.OPEN) this.onmessage?.({ data: JSON.stringify(payload) });
+    }
+    close() {
+      this.readyState = WebSocket.CLOSED;
+      sockets.delete(this);
+    }
+    send(raw: string) {
+      const msg = JSON.parse(raw) as Wire;
+      switch (msg.t) {
+        case "hello":
+          return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
+        case "auth":
+          return this.push({ v: 0, t: "welcome", online: [this.device.device, ...online], threadDelete: true });
+        case "devs":
+          for (const entry of list.entries) this.push(entry as unknown as Wire);
+          return this.push({ v: 0, t: "devs_end", more: false });
+        case "grants":
+          for (const g of grants(this.device)) this.push(g);
+          return this.push({ v: 0, t: "grants_end", next: 0, more: false });
+        case "discs":
+          for (const m of machines) this.push(discovery(m));
+          return this.push({ v: 0, t: "discs_end", more: false });
+        case "thread_deletions": {
+          const after = msg.after as number;
+          return this.push({ v: 0, t: "thread_deletions_page", id: msg.id, after, next: deletions.length, head: deletions.length, entries: deletions.slice(after) });
+        }
+        case "sub": {
+          const t = threads.get(String(msg.thread));
+          for (const record of t?.records.slice(msg.after as number) ?? []) this.push(record);
+          this.push({ v: 0, t: "page_end", thread: msg.thread, more: false });
+          for (const meta of t?.metas ?? []) this.push(meta);
+          return;
+        }
+        case "meta":
+          threads.get(String(msg.thread))!.metas.push(msg);
+          return broadcast(msg);
+        case "cmd": {
+          mailbox.push(msg);
+          if (online.has(String(msg.to))) queueMicrotask(drain);
+          else this.push({ v: 0, t: "queued", id: msg.id });
+        }
+      }
+    }
+  }
+
+  const broadcast = (payload: Wire) => {
+    for (const socket of [...sockets]) socket.push(payload);
+  };
+  const append = (id: string, body: Partial<Omit<RecordBody, "kind">> & { item: string; kind: string }) => {
+    const t = threads.get(id)!;
+    t.seq += 1;
+    const built = buildRecord({
+      thread: id, epoch: 0, seq: t.seq, prev: t.prev, threadKey: { id: t.key.key, key: t.key.secret },
+      writer: { deviceId: t.machine.device, signingSeed: t.machine.sign.seed },
+      body: { status: "completed", ts: Date.now(), data: {}, ...body } as RecordBody,
+    });
+    t.prev = built.hash;
+    t.records.push(built.envelope as unknown as Wire);
+    broadcast(built.envelope as unknown as Wire);
+  };
+  const open = (id: string, machine: DeviceIdentity, nonce: string, header: Wire) => {
+    const t: FakeThread = { machine, nonce, key: newKey(id), seq: 0, prev: genesisHash(), records: [], metas: [] };
+    threads.set(id, t);
+    for (const socket of sockets) socket.push(grant(id, t, socket.device));
+    append(id, { item: "itm_thread", kind: "thread", data: { machine: machine.device, runtime: "codex", mode: "auto_edit", project: null, createdAt: Date.now(), ...header } });
+  };
+  const recordMove = (id: string, state: string, to: string) => {
+    threads.get(id)!.move = { state, to };
+    append(id, { item: "itm_moved", kind: "thread_moved", data: { state, to } });
+  };
+
+  const rejected = (reason: string, extra: Wire = {}) => ({ outcome: "rejected", reason, ...extra });
+  const work = (body: Wire, machine: DeviceIdentity): Wire => {
+    const id = String(body.thread);
+    const t = threads.get(id);
+    if (body.op === "thread_create") {
+      if (t) return rejected("thread_exists");
+      const { role, home, title, continues } = body;
+      open(id, machine, String(body.nonce), {
+        ...(role ? { role } : {}), ...(home ? { home } : {}), ...(title ? { title } : {}),
+        ...(continues ? { continues: (continues as Wire).thread } : {}),
+      });
+      if (body.context) append(id, { item: "itm_context", kind: "project_context", data: { rev: 1, ...(body.context as Wire) } });
+      return {};
+    }
+    if (!t || t.machine !== machine) return rejected("not_found");
+    const { move } = t;
+    if (body.op === "thread_move") {
+      if (body.phase === "prepare") {
+        if (move?.state === "moved") return rejected("closed", { to: move.to });
+        if (move?.state !== "moving") recordMove(id, "moving", String(body.to));
+        return { move: { to: t.move!.to, package: { blob: "b", fileKey: "k", size: 3 }, skipped: [".env"], schedules: 2, queued: 1 } };
+      }
+      if (move?.state === "moved") return move.to === body.to ? {} : rejected("closed", { to: move.to });
+      recordMove(id, body.phase === "commit" ? "moved" : "cancelled", String(body.to));
+      return {};
+    }
+    if (body.op === "send") {
+      if (move?.state === "moved") return rejected("closed", { to: move.to });
+      if (move?.state === "moving") return rejected("moving", { to: move.to });
+      append(id, { item: `itm_${handled.length}`, kind: "user_message", data: { text: body.text } });
+    }
+    return {};
+  };
+  const execute = (envelope: Wire) => {
+    const machine = machines.find(m => m.device === envelope.to)!;
+    const body = openCommand(envelope, { list, me: machine }).body as Wire;
+    handled.push({ machine: machine.device, body });
+    const answer = intercept?.(body, machine) ?? work(body, machine);
+    if (answer === "silent") return;
+    const result = buildCommand({
+      list, from: machine, to: String(envelope.from), id: `res_${String(envelope.id)}`,
+      body: { op: "command_result", replyTo: envelope.id, outcome: "accepted", at: Date.now(), ...answer },
+    }) as unknown as Wire;
+    for (const socket of [...sockets]) if (socket.device.device === envelope.from) socket.push(result);
+  };
+  const drain = () => {
+    // As §7.3 asks: whatever closes a thread goes before the other commands that waited with it.
+    const due = mailbox.filter(m => online.has(String(m.to)));
+    const commits = (m: Wire) => Number(openCommand(m, { list, me: machines.find(x => x.device === m.to)! }).body.phase === "commit");
+    for (const m of due) mailbox.splice(mailbox.indexOf(m), 1);
+    for (const m of due.sort((a, b) => commits(b) - commits(a))) execute(m);
+  };
+
+  const { thread: old, nonce } = newThread(keys.account, mac.device);
+  open(old, mac, nonce, { title: "修登录" });
+
+  return {
+    phone, laptop, mac, mini, box, old, threads, handled, append, open,
+    newId: (m: DeviceIdentity) => newThread(keys.account, m.device),
+    ops: (m: DeviceIdentity) =>
+      handled.filter(h => h.machine === m.device && ["thread_move", "thread_create", "send"].includes(String(h.body.op)))
+        .map(h => String(h.body.phase ?? h.body.op)),
+    /** Runs a command body again as if it had been on its way all along. */
+    replay: (body: Wire, m: DeviceIdentity) => work(body, m),
+    intercept(handler: typeof intercept) {
+      intercept = handler;
+    },
+    setOnline(m: DeviceIdentity, on: boolean) {
+      if (on) online.add(m.device);
+      else online.delete(m.device);
+      broadcast({ v: 0, t: "presence", device: m.device, online: on });
+      if (on) drain();
+    },
+    deleteThread(id: string) {
+      const t = threads.get(id)!;
+      const marker = signThreadDeleted(list, t.machine, id, t.nonce, { epoch: 0, seq: t.seq, hash: b64u(t.prev) }) as unknown as Wire;
+      deletions.push(marker);
+      broadcast(marker);
+    },
+    async connect(device: DeviceIdentity, localStore = new MemoryLocalStore(), options: { ackMs?: number } = {}) {
+      const keyStore = new MemoryDeviceKeyStore();
+      await saveDeviceKeys(keyStore, device);
+      const session = new WebLiveSession({
+        relayUrl: "ws://127.0.0.1:49997/ws", accountId: keys.account, keyStore, localStore, allowInsecureLoopback: true,
+        openSocket: () => new Socket(device) as unknown as WebSocket,
+        commandAckTimeoutMs: options.ackMs ?? 2_000, moveAckTimeoutMs: options.ackMs ?? 2_000, moveRecoveryDelayMs: 20,
+      });
+      sessions.push(session);
+      await session.start();
+      await until(() => session.machines().length === 3 && session.threads().length > 0);
+      return session;
+    },
+  };
+}
+
+async function until(predicate: () => boolean, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate() && Date.now() < deadline) await Bun.sleep(5);
+  expect(predicate()).toBe(true);
+}
+
+const codeOf = (promise: Promise<unknown>) => promise.then(() => "ok", err => (err as { code?: string }).code);
+const to = (m: DeviceIdentity): MoveThreadInput => ({ machineId: m.device, runtimeId: "codex", permissionMode: "auto_edit" });
+const ids = (session: WebLiveSession) => session.threads().map(t => t.id);
+
+describe("moving a thread whose machine is online", () => {
+  test("the new thread takes over the conversation, package, name, pin and project, and the old one closes", async () => {
+    const w = await createWorld();
+    const chat = w.newId(w.mac);
+    w.open(chat.thread, w.mac, chat.nonce, { title: "项目", role: "project" });
+    w.append(w.old, { item: "u1", kind: "user_message", data: { text: "为什么登录失败" } });
+    w.append(w.old, { item: "a1", kind: "assistant_message", data: { text: "时钟不准" } });
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    await until(() => (phone.thread(w.old)?.items.length ?? 0) === 2);
+    await phone.setThreadPinned(w.old, true);
+
+    const result = await phone.moveThread(w.old, to(w.mini));
+    expect(result).toMatchObject({ skipped: [".env"], skippedMore: 0, schedules: 2, queued: 1, offline: false });
+    expect(w.ops(w.mac)).toEqual(["prepare", "commit"]);
+    const create = w.handled.find(h => h.body.op === "thread_create")!;
+    expect(create.machine).toBe(w.mini.device);
+    expect(create.body).toMatchObject({
+      thread: result.threadId,
+      project: null,
+      continues: { thread: w.old, history: "User:\n为什么登录失败\n\nAssistant:\n时钟不准", package: { blob: "b", fileKey: "k", size: 3 } },
+    });
+    for (const session of [phone, laptop]) {
+      await until(() => ids(session).includes(result.threadId) && !ids(session).includes(w.old));
+      await until(() => session.threads().some(t => t.id === result.threadId && t.title === "修登录" && t.pinned === true));
+      expect(session.threads().find(t => t.id === result.threadId)?.earlier?.map(t => t.id)).toEqual([w.old]);
+      expect(session.threadMove(w.old)).toBeUndefined();
+    }
+    // An old link still writes to the thread that carries on.
+    await laptop.sendMessage(w.old, "继续");
+    expect(w.handled.at(-1)).toMatchObject({ machine: w.mini.device, body: { op: "send", thread: result.threadId } });
+  });
+
+  test("a main chat takes its context along, and its threads follow it", async () => {
+    const w = await createWorld();
+    const chat = w.newId(w.mac);
+    w.open(chat.thread, w.mac, chat.nonce, { title: "项目", role: "project" });
+    w.append(chat.thread, { item: "itm_context", kind: "project_context", data: { rev: 3, goal: "上线", rules: "写测试", decisions: [] } });
+    const phone = await w.connect(w.phone);
+    await until(() => phone.thread(chat.thread)?.summary.projectContext?.rev === 3);
+    const { threadId } = await phone.moveThread(chat.thread, to(w.mini));
+    expect(w.handled.find(h => h.body.op === "thread_create")!.body).toMatchObject({
+      role: "project", title: "项目", context: { goal: "上线", rules: "写测试", decisions: [] },
+    });
+    // A Thread opened on a third machine needs a copy, also when the caller still names the old chat's successor.
+    const child = await phone.createThread({ machineId: w.box.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", home: threadId, title: "t", text: "" });
+    expect(w.handled.find(h => h.body.thread === child)!.body).toMatchObject({ home: threadId, context: { goal: "上线" } });
+  });
+
+  test("two devices at once end up with one new thread", async () => {
+    const w = await createWorld();
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    const [first, second] = await Promise.allSettled([phone.moveThread(w.old, to(w.mini)), laptop.moveThread(w.old, to(w.box))]);
+    const won = [first, second].filter(r => r.status === "fulfilled");
+    expect(won.length).toBe(1);
+    const winner = (won[0] as PromiseFulfilledResult<{ threadId: string }>).value.threadId;
+    expect(([first, second].find(r => r.status === "rejected") as PromiseRejectedResult).reason).toMatchObject({ code: "moving", to: winner });
+    expect(w.handled.filter(h => h.body.op === "thread_create").length).toBe(1);
+    for (const session of [phone, laptop]) await until(() => ids(session).join() === winner);
+  });
+
+  test("a machine that refuses to pack changes nothing", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    w.intercept(body => (body.op === "thread_move" ? { outcome: "rejected", reason: "submodules" } : undefined));
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("submodules");
+    w.intercept(null);
+    expect(w.ops(w.mini)).toEqual([]);
+    expect(phone.threadMove(w.old)).toBeUndefined();
+    await phone.sendMessage(w.old, "还在");
+  });
+
+  test("a new machine that refuses gives the thread back", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    w.intercept(body => (body.op === "thread_create" ? { outcome: "rejected", reason: "package_unavailable" } : undefined));
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("package_unavailable");
+    expect(w.ops(w.mac)).toEqual(["prepare", "cancel"]);
+    await until(() => phone.thread(w.old)?.summary.move?.state === "cancelled");
+    expect(phone.threadMove(w.old)).toBeUndefined();
+    await phone.sendMessage(w.old, "还在");
+    expect(w.handled.at(-1)!.body.thread).toBe(w.old);
+  });
+
+  test("an unanswered freeze is taken back, since no new thread was asked for", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    w.intercept((body, m) => {
+      if (body.phase !== "prepare") return undefined;
+      w.replay(body, m);
+      return "silent";
+    });
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("delivery_unknown");
+    expect(w.ops(w.mac)).toEqual(["prepare", "cancel"]);
+    expect(w.ops(w.mini)).toEqual([]);
+    expect(phone.threadMove(w.old)).toBeUndefined();
+  });
+});
+
+describe("a move that stops halfway", () => {
+  test("an unanswered creation is not a failure: the move completes when the new thread appears", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    let late: Wire | undefined;
+    w.intercept(body => {
+      if (body.op !== "thread_create") return undefined;
+      late = body;
+      return "silent";
+    });
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("delivery_unknown");
+    expect(w.ops(w.mac)).toEqual(["prepare"]);
+    const status = phone.threadMove(w.old)!;
+    expect(status).toMatchObject({ step: "stopped", machineId: w.mini.device, canFinish: true });
+    expect(status.cancelAt).toBeGreaterThan(Date.now());
+    expect(await codeOf(phone.cancelMove(w.old))).toBe("too_early");
+
+    w.replay(late!, w.mini);
+    await until(() => ids(phone).join() === String(late!.thread));
+    await until(() => w.ops(w.mac).at(-1) === "commit");
+  });
+
+  test("the device that started it can go on after a restart, under the same ID", async () => {
+    const w = await createWorld();
+    const store = new MemoryLocalStore();
+    const phone = await w.connect(w.phone, store);
+    w.intercept(body => (body.op === "thread_create" ? "silent" : undefined));
+    const lost = codeOf(phone.moveThread(w.old, to(w.mini)));
+    await until(() => w.ops(w.mini).length === 1);
+    phone.close();
+    expect(await lost).toBe("delivery_unknown");
+    w.intercept(null);
+
+    const again = await w.connect(w.phone, store);
+    await until(() => again.threadMove(w.old)?.canFinish === true);
+    const { threadId } = await again.finishMove(w.old);
+    const creates = w.handled.filter(h => h.body.op === "thread_create").map(h => h.body.thread);
+    expect(creates).toEqual([threadId, threadId]);
+    await until(() => ids(again).join() === threadId);
+  });
+
+  test("another device sees a client that died after the freeze, waits, and then cancels", async () => {
+    const w = await createWorld();
+    const laptop = await w.connect(w.laptop);
+    const gone = w.newId(w.mini).thread;
+    w.replay({ op: "thread_move", phase: "prepare", thread: w.old, to: gone }, w.mac);
+    await until(() => laptop.threadMove(w.old)?.step === "stopped");
+    expect(laptop.threadMove(w.old)).toMatchObject({ canFinish: false });
+    expect(await codeOf(laptop.sendMessage(w.old, "在吗"))).toBe("moving");
+    expect(await codeOf(laptop.finishMove(w.old))).toBe("not_here");
+    expect(await codeOf(laptop.cancelMove(w.old))).toBe("too_early");
+
+    w.append(w.old, { item: "itm_moved", kind: "thread_moved", ts: Date.now() - 60 * 60_000, data: { state: "moving", to: gone } });
+    await until(() => laptop.threadMove(w.old)!.cancelAt! < Date.now());
+    await laptop.cancelMove(w.old);
+    await until(() => laptop.threadMove(w.old) === undefined);
+    await laptop.sendMessage(w.old, "在吗");
+  });
+
+  test("another device finishes a move whose client died before the last step", async () => {
+    const w = await createWorld();
+    const laptop = await w.connect(w.laptop);
+    const next = w.newId(w.mini);
+    w.replay({ op: "thread_move", phase: "prepare", thread: w.old, to: next.thread }, w.mac);
+    w.open(next.thread, w.mini, next.nonce, { continues: w.old });
+    await until(() => ids(laptop).join() === next.thread);
+    await until(() => laptop.threads()[0]!.title === "修登录");
+    expect(w.threads.get(w.old)!.move).toEqual({ state: "moved", to: next.thread });
+  });
+
+  test("a new thread that appears after the cancel still wins", async () => {
+    const w = await createWorld();
+    const laptop = await w.connect(w.laptop);
+    const next = w.newId(w.mini);
+    w.replay({ op: "thread_move", phase: "prepare", thread: w.old, to: next.thread }, w.mac);
+    w.replay({ op: "thread_move", phase: "cancel", thread: w.old, to: next.thread }, w.mac);
+    await until(() => laptop.thread(w.old)?.summary.move?.state === "cancelled");
+    w.open(next.thread, w.mini, next.nonce, { continues: w.old });
+    await until(() => ids(laptop).join() === next.thread);
+    expect(w.ops(w.mac)).toEqual(["commit"]);
+  });
+
+  test("a thread that only claims to continue another changes nothing", async () => {
+    const w = await createWorld();
+    const laptop = await w.connect(w.laptop);
+    const next = w.newId(w.mini);
+    w.open(next.thread, w.mini, next.nonce, { continues: w.old });
+    await until(() => ids(laptop).includes(next.thread));
+    await Bun.sleep(80);
+    expect(ids(laptop)).toContain(w.old);
+    expect(w.ops(w.mac)).toEqual([]);
+  });
+});
+
+describe("moving a thread whose machine is offline", () => {
+  test("the new thread starts without a package, and the old machine closes its own once it is back", async () => {
+    const w = await createWorld();
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    w.setOnline(w.mac, false);
+    await until(() => phone.machines().some(m => !m.online));
+    await phone.sendMessage(w.old, "之前发的");
+    expect(phone.waitingMessages(w.old).length).toBe(1);
+    const { threadId, offline } = await phone.moveThread(w.old, to(w.mini));
+    expect(offline).toBe(true);
+    expect((w.handled.find(h => h.body.op === "thread_create")!.body.continues as Wire).package).toBeUndefined();
+    for (const session of [phone, laptop]) await until(() => ids(session).join() === threadId);
+
+    w.setOnline(w.mac, true);
+    await until(() => w.threads.get(w.old)!.move?.state === "moved");
+    // The old machine refused the message for good, so it was sent once more to the new thread.
+    await until(() => w.handled.some(h => h.body.op === "send" && h.body.thread === threadId && h.body.text === "之前发的"));
+    expect(phone.waitingMessages(w.old)).toEqual([]);
+    expect(w.threads.get(w.old)!.records.length).toBe(2);
+  });
+
+  test("two devices at once agree on one, and the other stays as a thread", async () => {
+    const w = await createWorld();
+    const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+    w.setOnline(w.mac, false);
+    await until(() => [phone, laptop].every(s => s.machines().some(m => !m.online)));
+    const [a, b] = await Promise.all([phone.moveThread(w.old, to(w.mini)), laptop.moveThread(w.old, to(w.box))]);
+    for (const session of [phone, laptop]) await until(() => ids(session).length === 2 && !ids(session).includes(w.old));
+    const chosen = () => [phone, laptop].map(s => s.threads().find(t => t.earlier)?.id);
+    await until(() => new Set(chosen()).size === 1);
+
+    w.setOnline(w.mac, true);
+    await until(() => w.threads.get(w.old)!.move?.state === "moved");
+    // Whichever commit the old machine read first decides from now on.
+    const final = w.threads.get(w.old)!.move!.to;
+    await until(() => chosen().every(id => id === final));
+    for (const session of [phone, laptop]) expect(ids(session).sort()).toEqual([a.threadId, b.threadId].sort());
+  });
+
+  test("any device closes the old thread when its machine comes back without having heard of it", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    w.setOnline(w.mac, false);
+    await until(() => phone.machines().some(m => !m.online));
+    const { threadId } = await phone.moveThread(w.old, to(w.mini));
+    phone.close();
+    // The mailbox kept the commit for 7 days only.
+    w.intercept(body => (body.phase === "commit" ? "silent" : undefined));
+    w.setOnline(w.mac, true);
+    w.intercept(null);
+    expect(w.threads.get(w.old)!.move).toBeUndefined();
+    const laptop = await w.connect(w.laptop);
+    await until(() => w.threads.get(w.old)!.move?.to === threadId);
+    expect(ids(laptop)).toEqual([threadId]);
+  });
+
+  test("a machine that cannot hand threads over is refused before anything is sent", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    for (const machine of phone.machines()) delete machine.supportsThreadMove;
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("unsupported");
+    expect(w.ops(w.mac)).toEqual([]);
+  });
+});
+
+describe("messages to a thread that moved", () => {
+  test("a clear refusal sends the message to the new thread, once", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    const next = w.newId(w.mini);
+    w.open(next.thread, w.mini, next.nonce, {});
+    await until(() => ids(phone).length === 2);
+    // This device has not heard of the move yet.
+    w.intercept(body => (body.op === "send" && body.thread === w.old ? { outcome: "rejected", reason: "closed", to: next.thread } : undefined));
+    await phone.sendMessage(w.old, "继续");
+    expect(w.handled.filter(h => h.body.op === "send").map(h => h.body.thread)).toEqual([w.old, next.thread]);
+  });
+
+  test("an unknown delivery is never sent again", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    w.intercept(body => (body.op === "send" ? "silent" : undefined));
+    expect(await codeOf(phone.sendMessage(w.old, "继续"))).toBe("delivery_unknown");
+    await phone.moveThread(w.old, to(w.mini));
+    await Bun.sleep(80);
+    expect(w.handled.filter(h => h.body.op === "send").length).toBe(1);
+  });
+
+  test("a refusal that names a thread this device cannot read keeps the message here", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    w.intercept(body => (body.op === "send" ? { outcome: "rejected", reason: "closed", to: w.newId(w.mini).thread } : undefined));
+    expect(await codeOf(phone.sendMessage(w.old, "继续"))).toBe("closed");
+  });
+});
+
+test("deleting the thread that carries on removes the whole chain", async () => {
+  const w = await createWorld();
+  const [phone, laptop] = [await w.connect(w.phone), await w.connect(w.laptop)];
+  const { threadId } = await phone.moveThread(w.old, to(w.mini));
+  await until(() => ids(laptop).join() === threadId);
+  w.deleteThread(threadId);
+  for (const session of [phone, laptop]) await until(() => ids(session).length === 0);
+});

@@ -24,18 +24,22 @@ export interface ProjectHomes {
 
 /** Orders two main chats of one project the same way on every device. A chat of unknown age counts as the newest. */
 function olderChatFirst(a: ThreadSummary, b: ThreadSummary): number {
-  const [x, y] = [a.createdAt ?? Infinity, b.createdAt ?? Infinity];
+  // A chat that moved to another machine keeps the age it started with.
+  const [p, q] = [a.earlier?.[0] ?? a, b.earlier?.[0] ?? b];
+  const [x, y] = [p.createdAt ?? Infinity, q.createdAt ?? Infinity];
   if (x !== y) return x < y ? -1 : 1;
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  return p.id < q.id ? -1 : p.id > q.id ? 1 : 0;
 }
 
+/** Moving to another machine keeps the project, also when its directory there is a different one. */
 function chatProjectKey(chat: ThreadSummary, projects: ProjectIndex): string {
-  const project = projects.resolve(chat.location);
-  return project.scratch ? `chat:${chat.id}` : project.key;
+  const places = [...(chat.earlier ?? []), chat].map(t => projects.resolve(t.location));
+  return places.find(p => !p.scratch)?.key ?? `chat:${(chat.earlier?.[0] ?? chat).id}`;
 }
 
 /**
- * Finds every project and its main chat.
+ * Finds every project and its main chat. `threads` holds the last thread of each chain, as `BosunDataSource.threads`
+ * returns them.
  *
  * Two devices can start a main chat for the same project at once. The one created first is used, and the other shows
  * as a normal session. An archived chat is never used, so archiving it lets the user start over.
@@ -59,8 +63,11 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
     });
   }
 
-  const byChat = new Map([...byKey.values()].flatMap(home => (home.chat ? [[home.chat.id, home] as const] : [])));
-  const threadById = new Map(threads.map(t => [t.id, t]));
+  const byChat = new Map([...byKey.values()].flatMap(home => (home.chat
+    ? [home.chat, ...(home.chat.earlier ?? [])].map(t => [t.id, home] as const)
+    : [])));
+  // Links to a thread that moved lead to the one that carries on.
+  const threadById = new Map(threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
   const activeAt = new Map<string, number>();
 
   const ofThread = (threadId: ThreadId): ProjectHome | undefined => {
@@ -91,7 +98,7 @@ export function buildProjectHomes(machines: readonly Machine[], threads: readonl
 /** The same data source, showing only one project. A null key shows what belongs to no project. */
 export function projectSource(source: BosunDataSource, homes: ProjectHomes, projectKey: string | null): BosunDataSource {
   const threads = source.threads().filter(t => (homes.ofThread(t.id)?.key ?? null) === projectKey);
-  const ids = new Set(threads.map(t => t.id));
+  const ids = new Set(threads.flatMap(t => [t.id, ...(t.earlier ?? []).map(e => e.id)]));
   const has = (threadId: ThreadId) => ids.has(threadId);
   const own: Partial<BosunDataSource> = {
     threads: () => threads,
