@@ -162,7 +162,9 @@ jobs:
   ios-native:
     # Compiles the client's native crates for iOS; macOS and Linux builds do not compile their iOS-only code.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-26
+    # GitHub cancels the job after 15 minutes when its arm64 macOS pool has no free runner. The targets below are
+    # cross-compiled, so the Intel pool checks the same code.
+    runs-on: macos-26-intel
     permissions:
       contents: read
     timeout-minutes: 40
@@ -226,3 +228,41 @@ jobs:
           echo "bosund version: $actual_version"
           test "$actual_version" = "bosun $expected_version"
           crates/bosund/target/release/bosund __check-event-loop-watchdog
+  desktop-rust:
+    # Drafts skip CI until marked ready.
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # One test starts the real TypeScript daemon from apps/bosund.
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.3
+      - run: bun install --frozen-lockfile
+      - name: Install the libraries the GPUI app links against
+        timeout-minutes: 10
+        run: bash .github/scripts/install-apt-packages.sh --no-install-recommends libfontconfig-dev libxkbcommon-dev libxkbcommon-x11-dev
+      - name: Install the pinned Rust toolchain
+        run: |
+          set -euo pipefail
+          if command -v rustup >/dev/null; then
+            rustup toolchain install 1.100.0 --profile minimal
+          else
+            rustup_dir=$(mktemp -d "$RUNNER_TEMP/bosun-rustup.XXXXXX")
+            curl --fail --location --silent --show-error --retry 3 https://sh.rustup.rs \
+              --output "$rustup_dir/rustup-init.sh"
+            sh "$rustup_dir/rustup-init.sh" -y --no-modify-path --profile minimal --default-toolchain 1.100.0
+            rm -rf -- "$rustup_dir"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          echo 'RUSTUP_TOOLCHAIN=1.100.0' >> "$GITHUB_ENV"
+      # Tests marked cfg(target_os = "macos") (webview.rs and power.rs) are not compiled on this runner.
+      - name: Test the native desktop app
+        run: cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace --no-fail-fast
