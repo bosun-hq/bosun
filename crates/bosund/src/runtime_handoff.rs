@@ -255,13 +255,26 @@ pub(crate) fn recovered(records: &[RecordBody], runtime: &str, scratch: bool) ->
 /// The input is verified writer order, excluding the current turn. Account
 /// for the JSON escaping, separators and framing in the UTF-8 byte limit.
 pub(crate) fn excerpt(records: &[RecordBody], source: &str, target: &str, scratch: bool) -> String {
+    excerpt_of(records, |_| true, source, target, scratch)
+}
+
+/// The excerpt for a session that has the conversation up to a switch: only the items changed since.
+pub(crate) fn excerpt_since(
+    records: &[RecordBody], since: &HashSet<String>, source: &str, target: &str, scratch: bool,
+) -> String {
+    excerpt_of(records, |body| since.contains(&body.item), source, target, scratch)
+}
+
+fn excerpt_of(
+    records: &[RecordBody], kept: impl Fn(&RecordBody) -> bool, source: &str, target: &str, scratch: bool,
+) -> String {
     let header = json!({
         "source": workspace(source, scratch), "destination": workspace(target, scratch),
         "workspace": "same",
     });
     let prefix = format!("{OPEN}{header}\n[");
     let left = BUDGET - prefix.len() - CLOSE.len();
-    let selected = select(records, |_| true, scratch, left);
+    let selected = select(records, kept, scratch, left);
     format!("{prefix}{}{CLOSE}", selected.join(","))
 }
 

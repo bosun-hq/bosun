@@ -21,6 +21,49 @@ pub(super) struct ApprovalRequests {
     pub withdrawn: oneshot::Receiver<()>,
 }
 
+/// The patch of each file change that runs, by item.
+#[derive(Default)]
+pub(super) struct Patches {
+    items: StdMutex<HashMap<String, Value>>,
+    changed: watch::Sender<()>,
+}
+
+impl Patches {
+    fn get(&self, item: &str) -> Option<Value> {
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).get(item).cloned()
+    }
+
+    pub(super) fn set(&self, item: &str, changes: Option<Value>) {
+        let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
+        match changes {
+            Some(changes) => items.insert(item.to_owned(), changes),
+            None => items.remove(item),
+        };
+        self.changed.send_replace(());
+    }
+
+    /// Waits until the item has another patch than `shown`, or none.
+    async fn changed(&self, item: &str, shown: Option<&Value>) -> Option<Value> {
+        let mut changes = self.changed.subscribe();
+        loop {
+            let now = self.get(item);
+            if now.as_ref() != shown {
+                return now;
+            }
+            if changes.changed().await.is_err() {
+                return None;
+            }
+        }
+    }
+}
+
+enum Asked {
+    /// `None` is a cancelled request.
+    Answered(Option<ApprovalChoice>),
+    /// The request asks for something else than the card shows.
+    Changed,
+}
+
 struct Card {
     kind: ApprovalType,
     action_kind: ActionKind,
@@ -72,7 +115,7 @@ impl ApprovalRequests {
         scopes
     }
 
-    pub(super) async fn command(self, params: Value) {
+    pub(super) async fn command(mut self, params: Value) {
         if self.mode == PermissionMode::FullAccess {
             return self.decide("acceptForSession").await;
         }
@@ -164,50 +207,77 @@ impl ApprovalRequests {
             changes: None,
             exact_key,
         };
-        self.ask(ctx, &params, card, feedback, |choice| json!({ "decision": match choice {
+        let Asked::Answered(choice) = self.ask(&ctx, &params, card, feedback, std::future::pending()).await else {
+            return;
+        };
+        self.decide(match choice {
             Some(ApprovalChoice::ApproveOnce) => "accept",
             // Bosun remembers the command itself. Name only decisions that Codex offered.
             Some(ApprovalChoice::ApproveSession) if session_offered => "acceptForSession",
             Some(ApprovalChoice::ApproveSession) => "accept",
             Some(ApprovalChoice::Decline) => "decline",
             Some(ApprovalChoice::Cancel) | None => "cancel",
-        }})).await;
+        }).await;
     }
 
-    pub(super) async fn file_change(self, params: Value, patches: &Mutex<HashMap<String, Value>>) {
+    pub(super) async fn file_change(mut self, params: Value, patches: &Patches) {
         if self.mode == PermissionMode::FullAccess {
             return self.decide("accept").await;
-        }
-        let changes = match params.get("changes").filter(|v| v.is_array()) {
-            Some(changes) => changes.clone(),
-            None => match params["itemId"].as_str() {
-                Some(id) => {
-                    let key = super::patch_key(&params, id);
-                    patches.lock().await.get(&key).cloned().unwrap_or_else(|| json!([]))
-                }
-                None => json!([]),
-            },
-        };
-        // Nobody can decide about a change they cannot see.
-        if changes.as_array().is_none_or(Vec::is_empty) {
-            return self.decide("decline").await;
         }
         let Some(ctx) = self.interaction.clone() else {
             return self.decide("decline").await;
         };
+        if let Some(changes) = params.get("changes").filter(|v| v.is_array()) {
+            self.file_changes(&ctx, &params, changes, std::future::pending()).await;
+            return;
+        }
+        let item = super::patch_key(&params, params["itemId"].as_str().unwrap_or(""));
+        // The patch can come after the request, but nobody can decide without it.
+        let Ok(mut patch) = tokio::time::timeout(Duration::from_secs(5), patches.changed(&item, None)).await else {
+            return self.decide("decline").await;
+        };
+        while let Some(shown) = patch {
+            if !self.file_changes(&ctx, &params, &shown, patches.changed(&item, Some(&shown))).await {
+                return;
+            }
+            patch = patches.get(&item);
+        }
+    }
+
+    /// Decides about one patch. Returns true when `changed` came first and nothing was decided.
+    async fn file_changes(
+        &mut self,
+        ctx: &RuntimeInteractionCtx,
+        params: &Value,
+        changes: &Value,
+        changed: impl std::future::Future<Output = Option<Value>>,
+    ) -> bool {
+        // Nobody can decide about a change they cannot see.
+        if changes.as_array().is_none_or(Vec::is_empty) {
+            self.decide("decline").await;
+            return false;
+        }
         let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
-        let target = FileTargets::read(&root, &params, &changes);
+        let target = FileTargets::read(&root, params, changes);
         let action = json!({
             "changes": target.bound,
             "grantRoot": params.get("grantRoot").cloned().unwrap_or(Value::Null),
         });
         let cwd = self.cwd.to_string_lossy().into_owned();
-        let exact_key = self.exact_key(&ctx, &cwd, ApprovalType::FileChange, &action);
+        let exact_key = self.exact_key(ctx, &cwd, ApprovalType::FileChange, &action);
         let mut policy_action = target.policy;
+        let codex_home = crate::runtimes::sign_in::codex_auth_file().parent().map(Path::to_owned);
+        crate::runtimes::protected_paths::guard(&mut policy_action, ctx, &root, codex_home).await;
         policy_action.exact_action_key = exact_key.clone();
-        match self.evaluate(&ctx, &policy_action) {
-            RuleEffect::Allow => return self.decide("accept").await,
-            RuleEffect::Deny => return self.decide("decline").await,
+        match self.evaluate(ctx, &policy_action) {
+            RuleEffect::Allow => {
+                self.decide("accept").await;
+                return false;
+            }
+            RuleEffect::Deny => {
+                self.decide("decline").await;
+                return false;
+            }
             RuleEffect::Ask => {}
         }
         let rememberable = !policy_action.protected_edit && !policy_action.outside_project && !self.child;
@@ -224,22 +294,28 @@ impl ApprovalRequests {
             tool,
             action,
             choices,
-            scopes: self.scopes(&ctx, rememberable),
-            cwd,
+            scopes: self.scopes(ctx, rememberable),
             command: None,
-            changes: Some(changes),
+            changes: Some(crate::runtimes::approval_display::changes(
+                &codex_file_changes(&json!({ "changes": changes })), &self.cwd,
+            )),
+            cwd,
             exact_key,
         };
-        self.ask(ctx, &params, card, false, |choice| json!({ "decision": match choice {
+        let Asked::Answered(choice) = self.ask(ctx, params, card, false, changed).await else {
+            return true;
+        };
+        self.decide(match choice {
             Some(ApprovalChoice::ApproveOnce) => "accept",
             Some(ApprovalChoice::ApproveSession) => "acceptForSession",
             Some(ApprovalChoice::Decline) => "decline",
             Some(ApprovalChoice::Cancel) | None => "cancel",
-        }})).await;
+        }).await;
+        false
     }
 
     /// More sandbox permissions for the rest of the turn.
-    pub(super) async fn permissions(self, params: Value) {
+    pub(super) async fn permissions(mut self, params: Value) {
         let requested = &params["permissions"];
         let mut granted = Map::new();
         for key in ["network", "fileSystem"] {
@@ -272,20 +348,20 @@ impl ApprovalRequests {
             changes: None,
             exact_key: None,
         };
-        self.ask(ctx, &params, card, false, |choice| {
-            answer(if choice == Some(ApprovalChoice::ApproveOnce) { granted } else { Map::new() })
-        }).await;
+        if let Asked::Answered(choice) = self.ask(&ctx, &params, card, false, std::future::pending()).await {
+            self.reply(answer(if choice == Some(ApprovalChoice::ApproveOnce) { granted } else { Map::new() })).await;
+        }
     }
 
-    /// Shows the card, waits, records the answer and replies. `None` is a cancelled request.
+    /// Shows the card, waits and records the answer. The caller replies.
     async fn ask(
-        mut self,
-        ctx: RuntimeInteractionCtx,
+        &mut self,
+        ctx: &RuntimeInteractionCtx,
         params: &Value,
         card: Card,
         feedback: bool,
-        result: impl FnOnce(Option<ApprovalChoice>) -> Value,
-    ) {
+        changed: impl std::future::Future<Output = Option<Value>>,
+    ) -> Asked {
         let request = new_interaction_id("apr");
         let item = new_interaction_id("itm");
         let native = json!({
@@ -335,11 +411,11 @@ impl ApprovalRequests {
         let bind = compute_bind_digest(&details.bind_input(&request))
             .unwrap_or_else(|_| sha256_b64u(&request));
         if self.turn_gen.load(Ordering::SeqCst) != self.req_turn_gen {
-            return self.reply(result(None)).await;
+            return Asked::Answered(None);
         }
         // A subagent can outlive the turn that shows its cards.
         let Some(tx) = self.events.clone().filter(|tx| !tx.is_closed()) else {
-            return self.reply(result(Some(ApprovalChoice::Decline))).await;
+            return Asked::Answered(Some(ApprovalChoice::Decline));
         };
         let answer = ctx.broker.register_approval(&self.thread_id, &request, &bind, details);
         let _ = tx.send(TurnEvent::ApprovalRequested {
@@ -351,7 +427,14 @@ impl ApprovalRequests {
             summary: card.summary,
             detail,
         });
+        let mut stale = false;
         let resolution = tokio::select! {
+            biased;
+            _ = changed => {
+                stale = true;
+                ctx.broker.cancel_approval(&self.thread_id, &request, "action_changed");
+                None
+            }
             resolution = answer => resolution.ok(),
             Ok(()) = &mut self.withdrawn => {
                 ctx.broker.cancel_approval(&self.thread_id, &request, "resolved_elsewhere");
@@ -365,7 +448,7 @@ impl ApprovalRequests {
         let _ = tx.send(codex_approval_outcome(item, request, decision, resolution.filter(|_| {
             feedback && self.turn_gen.load(Ordering::SeqCst) == self.req_turn_gen
         })));
-        self.reply(result(choice)).await;
+        if stale { Asked::Changed } else { Asked::Answered(choice) }
     }
 }
 

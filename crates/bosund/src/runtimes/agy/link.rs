@@ -559,6 +559,9 @@ impl Link {
         // The grant is known before the CLI can act on it.
         let allowed = option.is_some_and(|(allow, _)| allow);
         guard(&self.integrity).answered(tool, id, allowed, merged);
+        if !allowed {
+            self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
+        }
         let reply = option.map_or_else(
             || acp_cancelled_permission_reply(id),
             |(_, option)| acp_allow_once_permission_reply(id, option),
@@ -584,8 +587,11 @@ impl Link {
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            let (policy, kind, label, action, summary, mut detail, exact_key) =
+            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
+            if kind == ApprovalType::FileChange {
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, None).await;
+            }
             let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
             match ctx.permissions.evaluate(mode, &policy, &self.policy_scope(&ctx)) {
                 RuleEffect::Allow => {
@@ -730,15 +736,16 @@ impl Link {
             questions: shown,
         });
         self.open_card(Card::Question(request_id.clone()));
-        let (declined, result) = match answered.await {
-            Ok(answer) if answer.decline => (true, json!({ "action": "decline" })),
-            Ok(answer) if !answer.cancelled => {
+        let resolution = answered.await.ok();
+        let (declined, result) = match &resolution {
+            Some(answer) if answer.decline => (true, json!({ "action": "decline" })),
+            Some(answer) if !answer.cancelled => {
                 let content = Value::Object(form.build_accept_content(&answer.answer));
                 (false, json!({ "action": "accept", "content": content }))
             }
             _ => (true, json!({ "action": "cancel" })),
         };
-        self.emit(TurnEvent::QuestionResolved { item_id, request_id, declined });
+        self.emit(TurnEvent::QuestionResolved { item_id, request_id, declined, resolution });
         self.write(&reply(result)).await;
     }
 }

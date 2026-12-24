@@ -112,7 +112,7 @@ use crate::terminal::{
 use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
+    parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -685,6 +685,7 @@ pub async fn start_daemon(
                 .collect(),
         ),
         stopped_runs: Mutex::default(),
+        steered_files: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
@@ -1232,6 +1233,7 @@ pub struct RecordHeaderPeek<'a> {
 fn is_reconcilable_active(kind: &str, status: &str) -> bool {
     // A provided secret stays usable until it is deleted, and it does not survive a restart.
     (kind == "secret_request" && matches!(status, "waiting" | "completed"))
+        || (kind == "run_progress" && status == "pending")
         || matches!(status, "waiting" | "running")
             && matches!(
                 kind,
@@ -1543,6 +1545,7 @@ pub(crate) struct EngineShared {
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
     /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
     pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
+    pub(crate) steered_files: crate::turn_attachments::SteeredFiles,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
         Option<
@@ -1576,6 +1579,9 @@ impl EngineShared {
             &crate::runtimes::sign_in::codex_auth_file(),
             self.permissions.path().parent(),
         );
+        let key = runtime.summary.api_key_auth == Some(true)
+            || (runtime.id == RuntimeId::Claude && crate::runtimes::claude::api_key().is_some());
+        self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
     fn create_runtime_adapter(
@@ -2088,7 +2094,7 @@ impl EngineShared {
                         .config
                         .lock()
                         .unwrap()
-                        .disabled_runtimes
+                        .runtimes_off()
                         .iter()
                         .any(|d| d == st.runtime.as_str());
                     if runtime_disabled {
@@ -2880,7 +2886,7 @@ impl EngineShared {
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
-        if let Some(ended) = self.run_progress.before(thread_id, body) {
+        for ended in self.run_progress.before(thread_id, body) {
             self.append_thread_record(thread_id, state, &ended)?;
         }
         let described = self.limits.describe(thread_id, body);
@@ -4107,6 +4113,7 @@ impl Drop for ActiveRunGuard {
                 }
             }
         }
+        crate::turn_attachments::release(&self.shared.steered_files, &self.run_id);
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
             runtime.spawn(async move {
@@ -4631,7 +4638,7 @@ impl EngineTurnDispatcher {
                     .config
                     .lock()
                     .unwrap()
-                    .disabled_runtimes
+                    .runtimes_off()
                     .iter()
                     .any(|d| d == runtime.as_str());
 
@@ -4773,15 +4780,29 @@ impl EngineTurnDispatcher {
 
             // A switch only selects the destination. Supply the historical data
             // to the adapter on its first turn, never to the visible message,
-            // the queue, task results or another thread. No adapter currently
-            // verifies native injection, so use the bounded §10.3 fallback.
+            // the queue, task results or another thread. A runtime that had the
+            // thread before goes on in its old session, and gets what came since.
             let runtime_epoch = thread_meta.as_ref().map_or(0, |st| st.runtime_epoch);
+            let mut parked_sid = None;
+            let mut whole_handoff = None;
             let mut handoff = match self.shared.events.pending_runtime_context(
                 thread_id, runtime_epoch, runtime,
             ) {
-                Ok(Some((source, records))) => Some(crate::runtime_handoff::excerpt(
-                    &records, &source, runtime.as_str(), project_id.is_none(),
-                )),
+                Ok(Some((source, records))) => {
+                    let (target, scratch) = (runtime.as_str(), project_id.is_none());
+                    whole_handoff = Some(crate::runtime_handoff::excerpt(&records, &source, target, scratch));
+                    match self.shared.events.parked_session(thread_id, runtime) {
+                        Ok(Some((sid, since))) => {
+                            parked_sid = Some(sid);
+                            Some(crate::runtime_handoff::excerpt_since(&records, &since, &source, target, scratch))
+                        }
+                        Ok(None) => whole_handoff.clone(),
+                        Err(err) => {
+                            warn!(thread = %thread_id, error = %err, "the earlier session of this runtime is unavailable");
+                            whole_handoff.clone()
+                        }
+                    }
+                }
                 Ok(None) => None,
                 Err(err) => {
                     warn!(thread = %thread_id, error = %err, "runtime handoff history unavailable");
@@ -4793,41 +4814,8 @@ impl EngineTurnDispatcher {
                 &self.shared, thread_id, thread_meta.as_ref().and_then(|t| t.last_header.as_ref()),
             );
 
-            // Materialize encrypted blob attachments via multi-device DaemonBlobBackend
-            // (local encrypted cache -> User S3 by storageId -> server-managed Better Upload S3).
             let materialized = if !attachments.is_empty() {
-                let backend_opt = self.shared.blob_backend.lock().unwrap().clone();
-                let result = if let Some(backend) = backend_opt {
-                    let copy = self.shared.account_copy_of(thread_id);
-                    let route = match copy {
-                        Some(_) => DirectRouteTarget::Remote,
-                        None => self.shared.thread_route(thread_id),
-                    };
-                    let relay = self.shared.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
-                    let (scoped, connected) = {
-                        let status = relay.as_ref().map(|rx| rx.borrow());
-                        (attachment_thread_scoped(route, status.as_deref()),
-                            matches!(status.as_deref(), Some(RemoteRelayStatus::Connected { .. })))
-                    };
-                    let result = materialize_attachments_with_scope(
-                        &self.shared.paths.home, copy.as_deref().unwrap_or(thread_id), &attachments, &backend, scoped,
-                    ).await;
-                    if result.is_err() {
-                        warn!(?route, scoped, connected, "attachment dispatch scope at request time");
-                    }
-                    result
-                } else {
-                    let broker = self.shared.local_broker.lock().unwrap().clone();
-                    match broker {
-                        Some(broker) => materialize_attachments(
-                            &self.shared.paths.home, thread_id, &attachments, broker.blobs(),
-                        ),
-                        None => Err(crate::thread_ops::ThreadOpError::new(
-                            "attachment_unavailable", "attachment storage unavailable",
-                        )),
-                    }
-                };
-                match result {
+                match crate::turn_attachments::read(&self.shared, thread_id, &attachments).await {
                     Ok(files) => Some(files),
                     Err(err) => {
                         warn!(thread = %thread_id, code = err.code(), "failed to materialize attachments");
@@ -4909,9 +4897,9 @@ impl EngineTurnDispatcher {
                     let fresh = self.shared.create_runtime_adapter(thread_id, runtime);
                     self.shared
                         .supervisor
-                        .register(thread_id, Arc::clone(&fresh), None)
+                        .register(thread_id, Arc::clone(&fresh), parked_sid.clone())
                         .await;
-                    (fresh, None)
+                    (fresh, parked_sid)
                 }
                 None => {
                     let adapter = self.shared.create_runtime_adapter(thread_id, runtime);
@@ -4922,7 +4910,8 @@ impl EngineTurnDispatcher {
                         .ok()
                         .flatten()
                         .filter(|t| t.runtime == runtime && handoff.is_none())
-                        .and_then(|t| t.native_session_id);
+                        .and_then(|t| t.native_session_id)
+                        .or(parked_sid);
                     self.shared
                         .supervisor
                         .register(thread_id, Arc::clone(&adapter), sid.clone())
@@ -4940,6 +4929,13 @@ impl EngineTurnDispatcher {
                 mode,
             });
             adapter.update_mode(mode);
+            adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
+            adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
+                prefs: Arc::clone(&self.shared.machine_prefs),
+                events: Arc::clone(&self.shared.events),
+                thread: thread_id.to_owned(),
+                runtime,
+            }));
 
             // Attach embedded loopback Bosun Task MCP server (`mcp_servers.bosun`) for this turn.
             let is_child_thread = parent_thread.is_some() || task_id.is_some();
@@ -5037,9 +5033,7 @@ impl EngineTurnDispatcher {
                 };
                 if let Err(AdapterError::SessionLost(_, reason)) = started {
                     let _ = self.shared.events.clear_native_session(thread_id);
-                    if handoff.is_none() {
-                        handoff = recovered_context();
-                    }
+                    handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
                     started = adapter.start_or_resume(session_config(None)).await;
                     if started.is_ok() {
                         emit_session_restarted(&self.shared, thread_id, &run_id, reason);
@@ -5096,11 +5090,7 @@ impl EngineTurnDispatcher {
                                     run: Some(run_id.clone()),
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
-                                    data: json!({
-                                        "class": failure.class.as_str(),
-                                        "retryable": failure.retryable,
-                                        "message": message,
-                                    }),
+                                    data: failure.error_data(),
                                     native: None,
                                 },
                             );
@@ -5195,6 +5185,7 @@ impl EngineTurnDispatcher {
                 // Codex can finish an explicitly identified summary after other turn activity.
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
+                let mut declined_calls: std::collections::HashSet<String> = Default::default();
                 // One checklist per turn, updated in place and closed with the turn.
                 let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
@@ -5542,7 +5533,7 @@ impl EngineTurnDispatcher {
                             call_id,
                             name,
                             kind,
-                            input,
+                            mut input,
                         } => {
                             if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
@@ -5669,6 +5660,9 @@ impl EngineTurnDispatcher {
                                 } else {
                                     kind
                                 };
+                                if crate::task_outcome::is_submission(&server, &name) {
+                                    input = Value::Null;
+                                }
                                 let native_ref =
                                     native_operation_ref(runtime, &stream_tid, &call_id);
                                 tool_calls.insert(
@@ -5738,7 +5732,10 @@ impl EngineTurnDispatcher {
                                 continue;
                             }
                             let now_ts = Utc::now().timestamp_millis();
-                            let terminal_status = if is_interrupted {
+                            let is_declined = declined_calls.remove(&call_id);
+                            let terminal_status = if is_declined {
+                                "declined"
+                            } else if is_interrupted {
                                 "interrupted"
                             } else if is_error {
                                 "failed"
@@ -5882,6 +5879,9 @@ impl EngineTurnDispatcher {
                                             ..
                                         },
                                 }) => {
+                                    if crate::task_outcome::is_submission(&server, &name) {
+                                        output = crate::task_outcome::shown_submission(is_error);
+                                    }
                                     let duration_ms = Some(started_at.elapsed().as_millis() as u64);
                                     let ok = !is_error && !is_interrupted;
                                     let (sanitized_output, sealed_attachments) =
@@ -5929,6 +5929,7 @@ impl EngineTurnDispatcher {
                                         })
                                     {
                                         rec.native = native_ref;
+                                        rec.status = terminal_status.to_owned();
                                         let _ = stream_shared.emit_thread_record(&stream_tid, &rec);
                                     }
                                 }
@@ -6068,6 +6069,9 @@ impl EngineTurnDispatcher {
                                     }
                                 }
                             }
+                        }
+                        TurnEvent::ToolCallDeclined { call_id } => {
+                            declined_calls.insert(call_id);
                         }
                         TurnEvent::ToolCallProgress { call_id, message } => {
                             if !has_thread_key || message.trim().is_empty() {
@@ -6505,23 +6509,24 @@ impl EngineTurnDispatcher {
                             item_id,
                             request_id,
                             declined,
+                            resolution,
                         } => {
                             if !has_thread_key {
                                 pending_questions.remove(&request_id);
                                 continue;
                             }
                             let now_ms = Utc::now().timestamp_millis();
-                            let resolution = QuestionResolution {
+                            let resolution = resolution.unwrap_or_else(|| QuestionResolution {
                                 request: request_id.clone(),
                                 item_id: item_id.clone(),
                                 thread: stream_tid.clone(),
                                 answer: std::collections::BTreeMap::new(),
-                                decline: declined,
+                                decline: false,
                                 by: stream_shared.identity.device.clone(),
                                 at: now_ms,
-                                cancelled: false,
-                                cancel_reason: None,
-                            };
+                                cancelled: declined,
+                                cancel_reason: declined.then(|| "resolved_elsewhere".to_owned()),
+                            });
                             if let Some((_, bind, qdefs)) = pending_questions.remove(&request_id) {
                                 let rec = build_question_resolved_record(
                                     item_id,
@@ -6810,9 +6815,7 @@ impl EngineTurnDispatcher {
             if let Err(AdapterError::SessionLost(_, reason)) = res {
                 let _ = self.shared.events.clear_native_session(thread_id);
                 let _ = adapter.shutdown().await;
-                if handoff.is_none() {
-                    handoff = recovered_context();
-                }
+                handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
                 // The new session has none of the project's context.
                 project_context =
                     crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);
@@ -6980,11 +6983,7 @@ impl EngineTurnDispatcher {
                                     run: Some(run_id.clone()),
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
-                                    data: json!({
-                                        "class": failure.class.as_str(),
-                                        "retryable": failure.retryable,
-                                        "message": failure.message,
-                                    }),
+                                    data: failure.error_data(),
                                     native: None,
                                 },
                             );
@@ -7904,7 +7903,7 @@ fn refresh_orchestrator_account(
     fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
     fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
     fresh_orch.set_disabled_runtimes(
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .filter_map(|s| s.parse::<RuntimeId>().ok()),
     );
@@ -9329,7 +9328,7 @@ fn apply_opened_grant(
                                     runtime_epoch = re;
                                 }
                                 if let Some(pt) =
-                                    body.data.get("parentThread").and_then(Value::as_str)
+                                    body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
                                 {
                                     parent_thread = Some(pt.to_owned());
                                 }
@@ -10523,7 +10522,9 @@ fn build_discovery_inventory_with_extras(
         if !obj.contains_key("healthy") {
             obj.insert("healthy".into(), json!(false));
         }
-        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some()) {
+        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some())
+            .filter(|_| cfg.native_profile_allowed())
+        {
             obj.insert("profiles".into(), json!(profiles));
         }
         if cfg.is_usage_allowed(rt.id) {
@@ -14518,6 +14519,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{{"id":%s,"result":{{"serverInfo":{{"name":"fixture"}}}}}}\n' "$id" ;;
     *'"method":"thread/start"'*) printf '{{"id":%s,"result":{{"thread":{{"id":"native_fixture"}}}}}}\n' "$id" ;;
     *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{{}}}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       case "$line" in
         *plain-decline*) turn=plain; request=902 ;;
@@ -15252,6 +15254,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"id":%s,"result":{"serverInfo":{"version":"0.177.4"}}}\n' "$id";;
     *'"method":"thread/start"'*) printf '{"id":%s,"result":{"thread":{"id":"native-m04"}}}\n' "$id";;
     *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id";;
+    *'"method":"account/read"'*) printf '{"id":%s,"result":{"account":null}}\n' "$id";;
     *'"method":"turn/interrupt"'*) echo INTERRUPTED >> trace; exit 99;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" >> trace

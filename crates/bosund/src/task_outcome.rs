@@ -83,6 +83,15 @@ pub(crate) fn put_contract(shared: &EngineShared, attempt: &str, contract: &Cont
     }
 }
 
+/// The result has a record of its own, so the row of the call that submits it repeats nothing.
+pub(crate) fn is_submission(server: &str, tool: &str) -> bool {
+    server == crate::task_mcp::TASK_MCP_NAME && tool == crate::task_mcp::RESULT_TOOL
+}
+
+pub(crate) fn shown_submission(failed: bool) -> Value {
+    if failed { json!({ "message": "Bosun task result submission failed" }) } else { Value::Null }
+}
+
 /// Answers the child's `submit_task_result`. `request` identifies the call within its run.
 pub(crate) fn submit(shared: &EngineShared, attempt: &str, request: &str, value: &Value) -> Value {
     // One submission at a time, so two parallel calls cannot both be accepted.

@@ -475,7 +475,15 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
         let account_obj =
             acc_res.get("account").and_then(Value::as_object).or((!needs_account).then_some(&no_account));
         let Some(account) = account_obj else {
-            probe.login = Some(LoginState::LoggedOut);
+            // Codex also names no account while the system keychain is locked or refuses it.
+            write_json_line(
+                &mut stdin,
+                &json!({ "id": 3, "method": "config/read", "params": { "includeLayers": false } }),
+            )
+            .await?;
+            let config = read_rpc_response(&mut lines, 3).await?;
+            let store = config["config"]["cli_auth_credentials_store"].as_str().unwrap_or("file");
+            probe.login = (store == "file").then_some(LoginState::LoggedOut);
             return Ok::<_, String>(probe);
         };
         let acc_type = account.get("type").and_then(Value::as_str).unwrap_or("");
@@ -575,7 +583,19 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
             .await
             .is_ok()
             {
-                if let Ok(rl) = read_rpc_response(&mut lines, rl_id).await {
+                // The answer names the workspace at most, never the user, who can have changed since.
+                let same_user = |after: &Value| {
+                    after["userId"] == acc_res["userId"] && after["workspaceRouting"] == acc_res["workspaceRouting"]
+                };
+                let limits = read_rpc_response(&mut lines, rl_id).await;
+                let ask = json!({ "id": rl_id + 1, "method": "account/read", "params": { "refreshToken": false } });
+                let after = match write_json_line(&mut stdin, &ask).await {
+                    Ok(()) => read_rpc_response(&mut lines, rl_id + 1).await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+                if !same_user(&after) {
+                    probe.account_id = None;
+                } else if let Ok(rl) = limits {
                     let now_ms = Utc::now().timestamp_millis();
                     probe.limits = parse_bound_codex_rate_limits(
                         &rl,
@@ -729,8 +749,12 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
     let mut lines = BufReader::new(stdout).lines();
     let mut total_bytes = 0usize;
     let mut raw_models: Option<Vec<Value>> = None;
+    let mut settings: Option<Value> = None;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        // The models are of use without the settings, which an older CLI may not answer.
+        let wait = Duration::from_secs(if raw_models.is_some() { 3 } else { CLAUDE_PROBE_TIMEOUT_SECS });
+        let Ok(Ok(Some(line))) = tokio::time::timeout(wait, lines.next_line()).await else { break };
         total_bytes += line.len() + 1;
         if total_bytes > 512 * 1024 {
             break;
@@ -758,8 +782,18 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
                     raw_models = Some(arr.clone());
                 }
             }
+            if raw_models.is_none() {
+                break;
+            }
+        } else if reply.get("request_id").and_then(Value::as_str) == Some("bosun_effort_settings") {
+            settings = Some(reply.get("response").cloned().unwrap_or(Value::Null));
+        }
+        if raw_models.is_some() && settings.is_some() {
             break;
         }
+    }
+    if let (Some(models), Some(settings)) = (raw_models.as_mut(), &settings) {
+        super::effort_caps::apply(models, settings);
     }
 
     let _ = child.kill().await;
@@ -1370,5 +1404,59 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
             )
             .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_account_means_signed_out_only_with_the_sign_in_in_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (config, login) in [
+            (r#"{}"#, Some(LoginState::LoggedOut)),
+            (r#"{"cli_auth_credentials_store":"file"}"#, Some(LoginState::LoggedOut)),
+            // The keychain can be locked, so the person may well be signed in.
+            (r#"{"cli_auth_credentials_store":"keyring"}"#, None),
+            (r#"{"cli_auth_credentials_store":"auto"}"#, None),
+        ] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null,"requiresOpenaiAuth":true}}}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{config}}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_codex_live(&binary, 10).await.login, login, "{config}");
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_that_cross_a_change_of_account_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (second_user, kept) in [("user_a", 1), ("user_b", 0)] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+user=user_a
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":{{"type":"chatgpt"}},"userId":"%s","workspaceRouting":{{"chatgptAccountId":"ws"}}}}}}\n' "$id" "$user" ;;
+    *'"method":"account/rateLimits/read"'*) user={second_user}; printf '{{"id":%s,"result":{{"rateLimits":{{"primary":{{"usedPercent":5,"windowDurationMins":300,"resetsAt":4000000000}}}}}}}}\n' "$id" ;;
+    *'"id":'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probe = probe_codex_live_with_usage(&binary, 10, true).await;
+            assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
+        }
     }
 }

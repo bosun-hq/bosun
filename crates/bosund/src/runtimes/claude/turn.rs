@@ -113,6 +113,11 @@ impl Turn {
             return false;
         }
         if message["type"] == "system" {
+            let monitor = message["tool_use_id"].as_str().and_then(|call| self.tools.get(call))
+                .is_some_and(|(name, _)| name == "Monitor");
+            for event in self.agents.commands(message, monitor) {
+                self.send(event);
+            }
             if let Some(event) = self.agents.system(message) {
                 self.send(event);
             }

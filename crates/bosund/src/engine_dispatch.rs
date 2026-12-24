@@ -131,6 +131,9 @@ pub(crate) async fn dispatch_command(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
+    if let Some(reason) = crate::native_children::refusal(shared, op, body) {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
     if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
         return thread_move::reject(session, shared, sender, cmd_id, reason, to);
     }
@@ -479,7 +482,7 @@ pub(crate) fn admit_thread_create(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
@@ -988,7 +991,7 @@ async fn handle_send(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == runtime.as_str())
     };
@@ -1178,16 +1181,32 @@ pub(crate) async fn steer_message(
                 payload["from"].as_str(), t.parent_thread.as_deref(), payload["origin"] == "agent",
             ))
     };
-    let told = header.map(|header| format!("{header}\n{text}"));
-    let Some(steer) = adapter.steer_text(item, told.as_deref().unwrap_or(text)) else {
+    let hint = crate::task_refs::hint(payload);
+    let told = [header.as_deref(), Some(text), hint.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    if !adapter.can_steer() {
         // Preserve interrupted-turn delivery for runtimes without native steering.
         let (row, _) = queue.steer(thread, promote.map(|r| r.id.as_str()), Some(payload), QueueVia::User)
             .await.map_err(|_| "unavailable")?;
         return publish_message(shared, thread, payload, row.queue_seq, "pending", None);
+    }
+    let attachments: Vec<crate::thread_ops::BlobReference> = match &payload["attachments"] {
+        Value::Null => Vec::new(),
+        list => serde_json::from_value(list.clone()).map_err(|_| "attachment_unavailable")?,
     };
-    // Never strip an attachment/reference to force a text-only native steer.
-    if ["attachments", "refs"].iter().any(|k| payload[*k].as_array().is_some_and(|v| !v.is_empty())) {
-        return Err("unsupported_content");
+    let mut paths = Vec::new();
+    if !attachments.is_empty() {
+        let files = crate::turn_attachments::read(shared, thread, &attachments).await
+            .map_err(|_| "attachment_unavailable")?;
+        paths = files.entries.iter().map(|file| file.path.clone()).collect();
+        crate::turn_attachments::keep(shared, thread, expected, files);
+        // Reading them can outlast the turn or the message.
+        let current = shared.threads.lock().unwrap().get(thread).and_then(|s| s.active_run.clone());
+        if current.as_deref() != Some(expected) {
+            return Err("stale_run");
+        }
+        if payload["notAfter"].as_i64().is_some_and(|at| at <= Utc::now().timestamp_millis()) {
+            return Err("expired");
+        }
     }
     let mut payload = payload.clone();
     payload["delivery"] = json!("steer");
@@ -1202,19 +1221,24 @@ pub(crate) async fn steer_message(
             .map_err(|_| "unavailable")?;
         (ack.id, ack.queue_seq)
     };
-    match steer.await {
+    match adapter.steer(item, told, paths).await {
         Ok(()) => {
             queue.store().mark_delivered(thread, &id).map_err(|_| "delivery_unknown")?;
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")
         }
         Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..)
-            | AdapterError::Rpc { .. })) => {
+            | AdapterError::Rpc { .. } | AdapterError::Failed(..) | AdapterError::SessionLost(..))) => {
             if promote.is_some() {
                 queue.store().set_held(thread, &id, false).map_err(|_| "unavailable")?;
             } else {
                 queue.remove(thread, &id).map_err(|_| "unavailable")?;
             }
-            Err(if matches!(e, AdapterError::Unavailable(..)) { "stale_run" } else { "runtime_error" })
+            Err(match e {
+                AdapterError::Unavailable(..) => "stale_run",
+                // The account that would pay changed since the turn began.
+                AdapterError::Failed(..) | AdapterError::SessionLost(..) => "runtime_unavailable",
+                _ => "runtime_error",
+            })
         }
         Err(_) => {
             let _ = publish_message(shared, thread, payload, seq, "waiting", Some(expected));
@@ -1402,8 +1426,8 @@ async fn handle_interrupt(
     cmd_id: &str,
     body: &Value,
 ) {
-    let (thread, force) = match ParsedInterrupt::parse(body) {
-        Ok(p) => (p.thread, p.force),
+    let (thread, named, force) = match ParsedInterrupt::parse(body) {
+        Ok(p) => (p.thread, Some(p.run), p.force),
         Err(_) => {
             let Some(tid) = body
                 .get("thread")
@@ -1413,15 +1437,27 @@ async fn handle_interrupt(
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
             let f = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-            (tid.to_owned(), f)
+            (tid.to_owned(), None, f)
         }
     };
     if !is_thread_id(&thread) {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
 
-    if let Some(run) = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone()) {
-        shared.stopped_runs.lock().unwrap().insert(run);
+    let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    if let Some(run) = active {
+        // A stop meant for a run that has ended must not stop the next one.
+        if named.is_some_and(|named| named != run) {
+            return session.send_rejected(shared, sender, cmd_id, "stale_run");
+        }
+        if shared.stopped_runs.lock().unwrap().insert(run.clone()) {
+            let _ = shared.emit_thread_record(&thread, &RecordBody {
+                item: gen_id("ntc"), kind: "notice".to_owned(), run: Some(run),
+                ts: Utc::now().timestamp_millis(), status: "completed".to_owned(),
+                data: json!({ "level": "info", "code": "interrupt_requested", "text": "Interrupt requested" }),
+                native: None,
+            });
+        }
     }
     let _ = shared.interactions.cancel_thread(&thread, "interrupted");
     let mut had_live_adapter = false;
@@ -1647,7 +1683,7 @@ async fn handle_thread_runtime_switch(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
@@ -2981,7 +3017,11 @@ async fn handle_runtime_billing_set(
     body: &Value,
 ) {
     let now_ms = Utc::now().timestamp_millis();
-    match shared.machine_prefs.handle_runtime_billing_set(body, now_ms) {
+    let busy = |runtime: &str| {
+        let threads = shared.threads.lock().unwrap();
+        threads.values().any(|thread| thread.active_run.is_some() && thread.runtime.as_str() == runtime)
+    };
+    match shared.machine_prefs.set_runtime_billing(body, now_ms, busy) {
         Ok(_) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
@@ -4067,7 +4107,7 @@ fn handle_canonical_task_spawn(
             return record_refusal_and_ack("project_not_allowed", runtime);
         }
     }
-    if cfg.disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+    if cfg.runtimes_off().iter().any(|d| d == runtime.as_str()) {
         return record_refusal_and_ack("runtime_not_allowed", runtime);
     }
     let cached_runtimes = shared.cached_runtimes.lock().unwrap().clone();
@@ -4381,7 +4421,7 @@ fn handle_task_spawn(
         return session.send_rejected(shared, sender, cmd_id, &reason);
     }
 
-    let disabled = shared.config.lock().unwrap().disabled_runtimes.clone();
+    let disabled = shared.config.lock().unwrap().runtimes_off();
     let current = orch.get_task(&task_id);
     let already_exists = current.is_some();
     let admission = {
