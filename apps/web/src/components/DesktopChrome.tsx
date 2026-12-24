@@ -15,6 +15,7 @@ import {
   FileCode2,
   Filter,
   Folder,
+  FolderPlus,
   GitBranch,
   Info,
   Laptop,
@@ -41,6 +42,10 @@ import {
   X,
 } from "lucide-react";
 import {
+  buildWorkTasks,
+  workTaskInput,
+  type ProjectHome,
+  type ProjectHomes,
   buildPopoverQuotaView,
   formatBytes,
   formatRelativeTime,
@@ -77,6 +82,8 @@ import {
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
+  RECENT_LIMIT,
+  type SidebarGroup,
   GROUP_MODE_LABEL,
   groupSummaryBadges,
   shortBranchLabel,
@@ -92,6 +99,7 @@ import {
   type SidebarGroupMode,
   type SidebarStatusFilter,
 } from "./sidebar-model.ts";
+import { projectActivity, ProjectRow } from "./ProjectNav.tsx";
 
 declare global {
   interface Window {
@@ -522,6 +530,11 @@ function SidebarHoverCard({
 
 export function DesktopSidebar({
   source,
+  homes,
+  activeProjectKey,
+  onOpenProject,
+  onNewProject,
+  waitingTasksCount,
   activeRoute,
   activeThreadId,
   activeRightChildId,
@@ -540,6 +553,11 @@ export function DesktopSidebar({
   onSignIn,
 }: {
   source: BosunDataSource;
+  homes: ProjectHomes;
+  activeProjectKey: string | null;
+  onOpenProject: (key: string) => void;
+  onNewProject: () => void;
+  waitingTasksCount: number;
   activeRoute: DesktopRoute;
   activeThreadId: ThreadId | null;
   activeRightChildId?: ThreadId | null;
@@ -560,7 +578,7 @@ export function DesktopSidebar({
 }) {
   const [filterText, setFilterText] = useState("");
   const [statusFilter, setStatusFilter] = useState<SidebarStatusFilter>("all");
-  const [groupBy, setGroupBy] = useState<SidebarGroupMode>("project");
+  const [groupBy, setGroupBy] = useState<SidebarGroupMode>("recent");
   const [machineFilter, setMachineFilter] = useState<string | null>(null);
   const [filterPopoverOpen, setFilterPopoverOpen] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -635,12 +653,9 @@ export function DesktopSidebar({
   const lowQuotaWarning = usage.limits.some(
     l => l.limited || (l.kind === "percent" && l.remainingPct !== undefined && l.remainingPct <= 15),
   );
-  const waitingSubtasks = subtasks.filter(
-    s => s.state === "waiting_approval" || s.state === "waiting_input" || s.state === "failed",
-  ).length;
   const onlineMachines = machines.filter(m => m.online).length;
 
-  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId), [threads]);
+  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads]);
   const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
@@ -654,7 +669,7 @@ export function DesktopSidebar({
     [machineScopedThreads, subtasksByParent],
   );
 
-  const hasExtraFilters = machineFilter !== null || groupBy !== "project";
+  const hasExtraFilters = machineFilter !== null || groupBy !== "recent";
   const hasActiveFilter = Boolean(filterText.trim()) || machineFilter !== null || statusFilter !== "all";
 
   const groups = useMemo(
@@ -673,7 +688,28 @@ export function DesktopSidebar({
   const selectedMachineName = machineFilter
     ? machineMap.get(machineFilter)?.name ?? machineFilter
     : null;
-  const sectionTitle = groupBy === "machine" ? "机器" : groupBy === "status" ? null : "项目";
+  const tasks = useMemo(() => buildWorkTasks(workTaskInput(source)), [threads, subtasks, machines, attention]);
+  const activity = projectActivity(tasks, homes);
+  const projectQuery = filterText.trim().toLowerCase();
+  // Machine and state filters are about sessions, so only a typed filter can match a project.
+  const shownProjects =
+    machineFilter !== null || statusFilter !== "all"
+      ? []
+      : homes.list.filter(h => h.name.toLowerCase().includes(projectQuery));
+  const pinnedProjects = shownProjects.filter(h => h.pinned);
+  const otherProjects = shownProjects.filter(h => !h.pinned);
+  const renderProjectRow = (home: ProjectHome) => (
+    <ProjectRow
+      key={home.key}
+      home={home}
+      activity={activity.get(home.key)}
+      selected={activeProjectKey === home.key}
+      source={source}
+      onOpen={() => onOpenProject(home.key)}
+    />
+  );
+
+  const sectionTitle = groupBy === "machine" ? "机器" : groupBy === "project" ? "会话" : null;
   const showWaitingTop = attention.length > 0 && !hasActiveFilter && groupBy !== "status";
 
   const toggleGroup = (k: string) =>
@@ -689,309 +725,16 @@ export function DesktopSidebar({
   const connectionLabel = sidebarConnectionLabel(connection, Boolean(onSignIn));
   const hoveredThread = hoverInfo ? threads.find(t => t.id === hoverInfo.threadId) : undefined;
 
-  return (
-    <aside className="bosun-sidebar" data-testid="desktop-sidebar">
-      {/* SidebarHeader (`apps/client/src/ui/WindowChrome.tsx`, h-12, exact -mx-3 -mb-1) */}
-      <div
-        className="bosun-sidebar-header"
-        style={{ paddingLeft: macInset ? 80 : 8 }}
-        onMouseDown={handleWindowDragMouseDown}
-        onDoubleClick={handleWindowDragDoubleClick}
-      >
-        <button
-          type="button"
-          className="bosun-chrome-icon-btn bosun-chrome-icon-btn--active"
-          aria-label="隐藏侧边栏 ⌘B"
-          aria-pressed
-          title="隐藏侧边栏 (⌘B)"
-          data-testid="sidebar-collapse-btn"
-          onClick={onCollapse}
-        >
-          <PanelLeft size={16} strokeWidth={1.8} />
-        </button>
-        <span className="bosun-sidebar-header__brand">Bosun</span>
-        <div style={{ flex: 1, minWidth: 8 }} />
-        <button
-          type="button"
-          className="bosun-chrome-icon-btn"
-          aria-label="后退"
-          data-testid="nav-back"
-          disabled={!canGoBack}
-          onClick={onGoBack}
-        >
-          <ChevronLeft size={15} strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          className="bosun-chrome-icon-btn"
-          aria-label="前进"
-          data-testid="nav-forward"
-          disabled={!canGoForward}
-          onClick={onGoForward}
-        >
-          <ChevronRight size={15} strokeWidth={1.8} />
-        </button>
-      </div>
+  const pinnedGroup = groups.find(g => g.key === "pinned");
 
-      {/* Primary Action Row (`新线程 ⌘N` + folder + `⌘K`, `Sidebar.tsx:807-841`) */}
-      <div className="bosun-sidebar-actions">
-        <button
-          type="button"
-          className="bosun-new-thread-pill"
-          data-testid="new-thread-btn"
-          aria-label="新线程 ⌘N"
-          title="新线程 (⌘N)"
-          onClick={onNewThread}
-        >
-          <SquarePen size={14} strokeWidth={1.8} style={{ color: "var(--title)", flexShrink: 0 }} />
-          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>新线程</span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>⌘N</span>
-        </button>
-        <button
-          type="button"
-          className="bosun-sidebar-square-btn"
-          data-testid="new-project-btn"
-          aria-label="新建项目"
-          title="新建项目"
-          onClick={() => {
-            if (onOpenProjectsSettings) onOpenProjectsSettings();
-            else if (machines[0]) onOpenMachineSettings(machines[0].id);
-            else onNavigate("settings");
-          }}
-        >
-          <Folder size={14} strokeWidth={1.8} />
-        </button>
-        <button
-          type="button"
-          className="bosun-sidebar-k-btn"
-          aria-label="搜索线程、消息和命令 ⌘K"
-          title="搜索线程、消息和命令 (⌘K)"
-          data-testid="desktop-search-btn"
-          onClick={onOpenSearch}
-        >
-          <Search size={12} strokeWidth={1.8} />
-          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>⌘K</span>
-        </button>
-      </div>
-
-      {/* Compact Single-Input Filter Bar (`Sidebar.tsx:473-670`, only shown when threads exist or filter active) */}
-      {(activeThreads.length > 0 || hasActiveFilter) && (
-        <div className="bosun-sidebar-filter" data-testid="sidebar-filter-bar">
-          <div className="bosun-sidebar-filter__row">
-            <SearchInput
-              variant="compact"
-              className="bosun-sidebar-filter__input-wrap"
-              icon={<Filter size={13} strokeWidth={1.8} />}
-              testId="thread-search"
-              clearTestId="sidebar-filter-clear"
-              clearLabel="清空筛选"
-              ariaLabel="筛选任务"
-              placeholder="筛选 ticket、标题、分支…"
-              value={filterText}
-              onChange={setFilterText}
-            />
-            <div ref={filterBtnRef} style={{ position: "relative" }}>
-              <button
-                type="button"
-                data-testid="sidebar-filter-options"
-                className={`bosun-sidebar-square-btn bosun-sidebar-filter-opt-btn${filterPopoverOpen || hasExtraFilters ? " bosun-sidebar-square-btn--active" : ""}`}
-                aria-label={`机器与分组筛选：${selectedMachineName ?? "全部机器"}，${GROUP_MODE_LABEL[groupBy]}`}
-                title="机器与分组筛选"
-                aria-expanded={filterPopoverOpen}
-                onClick={() => setFilterPopoverOpen(v => !v)}
-                style={{ position: "relative" }}
-              >
-                <SlidersHorizontal size={14} strokeWidth={1.8} />
-                {hasExtraFilters && <span className="bosun-icon-corner-dot" data-testid="sidebar-filter-options-dot" />}
-              </button>
-              {filterPopoverOpen && (
-                <div className="bosun-popover-menu" style={{ top: "calc(100% + 4px)", right: 0, width: 236, padding: 10 }}>
-                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 6 }}>
-                    分组方式
-                  </div>
-                  <div style={{ marginBottom: 10 }}>
-                    <SegmentedControl<SidebarGroupMode>
-                      role="radiogroup"
-                      size="xs"
-                      fullWidth
-                      label="分组方式"
-                      testId="sidebar-group-mode"
-                      value={groupBy}
-                      onChange={id => {
-                        setGroupBy(id);
-                        setFilterPopoverOpen(false);
-                      }}
-                      items={(["project", "machine", "status"] as const).map(id => ({
-                        id,
-                        label: GROUP_MODE_LABEL[id],
-                        testId: `sidebar-group-mode:${id}`,
-                      }))}
-                    />
-                  </div>
-                  <div style={{ height: 1, background: "var(--hairline)", margin: "0 0 8px" }} />
-                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 4 }}>
-                    机器
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="sidebar-machine-choice:all"
-                    className={`bosun-popover-item${machineFilter === null ? " bosun-popover-item--active" : ""}`}
-                    onClick={() => {
-                      setMachineFilter(null);
-                      setFilterPopoverOpen(false);
-                    }}
-                  >
-                    <span style={{ flex: 1 }}>全部机器</span>
-                    <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{activeThreads.length}</span>
-                    {machineFilter === null && <Check size={12} />}
-                  </button>
-                  {machines.map(m => {
-                    const mCount = activeThreads.filter(t => t.location.machineId === m.id).length;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        data-testid={`sidebar-machine-choice:${m.id}`}
-                        className={`bosun-popover-item${machineFilter === m.id ? " bosun-popover-item--active" : ""}`}
-                        onClick={() => {
-                          setMachineFilter(m.id);
-                          setFilterPopoverOpen(false);
-                        }}
-                      >
-                        <span
-                          className="status-dot"
-                          style={{ background: m.online ? "var(--success)" : "var(--fill-strong)" }}
-                        />
-                        <span className="truncate" style={{ flex: 1 }}>{m.name}</span>
-                        <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{mCount}</span>
-                        {machineFilter === m.id && <Check size={12} />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          </div>
-
-          {/* Removable active filter chips (`Sidebar.tsx:608-636`) */}
-          {hasExtraFilters && (
-            <div className="bosun-sidebar-active-filters" data-testid="sidebar-active-filters">
-              {selectedMachineName && (
-                <button
-                  type="button"
-                  className="bosun-filter-chip"
-                  data-testid="sidebar-active-machine-chip"
-                  onClick={() => setMachineFilter(null)}
-                >
-                  <Monitor size={11} strokeWidth={1.8} />
-                  <span className="truncate">{selectedMachineName}</span>
-                  <X size={10} strokeWidth={2} />
-                </button>
-              )}
-              {groupBy !== "project" && (
-                <button
-                  type="button"
-                  className="bosun-filter-chip"
-                  data-testid="sidebar-active-group-chip"
-                  onClick={() => setGroupBy("project")}
-                >
-                  <span>{GROUP_MODE_LABEL[groupBy]}</span>
-                  <X size={10} strokeWidth={2} />
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* 4-segment gliding capsule status rail (`Sidebar.tsx:637-667`: 全部 shrink-0, 待处理 flex-1, 运行中 flex-1, 待做 shrink-0) */}
-          <SegmentedControl<SidebarStatusFilter>
-            role="radiogroup"
-            size="xs"
-            fullWidth
-            label="按状态筛选"
-            testId="sidebar-status-rail"
-            className="bosun-sidebar-status-seg"
-            value={statusFilter}
-            onChange={setStatusFilter}
-            items={(["all", "attention", "running", "todo"] as const).map(id => {
-              const count = statusCounts[id];
-              return {
-                id,
-                label: STATUS_FILTER_LABEL[id],
-                ...(count > 0 ? { count } : {}),
-                ariaLabel: `${STATUS_FILTER_LABEL[id]}，${count} 个`,
-                testId: `sidebar-status:${id}`,
-                grow: id === "attention" || id === "running",
-              };
-            })}
-          />
-        </div>
-      )}
-
-      {/* Scrollable Sidebar Body */}
-      <div className="bosun-sidebar-scroll" onScroll={cancelHover}>
-        {/* 等你处理 · N (`Sidebar.tsx:848-873`) */}
-        {showWaitingTop && (
-          <div className="bosun-sidebar-section" data-testid="attention-section">
-            <div
-              className="bosun-sidebar-section__head bosun-sidebar-section__head--first"
-              data-testid="waiting-header"
-              style={{ color: "var(--warning-fg)" }}
-            >
-              <span>等你处理 · {attention.length}</span>
-            </div>
-            {attention.map((item: AttentionItem) => {
-              const parentThread = threads.find(t => t.id === item.threadId);
-              const ticket = parentThread ? threadTicket(parentThread) : null;
-              const display = taskDisplayTitle(item.title, ticket);
-              const kindLabel =
-                item.kind === "approval"
-                  ? "审批"
-                  : item.kind === "question"
-                    ? "提问"
-                    : item.kind === "plan"
-                      ? "计划"
-                      : "密钥";
-              const detailLabel =
-                parentThread && item.machineId !== parentThread.location.machineId
-                  ? `${item.machineName} · ${kindLabel}`
-                  : kindLabel;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  data-testid={`attention-item:${item.itemId}`}
-                  className="bosun-sidebar-row"
-                  onClick={() => onSelectThread(item.threadId, item.itemId)}
-                >
-                  <RuntimeTile runtime={item.runtime} status="waiting" size={18} />
-                  {ticket && <span className="bosun-ticket-badge mono truncate">{ticket}</span>}
-                  <span className="truncate" style={{ flex: 1, minWidth: 0, fontSize: 14, color: "var(--body)" }}>
-                    {display}
-                  </span>
-                  <span className="truncate" style={{ fontSize: 12, color: "var(--description)", maxWidth: "40%", flexShrink: 0 }}>
-                    {detailLabel}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
-        )}
-
-        {/* Section Heading (`项目` / `机器`, `Sidebar.tsx:799, 875`) */}
-        {sectionTitle && (
-          <div className={`bosun-sidebar-section__head${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
-            <span>{sectionTitle}</span>
-          </div>
-        )}
-
-        {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
-        {groups.map(group => {
+  const renderGroup = (group: SidebarGroup) => {
           const collapsed = !filterText.trim() && Boolean(collapsedGroups[group.key]);
           const badges = group.kind === "status" ? [] : groupSummaryBadges(group.counts);
           const groupExpanded = expandedGroups.has(group.key);
           return (
-            <div key={group.key} className="bosun-sidebar-group" data-testid={`thread-group:${group.key}`}>
-              <button
+            <div key={group.key} className={`bosun-sidebar-group${group.kind === "recent" ? " bosun-sidebar-group--flat" : ""}`} data-testid={`thread-group:${group.key}`}>
+              {group.key === "recent" && <div className="bosun-sidebar-section__head">{group.name}</div>}
+              {group.kind !== "recent" && <button
                 type="button"
                 aria-expanded={!collapsed}
                 data-testid={`group:${group.key}`}
@@ -1022,7 +765,7 @@ export function DesktopSidebar({
                     )}
                   </span>
                 </span>
-              </button>
+              </button>}
 
               {!collapsed && (
                 <>
@@ -1049,7 +792,7 @@ export function DesktopSidebar({
                     const branch = shortBranchLabel(thread.location.branch, ticket);
                     if (branch) metaParts.push(branch);
                     const metaText = metaParts.join(" · ");
-                    const detailText = [thread.pinned && "置顶", thread.archived && "已归档"]
+                    const detailText = [thread.pinned && group.key !== "pinned" && "置顶", thread.archived && "已归档"]
                       .filter(Boolean)
                       .join(" · ");
                     const rowMuted = machineMap.get(thread.location.machineId)?.online === false;
@@ -1262,7 +1005,7 @@ export function DesktopSidebar({
                       <span>还有 {group.hiddenCount} 个较早任务</span>
                     </button>
                   )}
-                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > DEFAULT_GROUP_LIMIT && !filterText.trim() && (
+                  {group.hiddenCount === 0 && groupExpanded && group.threads.length > (group.kind === "recent" ? RECENT_LIMIT : DEFAULT_GROUP_LIMIT) && !filterText.trim() && (
                     <button
                       type="button"
                       data-testid={`group-less:${group.key}`}
@@ -1277,9 +1020,317 @@ export function DesktopSidebar({
               )}
             </div>
           );
-        })}
+  };
 
-        {hasActiveFilter && groups.length === 0 && (
+  return (
+    <aside className="bosun-sidebar" data-testid="desktop-sidebar">
+      {/* SidebarHeader (`apps/client/src/ui/WindowChrome.tsx`, h-12, exact -mx-3 -mb-1) */}
+      <div
+        className="bosun-sidebar-header"
+        style={{ paddingLeft: macInset ? 80 : 8 }}
+        onMouseDown={handleWindowDragMouseDown}
+        onDoubleClick={handleWindowDragDoubleClick}
+      >
+        <button
+          type="button"
+          className="bosun-chrome-icon-btn bosun-chrome-icon-btn--active"
+          aria-label="隐藏侧边栏 ⌘B"
+          aria-pressed
+          title="隐藏侧边栏 (⌘B)"
+          data-testid="sidebar-collapse-btn"
+          onClick={onCollapse}
+        >
+          <PanelLeft size={16} strokeWidth={1.8} />
+        </button>
+        <span className="bosun-sidebar-header__brand">Bosun</span>
+        <div style={{ flex: 1, minWidth: 8 }} />
+        <button
+          type="button"
+          className="bosun-chrome-icon-btn"
+          aria-label="后退"
+          data-testid="nav-back"
+          disabled={!canGoBack}
+          onClick={onGoBack}
+        >
+          <ChevronLeft size={15} strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
+          className="bosun-chrome-icon-btn"
+          aria-label="前进"
+          data-testid="nav-forward"
+          disabled={!canGoForward}
+          onClick={onGoForward}
+        >
+          <ChevronRight size={15} strokeWidth={1.8} />
+        </button>
+      </div>
+
+      {/* Primary Action Row (`新线程 ⌘N` + folder + `⌘K`, `Sidebar.tsx:807-841`) */}
+      <div className="bosun-sidebar-actions">
+        <button
+          type="button"
+          className="bosun-new-thread-pill"
+          data-testid="new-thread-btn"
+          aria-label="新线程 ⌘N"
+          title="新线程 (⌘N)"
+          onClick={onNewThread}
+        >
+          <SquarePen size={14} strokeWidth={1.8} style={{ color: "var(--title)", flexShrink: 0 }} />
+          <span className="truncate" style={{ flex: 1, textAlign: "left" }}>新线程</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>⌘N</span>
+        </button>
+        <button
+          type="button"
+          className="bosun-sidebar-square-btn"
+          data-testid="new-project-btn"
+          aria-label="新建项目"
+          title="新建项目"
+          onClick={onNewProject}
+        >
+          <FolderPlus size={14} strokeWidth={1.8} />
+        </button>
+        <button
+          type="button"
+          className="bosun-sidebar-k-btn"
+          aria-label="搜索线程、消息和命令 ⌘K"
+          title="搜索线程、消息和命令 (⌘K)"
+          data-testid="desktop-search-btn"
+          onClick={onOpenSearch}
+        >
+          <Search size={12} strokeWidth={1.8} />
+          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>⌘K</span>
+        </button>
+      </div>
+
+      {/* Compact Single-Input Filter Bar (`Sidebar.tsx:473-670`, only shown when threads exist or filter active) */}
+      {(activeThreads.length > 0 || hasActiveFilter) && (
+        <div className="bosun-sidebar-filter" data-testid="sidebar-filter-bar">
+          <div className="bosun-sidebar-filter__row">
+            <SearchInput
+              variant="compact"
+              className="bosun-sidebar-filter__input-wrap"
+              icon={<Filter size={13} strokeWidth={1.8} />}
+              testId="thread-search"
+              clearTestId="sidebar-filter-clear"
+              clearLabel="清空筛选"
+              ariaLabel="筛选任务"
+              placeholder="筛选 ticket、标题、分支…"
+              value={filterText}
+              onChange={setFilterText}
+            />
+            <div ref={filterBtnRef} style={{ position: "relative" }}>
+              <button
+                type="button"
+                data-testid="sidebar-filter-options"
+                className={`bosun-sidebar-square-btn bosun-sidebar-filter-opt-btn${filterPopoverOpen || hasExtraFilters ? " bosun-sidebar-square-btn--active" : ""}`}
+                aria-label={`机器与分组筛选：${selectedMachineName ?? "全部机器"}，${GROUP_MODE_LABEL[groupBy]}`}
+                title="机器与分组筛选"
+                aria-expanded={filterPopoverOpen}
+                onClick={() => setFilterPopoverOpen(v => !v)}
+                style={{ position: "relative" }}
+              >
+                <SlidersHorizontal size={14} strokeWidth={1.8} />
+                {hasExtraFilters && <span className="bosun-icon-corner-dot" data-testid="sidebar-filter-options-dot" />}
+              </button>
+              {filterPopoverOpen && (
+                <div className="bosun-popover-menu" style={{ top: "calc(100% + 4px)", right: 0, width: 236, padding: 10 }}>
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 6 }}>
+                    分组方式
+                  </div>
+                  <div style={{ marginBottom: 10 }}>
+                    <SegmentedControl<SidebarGroupMode>
+                      role="radiogroup"
+                      size="xs"
+                      fullWidth
+                      label="分组方式"
+                      testId="sidebar-group-mode"
+                      value={groupBy}
+                      onChange={id => {
+                        setGroupBy(id);
+                        setFilterPopoverOpen(false);
+                      }}
+                      items={(["recent", "project", "machine", "status"] as const).map(id => ({
+                        id,
+                        label: GROUP_MODE_LABEL[id],
+                        testId: `sidebar-group-mode:${id}`,
+                      }))}
+                    />
+                  </div>
+                  <div style={{ height: 1, background: "var(--hairline)", margin: "0 0 8px" }} />
+                  <div style={{ fontSize: 11, fontWeight: 600, color: "var(--description)", marginBottom: 4 }}>
+                    机器
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="sidebar-machine-choice:all"
+                    className={`bosun-popover-item${machineFilter === null ? " bosun-popover-item--active" : ""}`}
+                    onClick={() => {
+                      setMachineFilter(null);
+                      setFilterPopoverOpen(false);
+                    }}
+                  >
+                    <span style={{ flex: 1 }}>全部机器</span>
+                    <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{activeThreads.length}</span>
+                    {machineFilter === null && <Check size={12} />}
+                  </button>
+                  {machines.map(m => {
+                    const mCount = activeThreads.filter(t => t.location.machineId === m.id).length;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`sidebar-machine-choice:${m.id}`}
+                        className={`bosun-popover-item${machineFilter === m.id ? " bosun-popover-item--active" : ""}`}
+                        onClick={() => {
+                          setMachineFilter(m.id);
+                          setFilterPopoverOpen(false);
+                        }}
+                      >
+                        <span
+                          className="status-dot"
+                          style={{ background: m.online ? "var(--success)" : "var(--fill-strong)" }}
+                        />
+                        <span className="truncate" style={{ flex: 1 }}>{m.name}</span>
+                        <span className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>{mCount}</span>
+                        {machineFilter === m.id && <Check size={12} />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+
+          {/* Removable active filter chips (`Sidebar.tsx:608-636`) */}
+          {hasExtraFilters && (
+            <div className="bosun-sidebar-active-filters" data-testid="sidebar-active-filters">
+              {selectedMachineName && (
+                <button
+                  type="button"
+                  className="bosun-filter-chip"
+                  data-testid="sidebar-active-machine-chip"
+                  onClick={() => setMachineFilter(null)}
+                >
+                  <Monitor size={11} strokeWidth={1.8} />
+                  <span className="truncate">{selectedMachineName}</span>
+                  <X size={10} strokeWidth={2} />
+                </button>
+              )}
+              {groupBy !== "recent" && (
+                <button
+                  type="button"
+                  className="bosun-filter-chip"
+                  data-testid="sidebar-active-group-chip"
+                  onClick={() => setGroupBy("recent")}
+                >
+                  <span>{GROUP_MODE_LABEL[groupBy]}</span>
+                  <X size={10} strokeWidth={2} />
+                </button>
+              )}
+            </div>
+          )}
+
+          {/* 4-segment gliding capsule status rail (`Sidebar.tsx:637-667`: 全部 shrink-0, 待处理 flex-1, 运行中 flex-1, 待做 shrink-0) */}
+          <SegmentedControl<SidebarStatusFilter>
+            role="radiogroup"
+            size="xs"
+            fullWidth
+            label="按状态筛选"
+            testId="sidebar-status-rail"
+            className="bosun-sidebar-status-seg"
+            value={statusFilter}
+            onChange={setStatusFilter}
+            items={(["all", "attention", "running", "todo"] as const).map(id => {
+              const count = statusCounts[id];
+              return {
+                id,
+                label: STATUS_FILTER_LABEL[id],
+                ...(count > 0 ? { count } : {}),
+                ariaLabel: `${STATUS_FILTER_LABEL[id]}，${count} 个`,
+                testId: `sidebar-status:${id}`,
+                grow: id === "attention" || id === "running",
+              };
+            })}
+          />
+        </div>
+      )}
+
+      {/* Scrollable Sidebar Body */}
+      <div className="bosun-sidebar-scroll" onScroll={cancelHover}>
+        {/* 等你处理 · N (`Sidebar.tsx:848-873`) */}
+        {showWaitingTop && (
+          <div className="bosun-sidebar-section" data-testid="attention-section">
+            <div
+              className="bosun-sidebar-section__head bosun-sidebar-section__head--first"
+              data-testid="waiting-header"
+              style={{ color: "var(--warning-fg)" }}
+            >
+              <span>等你处理 · {attention.length}</span>
+            </div>
+            {attention.map((item: AttentionItem) => {
+              const parentThread = threads.find(t => t.id === item.threadId);
+              const ticket = parentThread ? threadTicket(parentThread) : null;
+              const display = taskDisplayTitle(item.title, ticket);
+              const kindLabel =
+                item.kind === "approval"
+                  ? "审批"
+                  : item.kind === "question"
+                    ? "提问"
+                    : item.kind === "plan"
+                      ? "计划"
+                      : "密钥";
+              const detailLabel =
+                parentThread && item.machineId !== parentThread.location.machineId
+                  ? `${item.machineName} · ${kindLabel}`
+                  : kindLabel;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`attention-item:${item.itemId}`}
+                  className="bosun-sidebar-row"
+                  onClick={() => onSelectThread(item.threadId, item.itemId)}
+                >
+                  <RuntimeTile runtime={item.runtime} status="waiting" size={18} />
+                  {ticket && <span className="bosun-ticket-badge mono truncate">{ticket}</span>}
+                  <span className="truncate" style={{ flex: 1, minWidth: 0, fontSize: 14, color: "var(--body)" }}>
+                    {display}
+                  </span>
+                  <span className="truncate" style={{ fontSize: 12, color: "var(--description)", maxWidth: "40%", flexShrink: 0 }}>
+                    {detailLabel}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {(pinnedProjects.length > 0 || pinnedGroup) && (
+          <section data-testid="sidebar-pinned">
+            <div className="bosun-sidebar-section__head">置顶</div>
+            {pinnedProjects.map(renderProjectRow)}
+            {pinnedGroup && renderGroup(pinnedGroup)}
+          </section>
+        )}
+        {otherProjects.length > 0 && (
+          <section data-testid="sidebar-projects">
+            <div className="bosun-sidebar-section__head">项目</div>
+            {otherProjects.map(renderProjectRow)}
+          </section>
+        )}
+
+        {/* Section Heading (`项目` / `机器`, `Sidebar.tsx:799, 875`) */}
+        {sectionTitle && (
+          <div className={`bosun-sidebar-section__head${!showWaitingTop ? " bosun-sidebar-section__head--first" : ""}`}>
+            <span>{sectionTitle}</span>
+          </div>
+        )}
+
+        {/* Grouped Thread Tree (`Sidebar.tsx:371-469`) */}
+        {groups.filter(g => g !== pinnedGroup).map(renderGroup)}
+
+        {hasActiveFilter && groups.length === 0 && shownProjects.length === 0 && (
           <div className="bosun-sidebar-empty" data-testid="sidebar-filter-empty">
             <div style={{ fontSize: 12, color: "var(--description)" }}>没有符合当前筛选条件的任务</div>
             <button
@@ -1416,14 +1467,14 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "tasks" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label={waitingSubtasks ? `任务，${waitingSubtasks} 个等你处理` : "任务"}
-            title={waitingSubtasks ? `任务（${waitingSubtasks} 个等你处理）` : "任务"}
+            aria-label={waitingTasksCount ? `任务，${waitingTasksCount} 个等你处理` : "任务"}
+            title={waitingTasksCount ? `任务（${waitingTasksCount} 个等你处理）` : "任务"}
             data-testid="sidebar-tasks-btn"
             onClick={() => onNavigate("tasks")}
             style={{ position: "relative" }}
           >
             <ListTodo size={14} strokeWidth={1.8} />
-            {waitingSubtasks > 0 && <span className="bosun-icon-corner-dot" data-testid="tasks-attention" />}
+            {waitingTasksCount > 0 && <span className="bosun-icon-corner-dot" data-testid="tasks-attention" />}
           </button>
           <button
             type="button"
@@ -1469,6 +1520,8 @@ export function DesktopTopBar({
   sidebarOpen,
   activeRoute,
   thread,
+  projectName,
+  projectTabs,
   detailsOpen,
   terminalOpen,
   splitOpen,
@@ -1495,6 +1548,10 @@ export function DesktopTopBar({
   sidebarOpen: boolean;
   activeRoute: DesktopRoute;
   thread: ThreadSummary | null;
+  /** Set while a project page is open. */
+  projectName?: string;
+  /** The sections of that project, shown after its name. */
+  projectTabs?: React.ReactNode;
   detailsOpen: boolean;
   terminalOpen: boolean;
   splitOpen: boolean;
@@ -1584,9 +1641,9 @@ export function DesktopTopBar({
           <div className="bosun-breadcrumb">
             <span className="bosun-breadcrumb__project">
               <Folder size={14} strokeWidth={1.8} style={{ color: "var(--description)", flexShrink: 0 }} />
-              <span className="truncate">{thread.location.project}</span>
+              {!projectName && <span className="truncate">{thread.location.project}</span>}
             </span>
-            <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>
+            {!projectName && <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>}
             <ThreadMenuButton
               thread={thread}
               triggerVariant="title"
@@ -1597,8 +1654,9 @@ export function DesktopTopBar({
             />
           </div>
         ) : activeRoute === "tasks" || activeRoute === "new" ? null : (
-          <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{routeTitle}</span>
+          <span data-testid="page-title" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>{(activeRoute === "threads" && projectName) || routeTitle}</span>
         )}
+        {activeRoute === "threads" && projectTabs}
       </div>
 
       {/* Right controls: UsageBar actions on Usage; ICON-ONLY thread panel toggles on other views */}

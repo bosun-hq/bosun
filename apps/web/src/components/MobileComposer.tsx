@@ -187,6 +187,8 @@ export interface MobileComposerProps {
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
   /** Use paperclip icon on desktop NewThread matching `apps/client/src/ui/NewThread.tsx:509`. */
   attachIcon?: "plus" | "paperclip";
+  /** False where the session cannot send files. The composer then takes text only. */
+  sendsFiles?: boolean;
   /** Minimum input rows on desktop (NewThread uses taller 64px input). */
   tallInput?: boolean;
   /** Focus composer input automatically on initial mount (used by NewThread). */
@@ -235,6 +237,7 @@ export function MobileComposer({
   attachments: controlledAttachments,
   onAttachmentsChange,
   attachIcon = "plus",
+  sendsFiles = true,
   tallInput = false,
   autoFocusOnMount = false,
   focusRequest = 0,
@@ -484,6 +487,10 @@ export function MobileComposer({
 
     if (dt.files && dt.files.length > 0) {
       e.preventDefault();
+      if (!sendsFiles) {
+        setPasteNotice("这里暂时不能附带文件");
+        return;
+      }
       const added: PendingAttachment[] = [];
       for (const file of Array.from(dt.files)) {
         added.push(createPendingAttachmentFromFile(file, "clipboard-image.png"));
@@ -494,7 +501,7 @@ export function MobileComposer({
     }
 
     const pasted = dt.getData("text/plain");
-    if (!pasted) return;
+    if (!pasted || !sendsFiles) return;
     const processed = processPastedText(pasted);
     if (processed.converted) {
       e.preventDefault();
@@ -735,27 +742,31 @@ export function MobileComposer({
             {/* Single flat flex row (`apps/client/src/ui/Composer.tsx:493`):
                 `[+] [Mode] (spacer on desktop) [Model (only remaining space on mobile)] [ActionSlot]` */}
             <div className={desktop ? "composer-toolbar composer-toolbar--desktop" : "composer-toolbar composer-toolbar--mobile"}>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                style={{ display: "none" }}
-                onChange={handlePickFiles}
-              />
-              <button
-                type="button"
-                data-testid="composer-attach-btn"
-                className={`bosun-icon-btn bosun-icon-btn--round${desktop ? "" : " bosun-icon-btn--compact"}`}
-                aria-label="添加附件"
-                title="添加附件"
-                onClick={() => fileInputRef.current?.click()}
-              >
-                {attachIcon === "paperclip" ? (
-                  <Paperclip size={15} strokeWidth={1.8} />
-                ) : (
-                  <Plus size={desktop ? 17 : 18} strokeWidth={1.8} />
-                )}
-              </button>
+              {sendsFiles && (
+                <>
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    style={{ display: "none" }}
+                    onChange={handlePickFiles}
+                  />
+                  <button
+                    type="button"
+                    data-testid="composer-attach-btn"
+                    className={`bosun-icon-btn bosun-icon-btn--round${desktop ? "" : " bosun-icon-btn--compact"}`}
+                    aria-label="添加附件"
+                    title="添加附件"
+                    onClick={() => fileInputRef.current?.click()}
+                  >
+                    {attachIcon === "paperclip" ? (
+                      <Paperclip size={15} strokeWidth={1.8} />
+                    ) : (
+                      <Plus size={desktop ? 17 : 18} strokeWidth={1.8} />
+                    )}
+                  </button>
+                </>
+              )}
 
               <ModePicker
                 value={nativeProfileLocked ? "approval_required" : permissionMode}

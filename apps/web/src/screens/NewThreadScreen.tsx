@@ -7,6 +7,7 @@ import {
   type ModelChoice,
   type PendingAttachment,
   type PermissionMode,
+  type ProjectHome,
   type ThreadId,
   type WorkspaceMode,
 } from "@bosun/client-core";
@@ -27,6 +28,8 @@ const WORKSPACE_OPTIONS: { id: WorkspaceMode; label: string }[] = [
  */
 export function NewThreadScreen({
   source,
+  project,
+  tabs,
   desktop = false,
   draft,
   onDraftChange,
@@ -39,6 +42,9 @@ export function NewThreadScreen({
   onOpenConnectMachine,
 }: {
   source: BosunDataSource;
+  /** Starts the main chat of this project instead of a separate session. */
+  project?: ProjectHome;
+  tabs?: React.ReactNode;
   desktop?: boolean;
   draft?: string;
   onDraftChange?: (next: string) => void;
@@ -50,7 +56,14 @@ export function NewThreadScreen({
   onOpenMachineSettings: (machineId?: string) => void;
   onOpenConnectMachine?: () => void;
 }) {
-  const machines = source.machines();
+  const machines = useMemo(() => {
+    const all = source.machines();
+    if (!project) return all;
+    return all.flatMap(m => {
+      const own = m.projects.filter(p => project.members.some(x => x.machineId === m.id && x.projectId === p.id));
+      return own.length > 0 ? [{ ...m, projects: own }] : [];
+    });
+  }, [source, source.machines(), project]);
   const [selectedMachineId, setSelectedMachineId] = useState<string | null>(null);
   const activeMachine = useMemo(() => {
     if (selectedMachineId) {
@@ -65,7 +78,7 @@ export function NewThreadScreen({
     );
   }, [machines, selectedMachineId]);
   const [projectId, setProjectId] = useState<string>(activeMachine?.projects[0]?.id ?? "");
-  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("worktree");
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(project ? "main" : "worktree");
   const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
@@ -92,7 +105,8 @@ export function NewThreadScreen({
   const activeProject = activeMachine?.projects.find(p => p.id === projectId) ?? activeMachine?.projects[0];
   // Never silently downgrade a project workspace request to scratch; require an explicit project or explicit scratch opt-in.
   const hasTarget = Boolean(activeMachine && (workspaceMode === "scratch" || activeProject));
-  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget);
+  const chatUnsupported = Boolean(project && activeMachine && !activeMachine.supportsProjectChat);
+  const canStart = Boolean(activeMachine && effectiveChoice && hasTarget && !chatUnsupported);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
   const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
@@ -117,14 +131,16 @@ export function NewThreadScreen({
       ...(effectiveChoice.effort ? { effort: effectiveChoice.effort } : {}),
       ...(effectiveChoice.fast !== undefined ? { fast: effectiveChoice.fast } : {}),
       permissionMode: effectivePermissionMode,
+      ...(project ? { role: "project" as const, title: project.name } : {}),
       text,
       attachments,
     });
     onCreated(id);
   };
 
-  const desktopTitle =
-    workspaceMode !== "scratch" && activeProject
+  const desktopTitle = project
+    ? `想在 ${project.name} 里推进什么？`
+    : workspaceMode !== "scratch" && activeProject
       ? `要在 ${activeProject.name} 里做什么？`
       : "想做什么？";
 
@@ -177,7 +193,9 @@ export function NewThreadScreen({
   // Desktop layout: exact port of `apps/client/src/ui/NewThread.tsx:460-560, 723-770`
   if (desktop) {
     return (
-      <div className="bosun-new-thread-desktop" data-testid="new-thread-screen">
+      <>
+      {tabs}
+      <div className="bosun-new-thread-desktop" data-testid={project ? "project-start" : "new-thread-screen"}>
         <div className="bosun-new-thread-desktop__col">
           <h1 className="bosun-new-thread-desktop__title">{desktopTitle}</h1>
 
@@ -193,6 +211,7 @@ export function NewThreadScreen({
               autoFocusOnMount
               focusRequest={focusRequest}
               attachIcon="paperclip"
+              sendsFiles={Boolean(source.sendsFiles)}
               submitLabel="发送"
               submitDisabled={!canStart}
               {...(draft !== undefined ? { draft } : {})}
@@ -244,7 +263,7 @@ export function NewThreadScreen({
                     <ChevronDown size={12} strokeWidth={1.8} style={{ color: "var(--helper)" }} />
                   </button>
 
-                  {hasProjects ? (
+                  {project ? null : hasProjects ? (
                     <>
                       {workspaceMode !== "scratch" && activeProject && (
                         <button
@@ -335,18 +354,20 @@ export function NewThreadScreen({
         </div>
         {sheets}
       </div>
+      </>
     );
   }
 
   // Mobile layout (`< 900px`): compact selectors above, shared non-overlapping composer anchored at bottom
   return (
-    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid="new-thread-screen">
+    <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid={project ? "project-start" : "new-thread-screen"}>
       <header className="top-header" style={{ paddingLeft: 6 }}>
         <button type="button" className="btn--icon" aria-label="返回" onClick={onBack}>
           <ArrowLeft size={20} strokeWidth={1.8} />
         </button>
-        <h1 className="top-header__title">新建对话</h1>
+        <h1 className="top-header__title truncate">{project ? project.name : "新建对话"}</h1>
       </header>
+      {tabs}
 
       <div className="scroll-body" style={{ padding: "20px 16px" }}>
         <div style={{ maxWidth: 600, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
@@ -407,7 +428,7 @@ export function NewThreadScreen({
                   <ChevronDown size={13} strokeWidth={1.8} />
                 </button>
 
-                {hasProjects ? (
+                {project ? null : hasProjects ? (
                   workspaceMode !== "scratch" && activeProject && (
                     <button
                       type="button"
@@ -462,7 +483,7 @@ export function NewThreadScreen({
             )}
           </div>
 
-          {hasMachines && hasProjects && (
+          {!project && hasMachines && hasProjects && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <span style={{ fontSize: 12.5, color: "var(--description)", fontWeight: 500 }}>工作区模式</span>
               <SegmentedControl
@@ -495,6 +516,7 @@ export function NewThreadScreen({
         {...(machineCap ? { permissionCeiling: machineCap } : {})}
         nativeProfileLocked={isNativeProfileRuntime}
         desktop={false}
+        sendsFiles={Boolean(source.sendsFiles)}
         autoFocusOnMount
         focusRequest={focusRequest}
         submitLabel="发送"

@@ -67,6 +67,7 @@ export interface SegmentedItem<T extends string> {
   label: string;
   count?: number | string;
   leading?: React.ReactNode;
+  trailing?: React.ReactNode;
   testId?: string;
   ariaLabel?: string;
   title?: string;
@@ -332,6 +333,7 @@ export function SegmentedControl<T extends string>({
             {item.count !== undefined && (
               <span className="segmented__count tabular">{item.count}</span>
             )}
+            {item.trailing}
           </button>
         );
       })}

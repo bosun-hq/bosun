@@ -1,34 +1,40 @@
 import React, { useMemo, useState } from "react";
 import {
   Archive,
-  ChevronDown,
-  ChevronRight,
-  Laptop,
+  FolderPlus,
   MessageSquare,
   Pin,
   Plus,
-  Server,
   ShieldAlert,
 } from "lucide-react";
 import {
+  buildWorkTasks,
+  workTaskInput,
   formatRelativeTime,
   type AttentionItem,
   type BosunDataSource,
+  type ProjectHomes,
   type ThreadId,
-  type ThreadSummary,
 } from "@bosun/client-core";
+import { projectActivity, ProjectRow } from "../components/ProjectNav.tsx";
 import { SearchInput } from "../components/FormControls.tsx";
 import { EmptyState, SegmentedControl, StatusDot } from "../components/Primitives.tsx";
 import { RuntimeLogo, RuntimeTile } from "../components/RuntimeLogo.tsx";
 
 export function ThreadsTab({
   source,
+  homes,
+  onOpenProject,
+  onNewProject,
   activeThreadId,
   onSelectThread,
   onNewThread,
   onOpenSearch,
 }: {
   source: BosunDataSource;
+  homes: ProjectHomes;
+  onOpenProject: (key: string) => void;
+  onNewProject: () => void;
   activeThreadId: ThreadId | null;
   onSelectThread: (threadId: ThreadId, focusItemId?: string) => void;
   onNewThread: () => void;
@@ -36,10 +42,8 @@ export function ThreadsTab({
 }) {
   const [query, setQuery] = useState("");
   const [showArchived, setShowArchived] = useState(false);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
-  const machines = source.machines();
-  const threads = useMemo(() => source.threads().filter(t => !t.parentThreadId), [source, source.threads()]);
+  const threads = useMemo(() => source.threads().filter(t => !t.parentThreadId && !homes.ofChat(t.id)), [source, source.threads()]);
   const attention = source.attentionItems();
   const connection = source.connection();
   const archivedCount = useMemo(() => threads.filter(t => t.archived).length, [threads]);
@@ -63,30 +67,19 @@ export function ThreadsTab({
     });
   }, [threads, query, showArchived]);
 
-  const groups = useMemo(() => {
-    const map = new Map<string, { key: string; machineName: string; project: string; os: "macOS" | "Linux"; online: boolean; items: ThreadSummary[] }>();
-    for (const thread of filteredThreads) {
-      const key = `${thread.location.machineId}:${thread.location.project}`;
-      const machine = machines.find(m => m.id === thread.location.machineId);
-      const existing = map.get(key);
-      if (existing) {
-        existing.items.push(thread);
-      } else {
-        map.set(key, {
-          key,
-          machineName: thread.location.machineName,
-          project: thread.location.project,
-          os: machine?.os ?? "macOS",
-          online: machine?.online ?? false,
-          items: [thread],
-        });
-      }
-    }
-    return [...map.values()];
-  }, [filteredThreads, machines]);
-
-  const toggleGroup = (key: string) =>
-    setCollapsedGroups(prev => ({ ...prev, [key]: !prev[key] }));
+  const activity = projectActivity(buildWorkTasks(workTaskInput(source)), homes);
+  const needle = query.trim().toLowerCase();
+  const shownProjects = showArchived ? [] : homes.list.filter(h => h.name.toLowerCase().includes(needle));
+  const sections = [
+    {
+      key: "pinned",
+      name: "置顶",
+      projects: shownProjects.filter(h => h.pinned),
+      items: filteredThreads.filter(t => t.pinned && !showArchived),
+    },
+    { key: "projects", name: "项目", projects: shownProjects.filter(h => !h.pinned), items: [] },
+    { key: "sessions", name: "会话", projects: [], items: filteredThreads.filter(t => !t.pinned || showArchived) },
+  ].filter(s => s.projects.length + s.items.length > 0);
 
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid="threads-tab">
@@ -102,6 +95,16 @@ export function ThreadsTab({
           </span>
         </div>
 
+        <button
+          type="button"
+          className="btn--icon"
+          style={{ marginLeft: "auto" }}
+          data-testid="new-project-btn"
+          aria-label="新建项目"
+          onClick={onNewProject}
+        >
+          <FolderPlus size={19} strokeWidth={1.8} />
+        </button>
         <button
           type="button"
           className="btn--icon"
@@ -214,7 +217,7 @@ export function ThreadsTab({
         )}
 
         {/* Grouped Thread List */}
-        {groups.length === 0 ? (
+        {sections.length === 0 ? (
           <EmptyState
             icon={<MessageSquare size={24} strokeWidth={1.8} />}
             message={
@@ -229,39 +232,21 @@ export function ThreadsTab({
               : { actionLabel: "新建对话", onAction: onNewThread })}
           />
         ) : (
-          groups.map(group => {
-            const collapsed = Boolean(collapsedGroups[group.key]);
-            return (
-              <section key={group.key} data-testid={`thread-group:${group.key}`}>
-                <button
-                  type="button"
-                  aria-expanded={!collapsed}
-                  onClick={() => toggleGroup(group.key)}
-                  style={{
-                    width: "100%",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 8,
-                    minHeight: 36,
-                    padding: "0 4px 6px",
-                    color: "var(--description)",
-                    fontSize: 12.5,
-                    fontWeight: 500,
-                  }}
-                >
-                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                    {collapsed ? <ChevronRight size={14} strokeWidth={1.8} /> : <ChevronDown size={14} strokeWidth={1.8} />}
-                    {group.os === "macOS" ? <Laptop size={13} strokeWidth={1.8} /> : <Server size={13} strokeWidth={1.8} />}
-                    <span className="truncate" style={{ color: "var(--subtitle)" }}>{group.machineName}</span>
-                    <span>/</span>
-                    <span className="truncate" style={{ color: "var(--title)", fontWeight: 600 }}>{group.project}</span>
-                  </span>
-                  <span className="tabular">{group.items.length}</span>
-                </button>
-
-                {!collapsed && (
+          sections.map(group => (
+              <section key={group.key} data-testid={`thread-section:${group.key}`}>
+                <div className="section-label">
+                  <span>{group.name}</span>
+                </div>
                   <div className="surface-card" style={{ overflow: "hidden" }}>
+                    {group.projects.map(home => (
+                      <ProjectRow
+                        key={home.key}
+                        home={home}
+                        activity={activity.get(home.key)}
+                        source={source}
+                        onOpen={() => onOpenProject(home.key)}
+                      />
+                    ))}
                     {group.items.map(thread => {
                       const active = activeThreadId === thread.id;
                       const dotTone =
@@ -341,7 +326,7 @@ export function ThreadsTab({
                               <div style={{ display: "inline-flex", alignItems: "center", gap: 8, minWidth: 0 }}>
                                 <span style={{ display: "inline-flex", alignItems: "center", gap: 5, flexShrink: 0 }}>
                                   <RuntimeLogo runtime={thread.location.runtime} size={13} />
-                                  <span>{thread.location.runtime}</span>
+                                  <span>{thread.location.project}</span>
                                 </span>
                                 <span className="mono truncate" style={{ fontSize: 11.5, color: "var(--helper)" }}>
                                   {thread.location.branch}
@@ -369,10 +354,8 @@ export function ThreadsTab({
                       );
                     })}
                   </div>
-                )}
               </section>
-            );
-          })
+          ))
         )}
       </div>
     </div>

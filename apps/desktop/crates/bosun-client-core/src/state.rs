@@ -136,6 +136,9 @@ pub struct ProjectView {
     pub machine_id: String,
     pub name: String,
     pub path: String,
+    /// Normalized Git remote (`host/owner/repo`) from the machine's verified inventory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<String>,
     pub branch: Option<String>,
     pub is_git: bool,
     pub thread_count: u32,

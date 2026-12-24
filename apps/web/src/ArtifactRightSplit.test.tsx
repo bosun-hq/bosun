@@ -148,8 +148,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       leftScroller.scrollTop = 240;
 
       // Open linked child subtask in the right SplitPane and type an unsent draft in the child composer
-      fireEvent.click(screen.getByTestId("thread-subtasks-panel:toggle-routine"));
-      fireEvent.click(screen.getByTestId("subtask-locate:itm_sub_1"));
+      fireEvent.click(screen.getByTestId("task-open:itm_sub_1"));
       expect(screen.getByTestId("subtask-right-pane")).toBeInTheDocument();
       const childPane = screen.getByTestId("subtask-right-pane");
       const childComposer = within(childPane).getByTestId("composer-input") as HTMLTextAreaElement;

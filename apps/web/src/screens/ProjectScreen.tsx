@@ -1,0 +1,210 @@
+import React, { useState } from "react";
+import { ArrowLeft, ChevronDown, Network, Plus } from "lucide-react";
+import {
+  projectSource,
+  type BosunDataSource,
+  type ProjectHome,
+  type ProjectHomes,
+  type SubtaskItem,
+  type ThreadId,
+  type WorkTaskTarget,
+} from "@bosun/client-core";
+import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
+import { SegmentedControl } from "../components/Primitives.tsx";
+import { ChoiceSheet } from "../components/Sheets.tsx";
+import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
+import { TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
+import { PROJECT_TOOL_TITLE, ProjectToolPanel, type ProjectTool } from "./TasksTab.tsx";
+
+export type ProjectView = "chat" | "tasks" | ProjectTool;
+
+const TOOLS = Object.keys(PROJECT_TOOL_TITLE) as ProjectTool[];
+
+/** The sections of a project. A phone or a split pane has no room for all of them, so the tools share one tab there. */
+export function ProjectTabs({
+  view,
+  narrow,
+  touch,
+  onViewChange,
+}: {
+  view: ProjectView;
+  narrow: boolean;
+  touch: boolean;
+  onViewChange: (view: ProjectView) => void;
+}) {
+  const [moreOpen, setMoreOpen] = useState(false);
+  const tool = view === "chat" || view === "tasks" ? null : view;
+  const main = [
+    { id: "chat", label: "对话", testId: "project-tab:chat" },
+    { id: "tasks", label: "任务", testId: "project-tab:tasks" },
+  ] as const;
+
+  if (!narrow) {
+    return (
+      <SegmentedControl<ProjectView>
+        size="sm"
+        label="项目内容"
+        testId="project-tabs"
+        value={view}
+        onChange={onViewChange}
+        items={[...main, ...TOOLS.map(id => ({ id, label: PROJECT_TOOL_TITLE[id], testId: `project-tab:${id}` }))]}
+      />
+    );
+  }
+  return (
+    <>
+      <SegmentedControl<"chat" | "tasks" | "more">
+        label="项目内容"
+        equal={touch}
+        size={touch ? "md" : "sm"}
+        touch={touch}
+        testId="project-tabs"
+        value={tool ? "more" : (view as "chat" | "tasks")}
+        onChange={next => (next === "more" ? setMoreOpen(true) : onViewChange(next))}
+        items={[
+          ...main,
+          {
+            id: "more",
+            label: tool ? PROJECT_TOOL_TITLE[tool] : "更多",
+            trailing: <ChevronDown size={14} strokeWidth={1.8} />,
+            testId: "project-tab:more",
+          },
+        ]}
+      />
+      <ChoiceSheet<ProjectView>
+        open={moreOpen}
+        title="更多"
+        testId="project-more"
+        choices={TOOLS.map(id => ({ id, label: PROJECT_TOOL_TITLE[id] }))}
+        selected={view}
+        onSelect={onViewChange}
+        onClose={() => setMoreOpen(false)}
+      />
+    </>
+  );
+}
+
+/** The home page of a project: its main chat, and everything that belongs to its sessions. */
+export function ProjectScreen({
+  source,
+  homes,
+  home,
+  view,
+  desktop = false,
+  tabsInPage,
+  onViewChange,
+  renderChat,
+  onBack,
+  onOpenThread,
+  onOpenSubtask,
+  onOpenMachineSettings,
+  onOpenConnectMachine,
+}: {
+  source: BosunDataSource;
+  homes: ProjectHomes;
+  home: ProjectHome;
+  view: ProjectView;
+  desktop?: boolean;
+  /** False when the window's top bar shows the tabs. */
+  tabsInPage: boolean;
+  onViewChange: (view: ProjectView) => void;
+  /** Draws the main chat, with the page's tabs under its header. */
+  renderChat: (tabs: React.ReactNode) => React.ReactNode;
+  onBack?: () => void;
+  onOpenThread: (threadId: ThreadId, itemId?: string) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  onOpenMachineSettings?: () => void;
+  onOpenConnectMachine?: () => void;
+}) {
+  const [mapOpen, setMapOpen] = useState(false);
+  const [orchestratorOpen, setOrchestratorOpen] = useState(false);
+
+  const tabs = tabsInPage && (
+    <div className="bosun-project-tabs">
+      <ProjectTabs view={view} narrow touch={!desktop} onViewChange={onViewChange} />
+    </div>
+  );
+  if (view === "chat") return <>{renderChat(tabs)}</>;
+
+  const scoped = projectSource(source, homes, home.key);
+  const { ready, reason } = orchestrationReadiness(source);
+  const hasDependencies = scoped.subtasks().some(s => (s.dependsOn?.length ?? 0) > 0);
+  const openTarget = (target: WorkTaskTarget) => {
+    if (target.type === "thread") onOpenThread(target.threadId, target.itemId);
+    else onViewChange(target.type);
+  };
+
+  return (
+    <div className={`bosun-project-page${desktop ? "" : " bosun-overview-mobile"}`} data-testid="project-screen">
+      {!desktop && (
+        <header className="top-header" style={{ paddingLeft: 6 }}>
+          {onBack && (
+            <button type="button" className="btn--icon" data-testid="project-back-btn" aria-label="返回对话列表" onClick={onBack}>
+              <ArrowLeft size={20} strokeWidth={1.8} />
+            </button>
+          )}
+          <h1 className="top-header__title truncate">{home.name}</h1>
+        </header>
+      )}
+      {tabs}
+      {view === "tasks" && desktop && mapOpen ? (
+        <OrchestrationMapView
+          source={scoped}
+          view="map"
+          onViewChange={next => setMapOpen(next === "map")}
+          canOrchestrate={ready}
+          {...(reason ? { orchestrateDisabledReason: reason } : {})}
+          onOrchestrate={() => setOrchestratorOpen(true)}
+          onOpenThread={onOpenThread}
+          {...(onOpenSubtask ? { onOpenSubtask } : {})}
+          {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+          {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
+        />
+      ) : (
+        <div className="scroll-body bosun-project-page__scroll">
+          <div className="bosun-task-board__inner">
+            {view === "tasks" ? (
+              <>
+                {desktop && (
+                  <div className="bosun-overview-tools">
+                    <button
+                      type="button"
+                      data-testid="task-board-orchestrate"
+                      className="bosun-pill-btn"
+                      disabled={!ready}
+                      title={reason}
+                      onClick={() => setOrchestratorOpen(true)}
+                    >
+                      <Plus size={13} strokeWidth={1.8} />
+                      <span>指定机器派发</span>
+                    </button>
+                    {hasDependencies && (
+                      <button type="button" data-testid="project-map-btn" className="bosun-pill-btn" onClick={() => setMapOpen(true)}>
+                        <Network size={13} strokeWidth={1.8} />
+                        <span>编排图</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+                <TaskList
+                  source={scoped}
+                  desktop={desktop}
+                  onOpenTarget={openTarget}
+                  onOpenThread={onOpenThread}
+                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                  {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+                  {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
+                />
+              </>
+            ) : (
+              <ProjectToolPanel tool={view} source={scoped} onOpenThread={onOpenThread} />
+            )}
+          </div>
+        </div>
+      )}
+      {orchestratorOpen && (
+        <TaskOrchestratorModal source={source} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
+      )}
+    </div>
+  );
+}

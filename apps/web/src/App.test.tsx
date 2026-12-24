@@ -46,20 +46,27 @@ describe("Bosun Mobile Web PWA", () => {
     // Attention queue (等你处理) visible on ThreadsTab
     expect(screen.getByTestId("attention-section")).toBeInTheDocument();
 
-    // Switch to Tasks tab and check parent-grouped orchestration + default collapsed routine subtasks
+    // Switch to Tasks tab and check the overview grouped by state
     fireEvent.click(screen.getByTestId("tab:tasks"));
     expect(screen.getByTestId("tasks-tab")).toBeInTheDocument();
-    expect(screen.getByTestId("tasks-machines-strip")).toHaveTextContent("离线");
-    expect(screen.getByTestId("tasks-filter-segments")).toBeInTheDocument();
-    expect(screen.getByTestId("task-parent-group:thr_web_push")).toBeInTheDocument();
-    expect(screen.getByTestId("task-parent-group:thr_kv_cache")).toBeInTheDocument();
+    expect(screen.getByTestId("task-group-needs_you")).toContainElement(screen.getByTestId("task-row:itm_sub_offline_long"));
+    // Finished work is collapsed until asked for
+    const pullRequest = within(screen.getByTestId("task-row:thr_web_push")).getByTestId("task-pr:412");
+    expect(pullRequest).toHaveTextContent("检查进行中");
+    expect(pullRequest).toHaveAttribute("href", "https://github.com/bosun/bosun/pull/412");
+    expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("tasks-filter-btn"));
+    fireEvent.click(screen.getByTestId("tasks-filter:done"));
+    expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-group-needs_you")).not.toBeInTheDocument();
 
-    // Failed/offline subtask is highlighted & expanded immediately; routine running/done subtasks collapsed by default!
-    expect(screen.getByTestId("subtask-card:itm_sub_offline_long")).toBeInTheDocument();
-    expect(screen.queryByTestId("subtask-card:itm_sub_1")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("expand-routine:thr_web_push"));
-    expect(screen.getByTestId("subtask-card:itm_sub_1")).toBeInTheDocument();
-    expect(screen.getByTestId("subtask-card:itm_sub_2")).toBeInTheDocument();
+    // A project narrows the list, and one tap on a request opens the session that asks
+    fireEvent.click(screen.getByTestId("tasks-filter-btn"));
+    fireEvent.click(screen.getByTestId("tasks-filter:all"));
+    fireEvent.click(screen.getByTestId("overview-project:project:inference-engine"));
+    expect(screen.queryByTestId("task-row:thr_web_push")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("task-request:thr_kv_cache:itm_kv_q1"));
+    expect(screen.getByTestId("thread-screen")).toHaveAttribute("data-thread-id", "thr_kv_cache");
 
     demo.close();
   });
@@ -137,12 +144,10 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("合并范围确认");
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("未受信远程机器：edge-node-03");
 
-    // Thread inline subtasks are grouped & routine tasks collapsed by default to avoid card spam
-    expect(screen.getByTestId("thread-subtasks-panel")).toBeInTheDocument();
-    expect(screen.getByTestId("subtask-card:itm_sub_offline_long")).toBeInTheDocument();
-    expect(screen.queryByTestId("subtask-card:itm_sub_1")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("thread-subtasks-panel:toggle-routine"));
-    expect(screen.getByTestId("subtask-card:itm_sub_1")).toBeInTheDocument();
+    // Subtasks show in the session itself, under the message that dispatched them
+    const dispatched = screen.getAllByTestId("dispatched-tasks");
+    expect(dispatched.some(d => within(d).queryByTestId("task-row:itm_sub_offline_long"))).toBe(true);
+    expect(dispatched.some(d => within(d).queryByTestId("task-row:itm_sub_1"))).toBe(true);
 
     // Heterogeneous pending approvals MUST NOT appear in matching-scope ApprovalBatchBar,
     // and instead appear in understated ApprovalReviewBar -> ApprovalReviewModal above composer!
@@ -426,7 +431,7 @@ describe("Bosun Mobile Web PWA", () => {
     // Retry failed online subtask in TasksTab
     fireEvent.click(screen.getByTestId("thread-back-btn"));
     fireEvent.click(screen.getByTestId("tab:tasks"));
-    fireEvent.click(screen.getByTestId("subtask-retry:sub_failed_demo"));
+    fireEvent.click(screen.getByTestId("task-retry:sub_failed_demo"));
     await waitFor(() => {
       expect(demo.subtasks().find(s => s.id === "sub_failed_demo")?.state).toBe("running");
     });
@@ -963,17 +968,16 @@ describe("Bosun Mobile Web PWA", () => {
 
     render(<App initialSource={wrappedSource} />);
 
-    // Selected pinned unread row: title rendered cleanly, single "置顶" detail (NO duplicated <Pin /> svg inside row head!),
+    // Selected pinned unread row: title rendered cleanly, pinned shown by its section (NO duplicated <Pin /> svg inside row head!),
     // unread + metadata preserved on line 2 and row aria-label, and sibling hover/selected controls remain accessible.
     const selectedShell = screen.getByTestId("thread-row-shell:thr_web_push");
     const selectedRow = screen.getByTestId("thread-row:thr_web_push");
     expect(selectedShell).toHaveClass("bosun-sidebar-thread-shell--active");
     expect(screen.getByTestId("thread-title:thr_web_push")).toHaveTextContent("Build Rust Desktop Core & Client Engine");
-    expect(screen.getByTestId("thread-pinned:thr_web_push")).toHaveTextContent("置顶");
-    expect(screen.getAllByTestId("thread-pinned:thr_web_push")).toHaveLength(1);
+    expect(within(screen.getByTestId("sidebar-pinned")).getByTestId("thread-row:thr_web_push")).toBe(selectedRow);
+    expect(screen.queryByTestId("thread-pinned:thr_web_push")).not.toBeInTheDocument();
     expect(selectedRow.querySelectorAll("svg.lucide-pin")).toHaveLength(0);
     expect(screen.getByTestId("thread-unread:thr_web_push")).toHaveTextContent("2 未读");
-    expect(selectedRow.getAttribute("aria-label")).toContain("置顶");
     expect(selectedRow.getAttribute("aria-label")).toContain("2 未读");
     expect(selectedRow.getAttribute("aria-label")).toContain("feat/gpui-desktop");
 
@@ -1353,6 +1357,8 @@ describe("Bosun Mobile Web PWA", () => {
     // Desktop Tasks: list/map switch + TaskOrchestratorModal via primary plus action
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
     expect(screen.getByTestId("tasks-desktop-root")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
+    fireEvent.click(screen.getByTestId("project-tab:tasks"));
     fireEvent.click(screen.getByTestId("task-board-orchestrate"));
     expect(screen.getByTestId("task-orchestrator-modal")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("orchestrator-close"));
@@ -2337,6 +2343,8 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
 
     // Open TaskOrchestratorModal -> ZERO native <select>; ChoiceSelect is portaled to document.body & Escape closes ONLY the dropdown!
+    fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
+    fireEvent.click(screen.getByTestId("project-tab:tasks"));
     fireEvent.click(screen.getByTestId("task-board-orchestrate"));
     expect(screen.getByTestId("task-orchestrator-modal")).toBeInTheDocument();
     expect(document.querySelectorAll("select").length).toBe(0);
@@ -2393,7 +2401,7 @@ describe("Bosun Mobile Web PWA", () => {
     unmount();
     base.close();
 
-    // Zero-machine Tasks view (desktop list + map): single heading, explained disabled button, actionable `连接机器` button
+    // Zero-machine Tasks view: single heading, actionable `连接机器` button
     const zBase = new DemoDataSource();
     const zeroTasksSource: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(zBase)), zBase, {
       machines: () => [],
@@ -2404,13 +2412,7 @@ describe("Bosun Mobile Web PWA", () => {
     const { unmount: unmountZeroTasks } = render(<App initialSource={zeroTasksSource} />);
     fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
     expect(screen.queryByTestId("page-title")).not.toBeInTheDocument();
-    expect(screen.getByTestId("task-board-orchestrate")).toBeDisabled();
-    expect(screen.getByTestId("task-board-orchestrate")).toHaveAttribute("title", expect.stringContaining("连接"));
     expect(screen.getByTestId("task-board-empty")).toHaveTextContent("还没有已连接的机器");
-    // Switch to map view too -> also explains zero machines & keeps `连接机器` actionable
-    fireEvent.click(screen.getByTestId("task-view-map"));
-    expect(screen.getByTestId("task-map-orchestrate")).toBeDisabled();
-    expect(screen.getByTestId("task-map-empty")).toHaveTextContent("还没有已连接的机器");
     fireEvent.click(screen.getByTestId("tasks-connect-machine-btn"));
     expect(screen.getByTestId("connect-machine-guide")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
@@ -2688,9 +2690,9 @@ describe("Bosun Mobile Web PWA", () => {
         };
         const { unmount: unmountMob } = render(<App initialSource={mobileBase} />);
 
-        // Thread-list header has ONLY `+` (no duplicate search icon in top header!); quick filter stays intact
+        // Thread-list header has ONLY new project and new session (no duplicate search icon in top header!); quick filter stays intact
         const headerBtns = screen.getByTestId("threads-tab").querySelectorAll("header button");
-        expect(headerBtns.length).toBe(1);
+        expect(Array.from(headerBtns, b => b.getAttribute("data-testid"))).toEqual(["new-project-btn", "new-thread-btn"]);
         const quickFilter = screen.getByTestId("thread-search") as HTMLInputElement;
         fireEvent.change(quickFilter, { target: { value: "KV" } });
         expect(quickFilter.value).toBe("KV");
@@ -2895,8 +2897,11 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("model-sheet-effort:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // Tasks desktop view switch (`列表` / `编排图`)
-    fireEvent.click(screen.getByTestId("sidebar-tasks-btn"));
+    // Project sections, and the `总览` / `编排图` switch on the map
+    fireEvent.click(screen.getByTestId("project-row:remote:github.com/bosun-hq/bosun"));
+    expect(screen.getByTestId("project-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    fireEvent.click(screen.getByTestId("project-tab:tasks"));
+    fireEvent.click(screen.getByTestId("project-map-btn"));
     expect(screen.getByTestId("task-view-seg:indicator")).toHaveAttribute("data-gliding-indicator", "true");
 
     // Usage desktop range & view segmented switches
@@ -2965,11 +2970,10 @@ describe("Bosun Mobile Web PWA", () => {
       });
       expect(screen.getByTestId("mobile-tabbar")).toBeInTheDocument();
 
-      // Switching tabs updates aria-current and gliding indicator active ID, and keeps tasks/settings segmented controls working
+      // Switching tabs updates aria-current and gliding indicator active ID, and leaves the tasks tab reachable
       fireEvent.click(screen.getByTestId("tab:tasks"));
       expect(screen.getByTestId("tab:tasks")).toHaveAttribute("aria-current", "page");
       expect(screen.getByTestId("mobile-tabbar:indicator")).toHaveAttribute("data-active-id", "tasks");
-      expect(screen.getByTestId("tasks-filter-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
 
       // Navigating into a thread hides dock; backing out restores dock cleanly
       fireEvent.click(screen.getByTestId("tab:threads"));

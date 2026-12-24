@@ -13,6 +13,8 @@
   --primary: #1d1d1c;
   --primary-hover: #333130;
   --primary-pressed: #3e3b3a;
+  --primary-disabled: #c4b7b4;
+  --primary-disabled-foreground: #ffffff;
   --primary-foreground: #ffffff;
   --secondary: #60200010;
   --secondary-foreground: #1d1d1c;
@@ -131,6 +133,8 @@
   --primary: #faf7f7;
   --primary-hover: #f6f0ec;
   --primary-pressed: #ebe3e0;
+  --primary-disabled: #615a57;
+  --primary-disabled-foreground: #ffffff4d;
   --primary-foreground: #000000;
   --secondary: #ffdcc61f;
   --secondary-foreground: #e5dcd9;

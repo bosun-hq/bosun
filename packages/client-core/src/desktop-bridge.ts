@@ -182,6 +182,7 @@ interface RustMachineView {
   isLocal: boolean;
   lastSeenMs: number;
   permissionCap?: string | null;
+  supportsProjectChat?: boolean;
   usage?: unknown;
   runtimes: RustRuntimeStatus[];
 }
@@ -191,6 +192,7 @@ interface RustProjectView {
   machineId: string;
   name: string;
   path: string;
+  remote?: string | null;
   branch?: string | null;
 }
 
@@ -217,6 +219,8 @@ interface RustThreadSummary {
   archived: boolean;
   preview: string;
   updatedAtMs: number;
+  role?: string;
+  createdAtMs?: number;
 }
 
 interface RustSubtaskView {
@@ -757,6 +761,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: p.id,
           name: p.name,
           path: p.path,
+          ...(p.remote ? { remote: p.remote } : {}),
           ...(p.branch ? { branch: p.branch } : {}),
         }));
       const disabledRuntimes = m.runtimes
@@ -787,6 +792,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(parsedUsage ? { usage: parsedUsage } : {}),
         supportsWorktree: true,
         supportsScratch: true,
+        ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
@@ -901,6 +907,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.role === "project" ? { role: "project" as const } : {}),
+      ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
       title: t.title,
       location: {
         machineId: t.machineId,
@@ -1837,6 +1845,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       runtimeId: input.runtimeId,
       ...(input.model ? { model: input.model } : {}),
       permissionMode: input.permissionMode,
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.role && input.title ? { title: input.title } : {}),
       text: input.text,
     });
     return String(outcome.threadId ?? "");

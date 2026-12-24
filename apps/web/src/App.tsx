@@ -1,6 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
 import {
+  buildProjectHomes,
+  buildWorkTasks,
+  workTaskInput,
   clearAllPendingOtp,
   clearPersistedSessionPointer,
   clearPersistedWebSession,
@@ -30,6 +33,7 @@ import {
   type UsageViewTab,
   type WebLocalStore,
   type WebPushEnvironment,
+  type ProjectHome,
 } from "@bosun/client-core";
 import {
   CommandPalette,
@@ -60,7 +64,9 @@ import {
   SignInScreen,
   type WebAuthServices,
 } from "./screens/SignInScreen.tsx";
-import { TasksTab, type TaskCenterTab } from "./screens/TasksTab.tsx";
+import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
+import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
+import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { ThreadsTab } from "./screens/ThreadsTab.tsx";
 import {
@@ -260,13 +266,17 @@ function BosunShell({
   const [activeThreadId, setActiveThreadId] = useState<ThreadId | null>(initialDeepLink.threadId);
   const [focusItemId, setFocusItemId] = useState<string | null>(initialDeepLink.itemId);
   const [creatingThread, setCreatingThread] = useState(false);
+  /** An open project that has no main chat yet. With one, the open thread says which project it is. */
+  const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
+  const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
+  const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
-  const [taskCenterRequest, setTaskCenterRequest] = useState<{ tab: TaskCenterTab; seq: number } | null>(null);
+  const [taskCenterRequest, setTaskCenterRequest] = useState<{ tool: ProjectTool; seq: number } | null>(null);
   const [desktopSettings, setDesktopSettings] = useState<{
     section: DesktopSettingsSection;
     machineId?: string;
@@ -697,6 +707,7 @@ function BosunShell({
         setPaletteOpen(false);
         setTab("threads");
         setCreatingThread(true);
+        setEmptyProjectKey(null);
         setNewThreadFocusSeq(n => n + 1);
       } else if (key === ",") {
         e.preventDefault();
@@ -830,12 +841,10 @@ function BosunShell({
     return activeSource ? activeSource.attentionItems().length : 0;
   }, [activeSource, tick]);
 
-  const activeTasksCount = useMemo(() => {
+  const waitingTasksCount = useMemo(() => {
     void tick;
     return activeSource
-      ? activeSource
-          .subtasks()
-          .filter(s => s.state === "running" || s.state === "waiting_approval" || s.state === "waiting_input").length
+      ? buildWorkTasks(workTaskInput(activeSource)).filter(t => t.status === "needs_you").length
       : 0;
   }, [activeSource, tick]);
 
@@ -921,9 +930,114 @@ function BosunShell({
 
   const source = auth.source;
 
+  const homes = buildProjectHomes(source.machines(), source.threads());
+
+  const openProject = (key: string, view: ProjectView = "chat") => {
+    const home = homes.byKey.get(key);
+    if (!home) return;
+    if (home.chat) openThread(home.chat.id);
+    else {
+      setDesktopSettings(null);
+      setTab("threads");
+      setCreatingThread(false);
+      setActiveThreadId(null);
+      setMobileArtifact(null);
+      setEmptyProjectKey(key);
+    }
+    setProjectView({ key, view });
+  };
+
+  const openProjectTool = (threadId: ThreadId, tool: ProjectTool) => {
+    const home = homes.ofThread(threadId);
+    if (home) {
+      openProject(home.key, tool);
+      return;
+    }
+    setTaskCenterRequest(prev => ({ tool, seq: (prev?.seq ?? 0) + 1 }));
+    setPaletteOpen(false);
+    setFindOpen(false);
+    setMobileArtifact(null);
+    setDesktopSettings(null);
+    setCreatingThread(false);
+    setTab("tasks");
+  };
+
+  const viewOf = (home: ProjectHome): ProjectView => (projectView?.key === home.key ? projectView.view : "chat");
+
+  const renderProject = (
+    home: ProjectHome,
+    renderChat: (tabs: React.ReactNode) => React.ReactNode,
+    tabsInPage = !isDesktop,
+  ) => (
+    <ProjectScreen
+      tabsInPage={tabsInPage}
+      key={home.key}
+      source={source}
+      homes={homes}
+      home={home}
+      view={viewOf(home)}
+      desktop={isDesktop}
+      onViewChange={view => setProjectView({ key: home.key, view })}
+      renderChat={renderChat}
+      onBack={() => {
+        setEmptyProjectKey(null);
+        setActiveThreadId(null);
+      }}
+      onOpenThread={openThreadAt}
+      onOpenSubtask={openSubtaskSplit}
+      onOpenMachineSettings={() => openMachineSettings()}
+      onOpenConnectMachine={openConnectMachine}
+    />
+  );
+
+  /** A split pane shows a whole project when it holds the project's main chat. */
+  const renderPane = (threadId: ThreadId, renderChat: (tabs?: React.ReactNode) => React.ReactNode) => {
+    const home = homes.ofChat(threadId);
+    return home ? renderProject(home, renderChat, true) : renderChat();
+  };
+
+  const renderProjectStart = (home: ProjectHome) =>
+    renderProject(home, tabs => (
+      <NewThreadScreen
+        key={`start:${home.key}`}
+        source={source}
+        project={home}
+        tabs={tabs}
+        desktop={isDesktop}
+        onBack={() => setEmptyProjectKey(null)}
+        onCreated={id => openThread(id)}
+        onOpenMachineSettings={openMachineSettings}
+        onOpenConnectMachine={openConnectMachine}
+      />
+    ));
+
+  const newProjectDialog = newProjectOpen && (
+    <NewProjectDialog
+      source={source}
+      homes={homes}
+      onClose={() => setNewProjectOpen(false)}
+      onOpenProject={key => {
+        setNewProjectOpen(false);
+        openProject(key);
+      }}
+      onCreated={id => {
+        setNewProjectOpen(false);
+        openThread(id);
+      }}
+      onAddFolder={() => {
+        setNewProjectOpen(false);
+        if (isDesktop) setDesktopSettings({ section: "projects" });
+        else openMachineSettings();
+      }}
+    />
+  );
+
   const openThread = (threadId: ThreadId, itemId?: string, pushHistory = true) => {
     setTab("threads");
     setCreatingThread(false);
+    setEmptyProjectKey(null);
+    // Opening a main chat always lands on the conversation. A tool view is chosen after this call.
+    setProjectView(null);
     setActiveThreadId(threadId);
     setFocusItemId(itemId ?? null);
     setSubtaskNotice(null);
@@ -944,6 +1058,8 @@ function BosunShell({
     }
     void source.markThreadRead?.(threadId);
   };
+
+  const openThreadAt = (threadId: ThreadId, itemId?: string) => openThread(threadId, itemId);
 
   const toggleRightSplitFor = (parentId: ThreadId | null) => {
     if (!parentId) return;
@@ -1217,20 +1333,11 @@ function BosunShell({
     setMobileArtifact(null);
     setTab("threads");
     setCreatingThread(true);
+    setEmptyProjectKey(null);
     if (!isDesktop) {
       setActiveThreadId(null);
     }
     setNewThreadFocusSeq(n => n + 1);
-  };
-
-  const openManageWakes = () => {
-    setTaskCenterRequest(prev => ({ tab: "schedules", seq: (prev?.seq ?? 0) + 1 }));
-    setPaletteOpen(false);
-    setFindOpen(false);
-    setMobileArtifact(null);
-    setDesktopSettings(null);
-    setCreatingThread(false);
-    setTab("tasks");
   };
 
   const navigateDesktop = (route: DesktopRoute) => {
@@ -1245,6 +1352,7 @@ function BosunShell({
     }
     setDesktopSettings(null);
     setCreatingThread(false);
+    setEmptyProjectKey(null);
     setTab(route);
   };
 
@@ -1323,8 +1431,13 @@ function BosunShell({
     const isMultiPane = activeDesktop.panes.length > 1;
     const showWorkspaceStrip = workspace.layout.desktops.length > 1 || isMultiPane;
     const resolvedFocusedThreadId = focusedPane.threadId ?? activeThreadId ?? defaultThreadId;
-    const effectiveThreadId =
-      tab === "threads" && !creatingThread ? resolvedFocusedThreadId : activeThreadId;
+    const emptyProject = emptyProjectKey ? homes.byKey.get(emptyProjectKey) : undefined;
+    const effectiveThreadId = emptyProject
+      ? null
+      : tab === "threads" && !creatingThread
+        ? resolvedFocusedThreadId
+        : activeThreadId;
+    const openHome = effectiveThreadId ? homes.ofChat(effectiveThreadId) : emptyProject;
     const activeRightSplit = effectiveThreadId ? rightSplitByParent[effectiveThreadId] : undefined;
     const splitOpen = Boolean(activeRightSplit?.open);
     const activeRightChildId =
@@ -1390,6 +1503,7 @@ function BosunShell({
         {sidebarOpen && (
           <DesktopSidebar
             source={source}
+            waitingTasksCount={waitingTasksCount}
             activeRoute={desktopRoute}
             activeThreadId={effectiveThreadId}
             activeRightChildId={activeRightChildId}
@@ -1398,6 +1512,10 @@ function BosunShell({
             onGoBack={goBack}
             onGoForward={goForward}
             onCollapse={() => setSidebarOpen(false)}
+            homes={homes}
+            activeProjectKey={desktopRoute === "threads" ? openHome?.key ?? null : null}
+            onOpenProject={key => openProject(key)}
+            onNewProject={() => setNewProjectOpen(true)}
             onNewThread={() => navigateDesktop("new")}
             onOpenSearch={() => setPaletteOpen(true)}
             onSelectThread={(id, itemId) => openThread(id, itemId)}
@@ -1417,6 +1535,19 @@ function BosunShell({
             sidebarOpen={sidebarOpen}
             activeRoute={desktopRoute}
             thread={activeThreadSummary}
+            {...(openHome ? { projectName: openHome.name } : {})}
+            {...(openHome && !isMultiPane
+              ? {
+                  projectTabs: (
+                    <ProjectTabs
+                      view={viewOf(openHome)}
+                      narrow={windowWidth < 1200}
+                      touch={false}
+                      onViewChange={view => setProjectView({ key: openHome.key, view })}
+                    />
+                  ),
+                }
+              : {})}
             detailsOpen={detailsOpen}
             terminalOpen={terminalOpen}
             splitOpen={splitOpen}
@@ -1565,7 +1696,9 @@ function BosunShell({
                 </div>
               )}
 
-              {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId)) && (
+              {desktopRoute === "threads" && emptyProject && renderProjectStart(emptyProject)}
+
+              {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject)) && (
                 <NewThreadScreen
                   source={source}
                   desktop
@@ -1581,8 +1714,10 @@ function BosunShell({
                 />
               )}
 
-              {desktopRoute === "threads" && effectiveThreadId && !isMultiPane && (
+              {desktopRoute === "threads" && effectiveThreadId && !isMultiPane && (() => {
+                const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
+                  tabs={tabs}
                   key={`${focusedPane.id}:${effectiveThreadId}`}
                   source={source}
                   threadId={effectiveThreadId}
@@ -1598,17 +1733,19 @@ function BosunShell({
                   onAttachmentsChange={updater => workspace.setPaneDraftAttachments(focusedPane.id, effectiveThreadId, updater)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
-                  onOpenThread={id => openThread(id)}
+                  onOpenThread={openThreadAt}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenArtifact={openArtifactPreview}
                   onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
-                  onManageWakes={openManageWakes}
+                  onOpenProjectTool={openProjectTool}
                 />
-              )}
+                );
+                return openHome ? renderProject(openHome, chat) : chat();
+              })()}
 
-              {desktopRoute === "threads" && isMultiPane && (
+              {desktopRoute === "threads" && !emptyProject && isMultiPane && (
                 <div
                   className="bosun-pane-grid"
                   data-testid="multi-pane-grid"
@@ -1626,7 +1763,9 @@ function BosunShell({
                         onMouseDown={() => workspace.setFocusedPane(pane.id)}
                       >
                         {paneThreadId ? (
+                          renderPane(paneThreadId, tabs => (
                           <ThreadScreen
+                            tabs={tabs}
                             key={`${pane.id}:${paneThreadId}`}
                             source={source}
                             threadId={paneThreadId}
@@ -1655,8 +1794,9 @@ function BosunShell({
                             onNewThread={openNewThread}
                             onToggleTerminal={() => setTerminalOpen(v => !v)}
                             onOpenMachineSettings={openMachineSettings}
-                            onManageWakes={openManageWakes}
+                            onOpenProjectTool={openProjectTool}
                           />
+                          ))
                         ) : (
                           <NewThreadScreen
                             source={source}
@@ -1682,8 +1822,9 @@ function BosunShell({
                 <TasksTab
                   source={source}
                   desktop
-                  requestedTab={taskCenterRequest}
-                  onOpenThread={id => openThread(id)}
+                  requestedTool={taskCenterRequest}
+              onOpenProjectTool={openProjectTool}
+                  onOpenThread={openThreadAt}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}
                   onOpenConnectMachine={openConnectMachine}
@@ -1779,7 +1920,7 @@ function BosunShell({
                     onOpenSubtask={openSubtaskSplit}
                     onOpenArtifact={openArtifactPreview}
                     onOpenMachineSettings={openMachineSettings}
-                    onManageWakes={openManageWakes}
+                    onOpenProjectTool={openProjectTool}
                   />
                 )}
                 onClose={() => setRightSplitOpenFor(activeSnapshot.summary.id, false)}
@@ -1847,6 +1988,7 @@ function BosunShell({
           onSetTheme={setTheme}
           onNavigate={navigateDesktop}
         />
+        {newProjectDialog}
         {connectMachineDialog}
         {notificationBannersOverlay}
         {deviceApprovalDialog}
@@ -1857,13 +1999,14 @@ function BosunShell({
   // ---- MOBILE SHELL (`< 900px`): responsive 4-tab layout with slim floating rounded dock ----
   const navItems: readonly { id: MainTab; label: string; icon: React.ReactNode; count?: number }[] = [
     { id: "threads", label: "对话", icon: <MessageSquare size={19} strokeWidth={1.8} />, ...(attentionCount > 0 ? { count: attentionCount } : {}) },
-    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(activeTasksCount > 0 ? { count: activeTasksCount } : {}) },
+    { id: "tasks", label: "任务", icon: <ListTodo size={19} strokeWidth={1.8} />, ...(waitingTasksCount > 0 ? { count: waitingTasksCount } : {}) },
     { id: "usage", label: "用量", icon: <BarChart3 size={19} strokeWidth={1.8} /> },
     { id: "settings", label: "设置", icon: <Settings size={19} strokeWidth={1.8} /> },
   ];
 
+  const mobileEmptyProject = emptyProjectKey ? homes.byKey.get(emptyProjectKey) : undefined;
   const mobileInDetail =
-    (tab === "threads" && (activeThreadId !== null || creatingThread || mobileArtifact !== null)) ||
+    (tab === "threads" && (activeThreadId !== null || mobileEmptyProject !== undefined || creatingThread || mobileArtifact !== null)) ||
     (tab === "settings" && settingsSubpage.kind !== "root");
   const showMobileDock = !mobileInDetail && !paletteOpen && !mobileKeyboardOpen;
   const mobileArtifactItem = mobileArtifact
@@ -1877,16 +2020,23 @@ function BosunShell({
       <main className="shell-main">
         {tab === "threads" && (
           <>
-            {!activeThreadId && !creatingThread && (
+            {!activeThreadId && !creatingThread && !mobileEmptyProject && (
               <div className="shell-list-pane">
                 <ThreadsTab
                   source={source}
+                  homes={homes}
                   activeThreadId={activeThreadId}
                   onSelectThread={openThread}
+                  onOpenProject={key => openProject(key)}
+                  onNewProject={() => setNewProjectOpen(true)}
                   onNewThread={openNewThread}
                   onOpenSearch={() => setPaletteOpen(true)}
                 />
               </div>
+            )}
+
+            {!creatingThread && mobileEmptyProject && (
+              <div className="shell-detail-pane">{renderProjectStart(mobileEmptyProject)}</div>
             )}
 
             {creatingThread && (
@@ -1981,7 +2131,11 @@ function BosunShell({
                       ))}
                   </div>
                 )}
+                {(() => {
+                const mobileHome = homes.ofChat(activeThreadId);
+                const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
+                  tabs={tabs}
                   key={`${workspace.focusedPane.id}:${activeThreadId}`}
                   source={source}
                   threadId={activeThreadId}
@@ -2018,12 +2172,15 @@ function BosunShell({
                     setActiveThreadId(null);
                     setFocusItemId(null);
                   }}
-                  onOpenThread={id => openThread(id)}
+                  onOpenThread={openThreadAt}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
-                  onManageWakes={openManageWakes}
+                  onOpenProjectTool={openProjectTool}
                 />
+                );
+                return mobileHome ? renderProject(mobileHome, chat) : chat();
+                })()}
               </div>
             )}
           </>
@@ -2047,8 +2204,9 @@ function BosunShell({
             )}
             <TasksTab
               source={source}
-              requestedTab={taskCenterRequest}
-              onOpenThread={id => openThread(id)}
+              requestedTool={taskCenterRequest}
+              onOpenProjectTool={openProjectTool}
+              onOpenThread={openThreadAt}
               onOpenSubtask={openSubtaskSplit}
               onOpenMachineSettings={() => openMachineSettings()}
               onOpenConnectMachine={openConnectMachine}
@@ -2146,6 +2304,7 @@ function BosunShell({
           setTab(route);
         }}
       />
+      {newProjectDialog}
       {connectMachineDialog}
       {notificationBannersOverlay}
       {deviceApprovalDialog}
