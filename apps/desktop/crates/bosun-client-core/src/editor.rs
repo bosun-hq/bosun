@@ -131,6 +131,9 @@ pub struct LocalDaemonStatus {
     pub paired: bool,
     pub paired_relay: Option<String>,
     pub local_mode: bool,
+    /// The daemon waits on `pair.sock` for an account to join.
+    #[serde(default)]
+    pub can_pair: bool,
     pub socket_path: Option<PathBuf>,
 }
 
@@ -448,9 +451,11 @@ fn validate_cli_manifest(
         return false;
     };
 
-    // Strict runtime check: MUST be the standalone TypeScript CLI supporting `bosun join`.
-    if obj.get("runtime").and_then(Value::as_str) != Some("bun-standalone-ts") {
-        return false;
+    // The app ships the Rust daemon. A standalone install can still be the TypeScript one.
+    match obj.get("runtime").and_then(Value::as_str) {
+        Some("rust") => {}
+        Some("bun-standalone-ts") if !require_strict_fields => {}
+        _ => return false,
     }
 
     // Strict target check: required for packaged app helpers, verified whenever present for standalone.
@@ -492,29 +497,20 @@ fn validate_cli_manifest(
     true
 }
 
-/// Checks whether a candidate CLI binary is a valid standalone TypeScript `bosun` build
-/// (supporting `bosun join` and `bosun daemon`, explicitly rejecting Rust-only `bosund`):
+/// Checks whether a candidate binary is a valid Bosun daemon (`bosun daemon`, `bosun service`):
 /// - For packaged app helpers (`*.app/Contents/Helpers/bosun`), requires a valid
 ///   `*.app/Contents/Resources/bosun.build.json` matching `runtime`, host `target`, and `sha256`.
 /// - For standalone CLI binaries outside `.app` bundles, preserves standalone compatibility when
 ///   no sidecar `.build.json` exists, and strictly validates `runtime`, `target`, and `sha256`
 ///   whenever a sidecar `<binary>.build.json` is present.
-fn is_valid_ts_bosun_cli(path: &Path) -> bool {
+fn is_valid_bosun_cli(path: &Path) -> bool {
     if !is_executable(path) {
         // Also allow `.ts` entrypoint scripts in test/dev environments when explicitly supplied.
         let is_ts_script = path.extension().and_then(|e| e.to_str()) == Some("ts")
             && fs::metadata(path).is_ok_and(|m| m.is_file());
         return is_ts_script;
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    if name == "bosund" {
-        return false;
-    }
     let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    if resolved.file_name().and_then(|n| n.to_str()) == Some("bosund") {
-        return false;
-    }
-
     if is_app_bundle_helper_cli(&resolved) {
         let Some(manifest) = bundled_helper_manifest_path(&resolved) else {
             return false;
@@ -530,20 +526,19 @@ fn is_valid_ts_bosun_cli(path: &Path) -> bool {
     true
 }
 
-fn canonicalize_valid_ts_cli(candidate: &Path) -> Option<PathBuf> {
-    if !is_valid_ts_bosun_cli(candidate) {
+fn canonicalize_valid_cli(candidate: &Path) -> Option<PathBuf> {
+    if !is_valid_bosun_cli(candidate) {
         return None;
     }
     let canonical = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
-    if is_valid_ts_bosun_cli(&canonical) {
+    if is_valid_bosun_cli(&canonical) {
         Some(canonical)
     } else {
         Some(candidate.to_path_buf())
     }
 }
 
-/// Locates the bundled or installed standalone TypeScript Bosun CLI (`bosun`) that supports
-/// `bosun daemon`, `bosun service`, and `bosun join` (explicitly rejecting Rust-only `bosund`).
+/// Locates the bundled or installed Bosun daemon, which supports `daemon` and `service`.
 /// Always canonicalizes relative helper paths (e.g. `Contents/MacOS/../Helpers/bosun` ->
 /// `Contents/Helpers/bosun`) so LaunchAgent registration and peer checks see the real bundle path.
 pub fn locate_bundled_bosun_cli(explicit_override: Option<&Path>) -> Option<PathBuf> {
@@ -551,32 +546,32 @@ pub fn locate_bundled_bosun_cli(explicit_override: Option<&Path>) -> Option<Path
         if explicit.is_absolute()
             && !explicit.components().any(|c| matches!(c, Component::ParentDir))
         {
-            return canonicalize_valid_ts_cli(explicit);
+            return canonicalize_valid_cli(explicit);
         }
         return None;
     }
     if let Some(env_bin) = env::var_os("BOSUN_BUNDLED_CLI_BIN").map(PathBuf::from)
         && env_bin.is_absolute()
         && !env_bin.components().any(|c| matches!(c, Component::ParentDir))
-        && let Some(resolved) = canonicalize_valid_ts_cli(&env_bin)
+        && let Some(resolved) = canonicalize_valid_cli(&env_bin)
     {
         return Some(resolved);
     }
     if let Ok(exe) = env::current_exe()
         && let Some(exe_dir) = exe.parent()
     {
-        for rel in ["../Helpers/bosun", "bosun"] {
+        for rel in ["../Helpers/bosun", "bosund", "bosun"] {
             let candidate = exe_dir.join(rel);
-            if let Some(resolved) = canonicalize_valid_ts_cli(&candidate) {
+            if let Some(resolved) = canonicalize_valid_cli(&candidate) {
                 return Some(resolved);
             }
         }
     }
     locate_program(&["bosun"], "Bosun.app/Contents/Helpers/bosun")
-        .and_then(|path| canonicalize_valid_ts_cli(&path))
+        .and_then(|path| canonicalize_valid_cli(&path))
 }
 
-/// Starts the bundled standalone TypeScript Bosun daemon.
+/// Starts the bundled Bosun daemon.
 ///
 /// - In packaged macOS app runs (no isolated `bosun_home` / `socket_dir` overrides, no
 ///   `BOSUN_HOME` / `BOSUN_LOCAL_SOCKET_DIR` environment isolation, and outside unit tests),
@@ -590,7 +585,7 @@ pub fn start_bundled_bosun_daemon(
     bosun_home: Option<&Path>,
     socket_dir: Option<&Path>,
 ) -> Result<Option<std::process::Child>, EditorError> {
-    let resolved_cli = canonicalize_valid_ts_cli(cli_path).ok_or(EditorError::DaemonUnavailable)?;
+    let resolved_cli = canonicalize_valid_cli(cli_path).ok_or(EditorError::DaemonUnavailable)?;
     let is_ts_script = resolved_cli.extension().and_then(|e| e.to_str()) == Some("ts");
     let env_bosun_home = env::var_os("BOSUN_HOME");
     let env_socket_dir = env::var_os("BOSUN_LOCAL_SOCKET_DIR");
@@ -674,6 +669,7 @@ pub fn inspect_local_daemon(
                 {
                     status.running = true;
                     status.socket_path = Some(sock_path);
+                    status.can_pair = sock_dir.join("pair.sock").exists();
                     status.device_id = val
                         .get("device")
                         .and_then(Value::as_str)

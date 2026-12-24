@@ -328,7 +328,7 @@ pub enum ClientAction {
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
-    /// or auto-provisions & enrolls a fresh Mac via the bundled standalone TS CLI over `pair.sock`.
+    /// or auto-provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
     ReconcileLocalMachine,
     SwitchToDemo,
     DismissToast {
@@ -612,7 +612,7 @@ impl std::fmt::Debug for ClientAction {
 pub enum LocalMachineReconcileOutcome {
     /// Detected an already-paired local daemon for this exact `(account_id, relay_origin)` and active `device_id`; reused with zero duplicates.
     ReusedExisting { device_id: String },
-    /// Started bundled standalone TS CLI daemon on a clean Mac and enrolled it over verified same-UID `pair.sock`.
+    /// Started the bundled daemon on a clean Mac and enrolled it over verified same-UID `pair.sock`.
     AutoEnrolled { device_id: String },
     /// Local daemon is bound to a different account or service; refused takeover and preserved existing identity.
     RefusedForeignAccount {
@@ -4884,7 +4884,7 @@ impl ClientEngine {
     ///   `device_id` with zero duplicates or identity overwrite (starting it if stopped on disk).
     /// - Refuses takeover without mutation when bound to a different account/relay or revoked.
     /// - Preserves native local-only daemons without overwriting local state.
-    /// - On a clean fresh Mac, starts the bundled standalone TypeScript CLI daemon and enrolls it
+    /// - On a clean fresh Mac, starts the bundled daemon and enrolls it
     ///   over the verified same-UID `0600` Unix socket `pair.sock` (never remote machines).
     pub async fn reconcile_local_machine(
         &self,
@@ -5000,13 +5000,15 @@ impl ClientEngine {
                         existing_relay: st.paired_relay.clone(),
                     });
                 }
-                if st.local_mode {
+                // A daemon that was used before sign-in can still join the account.
+                if st.local_mode && !st.can_pair {
                     return Some(LocalMachineReconcileOutcome::PreservedLocalOnly {
                         device_id: st.device_id.clone(),
                     });
                 }
                 if let Some(ref existing_acc) = st.account_id
                     && existing_acc != &account_id
+                    && !st.local_mode
                 {
                     return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
                         existing_account: Some(existing_acc.clone()),
@@ -5201,7 +5203,7 @@ impl ClientEngine {
                 return Ok(apply_existing_outcome(existing_outcome, &status, true).await);
             }
 
-            // Clean fresh Mac (unpaired, not local-only): ensure bundled standalone TS CLI daemon
+            // Clean fresh Mac (unpaired, not local-only): ensure the bundled daemon
             // is running and exposes `pair.sock`, then re-inspect BEFORE pairing.
             let Some(sock_dir) = editor::resolve_local_socket_dir(socket_dir_override.as_deref())
             else {
@@ -5273,7 +5275,7 @@ impl ClientEngine {
                         break;
                     }
                     status = inspect_now();
-                    if status.paired || status.local_mode {
+                    if status.paired || (status.local_mode && !status.can_pair) {
                         break;
                     }
                     if let Some(child) = spawned_child.as_mut()

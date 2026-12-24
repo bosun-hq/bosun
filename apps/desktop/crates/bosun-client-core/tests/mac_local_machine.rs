@@ -148,7 +148,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     std::fs::write(
         &resources_manifest,
         json!({
-            "runtime": "bun-standalone-ts",
+            "runtime": "rust",
             "target": host_target,
             "version": "0.1.4",
             "sha256": helper_hash,
@@ -162,7 +162,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
         is_app_bundle_helper_cli(&relative_join),
         "canonicalized MacOS/../Helpers/bosun must satisfy .app/Contents/Helpers/bosun check"
     );
-    let located = locate_bundled_bosun_cli(Some(&helper_bin)).expect("locate valid ts cli");
+    let located = locate_bundled_bosun_cli(Some(&helper_bin)).expect("locate valid daemon");
     assert!(
         !located.to_string_lossy().contains(".."),
         "located helper path must be canonicalized without '..'"
@@ -173,7 +173,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     std::fs::write(
         &resources_manifest,
         json!({
-            "runtime": "bun-standalone-ts",
+            "runtime": "rust",
             "target": host_target,
             "version": "0.1.4",
             "sha256": "0".repeat(64),
@@ -187,7 +187,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     std::fs::write(
         &resources_manifest,
         json!({
-            "runtime": "bun-standalone-ts",
+            "runtime": "rust",
             "target": wrong_target,
             "version": "0.1.4",
             "sha256": helper_hash,
@@ -197,11 +197,11 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     .unwrap();
     assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_none());
 
-    // Wrong runtime in Resources/bosun.build.json -> rejected!
+    // The TypeScript daemon in Resources/bosun.build.json -> rejected!
     std::fs::write(
         &resources_manifest,
         json!({
-            "runtime": "rust",
+            "runtime": "bun-standalone-ts",
             "target": host_target,
             "version": "0.1.4",
             "sha256": helper_hash,
@@ -215,7 +215,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     std::fs::write(
         &resources_manifest,
         json!({
-            "runtime": "bun-standalone-ts",
+            "runtime": "rust",
             "target": host_target,
             "version": "0.1.4",
             "sha256": helper_hash,
@@ -224,16 +224,6 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     )
     .unwrap();
     assert!(locate_bundled_bosun_cli(Some(&helper_bin)).is_some());
-
-    // Reject Rust-only binary name (`bosund`)
-    let rust_bin = tmp.0.join("bosund");
-    std::fs::write(&rust_bin, "#!/bin/sh\necho rust\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&rust_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    assert!(locate_bundled_bosun_cli(Some(&rust_bin)).is_none());
 
     // Standalone CLI compatibility outside .app bundle:
     // (a) No sidecar manifest -> accepted.
@@ -282,7 +272,7 @@ fn default_service_endpoints_and_helper_path_canonicalization_and_launchd_isolat
     .unwrap();
     assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_none());
 
-    std::fs::write(&standalone_sidecar, r#"{"runtime":"rust"}"#).unwrap();
+    std::fs::write(&standalone_sidecar, r#"{"runtime":"other"}"#).unwrap();
     assert!(locate_bundled_bosun_cli(Some(&standalone_bin)).is_none());
 
     // 3. Explicit BOSUN_HOME / BOSUN_LOCAL_SOCKET_DIR env or args must ALWAYS skip launchd
@@ -1297,15 +1287,42 @@ async fn existing_cli_paired_mac_reuses_exact_device_id_and_refuses_foreign_or_r
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart_reuses() {
-    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../../..")
         .canonicalize()
-        .expect("repo root");
-    let ts_cli = repo_root.join("apps/bosund/src/cli.ts");
-    assert!(ts_cli.is_file(), "expected TS CLI at {}", ts_cli.display());
+        .expect("repo root")
+}
 
+#[cfg(unix)]
+#[tokio::test]
+async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart_reuses() {
+    let ts_cli = repo_root().join("apps/bosund/src/cli.ts");
+    assert!(ts_cli.is_file(), "expected TS CLI at {}", ts_cli.display());
+    first_run_enrolls_the_daemon_and_a_restart_reuses_it(ts_cli, false).await;
+}
+
+// On macOS the daemon talks only to signed apps, so this runs on Linux.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn sign_in_adds_the_rust_daemon_to_the_account_even_after_local_use() {
+    let manifest = repo_root().join("crates/bosund/Cargo.toml");
+    let build = tokio::process::Command::new(env!("CARGO"))
+        .args(["build", "--locked", "--bin", "bosund", "--manifest-path"])
+        .arg(&manifest)
+        .env_remove("CARGO_TARGET_DIR")
+        .status()
+        .await
+        .unwrap();
+    assert!(build.success());
+    let bosund = manifest.with_file_name("target").join("debug/bosund");
+    for used_locally in [false, true] {
+        first_run_enrolls_the_daemon_and_a_restart_reuses_it(bosund.clone(), used_locally).await;
+    }
+}
+
+#[cfg(unix)]
+async fn first_run_enrolls_the_daemon_and_a_restart_reuses_it(cli: PathBuf, used_locally: bool) {
     let mac_client = create_device(DeviceRole::Client);
     let bundle = create_local_identity_bundle(&mac_client, None, 1_765_000_000_000).unwrap();
     let account_id = bundle.account.clone();
@@ -1328,6 +1345,20 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
     let creds = Arc::new(
         EncryptedFileCredentialStore::open_with_key_file(&app_data.0, &key_file).unwrap(),
     );
+    if used_locally {
+        let socket = sock_dir.0.join("local-relay.sock");
+        bosun_client_core::editor::start_bundled_bosun_daemon(&cli, Some(&daemon_home.0), Some(&sock_dir.0)).unwrap();
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let local = bosun_client_core::prepare_local_direct_relay(Some(&socket), &*creds, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(local.bootstrapped);
+    }
     let engine = ClientEngine::new_live(LiveEngineConfig {
         data_dir: Some(app_data.0.clone()),
         credentials: creds.clone(),
@@ -1339,7 +1370,7 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
         local_machine_auto_provision: false,
         local_daemon_home: Some(daemon_home.0.clone()),
         local_socket_dir: Some(sock_dir.0.clone()),
-        bundled_cli_bin: Some(ts_cli.clone()),
+        bundled_cli_bin: Some(cli.clone()),
         ..Default::default()
     })
     .unwrap();
@@ -1351,7 +1382,7 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
         .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
 
-    // 1. Clean fresh Mac first run -> spawns real TS `cli.ts daemon`, enrolls over `pair.sock`!
+    // 1. Clean fresh Mac first run -> spawns the daemon, enrolls over `pair.sock`!
     let enrolled = engine
         .reconcile_local_machine()
         .await
@@ -1361,7 +1392,7 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
         other => panic!("expected AutoEnrolled on clean fresh Mac, got {other:?}"),
     };
 
-    // Wait for the newly enrolled real TS daemon to connect & publish verified discovery!
+    // Wait for the newly enrolled daemon to connect & publish verified discovery!
     tokio::time::timeout(Duration::from_secs(12), async {
         loop {
             let ms = engine.state().machines;
@@ -1375,7 +1406,7 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
         }
     })
     .await
-    .expect("auto-enrolled real TS daemon must surface online with is_local=true");
+    .expect("auto-enrolled daemon must surface online with is_local=true");
 
     let machines_after_first = engine.state().machines;
     assert_eq!(machines_after_first.len(), 1);
@@ -1398,7 +1429,7 @@ async fn fresh_mac_first_run_auto_provisions_real_ts_cli_daemon_and_cold_restart
         local_machine_auto_provision: false,
         local_daemon_home: Some(daemon_home.0.clone()),
         local_socket_dir: Some(sock_dir.0.clone()),
-        bundled_cli_bin: Some(ts_cli),
+        bundled_cli_bin: Some(cli),
         ..Default::default()
     })
     .unwrap();

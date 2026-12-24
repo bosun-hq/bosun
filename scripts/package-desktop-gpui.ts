@@ -5,7 +5,7 @@
  * Builds `apps/desktop/crates/bosun-desktop` in release mode and assembles:
  *  - macOS: `dist/Bosun.app` bundle (`Contents/MacOS/bosun-desktop`, `Contents/Info.plist`,
  *           `Contents/Resources/web-dist`, `Contents/Resources/AppIcon.icns`,
- *           `Contents/Resources/bosun.build.json`, bundled signed standalone TS CLI
+ *           `Contents/Resources/bosun.build.json`, bundled signed Rust daemon
  *           `Contents/Helpers/bosun`, optional codesign).
  *  - Linux: `dist/bosun-desktop-linux-<arch>.tar.gz` containing `bosun-desktop` + desktop metadata.
  *
@@ -29,7 +29,6 @@ import {
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { sha256 } from "./bosund-artifact.ts";
-import { buildMachineCli } from "./build-machine-cli.ts";
 import { codesign } from "./macos-signing.ts";
 
 export const SIPS_BIN = "/usr/bin/sips";
@@ -181,8 +180,8 @@ export function validateHttpsReleaseUrl(raw: string, flagName: string): string {
   return trimmed;
 }
 
-export interface StandaloneTsCliManifest {
-  runtime: "bun-standalone-ts";
+export interface DaemonManifest {
+  runtime: "rust";
   target?: string;
   version?: string;
   sha256?: string;
@@ -196,10 +195,10 @@ export function bundledHelperManifestPath(appContentsDir: string): string {
 
 const VALID_CLI_TARGETS = new Set(["darwin-arm64", "darwin-x64", "linux-x64", "linux-arm64"]);
 
-export function verifyStandaloneTsCliBinary(
+export function verifyDaemonBinary(
   binaryPath: string,
   manifestPathOverride?: string,
-): StandaloneTsCliManifest {
+): DaemonManifest {
   const resolved = resolve(binaryPath);
   if (!existsSync(resolved)) {
     throw new Error(`Bundled Bosun CLI binary not found at ${resolved}`);
@@ -207,7 +206,7 @@ export function verifyStandaloneTsCliBinary(
   const manifestPath = manifestPathOverride ? resolve(manifestPathOverride) : `${resolved}.build.json`;
   if (!existsSync(manifestPath)) {
     throw new Error(
-      `Missing ${basename(manifestPath)} for ${resolved}. Build the standalone TypeScript CLI with 'bun scripts/build-machine-cli.ts darwin-arm64' (Rust-only bosund binaries lack 'bosun join').`,
+      `Missing ${basename(manifestPath)} for ${resolved}. Build the daemon with 'bun scripts/build-bosund.ts darwin-arm64'.`,
     );
   }
   let parsed: Record<string, unknown>;
@@ -216,9 +215,9 @@ export function verifyStandaloneTsCliBinary(
   } catch {
     throw new Error(`Invalid JSON in ${manifestPath}`);
   }
-  if (parsed.runtime !== "bun-standalone-ts") {
+  if (parsed.runtime !== "rust") {
     throw new Error(
-      `Refusing non-TypeScript CLI binary '${resolved}' (runtime=${String(parsed.runtime ?? "unknown")}). Expected runtime='bun-standalone-ts' supporting 'bosun join' and 'bosun daemon'.`,
+      `Refusing '${resolved}' (runtime=${String(parsed.runtime ?? "unknown")}). The app ships the Rust daemon, runtime='rust'.`,
     );
   }
   if (parsed.target !== undefined) {
@@ -239,7 +238,7 @@ export function verifyStandaloneTsCliBinary(
       );
     }
   }
-  return parsed as StandaloneTsCliManifest;
+  return parsed as DaemonManifest;
 }
 
 export interface HelperSigningPlan {
@@ -249,9 +248,9 @@ export interface HelperSigningPlan {
 }
 
 /**
- * Builds the macOS codesign + verify commands for the bundled Bun standalone helper (`Contents/Helpers/bosun`).
- * Preserves `com.apple.security.cs.allow-jit` (`scripts/bosund-macos.entitlements`) so Bun's JSC JIT
- * works under hardened runtime, while enforcing `--identifier dev.bosun.bosund` for local peer checks.
+ * Builds the macOS codesign + verify commands for the bundled daemon (`Contents/Helpers/bosun`).
+ * Uses the entitlements of every other daemon build (`scripts/macos-signing.ts`), and enforces
+ * `--identifier dev.bosun.bosund` for local peer checks.
  */
 export function buildHelperCodesignPlan(
   destCli: string,
@@ -316,14 +315,14 @@ export function buildHelperCodesignPlan(
  */
 export async function writeBundledHelperManifest(
   destCli: string,
-  sourceManifest: StandaloneTsCliManifest,
+  sourceManifest: DaemonManifest,
   manifestPath?: string,
-): Promise<StandaloneTsCliManifest & { sha256: string }> {
+): Promise<DaemonManifest & { sha256: string }> {
   const outPath = manifestPath ? resolve(manifestPath) : `${destCli}.build.json`;
   const digest = await sha256(destCli);
-  const updated: StandaloneTsCliManifest & { sha256: string } = {
+  const updated: DaemonManifest & { sha256: string } = {
     ...sourceManifest,
-    runtime: "bun-standalone-ts",
+    runtime: "rust",
     sha256: digest,
   };
   mkdirSync(dirname(outPath), { recursive: true });
@@ -575,7 +574,7 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
   const { webEnv, cargoEnv } = buildStepEnv(opts);
 
   if (opts.bosunCliBin) {
-    verifyStandaloneTsCliBinary(opts.bosunCliBin);
+    verifyDaemonBinary(opts.bosunCliBin);
   }
 
   // 1. Build the ONE shared Web UI bundle (`apps/web/dist`) with build-time API origin & CLI release settings.
@@ -620,8 +619,8 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
       console.log(`[dry-run] bundle shared Web UI ${webDistDir} -> ${webDestDir}`);
       await buildMacosAppIconIcns(iconPng, destIcns, { dryRun: true, cwd: opts.repoRoot });
       if (opts.embedBosunCli) {
-        const cliSource = opts.bosunCliBin ?? "bun scripts/build-machine-cli.ts darwin-arm64";
-        console.log(`[dry-run] embed standalone TS Bosun CLI (${cliSource}) -> ${join(helpersDir, "bosun")}`);
+        const cliSource = opts.bosunCliBin ?? "bun scripts/build-bosund.ts darwin-arm64";
+        console.log(`[dry-run] embed the Rust daemon (${cliSource}) -> ${join(helpersDir, "bosun")}`);
         console.log(`[dry-run] write helper manifest -> ${destHelperManifest}`);
       }
       if (opts.codesign) {
@@ -657,14 +656,14 @@ export async function packageDesktopGpui(opts: PackageOptions): Promise<string> 
     await buildMacosAppIconIcns(iconPng, destIcns, { cwd: opts.repoRoot });
     writeFileSync(join(contentsDir, "Info.plist"), plistXml, "utf8");
 
-    let helperSourceManifest: StandaloneTsCliManifest | undefined;
+    let helperSourceManifest: DaemonManifest | undefined;
     if (opts.embedBosunCli) {
       let cliSourcePath = opts.bosunCliBin;
       if (!cliSourcePath) {
-        const built = await buildMachineCli({ target: "darwin-arm64" });
-        cliSourcePath = built.binary;
+        cliSourcePath = join(opts.repoRoot, "crates", "bosund", "target", "release", "bosun-darwin-arm64");
+        await runStep(["bun", join(opts.repoRoot, "scripts", "build-bosund.ts"), "darwin-arm64", cliSourcePath], opts.repoRoot, false);
       }
-      helperSourceManifest = verifyStandaloneTsCliBinary(cliSourcePath);
+      helperSourceManifest = verifyDaemonBinary(cliSourcePath);
       mkdirSync(helpersDir, { recursive: true });
       const destCli = join(helpersDir, "bosun");
       copyFileSync(cliSourcePath, destCli);

@@ -1788,6 +1788,10 @@ fn persist_upgrade_commit(
             ("pair_checkpoint", ckpt_json.as_str()),
             ("local_origin_account", local_account),
         ] {
+            // A machine that was never used locally has no local account yet.
+            if v.is_empty() {
+                continue;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO local_relay_state (k, v) VALUES (?1, ?2)",
                 params![k, v],

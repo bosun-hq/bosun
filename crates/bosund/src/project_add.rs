@@ -6,16 +6,14 @@
 
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::fs;
 use std::future::Future;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::UnixStream;
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
@@ -27,8 +25,7 @@ use crate::identity_ext::{
     IdentityError, LocalProjectDirectory, LOCAL_PROJECT_ADD_BYTES, LOCAL_PROJECT_ADD_MS,
 };
 use crate::local_relay::{
-    ensure_private_socket_dir, read_local_peer_credentials, remove_stale_unix_socket,
-    verify_private_socket_file, verify_same_socket_inode, LocalRelayError,
+    bind_private_socket, read_local_peer_credentials, verify_same_socket_inode, LocalRelayError,
 };
 use crate::protocol::PROTOCOL_VERSION;
 
@@ -325,31 +322,12 @@ pub fn serve_project_add_socket(
     config: ProjectAddServerConfig,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(PathBuf, JoinHandle<()>), ProjectAddError> {
-    ensure_private_socket_dir(socket_dir)?;
-    let socket_path = socket_dir.join(&config.socket_name);
-    remove_stale_unix_socket(&socket_path)?;
-
-    let listener = UnixListener::bind(&socket_path)?;
-    let pinned = match verify_private_socket_file(&socket_path, false) {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = fs::remove_file(&socket_path);
-            return Err(e.into());
-        }
-    };
-    if let Err(e) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
-        let _ = fs::remove_file(&socket_path);
-        return Err(ProjectAddError::Io(e));
-    }
-    if let Err(e) = verify_same_socket_inode(&socket_path, pinned) {
-        let _ = fs::remove_file(&socket_path);
-        return Err(e.into());
-    }
+    let socket = bind_private_socket(socket_dir, &config.socket_name)?;
+    let socket_path = socket.path.clone();
 
     let max_conns = config.max_connections.max(1);
     let semaphore = Arc::new(Semaphore::new(max_conns));
     let config = Arc::new(config);
-    let path_for_loop = socket_path.clone();
 
     let handle = tokio::spawn(async move {
         loop {
@@ -359,14 +337,14 @@ pub fn serve_project_add_socket(
                         break;
                     }
                 }
-                accept_res = listener.accept() => {
+                accept_res = socket.listener.accept() => {
                     match accept_res {
                         Ok((stream, _)) => {
                             if read_local_peer_credentials(&stream).is_err() {
                                 drop(stream);
                                 continue;
                             }
-                            if verify_same_socket_inode(&path_for_loop, pinned).is_err() {
+                            if verify_same_socket_inode(&socket.path, socket.inode).is_err() {
                                 drop(stream);
                                 continue;
                             }
@@ -376,10 +354,10 @@ pub fn serve_project_add_socket(
                                 continue;
                             };
                             let cfg = Arc::clone(&config);
-                            let p = path_for_loop.clone();
+                            let (path, inode) = (socket.path.clone(), socket.inode);
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                handle_project_add_stream(stream, cfg, Some((&p, pinned))).await;
+                                handle_project_add_stream(stream, cfg, Some((&path, inode))).await;
                             });
                         }
                         Err(err) => {
@@ -391,10 +369,7 @@ pub fn serve_project_add_socket(
             }
         }
 
-        drop(listener);
-        if verify_same_socket_inode(&path_for_loop, pinned).is_ok() {
-            let _ = fs::remove_file(&path_for_loop);
-        }
+        socket.remove();
     });
 
     Ok((socket_path, handle))
@@ -407,6 +382,7 @@ pub fn serve_project_add_socket(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use crate::crypto::{create_device, DeviceRole};
     use crate::identity_ext::{
         build_revoke_entry, create_local_identity_bundle, local_project_add_proof,
