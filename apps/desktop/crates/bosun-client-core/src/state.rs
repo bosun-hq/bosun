@@ -940,6 +940,12 @@ pub struct AppState {
     pub toasts: Vec<ToastMessage>,
     #[serde(default)]
     pub pending_device_joins: Vec<PendingDeviceJoinView>,
+    /// Machines that were removed from the account. Their threads stay readable.
+    #[serde(default)]
+    pub removed_machine_ids: Vec<String>,
+    /// Threads deleted for good while this app was showing them.
+    #[serde(default)]
+    pub deleted_thread_ids: Vec<String>,
 }
 
 impl AppState {

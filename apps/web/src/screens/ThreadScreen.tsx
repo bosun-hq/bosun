@@ -196,7 +196,7 @@ export function ThreadScreen({
   if (!snapshot) {
     return (
       <div style={{ padding: 24, color: "var(--description)" }}>
-        未找到对应对话线程。
+        {source.isThreadDeleted?.(threadId) ? "这个会话已被永久删除。" : "未找到对应对话线程。"}
       </div>
     );
   }
@@ -691,6 +691,11 @@ export function ThreadScreen({
         {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
+      {summary.location.machineRemoved ? (
+        <div className="composer-wrap" role="note" style={{ color: "var(--description)", textAlign: "center" }}>
+          运行这个会话的机器已被移除，历史仍可查看，但不能继续发送消息。
+        </div>
+      ) : (
       <MobileComposer
         machine={machine}
         modelChoice={currentModelChoice}
@@ -724,6 +729,7 @@ export function ThreadScreen({
         {...(onToggleTerminal ? { onToggleTerminal } : {})}
         onOpenMachineSettings={() => onOpenMachineSettings(summary.location.machineId)}
       />
+      )}
     </div>
   );
 }

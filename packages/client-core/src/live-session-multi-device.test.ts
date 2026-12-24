@@ -13,10 +13,13 @@ import {
   newKey,
   newThread,
   openCommand,
+  revokeEntry,
+  signThreadDeleted,
   type DeviceIdentity,
 } from "@bosun/identity";
 import {
   b64u,
+  fromB64u,
   buildFrame,
   buildMeta,
   buildRecord,
@@ -61,10 +64,13 @@ async function createAccountHarness() {
   const sockets = new Set<RelaySocket>();
   const received: { from: string; msg: Wire }[] = [];
   const mailbox = new Map<string, Wire>();
+  const deletions: Wire[] = [];
   let onCommand: ((envelope: Wire, socket: RelaySocket) => void) | null = null;
 
-  const grantFor = (material: typeof k1, to: DeviceIdentity) =>
-    buildGrant(commitThreadKey(material, thr, machine), { id: to.device, box: to.box.publicKey }, machine, list) as unknown as Wire;
+  const grantFor = (material: typeof k1, to: DeviceIdentity) => {
+    const sealer = list.isActive(machine.device) ? machine : laptop;
+    return buildGrant(commitThreadKey(material, thr, machine), { id: to.device, box: to.box.publicKey }, sealer, list) as unknown as Wire;
+  };
 
   class RelaySocket {
     readyState: number = WebSocket.OPEN;
@@ -89,7 +95,7 @@ async function createAccountHarness() {
         case "hello":
           return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
         case "auth":
-          this.push({ v: 0, t: "welcome", online: [this.device.device, machine.device] });
+          this.push({ v: 0, t: "welcome", online: [this.device.device, machine.device], threadDelete: true });
           for (const envelope of mailbox.values()) if (envelope.to === this.device.device) this.push(envelope);
           return;
         case "ack":
@@ -102,6 +108,11 @@ async function createAccountHarness() {
           const after = msg.after as number;
           for (const material of grantedKeys.slice(after)) this.push(grantFor(material, this.device));
           return this.push({ v: 0, t: "grants_end", next: grantedKeys.length, more: false });
+        }
+        case "thread_deletions": {
+          const after = msg.after as number;
+          const entries = deletions.slice(after);
+          return this.push({ v: 0, t: "thread_deletions_page", id: msg.id, after, next: after + entries.length, head: deletions.length, entries });
         }
         case "discs":
           return this.push({ v: 0, t: "discs_end", more: false });
@@ -207,6 +218,32 @@ async function createAccountHarness() {
       broadcast(envelope);
     },
     broadcast,
+    /** The writer machine deletes the thread for good. */
+    deleteThread() {
+      const marker = signThreadDeleted(list, machine, thr.thread, thr.nonce, { epoch, seq, hash: b64u(prev) }) as unknown as Wire;
+      deletions.push(marker);
+      return marker;
+    },
+    /** The laptop removes the machine and vouches for the thread up to its current head, under these keys. */
+    removeMachine(options: { cutoff?: boolean } = {}) {
+      const known = epoch === 0 ? [k1] : [k1, k2];
+      const cutoff = {
+        thread: thr.thread, epoch, seq, hash: b64u(prev),
+        keys: known.map(material => {
+          const { commit, fromEpoch } = commitThreadKey(material, thr, machine);
+          return { key: material.key, commit, fromEpoch };
+        }),
+      };
+      const entry = revokeEntry(list, deviceSigner(laptop), machine.device, Date.now(), options.cutoff === false ? [] : [cutoff]);
+      list.append(entry);
+      return entry as unknown as Wire;
+    },
+    /** Signs another record in place of the last one, with the machine's own key. */
+    rewriteLast(body: Partial<RecordBody> & { item: string; kind: string }) {
+      prev = fromB64u(String(records.pop()!.raw.prev));
+      seq -= 1;
+      h.append(body);
+    },
     /** Adds a device and grants it nothing. The entry is returned, not delivered. */
     addDevice(device: DeviceIdentity) {
       const entry = addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now());
@@ -684,5 +721,117 @@ describe("sending while the connection drops", () => {
     await session.promoteQueued(h.thread, "msg_q");
     expect(bodies[0]).toMatchObject({ op: "send", delivery: "steer", expectedRun: "run_1" });
     expect(bodies[1]).toMatchObject({ op: "queue_edit", queuedItem: "msg_q", promote: true, expectedRun: "run_1" });
+  });
+});
+
+describe("threads that ended on another device", () => {
+  test("a thread deleted for good disappears, live or on the next connection, and stays away", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    const phoneStore = new MemoryLocalStore();
+    const phone = await h.connect(h.phone, phoneStore);
+    const laptopStore = new MemoryLocalStore();
+    const laptop = await h.connect(h.laptop, laptopStore);
+    await until(() => h.items(phone).length === 1 && h.items(laptop).length === 1);
+    laptop.close();
+    await settle();
+
+    h.broadcast(h.deleteThread());
+    await until(() => phone.thread(h.thread) === undefined);
+    expect(phone.isThreadDeleted(h.thread)).toBe(true);
+    h.publish(h.text("a2", "late"));
+    await settle();
+    expect(phone.threads()).toEqual([]);
+
+    const back = await h.connect(h.laptop, laptopStore);
+    await until(() => back.isThreadDeleted(h.thread));
+    expect(back.threads()).toEqual([]);
+    expect(await laptopStore.listThreads()).toEqual([]);
+    expect((await laptopStore.threadState(h.thread)).records).toEqual([]);
+    back.close();
+    const again = await h.connect(h.laptop, laptopStore);
+    expect(again.threads()).toEqual([]);
+  });
+
+  test("a deletion that does not verify removes nothing", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    const session = await h.connect(h.phone);
+    await until(() => session.thread(h.thread) !== undefined);
+    const marker = h.deleteThread();
+    marker.sig = b64u(new Uint8Array(64).fill(1));
+    h.broadcast(marker);
+    h.broadcast({ v: 0, t: "error", code: "thread_deleted", thread: h.thread });
+    h.drop();
+    await Bun.sleep(1_500);
+    expect(session.thread(h.thread)).toBeDefined();
+    expect(session.isThreadDeleted(h.thread)).toBe(false);
+  });
+
+  test("a new device reads a removed machine's thread up to the signed cutoff, read-only", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    h.rotate();
+    h.append(h.text("a2", "two"));
+    h.removeMachine();
+    h.append(h.text("a3", "written after the removal"));
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).length === 2);
+    expect(h.items(session)).toEqual(["a1", "a2"]);
+    const { location, running } = session.thread(h.thread)!.summary;
+    expect(location.machineRemoved).toBe(true);
+    expect(running).toBe(false);
+  });
+
+  test("without the first key, the part after it still shows, and the key fills in the rest", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    h.rotate();
+    h.append(h.text("a2", "two"));
+    h.removeMachine();
+    h.forgetFirstKey();
+    const session = await h.connect(h.phone);
+    await until(() => h.items(session).includes("a2"));
+    h.grantFirst();
+    await until(() => h.items(session).includes("a1"));
+    expect(h.items(session)).toEqual(["a1", "a2"]);
+  });
+
+  test("history that does not end at the cutoff record is never shown", async () => {
+    const forged = await createAccountHarness();
+    forged.header();
+    forged.append(forged.text("a1", "one"));
+    forged.append(forged.text("a2", "genuine"));
+    forged.removeMachine();
+    forged.rewriteLast(forged.text("a2", "rewritten"));
+    const session = await forged.connect(forged.phone);
+    await settle();
+    expect(session.thread(forged.thread)).toBeUndefined();
+
+    const uncovered = await createAccountHarness();
+    uncovered.header();
+    uncovered.removeMachine({ cutoff: false });
+    const other = await uncovered.connect(uncovered.phone);
+    await settle();
+    expect(other.thread(uncovered.thread)).toBeUndefined();
+  });
+
+  test("a machine removed while a device is offline ends its thread there, without losing what was cached", async () => {
+    const h = await createAccountHarness();
+    h.header();
+    h.append(h.text("a1", "one"));
+    const store = new MemoryLocalStore();
+    const before = await h.connect(h.phone, store);
+    await until(() => h.items(before).length === 1);
+    await settle();
+    before.close();
+    h.append(h.text("a2", "written later"));
+    h.removeMachine();
+    const after = await h.connect(h.phone, store);
+    await until(() => h.items(after).length === 2);
+    expect(after.thread(h.thread)?.summary.location.machineRemoved).toBe(true);
   });
 });

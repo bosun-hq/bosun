@@ -136,6 +136,8 @@ export interface ThreadLocation {
   effort?: string;
   fast?: boolean;
   permissionMode: PermissionMode;
+  /** The machine was removed from the account. The thread stays readable and accepts nothing new. */
+  machineRemoved?: boolean;
 }
 
 export interface ThreadSummary {
@@ -672,6 +674,8 @@ export interface BosunDataSource {
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  /** Whether the thread was deleted for good, here or on another device. */
+  isThreadDeleted?(threadId: ThreadId): boolean;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
   usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot;

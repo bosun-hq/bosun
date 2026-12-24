@@ -23,7 +23,10 @@ import {
   openDiscovery,
   openGrant,
   openThreadFrame,
+  openThreadHistory,
   openThreadRecord,
+  parseThreadDeletionsPage,
+  verifyThreadDeleted,
   PAIR_TTL_MS,
   readProjectSummaries,
   readRuntimeSummaries,
@@ -65,6 +68,7 @@ import {
   type RecordBody,
   type UserS3StorageConfig,
   type WorkspaceCleanupAfter,
+  type OpenedRecord,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -163,6 +167,7 @@ export interface WebLiveSessionOptions {
 
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
+const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
 const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
@@ -222,6 +227,12 @@ interface ActiveMetaSub {
 }
 
 /** The last record applied by this session, which can differ from the stored cursor when two tabs share a store. */
+/** Records of a thread whose writer was removed, following `from`, until the signed cutoff. */
+interface RemovedWriterRead {
+  from: { epoch: number; seq: number; headHash: Uint8Array };
+  raws: Record<string, unknown>[];
+}
+
 interface ThreadHead {
   cursor: ThreadCursor;
   frameKey: string | null;
@@ -888,6 +899,12 @@ export class WebLiveSession implements BosunDataSource {
   private settingsFailed = false;
   /** Threads with a refetch in flight after a gap. */
   private readonly refetchingThreads = new Set<ThreadId>();
+  /** Threads of removed machines whose history is being collected. It is checked as a whole before any of it shows. */
+  private readonly removedWriterReads = new Map<ThreadId, RemovedWriterRead>();
+  /** Threads deleted for good on any device. They never come back. */
+  private readonly deletedThreads = new Set<ThreadId>();
+  private deletionCursor = 0;
+  private deletionReplay: { id: string; after: number } | null = null;
   /** Threads already replayed from the start on this connection because their chain did not match. */
   private readonly replayedThreads = new Set<ThreadId>();
   /** Threads whose local writes failed. The stored cursor stays behind so a restart fetches the rest again. */
@@ -1141,6 +1158,10 @@ export class WebLiveSession implements BosunDataSource {
       .sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
+  isThreadDeleted(threadId: ThreadId): boolean {
+    return this.deletedThreads.has(threadId);
+  }
+
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
     return this.threadsMap.get(threadId);
   }
@@ -1148,6 +1169,7 @@ export class WebLiveSession implements BosunDataSource {
   attentionItems(): AttentionItem[] {
     const out: AttentionItem[] = [];
     for (const snap of this.threadsMap.values()) {
+      if (snap.summary.location.machineRemoved) continue;
       for (const item of snap.items) {
         if (item.kind === "approval" && item.state === "pending") {
           out.push({
@@ -1359,11 +1381,17 @@ export class WebLiveSession implements BosunDataSource {
         }
       }
     }
+    const savedDeletions = await this.localStore.getSetting(this.accountId, SETTING_DELETIONS) as
+      { after: number; threads: ThreadId[] } | undefined;
+    if (savedDeletions) {
+      this.deletionCursor = savedDeletions.after;
+      for (const id of savedDeletions.threads) this.deletedThreads.add(id);
+    }
     const savedGrants = await this.localStore.getSetting(this.accountId, SETTING_GRANTS_CACHE);
     let grantsRehydrated = 0;
     if (Array.isArray(savedGrants) && this.device) {
       for (const grant of savedGrants) {
-        if (!grant || typeof grant !== "object") continue;
+        if (!grant || typeof grant !== "object" || this.deletedThreads.has(String((grant as Record<string, unknown>).scope))) continue;
         try {
           const material = openGrant(grant, { list: this.list, reader: this.device });
           this.rememberOpenedKey(material);
@@ -1395,7 +1423,10 @@ export class WebLiveSession implements BosunDataSource {
         if (entry.update?.hlc) this.hlcClock?.observe(entry.update.hlc);
       }
     }
-    const headers = await this.localStore.listThreads();
+    const stored = await this.localStore.listThreads();
+    const leftover = stored.filter(row => this.deletedThreads.has(row.id)).map(row => row.id);
+    if (leftover.length) await this.localStore.removeThreads(leftover).catch(() => {});
+    const headers = stored.filter(row => !this.deletedThreads.has(row.id));
     for (const row of headers) {
       const state = await this.localStore.threadState(row.id);
       const savedCursor = await this.localStore.getSetting(this.accountId, metaCursorSettingKey(row.id));
@@ -1451,6 +1482,7 @@ export class WebLiveSession implements BosunDataSource {
       this.applyMetaStateToSummary(row.id, snap);
       this.syncThreadStatus(row.id, snap);
       this.threadsMap.set(row.id, snap);
+      if (this.list.get(row.machineId)?.revokedSeq !== undefined) this.markRemovedMachine(row.id);
     }
     if (headers.length) this.emit({ type: "threads" });
   }
@@ -1622,6 +1654,8 @@ export class WebLiveSession implements BosunDataSource {
       this.activeMetaSubs.clear();
       this.blockedThreads.clear();
       this.refetchingThreads.clear();
+      this.removedWriterReads.clear();
+      this.deletionReplay = null;
       this.replayedThreads.clear();
       this.grantsSynced = false;
       this.devsRequestedForGrantAt = null;
@@ -1741,6 +1775,10 @@ export class WebLiveSession implements BosunDataSource {
       this.devsSynced = true;
       await this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
       this.emit({ type: "devices" });
+      if (this.threadDeleteSupported) {
+        this.deletionReplay = { id: b64u(crypto.getRandomValues(new Uint8Array(16))), after: this.deletionCursor };
+        this.sendWire({ v: 0, t: "thread_deletions", ...this.deletionReplay });
+      }
       await this.retryAfterListChange();
       // Re-subscribe already-known threads on reconnect before/alongside incremental grants.
       for (const scope of this.keyrings.keys()) {
@@ -1823,6 +1861,20 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
+    if (type === "thread_deletions_page") {
+      await this.handleDeletionPage(msg);
+      return;
+    }
+
+    if (type === "thread_deleted") {
+      try {
+        await this.dropDeletedThreads([verifyThreadDeleted(msg, { list: this.list }).marker.thread]);
+      } catch {
+        // Only the signed marker of the thread's own writer removes anything.
+      }
+      return;
+    }
+
     if (type === "rec" && typeof msg.thread === "string") {
       await this.handleRecord(msg.thread, msg);
       return;
@@ -1831,6 +1883,7 @@ export class WebLiveSession implements BosunDataSource {
     if ((type === "page_end" || type === "sub_end") && typeof msg.thread === "string") {
       if (msg.more !== true) {
         this.refetchingThreads.delete(msg.thread);
+        await this.finishRemovedWriterRead(msg.thread);
         const snap = this.threadsMap.get(msg.thread);
         if (snap && this.syncThreadStatus(msg.thread, snap)) {
           this.emit({ type: "thread", threadId: msg.thread });
@@ -1899,6 +1952,9 @@ export class WebLiveSession implements BosunDataSource {
     for (const grant of grants) await this.applyGrant(grant);
     if (grants.length > 0) await this.persistGrantCursor();
     for (const threadId of new Set([...this.blockedThreads, ...this.skippedFrom.keys()])) await this.rereadThread(threadId);
+    for (const threadId of this.keyrings.keys()) {
+      if (this.isWriterRemoved(threadId)) await this.followThread(threadId);
+    }
     await this.retryDeferredMeta();
   }
 
@@ -1912,6 +1968,135 @@ export class WebLiveSession implements BosunDataSource {
     await this.followThread(threadId);
   }
 
+  private isWriterRemoved(threadId: ThreadId): boolean {
+    const writer = this.keyrings.get(threadId)?.writer;
+    return writer !== undefined && this.list.get(writer)?.revokedSeq !== undefined;
+  }
+
+  /**
+   * A removed machine's key counts as stolen, so its signature alone proves nothing. The signed removal names the last
+   * record of each thread that is still valid: read up to there, then check the whole chain at once.
+   */
+  private async followRemovedWriter(threadId: ThreadId): Promise<void> {
+    this.markRemovedMachine(threadId);
+    const cutoff = this.list.cutoff(this.keyrings.get(threadId)!.writer!, threadId);
+    // Without a cutoff nothing more can be verified. What this device verified before the removal stays.
+    if (!cutoff || this.removedWriterReads.has(threadId)) return;
+    const { cursor, unread } = this.headOf(threadId);
+    if (!unread && compareReadPosition({ epoch: cursor.epoch, seq: cursor.lastAppliedSeq }, cutoff) >= 0) return;
+    const from = unread
+      ? { epoch: 0, seq: 0, headHash: genesisHash() }
+      : { epoch: cursor.epoch, seq: cursor.lastAppliedSeq, headHash: cursor.headHash };
+    this.startRemovedWriterRead(threadId, from);
+  }
+
+  private startRemovedWriterRead(threadId: ThreadId, from: RemovedWriterRead["from"]): void {
+    this.removedWriterReads.set(threadId, { from, raws: [] });
+    this.sendWire({ v: 0, t: "sub", thread: threadId, epoch: from.epoch, after: from.seq });
+  }
+
+  private async finishRemovedWriterRead(threadId: ThreadId): Promise<void> {
+    const read = this.removedWriterReads.get(threadId);
+    const keyring = this.keyrings.get(threadId);
+    if (!read || !keyring) return;
+    this.removedWriterReads.delete(threadId);
+    const { from, raws } = read;
+    let history: OpenedRecord[] = [];
+    let complete = true;
+    try {
+      if (from.seq > 0 && raws.length > 0 && raws[0]!.prev !== b64u(from.headHash)) {
+        throw new ProtocolError("chain_break", "history does not follow the applied head");
+      }
+      let start = 0;
+      while (!history.length) {
+        try {
+          history = openThreadHistory(raws.slice(start), { list: this.list, keyring });
+          if (!history.length) throw new ProtocolError("unanchored", "the relay does not have the history up to the cutoff");
+        } catch (err) {
+          // A key of an early epoch may never have reached this device. Any later range that ends at the cutoff is
+          // just as verified.
+          const next = raws.findIndex((raw, i) => i > start && raw.epoch !== raws[start]!.epoch);
+          if (!(err instanceof ProtocolError) || err.code !== "missing_key" || next < 0) throw err;
+          start = next;
+          complete = false;
+        }
+      }
+    } catch {
+      if (from.seq > 0) this.startRemovedWriterRead(threadId, { epoch: 0, seq: 0, headHash: genesisHash() });
+      return;
+    }
+    if (!complete) {
+      this.skippedFrom.set(threadId, { cursor: new ThreadCursor(0, 0, genesisHash()), frameKey: null });
+    }
+    for (const opened of history) await this.applyOpenedRecord(threadId, opened);
+    const last = history.at(-1)!;
+    this.threadHeads.set(threadId, {
+      cursor: new ThreadCursor(last.envelope.epoch, last.envelope.seq, last.hash),
+      frameKey: last.envelope.key,
+    });
+    this.markRemovedMachine(threadId);
+  }
+
+  private markRemovedMachine(threadId: ThreadId): void {
+    const snap = this.threadsMap.get(threadId);
+    if (!snap) return;
+    snap.summary.location.machineRemoved = true;
+    if (snap.summary.location.machineName === snap.summary.location.machineId) {
+      snap.summary.location.machineName = "已移除的机器";
+    }
+    // Nobody is left to answer an approval or a question.
+    snap.summary.waiting = [];
+    this.syncThreadStatus(threadId, snap);
+    this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
+  private async handleDeletionPage(msg: Record<string, unknown>): Promise<void> {
+    const replay = this.deletionReplay;
+    if (!replay) return;
+    try {
+      const page = parseThreadDeletionsPage(msg, replay);
+      for (const entry of page.entries) verifyThreadDeleted(entry, { list: this.list, source: "authenticated_journal" });
+      await this.dropDeletedThreads(page.entries.map(entry => entry.thread), page.next);
+      replay.after = page.next;
+      if (page.next < page.head) this.sendWire({ v: 0, t: "thread_deletions", ...replay });
+    } catch {
+      // Never delete on an entry that does not verify, and never move past it. The next connection asks again.
+      this.deletionReplay = null;
+    }
+  }
+
+  private async dropDeletedThreads(threadIds: readonly ThreadId[], cursor = this.deletionCursor): Promise<void> {
+    const fresh = threadIds.filter(id => !this.deletedThreads.has(id));
+    for (const id of fresh) this.deletedThreads.add(id);
+    this.deletionCursor = cursor;
+    // Stored before the data goes, so a crash in between cannot bring a thread back.
+    await this.saveSetting(SETTING_DELETIONS, { after: cursor, threads: [...this.deletedThreads] });
+    if (!fresh.length) return;
+    for (const id of fresh) {
+      for (const state of [
+        this.threadsMap, this.threadHeads, this.threadStreams, this.threadRuns, this.threadLatestPos,
+        this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
+        this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
+        this.removedWriterReads, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
+      ]) state.delete(id);
+      for (const [key, material] of this.openedKeyMaterials) {
+        if (material.scope !== id) continue;
+        material.secret.fill(0);
+        this.openedKeyMaterials.delete(key);
+      }
+      await this.saveSetting(metaStateSettingKey(id), null);
+      await this.saveSetting(metaCursorSettingKey(id), null);
+    }
+    const kept = this.verifiedGrantEnvelopes.filter(grant => !this.deletedThreads.has(String(grant.scope)));
+    this.verifiedGrantEnvelopes.splice(0, this.verifiedGrantEnvelopes.length, ...kept);
+    await this.saveSetting(SETTING_GRANTS_CACHE, kept);
+    this.pendingOutboundMeta = this.pendingOutboundMeta.filter(entry => !this.deletedThreads.has(entry.threadId));
+    await this.localStore.removeThreads(fresh).catch(() => {});
+    for (const threadId of fresh) this.emit({ type: "thread", threadId });
+    this.emit({ type: "threads" });
+  }
+
   /** Held-back grants live in memory only, so the stored cursor must not pass them. */
   private async persistGrantCursor(): Promise<void> {
     if (this.pendingGrants.length > 0 || this.settingsFailed) return;
@@ -1919,7 +2104,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private async applyGrant(msg: Record<string, unknown>): Promise<void> {
-    if (!this.device) return;
+    if (!this.device || this.deletedThreads.has(String(msg.scope))) return;
     let material: CommittedKey;
     try {
       material = openGrant(msg, { list: this.list, reader: this.device });
@@ -2532,8 +2717,10 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   async followThread(threadId: ThreadId): Promise<void> {
+    if (this.deletedThreads.has(threadId)) return;
     this.followedThreads.add(threadId);
     this.blockedThreads.delete(threadId);
+    if (this.isWriterRemoved(threadId)) return this.followRemovedWriter(threadId);
     const { epoch, lastAppliedSeq: after } = this.headOf(threadId).cursor;
     if (this.metaResumeSupported) {
       let cursor = this.threadMetaCursors.get(threadId);
@@ -2621,7 +2808,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private syncThreadStatus(threadId: ThreadId, snap: ThreadSnapshot): boolean {
-    const nextRunning = this.computeThreadRunning(threadId);
+    const nextRunning = !snap.summary.location.machineRemoved && this.computeThreadRunning(threadId);
     const nextBadge: ThreadBadge = snap.summary.waiting.length > 0
       ? "waiting_approval"
       : nextRunning
@@ -3330,6 +3517,15 @@ export class WebLiveSession implements BosunDataSource {
     if (!keyring || this.blockedThreads.has(threadId)) return;
     const { epoch, seq, prev } = raw;
     if (typeof epoch !== "number" || typeof seq !== "number" || typeof prev !== "string") return;
+    const read = this.removedWriterReads.get(threadId);
+    if (read) {
+      const last = (read.raws.at(-1) ?? read.from) as { epoch: number; seq: number };
+      const follows = epoch === last.epoch ? seq === last.seq + 1 : epoch === last.epoch + 1 && seq === 1;
+      // Whatever the removed machine still wrote after the cutoff must not spoil the genuine part.
+      const cutoff = this.list.cutoff(keyring.writer!, threadId);
+      if (follows && cutoff && compareReadPosition({ epoch, seq }, cutoff) <= 0) read.raws.push(raw);
+    }
+    if (this.isWriterRemoved(threadId)) return;
     const head = this.headOf(threadId);
     let opened: ReturnType<typeof openThreadRecord>;
     try {
@@ -3374,6 +3570,11 @@ export class WebLiveSession implements BosunDataSource {
     }
     head.unread = false;
     head.frameKey = opened.envelope.key;
+    await this.applyOpenedRecord(threadId, opened);
+  }
+
+  private async applyOpenedRecord(threadId: ThreadId, opened: OpenedRecord): Promise<void> {
+    const { epoch, seq } = opened.envelope;
     const body = opened.supported ? opened.body : null;
     const writerId = opened.envelope.author;
     const pos: ReadPosition = { epoch, seq };
