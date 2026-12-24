@@ -89,6 +89,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// The command may have run, so callers must not present it as failed or send it again on their own.
+    #[error("机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。")]
+    DeliveryUnknown,
     #[error("Local store is already bound to account '{existing}', cannot open for '{requested}'")]
     AccountMismatch { existing: String, requested: String },
     #[error("Local profile is already bound to device '{existing}', cannot open with device '{requested}'")]
@@ -793,25 +796,81 @@ struct StagedFirstDeviceJournal {
 #[derive(Debug, Default, Clone)]
 struct StreamItemBuffer {
     item_id: String,
-    chunks: BTreeMap<u64, String>,
+    /// Complete text through delta `next - 1`, from delta 0 or from a `delta_snapshot`.
+    text: String,
+    next: u64,
+    /// Text the item already showed when this buffer started, or a longer durable prefix. It is used until `text`
+    /// reaches further.
+    base: String,
+    /// Deltas past a missing one. They are shown after a "…" until the gap closes.
+    ahead: BTreeMap<u64, String>,
+    /// Text of deltas without an index.
     fallback: String,
     started_at: i64,
 }
 
 impl StreamItemBuffer {
+    fn new(item_id: &str, started_at: i64, base: String) -> Self {
+        Self {
+            item_id: item_id.to_owned(),
+            started_at,
+            base,
+            ..Default::default()
+        }
+    }
+
     fn push(&mut self, idx: Option<u64>, piece: &str) {
         match idx {
-            Some(i) => {
-                self.chunks.entry(i).or_insert_with(|| piece.to_owned());
+            Some(i) if i >= self.next => {
+                self.ahead.entry(i).or_insert_with(|| piece.to_owned());
+                self.close_gap();
             }
+            Some(_) => {}
             None => self.fallback.push_str(piece),
         }
     }
 
+    /// Replaces the text with a complete prefix, unless ours already reaches further.
+    fn push_snapshot(&mut self, through: u64, text: &str) {
+        let Some(next) = through.checked_add(1).filter(|next| *next > self.next) else {
+            return;
+        };
+        self.text = text.to_owned();
+        self.next = next;
+        self.ahead.retain(|idx, _| *idx >= next);
+        self.close_gap();
+    }
+
+    fn close_gap(&mut self) {
+        while let Some(piece) = self.ahead.remove(&self.next) {
+            self.text.push_str(&piece);
+            self.next += 1;
+        }
+    }
+
+    /// A durable record carries text up to some delta, without saying which one. Deltas received before it are
+    /// treated as part of it, so nothing is shown twice.
+    fn push_durable(&mut self, text: &str) {
+        if text.len() > self.text.len() && text.len() > self.base.len() {
+            self.base = text.to_owned();
+            self.ahead.clear();
+        }
+    }
+
+    /// A device that joins mid-reply keeps following it. The "…" marks text it has not received yet.
     fn assembled(&self) -> String {
-        let mut out = String::new();
-        for chunk in self.chunks.values() {
-            out.push_str(chunk);
+        let mut out = if self.text.len() >= self.base.len() {
+            self.text.clone()
+        } else {
+            self.base.clone()
+        };
+        let mut next = self.next;
+        for (idx, piece) in &self.ahead {
+            if *idx != next {
+                out.push('…');
+            }
+            out.push_str(piece);
+            next = idx.saturating_add(1);
         }
         out.push_str(&self.fallback);
         out
@@ -841,7 +900,32 @@ struct PendingMetaUpdate {
     in_flight_digest: Option<String>,
 }
 
+/// Metadata that cannot be applied yet: its key or author is not known here, or its clock is ahead of ours.
+#[derive(Debug, Clone)]
+struct DeferredMeta {
+    envelope: Value,
+    digest: String,
+    /// Earliest time to try again. `None` waits for a new key or device entry.
+    retry_at: Option<u64>,
+}
+
+struct PendingCommand {
+    waiter: oneshot::Sender<Result<Value, CommandFailure>>,
+    /// The signed envelope of a command in the outbox, once handed to the relay. It is sent again under the
+    /// same id after a reconnect, and the relay drops the copy it already has.
+    resend: Option<Value>,
+    created: std::time::Instant,
+}
+
+enum CommandFailure {
+    Rejected(String),
+    Unknown,
+}
+
 enum OutboundSyncAction {
+    ResendCommand {
+        envelope: Value,
+    },
     RequestDevs {
         account: String,
         after: u64,
@@ -956,8 +1040,12 @@ struct EngineData {
     /// Latest verified `"thread"` header state per thread (writer, runtime, runtimeEpoch, imported).
     /// Cross-runtime switches (`thread_runtime_switch`) require a verified header and its exact epoch.
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
+    /// Metadata envelopes waiting for a key, a device entry or the clock, per thread.
+    deferred_meta: HashMap<String, Vec<DeferredMeta>>,
+    /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
+    record_titles: HashMap<String, String>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
-    pending_cmd_acks: HashMap<String, oneshot::Sender<Result<Value, String>>>,
+    pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
@@ -1071,6 +1159,8 @@ impl ClientEngine {
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
+            deferred_meta: HashMap::new(),
+            record_titles: HashMap::new(),
                 pending_account_session: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
@@ -1429,6 +1519,8 @@ impl ClientEngine {
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
+            deferred_meta: HashMap::new(),
+            record_titles: HashMap::new(),
             pending_account_session: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
@@ -2184,7 +2276,11 @@ impl ClientEngine {
                         .unwrap_or_else(|| "default".into());
                     let account_id = match &d.state.auth_state {
                         AuthState::SignedIn { account_id, .. } => account_id.clone(),
-                        _ => "acc_local_0000000000000000000000".into(),
+                        // The daemon derives the thread id from the account of the local connection.
+                        _ => d
+                            .local_direct_account_id
+                            .clone()
+                            .unwrap_or_else(|| "acc_local_0000000000000000000000".into()),
                     };
                     let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
                         .or(rt.permission_cap)
@@ -2282,7 +2378,7 @@ impl ClientEngine {
                         .or_else(|| {
                             req.initial_prompt
                                 .as_deref()
-                                .map(|p| p.chars().take(60).collect::<String>())
+                                .map(title_from_message)
                         })
                         .unwrap_or_else(|| {
                             format!("New {} thread", req.runtime.metadata().display_name)
@@ -4318,6 +4414,8 @@ impl ClientEngine {
                 d.thread_meta_cursors.clear();
                 d.thread_meta_subs.clear();
                 d.seen_meta_digests.clear();
+                d.deferred_meta.clear();
+                d.record_titles.clear();
                 d.pending_outbound_meta.clear();
                 d.latest_discovery_seq.clear();
                 d.wake_jobs_by_machine.clear();
@@ -4408,6 +4506,8 @@ impl ClientEngine {
             d.thread_meta_cursors.clear();
             d.thread_meta_subs.clear();
             d.seen_meta_digests.clear();
+            d.deferred_meta.clear();
+            d.record_titles.clear();
             d.pending_outbound_meta.clear();
             d.online_devices.clear();
             d.latest_discovery_seq.clear();
@@ -5051,6 +5151,8 @@ impl ClientEngine {
             d.thread_meta_cursors.clear();
             d.thread_meta_subs.clear();
             d.seen_meta_digests.clear();
+            d.deferred_meta.clear();
+            d.record_titles.clear();
             d.pending_outbound_meta.clear();
             d.online_devices.clear();
             d.latest_discovery_seq.clear();
@@ -5962,7 +6064,7 @@ impl ClientEngine {
         persist_outbox: bool,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
-        let (tx, rx) = oneshot::channel::<Result<Value, String>>();
+        let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
         let (identity, box_pk, relay_handle, checkpoint) = {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             if guard.local_device_revoked {
@@ -5987,7 +6089,14 @@ impl ClientEngine {
                 .device_list
                 .as_ref()
                 .and_then(|l| l.checkpoint().ok());
-            guard.pending_cmd_acks.insert(cmd_id.clone(), tx);
+            guard.pending_cmd_acks.insert(
+                cmd_id.clone(),
+                PendingCommand {
+                    waiter: tx,
+                    resend: None,
+                    created: std::time::Instant::now(),
+                },
+            );
             (guard.identity.clone(), box_pk, relay_handle, checkpoint)
         };
         let cleanup_failed = |cmd_id: &str| {
@@ -6026,6 +6135,12 @@ impl ClientEngine {
                 store.enqueue_command(&cmd_id, payload)?;
             }
         }
+        if persist_outbox {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pending) = guard.pending_cmd_acks.get_mut(&cmd_id) {
+                pending.resend = serde_json::to_value(&envelope).ok();
+            }
+        }
         if let Err(err) = relay_handle.submit_command(&envelope).await {
             cleanup_failed(&cmd_id);
             return Err(EngineError::Relay(err));
@@ -6033,13 +6148,20 @@ impl ClientEngine {
 
         match tokio::time::timeout(Duration::from_secs(15), rx).await {
             Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
-            Ok(Ok(Err(reason))) => {
+            Ok(Ok(Err(failure))) => {
                 cleanup_failed(&cmd_id);
-                Err(EngineError::CommandRejected(reason))
+                Err(match failure {
+                    CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Unknown => EngineError::DeliveryUnknown,
+                })
             }
             Ok(Err(_)) => {
                 cleanup_failed(&cmd_id);
                 Err(EngineError::Relay(RelayError::Closed))
+            }
+            Err(_) if persist_outbox => {
+                cleanup_failed(&cmd_id);
+                Err(EngineError::DeliveryUnknown)
             }
             Err(_) => {
                 cleanup_failed(&cmd_id);
@@ -6114,6 +6236,7 @@ impl ClientEngine {
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
         let _ = self.mutate(|d| {
+            retry_deferred_meta(d, &self.inner.store, false);
             match event {
                 RelayEvent::Connecting { attempt } => {
                     d.state.connection_state = if attempt <= 1 {
@@ -6186,13 +6309,22 @@ impl ClientEngine {
                     // Clear ephemeral live streaming state on disconnect so reconnect catch-up
                     // restores cleanly from authoritative persisted records without stale fragments.
                     clear_all_ephemeral_streams(d);
-                    for (cmd_id, waiter) in d.pending_cmd_acks.drain() {
+                    // The relay may already hold a command from the outbox, so it stays pending and is sent
+                    // again under the same id after the reconnect.
+                    let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
+                        std::mem::take(&mut d.pending_cmd_acks)
+                            .into_iter()
+                            .partition(|(_, pending)| pending.resend.is_some());
+                    d.pending_cmd_acks = kept;
+                    for (cmd_id, pending) in failed {
                         if let Ok(store_guard) = self.inner.store.lock()
                             && let Some(store) = store_guard.as_ref()
                         {
                             let _ = store.acknowledge_command(&cmd_id);
                         }
-                        let _ = waiter.send(Err("disconnected".into()));
+                        let _ = pending
+                            .waiter
+                            .send(Err(CommandFailure::Rejected("disconnected".into())));
                     }
                 }
                 RelayEvent::Message(msg) => match msg {
@@ -6202,6 +6334,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                         }
                     }
@@ -6243,6 +6376,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
 
                             if let Some(rh) = d.relay_handle.clone() {
@@ -6273,6 +6407,18 @@ impl ClientEngine {
                                 let known = kr.known_threads();
                                 queue_thread_subscriptions(d, known, &mut outbound);
                             }
+                            if let Some(rh) = d.relay_handle.clone() {
+                                let mut commands: Vec<_> = d.pending_cmd_acks.values().collect();
+                                commands.sort_by_key(|pending| pending.created);
+                                for envelope in
+                                    commands.into_iter().filter_map(|pending| pending.resend.clone())
+                                {
+                                    outbound.push((
+                                        rh.clone(),
+                                        OutboundSyncAction::ResendCommand { envelope },
+                                    ));
+                                }
+                            }
                             if d.local_machine_auto_provision
                                 && !d.local_device_revoked
                                 && !d.local_machine_reconcile_in_flight
@@ -6295,6 +6441,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                         }
                     }
@@ -6302,12 +6449,7 @@ impl ClientEngine {
                         let prev_after = d.last_grants_after.unwrap_or(d.grant_cursor);
                         if next > d.grant_cursor {
                             d.grant_cursor = next;
-                            persist_account_setting(
-                                &self.inner.store,
-                                &active_account_id(d),
-                                SETTING_SYNC_GRANT_CURSOR,
-                                json!(d.grant_cursor),
-                            );
+                            persist_grant_cursor(d, &self.inner.store);
                         }
                         if more {
                             if next > prev_after {
@@ -6330,6 +6472,7 @@ impl ClientEngine {
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
+                            retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                         }
                     }
@@ -6502,19 +6645,19 @@ impl ClientEngine {
                                 {
                                     let _ = store.acknowledge_command(reply_to);
                                 }
-                                if let Some(waiter) = d.pending_cmd_acks.remove(reply_to) {
-                                    if body.get("outcome").and_then(Value::as_str)
-                                        == Some("accepted")
-                                    {
-                                        let _ = waiter.send(Ok(body));
-                                    } else {
-                                        let reason = body
-                                            .get("reason")
-                                            .and_then(Value::as_str)
-                                            .unwrap_or("rejected")
-                                            .to_owned();
-                                        let _ = waiter.send(Err(reason));
-                                    }
+                                if let Some(pending) = d.pending_cmd_acks.remove(reply_to) {
+                                    let outcome = body.get("outcome").and_then(Value::as_str);
+                                    let result = match outcome {
+                                        Some("accepted") => Ok(body),
+                                        Some("indeterminate") => Err(CommandFailure::Unknown),
+                                        _ => Err(CommandFailure::Rejected(
+                                            body.get("reason")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or("rejected")
+                                                .to_owned(),
+                                        )),
+                                    };
+                                    let _ = pending.waiter.send(result);
                                 }
                             }
                         }
@@ -6631,7 +6774,18 @@ impl ClientEngine {
                             let _ = store.acknowledge_command(&id);
                         }
                     }
-                    RelayWireMessage::Error { code, message } => {
+                    // The relay refused one command and stored nothing.
+                    RelayWireMessage::Error { code, id: Some(id), .. } => {
+                        if let Ok(store_guard) = self.inner.store.lock()
+                            && let Some(store) = store_guard.as_ref()
+                        {
+                            let _ = store.acknowledge_command(&id);
+                        }
+                        if let Some(pending) = d.pending_cmd_acks.remove(&id) {
+                            let _ = pending.waiter.send(Err(CommandFailure::Rejected(code)));
+                        }
+                    }
+                    RelayWireMessage::Error { code, message, id: None } => {
                         push_toast(&mut d.state, NoticeTone::Error, code, Some(message));
                     }
                     _ => {}
@@ -6640,9 +6794,13 @@ impl ClientEngine {
             Ok(())
         });
 
-        for (rh, action) in outbound {
-            tokio::spawn(async move {
+        // One task for the batch, so requests reach the relay in the order they were queued.
+        tokio::spawn(async move {
+            for (rh, action) in outbound {
                 match action {
+                    OutboundSyncAction::ResendCommand { envelope } => {
+                        let _ = rh.submit_command_raw(envelope).await;
+                    }
                     OutboundSyncAction::RequestDevs { account, after } => {
                         let _ = rh.request_devs(account, after).await;
                     }
@@ -6673,8 +6831,8 @@ impl ClientEngine {
                         let _ = rh.submit_meta_raw(raw_json).await;
                     }
                 }
-            });
-        }
+            }
+        });
         if let Some(target_machine) = hydrate_local_wakes {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -6770,9 +6928,10 @@ fn queue_thread_subscriptions(
     }
 }
 
+/// Stops the live indicators. The buffers stay: deltas missed while offline leave a gap, and the text already
+/// shown remains until a snapshot or the durable record replaces it.
 fn clear_all_ephemeral_streams(d: &mut EngineData) {
     let tids: Vec<String> = d.thread_streams.keys().cloned().collect();
-    d.thread_streams.clear();
     for tid in tids {
         if let Some(detail) = d.thread_details.get_mut(&tid) {
             detail.is_running = false;
@@ -6902,6 +7061,18 @@ fn apply_verified_dev_entries(
 
 /// Strictly verifies & decrypts buffered `grant` envelopes via `bosun_protocol::open_grant`
 /// and adds verified account/thread keys into `Keyring`. Returns unlocked thread scopes.
+/// Buffered grants live in memory only, so the stored cursor must not pass them.
+fn persist_grant_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>) {
+    if d.pending_grants.is_empty() {
+        persist_account_setting(
+            store_mutex,
+            &active_account_id(d),
+            SETTING_SYNC_GRANT_CURSOR,
+            json!(d.grant_cursor),
+        );
+    }
+}
+
 fn drain_verified_grants(
     d: &mut EngineData,
     store_mutex: &Mutex<Option<LocalStore>>,
@@ -6953,6 +7124,7 @@ fn drain_verified_grants(
             SETTING_SYNC_GRANTS,
             Value::Array(d.verified_grant_envelopes.clone()),
         );
+        persist_grant_cursor(d, store_mutex);
     }
     unlocked_threads
 }
@@ -7662,6 +7834,20 @@ fn recompute_thread_unread_from_meta(d: &mut EngineData, thread_id: &str) {
     sync_selected_if_matches(d, thread_id);
 }
 
+/// Text the timeline already shows for a streamed item.
+fn shown_stream_text(timeline: &[TimelineItemView], item_id: &str) -> String {
+    timeline
+        .iter()
+        .find_map(|it| match it {
+            TimelineItemView::AssistantMessage { id, markdown, .. } if id == item_id => {
+                Some(markdown.clone())
+            }
+            TimelineItemView::Reasoning { id, text, .. } if id == item_id => Some(text.clone()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
 /// Strictly verifies & projects an ephemeral `frm` frame envelope (`open_frame` + `accept_frame` replay guard).
 /// Matches `packages/identity/src/records.ts::openThreadFrame` and `crates/bosund/src/engine.rs::emit_thread_frame`.
 fn handle_verified_frame(
@@ -7746,18 +7932,23 @@ fn handle_verified_frame(
         return;
     }
 
-    if body.kind != "delta" && body.kind != "text_delta" {
-        return;
-    }
+    let snapshot_through = match body.kind.as_str() {
+        "delta" | "text_delta" => None,
+        "delta_snapshot" => match body.extra.get("through").and_then(Value::as_u64) {
+            Some(through) => Some(through),
+            None => return,
+        },
+        _ => return,
+    };
     let piece = body
         .extra
         .get("text")
         .or_else(|| body.extra.get("delta"))
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if piece.is_empty() {
+        .and_then(Value::as_str);
+    // An empty delta still takes up an index.
+    let Some(piece) = piece else {
         return;
-    }
+    };
     let item_id = body
         .extra
         .get("item")
@@ -7772,6 +7963,11 @@ fn handle_verified_frame(
         .unwrap_or("text");
     let idx = body.extra.get("idx").and_then(Value::as_u64);
 
+    let shown = d
+        .thread_details
+        .get(&env.thread)
+        .map(|detail| shown_stream_text(&detail.timeline, &item_id))
+        .unwrap_or_default();
     let stream = d.thread_streams.entry(env.thread.clone()).or_default();
     if stream.finalized_items.contains(&item_id) {
         // Final authoritative record for this item already arrived -> drop late/replayed delta!
@@ -7779,26 +7975,21 @@ fn handle_verified_frame(
     }
 
     if part == "reasoning" {
-        let buf = stream.reasoning.get_or_insert_with(|| StreamItemBuffer {
-            item_id: item_id.clone(),
-            chunks: BTreeMap::new(),
-            fallback: String::new(),
-            started_at: body.at,
-        });
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer {
-                item_id: item_id.clone(),
-                chunks: BTreeMap::new(),
-                fallback: String::new(),
-                started_at: body.at,
-            };
+        let buf = stream
+            .reasoning
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.reasoning.insert(buf);
+        match snapshot_through {
+            Some(through) => buf.push_snapshot(through, piece),
+            None => buf.push(idx, piece),
         }
-        buf.push(idx, piece);
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
             detail.is_running = true;
-            detail.streaming_reasoning = Some(assembled.clone());
+            detail.streaming_reasoning = (!assembled.is_empty()).then(|| assembled.clone());
             let view = TimelineItemView::Reasoning {
                 id: item_id.clone(),
                 summary: "思考中".into(),
@@ -7814,26 +8005,21 @@ fn handle_verified_frame(
             }
         }
     } else {
-        let buf = stream.assistant.get_or_insert_with(|| StreamItemBuffer {
-            item_id: item_id.clone(),
-            chunks: BTreeMap::new(),
-            fallback: String::new(),
-            started_at: body.at,
-        });
-        if buf.item_id != item_id {
-            *buf = StreamItemBuffer {
-                item_id: item_id.clone(),
-                chunks: BTreeMap::new(),
-                fallback: String::new(),
-                started_at: body.at,
-            };
+        let buf = stream
+            .assistant
+            .take()
+            .filter(|buf| buf.item_id == item_id)
+            .unwrap_or_else(|| StreamItemBuffer::new(&item_id, body.at, shown));
+        let buf = stream.assistant.insert(buf);
+        match snapshot_through {
+            Some(through) => buf.push_snapshot(through, piece),
+            None => buf.push(idx, piece),
         }
-        buf.push(idx, piece);
         let assembled = buf.assembled();
         let started_at = buf.started_at;
         if let Some(detail) = d.thread_details.get_mut(&env.thread) {
             detail.is_running = true;
-            detail.streaming_text = Some(assembled.clone());
+            detail.streaming_text = (!assembled.is_empty()).then(|| assembled.clone());
             let existing_model = detail.timeline.iter().find_map(|it| match it {
                 TimelineItemView::AssistantMessage { id, model, .. } if id == &item_id => {
                     model.clone()
@@ -7899,6 +8085,21 @@ fn handle_verified_meta_envelope(
         sub.cursor = next_cursor;
     }
 
+    if !outer_thread.is_empty()
+        && raw_val.get("thread").and_then(Value::as_str) != Some(outer_thread)
+    {
+        return;
+    }
+    admit_meta_envelope(d, store_mutex, raw_val, digest);
+}
+
+/// Applies one metadata envelope, or keeps it for `retry_deferred_meta` when it cannot be judged yet.
+fn admit_meta_envelope(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    raw_val: &Value,
+    digest: String,
+) {
     let (Some(list), Some(keyring)) = (d.device_list.as_ref(), d.keyring.as_ref()) else {
         return;
     };
@@ -7908,14 +8109,28 @@ fn handle_verified_meta_envelope(
     let Ok(env) = parse_meta_envelope(raw_val) else {
         return;
     };
-    if !outer_thread.is_empty() && env.thread != outer_thread {
-        return;
-    }
+    let mut defer = |retry_at: Option<u64>| {
+        let waiting = d.deferred_meta.entry(env.thread.clone()).or_default();
+        if !waiting.iter().any(|entry| entry.digest == digest) {
+            waiting.push(DeferredMeta {
+                envelope: raw_val.clone(),
+                digest: digest.clone(),
+                retry_at,
+            });
+        }
+    };
     // Strictly authenticate active client device signer (matches `apps/account/src/server.ts:987`).
-    let Ok(author) = list.require_active(&env.author, Some(DeviceRole::Client)) else {
-        return;
+    let author = match list.require_active(&env.author, Some(DeviceRole::Client)) {
+        Ok(author) => author,
+        Err(err) => {
+            if err.code() == "unknown_device" {
+                defer(None);
+            }
+            return;
+        }
     };
     let Some(thread_key) = keyring.thread_key_by_id(&env.thread, &env.key) else {
+        defer(None);
         return;
     };
     let Ok(update) = open_meta::<MetaUpdate>(&env, &author.sign, thread_key) else {
@@ -7926,6 +8141,7 @@ fn handle_verified_meta_envelope(
     }
     let now_u64 = now_ms().max(0) as u64;
     if update.hlc.wall > now_u64.saturating_add(META_FUTURE_MS) {
+        defer(Some(update.hlc.wall.saturating_sub(META_FUTURE_MS)));
         return;
     }
 
@@ -7939,6 +8155,43 @@ fn handle_verified_meta_envelope(
 
     d.hlc_clock.observe(&update.hlc, now_u64);
     apply_verified_meta_update(d, store_mutex, &env.thread, update, Some(raw_val.clone()));
+}
+
+/// Tries deferred metadata again. `keys_changed` includes entries that wait for a key or a device entry.
+fn retry_deferred_meta(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    keys_changed: bool,
+) {
+    let now = now_ms().max(0) as u64;
+    let due = |entry: &DeferredMeta| entry.retry_at.map_or(keys_changed, |at| at <= now);
+    let threads: Vec<String> = d
+        .deferred_meta
+        .iter()
+        .filter(|(_, entries)| entries.iter().any(due))
+        .map(|(thread, _)| thread.clone())
+        .collect();
+    for thread in threads {
+        for entry in d.deferred_meta.remove(&thread).unwrap_or_default() {
+            admit_meta_envelope(d, store_mutex, &entry.envelope, entry.digest);
+        }
+        persist_meta_cursor(d, store_mutex, &thread);
+    }
+}
+
+/// Deferred metadata lives in memory only, so the stored cursor must not pass it.
+fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, thread_id: &str) {
+    if d.deferred_meta.contains_key(thread_id) {
+        return;
+    }
+    if let Some(cursor) = d.thread_meta_cursors.get(thread_id) {
+        persist_account_setting(
+            store_mutex,
+            &active_account_id(d),
+            &meta_cursor_setting_key(thread_id),
+            serde_json::to_value(cursor).unwrap_or(Value::Null),
+        );
+    }
 }
 
 fn apply_verified_meta_update(
@@ -7962,12 +8215,7 @@ fn apply_verified_meta_update(
     if let Some(ms) = meta_state_snapshot {
         let pinned_opt = ms.fields.get("pinned").and_then(|(v, _)| v.as_bool());
         let archived_opt = ms.fields.get("archived").and_then(|(v, _)| v.as_bool());
-        let title_opt = ms
-            .fields
-            .get("title")
-            .and_then(|(v, _)| v.as_str())
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned);
+        let title_opt = shown_thread_title(d, thread_id);
         let work_status_opt = ms
             .fields
             .get("workStatus")
@@ -8036,6 +8284,39 @@ fn apply_verified_meta_update(
     }
 }
 
+/// The `title` metadata value, or the title from the thread's record when there is none.
+/// Title of a thread that was never named. Every client derives the same one from the first message.
+fn title_from_message(text: &str) -> String {
+    text.trim().chars().take(48).collect()
+}
+
+fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str) {
+    let title = title_from_message(first_message);
+    if title.is_empty() {
+        return;
+    }
+    if let Some(detail) = d.thread_details.get_mut(thread_id)
+        && detail.summary.title == thread_id
+    {
+        detail.summary.title = title.clone();
+    }
+    if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
+        && sum.title == thread_id
+    {
+        sum.title = title;
+    }
+}
+
+fn shown_thread_title(d: &EngineData, thread_id: &str) -> Option<String> {
+    d.thread_meta_states
+        .get(thread_id)
+        .and_then(|ms| ms.fields.get("title"))
+        .and_then(|(value, _)| value.as_str())
+        .filter(|title| !title.trim().is_empty())
+        .or_else(|| d.record_titles.get(thread_id).map(String::as_str))
+        .map(str::to_owned)
+}
+
 fn meta_cursor_setting_key(thread_id: &str) -> String {
     format!("meta.cursor.v0:{thread_id}")
 }
@@ -8062,13 +8343,7 @@ fn handle_meta_page_end(
     let is_live = sub.live;
     d.thread_meta_cursors
         .insert(thread_id.to_owned(), next.clone());
-    let acc = active_account_id(d);
-    persist_account_setting(
-        store_mutex,
-        &acc,
-        &meta_cursor_setting_key(thread_id),
-        serde_json::to_value(&next).unwrap_or(Value::Null),
-    );
+    persist_meta_cursor(d, store_mutex, thread_id);
     // Only ack during catch-up (`!live`); `apps/account` rejects `meta_page_ack` once `sub.live == true`.
     if !is_live
         && let Some(rh) = d.relay_handle.clone()
@@ -8099,14 +8374,8 @@ fn handle_meta_live(
         sub.cursor = meta_cursor.clone();
     }
     d.thread_meta_cursors
-        .insert(thread_id.to_owned(), meta_cursor.clone());
-    let acc = active_account_id(d);
-    persist_account_setting(
-        store_mutex,
-        &acc,
-        &meta_cursor_setting_key(thread_id),
-        serde_json::to_value(&meta_cursor).unwrap_or(Value::Null),
-    );
+        .insert(thread_id.to_owned(), meta_cursor);
+    persist_meta_cursor(d, store_mutex, thread_id);
     flush_pending_meta_for_thread(d, store_mutex, thread_id, outbound);
 }
 
@@ -8268,6 +8537,39 @@ fn flush_pending_meta_for_thread(
 
 /// Cryptographically re-verifies cached protocol envelopes and restores verified offline state
 /// from SQLCipher on cold restart. Never lowers verification and never deletes user data on corruption.
+/// Where each stored item belongs in the timeline. Rows hold an item's latest version, but live the item stays
+/// where it first appeared, so a restart must not move it. A user message is the exception: one that waited in
+/// the queue belongs where it was sent to the agent.
+fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64)> {
+    let position = |row: &crate::local_store::TimelineRow| {
+        if row.item.get("kind").and_then(Value::as_str) == Some("user_message") {
+            (row.epoch, row.seq)
+        } else {
+            (row.first_epoch, row.first_seq)
+        }
+    };
+    // Every attempt of a subtask shares one card.
+    let task_of = |row: &crate::local_store::TimelineRow| {
+        (row.item.get("kind").and_then(Value::as_str) == Some("task"))
+            .then(|| row.item.pointer("/data/task").and_then(Value::as_str))
+            .flatten()
+            .map(str::to_owned)
+    };
+    let mut tasks: HashMap<String, (i64, i64)> = HashMap::new();
+    for row in rows {
+        if let Some(task) = task_of(row) {
+            let first = tasks.entry(task).or_insert_with(|| position(row));
+            *first = (*first).min(position(row));
+        }
+    }
+    rows.iter()
+        .map(|row| {
+            let at = task_of(row).and_then(|task| tasks.get(&task).copied());
+            (row.item_id.clone(), at.unwrap_or_else(|| position(row)))
+        })
+        .collect()
+}
+
 fn restore_verified_state_from_store(
     d: &mut EngineData,
     store: &LocalStore,
@@ -8544,6 +8846,7 @@ fn restore_verified_state_from_store(
         // Replay persisted timeline records in chronological order so offline view has full content.
         let mut rows = store.timeline(&tid, None, 10_000, false)?;
         rows.sort_by_key(|r| (r.epoch, r.seq));
+        let order = timeline_item_order(&rows);
         for row in rows {
             if is_incoming_unread_record(&row.item) {
                 let pos = ReadPosition {
@@ -8560,6 +8863,12 @@ fn restore_verified_state_from_store(
                     .or_insert(pos);
             }
             apply_verified_record_body(d, &tid, &writer_id, &row.item);
+        }
+        if let Some(detail) = d.thread_details.get_mut(&tid) {
+            detail.timeline.sort_by_key(|it| {
+                let item = it.id().split("::fc::").next().unwrap_or_default();
+                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX))
+            });
         }
 
         // Restore persisted MetaState, HLC clock, seen digests, and meta stream cursor.
@@ -8713,7 +9022,8 @@ fn apply_verified_record_body(
             effort: None,
             fast: false,
             permission_mode: default_mode,
-            workspace_mode: WorkspaceMode::Worktree,
+            // A thread in its own worktree also has a `workspace` record.
+            workspace_mode: WorkspaceMode::MainDir,
             branch: None,
             work_status: WorkStatus::InProgress,
             badge: ThreadBadge::Done,
@@ -8742,6 +9052,10 @@ fn apply_verified_record_body(
         if d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
+    }
+
+    if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
+        title_unnamed_thread(d, thread_id, data["text"].as_str().unwrap_or_default());
     }
 
     match kind {
@@ -8786,6 +9100,11 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(title) = title_opt.as_ref() {
+                d.record_titles.insert(thread_id.to_owned(), title.clone());
+            }
+            // A rename from any device wins over the title in the record.
+            let title_opt = shown_thread_title(d, thread_id);
             let model_opt = data
                 .get("model")
                 .and_then(Value::as_str)
@@ -8899,6 +9218,14 @@ fn apply_verified_record_body(
                     sum.workspace_mode = ws;
                 }
                 sum.updated_at_ms = sum.updated_at_ms.max(ts);
+            }
+        }
+        "workspace" | "workspace_attachment" => {
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                detail.summary.workspace_mode = WorkspaceMode::Worktree;
+            }
+            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                sum.workspace_mode = WorkspaceMode::Worktree;
             }
         }
         "plan_review" => {
@@ -9579,10 +9906,15 @@ fn apply_verified_record_body(
             let interrupted = matches!(status, "interrupted" | "cancelled");
             let buffered_text = d
                 .thread_streams
-                .get(thread_id)
-                .and_then(|s| s.assistant.as_ref())
+                .get_mut(thread_id)
+                .and_then(|s| s.assistant.as_mut())
                 .filter(|b| b.item_id == item_id)
-                .map(StreamItemBuffer::assembled);
+                .map(|buf| {
+                    if streaming {
+                        buf.push_durable(&markdown);
+                    }
+                    buf.assembled()
+                });
             if !streaming {
                 let stream = d.thread_streams.entry(thread_id.to_owned()).or_default();
                 stream.finalized_items.insert(item_id.clone());
@@ -9596,7 +9928,21 @@ fn apply_verified_record_body(
             }
             // If this is a `running` placeholder or an `interrupted`/`cancelled` record with empty
             // `text`, preserve the already-buffered streamed text rather than blanking it out.
-            let effective_markdown = if (streaming || interrupted) && markdown.is_empty() {
+            // A `running` record can also carry a durable prefix that is behind the live text.
+            let effective_markdown = if let (true, Some(live)) = (streaming, &buffered_text) {
+                live.clone()
+            } else if streaming {
+                let live = d
+                    .thread_details
+                    .get(thread_id)
+                    .map(|detail| shown_stream_text(&detail.timeline, &item_id))
+                    .unwrap_or_default();
+                if live.starts_with(&markdown) {
+                    live
+                } else {
+                    markdown
+                }
+            } else if interrupted && markdown.is_empty() {
                 buffered_text.unwrap_or(markdown)
             } else {
                 markdown

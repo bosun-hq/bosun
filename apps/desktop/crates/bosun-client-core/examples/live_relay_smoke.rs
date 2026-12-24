@@ -85,7 +85,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     break;
                 }
             }
-            Ok(Some(RelayEvent::Message(RelayWireMessage::Error { code, message }))) => {
+            Ok(Some(RelayEvent::Message(RelayWireMessage::Error { code, message, .. }))) => {
                 return Err(format!("relay error during devs sync {code}: {message}").into());
             }
             Ok(Some(_)) => {}
@@ -132,7 +132,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 RelayWireMessage::CmdAck { id, accepted, .. } if id == cmd_id && accepted => {
                     saw_queued = true;
                 }
-                RelayWireMessage::Error { code, message } => {
+                RelayWireMessage::Error { code, message, .. } => {
                     return Err(format!("relay returned error {code}: {message}").into());
                 }
                 _ => {}
