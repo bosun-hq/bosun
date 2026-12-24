@@ -100,6 +100,7 @@ use crate::runtimes::{
     AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
     RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest, TurnResult,
 };
+use crate::scratch_privacy::{ScratchPrivacy, ScratchStreams};
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
 use crate::store::{AfterRestart, CachedQuota, DaemonStores, EventStore, QueueStore, UsageStore};
@@ -643,6 +644,7 @@ pub async fn start_daemon(
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
         runtime_sign_in: Default::default(),
+        scratch_streams: Default::default(),
         runtime_updates: crate::runtime_updates::RuntimeUpdates::open(&paths.home),
         usage_last_scanned_at: Mutex::new(None),
         cached_local_usage: Mutex::new(None),
@@ -1492,6 +1494,7 @@ pub(crate) struct EngineShared {
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
     pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
+    scratch_streams: ScratchStreams,
     pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
@@ -2885,6 +2888,8 @@ impl EngineShared {
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
+        let private = self.scratch_privacy(state).map(|privacy| privacy.record(body));
+        let body = private.as_ref().unwrap_or(body);
         let next_seq = state.seq + 1;
         let epoch = state.epoch;
         let prev = state.last_hash;
@@ -2937,6 +2942,9 @@ impl EngineShared {
 
         state.seq = next_seq;
         state.last_hash = hash;
+        if private.is_some() {
+            self.scratch_streams.finished(thread_id, body);
+        }
 
         if synced {
             self.uplink_pump(thread_id);
@@ -2948,12 +2956,20 @@ impl EngineShared {
         Ok(env)
     }
 
+    fn scratch_privacy(&self, state: &ThreadRuntimeState) -> Option<ScratchPrivacy> {
+        if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) }
+    }
+
     /// Emits a signed/sealed ephemeral `FrameEnvelope` (`t: "frm"`) for live turn streaming.
-    pub(crate) fn emit_thread_frame(&self, thread_id: &str, kind: &str, extra: Map<String, Value>) {
+    pub(crate) fn emit_thread_frame(&self, thread_id: &str, kind: &str, mut extra: Map<String, Value>) {
         let mut threads = self.threads.lock().unwrap();
         let Some(state) = threads.get_mut(thread_id) else {
             return;
         };
+        let privacy = self.scratch_privacy(state);
+        if privacy.is_some_and(|privacy| !privacy.frame(&self.scratch_streams, thread_id, kind, &mut extra)) {
+            return;
+        }
         let n = state.frame_counter;
         state.frame_counter += 1;
 
