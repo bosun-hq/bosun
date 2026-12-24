@@ -503,6 +503,24 @@ impl EventStore {
         Ok(rows)
     }
 
+    /// All records of an epoch in order, a page at a time.
+    pub(crate) fn record_pages<'a>(
+        &'a self,
+        thread_id: &'a str,
+        epoch: u64,
+    ) -> impl Iterator<Item = Result<Vec<StoredRecord>, StoreError>> + 'a {
+        const PAGE: usize = 1024;
+        let mut after = Some(0);
+        std::iter::from_fn(move || {
+            let page = self.read_records(thread_id, epoch, after?, PAGE);
+            after = match &page {
+                Ok(records) if records.len() == PAGE => records.last().map(|r| r.seq),
+                _ => None,
+            };
+            Some(page)
+        })
+    }
+
     /// Last record the account relay confirmed, or `None` if that was never tracked.
     pub(crate) fn uplink_cursor(&self, thread_id: &str) -> Result<Option<(u64, u64)>, StoreError> {
         Ok(self

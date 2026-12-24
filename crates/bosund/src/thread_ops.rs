@@ -77,6 +77,8 @@ pub const MAX_ARTIFACT_REPLY_PRETTY_BYTES: usize = 256 * 1024;
 pub const LIMIT_ITEM: &str = "itm_limit";
 /// Fixed item ID of the thread header record (§3.3).
 pub const THREAD_HEADER_ITEM: &str = "itm_thread";
+/// `role` of a project's main chat, in `thread_create` and in the thread header.
+pub const PROJECT_CHAT_ROLE: &str = "project";
 /// Maximum jitter added to `resetAt` when scheduling auto-resume (§5.7).
 pub const LIMIT_JITTER_MAX_MS: i64 = 90_000;
 /// Auto-resume stops after this many postponements (§5.7).
@@ -773,6 +775,8 @@ pub struct ParsedThreadCreate {
     pub fast: Option<bool>,
     pub workspace: WorkspaceSelection,
     pub title: Option<String>,
+    /// `role: "project"`: the project's main chat.
+    pub project_chat: bool,
 }
 
 impl ParsedThreadCreate {
@@ -792,15 +796,22 @@ impl ParsedThreadCreate {
             .ok_or_else(|| ThreadOpError::invalid("nonce must be base64url"))?
             .to_owned();
 
+        let project_chat = match map.get("role").filter(|v| !v.is_null()) {
+            None => false,
+            Some(role) if role == PROJECT_CHAT_ROLE => true,
+            Some(_) => return Err(ThreadOpError::invalid("role must be project")),
+        };
+
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
-            ensure_allowed_keys(
-                map,
-                &[
-                    "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast",
-                    "mode", "ckpt", "profile",
-                ],
-            )?;
+            let mut allowed = vec![
+                "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
+                "ckpt", "profile", "role",
+            ];
+            if project_chat {
+                allowed.push("title");
+            }
+            ensure_allowed_keys(map, &allowed)?;
         }
 
         let project = if scratch {
@@ -862,14 +873,11 @@ impl ParsedThreadCreate {
             parse_workspace_selection(map, true)?
         };
 
-        let title = if scratch {
-            None
-        } else {
-            map.get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && utf16_len(s) <= MAX_COMMAND_TEXT_UNITS)
-                .map(str::to_owned)
-        };
+        let title = map
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && utf16_len(s) <= MAX_COMMAND_TEXT_UNITS)
+            .map(str::to_owned);
 
         Ok(Self {
             thread,
@@ -883,6 +891,7 @@ impl ParsedThreadCreate {
             fast,
             workspace,
             title,
+            project_chat,
         })
     }
 
@@ -6013,6 +6022,24 @@ mod tests {
         assert_eq!(scratch.fast, Some(true));
         assert_eq!(scratch.workspace, WorkspaceSelection::Shared);
         assert_eq!(scratch.validate_profile().unwrap(), None);
+
+        // A project's main chat may be a scratch thread, and then has a title too.
+        let create = |extra: Value| {
+            let mut body = json!({
+                "op": "thread_create", "thread": SAMPLE_THREAD, "nonce": "abc123",
+                "project": null, "runtime": "claude",
+            });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            ParsedThreadCreate::parse(&body)
+        };
+        let main_chat = create(json!({ "role": "project", "title": "Bosun" })).unwrap();
+        assert!(main_chat.project_chat);
+        assert_eq!(main_chat.title.as_deref(), Some("Bosun"));
+        assert!(create(json!({ "role": "project", "project": "prj_1" })).unwrap().project_chat);
+        assert!(!scratch.project_chat);
+        for refused in [json!({ "title": "Bosun" }), json!({ "role": "lead" }), json!({ "role": true })] {
+            assert_eq!(create(refused).unwrap_err().code(), "invalid");
+        }
 
         // Scratch thread forbids workspace/base/extra keys
         assert_eq!(

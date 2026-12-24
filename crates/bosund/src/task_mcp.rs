@@ -64,6 +64,13 @@ Keep secrets out of task text and schemas.\n\
 A failed check is a result. Report it with the outcome.\n\
 If you are the parent, fix small findings yourself.\n";
 
+/// Added for the main chat of a project.
+pub const PROJECT_CHAT_GUIDANCE: &str = "\
+This is the project's main chat, where the user follows the whole project.\n\
+Hand each separate piece of work to a subtask with spawn_task or spawn_tasks, and tell the user in one line what you handed over.\n\
+Answer short questions directly.\n\
+When a subtask finishes, post its result here in a few sentences.\n";
+
 pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "list_targets",
     "spawn_task",
@@ -96,6 +103,7 @@ pub struct ActiveTurnBinding {
     pub runtime_gen: String,
     pub project_id: Option<String>,
     pub is_child: bool,
+    pub project_chat: bool,
     pub depth: u8,
     pub task_id: Option<String>,
     pub attempt_id: Option<String>,
@@ -202,7 +210,12 @@ impl TaskMcpServer {
     }
 
     /// Returns (or creates) the persistent loopback MCP endpoint config for `thread_id`.
-    pub fn ensure_thread_endpoint(&self, thread_id: &str, is_child: bool) -> TaskMcpEndpointConfig {
+    pub fn ensure_thread_endpoint(
+        &self,
+        thread_id: &str,
+        is_child: bool,
+        project_chat: bool,
+    ) -> TaskMcpEndpointConfig {
         let mut guard = self.slots_by_thread.lock().unwrap();
         let slot = guard
             .entry(thread_id.to_owned())
@@ -219,7 +232,11 @@ impl TaskMcpServer {
             url: self.url(),
             auth_header: format!("Bearer {}", slot.token),
             catalog_id: slot.catalog_id.clone(),
-            guidance: ORCHESTRATION_GUIDANCE.to_owned(),
+            guidance: if project_chat {
+                format!("{ORCHESTRATION_GUIDANCE}{PROJECT_CHAT_GUIDANCE}")
+            } else {
+                ORCHESTRATION_GUIDANCE.to_owned()
+            },
             is_child,
         }
     }
@@ -229,7 +246,7 @@ impl TaskMcpServer {
         self: &Arc<Self>,
         binding: ActiveTurnBinding,
     ) -> (TaskMcpEndpointConfig, TaskMcpTurnGuard) {
-        let endpoint = self.ensure_thread_endpoint(&binding.thread_id, binding.is_child);
+        let endpoint = self.ensure_thread_endpoint(&binding.thread_id, binding.is_child, binding.project_chat);
         let thread_id = binding.thread_id.clone();
         let run_id = binding.run_id.clone();
         {

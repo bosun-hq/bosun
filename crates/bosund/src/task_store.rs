@@ -76,16 +76,6 @@ impl TaskStore {
         Ok(())
     }
 
-    /// Adds an entry unless one exists. Imports use it so newer local state always wins.
-    pub(crate) fn put_new<T: Serialize>(&self, kind: &str, id: &str, value: &T) -> Result<bool, StoreError> {
-        let body = serde_json::to_string(value)?;
-        let changed = self.conn.lock().unwrap().execute(
-            "INSERT OR IGNORE INTO orchestration (kind, id, body) VALUES (?1, ?2, ?3)",
-            params![kind, id, body],
-        )?;
-        Ok(changed == 1)
-    }
-
     pub(crate) fn remove(&self, kind: &str, id: &str) -> Result<(), StoreError> {
         self.conn.lock().unwrap().execute(
             "DELETE FROM orchestration WHERE kind = ?1 AND id = ?2",
@@ -130,7 +120,6 @@ mod tests {
         store.put(PLAN, "a", &1).unwrap();
         store.put(PLAN, "a", &2).unwrap();
         store.put(PLAN, "b", &"text").unwrap();
-        assert!(!store.put_new(PLAN, "a", &3).unwrap());
         drop(store);
 
         let store = TaskStore::open(&path).unwrap();

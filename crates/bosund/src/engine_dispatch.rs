@@ -66,7 +66,7 @@ use crate::thread_ops::{
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
-    ParsedTaskRetry, ParsedThreadCreate, ParsedThreadDelete, ParsedThreadFork,
+    ParsedTaskRetry, ParsedThreadCreate, ParsedThreadDelete, ParsedThreadFork, PROJECT_CHAT_ROLE,
     ParsedThreadForkSeedSettle, ParsedThreadRuntimeSwitch, QueueEditAction,
     RuntimeSwitchRecordInput, SendDelivery, ThreadGenesisInput, WorkspaceSelection,
 };
@@ -428,6 +428,7 @@ async fn handle_thread_create(
             if st.runtime == parsed.runtime
                 && st.project_id == parsed.project
                 && st.mode == parsed.mode
+                && st.is_project_chat() == parsed.project_chat
             {
                 let mut extra = Map::new();
                 extra.insert("item".into(), json!("itm_thread"));
@@ -643,6 +644,9 @@ async fn handle_thread_create(
     data.insert("mode".into(), json!(permission_mode_wire_str(effective_mode)));
     if let Some(ref t) = parsed.title {
         data.insert("title".into(), json!(t));
+    }
+    if parsed.project_chat {
+        data.insert("role".into(), json!(PROJECT_CHAT_ROLE));
     }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));

@@ -101,7 +101,7 @@ use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
 use crate::thread_ops::{
-    build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
+    PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
     materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
@@ -1058,6 +1058,15 @@ pub(crate) struct ThreadRuntimeState {
     pub(crate) has_workspace_record: bool,
     pub(crate) hydrated_clean_at: Option<(u64, u64)>,
     pub(crate) route: DirectRouteTarget,
+}
+
+impl ThreadRuntimeState {
+    /// The main chat of its project. Every header is derived from the previous one, so the role stays.
+    pub(crate) fn is_project_chat(&self) -> bool {
+        self.last_header
+            .as_ref()
+            .is_some_and(|header| header.data["role"] == PROJECT_CHAT_ROLE)
+    }
 }
 
 /// Minimal borrowed header peek for scanning persisted `RecordBody` JSON without allocating
@@ -2458,33 +2467,31 @@ impl EngineShared {
                 }
             }
         }
-        let Ok(records) = self.events.read_records(thread_id, epoch, 0, 4096) else {
-            return 0;
-        };
-        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs.
-        let mut latest_by_item: Vec<(usize, bool)> = Vec::new();
+        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs, and
+        // keep the payloads of items whose latest record is still active.
+        let mut latest_by_item: Vec<Option<String>> = Vec::new();
         let mut idx_by_item: HashMap<String, usize> = HashMap::new();
-        for (row_idx, stored) in records.iter().enumerate() {
-            let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
-                continue;
+        for page in self.events.record_pages(thread_id, epoch) {
+            let Ok(page) = page else {
+                return 0;
             };
-            let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
-            if let Some(&slot) = idx_by_item.get(peek.item.as_ref()) {
-                latest_by_item[slot] = (row_idx, active);
-            } else {
-                idx_by_item.insert(peek.item.into_owned(), latest_by_item.len());
-                latest_by_item.push((row_idx, active));
+            for stored in page {
+                let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
+                    continue;
+                };
+                let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
+                let slot = *idx_by_item.entry(peek.item.into_owned()).or_insert_with(|| {
+                    latest_by_item.push(None);
+                    latest_by_item.len() - 1
+                });
+                latest_by_item[slot] = active.then_some(stored.payload_json);
             }
         }
 
         let now = Utc::now().timestamp_millis();
         let mut reconciled = 0usize;
-        for (row_idx, active) in latest_by_item {
-            if !active {
-                continue;
-            }
-            let Ok(latest) = serde_json::from_str::<RecordBody>(&records[row_idx].payload_json)
-            else {
+        for payload in latest_by_item.into_iter().flatten() {
+            let Ok(latest) = serde_json::from_str::<RecordBody>(&payload) else {
                 continue;
             };
             match latest.kind.as_str() {
@@ -4488,6 +4495,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     runtime_gen: "gen_1".to_owned(),
                     project_id: project_id.clone(),
                     is_child: is_child_thread,
+                    project_chat: thread_meta.as_ref().is_some_and(ThreadRuntimeState::is_project_chat),
                     depth: active_depth,
                     task_id: task_id.clone(),
                     attempt_id: active_attempt_id.clone(),
@@ -8545,10 +8553,14 @@ fn apply_opened_grant(
                 let mut has_workspace_record = false;
                 let mut hydrated_clean_at: Option<(u64, u64)> = None;
 
-                if let Ok(records) = shared.events.read_records(&opened.scope, epoch, 0, 4096) {
-                    let full_epoch_scanned = records.len() < 4096;
+                {
+                    let mut full_epoch_scanned = true;
                     let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    for stored in records {
+                    let records = shared.events.record_pages(&opened.scope, epoch).map_while(|page| {
+                        full_epoch_scanned = page.is_ok();
+                        page.ok()
+                    });
+                    for stored in records.flatten() {
                         // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
                         // for assistant/tool/command/file_change records during hydration.
                         let Ok(peek) =
@@ -9926,6 +9938,7 @@ fn build_discovery_inventory_with_extras(
         "worktreeWorkspace": true,
         "workspaceAttach": true,
         "scratchThreads": true,
+        "projectChat": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -11532,6 +11545,7 @@ mod tests {
             "worktreeWorkspace",
             "workspaceAttach",
             "scratchThreads",
+            "projectChat",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -14559,6 +14573,72 @@ done
     }
 
     #[tokio::test]
+    async fn project_chat_keeps_its_role_and_settings_across_changes_and_a_long_history() {
+        let dir = tempdir().unwrap();
+        let daemon = start_test_daemon(dir.path()).await;
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let commands = [
+            json!({
+                "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce, "project": null,
+                "role": "project", "title": "Bosun", "runtime": "codex", "mode": "approval_required",
+            }),
+            json!({ "op": "thread_settings", "thread": desc.thread, "mode": "read_only" }),
+            json!({
+                "op": "thread_runtime_switch", "thread": desc.thread, "expectedRuntimeEpoch": 0,
+                "runtime": "claude",
+            }),
+        ];
+        for (n, body) in commands.iter().enumerate() {
+            let id = format!("cmd_role_{n}");
+            let device = &daemon.identity;
+            let cmd = build_command(&bundle.client, &device.device, &device.box_public, &id, body, None, None);
+            client.send_json(&serde_json::to_value(cmd.unwrap()).unwrap()).unwrap();
+            let reply = result_command_id(&bundle.client.device, &device.device, &id).unwrap();
+            let msg = recv_matching(&mut client, |m| m["t"] == "cmd" && m["id"] == reply.as_str()).await;
+            let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
+            let result: Value = open_command(&env, &device.sign_public, &bundle.client).unwrap();
+            assert_eq!(result["outcome"], "accepted", "{body}");
+        }
+        let note = |n: usize| RecordBody {
+            item: format!("itm_{n}"),
+            kind: "assistant_message".into(),
+            run: None,
+            ts: 1,
+            status: "completed".into(),
+            data: json!({ "text": "x" }),
+            native: None,
+        };
+        for n in 0..4_100 {
+            daemon.shared.emit_thread_record(&desc.thread, &note(n)).unwrap();
+        }
+        let mut header = daemon.shared.threads.lock().unwrap()[&desc.thread].last_header.clone().unwrap();
+        header.data["mode"] = json!("auto_edit");
+        daemon.shared.emit_thread_record(&desc.thread, &header).unwrap();
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(state) = daemon.shared.threads.lock().unwrap().get(&desc.thread).cloned() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restored project chat");
+        assert!(state.is_project_chat());
+        assert_eq!(state.last_header.unwrap().data["title"], "Bosun");
+        assert_eq!(state.runtime, RuntimeId::Claude);
+        assert_eq!(state.mode, PermissionMode::AutoEdit);
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let guidance = |project_chat| mcp.ensure_thread_endpoint(&desc.thread, false, project_chat).guidance;
+        assert!(guidance(true).contains("main chat") && guidance(true).starts_with(&guidance(false)));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn worktree_thread_emits_workspace_record_and_rehydrates_after_restart() {
         let dir = tempdir().unwrap();
         let repo_dir = dir.path().join("cleanup-demo");
@@ -15843,6 +15923,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -15916,6 +15997,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some("prj_1".into()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -16567,6 +16649,7 @@ done
                 mode: PermissionMode::ApprovalRequired, runtime_gen: "gen_fixture".into(),
                 project_id: None,
                 is_child: false,
+                project_chat: false,
                 depth: 0, task_id: None, attempt_id: None,
             });
             let body = json!({
@@ -18962,6 +19045,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19364,6 +19448,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19538,6 +19623,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19701,6 +19787,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20118,6 +20205,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20240,6 +20328,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20704,6 +20793,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20979,6 +21069,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: crate::task_mcp::MAX_NESTED_SUBTASK_DEPTH,
             task_id: Some("tsk_nested".into()),
             attempt_id: Some("tsk_nested.a1".into()),
@@ -21077,6 +21168,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21165,6 +21257,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21492,6 +21585,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: 1,
             task_id: Some("tsk_depth1".into()),
             attempt_id: Some("tsk_depth1.a1".into()),
@@ -21945,6 +22039,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
