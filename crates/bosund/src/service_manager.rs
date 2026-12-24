@@ -434,7 +434,7 @@ fn assert_unchanged(ctx: &ServiceContext, file: &Path, expected: Option<&UnitSna
     Ok(())
 }
 
-fn xml_unescape(text: &str) -> String {
+pub(crate) fn xml_unescape(text: &str) -> String {
     [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
         .iter()
         .fold(text.to_owned(), |text, (from, to)| text.replace(from, to))
