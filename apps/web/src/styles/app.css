@@ -10893,8 +10893,11 @@ button.settings-row:hover {
 }
 
 .bosun-task-request-group .bosun-task-request {
-  align-items: flex-start;
   background: none;
+}
+
+.bosun-task-request:has(.bosun-task-request__title--full) {
+  align-items: flex-start;
 }
 
 .bosun-task-request-group .bosun-task-request:hover {
