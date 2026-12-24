@@ -17,6 +17,7 @@ import type {
   WaitingKind,
 } from "../types.ts";
 import { buildProjectIndex, type LogicalProject } from "./project-index.ts";
+import { pullRequestsByOwner, type WorkTaskPullRequest } from "./pull-requests.ts";
 
 /** The five states a user sees. Everything more specific is a note beside the state. */
 export type WorkTaskStatus = "needs_you" | "review" | "running" | "todo" | "done";
@@ -54,6 +55,9 @@ export interface WorkTask {
   note?: string;
   /** What only the user can answer. Each request belongs to exactly one task. */
   requests: WorkTaskRequest[];
+  pullRequests: WorkTaskPullRequest[];
+  /** One line on what is happening now. */
+  latest?: string;
   threadId: ThreadId;
   parentTitle?: string;
   machineId?: MachineId;
@@ -73,6 +77,8 @@ export interface WorkTaskInput {
   childDecisions?: readonly ChildDecisionRecord[];
   deliveryWatches?: readonly DeliveryWatchRecord[];
   wakeJobs?: readonly WakeJobRecord[];
+  /** Pull requests each session opened, from `pullRequestsOpenedIn`. */
+  openedPullRequests?: ReadonlyMap<ThreadId, readonly WorkTaskPullRequest[]>;
 }
 
 const REQUEST_LABEL: Readonly<Record<WaitingKind, string>> = {
@@ -114,6 +120,11 @@ const SUBTASK_NOTE: Readonly<Partial<Record<SubtaskItem["state"], string>>> = {
   paused: "已暂停",
   cancelled: "已取消",
 };
+
+/** A check for a subtask the client does not know belongs to the parent session. */
+function withoutSubtask({ subtaskId: _, ...watch }: DeliveryWatchRecord): DeliveryWatchRecord {
+  return watch;
+}
 
 function push<K, V>(map: Map<K, V[]>, key: K, value: V): void {
   const list = map.get(key);
@@ -178,6 +189,11 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const seen = newestWatch.get(key);
     if (!seen || watch.updatedAtMs > seen.updatedAtMs) newestWatch.set(key, watch);
   }
+  const pullRequests = pullRequestsByOwner({
+    ...(input.openedPullRequests ? { opened: input.openedPullRequests } : {}),
+    plans: input.plans ?? [],
+    watches: [...newestWatch.values()].map(w => (w.subtaskId && !subtaskIds.has(w.subtaskId) ? withoutSubtask(w) : w)),
+  });
   for (const watch of newestWatch.values()) {
     const label = WATCH_LABEL[watch.kind];
     if (watch.state === "watching" || watch.state === "rate_limited") push(waitsByThread, watch.threadId, `等 ${label}`);
@@ -224,6 +240,10 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       openSubtasksByParent.set(subtask.parentThreadId, (openSubtasksByParent.get(subtask.parentThreadId) ?? 0) + 1);
     }
     const note = SUBTASK_NOTE[subtask.state];
+    const latest = (subtask.state === "failed" ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary;
+    const ownPullRequests = new Map(
+      [...(child ? pullRequests.get(child.id) ?? [] : []), ...(pullRequests.get(subtask.id) ?? [])].map(pr => [pr.url, pr]),
+    );
     tasks.push({
       id: subtask.id,
       project: location
@@ -233,6 +253,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       status,
       ...(note ? { note } : {}),
       requests: status === "done" ? [] : requests,
+      pullRequests: [...ownPullRequests.values()],
+      ...(latest ? { latest } : {}),
       threadId: subtask.childThreadId ?? subtask.parentThreadId,
       parentTitle: parent?.title ?? subtask.parentThreadTitle,
       ...(subtask.machineId ? { machineId: subtask.machineId } : {}),
@@ -281,6 +303,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
       status,
       ...(note ? { note } : {}),
       requests: status === "done" ? [] : requests,
+      pullRequests: pullRequests.get(thread.id) ?? [],
+      ...(thread.lastPreview ? { latest: thread.lastPreview } : {}),
       threadId: thread.id,
       ...(parentTitle ? { parentTitle } : {}),
       machineId: thread.location.machineId,

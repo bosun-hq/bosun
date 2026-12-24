@@ -1,9 +1,10 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
   ChevronRight,
   Clock,
+  GitMerge,
   GitPullRequest,
   Globe,
   ListTodo,
@@ -13,13 +14,17 @@ import {
 import {
   buildWorkTasks,
   formatRelativeTime,
+  PULL_REQUEST_STATE_LABEL,
+  pullRequestsOpenedIn,
   WORK_TASK_STATUS_LABEL,
   WORK_TASK_STATUS_ORDER,
   workTaskInput,
   type BosunDataSource,
   type SubtaskItem,
   type ThreadId,
+  type ThreadSummary,
   type WorkTask,
+  type WorkTaskPullRequest,
   type WorkTaskStatus,
   type WorkTaskTarget,
 } from "@bosun/client-core";
@@ -32,6 +37,7 @@ import {
 import { OrchestrationMapView, SharedTaskActions } from "../components/OrchestrationMapView.tsx";
 import { EmptyState, SegmentedControl } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
+import { TaskStatusIcon } from "../components/TaskStatusIcon.tsx";
 import { orchestratableMachines, TaskOrchestratorModal } from "../components/TaskOrchestratorModal.tsx";
 
 const DONE_PAGE = 20;
@@ -54,6 +60,32 @@ const STATUS_DOT: Readonly<Record<WorkTaskStatus, string>> = {
   done: "var(--fill-strong)",
 };
 
+function PullRequestRow({ pr, rowsBelow, active }: { pr: WorkTaskPullRequest; rowsBelow: number; active: boolean }) {
+  return (
+    <>
+      <span
+        className={`bosun-pr-connector${active ? " bosun-pr-connector--active" : ""}`}
+        style={{ "--rows-below": rowsBelow } as React.CSSProperties}
+        aria-hidden="true"
+      />
+      <a
+        href={pr.url}
+        target="_blank"
+        rel="noreferrer"
+        data-testid={`task-pr:${pr.number}`}
+        className="bosun-pr-row"
+        title={`${pr.repo} #${pr.number}`}
+      >
+        <span className={`bosun-pr-row__icon${pr.state ? ` bosun-pr-row__icon--${pr.state}` : ""}`}>
+          {pr.state === "merged" ? <GitMerge size={14} strokeWidth={2} /> : <GitPullRequest size={14} strokeWidth={2} />}
+        </span>
+        <span className="tabular bosun-pr-row__number">#{pr.number}</span>
+        {pr.state && <span className="truncate">{PULL_REQUEST_STATE_LABEL[pr.state]}</span>}
+      </a>
+    </>
+  );
+}
+
 function TaskRow({
   task,
   showProject,
@@ -74,37 +106,45 @@ function TaskRow({
     if (subtask?.childThreadId && onOpenSubtask) onOpenSubtask(subtask.parentThreadId, subtask);
     else onOpenThread(task.threadId);
   };
-  const latest = subtask
-    ? (subtask.state === "failed" ? subtask.errorDetail : undefined) ?? subtask.currentAction ?? subtask.summary
-    : undefined;
   const meta = [showProject ? task.project.name : null, task.machineName, task.parentTitle ? `来自 ${task.parentTitle}` : null]
     .filter(Boolean)
     .join(" · ");
 
   return (
     <div data-testid={`task-row:${task.id}`} className="bosun-task-row">
-      <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={open}>
-        <span className="bosun-task-row__top">
-          <RuntimeLogo runtime={task.runtime} size={15} />
-          <span className="truncate bosun-task-row__title">{task.title}</span>
-          {task.note && (
-            <span data-testid={`task-status:${task.id}`} className="truncate bosun-task-row__status">
-              {task.note}
+      <div className="bosun-task-row__thread">
+        <TaskStatusIcon status={task.status} />
+        <button type="button" data-testid={`task-open:${task.id}`} className="bosun-task-row__link" onClick={open}>
+          <span className="bosun-task-row__top">
+            <span className="truncate bosun-task-row__title">{task.title}</span>
+            {task.note && (
+              <span data-testid={`task-status:${task.id}`} className="truncate bosun-task-row__status">
+                {task.note}
+              </span>
+            )}
+          </span>
+          {task.latest && (
+            <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
+              {task.latest}
             </span>
           )}
-        </span>
-        <span className="bosun-task-row__meta-line">
-          <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
-            {meta}
+          <span className="bosun-task-row__meta-line">
+            <RuntimeLogo runtime={task.runtime} size={13} />
+            <span data-testid={`task-meta:${task.id}`} className="truncate bosun-task-row__meta">
+              {meta}
+            </span>
+            <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
           </span>
-          <span className="tabular bosun-task-row__when">{formatRelativeTime(task.updatedAt)}</span>
-        </span>
-        {latest && (
-          <span data-testid={`task-latest:${task.id}`} className="truncate bosun-task-row__latest">
-            {latest}
-          </span>
-        )}
-      </button>
+        </button>
+        {task.pullRequests.map((pr, index) => (
+          <PullRequestRow
+            key={pr.url}
+            pr={pr}
+            rowsBelow={task.pullRequests.length - 1 - index}
+            active={task.status === "running" || pr.state === "checks_running"}
+          />
+        ))}
+      </div>
 
       {task.requests.length > 0 && (
         <div className="bosun-task-requests">
@@ -135,6 +175,25 @@ function TaskRow({
       )}
     </div>
   );
+}
+
+/** Reads each session's opened pull requests, again only once that session has changed. */
+function useOpenedPullRequests(source: BosunDataSource, threads: readonly ThreadSummary[]) {
+  const cache = useRef(new Map<ThreadId, { source: BosunDataSource; updatedAt: number; prs: WorkTaskPullRequest[] }>());
+  return useMemo(() => {
+    const opened = new Map<ThreadId, WorkTaskPullRequest[]>();
+    for (const thread of threads) {
+      let entry = cache.current.get(thread.id);
+      if (!entry || entry.source !== source || entry.updatedAt !== thread.updatedAt) {
+        const snapshot = source.thread(thread.id);
+        if (!snapshot) continue;
+        entry = { source, updatedAt: thread.updatedAt, prs: pullRequestsOpenedIn(snapshot) };
+        cache.current.set(thread.id, entry);
+      }
+      if (entry.prs.length > 0) opened.set(thread.id, entry.prs);
+    }
+    return opened;
+  }, [source, threads]);
 }
 
 function StatusGroup({
@@ -241,9 +300,10 @@ export function TasksTab({
         ? "当前没有在线且已登记项目的机器，请在机器设置中确认。"
         : undefined;
 
+  const openedPullRequests = useOpenedPullRequests(source, threads);
   const tasks = useMemo(
-    () => buildWorkTasks(input),
-    [threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs],
+    () => buildWorkTasks({ ...input, openedPullRequests }),
+    [openedPullRequests, threads, subtasks, machines, attentionItems, plans, childDecisions, deliveryWatches, wakeJobs],
   );
 
   // Tasks arrive with the ones that need the user first, so projects do too.

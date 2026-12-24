@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import {
   buildProjectIndex,
   buildWorkTasks,
+  pullRequestsOpenedIn,
   DemoDataSource,
   type AttentionItem,
   type DeliveryWatchRecord,
@@ -9,6 +10,7 @@ import {
   type ProjectInfo,
   type SubtaskItem,
   type ThreadSummary,
+  type ThreadSnapshot,
   type WorkTask,
   type WorkTaskInput,
 } from "../index.ts";
@@ -197,6 +199,38 @@ describe("buildWorkTasks", () => {
     expect(root([watch("w", "failed", 200)])).toMatchObject({ status: "needs_you", requests: [{ label: "CI 失败" }] });
     expect(root([watch("w", "failed", 200)], 300).status).toBe("review");
     expect(root([watch("w1", "failed", 200), watch("w2", "passed", 250)]).status).toBe("review");
+  });
+
+  it("shows a pull request on the task that owns it, with the state of its checks", () => {
+    const prUrl = "https://github.com/acme/app/pull/7";
+    const at = (watches: Partial<DeliveryWatchRecord>[]) =>
+      tasksById({
+        subtasks: [subtask("s")],
+        deliveryWatches: watches.map((w, i) => ({ ...watch(`w${i}`, "passed", 100), workflow: `ci-${i}`, prUrl, ...w })),
+      });
+    expect(at([{}]).get("root")!.pullRequests).toEqual([
+      { repo: "acme/app", number: 7, url: prUrl, state: "checks_passed" },
+    ]);
+    expect(at([{}, { state: "watching" }]).get("root")!.pullRequests[0]!.state).toBe("checks_running");
+    expect(at([{ state: "watching" }, { state: "failed" }, {}]).get("root")!.pullRequests[0]!.state).toBe("checks_failed");
+    expect(at([{ subtaskId: "s" }]).get("s")!.pullRequests).toHaveLength(1);
+    expect(at([{ subtaskId: "s" }]).get("root")!.pullRequests).toEqual([]);
+    expect(at([{ subtaskId: "gone" }]).get("root")!.pullRequests).toHaveLength(1);
+    expect(at([{ prUrl: "javascript:alert(1)" }]).get("root")!.pullRequests).toEqual([]);
+  });
+
+  it("finds the pull requests a session opened, not the ones it mentions", () => {
+    const step = (code: string, output: string) => ({ id: code, kind: "shell", status: "ok", title: "", code, duration: "", output });
+    const snapshot = {
+      items: [{
+        kind: "tool_run", id: "t", summary: "", ts: 1,
+        steps: [
+          step("gh pr create --fill", "https://github.com/acme/app/pull/9\n"),
+          step("gh pr view 3", "https://github.com/acme/app/pull/3"),
+        ],
+      }],
+    } as unknown as ThreadSnapshot;
+    expect(pullRequestsOpenedIn(snapshot).map(pr => pr.number)).toEqual([9]);
   });
 
   it("asks for each thing once across the demo data", () => {

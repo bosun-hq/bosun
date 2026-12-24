@@ -13,6 +13,7 @@ export * from "./models/quota-view-model.ts";
 export * from "./models/status.ts";
 export * from "./models/approval-batch.ts";
 export * from "./models/project-index.ts";
+export * from "./models/pull-requests.ts";
 export * from "./models/work-tasks.ts";
 export * from "./models/composer-menu.ts";
 export * from "./models/paste.ts";

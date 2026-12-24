@@ -8196,6 +8196,177 @@ button.settings-row:hover {
 }
 
 /* ---- P0 (#1-#4) & P1 (#5, #6, #8): Automation & Global Inbox Panels ---- */
+/* Task status icon: a ring that fills while the task runs and closes into a check when it is finished. */
+.bosun-task-icon {
+  flex-shrink: 0;
+  color: var(--description);
+}
+
+.bosun-task-icon circle,
+.bosun-task-icon path {
+  fill: none;
+  stroke: currentColor;
+}
+
+.bosun-task-icon--running,
+.bosun-task-icon--done {
+  color: var(--success);
+}
+
+.bosun-task-icon--needs_you {
+  color: var(--warning);
+}
+
+.bosun-task-icon--review {
+  color: var(--info-fg);
+}
+
+.bosun-task-icon--todo .bosun-task-icon__ring {
+  stroke-dasharray: 8 6;
+}
+
+.bosun-task-icon__pie {
+  stroke-dasharray: 70 100;
+}
+
+.bosun-task-icon--running .bosun-task-icon__pie {
+  animation: bosun-task-pie 2.8s ease-in-out infinite alternate;
+}
+
+.bosun-task-icon__check {
+  stroke-dasharray: 100;
+  animation: bosun-task-check 320ms var(--ease-out);
+}
+
+.bosun-task-icon--needs_you .bosun-task-icon__dot {
+  transform-origin: center;
+  animation: bosun-task-settle 320ms var(--ease-out);
+}
+
+@keyframes bosun-task-pie {
+  from {
+    stroke-dasharray: 12 100;
+  }
+  to {
+    stroke-dasharray: 88 100;
+  }
+}
+
+@keyframes bosun-task-check {
+  from {
+    stroke-dashoffset: 100;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes bosun-task-settle {
+  from {
+    transform: scale(0.4);
+  }
+  to {
+    transform: scale(1);
+  }
+}
+
+.bosun-task-row__thread {
+  --pr-row: 28px;
+  position: relative;
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: start;
+}
+
+.bosun-task-row__thread > .bosun-task-icon {
+  margin-top: 2px;
+}
+
+.bosun-pr-row {
+  grid-column: 2;
+  justify-self: start;
+  max-width: 100%;
+  height: var(--pr-row);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--description);
+  text-decoration: none;
+}
+
+.bosun-pr-row:hover .bosun-pr-row__number {
+  text-decoration: underline;
+}
+
+.bosun-pr-row__number {
+  color: var(--title);
+}
+
+.bosun-pr-row__icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.bosun-pr-row__icon--checks_running,
+.bosun-pr-row__icon--checks_passed {
+  color: var(--success);
+}
+
+.bosun-pr-row__icon--checks_failed {
+  color: var(--danger);
+}
+
+.bosun-pr-row__icon--merged {
+  color: var(--info-fg);
+}
+
+/* The curve from the status icon to a pull request. Only the left and bottom edges are painted: the mask cuts
+   out the content box, so the background can move along the line. */
+.bosun-pr-connector {
+  position: absolute;
+  left: 8px;
+  top: 26px;
+  bottom: calc((var(--rows-below) + 0.5) * var(--pr-row));
+  width: 18px;
+  box-sizing: border-box;
+  padding: 0 0 1.5px 1.5px;
+  border-bottom-left-radius: 9px;
+  background: var(--fill-strong);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+  pointer-events: none;
+}
+
+.bosun-pr-connector--active {
+  background:
+    linear-gradient(160deg, transparent 35%, var(--success) 50%, transparent 65%) 0 100% / 100% 300% no-repeat,
+    var(--fill-strong);
+  animation: bosun-pr-flow 2.2s linear infinite;
+}
+
+@keyframes bosun-pr-flow {
+  from {
+    background-position: 0 100%, 0 0;
+  }
+  to {
+    background-position: 0 0, 0 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .bosun-task-icon *,
+  .bosun-pr-connector--active {
+    animation: none !important;
+  }
+
+  .bosun-pr-connector--active {
+    background: var(--success);
+  }
+}
+
 .bosun-overview-tools,
 .bosun-overview-projects {
   display: flex;
@@ -8261,6 +8432,10 @@ button.settings-row:hover {
 .bosun-overview-mobile .bosun-task-row__status {
   flex-basis: 100%;
   max-width: 100%;
+}
+
+.bosun-overview-mobile .bosun-task-row__thread {
+  --pr-row: 40px;
 }
 
 .bosun-overview-mobile .bosun-task-request,

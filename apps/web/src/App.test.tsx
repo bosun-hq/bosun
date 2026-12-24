@@ -52,6 +52,9 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("tasks-filter-segments")).toBeInTheDocument();
     expect(screen.getByTestId("task-group-needs_you")).toContainElement(screen.getByTestId("task-row:itm_sub_offline_long"));
     // Finished work is collapsed until asked for
+    const pullRequest = within(screen.getByTestId("task-row:thr_web_push")).getByTestId("task-pr:412");
+    expect(pullRequest).toHaveTextContent("检查进行中");
+    expect(pullRequest).toHaveAttribute("href", "https://github.com/bosun/bosun/pull/412");
     expect(screen.queryByTestId("task-row:itm_sub_2")).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId("tasks-filter:done"));
     expect(screen.getByTestId("task-row:itm_sub_2")).toBeInTheDocument();
