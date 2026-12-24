@@ -26,6 +26,7 @@ pub mod prs;
 pub mod queue;
 pub mod relay;
 pub(crate) mod runtime_handoff;
+mod runtime_updates;
 pub mod runtimes;
 pub mod s3_storage;
 mod secret_fetch;

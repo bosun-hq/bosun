@@ -8,6 +8,7 @@ use std::sync::{Mutex, OnceLock};
 
 use super::integrity::Breach;
 use super::AGY_MINIMUM_VERSION;
+use crate::protocol::AgyBuildState;
 use crate::thread_ops::{FailureClass, RunFailure};
 
 /// Raised when a release changes how it checks the CLI.
@@ -83,21 +84,28 @@ pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<Run
             "Antigravity {version} is older than {AGY_MINIMUM_VERSION}, the oldest version Bosun supports"
         ));
     }
-    let file = data_dir?.join(FILE);
+    match state(data_dir?, version)? {
+        AgyBuildState::QuarantineUnsaved => {
+            refuse(format!("Antigravity {version} is stopped on this writer, and the stop could not be saved"))
+        }
+        _ => refuse(format!(
+            "Antigravity {version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request"
+        )),
+    }
+}
+
+pub(super) fn state(data_dir: &Path, version: &str) -> Option<AgyBuildState> {
+    let file = data_dir.join(FILE);
     let held = held().lock().unwrap_or_else(|e| e.into_inner());
     let here = held.get(&file).map_or(&[][..], Vec::as_slice);
-    let saved = read(&file);
     let names = |records: &[Record]| records.iter().any(|r| r.version == version);
-    if saved.as_ref().map_or(true, |records| names(records)) {
-        return refuse(format!(
-            "Antigravity {version} is stopped on this writer because it reported an action that did not match Bosun's answer to its request"
-        ));
+    if read(&file).map_or(true, |records| names(&records)) {
+        return Some(AgyBuildState::Quarantined);
     }
-    if names(here) {
+    names(here).then(|| {
         save(&file, here);
-        return refuse(format!("Antigravity {version} is stopped on this writer, and the stop could not be saved"));
-    }
-    None
+        AgyBuildState::QuarantineUnsaved
+    })
 }
 
 #[cfg(test)]

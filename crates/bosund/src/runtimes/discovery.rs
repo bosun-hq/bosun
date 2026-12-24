@@ -152,6 +152,11 @@ pub async fn probe_one(
 
 /// Locates a V1 runtime binary on `PATH` or standard install paths.
 pub fn find_runtime_binary(runtime: RuntimeId, home: &Path) -> Option<PathBuf> {
+    runtime_binary_candidates(runtime, home).into_iter().find(|file| is_executable_file(file))
+}
+
+/// Every place `find_runtime_binary` looks, in its order.
+pub(crate) fn runtime_binary_candidates(runtime: RuntimeId, home: &Path) -> Vec<PathBuf> {
     let cmd = runtime.binary_name();
     let mut search_dirs: Vec<PathBuf> = env::var_os("PATH")
         .map(|paths| env::split_paths(&paths).collect())
@@ -160,13 +165,10 @@ pub fn find_runtime_binary(runtime: RuntimeId, home: &Path) -> Option<PathBuf> {
     search_dirs.push(home.join(".local/bin"));
     search_dirs.push(PathBuf::from("/opt/homebrew/bin"));
     search_dirs.push(PathBuf::from("/usr/local/bin"));
-
-    for dir in search_dirs {
-        let candidate = dir.join(cmd);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-    }
+    search_dirs.push(home.join(".local/share/mise/shims"));
+    search_dirs.push(home.join(".bun/bin"));
+    search_dirs.push(home.join(".npm-global/bin"));
+    search_dirs.push(PathBuf::from("/snap/bin"));
 
     let extra_candidates: Vec<PathBuf> = match runtime {
         RuntimeId::Claude => vec![home.join(".claude/local/claude")],
@@ -177,10 +179,10 @@ pub fn find_runtime_binary(runtime: RuntimeId, home: &Path) -> Option<PathBuf> {
         RuntimeId::Agy => vec![home.join(".local/bin/agy")],
     };
 
-    extra_candidates.into_iter().find(|p| is_executable_file(p))
+    search_dirs.into_iter().map(|dir| dir.join(cmd)).chain(extra_candidates).collect()
 }
 
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -339,7 +341,8 @@ fn probe_codex_login(home: &Path) -> LoginState {
     if codex_home.join("auth.json").exists() {
         LoginState::LoggedIn
     } else {
-        LoginState::LoggedOut
+        // The sign-in may be in the keychain. Codex's own answer decides (`sign_in.rs`).
+        LoginState::Unknown
     }
 }
 

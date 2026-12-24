@@ -109,6 +109,11 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
     "total_tokens",
 ];
 
+/// Whether this machine stopped `version` after a breach.
+pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::AgyBuildState> {
+    quarantine::state(data_dir, version)
+}
+
 /// Scrubbed launch environment for every `agy` subprocess, ALWAYS setting
 /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
 pub fn agy_launch_env() -> HashMap<String, String> {

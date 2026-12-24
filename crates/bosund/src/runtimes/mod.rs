@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+pub(crate) mod sign_in;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

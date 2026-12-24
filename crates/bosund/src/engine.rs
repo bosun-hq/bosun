@@ -482,6 +482,7 @@ pub async fn start_daemon(
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
     );
     let machine_prefs = Arc::new(MachinePreferencesStore::open(&paths.home)?);
+    machine_prefs.set_local_update_checks_off(cfg.runtime_update_checks == Some(false));
     let usage_sources = Arc::new(UsageSourceStore::open(&paths.home)?);
     let user_s3 = Arc::new(DaemonUserS3Storage::new(
         paths.home.clone(),
@@ -594,6 +595,8 @@ pub async fn start_daemon(
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
+        runtime_sign_in: Default::default(),
+        runtime_updates: crate::runtime_updates::RuntimeUpdates::open(&paths.home),
         usage_last_scanned_at: Mutex::new(None),
         cached_local_usage: Mutex::new(None),
         cached_live_limits: Mutex::new(HashMap::new()),
@@ -635,6 +638,17 @@ pub async fn start_daemon(
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
+
+    if !shared.disable_background_probes {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => {}
+                () = shared.watch_runtime_updates() => {}
+            }
+        });
+    }
 
     // Forward outbound `device_direct` frames routed by `DeviceDirectBridge` onto live sockets.
     let direct_router_handle = {
@@ -1354,6 +1368,8 @@ pub(crate) struct EngineShared {
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
+    pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
+    pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
     /// Projected per discovery session using that session's active account key secret.
@@ -1400,6 +1416,32 @@ pub(crate) struct EngineShared {
 }
 
 impl EngineShared {
+    fn project_folders(&self) -> Vec<PathBuf> {
+        self.projects.list().into_iter().map(|project| PathBuf::from(project.path)).chain([self.paths.home.clone()]).collect()
+    }
+
+    async fn watch_runtime_updates(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if self.machine_prefs.update_checks_effective().is_none() {
+                self.runtime_updates.purge();
+                continue;
+            }
+            let runtimes = self.cached_runtimes.lock().unwrap().clone();
+            if self.runtime_updates.check(&runtimes, self.project_folders()).await {
+                self.discovery_notify.notify_one();
+            }
+        }
+    }
+
+    fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
+        self.runtime_sign_in.lock().unwrap().apply(
+            runtime,
+            &crate::runtimes::sign_in::codex_auth_file(),
+            self.permissions.path().parent(),
+        );
+    }
+
     fn create_runtime_adapter(
         &self,
         thread_id: &str,
@@ -6906,7 +6948,11 @@ impl EngineSession {
                     &agy_state,
                     now_ms,
                 );
+                shared.apply_sign_in(rt);
                 continue;
+            }
+            if self.runtime_probe_override.is_none() {
+                shared.apply_sign_in(rt);
             }
             if usage_allowed {
                 let active_acct = active_accounts_snapshot.get(&rt.id).map(String::as_str);
@@ -6971,7 +7017,11 @@ impl EngineSession {
         }
         *shared.cached_runtimes.lock().unwrap() = runtimes.clone();
         let projects = shared.projects.summaries();
-        let extras = DiscoveryExtras::collect_for_session(shared, &secret, now_ms);
+        let mut extras = DiscoveryExtras::collect_for_session(shared, &secret, now_ms);
+        if shared.machine_prefs.update_checks_effective().is_some() {
+            extras.runtime_updates =
+                shared.runtime_updates.publication(&runtimes, shared.project_folders(), now_ms);
+        }
         let mut inventory =
             build_discovery_inventory_with_extras(&cfg, &runtimes, &projects, now_ms, &extras);
 
@@ -9456,6 +9506,9 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
             if need_models {
                 let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
                 let effective_ver = res.version.as_deref().unwrap_or(&ver);
+                if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
+                    shared.discovery_notify.notify_one();
+                }
                 if let Some(ref reported) = res.version {
                     shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
                 }
@@ -9544,6 +9597,11 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
             let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
             let codex_usage_allowed = codex_usage_allowed
                 && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
+            let sign_in_changed = shared
+                .runtime_sign_in
+                .lock()
+                .unwrap()
+                .codex_answered(&live, &crate::runtimes::sign_in::codex_auth_file());
             if codex_usage_allowed {
                 let mut cached = shared.cached_active_accounts.lock().unwrap();
                 if let Some(ref acct_id) = live.account_id {
@@ -9556,7 +9614,7 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
                     cached.remove(&RuntimeId::Codex);
                 }
             }
-            let mut changed = false;
+            let mut changed = sign_in_changed;
             if let Some(ref models) = live.models {
                 if !models.is_empty()
                     && shared
@@ -9926,6 +9984,7 @@ struct DiscoveryExtras {
     terminal_instance: Option<String>,
     runtime_billing: Option<Value>,
     runtime_update_checks: Option<Value>,
+    runtime_updates: HashMap<RuntimeId, Value>,
     direct_lan: Option<DirectLanInventory>,
     permission_caps: Option<Value>,
     mcp_servers: Option<Value>,
@@ -10014,6 +10073,7 @@ impl DiscoveryExtras {
             terminal_instance: shared.terminals.instance_id(),
             runtime_billing: Some(shared.machine_prefs.runtime_billing_snapshot_json()),
             runtime_update_checks: Some(shared.machine_prefs.runtime_update_checks_snapshot_json()),
+            runtime_updates: HashMap::new(),
             direct_lan: Some(shared.direct_lan.inventory()),
             permission_caps: Some(
                 shared
@@ -10090,6 +10150,7 @@ fn build_discovery_inventory_with_extras(
         }
         runtime_rows.push(Value::Object(obj));
     }
+    crate::runtime_updates::attach(&mut runtime_rows, &extras.runtime_updates);
 
     let cap = wire_permission_mode(cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit));
     let default_decision = cfg.effective_task_policy_decision();
