@@ -1646,6 +1646,20 @@ impl LocalRelayBroker {
 
     /// Returns the committed `(epoch, seq, hash, writer)` head for `(account, thread)`
     /// in `local_relay_records`, if any records have been appended for that thread.
+    /// Sealed envelope of a committed record, if its hash is the expected one.
+    pub(crate) fn record_envelope(&self, thread: &str, epoch: u64, seq: u64, hash: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT envelope FROM local_relay_records
+                 WHERE thread = ?1 AND epoch = ?2 AND seq = ?3 AND hash = ?4 LIMIT 1",
+                params![thread, epoch as i64, seq as i64, hash],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     pub fn thread_head_info(&self, account: &str, thread: &str) -> Option<(u64, u64, String, String)> {
         let db = self.db.lock().unwrap();
         Self::thread_head(&db, account, thread).map(|h| (h.epoch, h.seq, h.hash, h.writer))

@@ -606,11 +606,7 @@ async fn handle_thread_create(
         Ok(g) => g,
         Err(e) => return session.send_rejected(shared, sender, cmd_id, e.code()),
     };
-    for grant in &grants {
-        if let Ok(raw) = serde_json::to_string(grant) {
-            session.send_raw_envelope(shared, raw);
-        }
-    }
+    session.send_thread_grants(shared, &grants);
 
     let effective_mode = shared
         .permissions
@@ -1636,11 +1632,7 @@ async fn handle_thread_fork(
         Ok(g) => g,
         Err(e) => return session.send_rejected(shared, sender, cmd_id, e.code()),
     };
-    for grant in &grants {
-        if let Ok(raw) = serde_json::to_string(grant) {
-            session.send_raw_envelope(shared, raw);
-        }
-    }
+    session.send_thread_grants(shared, &grants);
 
     let now_ms = Utc::now().timestamp_millis();
     let method_str = match parsed.method {

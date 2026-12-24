@@ -107,6 +107,14 @@ pub struct ThreadRow {
     pub updated_at: i64,
 }
 
+/// A sealed record the account relay has not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxRecord {
+    pub(crate) epoch: u64,
+    pub(crate) seq: u64,
+    pub(crate) envelope: String,
+}
+
 pub struct EventStore {
     conn: Mutex<Connection>,
 }
@@ -140,7 +148,27 @@ impl EventStore {
                payload_json TEXT NOT NULL,
                appended_at  INTEGER NOT NULL,
                PRIMARY KEY (thread_id, epoch, seq)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_outbox (
+               thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL,
+               envelope  TEXT NOT NULL,
+               PRIMARY KEY (thread_id, epoch, seq)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_cursor (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_grants (
+               n         INTEGER PRIMARY KEY AUTOINCREMENT,
+               scope     TEXT NOT NULL,
+               key_id    TEXT NOT NULL,
+               recipient TEXT NOT NULL,
+               envelope  TEXT NOT NULL,
+               UNIQUE (scope, key_id, recipient)
+             );",
         )?;
         Ok(Self {
             conn: Mutex::new(conn),
@@ -221,6 +249,22 @@ impl EventStore {
         record_hash: &str,
         payload_json: &str,
     ) -> Result<ThreadHead, StoreError> {
+        self.append_record_with_envelope(thread_id, runtime, epoch, seq, record_hash, payload_json, None)
+    }
+
+    /// Appends a record and, for an account-synced thread, queues its sealed envelope for the relay
+    /// in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_record_with_envelope(
+        &self,
+        thread_id: &str,
+        runtime: RuntimeId,
+        epoch: u64,
+        seq: u64,
+        record_hash: &str,
+        payload_json: &str,
+        envelope: Option<&str>,
+    ) -> Result<ThreadHead, StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
@@ -272,6 +316,18 @@ impl EventStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![thread_id, epoch as i64, seq as i64, record_hash, payload_json, ts],
         )?;
+        if let Some(envelope) = envelope {
+            tx.execute(
+                "INSERT INTO uplink_outbox (thread_id, epoch, seq, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, epoch as i64, seq as i64, envelope],
+            )?;
+            if (epoch, seq) == (0, 1) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO uplink_cursor (thread_id, epoch, seq) VALUES (?1, 0, 0)",
+                    params![thread_id],
+                )?;
+            }
+        }
         tx.commit()?;
 
         Ok(ThreadHead {
@@ -445,6 +501,145 @@ impl EventStore {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Last record the account relay confirmed, or `None` if that was never tracked.
+    pub(crate) fn uplink_cursor(&self, thread_id: &str) -> Result<Option<(u64, u64)>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT epoch, seq FROM uplink_cursor WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
+    /// Advances the confirmed position and drops the envelopes up to it.
+    pub(crate) fn confirm_uplink(&self, thread_id: &str, (epoch, seq): (u64, u64)) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uplink_cursor (thread_id, epoch, seq)
+             SELECT thread_id, ?2, ?3 FROM threads WHERE thread_id = ?1
+             ON CONFLICT (thread_id) DO UPDATE SET epoch = excluded.epoch, seq = excluded.seq
+             WHERE (excluded.epoch, excluded.seq) > (epoch, seq)",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3)",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn outbox_after(
+        &self,
+        thread_id: &str,
+        (epoch, seq): (u64, u64),
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT epoch, seq, envelope FROM uplink_outbox
+             WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             ORDER BY epoch, seq LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, epoch as i64, seq as i64, limit as i64], |r| {
+                Ok(OutboxRecord {
+                    epoch: r.get::<_, i64>(0)? as u64,
+                    seq: r.get::<_, i64>(1)? as u64,
+                    envelope: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Sequence numbers queued after `(epoch, seq)` within the same epoch.
+    pub(crate) fn outbox_seqs(&self, thread_id: &str, (epoch, seq): (u64, u64)) -> Result<HashSet<u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT seq FROM uplink_outbox WHERE thread_id = ?1 AND epoch = ?2 AND seq > ?3")?;
+        let seqs = stmt
+            .query_map(params![thread_id, epoch as i64, seq as i64], |r| r.get::<_, i64>(0))?
+            .map(|seq| seq.map(|s| s as u64))
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(seqs)
+    }
+
+    /// Queues envelopes for records already in the log and updates the hashes of re-sealed ones.
+    pub(crate) fn put_outbox(&self, thread_id: &str, records: &[(String, OutboxRecord)]) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (hash, record) in records {
+            tx.execute(
+                "UPDATE records SET record_hash = ?1 WHERE thread_id = ?2 AND epoch = ?3 AND seq = ?4",
+                params![hash, thread_id, record.epoch as i64, record.seq as i64],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO uplink_outbox (thread_id, epoch, seq, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, record.epoch as i64, record.seq as i64, record.envelope],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn outbox_threads(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT thread_id FROM uplink_outbox")?;
+        let threads = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(threads)
+    }
+
+    pub(crate) fn clear_outbox(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM uplink_outbox WHERE thread_id = ?1", params![thread_id])?;
+        Ok(())
+    }
+
+    /// Forgets which records the account relay has, along with everything queued for it.
+    pub(crate) fn forget_uplink(&self, thread_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM uplink_outbox WHERE thread_id = ?1", params![thread_id])?;
+        conn.execute("DELETE FROM uplink_cursor WHERE thread_id = ?1", params![thread_id])?;
+        Ok(())
+    }
+
+    pub(crate) fn put_pending_grant(
+        &self,
+        scope: &str,
+        key: &str,
+        recipient: &str,
+        envelope: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO uplink_grants (scope, key_id, recipient, envelope) VALUES (?1, ?2, ?3, ?4)",
+            params![scope, key, recipient, envelope],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_pending_grant(&self, scope: &str, key: &str, recipient: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM uplink_grants WHERE scope = ?1 AND key_id = ?2 AND recipient = ?3",
+            params![scope, key, recipient],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_grants(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT envelope FROM uplink_grants ORDER BY n")?;
+        let grants = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(grants)
     }
 
     /// Returns the newest stored body of `item`, across epochs.
