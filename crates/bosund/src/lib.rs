@@ -31,6 +31,7 @@ pub mod login_path;
 mod machine_sign_in;
 pub mod orchestration;
 mod pairing;
+mod native_children;
 pub mod plan_lifecycle;
 pub mod project_add;
 pub mod project_clone;

@@ -130,6 +130,9 @@ pub(crate) async fn dispatch_command(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
+    if let Some(reason) = crate::native_children::refusal(shared, op, body) {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
     if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
         return thread_move::reject(session, shared, sender, cmd_id, reason, to);
     }

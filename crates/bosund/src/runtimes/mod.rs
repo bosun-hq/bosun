@@ -326,6 +326,9 @@ pub trait RuntimeAdapter: Send + Sync {
     /// Attaches an interactive approval/question broker and permission policy store.
     fn set_interaction_ctx(&self, _ctx: RuntimeInteractionCtx) {}
 
+    /// Where the adapter shows what native subagents do in threads of their own.
+    fn set_native_children(&self, _children: Arc<crate::native_children::NativeChildren>) {}
+
     /// Decides before each message whether the account that would pay for it is the right one.
     fn set_billing_gate(&self, _gate: Arc<billing::BillingGate>) {}
 

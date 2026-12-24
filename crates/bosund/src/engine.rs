@@ -4888,6 +4888,7 @@ impl EngineTurnDispatcher {
                 mode,
             });
             adapter.update_mode(mode);
+            adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
             adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
                 prefs: Arc::clone(&self.shared.machine_prefs),
                 events: Arc::clone(&self.shared.events),
@@ -9267,7 +9268,7 @@ fn apply_opened_grant(
                                     runtime_epoch = re;
                                 }
                                 if let Some(pt) =
-                                    body.data.get("parentThread").and_then(Value::as_str)
+                                    body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
                                 {
                                     parent_thread = Some(pt.to_owned());
                                 }

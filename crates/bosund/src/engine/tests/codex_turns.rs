@@ -32,6 +32,9 @@ impl RuntimeAdapter for ScriptedCodex {
     fn set_attachments(&self, paths: Vec<PathBuf>) {
         self.inner.set_attachments(paths);
     }
+    fn set_native_children(&self, children: Arc<crate::native_children::NativeChildren>) {
+        self.inner.set_native_children(children);
+    }
     fn set_billing_gate(&self, gate: Arc<crate::runtimes::billing::BillingGate>) {
         self.inner.set_billing_gate(gate);
     }
@@ -605,5 +608,48 @@ async fn only_the_chosen_way_to_pay_is_used() {
         "expectedRun": run })).await;
     assert_eq!((&steered["outcome"], &steered["reason"]), (&json!("rejected"), &json!("runtime_unavailable")), "{steered}");
     assert!(f.trace("turn/steer").is_empty());
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_subagent_has_a_read_only_thread_that_outlives_the_parents_turn() {
+    let mut f = Fixture::new("read_only",
+        r#"*'"method":"turn/start"'*) begin
+          kid() { printf '{"method":"%s","params":{"threadId":"kid","turnId":"k%s",%s}}\n' "$1" "$n" "$2"; }
+          kid turn/started "\"turn\":{\"id\":\"k$n\"}"
+          item completed '{"type":"collabAgentToolCall","id":"c","tool":"spawnAgent","status":"completed","senderThreadId":"native","receiverThreadIds":["kid"],"prompt":"Look"}'
+          kid item/completed '"item":{"type":"commandExecution","id":"kc'$n'","command":"ls","cwd":"/p","status":"completed","aggregatedOutput":"a.txt","exitCode":0}'
+          kid item/agentMessage/delta '"itemId":"km'$n'","delta":"KI"'
+          finish completed;;"#).await;
+    let project = f.daemon.projects.add_path(&f.tmp.path().canonicalize().unwrap(), None).unwrap().0.id;
+    f.daemon.shared.threads.lock().unwrap().get_mut(&f.thread).unwrap().project_id = Some(project);
+    f.send("go").await;
+    f.ended(1).await;
+    let linked = |f: &Fixture| f.of_kind("subagent").pop()?.data["childThread"].as_str().map(str::to_owned);
+    let child = f.wait(linked).await;
+    let of_child = |f: &Fixture, item: &str| f.daemon.events.latest_record_of_item(&child, item).unwrap()
+        .map(|json| serde_json::from_str::<RecordBody>(&json).unwrap());
+
+    let header = of_child(&f, "itm_thread").unwrap();
+    assert_eq!((&header.data["parent"], &header.data["mode"]), (&json!({ "thread": f.thread }), &json!("read_only")));
+    assert_eq!(header.native.unwrap()["thread"], "kid");
+    let command = f.wait(|f| of_child(f, "codex:kc1")).await;
+    assert_eq!((command.kind.as_str(), &command.data["output"]), ("command", &json!("a.txt")));
+    assert_eq!(command.run.as_deref(), Some("codex:k1"));
+    let sent = f.command(json!({ "op": "send", "thread": child, "text": "hi", "delivery": "new" })).await;
+    assert_eq!(sent["reason"], "read_only_thread");
+    let progress = f.of_kind("run_progress").into_iter().filter(|r| r.data["type"] == "subagent").next_back().unwrap();
+    assert_eq!(progress.status, "interrupted");
+
+    // The app-server ends while the child still works.
+    f.daemon.shutdown().await;
+    f.daemon = Fixture::daemon(f.tmp.path()).await;
+    let message = of_child(&f, "codex:km1").unwrap();
+    assert_eq!((message.status.as_str(), &message.data["text"]), ("interrupted", &json!("KI")));
+    let card = f.of_kind("subagent").pop().unwrap();
+    assert_eq!(card.data["agentsStates"]["kid"]["status"], "notFound");
+    let state = f.wait(|f| f.daemon.shared.threads.lock().unwrap().get(&child).cloned()).await;
+    assert!(crate::native_children::is_native_child(&state.last_header.unwrap()));
+    assert_eq!(state.parent_thread, Some(f.thread.clone()));
     f.daemon.shutdown().await;
 }

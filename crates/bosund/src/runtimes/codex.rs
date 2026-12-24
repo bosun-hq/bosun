@@ -3,6 +3,7 @@
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
 mod approvals;
+mod child_transcript;
 pub(super) mod failure;
 mod turn_items;
 
@@ -30,6 +31,7 @@ use crate::crypto::{b64u, hmac_sha256, random_bytes};
 use crate::protocol::{PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
+use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
 use crate::runtimes::billing::{codex_payer, BillingGate};
 use crate::runtimes::discovery::find_runtime_binary;
@@ -1042,6 +1044,7 @@ struct CodexHooks {
     mode_override: Option<PermissionMode>,
     attachments: Vec<PathBuf>,
     billing: Option<Arc<BillingGate>>,
+    children: Option<Arc<NativeChildren>>,
 }
 
 pub(super) fn codex_approval_outcome(
@@ -1925,7 +1928,7 @@ impl CodexProcess {
             let mut line = Vec::new();
             let mut routing = TurnRouting::default();
             let mut warnings: HashSet<String> = HashSet::new();
-            let mut subagents = turn_items::Subagents::default();
+            let mut subagents = child_transcript::Children::default();
             let mut usage = turn_items::UsageMeter::default();
             // `thread/compacted` can stand in for a compaction item, or repeat it.
             let (mut compacted, mut compaction_noted) = (false, false);
@@ -1989,6 +1992,9 @@ impl CodexProcess {
                     reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 let foreign = params["threadId"].as_str().zip(own_thread.as_deref())
                     .is_some_and(|(thread, own)| thread != own);
+                if let Some(own) = &own_thread {
+                    subagents.bind(own, reader_hooks.lock().unwrap_or_else(|e| e.into_inner()).children.clone());
+                }
                 if frame.get("id").is_none() {
                     // A subagent runs in a thread of its own on the same connection. Its turns and
                     // messages must not end or enter this thread's turn.
@@ -1999,10 +2005,11 @@ impl CodexProcess {
                         usage.observe(&params["tokenUsage"]);
                     }
                     if foreign {
-                        let event = own_thread.as_deref()
-                            .and_then(|own| subagents.foreign(own, &method, &params));
-                        if let (Some(event), Some(tx)) = (event, reader_turn.lock().await.as_ref()) {
-                            let _ = tx.send(event);
+                        if let Some(event) = subagents.foreign(&method, &params) {
+                            match reader_turn.lock().await.as_ref() {
+                                Some(tx) => drop(tx.send(event)),
+                                None => subagents.write_card(event),
+                            }
                         }
                         continue;
                     }
@@ -2251,7 +2258,7 @@ impl CodexProcess {
                 match method.as_str() {
                     "item/started" | "item/completed" => {
                         let completed = method == "item/completed";
-                        if let Some(cards) = subagents.item(own, &params, completed) {
+                        if let Some(cards) = subagents.item(&params, completed) {
                             events = cards;
                         }
                         if completed && params["item"]["type"] == "agentMessage" {
@@ -2287,7 +2294,7 @@ impl CodexProcess {
                             events.insert(0, record);
                         }
                         if matches!(params["turn"]["status"].as_str(), Some("interrupted" | "cancelled")) {
-                            events.splice(0..0, subagents.interrupted(own));
+                            events.splice(0..0, subagents.interrupted());
                         }
                     }
                     _ => {}
@@ -2581,6 +2588,10 @@ impl RuntimeAdapter for CodexAdapter {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.mode_override = Some(ctx.mode);
         g.interaction_ctx = Some(ctx);
+    }
+
+    fn set_native_children(&self, children: Arc<NativeChildren>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).children = Some(children);
     }
 
     fn set_billing_gate(&self, gate: Arc<BillingGate>) {
