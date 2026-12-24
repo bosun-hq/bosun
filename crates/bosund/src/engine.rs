@@ -688,6 +688,11 @@ pub async fn start_daemon(
 
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
     settle_tasks_after_restart(&shared);
+    crate::projects::watch_projects(
+        Arc::clone(&projects),
+        Arc::clone(&shared.discovery_notify),
+        shutdown_rx.clone(),
+    );
     {
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
