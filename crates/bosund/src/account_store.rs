@@ -213,6 +213,7 @@ impl EventStore {
     }
 
     pub(crate) fn forget_native_session(&self, thread: &str) -> Result<(), StoreError> {
+        self.change(crate::store::DROP_PARKED, params![thread])?;
         self.change("UPDATE threads SET native_session_id = NULL, session_payer = NULL WHERE thread_id = ?1", params![thread])
     }
 
@@ -386,6 +387,7 @@ impl EventStore {
             "DELETE FROM thread_refs WHERE thread_id = ?1 OR substr(ref_id, 1, length(?1) + 1) = ?1 || '/'",
             "DELETE FROM thread_pauses WHERE thread_id = ?1",
             "DELETE FROM thread_forks WHERE thread_id = ?1",
+            "DELETE FROM parked_sessions WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",

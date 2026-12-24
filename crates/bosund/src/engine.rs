@@ -4755,15 +4755,29 @@ impl EngineTurnDispatcher {
 
             // A switch only selects the destination. Supply the historical data
             // to the adapter on its first turn, never to the visible message,
-            // the queue, task results or another thread. No adapter currently
-            // verifies native injection, so use the bounded §10.3 fallback.
+            // the queue, task results or another thread. A runtime that had the
+            // thread before goes on in its old session, and gets what came since.
             let runtime_epoch = thread_meta.as_ref().map_or(0, |st| st.runtime_epoch);
+            let mut parked_sid = None;
+            let mut whole_handoff = None;
             let mut handoff = match self.shared.events.pending_runtime_context(
                 thread_id, runtime_epoch, runtime,
             ) {
-                Ok(Some((source, records))) => Some(crate::runtime_handoff::excerpt(
-                    &records, &source, runtime.as_str(), project_id.is_none(),
-                )),
+                Ok(Some((source, records))) => {
+                    let (target, scratch) = (runtime.as_str(), project_id.is_none());
+                    whole_handoff = Some(crate::runtime_handoff::excerpt(&records, &source, target, scratch));
+                    match self.shared.events.parked_session(thread_id, runtime) {
+                        Ok(Some((sid, since))) => {
+                            parked_sid = Some(sid);
+                            Some(crate::runtime_handoff::excerpt_since(&records, &since, &source, target, scratch))
+                        }
+                        Ok(None) => whole_handoff.clone(),
+                        Err(err) => {
+                            warn!(thread = %thread_id, error = %err, "the earlier session of this runtime is unavailable");
+                            whole_handoff.clone()
+                        }
+                    }
+                }
                 Ok(None) => None,
                 Err(err) => {
                     warn!(thread = %thread_id, error = %err, "runtime handoff history unavailable");
@@ -4857,9 +4871,9 @@ impl EngineTurnDispatcher {
                     let fresh = self.shared.create_runtime_adapter(thread_id, runtime);
                     self.shared
                         .supervisor
-                        .register(thread_id, Arc::clone(&fresh), None)
+                        .register(thread_id, Arc::clone(&fresh), parked_sid.clone())
                         .await;
-                    (fresh, None)
+                    (fresh, parked_sid)
                 }
                 None => {
                     let adapter = self.shared.create_runtime_adapter(thread_id, runtime);
@@ -4870,7 +4884,8 @@ impl EngineTurnDispatcher {
                         .ok()
                         .flatten()
                         .filter(|t| t.runtime == runtime && handoff.is_none())
-                        .and_then(|t| t.native_session_id);
+                        .and_then(|t| t.native_session_id)
+                        .or(parked_sid);
                     self.shared
                         .supervisor
                         .register(thread_id, Arc::clone(&adapter), sid.clone())
@@ -4987,9 +5002,7 @@ impl EngineTurnDispatcher {
                 let mut started = adapter.start_or_resume(session_config(saved_sid)).await;
                 if let Err(AdapterError::SessionLost(_, reason)) = started {
                     let _ = self.shared.events.clear_native_session(thread_id);
-                    if handoff.is_none() {
-                        handoff = recovered_context();
-                    }
+                    handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
                     started = adapter.start_or_resume(session_config(None)).await;
                     if started.is_ok() {
                         emit_session_restarted(&self.shared, thread_id, &run_id, reason);
@@ -6799,9 +6812,7 @@ impl EngineTurnDispatcher {
             if let Err(AdapterError::SessionLost(_, reason)) = res {
                 let _ = self.shared.events.clear_native_session(thread_id);
                 let _ = adapter.shutdown().await;
-                if handoff.is_none() {
-                    handoff = recovered_context();
-                }
+                handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
                 // The new session has none of the project's context.
                 project_context =
                     crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);

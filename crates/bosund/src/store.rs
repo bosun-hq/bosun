@@ -175,6 +175,15 @@ impl EventStore {
                session   TEXT NOT NULL,
                source    TEXT NOT NULL,
                rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS parked_sessions (
+               thread_id         TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               runtime           TEXT NOT NULL,
+               native_session_id TEXT NOT NULL,
+               session_payer     TEXT,
+               epoch             INTEGER NOT NULL,
+               seq               INTEGER NOT NULL,
+               PRIMARY KEY (thread_id, runtime)
              ) WITHOUT ROWID;",
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
@@ -284,6 +293,16 @@ impl EventStore {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // The session of the runtime that the thread leaves knows everything up to its last turn.
+        tx.execute(
+            "INSERT OR REPLACE INTO parked_sessions
+             SELECT t.thread_id, t.runtime, t.native_session_id, t.session_payer, r.epoch, r.seq
+             FROM threads t JOIN records r ON r.thread_id = t.thread_id
+             WHERE t.thread_id = ?1 AND t.runtime <> ?2 AND t.native_session_id IS NOT NULL
+               AND json_extract(r.payload_json, '$.kind') = 'run'
+             ORDER BY r.epoch DESC, r.seq DESC LIMIT 1",
+            params![thread_id, runtime.as_str()],
+        )?;
         tx.execute(
             "INSERT INTO threads (thread_id, runtime, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?3)
@@ -442,11 +461,34 @@ impl EventStore {
 
     /// Forgets the native session, so the next turn starts a new one.
     pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
-        self.conn.lock().unwrap().execute(
+        let conn = self.conn.lock().unwrap();
+        conn.execute(DROP_PARKED, [thread_id])?;
+        conn.execute(
             "UPDATE threads SET native_session_id = NULL, session_payer = NULL, updated_at = ?2 WHERE thread_id = ?1",
             params![thread_id, now_ms()],
         )?;
         Ok(())
+    }
+
+    /// The session that `runtime` had in this thread before a switch, and the items changed since.
+    pub(crate) fn parked_session(
+        &self,
+        thread: &str,
+        runtime: RuntimeId,
+    ) -> Result<Option<(String, std::collections::HashSet<String>)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let parked = conn.query_row(
+            "SELECT native_session_id, session_payer, epoch, seq FROM parked_sessions WHERE thread_id = ?1 AND runtime = ?2",
+            params![thread, runtime.as_str()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        ).optional()?;
+        let Some((native, payer, epoch, seq)) = parked else { return Ok(None) };
+        conn.execute("UPDATE threads SET session_payer = ?2 WHERE thread_id = ?1", params![thread, payer])?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT json_extract(payload_json,'$.item') FROM records WHERE thread_id = ?1 AND (epoch,seq) > (?2,?3)",
+        )?;
+        let since = stmt.query_map(params![thread, epoch, seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Some((native, since)))
     }
 
     pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
@@ -2179,6 +2221,10 @@ impl DaemonStores {
 }
 
 /// Records fit for a history prefix, in writer order, before one position in the log.
+/// Forgets the session kept for the runtime that the thread uses now.
+pub(crate) const DROP_PARKED: &str = "DELETE FROM parked_sessions WHERE thread_id = ?1
+    AND runtime = (SELECT runtime FROM threads WHERE thread_id = ?1)";
+
 fn history_before(
     conn: &Connection,
     thread: &str,

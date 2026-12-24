@@ -653,3 +653,35 @@ async fn a_subagent_has_a_read_only_thread_that_outlives_the_parents_turn() {
     assert_eq!(state.parent_thread, Some(f.thread.clone()));
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_runtime_that_had_the_thread_before_goes_on_in_its_old_session() {
+    let mut f = Fixture::new("read_only", &format!(
+        r#"*'"method":"thread/resume"'*) if [ -e "$dir/lost" ]; then refuse '{{"code":-32600,"message":"no rollout found for thread id native"}}'; else reply '{{"thread":{{"id":"native"}},"modelProvider":"openai"}}'; fi;;
+        *'"method":"turn/start"'*) {SAY};;"#
+    )).await;
+    let switch = |runtime: &str, epoch: u64, thread: &str| json!({ "op": "thread_runtime_switch", "thread": thread,
+        "runtime": runtime, "expectedRuntimeEpoch": epoch });
+    let thread = f.thread.clone();
+    f.send("BEFORE").await;
+    f.ended(1).await;
+    for (epoch, runtime, text) in [(0, "claude", "BETWEEN"), (1, "codex", "AFTER"), (2, "claude", "AGAIN"), (3, "codex", "LAST")] {
+        let turns = f.trace("turn/start").len();
+        f.wait(|f| f.daemon.events.get_thread(&f.thread).unwrap().unwrap().native_session_id).await;
+        let reply = f.command(switch(runtime, epoch, &thread)).await;
+        assert_eq!(reply["outcome"], "accepted", "{reply}");
+        if text == "LAST" {
+            std::fs::write(f.tmp.path().join("lost"), "").unwrap();
+        }
+        f.send(text).await;
+        f.ended(turns + 1).await;
+    }
+    let sent: Vec<String> = f.trace("turn/start").iter()
+        .map(|turn| turn["params"]["input"][0]["text"].as_str().unwrap().to_owned()).collect();
+    // Claude is new to the thread. Codex still knows the first message.
+    assert!(sent[1].contains("User: BEFORE"), "{}", sent[1]);
+    assert!(sent[2].contains("User: BETWEEN") && !sent[2].contains("BEFORE"), "{}", sent[2]);
+    // Codex lost its session, so it gets the whole conversation again.
+    assert!(sent[4].contains("User: BEFORE") && sent[4].contains("User: AGAIN"), "{}", sent[4]);
+    f.daemon.shutdown().await;
+}
