@@ -28,6 +28,7 @@ pub mod relay;
 pub(crate) mod runtime_handoff;
 pub mod runtimes;
 pub mod s3_storage;
+mod recall;
 mod secret_fetch;
 mod secrets;
 pub mod service;

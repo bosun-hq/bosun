@@ -121,7 +121,7 @@ pub(crate) enum TurnEnd<'a> {
     Failed(&'a str),
 }
 
-fn cut_utf8(text: &str, max: usize) -> &str {
+pub(crate) fn cut_utf8(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
     }

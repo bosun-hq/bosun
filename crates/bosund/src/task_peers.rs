@@ -61,10 +61,8 @@ fn check_text(text: &str) -> Result<(), Refusal> {
 /// The user gave this thread a credential, which must not travel to its siblings.
 fn may_know_secrets(shared: &EngineShared, thread: &str) -> bool {
     let epoch = shared.events.head(thread).ok().flatten().map_or(0, |head| head.epoch);
-    shared
-        .events
-        .record_pages(thread, epoch)
-        .map_while(Result::ok)
+    (0..=epoch)
+        .flat_map(|epoch| shared.events.record_pages(thread, epoch).map_while(Result::ok))
         .any(|page| page.iter().any(|record| record.payload_json.contains("\"kind\":\"secret_request\"")))
 }
 

@@ -45,6 +45,7 @@ use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime,
 };
+use crate::recall::{recall_tool_catalog, RECALL_TOOLS};
 use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 use crate::task_schema::ResultSchema;
 use crate::task_queue::{self, AttemptChange, Delegation};
@@ -88,6 +89,9 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "read_ref",
     "request_secret",
     "secret_fetch",
+    "bosun_thread_read",
+    "bosun_search",
+    "bosun_thread_list",
 ];
 
 /// Offered only to a child whose parent asked for a structured result.
@@ -105,6 +109,7 @@ pub fn is_bosun_readonly_tool(name: &str) -> bool {
         | RESULT_TOOL
         // The user decides about each credential on its own card.
         | "request_secret" | "secret_fetch"
+        | "bosun_thread_read" | "bosun_search" | "bosun_thread_list"
     )
 }
 
@@ -1028,6 +1033,7 @@ fn build_tool_catalog() -> Value {
     ]);
     if let Value::Array(ref mut tools) = catalog {
         tools.extend(secret_tool_catalog());
+        tools.extend(recall_tool_catalog());
     }
     catalog
 }
@@ -1127,6 +1133,14 @@ async fn execute_bosun_tool(
             let call = server.shared.call_secret_tool(thread_id, &caller.run_id, tool_name, &args);
             let reply = tokio::select! {
                 reply = call => reply,
+                _ = ended.wait_for(Option::is_some) => mcp_err("cancelled", None),
+            };
+            (reply, None)
+        }
+        _ if RECALL_TOOLS.contains(&tool_name) => {
+            let mut ended = turn.ended.subscribe();
+            let reply = tokio::select! {
+                reply = server.shared.call_recall_tool(thread_id, tool_name, &args) => reply,
                 _ = ended.wait_for(Option::is_some) => mcp_err("cancelled", None),
             };
             (reply, None)

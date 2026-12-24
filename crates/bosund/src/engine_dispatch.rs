@@ -155,6 +155,14 @@ pub(crate) async fn dispatch_command(
             }
             Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
         },
+        "thread_recall_grant" => match shared.grant_recall(body, &sender.device) {
+            Ok(()) => {
+                let mut extra = Map::new();
+                extra.insert("thread".into(), body["thread"].clone());
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        },
         "session_restart" => handle_session_restart(session, shared, sender, cmd_id, body).await,
         "limit_resume" => {
             handle_limit_resume(session, shared, queue_engine, sender, cmd_id, body)

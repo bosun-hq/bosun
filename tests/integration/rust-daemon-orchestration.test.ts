@@ -2,6 +2,7 @@
 // `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
 import { afterEach, describe, expect, test } from "bun:test";
 import { commandDigest, parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
+import { buildGrant } from "@bosun/identity";
 import { run } from "./rust-daemon/scripted-codex.ts";
 import { hasRustDaemon, twoMachines, until } from "./rust-daemon/harness.ts";
 
@@ -304,6 +305,40 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       for (const thread of [parent, child]) expect(await remove(thread)).toMatchObject({ outcome: "rejected", reason: "unknown_thread" });
       expect(source.stored()).not.toContain(task);
     }, 60_000);
+
+    test("an agent recalls its project's other threads, and more only with the user's grant", async () => {
+      await start();
+      const other = await source.createThread();
+      await source.send(other, 'the "fruit" is plum, token=abc123');
+      const say = (r: RecordBody) => r.kind === "assistant_message";
+      await source.waitFor(other, say, "other thread");
+      // In the script itself the quotes are escaped, so the caller's own message does not match.
+      const query = '"FRUIT" is';
+      await source.send(parent, run(
+        { call: "bosun_search", args: { query, limit: 1 }, as: "found" },
+        { call: "bosun_search", args: { query, limit: 1, cursor: "${found.cursor}" } },
+        { call: "bosun_thread_read", args: { thread: other, range: { start: 1, limit: 5 } } },
+        { call: "bosun_thread_list", args: { scope: "machine" } },
+        { say: "looked" },
+      ));
+      await source.waitFor(parent, r => say(r) && r.data.text === "looked", "recall");
+      const [first, second] = answers(source, "bosun_search");
+      const text = 'the "fruit" is plum, [redacted]';
+      expect(first).toMatchObject({ untrusted: true, items: [{ thread: other, role: "user", text }] });
+      expect(second.items).toMatchObject([{ thread: other, role: "assistant", text: `ok: ${text}` }]);
+      expect(answers(source, "bosun_thread_read")[0].items).toEqual(second.items);
+      expect(answers(source, "bosun_thread_list")).toEqual([{ error: { reason: "grant_required" } }]);
+      const grant = (runtimeEpoch: number) => source.client.call({ op: "thread_recall_grant", thread: parent, runtimeEpoch, scope: "machine", expiresAt: Date.now() + 60_000 });
+      expect(await grant(7)).toMatchObject({ outcome: "rejected", reason: "stale_runtime" });
+      expect(await grant(0)).toMatchObject({ outcome: "accepted", thread: parent });
+      await source.send(parent, run({ call: "bosun_thread_list", args: { scope: "machine" } }, { say: "listed" }));
+      await source.waitFor(parent, r => say(r) && r.data.text === "listed", "list");
+      expect(answers(source, "bosun_thread_list")[1].items.map((item: any) => item.thread).sort()).toEqual([parent, other].sort());
+      const notices = source.client.items(parent).filter(r => r.kind === "notice" && String(r.data.code).startsWith("recall"));
+      expect(notices.map(r => [r.data.tool, r.data.scope, r.data.disposition])).toEqual([
+        ["bosun_search", "project", "allowed"], ["bosun_search", "project", "allowed"], ["bosun_thread_read", "project", "allowed"],
+        ["bosun_thread_list", "machine", "denied"], ["bosun_thread_list", "machine", "allowed"]]);
+    }, 60_000);
   });
 
   describe("across machines", () => {
@@ -532,6 +567,39 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect((await settled(parent, task, "failed")).data.reason).toBe("target_revoked");
       await until(() => results(source).length === 1, 10_000, "result");
       expect(results(source)).toEqual([`[result of ${task}] (failed)\ntarget_revoked`]);
+    }, 90_000);
+
+    test("a child shows as stalled while its machine is away, and goes on afterwards", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "back" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      await target.stop();
+      await settled(parent, task, "stalled", 75_000);
+      target.start();
+      await settled(parent, task, "running", 15_000);
+      target.release("go");
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nback`]);
+    }, 150_000);
+
+    test("recall reaches the account's other machines once the user allows it", async () => {
+      await start();
+      const [far] = [...target.client.keyrings.keys()].filter(thread => target.client.latest(thread, r => r.kind === "thread"));
+      await target.send(far!, "the harbour is Trieste");
+      await target.waitFor(far!, r => r.kind === "assistant_message", "far answer");
+      // The user's device shares that thread's key with this machine. Without it the thread stays invisible.
+      const key = target.client.keyrings.get(far!)!.get("k1")!;
+      source.client.ws!.send(JSON.stringify(buildGrant({ ...key, account: source.account },
+        { id: source.device.device, box: source.device.box.publicKey }, source.client.keys, source.client.list)));
+      expect(await source.client.call({ op: "thread_recall_grant", thread: parent, runtimeEpoch: 0, scope: "account", expiresAt: Date.now() + 60_000 }))
+        .toMatchObject({ outcome: "accepted" });
+      await source.send(parent, run({ call: "bosun_search", args: { query: "trieste", scope: "account" } }, { say: "looked" }));
+      await until(() => source.tools("bosun_search").length === 1, 20_000, "recall");
+      const items = answers(source, "bosun_search")[0].items.filter((item: any) => item.thread !== parent);
+      expect(items).toMatchObject([
+        { thread: far, role: "user", text: "the harbour is Trieste" }, { thread: far, role: "assistant", text: "ok: the harbour is Trieste" }]);
     }, 90_000);
   });
 });
