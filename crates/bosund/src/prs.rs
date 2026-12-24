@@ -750,6 +750,42 @@ pub(crate) fn parse_github_remote(remote: &str) -> Option<String> {
     }
 }
 
+/// The pull request of a branch: the open one, or else the newest closed one. Not one from a fork's branch of the
+/// same name.
+pub(crate) async fn snapshot_of_branch(repo: &str, branch: &str, cwd: &Path) -> Result<Option<Value>, &'static str> {
+    let owner = repo.split('/').next().unwrap_or_default();
+    let (path, head) = (format!("repos/{repo}/pulls"), format!("head={owner}:{branch}"));
+    let mut number = None;
+    for state in ["state=open", "state=closed"] {
+        let args = [
+            "api", "--hostname", GITHUB_HOST, "--include", "--method", "GET", "--raw-field", &head, "--raw-field", state,
+            "--raw-field", "per_page=100", "--", &path,
+        ];
+        let out = run_cmd("gh", &args, cwd, SUBPROCESS_TIMEOUT).await;
+        let (status, raw) = split_gh_http(&out.stdout);
+        if out.status_code != Some(0) || matches!(status, Some(400..)) {
+            let code = map_gh_merge_error(status, out.status_code, &out.stderr, out.timed_out, out.not_installed);
+            return Err(if matches!(code, "auth" | "unauthorized") { "auth_required" } else { code });
+        }
+        let pulls: Vec<Value> = serde_json::from_str(raw).map_err(|_| "invalid_response")?;
+        let own = |pr: &&Value| {
+            let from = pr["head"]["repo"]["full_name"].as_str();
+            from.is_some_and(|from| from.eq_ignore_ascii_case(repo)) && pr["head"]["ref"] == branch
+        };
+        let own: Vec<&Value> = pulls.iter().filter(own).collect();
+        if state == "state=open" && own.len() > 1 {
+            return Err("refused");
+        }
+        number = own.first().and_then(|pr| pr["number"].as_u64());
+        if number.is_some() {
+            break;
+        }
+    }
+    let Some(number) = number else { return Ok(None) };
+    let pr = fetch_pr_snapshot_on_demand(&json!({ "repo": repo, "number": number }), cwd).await?;
+    if pr["headBranch"] != branch { Err("invalid_response") } else { Ok(Some(pr)) }
+}
+
 async fn fetch_pr_snapshot_on_demand(
     body: &Value,
     cwd: &Path,
@@ -1073,11 +1109,11 @@ pub async fn handle_pr_merge(body: &Value, cwd: &Path) -> Result<Value, &'static
     )
     .await;
     let (status, raw_body) = split_gh_http(&out.stdout);
-    if out.not_installed
-        || out.timed_out
-        || out.status_code != Some(0)
-        || matches!(status, Some(400..))
-    {
+    if out.timed_out {
+        // The merge may have happened.
+        return Err("indeterminate");
+    }
+    if out.not_installed || out.status_code != Some(0) || matches!(status, Some(400..)) {
         return Err(map_gh_merge_error(
             status,
             out.status_code,
@@ -1101,6 +1137,55 @@ pub async fn handle_pr_merge(body: &Value, cwd: &Path) -> Result<Value, &'static
     Ok(json!({ "pr": { "status": "merged", "commit": commit } }))
 }
 
+pub const PR_CHECKOUT_REFUSAL_DETAILS: [&str; 4] = ["partial_clone", "sparse_checkout", "git_filter", "unsupported_config"];
+
+/// Refuses repositories whose own configuration would run programs, fetch missing objects or hide files during the
+/// checkout. It reads only the file, before any Git command that looks at the working tree.
+fn checkout_config_refusal(root: &Path) -> Result<(), &'static str> {
+    let git = |args: &[&str]| {
+        let (code, out) = crate::files::git(root, args, SUBPROCESS_TIMEOUT).ok_or("unavailable")?;
+        String::from_utf8(out).ok().filter(|_| code == 0).ok_or("unavailable")
+    };
+    let dirs = git(&["rev-parse", "--path-format=absolute", "--absolute-git-dir", "--git-common-dir"])?;
+    let (dir, common) = dirs.trim_end().split_once('\n').ok_or("unavailable")?;
+    let (dir, common) = (Path::new(dir), Path::new(common));
+    let exists = |path: std::path::PathBuf| std::fs::symlink_metadata(path).is_ok();
+    if exists(dir.join("config.worktree")) || exists(common.join("objects/info/alternates")) || exists(common.join("info/grafts")) {
+        return Err("unsupported_config");
+    }
+    let config = common.join("config");
+    let config = config.to_str().ok_or("unavailable")?;
+    let keys = git(&["config", "--file", config, "--no-includes", "--null", "--name-only", "--list"])?.to_ascii_lowercase();
+    let any = |matches: &dyn Fn(&str) -> bool| keys.split_terminator('\0').any(matches);
+    if any(&|key| key == "extensions.partialclone" || key.starts_with("remote.") && key.ends_with(".promisor")) {
+        return Err("partial_clone");
+    }
+    if any(&|key| matches!(key, "core.sparsecheckout" | "core.sparsecheckoutcone")) {
+        return Err("sparse_checkout");
+    }
+    if any(&|key| key.starts_with("filter.")) {
+        return Err("git_filter");
+    }
+    let runs = |key: &str| {
+        matches!(key, "core.worktree" | "diff.external")
+            || ["include.", "includeif.", "extensions."].iter().any(|prefix| key.starts_with(prefix))
+            || key.starts_with("diff.") && (key.ends_with(".command") || key.ends_with(".textconv"))
+            || key.starts_with("merge.") && key.ends_with(".driver")
+            || key.starts_with("submodule.") && key.ends_with(".update")
+    };
+    if any(&runs) {
+        return Err("unsupported_config");
+    }
+    let operations = [
+        "index.lock", "HEAD.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-apply",
+        "rebase-merge", "sequencer", "BISECT_START", "BISECT_LOG",
+    ];
+    if operations.iter().any(|name| exists(dir.join(name))) || !crate::files::index_is_visible(root) {
+        return Err("conflict");
+    }
+    Ok(())
+}
+
 /// On-demand `pr.checkout` handler returning exact `{ "prCheckout": { repo, number, headSha } }`
 /// accepted by `parsePrCheckoutReply`.
 pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'static str> {
@@ -1122,6 +1207,7 @@ pub async fn handle_pr_checkout(body: &Value, cwd: &Path) -> Result<Value, &'sta
     }
 
     let thread = obj.get("thread").and_then(Value::as_str).ok_or("invalid")?;
+    checkout_config_refusal(cwd)?;
     let git = |args: Vec<String>| async move {
         // A pull request's own hooks must not run by checking it out.
         let mut all = vec!["-c", "core.hooksPath=/dev/null"];
@@ -2568,6 +2654,16 @@ cargo   12345 user   26u  IPv4 0x1234567890abcd03      0t0  TCP *:4000 (LISTEN)
         assert!(handle_pr_checkout(&wanted, &work).await.is_ok(), "a repeat is a no-op");
         git(&work, &["checkout", "-q", "pr-7"]);
         assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
+        for (key, value, refusal) in [
+            ("remote.origin.promisor", "true", "partial_clone"),
+            ("core.sparseCheckout", "true", "sparse_checkout"),
+            ("filter.lfs.smudge", "touch run", "git_filter"),
+            ("diff.x.textconv", "touch run", "unsupported_config"),
+        ] {
+            git(&work, &["config", key, value]);
+            assert_eq!(handle_pr_checkout(&wanted, &work).await, Err(refusal));
+            git(&work, &["config", "--unset", key]);
+        }
         fs::write(work.join("new"), "x").unwrap();
         assert_eq!(handle_pr_checkout(&wanted, &work).await, Err("conflict"));
     }

@@ -618,6 +618,7 @@ pub async fn start_daemon(
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
         workspace_cleanup: Mutex::new(workspace_cleanup),
         worktrees: Default::default(),
+        pr_watch: Default::default(),
         cached_worktrees_bytes: Arc::new(Mutex::new((0, None))),
         worktrees_refresh_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         turn_usage: Arc::clone(&turn_usage),
@@ -1469,6 +1470,7 @@ pub(crate) struct EngineShared {
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
     pub(crate) workspace_cleanup: Mutex<WorkspaceCleanupConfig>,
     pub(crate) worktrees: crate::worktree_cleanup::Worktrees,
+    pub(crate) pr_watch: crate::pr_watch::PrWatch,
     pub(crate) cached_worktrees_bytes: Arc<Mutex<(u64, Option<u64>)>>,
     pub(crate) worktrees_refresh_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) turn_usage: Arc<TurnUsageLedger>,
@@ -4109,6 +4111,7 @@ impl Drop for ActiveRunGuard {
             let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
             runtime.spawn(async move {
                 crate::thread_move::publish_workspace_work(&shared, &thread).await;
+                shared.wake_pr_watch();
                 crate::worktree_cleanup::observe(&shared, &thread).await;
             });
         }
@@ -8148,6 +8151,7 @@ async fn run_in_process_engine(
     crate::s3_deletes::spawn(&shared);
     crate::blob_renewal::spawn(&shared);
     crate::worktree_cleanup::spawn(&shared);
+    crate::pr_watch::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

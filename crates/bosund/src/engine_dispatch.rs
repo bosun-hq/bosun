@@ -2832,7 +2832,11 @@ async fn handle_pr_or_github_command(
         "pr.read" | "pr.detail" => prs::handle_pr_read(body, &cwd).await,
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
         "pr.diff" => prs::handle_pr_diff(body, &cwd).await,
-        "pr.merge" => prs::handle_pr_merge(body, &cwd).await,
+        "pr.mergeTarget" | "pr.merge" => match thread_opt.as_deref() {
+            None => Err("invalid"),
+            Some(thread) if op == "pr.merge" => shared.merge_pr(thread, body).await,
+            Some(thread) => shared.pr_merge_target(thread).await.map(|target| json!({ "pr": target })),
+        },
         "pr.checkout" => match shared.checkout_refusal(thread_opt.as_deref(), &cwd) {
             Some(code) => Err(code),
             None => prs::handle_pr_checkout(body, &cwd).await,
@@ -2853,6 +2857,21 @@ async fn handle_pr_or_github_command(
                 }
             }
             session.send_accepted(shared, sender, cmd_id, "applied", extra);
+        }
+        Err("indeterminate") => {
+            let mut map = Map::new();
+            map.insert("outcome".into(), json!("indeterminate"));
+            map.insert("reason".into(), json!("delivery_unknown"));
+            session.send_command_result(shared, sender, cmd_id, map);
+        }
+        Err(detail) if op == "pr.checkout" && prs::PR_CHECKOUT_REFUSAL_DETAILS.contains(&detail) => {
+            let mut map = Map::new();
+            map.insert("outcome".into(), json!("rejected"));
+            map.insert("reason".into(), json!("unavailable"));
+            if body["refusalDetails"] == true {
+                map.insert("detail".into(), json!(detail));
+            }
+            session.send_command_result(shared, sender, cmd_id, map);
         }
         Err(reason) => {
             if prs::is_github_preview_op(op) && reason == "rate_limited" {

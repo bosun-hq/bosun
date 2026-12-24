@@ -2,7 +2,7 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signActivityKey, type PushDelivery } from "@bosun/identity";
 import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
@@ -218,6 +218,48 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     while ((await publish()).includes(refusal)) await Bun.sleep(50);
     await daemon.send(client, thread, "hello");
     await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
+  test("the pull request of a branch stays current in its thread and is merged as confirmed", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    const git = (...args: string[]) => expect(Bun.spawnSync(["git", ...args], { cwd: daemon.project }).exitCode).toBe(0);
+    git("remote", "add", "origin", "https://github.com/acme/app.git");
+    const pr = join(daemon.dir, "pr.json");
+    const head = "a".repeat(40);
+    const show = (change: object) => writeFileSync(pr, JSON.stringify({ number: 7, title: "Change", url: "https://github.com/acme/app/pull/7",
+      state: "OPEN", isDraft: false, headRefName: "main", headRefOid: head, baseRefName: "trunk", closedAt: null, mergeStateStatus: "CLEAN",
+      reviewDecision: null, latestReviews: [], statusCheckRollup: [], ...change }));
+    show({});
+    writeFileSync(join(daemon.dir, "bin/gh"), `#!/bin/sh
+case "$*" in
+  "pr view 7"*) cat ${pr} ;;
+  *merge_method=squash*) echo "$*" >> ${pr}.merges; printf 'HTTP/2 200 OK\n\n{"merged":true,"sha":"${"b".repeat(40)}"}' ;;
+  *state=open*) printf 'HTTP/2 200 OK\n\n[{"number":7,"head":{"ref":"main","repo":{"full_name":"Acme/app"}}}]' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "hello");
+    const notice = (state: string) => (body: RecordBody) => body.data.code === "pr_snapshot" && (body.data.snapshot as { state?: string })?.state === state;
+    expect((await client.waitFor(thread, notice("OPEN"), "pull request", 15_000)).item).toBe("itm_pr_snapshot");
+
+    const target = async () => {
+      const { id } = await client.call({ op: "pr.mergeTarget", thread }, { resultTimeoutMs: 15_000 });
+      return client.replies.get(id)![0]!.body.pr as Record<string, unknown>;
+    };
+    const confirmed = await target();
+    expect(confirmed).toMatchObject({ op: "pr.merge", thread, repo: "acme/app", number: 7, method: "squash", expectedHeadSha: head });
+    expect(await client.call({ ...confirmed, challenge: "guess" }, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected", reason: "stale" });
+    // The branch moved after the user looked.
+    show({ headRefOid: "c".repeat(40) });
+    expect(await client.call(confirmed, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "rejected", reason: "stale" });
+    expect(existsSync(`${pr}.merges`)).toBe(false);
+    show({});
+    expect(await client.call(await target(), { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted" });
+    expect(readFileSync(`${pr}.merges`, "utf8").trim().split("\n")).toHaveLength(1);
     expect(client.alerts).toEqual([]);
   }, 60_000);
 

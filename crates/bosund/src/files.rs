@@ -653,6 +653,12 @@ pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Option<(i32, 
     (!out.timed_out && !out.truncated).then_some((out.exit_code?, out.stdout))
 }
 
+/// Git's status omits changes that an assume-unchanged or skip-worktree flag masks.
+pub(crate) fn index_is_visible(dir: &Path) -> bool {
+    let Some((0, out)) = git(dir, &["ls-files", "-v", "-z"], GIT_READ_TIMEOUT) else { return false };
+    !out.split(|byte| *byte == 0).any(|entry| entry.first().is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase()))
+}
+
 fn run_git_text(dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let out = run_git_raw(dir, args, timeout, GIT_PORCELAIN_CAP_BYTES)?;
     if out.timed_out || out.exit_code != Some(0) || out.truncated {

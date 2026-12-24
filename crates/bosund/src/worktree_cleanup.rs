@@ -509,7 +509,7 @@ impl EngineShared {
         }
         let bytes = bytes.ok_or("unavailable")?;
         let status = status(&target.path)?;
-        let visible = index_is_visible(&target.path);
+        let visible = files::index_is_visible(&target.path);
         let eligible = visible && row.integration.is_some() && status.modified + status.untracked == 0;
         if target.task && !eligible {
             let changed = status.modified + status.untracked > 0;
@@ -918,12 +918,6 @@ fn fingerprint(root: &Path, path: &Path, hash: &mut Sha256) -> Result<(), Refusa
     Ok(())
 }
 
-/// Git's status omits changes that an assume-unchanged or skip-worktree flag masks.
-fn index_is_visible(dir: &Path) -> bool {
-    let Some((0, out)) = files::git(dir, &["ls-files", "-v", "-z"], GIT_TIMEOUT) else { return false };
-    !out.split(|byte| *byte == 0).any(|entry| entry.first().is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase()))
-}
-
 /// Why a subtask's worktree needs its user (§8.4.1).
 fn task_blockers(dir: &Path, checkout: &Path, detached: bool, head: &str, own: &str) -> BTreeSet<&'static str> {
     let mut blockers = BTreeSet::new();
@@ -933,7 +927,7 @@ fn task_blockers(dir: &Path, checkout: &Path, detached: bool, head: &str, own: &
         Some((0, _)) => drop(blockers.insert("changes")),
         _ => drop(blockers.insert("unverified")),
     }
-    if !index_is_visible(dir) {
+    if !files::index_is_visible(dir) {
         blockers.insert("unverified");
     }
     match exit(dir, &["show-ref", "--verify", "--quiet", "--", "refs/stash"]) {
