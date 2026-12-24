@@ -137,7 +137,7 @@ export class Machine {
 }
 
 export async function twoMachines(config: { source?: Record<string, unknown>; target?: Record<string, unknown> } = {}) {
-  const fx = await fixture({ signedRelay: true, activatedAccountKey: true });
+  const fx = await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true });
   const port = () => fx.relay.port!;
   const peerClient = new TestClient(fx.client.keys, port, fx.peer, fx.client.list, true);
   const source = new Machine("source", fx.machine, fx.account, port, join(fx.dir, "source"), fx.client, config.source ?? {});

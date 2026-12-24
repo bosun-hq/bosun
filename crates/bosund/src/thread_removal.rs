@@ -11,7 +11,7 @@ use crate::task_store;
 /// subtasks is still open.
 pub(crate) fn family(shared: &EngineShared, orch: &Orchestrator, root: &str) -> Result<Vec<String>, &'static str> {
     let tasks = orch.list_tasks();
-    let mut family = vec![root.to_owned()];
+    let mut family = shared.threads_to_delete(root)?;
     let mut next = 0;
     while next < family.len() {
         let thread = family[next].clone();
@@ -46,7 +46,6 @@ pub(crate) fn family(shared: &EngineShared, orch: &Orchestrator, root: &str) -> 
 
 /// Removes the stored tasks of a deleted thread, with the copies of their texts and keys.
 pub(crate) fn forget_tasks(shared: &EngineShared, orch: &Orchestrator, thread: &str) {
-    crate::task_refs::forget(shared, thread);
     for task in orch.forget_thread(thread) {
         for (kind, id) in [
             (task_store::DELEGATION, &task.task_id),

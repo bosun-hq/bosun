@@ -7,7 +7,6 @@ use tracing::error;
 
 use crate::engine::EngineShared;
 use crate::files::StoredRefEntry;
-use crate::task_store::REFERENCE;
 
 const MAX_REFS: usize = 32;
 
@@ -58,7 +57,7 @@ pub(crate) fn from_wire(refs: &Value, parent_thread: &str, source: &str) -> Resu
 pub(crate) fn share(shared: &EngineShared, child: &str, entries: impl IntoIterator<Item = (String, StoredRefEntry)>) {
     for (id, mut entry) in entries {
         entry.root = None;
-        if let Err(err) = shared.task_store.put(REFERENCE, &format!("{child}/{id}"), &entry) {
+        if let Err(err) = shared.events.put_reference(&format!("{child}/{id}"), &entry) {
             error!(thread = %child, id, error = %err, "failed to share a reference with a subtask");
         }
     }
@@ -85,15 +84,4 @@ pub(crate) fn hint(payload: &Value) -> Option<String> {
     let ids: Vec<&str> = payload["refs"].as_array()?.iter().filter_map(|entry| entry["ref"].as_str()).collect();
     let is_subtask = payload["taskId"].is_string() && !ids.is_empty();
     is_subtask.then(|| format!("Use the Bosun read_ref tool to open these shared references: {}", json!(ids)))
-}
-
-/// Forgets the passages captured in, or shared with, a deleted thread.
-pub(crate) fn forget(shared: &EngineShared, thread: &str) {
-    let stored = shared.task_store.load::<StoredRefEntry>(REFERENCE).unwrap_or_default();
-    let is_shared = format!("{thread}/");
-    for (id, _) in stored.iter().filter(|(id, entry)| entry.thread == thread || id.starts_with(&is_shared)) {
-        if let Err(err) = shared.task_store.remove(REFERENCE, id) {
-            error!(id, error = %err, "failed to forget a deleted thread's reference");
-        }
-    }
 }

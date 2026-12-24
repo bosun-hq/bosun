@@ -61,6 +61,11 @@ pub trait TurnDispatcher: Send + Sync + 'static {
         let _ = (thread_id, item);
         Box::pin(async { false })
     }
+
+    /// Whether the messages of a thread wait, although nothing runs.
+    fn is_held(&self, _thread_id: &str) -> bool {
+        false
+    }
 }
 
 struct ThreadPump {
@@ -289,6 +294,22 @@ impl QueueEngine {
         Arc::clone(&self.pump(thread_id).mutation).lock_owned().await
     }
 
+    /// Runs a turn on a held thread, past its queue. None if the thread is busy.
+    pub(crate) fn dispatch_held(self: &Arc<Self>, item: QueueItem) -> Option<BoxFuture<'static, ()>> {
+        let pump = self.pump(&item.thread_id);
+        if self.is_shutting_down()
+            || pump.active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err()
+        {
+            return None;
+        }
+        let engine = Arc::clone(self);
+        Some(Box::pin(async move {
+            engine.dispatcher.dispatch_turn(&item.thread_id, &item).await;
+            pump.active.store(false, Ordering::Release);
+            engine.wake_pump(&item.thread_id);
+        }))
+    }
+
     /// Ensures the per-thread FIFO drain task is running and wakes it.
     pub fn wake_pump(self: &Arc<Self>, thread_id: &str) {
         if self.shutdown.load(Ordering::SeqCst) {
@@ -316,6 +337,15 @@ impl QueueEngine {
         loop {
             if self.shutdown.load(Ordering::SeqCst) {
                 break;
+            }
+            if self.dispatcher.is_held(&thread_id) {
+                pump.active.store(false, Ordering::Release);
+                if !self.dispatcher.is_held(&thread_id)
+                    && pump.active.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                {
+                    continue;
+                }
+                return;
             }
             let claim = {
                 let _guard = pump.mutation.lock().await;

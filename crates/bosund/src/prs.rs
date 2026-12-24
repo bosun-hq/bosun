@@ -145,7 +145,7 @@ pub struct RuntimeBillingPrefs {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeUpdateChecksPrefs {
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub enabled: bool,
     #[serde(default)]
     pub revision: u64,
@@ -155,8 +155,9 @@ pub struct RuntimeUpdateChecksPrefs {
 
 impl Default for RuntimeUpdateChecksPrefs {
     fn default() -> Self {
+        // Asking public registries is the person's choice.
         Self {
-            enabled: true,
+            enabled: false,
             revision: 0,
             local_off: false,
         }
@@ -191,10 +192,6 @@ const fn default_prefs_version() -> u32 {
     1
 }
 
-const fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Default)]
 struct MachinePreferencesInner {
     prefs: MachinePreferencesFile,
@@ -213,8 +210,15 @@ impl MachinePreferencesStore {
     pub fn open(bosun_home: &Path) -> io::Result<Self> {
         let path = bosun_home.join(MACHINE_PREFS_FILE);
         let prefs = match fs::read(&path) {
-            Ok(raw) => serde_json::from_slice::<MachinePreferencesFile>(&raw)
-                .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?,
+            Ok(raw) => {
+                let mut prefs = serde_json::from_slice::<MachinePreferencesFile>(&raw)
+                    .map_err(|err| io::Error::new(ErrorKind::InvalidData, err))?;
+                // Files of earlier versions hold an "on" that nobody chose.
+                if prefs.runtime_update_checks.revision == 0 {
+                    prefs.runtime_update_checks.enabled = false;
+                }
+                prefs
+            }
             Err(err) if err.kind() == ErrorKind::NotFound => MachinePreferencesFile::default(),
             Err(err) => return Err(err),
         };
@@ -361,6 +365,13 @@ impl MachinePreferencesStore {
         Ok(json!({ "outcome": "accepted", "disposition": "applied" }))
     }
 
+    /// Whether the registries may be asked now, and the revision that says so.
+    pub(crate) fn update_checks_effective(&self) -> Option<u64> {
+        let guard = self.inner.lock().ok()?;
+        let checks = &guard.prefs.runtime_update_checks;
+        (checks.enabled && !checks.local_off).then_some(checks.revision)
+    }
+
     /// Applies `runtime_update_checks_set` matching `parseRuntimeUpdateChecksSet` and `MACHINE_PREFERENCE_REASONS`.
     pub fn handle_runtime_update_checks_set(
         &self,
@@ -385,6 +396,9 @@ impl MachinePreferencesStore {
         let mut guard = self.inner.lock().map_err(|_| "unavailable")?;
         if guard.prefs.runtime_update_checks.revision != if_revision {
             return Err("stale_revision");
+        }
+        if guard.prefs.runtime_update_checks.enabled == enabled {
+            return Ok(json!({ "outcome": "accepted", "disposition": "applied" }));
         }
         let next_revision = guard
             .prefs
@@ -432,7 +446,7 @@ fn non_empty_env(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn persist_private_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
+pub(crate) fn persist_private_json<T: Serialize>(path: &Path, data: &T) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             fs::create_dir_all(parent)?;
@@ -2121,7 +2135,7 @@ mod tests {
         let uc = store.runtime_update_checks_snapshot_json();
         assert_eq!(
             uc,
-            json!({ "v": 1, "enabled": true, "revision": 0, "localOff": false })
+            json!({ "v": 1, "enabled": false, "revision": 0, "localOff": false })
         );
         assert!(!store.direct_enabled());
 
@@ -2275,7 +2289,7 @@ mod tests {
             .handle_runtime_update_checks_set(
                 &json!({
                     "op": RUNTIME_UPDATE_CHECKS_SET,
-                    "enabled": false,
+                    "enabled": true,
                     "ifRevision": 0,
                     "expiresAt": now + 30_000
                 }),
@@ -2297,7 +2311,7 @@ mod tests {
         );
         assert_eq!(
             store.runtime_update_checks_snapshot_json(),
-            json!({ "v": 1, "enabled": false, "revision": 1, "localOff": false })
+            json!({ "v": 1, "enabled": true, "revision": 1, "localOff": false })
         );
         assert_eq!(
             store.handle_machine_direct_set(&json!({

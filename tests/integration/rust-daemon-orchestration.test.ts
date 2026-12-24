@@ -130,7 +130,7 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(stopped.outcome).toBe("accepted");
       await settled(parent, after, "blocked_failed");
       expect(source.prompts().some(p => p.startsWith("after broken"))).toBe(false);
-      await until(() => results(source).length >= 3, 10_000, "results");
+      await until(() => results(source).some(r => r.includes(broken)), 10_000, "results");
       expect(results(source).filter(r => r.includes(broken))).toEqual([`[result of ${broken}] (failed)\ncancelled`]);
     }, 60_000);
 
@@ -438,7 +438,8 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       ));
       await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "sent", "answer", 30_000);
       expect(answers(source, "send_to_task").map(r => r.outcome)).toEqual(["queued", "applied"]);
-      expect(target.events().filter(e => e.event === "steer").map(e => e.text)).toEqual(["now"]);
+      const steers = target.events().filter(e => e.event === "steer");
+      expect(steers.map(e => [e.text, e.from])).toEqual([["now", `parent agent in ${parent}`]]);
       expect(target.prompts()).toEqual([run({ steer: true }, { say: "steered with ${steer}" }), run({ hold: "never" })]);
       const { task } = answers(source, "spawn_task")[0];
       await settled(parent, task, "cancelled");

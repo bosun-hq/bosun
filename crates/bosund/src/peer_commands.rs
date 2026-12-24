@@ -2,7 +2,7 @@
 //!
 //! The relay keeps a command for a machine that is offline, but not for a sender that cannot reach
 //! the relay. So every command is written down first and sent again, with the same id and bytes, on
-//! each new connection until its target answers. A repeated command gets the answer it already had.
+//! each new connection until its target answers. The target's command ledger answers a repeated one.
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -22,12 +22,6 @@ struct Outgoing {
     to: String,
     route: DirectRouteTarget,
     envelope: String,
-    at: i64,
-}
-
-#[derive(Serialize, Deserialize)]
-struct Answered {
-    body: Value,
     at: i64,
 }
 
@@ -85,34 +79,4 @@ pub(crate) fn expect_answer(shared: &EngineShared, id: &str) -> oneshot::Receive
     waiting.retain(|_, waiter| !waiter.is_closed());
     waiting.insert(id.to_owned(), tx);
     rx
-}
-
-fn answer_key(from: &str, id: &str) -> String {
-    format!("{from}:{id}")
-}
-
-pub(crate) fn answer(shared: &EngineShared, from: &str, id: &str) -> Option<Value> {
-    shared
-        .task_store
-        .get::<Answered>(task_store::ANSWERED, &answer_key(from, id))
-        .ok()
-        .flatten()
-        .map(|answered| answered.body)
-}
-
-pub(crate) fn remember_answer(shared: &EngineShared, from: &str, id: &str, body: &Value) {
-    let answered = Answered { body: body.clone(), at: Utc::now().timestamp_millis() };
-    if let Err(err) = shared.task_store.put(task_store::ANSWERED, &answer_key(from, id), &answered) {
-        error!(id, error = %err, "failed to save the answer to another machine");
-    }
-}
-
-/// Drops answers to commands that can no longer arrive again.
-pub(crate) fn forget_old_answers(shared: &EngineShared) {
-    let oldest = Utc::now().timestamp_millis() - 2 * KEEP_MS;
-    for (key, answered) in shared.task_store.load::<Answered>(task_store::ANSWERED).unwrap_or_default() {
-        if answered.at < oldest {
-            let _ = shared.task_store.remove(task_store::ANSWERED, &key);
-        }
-    }
 }

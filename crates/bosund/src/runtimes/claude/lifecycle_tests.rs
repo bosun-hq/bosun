@@ -1,0 +1,256 @@
+use super::*;
+use crate::approvals::{InteractionBroker, PermissionPolicyStore};
+use crate::runtimes::SessionLoss;
+use std::os::unix::fs::PermissionsExt;
+
+/// Replies of the scripted CLI. `$1` is always the JSON of one message.
+const HELPERS: &str = r#"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+begin() { IFS= read -r _initialize; IFS= read -r prompt; say '{"type":"system","subtype":"init","session_id":"s1","model":"m"}'; }
+text() { say "{\"type\":\"assistant\",\"session_id\":\"s1\",\"message\":{\"id\":\"m1\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"$1\"}],\"usage\":{\"input_tokens\":7}}}"; }
+result() { say "{\"type\":\"result\",\"subtype\":\"success\",\"uuid\":\"$1\",\"session_id\":\"s1\",\"is_error\":false,\"result\":\"$2\",\"num_turns\":1,\"total_cost_usd\":0.5,\"usage\":{\"input_tokens\":10,\"output_tokens\":2,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":4}}"; }
+ask() { say "{\"type\":\"control_request\",\"request_id\":\"$1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$2\",\"tool_use_id\":\"tu_$1\",\"input\":$3}}"; }
+"#;
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    adapter: Arc<ClaudeAdapter>,
+    broker: Arc<InteractionBroker>,
+}
+
+impl Fixture {
+    async fn new(script: &str, session: Option<&str>) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("claude");
+        std::fs::write(&stub, format!("{HELPERS}{script}")).unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let permissions =
+            Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
+        let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
+        let adapter = Arc::new(ClaudeAdapter::new());
+        adapter.set_interaction_ctx(RuntimeInteractionCtx {
+            broker: Arc::clone(&broker),
+            permissions,
+            project_id: None,
+            project_root: Some(dir.path().to_path_buf()),
+            mode: PermissionMode::ApprovalRequired,
+        });
+        adapter
+            .start_or_resume(RuntimeSessionConfig {
+                thread_id: "thr".into(),
+                cwd: dir.path().to_path_buf(),
+                mode: PermissionMode::ApprovalRequired,
+                model: None,
+                binary_override: Some(stub),
+                native_session_id: session.map(str::to_owned),
+            })
+            .await
+            .unwrap();
+        Self { dir, adapter, broker }
+    }
+
+    fn start(&self) -> (tokio::task::JoinHandle<Result<TurnResult, AdapterError>>, mpsc::UnboundedReceiver<TurnEvent>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let adapter = Arc::clone(&self.adapter);
+        let request = TurnRequest { prompt: "go".into(), model: None };
+        (tokio::spawn(async move { adapter.send_turn(request, Some(tx)).await }), rx)
+    }
+
+    async fn run(&self) -> (Result<TurnResult, AdapterError>, Vec<TurnEvent>) {
+        let (turn, mut rx) = self.start();
+        let result = tokio::time::timeout(Duration::from_secs(8), turn).await.expect("the turn hangs").unwrap();
+        let mut events = Vec::new();
+        while let Some(event) = rx.recv().await {
+            events.push(event);
+        }
+        (result, events)
+    }
+
+    fn log(&self) -> String {
+        std::fs::read_to_string(self.dir.path().join("log")).unwrap_or_default()
+    }
+}
+
+fn failure(result: Result<TurnResult, AdapterError>) -> RunFailure {
+    match result {
+        Err(AdapterError::Failed(_, failure)) => failure,
+        other => panic!("{other:?}"),
+    }
+}
+
+async fn next_approval(rx: &mut mpsc::UnboundedReceiver<TurnEvent>) -> (String, String) {
+    loop {
+        if let TurnEvent::ApprovalRequested { request_id, bind, .. } = rx.recv().await.unwrap() {
+            return (request_id, bind);
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_reason_for_a_decline_reaches_claude() {
+    let f = Fixture::new(r#"begin
+ask r1 WebFetch '{"url":"https://example.com"}'
+IFS= read -r answer; say "$answer" >> "$(dirname "$0")/log"
+result u1 ok
+"#, None).await;
+    let (turn, mut rx) = f.start();
+    let (request, bind) = next_approval(&mut rx).await;
+    f.broker
+        .resolve_approval(
+            "thr", &request, &bind, ApprovalChoice::Decline, ApprovalScope::Once, None,
+            Some("Use the docs instead".into()), "phone",
+        )
+        .unwrap();
+    turn.await.unwrap().unwrap();
+    let answer: Value = serde_json::from_str(&f.log()).unwrap();
+    assert_eq!(answer["response"]["response"]["behavior"], "deny");
+    assert_eq!(answer["response"]["response"]["message"], "The user declined this action and said: Use the docs instead");
+}
+
+#[tokio::test]
+async fn a_request_claude_takes_back_closes_its_card() {
+    let f = Fixture::new(r#"begin
+ask r1 WebFetch '{"url":"https://example.com"}'
+sleep 0.3
+say '{"type":"control_cancel_request","request_id":"r1"}'
+sleep 0.3
+result u1 ok
+"#, None).await;
+    let (result, events) = f.run().await;
+    result.unwrap();
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::ApprovalResolved { decision, .. } if decision == "cancel")));
+}
+
+#[tokio::test]
+async fn a_stopped_turn_is_interrupted_and_not_failed() {
+    let f = Fixture::new(r#"begin
+text partial
+IFS= read -r stop
+case "$stop" in *'"subtype":"interrupt"'*) ;; *) exit 9 ;; esac
+say '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"s1","errors":["aborted"]}'
+"#, None).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    f.adapter.interrupt().await.unwrap();
+    let result = turn.await.unwrap().unwrap();
+    assert_eq!((result.interrupted, result.text.as_str()), (true, "partial"));
+    assert_eq!(result.native_session_id.as_deref(), Some("s1"));
+}
+
+#[tokio::test]
+async fn a_turn_that_ignores_the_stop_is_ended() {
+    let f = Fixture::new("begin\ntext partial\nexec sleep 60\n", None).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    f.adapter.interrupt().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), turn).await.unwrap().unwrap().unwrap();
+    assert!(result.interrupted);
+}
+
+#[tokio::test]
+async fn shutdown_ends_a_running_turn() {
+    let f = Fixture::new("begin\ntext partial\nexec sleep 60\n", None).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    tokio::time::timeout(Duration::from_secs(5), f.adapter.shutdown()).await.unwrap().unwrap();
+    assert_eq!(failure(turn.await.unwrap()).class, FailureClass::TransportError);
+}
+
+#[tokio::test]
+async fn a_crash_fails_the_turn_and_keeps_the_session() {
+    let f = Fixture::new("begin\ntext partial\nexit 1\n", None).await;
+    let (result, events) = f.run().await;
+    let failure = failure(result);
+    assert_eq!((failure.class, failure.retryable), (FailureClass::TransportError, true));
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::SessionStarted { native_session_id } if native_session_id == "s1")));
+    assert_eq!(f.adapter.native_session_id().await.as_deref(), Some("s1"));
+    assert!(!f.adapter.is_alive().await);
+}
+
+#[tokio::test]
+async fn a_session_the_cli_no_longer_has_is_lost() {
+    // The CLI leaves without reading its input, so writing the message can fail.
+    let f = Fixture::new(r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"old","errors":["No conversation found with session ID: old"]}'
+exit 1
+"#, Some("old")).await;
+    let (result, events) = f.run().await;
+    assert!(matches!(result, Err(AdapterError::SessionLost(RuntimeId::Claude, SessionLoss::ResumeFailed))), "{result:?}");
+    assert!(!events.iter().any(|e| matches!(e, TurnEvent::Failed { .. })));
+    assert_eq!(f.adapter.native_session_id().await, None);
+}
+
+#[tokio::test]
+async fn a_usage_limit_names_its_window_and_reset() {
+    let f = Fixture::new(r#"begin
+say '{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","resetsAt":1900000000}}'
+say '{"type":"assistant","error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"You have hit your limit"}]}}'
+say '{"type":"result","subtype":"success","is_error":true,"session_id":"s1","result":"You have hit your limit"}'
+"#, None).await;
+    let failure = failure(f.run().await.0);
+    assert_eq!(failure.class, FailureClass::UsageLimit);
+    assert_eq!(failure.reset_at, Some(Some(1_900_000_000_000)));
+}
+
+#[tokio::test]
+async fn background_work_keeps_the_turn_open_until_claude_reports_it() {
+    let f = Fixture::new(r#"begin
+say '{"type":"assistant","message":{"id":"m1","model":"m","content":[{"type":"tool_use","id":"tu_a","name":"Agent","input":{"description":"look","prompt":"x"}}]}}'
+say '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"k","task_type":"local_agent"}]}'
+say '{"type":"system","subtype":"task_started","task_id":"k","tool_use_id":"tu_a","task_type":"local_agent"}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_a","content":"Async agent launched"}]}}'
+text started
+say '{"type":"system","subtype":"task_notification","task_id":"k","status":"completed","summary":"found it"}'
+result u1 started
+sleep 0.1
+say '{"type":"system","subtype":"status","status":"requesting","session_id":"s1"}'
+sleep 0.7
+text reported
+result u2 reported
+"#, None).await;
+    let (result, events) = f.run().await;
+    assert_eq!(result.unwrap().text, "reported");
+    let texts: Vec<&str> = events.iter().filter_map(|e| match e {
+        TurnEvent::TextDelta { text } => Some(text.as_str()),
+        TurnEvent::AssistantMessageCompleted { .. } => Some("|"),
+        _ => None,
+    }).collect();
+    assert_eq!(texts, ["started", "|", "reported"]);
+    let card = events.iter().rev().find_map(|e| match e {
+        TurnEvent::Item { kind, status, data, .. } if kind == "subagent" => Some((status.as_str(), &data["result"])),
+        _ => None,
+    });
+    assert_eq!(card, Some(("completed", &json!("found it"))));
+    let usage = events.iter().find_map(|e| match e {
+        TurnEvent::Item { kind, data, .. } if kind == "usage" => Some(data),
+        _ => None,
+    }).unwrap();
+    assert_eq!(usage, &json!({ "input": 34, "cachedInput": 6, "output": 4, "turns": 2, "durationMs": 0, "model": "m", "costUsd": 0.5 }));
+}
+
+#[tokio::test]
+async fn streamed_blocks_and_their_complete_copies_are_shown_once() {
+    let f = Fixture::new(r#"begin
+delta() { say "{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"content_block_delta\",\"index\":$1,\"delta\":{\"type\":\"$2_delta\",\"$2\":\"$3\"}}}"; }
+say '{"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}'
+delta 0 thinking hmm
+say '{"type":"assistant","message":{"id":"m1","model":"m","content":[{"type":"thinking","thinking":"hmm"}]}}'
+say '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+delta 1 text Hel
+delta 1 text lo
+text Hello
+say '{"type":"assistant","message":{"id":"m1","model":"m","content":[{"type":"tool_use","id":"t1","name":"mcp__docs__find","input":{}}]}}'
+say '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"found"}]}]}}'
+text Done
+result u1 Done
+"#, None).await;
+    let (result, events) = f.run().await;
+    assert_eq!(result.unwrap().text, "Done");
+    let shown: Vec<String> = events.iter().filter_map(|e| match e {
+        TurnEvent::TextDelta { text } => Some(text.clone()),
+        TurnEvent::ReasoningCompleted { text, .. } => Some(format!("thought {}", text.as_deref()?)),
+        TurnEvent::ToolCallStarted { kind, name, .. } => Some(format!("{kind}:{name}")),
+        TurnEvent::ToolCallCompleted { output, .. } => Some(output.to_string()),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, ["thought hmm", "Hel", "lo", "docs:find", "\"found\"", "Done"]);
+}

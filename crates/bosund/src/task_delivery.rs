@@ -75,6 +75,10 @@ impl ResultDelivery {
         }
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
     /// The parent already read this result with `task_status`, so it needs no turn of its own.
     pub(crate) fn withdraw_consumed(&self) -> bool {
         let consumed = self.messages.first().filter(|message| message.consumed(&self.shared));
