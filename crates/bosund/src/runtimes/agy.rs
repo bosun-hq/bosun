@@ -19,9 +19,9 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::{debug, warn};
 
 use crate::approvals::{
@@ -43,6 +43,15 @@ use crate::runtimes::{
     TurnResult,
 };
 use crate::store::UsageStore;
+
+mod integrity;
+#[cfg(all(test, unix))]
+mod lifecycle_tests;
+mod link;
+mod outcome;
+mod quarantine;
+
+use link::{option_id, AcpProcess, AgyHooks, Halt};
 
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 pub const AGY_MINIMUM_VERSION: &str = "1.5.25";
@@ -99,6 +108,11 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
     "cache_read_tokens",
     "total_tokens",
 ];
+
+/// Whether this machine stopped `version` after a breach.
+pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::AgyBuildState> {
+    quarantine::state(data_dir, version)
+}
 
 /// Scrubbed launch environment for every `agy` subprocess, ALWAYS setting
 /// `AGY_CLI_DISABLE_AUTO_UPDATE=true`.
@@ -949,16 +963,7 @@ fn merge_acp_tool_call(existing: Option<&Value>, update: &Value) -> Value {
 
 fn find_allow_once_option_id(params: &Value) -> Option<String> {
     // Compliance: ONLY ever select `allow_once`. Never `allow_always` or `reject_always`.
-    params["options"].as_array()?.iter().find_map(|opt| {
-        (opt["kind"].as_str() == Some("allow_once"))
-            .then(|| {
-                opt["optionId"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            })
-            .flatten()
-    })
+    option_id(params, "allow_once")
 }
 
 fn acp_permission_has_meta(params: &Value) -> bool {
@@ -1177,697 +1182,6 @@ fn build_acp_policy_and_binding(
         detail,
         exact_key,
     )
-}
-
-async fn write_acp_reply(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
-    let mut s = stdin.lock().await;
-    let _ = s.write_all(format!("{payload}\n").as_bytes()).await;
-    let _ = s.flush().await;
-}
-
-#[derive(Default)]
-struct AgyHooks {
-    interaction_ctx: Option<RuntimeInteractionCtx>,
-    extras: RuntimeSessionExtras,
-    mode_override: Option<PermissionMode>,
-    attachments: Vec<PathBuf>,
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_acp_permission_request(
-    req_id: Value,
-    params: Value,
-    thread_id: String,
-    cwd: PathBuf,
-    fallback_mode: PermissionMode,
-    runtime_gen: String,
-    stdin: Arc<Mutex<ChildStdin>>,
-    active_events_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
-    hooks: Arc<StdMutex<AgyHooks>>,
-    tools: Arc<Mutex<HashMap<String, Value>>>,
-) {
-    // Compliance: never grant `ask_question` or requests carrying unshown `_meta`.
-    let tool_call = params.get("toolCall").cloned().unwrap_or(Value::Null);
-    let tool_call_id = tool_call
-        .get("toolCallId")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let merged = {
-        let mut map = tools.lock().await;
-        if let Some(ref tid) = tool_call_id {
-            let next = merge_acp_tool_call(map.get(tid), &tool_call);
-            map.insert(tid.clone(), next.clone());
-            next
-        } else {
-            tool_call
-        }
-    };
-
-    if merged.get("name").and_then(Value::as_str) == Some(AGY_QUESTION_TOOL)
-        || acp_permission_has_meta(&params)
-    {
-        write_acp_reply(&stdin, &acp_cancelled_permission_reply(&req_id)).await;
-        return;
-    }
-
-    let Some(allow_once_id) = find_allow_once_option_id(&params) else {
-        // Never fall back to `allow_always`! Fail closed with `cancelled`.
-        write_acp_reply(&stdin, &acp_cancelled_permission_reply(&req_id)).await;
-        return;
-    };
-
-    let (interaction_ctx, mode_override) = {
-        let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
-        (g.interaction_ctx.clone(), g.mode_override)
-    };
-    let effective_fallback = mode_override.unwrap_or(fallback_mode);
-
-    let Some(ctx) = interaction_ctx else {
-        let reply = build_acp_permission_reply(&req_id, &params, effective_fallback);
-        write_acp_reply(&stdin, &reply).await;
-        return;
-    };
-
-    let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
-    let (policy_action, approval_type, tool_label, action, summary, mut detail, exact_key) =
-        build_acp_policy_and_binding(&merged, &cwd, &project_root, ctx.project_id.as_deref());
-
-    let eval_ctx = PolicyEvalContext {
-        project: ctx.project_id.clone(),
-        thread: Some(thread_id.clone()),
-        runtime_gen: Some(runtime_gen.clone()),
-    };
-    let effective_mode = ctx.permissions.thread_mode(&thread_id).unwrap_or(ctx.mode);
-
-    match ctx
-        .permissions
-        .evaluate(effective_mode, &policy_action, &eval_ctx)
-    {
-        RuleEffect::Allow => {
-            write_acp_reply(
-                &stdin,
-                &acp_allow_once_permission_reply(&req_id, &allow_once_id),
-            )
-            .await;
-        }
-        RuleEffect::Deny => {
-            write_acp_reply(&stdin, &acp_cancelled_permission_reply(&req_id)).await;
-        }
-        RuleEffect::Ask => {
-            let apr_id = new_interaction_id("apr");
-            let item_id = new_interaction_id("itm");
-            // Compliance: Agy ONLY offers one-time approval (`allow_once`) or cancel/decline,
-            // never session/always persistence (`allow_always`).
-            let choices = vec![
-                ApprovalChoice::ApproveOnce,
-                ApprovalChoice::Decline,
-                ApprovalChoice::Cancel,
-            ];
-            let scopes = vec![ApprovalScope::Once];
-            let native = json!({
-                "provider": "agy",
-                "thread": thread_id,
-                "item": tool_call_id,
-                "requestId": req_id,
-            });
-            let details = PendingApprovalDetails {
-                item_id: item_id.clone(),
-                run_id: None,
-                approval_type,
-                action_kind: policy_action.kind,
-                tool: Some(tool_label.clone()),
-                action,
-                choices: choices.clone(),
-                scopes: scopes.clone(),
-                native,
-                runtime_gen: runtime_gen.clone(),
-                project: ctx.project_id.clone(),
-                workspace: Some(cwd.to_string_lossy().into_owned()),
-                runtime: Some("agy".to_owned()),
-                reason: None,
-                title: merged
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                cwd: Some(cwd.to_string_lossy().into_owned()),
-                path: None,
-                command: None,
-                changes: None,
-                plan_hash: None,
-                plan_modes: Vec::new(),
-                exact_action_key: exact_key,
-                profile: None,
-            };
-            let bind = compute_bind_digest(&details.bind_input(&apr_id))
-                .unwrap_or_else(|_| sha256_b64u(&apr_id));
-            if let Some(obj) = detail.as_object_mut() {
-                obj.insert(
-                    "choices".to_owned(),
-                    json!(choices.iter().map(|c| c.as_str()).collect::<Vec<_>>()),
-                );
-                obj.insert("scopes".to_owned(), json!(["once"]));
-            }
-
-            let rx = ctx.broker.register_approval(
-                thread_id,
-                apr_id.clone(),
-                bind.clone(),
-                details,
-            );
-            let events_tx = active_events_tx.lock().await.clone();
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::ApprovalRequested {
-                    item_id: item_id.clone(),
-                    request_id: apr_id.clone(),
-                    bind,
-                    approval_type: approval_type.as_str().to_owned(),
-                    tool: tool_label,
-                    summary,
-                    detail,
-                });
-            }
-
-            let reply = match rx.await {
-                Ok(res) if res.decision == ApprovalChoice::ApproveOnce && !res.cancelled => {
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalResolved {
-                            item_id,
-                            request_id: apr_id,
-                            decision: "approve_once".to_owned(),
-                        });
-                    }
-                    acp_allow_once_permission_reply(&req_id, &allow_once_id)
-                }
-                Ok(res) => {
-                    let decision = if res.cancelled {
-                        "cancel"
-                    } else {
-                        res.decision.as_str()
-                    };
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalResolved {
-                            item_id,
-                            request_id: apr_id,
-                            decision: decision.to_owned(),
-                        });
-                    }
-                    acp_cancelled_permission_reply(&req_id)
-                }
-                Err(_) => {
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalResolved {
-                            item_id,
-                            request_id: apr_id,
-                            decision: "cancel".to_owned(),
-                        });
-                    }
-                    acp_cancelled_permission_reply(&req_id)
-                }
-            };
-            write_acp_reply(&stdin, &reply).await;
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn handle_acp_elicitation_request(
-    req_id: Value,
-    params: Value,
-    thread_id: String,
-    runtime_gen: String,
-    stdin: Arc<Mutex<ChildStdin>>,
-    active_events_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
-    hooks: Arc<StdMutex<AgyHooks>>,
-) {
-    let Some(form) = parse_acp_elicitation_form(&params) else {
-        write_acp_reply(
-            &stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "cancel" }
-            }),
-        )
-        .await;
-        return;
-    };
-
-    if form_contains_secret_cue(&params, &form) {
-        write_acp_reply(
-            &stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "decline" }
-            }),
-        )
-        .await;
-        return;
-    }
-
-    let interaction_ctx = {
-        let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
-        g.interaction_ctx.clone()
-    };
-    let Some(ctx) = interaction_ctx else {
-        write_acp_reply(
-            &stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "decline" }
-            }),
-        )
-        .await;
-        return;
-    };
-
-    let questions = form.to_question_defs();
-    let questions_val = serde_json::to_value(&questions).unwrap_or_else(|_| json!([]));
-    let q_req_id = new_interaction_id("qst");
-    let item_id = new_interaction_id("itm");
-    let bind = compute_question_bind(&q_req_id, &questions_val, &runtime_gen)
-        .unwrap_or_else(|_| sha256_b64u(&q_req_id));
-
-    let rx = ctx.broker.register_question(
-        thread_id,
-        item_id.clone(),
-        q_req_id.clone(),
-        bind.clone(),
-        questions,
-        true,
-    );
-
-    let events_tx = active_events_tx.lock().await.clone();
-    if let Some(ref tx) = events_tx {
-        let _ = tx.send(TurnEvent::QuestionRequested {
-            item_id: item_id.clone(),
-            request_id: q_req_id.clone(),
-            bind,
-            questions: questions_val,
-        });
-    }
-
-    let reply = match rx.await {
-        Ok(res) if !res.decline && !res.cancelled => {
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::QuestionResolved {
-                    item_id,
-                    request_id: q_req_id,
-                    declined: false,
-                });
-            }
-            let content = form.build_accept_content(&res.answer);
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "accept", "content": Value::Object(content) }
-            })
-        }
-        Ok(res) if res.decline => {
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::QuestionResolved {
-                    item_id,
-                    request_id: q_req_id,
-                    declined: true,
-                });
-            }
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "decline" }
-            })
-        }
-        _ => {
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::QuestionResolved {
-                    item_id,
-                    request_id: q_req_id,
-                    declined: true,
-                });
-            }
-            json!({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": { "action": "cancel" }
-            })
-        }
-    };
-    write_acp_reply(&stdin, &reply).await;
-}
-
-struct AcpProcess {
-    child: Mutex<Child>,
-    stdin: Arc<Mutex<ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>>,
-    active_events_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
-    next_id: AtomicU64,
-    last_activity_ms: Arc<AtomicU64>,
-    alive: Arc<AtomicBool>,
-    reader_task: tokio::task::JoinHandle<()>,
-}
-
-impl AcpProcess {
-    async fn spawn(
-        binary: &Path,
-        cwd: &Path,
-        thread_id: String,
-        fallback_mode: PermissionMode,
-        hooks: Arc<StdMutex<AgyHooks>>,
-    ) -> Result<Self, AdapterError> {
-        let extra_env = {
-            let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
-            g.extras.extra_env.clone()
-        };
-        let env = agy_launch_env_with_extra(&extra_env);
-        let mut cmd = Command::new(binary);
-        // Official ACP invocation ONLY: never pass `--dangerously-skip-permissions`, `--sandbox`, etc.
-        cmd.arg("acp")
-            .current_dir(cwd)
-            .env_clear()
-            .envs(&env)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| AdapterError::Unavailable(RuntimeId::Agy, "missing stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| AdapterError::Unavailable(RuntimeId::Agy, "missing stdout".into()))?;
-
-        let stdin = Arc::new(Mutex::new(stdin));
-        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
-        let active_events_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>> =
-            Arc::new(Mutex::new(None));
-        let alive = Arc::new(AtomicBool::new(true));
-        let last_activity_ms = Arc::new(AtomicU64::new(
-            chrono::Utc::now().timestamp_millis().max(0) as u64,
-        ));
-        let tools: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
-        let started_tools: Arc<Mutex<std::collections::HashSet<String>>> =
-            Arc::new(Mutex::new(std::collections::HashSet::new()));
-        let runtime_gen = new_interaction_id("gen");
-
-        let reader_pending = Arc::clone(&pending);
-        let reader_events = Arc::clone(&active_events_tx);
-        let reader_stdin = Arc::clone(&stdin);
-        let reader_alive = Arc::clone(&alive);
-        let reader_activity = Arc::clone(&last_activity_ms);
-        let reader_hooks = Arc::clone(&hooks);
-        let reader_tools = Arc::clone(&tools);
-        let reader_started = Arc::clone(&started_tools);
-        let reader_cwd = cwd.to_path_buf();
-
-        let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
-                    debug!("ignoring non-JSON line from agy acp");
-                    continue;
-                };
-                reader_activity.store(
-                    chrono::Utc::now().timestamp_millis().max(0) as u64,
-                    Ordering::SeqCst,
-                );
-
-                // 1. JSON-RPC response to our outgoing request
-                if frame.get("method").is_none() {
-                    if let Some(id) = frame.get("id").and_then(Value::as_u64) {
-                        if let Some(tx) = reader_pending.lock().await.remove(&id) {
-                            if let Some(err) = frame.get("error") {
-                                let msg = err["message"]
-                                    .as_str()
-                                    .unwrap_or("ACP error")
-                                    .to_owned();
-                                let _ = tx.send(Err(AdapterError::Rejected(RuntimeId::Agy, msg)));
-                            } else {
-                                let _ = tx
-                                    .send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                // 2. Incoming notification or agent-to-client request
-                let method = frame["method"].as_str().unwrap_or_default();
-                let params = frame.get("params").cloned().unwrap_or(Value::Null);
-                let req_id = frame.get("id").cloned();
-
-                match method {
-                    "session/update" => {
-                        let update = params.get("update").unwrap_or(&params);
-                        let kind = update["sessionUpdate"].as_str().unwrap_or_default();
-                        if kind == "tool_call" || kind == "tool_call_update" {
-                            if let Some(call_id) = update
-                                .get("toolCallId")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                            {
-                                let merged = {
-                                    let mut map = reader_tools.lock().await;
-                                    let next = merge_acp_tool_call(map.get(&call_id), update);
-                                    map.insert(call_id.clone(), next.clone());
-                                    next
-                                };
-                                let status = merged.get("status").and_then(Value::as_str);
-                                let terminal = matches!(status, Some("completed" | "failed"));
-                                let name = merged
-                                    .get("name")
-                                    .or_else(|| merged.get("title"))
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("tool")
-                                    .to_owned();
-                                let tool_kind =
-                                    map_acp_tool_kind(merged.get("kind").and_then(Value::as_str))
-                                        .to_owned();
-                                let first_seen = reader_started.lock().await.insert(call_id.clone());
-
-                                if let Some(tx) = reader_events.lock().await.as_ref() {
-                                    if first_seen {
-                                        let input = merged
-                                            .get("rawInput")
-                                            .or_else(|| merged.get("args"))
-                                            .cloned()
-                                            .unwrap_or(Value::Null);
-                                        let _ = tx.send(TurnEvent::ToolCallStarted {
-                                            call_id: call_id.clone(),
-                                            name: name.clone(),
-                                            kind: tool_kind,
-                                            input,
-                                        });
-                                    } else if !terminal {
-                                        if let Some(progress) = update
-                                            .get("message")
-                                            .or_else(|| update.get("progress"))
-                                            .or_else(|| update.get("statusText"))
-                                            .or_else(|| update.get("title"))
-                                            .and_then(Value::as_str)
-                                            .map(str::trim)
-                                            .filter(|s| !s.is_empty())
-                                        {
-                                            let _ = tx.send(TurnEvent::ToolCallProgress {
-                                                call_id: call_id.clone(),
-                                                message: progress.to_owned(),
-                                            });
-                                        }
-                                    }
-                                    if terminal {
-                                        let diff = extract_acp_tool_diff(
-                                            merged.get("content"),
-                                            &reader_cwd,
-                                        );
-                                        let output = extract_acp_tool_output(&merged);
-                                        let _ = tx.send(TurnEvent::ToolCallCompleted {
-                                            call_id: call_id.clone(),
-                                            name,
-                                            output,
-                                            is_error: status == Some("failed"),
-                                            diff,
-                                        });
-                                        reader_tools.lock().await.remove(&call_id);
-                                        reader_started.lock().await.remove(&call_id);
-                                    }
-                                }
-                            }
-                        } else {
-                            let events = parse_acp_session_updates(&params);
-                            if !events.is_empty() {
-                                if let Some(tx) = reader_events.lock().await.as_ref() {
-                                    for ev in events {
-                                        let _ = tx.send(ev);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    "session/request_permission" => {
-                        if let Some(id) = req_id {
-                            tokio::spawn(handle_acp_permission_request(
-                                id,
-                                params,
-                                thread_id.clone(),
-                                reader_cwd.clone(),
-                                fallback_mode,
-                                runtime_gen.clone(),
-                                Arc::clone(&reader_stdin),
-                                Arc::clone(&reader_events),
-                                Arc::clone(&reader_hooks),
-                                Arc::clone(&reader_tools),
-                            ));
-                        }
-                    }
-                    "elicitation/create" => {
-                        if let Some(id) = req_id {
-                            tokio::spawn(handle_acp_elicitation_request(
-                                id,
-                                params,
-                                thread_id.clone(),
-                                runtime_gen.clone(),
-                                Arc::clone(&reader_stdin),
-                                Arc::clone(&reader_events),
-                                Arc::clone(&reader_hooks),
-                            ));
-                        }
-                    }
-                    _ => {
-                        // Refuse unsupported agent->client requests cleanly per ACP v1 table.
-                        if let Some(id) = req_id {
-                            let refusal = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "error": { "code": -32601, "message": "Method not supported by bosund" }
-                            });
-                            write_acp_reply(&reader_stdin, &refusal).await;
-                        }
-                    }
-                }
-            }
-
-            reader_alive.store(false, Ordering::SeqCst);
-            let mut map = reader_pending.lock().await;
-            for (_, tx) in map.drain() {
-                let _ = tx.send(Err(AdapterError::Protocol(
-                    RuntimeId::Agy,
-                    "agy acp stdout closed".into(),
-                )));
-            }
-        });
-
-        Ok(Self {
-            child: Mutex::new(child),
-            stdin,
-            pending,
-            active_events_tx,
-            next_id: AtomicU64::new(1),
-            last_activity_ms,
-            alive,
-            reader_task,
-        })
-    }
-
-    async fn send_request_wire(
-        &self,
-        method: &str,
-        params: Value,
-    ) -> Result<oneshot::Receiver<Result<Value, AdapterError>>, AdapterError> {
-        if !self.alive.load(Ordering::SeqCst) {
-            return Err(AdapterError::Unavailable(
-                RuntimeId::Agy,
-                "agy acp process is not alive".into(),
-            ));
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(id, tx);
-
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
-        {
-            let mut stdin = self.stdin.lock().await;
-            stdin
-                .write_all(format!("{payload}\n").as_bytes())
-                .await
-                .map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
-            stdin
-                .flush()
-                .await
-                .map_err(|e| AdapterError::Io(RuntimeId::Agy, e))?;
-        }
-        Ok(rx)
-    }
-
-    async fn request(&self, method: &str, params: Value) -> Result<Value, AdapterError> {
-        let rx = self.send_request_wire(method, params).await?;
-        tokio::time::timeout(Duration::from_secs(600), rx)
-            .await
-            .map_err(|_| AdapterError::Timeout(RuntimeId::Agy, format!("ACP {method} timed out")))?
-            .map_err(|_| {
-                AdapterError::Protocol(RuntimeId::Agy, format!("ACP {method} channel dropped"))
-            })?
-    }
-
-    /// Activity-aware wait for long-running `session/prompt` turns: resets the 10-minute idle
-    /// deadline on every incoming `session/update`, permission, or elicitation frame (up to 4h total).
-    async fn request_prompt(&self, params: Value) -> Result<Value, AdapterError> {
-        const IDLE_TIMEOUT_MS: u64 = 600_000;
-        const MAX_TURN_DURATION: Duration = Duration::from_secs(4 * 3600);
-        let mut rx = self.send_request_wire("session/prompt", params).await?;
-        let started = std::time::Instant::now();
-        self.last_activity_ms.store(
-            chrono::Utc::now().timestamp_millis().max(0) as u64,
-            Ordering::SeqCst,
-        );
-        loop {
-            match tokio::time::timeout(Duration::from_secs(30), &mut rx).await {
-                Ok(res) => {
-                    return res.map_err(|_| {
-                        AdapterError::Protocol(
-                            RuntimeId::Agy,
-                            "ACP session/prompt channel dropped".to_owned(),
-                        )
-                    })?;
-                }
-                Err(_) => {
-                    let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                    let last = self.last_activity_ms.load(Ordering::SeqCst);
-                    if started.elapsed() >= MAX_TURN_DURATION
-                        || now_ms.saturating_sub(last) >= IDLE_TIMEOUT_MS
-                    {
-                        return Err(AdapterError::Timeout(
-                            RuntimeId::Agy,
-                            "ACP session/prompt timed out due to inactivity".to_owned(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
-    async fn shutdown(&self) -> Result<(), AdapterError> {
-        self.alive.store(false, Ordering::SeqCst);
-        let mut child = self.child.lock().await;
-        let _ = child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-        self.reader_task.abort();
-        Ok(())
-    }
 }
 
 fn extract_acp_chunk_text(update: &Value) -> Option<String> {
@@ -2109,34 +1423,33 @@ fn build_acp_permission_reply(id: &Value, params: &Value, mode: PermissionMode) 
     }
 }
 
+/// Time a stopped turn gets to end by itself before its process is ended.
+const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 10_000 });
+/// Time the CLI gets to show that it received a prompt.
+const RECEIPT_LIMIT: Duration = Duration::from_millis(if cfg!(test) { 1_500 } else { 60_000 });
+
+#[derive(Default)]
 struct AgyAdapterState {
     process: Option<Arc<AcpProcess>>,
     session_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
-    applied_model: Option<String>,
-    applied_effort: Option<ModelEffort>,
 }
 
 /// Official `agy acp` JSON-RPC 2.0 adapter implementing `RuntimeAdapter` with idle release + resume,
 /// interactive one-time approvals (`allow_once` / `cancelled`), `elicitation/create` form questions,
 /// tool call/diff events, and `model` / `thought_level` config options.
+#[derive(Default)]
 pub struct AgyAcpAdapter {
     state: Mutex<AgyAdapterState>,
     hooks: Arc<StdMutex<AgyHooks>>,
+    interrupted: AtomicBool,
+    closing: AtomicBool,
+    signal: Arc<Notify>,
 }
 
 impl AgyAcpAdapter {
     pub fn new() -> Self {
-        Self {
-            state: Mutex::new(AgyAdapterState {
-                process: None,
-                session_id: None,
-                config: None,
-                applied_model: None,
-                applied_effort: None,
-            }),
-            hooks: Arc::new(StdMutex::new(AgyHooks::default())),
-        }
+        Self::default()
     }
 
     fn resolve_binary(cfg: &RuntimeSessionConfig) -> Result<PathBuf, AdapterError> {
@@ -2153,15 +1466,58 @@ impl AgyAcpAdapter {
         (g.extras.clone(), g.mode_override)
     }
 
+    /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
+    /// for the person.
+    async fn wait_for_result(
+        &self,
+        proc: &AcpProcess,
+        mut answer: oneshot::Receiver<link::Reply>,
+        frames: u64,
+    ) -> link::Reply {
+        let receipt = tokio::time::Instant::now() + RECEIPT_LIMIT;
+        let mut received = false;
+        let mut limit: Option<tokio::time::Instant> = None;
+        loop {
+            let expired = async {
+                match limit {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending().await,
+                }
+            };
+            tokio::select! {
+                answer = &mut answer => return answer.unwrap_or_else(|_| Err(outcome::gone())),
+                () = self.signal.notified() => {
+                    if self.closing.load(Ordering::SeqCst) {
+                        return Err(outcome::gone());
+                    }
+                    if limit.is_none()
+                        && (self.interrupted.load(Ordering::SeqCst) || proc.link.halted().is_some())
+                    {
+                        limit = Some(tokio::time::Instant::now() + FORCE_STOP);
+                    }
+                }
+                () = expired => {
+                    proc.shutdown().await;
+                    return Err(outcome::gone());
+                }
+                () = tokio::time::sleep_until(receipt), if !received => {
+                    received = true;
+                    if proc.link.frames() == frames {
+                        proc.shutdown().await;
+                        return Err(outcome::failed(
+                            crate::thread_ops::FailureClass::TransportError,
+                            false,
+                            "Antigravity did not confirm it received the message",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     fn take_attachments(&self) -> Vec<PathBuf> {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut g.attachments)
-    }
-}
-
-impl Default for AgyAcpAdapter {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -2175,7 +1531,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let st = self.state.lock().await;
             st.process
                 .as_ref()
-                .is_some_and(|p| p.alive.load(Ordering::SeqCst))
+                .is_some_and(|p| p.link.is_alive())
         })
     }
 
@@ -2214,112 +1570,24 @@ impl RuntimeAdapter for AgyAcpAdapter {
         Box::pin(async move {
             let binary = Self::resolve_binary(&config)?;
             let (extras, mode_override) = self.snapshot_extras_and_mode();
-            let effective_mode = mode_override.unwrap_or(config.mode);
-
-            let proc = Arc::new(
-                AcpProcess::spawn(
-                    &binary,
-                    &config.cwd,
-                    config.thread_id.clone(),
-                    effective_mode,
-                    Arc::clone(&self.hooks),
-                )
-                .await?,
-            );
-
-            // 1. ACP initialize handshake (advertise form elicitation capability)
-            let init = proc
-                .request(
-                    "initialize",
-                    json!({
-                        "protocolVersion": 1,
-                        "clientCapabilities": { "elicitation": { "form": {} } },
-                        "clientInfo": { "name": "bosund", "version": env!("CARGO_PKG_VERSION") }
-                    }),
-                )
-                .await?;
-            if let Some(ver) = init["agentInfo"]["version"].as_str() {
-                if !agy_version_is_supported(ver) {
-                    let _ = proc.shutdown().await;
-                    return Err(AdapterError::Unavailable(
-                        RuntimeId::Agy,
-                        format!("agy version {ver} is below supported minimum {AGY_MINIMUM_VERSION}"),
-                    ));
+            let proc = Arc::new(AcpProcess::spawn(
+                &binary,
+                &config.cwd,
+                config.thread_id.clone(),
+                mode_override.unwrap_or(config.mode),
+                Arc::clone(&self.hooks),
+                Arc::clone(&self.signal),
+            )?);
+            let session_id = match open_session(&proc, &config, extras.effort).await {
+                Ok(session_id) => session_id,
+                Err(error) => {
+                    proc.shutdown().await;
+                    return Err(error);
                 }
-            }
-
-            // 2. session/resume or session/new
-            let (session_id, session_res) = if let Some(ref existing) = config.native_session_id {
-                let res = proc
-                    .request(
-                        "session/resume",
-                        json!({ "sessionId": existing, "cwd": config.cwd }),
-                    )
-                    .await?;
-                let sid = res["sessionId"]
-                    .as_str()
-                    .unwrap_or(existing)
-                    .to_owned();
-                (sid, res)
-            } else {
-                let res = proc
-                    .request(
-                        "session/new",
-                        json!({ "cwd": config.cwd, "mcpServers": [] }),
-                    )
-                    .await?;
-                let sid = res["sessionId"]
-                    .as_str()
-                    .ok_or_else(|| {
-                        AdapterError::Protocol(
-                            RuntimeId::Agy,
-                            "session/new returned no sessionId".into(),
-                        )
-                    })?
-                    .to_owned();
-                (sid, res)
             };
-
-            let mut active_model = extract_acp_config_model(&session_res);
-
-            // 3. Optional model & thought_level (`effort`) selection via `session/set_config_option`
-            if let Some(ref model) = config.model {
-                match proc
-                    .request(
-                        "session/set_config_option",
-                        json!({ "sessionId": session_id, "configId": "model", "value": model }),
-                    )
-                    .await
-                {
-                    Ok(set_res) => {
-                        active_model =
-                            extract_acp_config_model(&set_res).or_else(|| Some(model.clone()));
-                    }
-                    Err(_) => {
-                        if active_model.is_none() {
-                            active_model = Some(model.clone());
-                        }
-                    }
-                }
-            }
-            if let Some(effort) = extras.effort {
-                let _ = proc
-                    .request(
-                        "session/set_config_option",
-                        json!({
-                            "sessionId": session_id,
-                            "configId": "thought_level",
-                            "value": model_effort_str(effort),
-                        }),
-                    )
-                    .await;
-            }
-
             let mut st = self.state.lock().await;
             st.process = Some(proc);
             st.session_id = Some(session_id.clone());
-            st.applied_model = active_model;
-            st.applied_effort = extras.effort;
             st.config = Some(config);
             Ok(session_id)
         })
@@ -2331,75 +1599,49 @@ impl RuntimeAdapter for AgyAcpAdapter {
         events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>> {
         Box::pin(async move {
-            // Re-spawn transparently if released during idle timeout.
-            {
-                let needs_restart = {
-                    let st = self.state.lock().await;
-                    st.process
-                        .as_ref()
-                        .is_none_or(|p| !p.alive.load(Ordering::SeqCst))
-                };
-                if needs_restart {
-                    let mut cfg = self
-                        .state
-                        .lock()
-                        .await
-                        .config
-                        .clone()
-                        .ok_or_else(|| {
-                            AdapterError::Unavailable(
-                                RuntimeId::Agy,
-                                "session not initialized".into(),
-                            )
-                        })?;
-                    cfg.native_session_id = self.state.lock().await.session_id.clone();
-                    self.start_or_resume(cfg).await?;
-                }
-            }
-
-            let (extras, _) = self.snapshot_extras_and_mode();
-            let (proc, sid, prev_model, prev_effort) = {
+            self.interrupted.store(false, Ordering::SeqCst);
+            let (mut proc, config) = {
                 let st = self.state.lock().await;
-                let proc = st.process.clone().ok_or_else(|| {
-                    AdapterError::Unavailable(RuntimeId::Agy, "agy acp not running".into())
+                let config = st.config.clone().ok_or_else(|| {
+                    AdapterError::Unavailable(RuntimeId::Agy, "session not initialized".into())
                 })?;
-                let sid = st.session_id.clone().ok_or_else(|| {
-                    AdapterError::Protocol(RuntimeId::Agy, "missing ACP sessionId".into())
-                })?;
-                (proc, sid, st.applied_model.clone(), st.applied_effort)
+                let config = RuntimeSessionConfig { native_session_id: st.session_id.clone(), ..config };
+                (st.process.clone(), config)
             };
+            // A process that left its approval mode may only come back with a new check.
+            if let Some(stopped) = proc.take_if(|p| p.link.halted().is_some_and(|h| h != Halt::Rules)) {
+                stopped.shutdown().await;
+            }
+            let model = req.model.clone().or_else(|| config.model.clone());
+            // Re-spawn transparently if released during idle timeout.
+            let proc = match proc.filter(|p| p.link.is_alive()) {
+                Some(proc) => proc,
+                None => {
+                    let sid = self.start_or_resume(RuntimeSessionConfig { model: model.clone(), ..config }).await?;
+                    debug!(session = %sid, "agy acp session reopened");
+                    self.state.lock().await.process.clone().ok_or_else(outcome::gone)?
+                }
+            };
+            let link = Arc::clone(&proc.link);
+            let sid = self.state.lock().await.session_id.clone().ok_or_else(outcome::gone)?;
+            if link.rules_apply() {
+                return Err(outcome::permission(outcome::RULES));
+            }
 
             // Apply updated model / thought_level before running the turn.
-            let mut active_model = prev_model;
-            if let Some(ref model) = req.model {
-                if active_model.as_deref() != Some(model.as_str()) {
-                    let set_res = proc
-                        .request(
-                            "session/set_config_option",
-                            json!({ "sessionId": sid, "configId": "model", "value": model }),
-                        )
-                        .await;
-                    active_model = set_res
-                        .ok()
-                        .and_then(|v| extract_acp_config_model(&v))
-                        .or_else(|| Some(model.clone()));
-                    self.state.lock().await.applied_model = active_model.clone();
+            let (extras, _) = self.snapshot_extras_and_mode();
+            let native = link.native.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            if let Some(model) = model.filter(|m| native.model.as_ref() != Some(m)) {
+                link.configure("model", &model, "model").await?;
+            }
+            if let Some(effort) = extras.effort.map(model_effort_str) {
+                if native.effort.as_deref() != Some(effort) {
+                    link.configure("thought_level", effort, "thought level").await?;
                 }
             }
-            if let Some(effort) = extras.effort {
-                if prev_effort != Some(effort) {
-                    let _ = proc
-                        .request(
-                            "session/set_config_option",
-                            json!({
-                                "sessionId": sid,
-                                "configId": "thought_level",
-                                "value": model_effort_str(effort),
-                            }),
-                        )
-                        .await;
-                    self.state.lock().await.applied_effort = Some(effort);
-                }
+            let active_model = link.native.lock().unwrap_or_else(|e| e.into_inner()).model.clone();
+            if self.interrupted.load(Ordering::SeqCst) {
+                return Ok(TurnResult { text: String::new(), native_session_id: Some(sid), interrupted: true });
             }
 
             let attachments = self.take_attachments();
@@ -2426,7 +1668,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             // Stream events LIVE to `events_tx` while accumulating text so interactive approvals
             // and form questions can be resolved mid-turn without deadlocking!
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
-            *proc.active_events_tx.lock().await = Some(tap_tx);
+            link.turn_begins(tap_tx);
 
             let forward_outer = events_tx.clone();
             let forward_model = active_model.clone();
@@ -2502,29 +1744,48 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 (accumulated, saw_usage_event)
             });
 
-            let res = proc
-                .request_prompt(json!({
-                    "sessionId": sid,
-                    "prompt": prompt_blocks
-                }))
-                .await;
+            let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
+            let frames = link.frames();
+            let res = match link.send("session/prompt", prompt).await {
+                Ok(answer) => self.wait_for_result(&proc, answer, frames).await,
+                Err(error) => Err(error),
+            };
 
-            // Drop tap sender so forwarder drains all queued updates and exits cleanly.
-            *proc.active_events_tx.lock().await = None;
+            let stopped = self.interrupted.load(Ordering::SeqCst);
+            let reason = match (&res, stopped) {
+                _ if !link.is_alive() => "runtime_restarted",
+                (_, true) => "interrupted",
+                _ => "run_ended",
+            };
+            link.turn_ends(reason, res.is_ok() && !stopped).await;
             let (accumulated, saw_usage_event) =
                 forwarder.await.unwrap_or_else(|_| (String::new(), false));
 
-            let value = res?;
-            let stop_reason = value["stopReason"].as_str().unwrap_or("end_turn");
-            let interrupted = stop_reason == "cancelled";
-            if let Some(ref tx) = events_tx {
-                if !saw_usage_event {
-                    if let Some(usage_ev) =
-                        parse_acp_prompt_usage(&value, active_model, Some(sid.clone()))
-                    {
-                        let _ = tx.send(usage_ev);
-                    }
+            if let Some(usage) = res.as_ref().ok().filter(|_| !saw_usage_event).and_then(|value| {
+                parse_acp_prompt_usage(value, active_model, Some(sid.clone()))
+            }) {
+                if let Some(ref tx) = events_tx {
+                    let _ = tx.send(usage);
                 }
+            }
+            match link.halted() {
+                Some(Halt::Drift) => return Err(outcome::permission(outcome::DRIFT)),
+                Some(Halt::Breach) => return Err(outcome::permission(outcome::UNMEDIATED)),
+                Some(Halt::Rules) | None => {}
+            }
+            let interrupted = stopped
+                || link.halted().is_some()
+                || match &res {
+                    Ok(value) => value["stopReason"] == "cancelled",
+                    Err(error) => matches!(error, AdapterError::Rpc { code: Some(-32800), .. }),
+                };
+            if !interrupted {
+                let value = res.map_err(|error| outcome::classify(error, false))?;
+                if let Some(failure) = outcome::stop_failure(value["stopReason"].as_str()) {
+                    return Err(failure);
+                }
+            }
+            if let Some(ref tx) = events_tx {
                 let _ = tx.send(TurnEvent::Completed {
                     text: accumulated.clone(),
                     native_session_id: Some(sid.clone()),
@@ -2541,28 +1802,82 @@ impl RuntimeAdapter for AgyAcpAdapter {
 
     fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            let (proc_opt, sid_opt) = {
-                let st = self.state.lock().await;
-                (st.process.clone(), st.session_id.clone())
-            };
-            if let (Some(proc), Some(sid)) = (proc_opt, sid_opt) {
-                let _ = proc
-                    .request("session/cancel", json!({ "sessionId": sid }))
-                    .await;
+            self.interrupted.store(true, Ordering::SeqCst);
+            let proc = self.state.lock().await.process.clone();
+            if let Some(proc) = proc {
+                proc.link.cancel_turn().await;
+                proc.link.close_cards("interrupted");
             }
+            self.signal.notify_one();
             Ok(())
         })
     }
 
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
+            self.closing.store(true, Ordering::SeqCst);
+            self.signal.notify_one();
             let proc = self.state.lock().await.process.take();
             if let Some(p) = proc {
-                p.shutdown().await?;
+                p.shutdown().await;
             }
+            self.closing.store(false, Ordering::SeqCst);
             Ok(())
         })
     }
+}
+
+/// Opens or resumes the session and brings it into the state a turn needs.
+async fn open_session(
+    proc: &AcpProcess,
+    config: &RuntimeSessionConfig,
+    effort: Option<ModelEffort>,
+) -> Result<String, AdapterError> {
+    let link = &proc.link;
+    let init = link
+        .request(
+            "initialize",
+            json!({
+                "protocolVersion": 1,
+                "clientCapabilities": { "elicitation": { "form": {} } },
+                "clientInfo": { "name": "bosund", "version": env!("CARGO_PKG_VERSION") }
+            }),
+        )
+        .await
+        .map_err(|e| outcome::classify(e, false))?;
+    let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
+    if let Some(failure) = quarantine::gate(link.data_dir().as_deref(), version.as_deref()) {
+        return Err(AdapterError::Failed(RuntimeId::Agy, failure));
+    }
+    *link.version.lock().unwrap_or_else(|e| e.into_inner()) = version;
+
+    let mut params = json!({ "cwd": config.cwd, "mcpServers": [] });
+    let resume = config.native_session_id.as_deref();
+    let method = if let Some(existing) = resume {
+        params["sessionId"] = json!(existing);
+        "session/resume"
+    } else {
+        "session/new"
+    };
+    let opened =
+        link.request(method, params).await.map_err(|e| outcome::classify(e, resume.is_some()))?;
+    let session = resume.or_else(|| opened["sessionId"].as_str()).filter(|s| !s.is_empty()).ok_or_else(|| {
+        AdapterError::Protocol(RuntimeId::Agy, "session/new returned no sessionId".into())
+    })?;
+    *link.session.lock().unwrap_or_else(|e| e.into_inner()) = Some(session.to_owned());
+    link.pin_mode(&opened).await?;
+    if let Some(model) = extract_acp_config_model(&opened) {
+        link.native.lock().unwrap_or_else(|e| e.into_inner()).model = Some(model);
+    }
+
+    // Resuming may reset both, so they are set again on every open.
+    if let Some(model) = &config.model {
+        link.configure("model", model, "model").await?;
+    }
+    if let Some(effort) = effort {
+        link.configure("thought_level", model_effort_str(effort), "thought level").await?;
+    }
+    Ok(session.to_owned())
 }
 
 #[cfg(test)]
@@ -3119,6 +2434,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::High),
             fast: None,
             extra_env: HashMap::from([("BOSUN_TASK_CLI".into(), "/bin/bosun".into())]),

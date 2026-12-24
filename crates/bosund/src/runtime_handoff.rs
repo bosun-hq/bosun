@@ -246,6 +246,12 @@ fn encoded(line: &str) -> String {
         .replace('&', "\\u0026")
 }
 
+/// The same excerpt for a new session of the same runtime. `None` when nothing may be carried.
+pub(crate) fn recovered(records: &[RecordBody], runtime: &str, scratch: bool) -> Option<String> {
+    let text = excerpt(records, runtime, runtime, scratch);
+    (!text.ends_with(&format!("\n[{CLOSE}"))).then_some(text)
+}
+
 /// The input is verified writer order, excluding the current turn. Account
 /// for the JSON escaping, separators and framing in the UTF-8 byte limit.
 pub(crate) fn excerpt(records: &[RecordBody], source: &str, target: &str, scratch: bool) -> String {
@@ -324,6 +330,15 @@ fn select(records: &[RecordBody], kept: impl Fn(&RecordBody) -> bool, scratch: b
     }
     selected.reverse();
     selected
+}
+
+/// Tells a subtask's runtime who wrote a message (docs/protocol.md §8.3).
+pub(crate) fn provenance_header(from: Option<&str>, parent: Option<&str>, by_agent: bool) -> Option<String> {
+    if by_agent {
+        Some(format!("[from the parent agent in {}]", from.or(parent)?))
+    } else {
+        Some(format!("[from the user via {}]", from?))
+    }
 }
 
 #[cfg(test)]
@@ -549,5 +564,12 @@ mod tests {
         records.push(item("3", "assistant_message", json!({"text":"最近回复"})));
         let out = excerpt(&records, "codex", "agy", false);
         assert_eq!(lines(&out), ["User: 最近消息", "Assistant: 最近回复"]);
+    }
+
+    #[test]
+    fn a_subtask_is_told_who_wrote_to_it() {
+        assert_eq!(provenance_header(None, Some("thr_p"), true).unwrap(), "[from the parent agent in thr_p]");
+        assert_eq!(provenance_header(Some("dev_a"), Some("thr_p"), false).unwrap(), "[from the user via dev_a]");
+        assert_eq!(provenance_header(None, Some("thr_p"), false), None);
     }
 }

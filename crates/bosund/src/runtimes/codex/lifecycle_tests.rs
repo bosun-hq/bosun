@@ -1,0 +1,225 @@
+//! Whole turns against a scripted `codex app-server`: failures, lost sessions, crashes, routing.
+
+use super::*;
+use std::os::unix::fs::PermissionsExt;
+
+/// Answers the handshake, and runs `cases` (shell `case` arms on `$line`, with `$id`) first.
+fn fake(dir: &Path, cases: &str) -> RuntimeSessionConfig {
+    let stub = dir.join("codex-stub");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> args
+reply() {{ printf '{{"id":%s,"result":%s}}\n' "$id" "$1"; }}
+refuse() {{ printf '{{"id":%s,"error":%s}}\n' "$id" "$1"; }}
+note() {{ printf '{{"method":"%s","params":%s}}\n' "$1" "$2"; }}
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> trace
+  id=$(printf '%s' "$line" | sed -n 's/^{{"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    {cases}
+    *'"method":"initialize"'*) reply '{{"serverInfo":{{"version":"0.180.0"}}}}';;
+    *'"method":"config/read"'*) reply '{{"config":{{}}}}';;
+    *'"method":"thread/start"'*) reply '{{"thread":{{"id":"native-1"}}}}';;
+    *'"method":"thread/resume"'*) reply '{{"thread":{{"id":"native-1"}}}}';;
+  esac
+done
+echo closed >> trace
+"#
+    );
+    std::fs::write(&stub, script).unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    RuntimeSessionConfig {
+        thread_id: "thr_1".to_owned(),
+        cwd: dir.to_path_buf(),
+        mode: PermissionMode::AutoEdit,
+        model: None,
+        binary_override: Some(stub),
+        native_session_id: None,
+    }
+}
+
+fn trace(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("trace"))
+        .unwrap()
+        .lines()
+        .filter_map(|line| serde_json::from_str(line).ok())
+        .collect()
+}
+
+async fn turn(adapter: &CodexAdapter) -> (Result<TurnResult, AdapterError>, Vec<TurnEvent>) {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let request = TurnRequest { prompt: "go".to_owned(), model: None };
+    let result = tokio::time::timeout(Duration::from_secs(20), adapter.send_turn(request, Some(tx)))
+        .await
+        .expect("the turn must end");
+    let mut events = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        events.push(event);
+    }
+    (result, events)
+}
+
+async fn started(config: RuntimeSessionConfig) -> CodexAdapter {
+    let adapter = CodexAdapter::new();
+    adapter.start_or_resume(config).await.unwrap();
+    adapter
+}
+
+fn failure(result: Result<TurnResult, AdapterError>) -> RunFailure {
+    match result {
+        Err(AdapterError::Failed(_, failure)) => failure,
+        other => panic!("expected a classified failure, got {other:?}"),
+    }
+}
+
+const START: &str = r#"reply '{"turn":{"id":"t1"}}'; note turn/started '{"threadId":"native-1","turn":{"id":"t1"}}'"#;
+const DONE: &str = r#"note turn/completed '{"threadId":"native-1","turn":{"id":"t1","status":"completed"}}'"#;
+
+#[tokio::test]
+async fn a_subagent_thread_or_an_older_turn_never_ends_or_enters_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START}
+          note turn/started '{{"threadId":"child","turn":{{"id":"c1"}}}}'
+          note item/agentMessage/delta '{{"threadId":"child","turnId":"c1","itemId":"m","delta":"CHILD"}}'
+          note turn/completed '{{"threadId":"child","turn":{{"id":"c1","status":"completed"}}}}'
+          note turn/completed '{{"threadId":"native-1","turn":{{"id":"t0","status":"completed"}}}}'
+          note item/agentMessage/delta '{{"threadId":"native-1","turnId":"t1","itemId":"m","delta":"mine"}}'
+          {DONE};;"#
+    ))).await;
+    let (result, _) = turn(&adapter).await;
+    assert_eq!(result.unwrap().text, "mine");
+    adapter.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_crash_during_the_turn_ends_it_and_the_next_turn_resumes_the_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START}
+          if [ -e crashed ]; then {DONE}; else touch crashed; exit 9; fi;;"#
+    ))).await;
+    let (result, events) = turn(&adapter).await;
+    let failure = failure(result);
+    assert_eq!((failure.class, failure.retryable), (FailureClass::TransportError, true));
+    assert_eq!(failure.message, "Codex app-server disconnected");
+    assert!(matches!(&events[0], TurnEvent::SessionStarted { native_session_id } if native_session_id == "native-1"));
+    assert!(matches!(events.last(), Some(TurnEvent::Failed { class, .. }) if class == "transport_error"));
+    assert!(!adapter.is_alive().await);
+
+    assert!(turn(&adapter).await.0.is_ok());
+    let resumed: Vec<_> = trace(dir.path()).into_iter().filter(|f| f["method"] == "thread/resume").collect();
+    assert_eq!(resumed.len(), 1);
+    assert_eq!(resumed[0]["params"]["threadId"], "native-1");
+    adapter.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_during_a_turn_closes_the_stream_and_ends_the_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = Arc::new(started(fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START};;"#
+    ))).await);
+    let running = Arc::clone(&adapter);
+    let task = tokio::spawn(async move { turn(&running).await.0 });
+    while !trace(dir.path()).iter().any(|f| f["method"] == "turn/start") {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    adapter.shutdown().await.unwrap();
+    assert_eq!(failure(task.await.unwrap()).class, FailureClass::TransportError);
+    let text = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    assert!(text.ends_with("closed\n"), "the app-server must see the end of its input");
+}
+
+#[tokio::test]
+async fn a_usage_limit_names_the_account_window_and_reset_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START}
+          note error '{{"threadId":"native-1","turnId":"t1","willRetry":true,"error":{{"message":"Reconnecting","codexErrorInfo":{{"responseStreamDisconnected":{{"httpStatusCode":null}}}}}}}}'
+          note turn/completed '{{"threadId":"native-1","turn":{{"id":"t1","status":"failed","error":{{"message":"limit","codexErrorInfo":"usageLimitExceeded"}}}}}}';;
+        *'"method":"account/read"'*) reply '{{"account":{{"type":"chatgpt"}},"userId":"u","workspaceRouting":{{"chatgptAccountId":"w"}}}}';;
+        *'"method":"account/rateLimits/read"'*) reply '{{"rateLimits":{{"limitId":"codex","primary":{{"usedPercent":100,"windowDurationMins":300,"resetsAt":4102444800}}}}}}';;"#
+    ))).await;
+    let (result, events) = turn(&adapter).await;
+    let failure = serde_json::to_value(failure(result)).unwrap();
+    assert_eq!(failure["class"], "usage_limit");
+    assert_eq!(failure["resetAt"], 4_102_444_800_000_i64);
+    assert_eq!(failure["window"], json!({ "kind": "five_hour", "minutes": 300, "bucket": "codex", "slot": "primary" }));
+    let account = crate::usage_history::account_id(
+        RuntimeId::Codex, &crate::usage_history::codex_account_key("u", "w"));
+    assert_eq!(failure["account"], account);
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::Retrying { class, .. } if class == "transport_error")));
+    adapter.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_missing_native_session_is_reported_as_lost_not_as_a_failed_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = fake(dir.path(),
+        r#"*'"method":"thread/resume"'*) refuse '{"code":-32600,"message":"no rollout found for thread id native-0"}';;"#);
+    config.native_session_id = Some("native-0".to_owned());
+    let adapter = CodexAdapter::new();
+    let error = adapter.start_or_resume(config).await.unwrap_err();
+    assert!(matches!(error, AdapterError::SessionLost(_, crate::runtimes::SessionLoss::ResumeFailed)), "{error:?}");
+}
+
+#[tokio::test]
+async fn an_unanswered_turn_start_is_never_reported_as_safe_to_repeat() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), r#"*'"method":"turn/start"'*) exit 3;;"#)).await;
+    let failure = failure(turn(&adapter).await.0);
+    assert!(!failure.retryable);
+    assert_eq!(failure.message, "Codex disconnected before delivery could be confirmed");
+}
+
+#[tokio::test]
+async fn turning_fast_mode_off_resets_the_service_tier_of_the_native_thread() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), &format!(
+        r#"*'"method":"turn/start"'*) {START}; {DONE};;"#
+    ))).await;
+    for fast in [Some(true), Some(false)] {
+        adapter.set_session_extras(RuntimeSessionExtras { fast, ..Default::default() });
+        turn(&adapter).await.0.unwrap();
+    }
+    let tiers: Vec<_> = trace(dir.path()).into_iter()
+        .filter(|f| f["method"] == "turn/start")
+        .map(|f| f["params"]["serviceTier"].clone())
+        .collect();
+    assert_eq!(tiers, ["priority", "default"]);
+    adapter.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn commands_get_the_login_path_but_no_inherited_credentials() {
+    let dir = tempfile::tempdir().unwrap();
+    let adapter = started(fake(dir.path(), "")).await;
+    adapter.shutdown().await.unwrap();
+    let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+    assert!(args.contains("shell_environment_policy.ignore_default_excludes=false"));
+    assert!(args.contains("shell_environment_policy.set.PATH=\"/"));
+    let mut env = HashMap::from([
+        ("OPENAI_API_KEY".to_owned(), "x".to_owned()),
+        ("CODEX_API_KEY".to_owned(), "x".to_owned()),
+        ("CODEX_ACCESS_TOKEN".to_owned(), "x".to_owned()),
+        ("HOME".to_owned(), "/h".to_owned()),
+    ]);
+    remove_codex_credentials(&mut env);
+    assert_eq!(env.into_keys().collect::<Vec<_>>(), ["HOME"]);
+    assert_eq!(codex_shell_path_args("rel::/a\"b\\c:/d\u{7f}")[1],
+        r#"shell_environment_policy.set.PATH="/a\"b\\c:/d\u007f""#);
+}
+
+#[tokio::test]
+async fn one_oversized_message_is_dropped_and_the_next_is_read() {
+    let mut input = vec![b'x'; MAX_CODEX_FRAME_BYTES + 1];
+    input.extend_from_slice(b"\n{\"ok\":1}\n\xff\ntail");
+    let mut reader = BufReader::new(&input[..]);
+    let mut line = Vec::new();
+    let mut lines = Vec::new();
+    while read_json_line(&mut reader, &mut line).await.unwrap() {
+        lines.push(line.clone());
+    }
+    assert_eq!(lines, [&b""[..], b"{\"ok\":1}", b"\xff", b"tail"]);
+}

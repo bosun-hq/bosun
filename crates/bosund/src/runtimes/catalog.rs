@@ -205,7 +205,7 @@ pub fn normalize_codex_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
     finalize_catalog(out, false)
 }
 
-fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
+pub(super) fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
     let n = val?.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
     // Codex reports `resetsAt` in Unix seconds; guard if already ms.
     let ms = if n < 1_000_000_000_000.0 {
@@ -859,6 +859,8 @@ pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<Runtim
 pub struct AgyCatalogProbe {
     pub version: Option<String>,
     pub logged_in: bool,
+    /// The CLI itself answered that it needs a sign-in.
+    pub signed_out: bool,
     pub models: Option<Vec<RuntimeModel>>,
 }
 
@@ -954,7 +956,13 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let new_res = read_rpc_response(&mut lines, 2).await?;
+        let new_res = match read_rpc_response(&mut lines, 2).await {
+            Err(error) if error.contains("\"code\":-32000") => {
+                probe.signed_out = true;
+                return Ok(probe);
+            }
+            other => other?,
+        };
         let session_id = new_res
             .get("sessionId")
             .and_then(Value::as_str)

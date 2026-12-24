@@ -6,6 +6,7 @@ pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+pub(crate) mod sign_in;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +25,7 @@ use crate::approvals::{ApprovalResolution, InteractionBroker, PermissionPolicySt
 use crate::config::DEFAULT_IDLE_RELEASE_SECS;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::protocol::{LimitWindowKind, ModelEffort, PermissionMode, RuntimeId};
+use crate::thread_ops::{FailureClass, RunFailure};
 
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -39,6 +41,60 @@ pub enum AdapterError {
     Io(RuntimeId, #[source] std::io::Error),
     #[error("runtime {0} rejected request: {1}")]
     Rejected(RuntimeId, String),
+    /// A JSON-RPC error, with what an adapter needs to classify it.
+    #[error("runtime {runtime} rejected request: {message}")]
+    Rpc {
+        runtime: RuntimeId,
+        code: Option<i64>,
+        message: String,
+        data: Value,
+    },
+    /// A failure already classified for the client. Its message is fit to show.
+    #[error("{}", .1.message)]
+    Failed(RuntimeId, RunFailure),
+    /// The provider can't continue the native session. The thread needs a new one.
+    #[error("runtime {0} cannot continue the native session")]
+    SessionLost(RuntimeId, SessionLoss),
+}
+
+/// Why a native session cannot continue (`SessionFailure` in `adapters/types.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLoss {
+    ResumeFailed,
+    SessionSize,
+    ModelChanged,
+}
+
+impl SessionLoss {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SessionLoss::ResumeFailed => "resume_failed",
+            SessionLoss::SessionSize => "session_size",
+            SessionLoss::ModelChanged => "model_changed",
+        }
+    }
+}
+
+impl AdapterError {
+    /// The failure to publish in the thread's `run` and `error` records.
+    pub fn failure(&self) -> RunFailure {
+        let generic = |class, message: &str| RunFailure::generic(class, true, message);
+        match self {
+            AdapterError::Failed(_, failure) => failure.clone(),
+            AdapterError::Rejected(_, message) | AdapterError::Rpc { message, .. } => {
+                generic(FailureClass::ProviderError, message)
+            }
+            AdapterError::Unavailable(..) => {
+                generic(FailureClass::RuntimeUnavailable, &self.to_string())
+            }
+            AdapterError::SessionLost(..) => {
+                generic(FailureClass::ProviderError, &self.to_string())
+            }
+            AdapterError::Protocol(..) | AdapterError::Timeout(..) | AdapterError::Io(..) => {
+                generic(FailureClass::TransportError, &self.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,7 +170,21 @@ pub enum TurnEvent {
         text: Option<String>,
         steps: Vec<Value>,
     },
+    /// The files of a running change, once Codex knows more of them.
+    FileChangeUpdated {
+        call_id: String,
+        changes: Value,
+    },
     CompactionCompleted,
+    /// A record the adapter builds whole. The same `item` updates it.
+    Item {
+        item: String,
+        #[serde(rename = "item_kind")]
+        kind: String,
+        status: String,
+        data: Value,
+        native: Option<Value>,
+    },
     ApprovalRequested {
         item_id: String,
         request_id: String,
@@ -183,6 +253,11 @@ pub enum TurnEvent {
         retryable: bool,
         message: String,
     },
+    /// The provider failed and the runtime is trying again. The turn goes on.
+    Retrying {
+        class: String,
+        message: String,
+    },
 }
 
 /// Interactive broker + permission policy context attached to a runtime adapter.
@@ -223,6 +298,8 @@ pub struct RuntimeSessionExtras {
     pub fast: Option<bool>,
     pub extra_env: HashMap<String, String>,
     pub task_mcp: Option<TaskMcpEndpointConfig>,
+    /// The user message of the next turn, so a runtime that keeps IDs can name it in its log.
+    pub message_item: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -321,29 +398,55 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
 /// so child CLI runtimes (`claude`, `codex`, `agy`) launch cleanly and remain
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
-    scrub_env_iter(std::env::vars())
+    // `vars()` panics on a value that isn't UTF-8.
+    scrub_env_iter(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
 }
 
 fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<String, String> {
-    const STRIP_EXACT: &[&str] = &[
+    const PARENT_SESSION: &[&str] = &[
         "CLAUDECODE",
         "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_EFFORT",
         "CLAUDE_PID",
+        "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
         "CODEX_CI",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "CODEX_MANAGED_BY_T3CODE",
         "CODEX_SANDBOX",
         "CODEX_SANDBOX_NETWORK_DISABLED",
         "CODEX_SESSION_ID",
         "CODEX_THREAD_ID",
         "CODEX_TOOL_CALL_ID",
         "CODEX_TURN_ID",
-        "CODEX_MANAGED_BY_T3CODE",
-        "T3CODE_THREAD_ID",
+        "CODEX_VERSION",
         "ELECTRON_RUN_AS_NODE",
         "NODE_OPTIONS",
+        "T3CODE_THREAD_ID",
+    ];
+    // A thread uses the account its CLI is signed in to, never a key left in the daemon's shell.
+    const ACCOUNT_OVERRIDES: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_CUSTOM_HEADERS_B64",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_UNIX_SOCKET",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
     ];
     vars.into_iter()
         .filter(|(k, _)| {
-            !STRIP_EXACT.contains(&k.as_str())
+            !PARENT_SESSION.contains(&k.as_str())
+                && !ACCOUNT_OVERRIDES.contains(&k.as_str())
                 && !k.starts_with("CLAUDE_CODE_")
                 && !k.starts_with("BOSUN_")
                 && !is_isolated_transport_env_key(k)

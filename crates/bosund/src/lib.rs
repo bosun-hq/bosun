@@ -34,6 +34,7 @@ mod record_size;
 pub mod relay;
 mod run_progress;
 pub(crate) mod runtime_handoff;
+mod runtime_updates;
 pub mod runtimes;
 pub mod s3_storage;
 mod secret_fetch;

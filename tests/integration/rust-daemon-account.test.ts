@@ -259,6 +259,27 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("a thread at the usage limit goes on after a restart when the user asks", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "LIMIT");
+    const limit = await client.waitFor(thread, body => body.kind === "limit", "pause", 15_000);
+    expect(limit).toMatchObject({ status: "waiting", data: { autoResume: false, window: { kind: "five_hour" } } });
+    expect(limit.data.resetAt).toBeGreaterThan(Date.now());
+    expect(await daemon.send(client, thread, "afterwards")).toMatchObject({ disposition: "queued" });
+
+    await daemon.stop();
+    daemon.start();
+    const resume = { op: "limit_resume", thread, pauseId: limit.data.pauseId, run: limit.run!, enabled: true, now: true, origin: "user" };
+    expect(await client.call(resume, { resultTimeoutMs: 15_000 })).toMatchObject({ outcome: "accepted", disposition: "dispatched" });
+    await client.waitFor(thread, reply("ok: afterwards"), "the queued message", 15_000);
+    expect(client.items(thread).find(body => body.kind === "limit")!.status).toBe("completed");
+    expect(daemon.prompts().map(prompt => prompt.slice(0, 8))).toEqual(["LIMIT", "Continue", "afterwar"]);
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;

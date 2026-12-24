@@ -1021,7 +1021,13 @@ async fn steer_message(
     }
     let item = payload["item"].as_str().ok_or("unknown_item")?;
     let text = payload["text"].as_str().ok_or("invalid")?;
-    let Some(steer) = adapter.steer_text(item, text) else {
+    let header = {
+        let threads = shared.threads.lock().unwrap();
+        threads.get(thread).filter(|t| t.parent_thread.is_some())
+            .and_then(|_| crate::runtime_handoff::provenance_header(payload["from"].as_str(), None, false))
+    };
+    let told = header.map(|header| format!("{header}\n{text}"));
+    let Some(steer) = adapter.steer_text(item, told.as_deref().unwrap_or(text)) else {
         // Preserve interrupted-turn delivery for runtimes without native steering.
         let (row, _) = queue.steer(thread, promote.map(|r| r.id.as_str()), Some(payload), QueueVia::User)
             .await.map_err(|_| "unavailable")?;
@@ -1049,7 +1055,8 @@ async fn steer_message(
             queue.store().mark_delivered(thread, &id).map_err(|_| "delivery_unknown")?;
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")
         }
-        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..))) => {
+        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..)
+            | AdapterError::Rpc { .. })) => {
             if promote.is_some() {
                 queue.store().set_held(thread, &id, false).map_err(|_| "unavailable")?;
             } else {
@@ -1259,6 +1266,9 @@ async fn handle_interrupt(
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
 
+    if let Some(run) = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone()) {
+        shared.stopped_runs.lock().unwrap().insert(run);
+    }
     let _ = shared.interactions.cancel_thread(&thread, "interrupted");
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {
@@ -1991,7 +2001,7 @@ async fn handle_session_restart(
         .supervisor
         .register(&parsed.thread, fresh, None)
         .await;
-    let _ = shared.events.ensure_thread(&parsed.thread, runtime, None);
+    let _ = shared.events.clear_native_session(&parsed.thread);
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(parsed.thread));

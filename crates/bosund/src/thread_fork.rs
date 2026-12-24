@@ -264,7 +264,8 @@ impl EngineShared {
 
     /// Settles the excerpt by how its turn ended.
     pub(crate) fn seed_turn_ended<T>(&self, thread: &str, result: &Result<T, AdapterError>) {
-        let refused = matches!(result, Err(AdapterError::Unavailable(..) | AdapterError::Rejected(..)));
+        let refused = matches!(result, Err(AdapterError::Unavailable(..) | AdapterError::Rejected(..)
+            | AdapterError::Rpc { .. } | AdapterError::SessionLost(..)));
         self.settle_seed(thread, result.is_ok(), refused);
     }
 

@@ -208,7 +208,7 @@ impl BosunConfig {
             queue_limit: Some(128),
             allow_child_spawn: Some(true),
             idle_release_secs: DEFAULT_IDLE_RELEASE_SECS,
-            runtime_update_checks: Some(false),
+            runtime_update_checks: None,
             label_revision: 0,
             runtime_preferences_revision: 0,
             disabled_runtimes: Vec::new(),
