@@ -2320,7 +2320,7 @@ fn handle_scratch_list(
     cmd_id: &str,
 ) {
     let dirs = files::list_scratch_directories_with_state(&shared.paths.home, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid)
     });
     let mut extra = Map::new();
     extra.insert("scratchDirectories".into(), dirs);
@@ -2336,7 +2336,7 @@ fn handle_scratch_remove(
 ) {
     let now_ms = Utc::now().timestamp_millis();
     match files::handle_scratch_remove(body, &shared.paths.home, now_ms, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid)
     }) {
         Ok(val) => {
             let mut extra = Map::new();
