@@ -34,6 +34,7 @@ mod machine_sign_in;
 pub mod orchestration;
 mod pairing;
 pub mod plan_lifecycle;
+mod ports;
 pub mod project_add;
 pub mod project_clone;
 mod project_context;

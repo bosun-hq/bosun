@@ -52,6 +52,7 @@ impl EngineShared {
             own.map(|(id, state)| (id.clone(), state.active_run.is_some())).collect()
         };
         threads.iter().any(|(id, running)| *running || self.has_queued(id) || self.interactions.has_pending(id))
+            || threads.iter().any(|(id, _)| self.has_port(id))
             || self.terminals.project_busy(project)
             || self.project_worktrees_busy(project)
     }
@@ -63,6 +64,12 @@ impl EngineShared {
             || self.has_queued(thread)
             || self.interactions.has_pending(thread)
             || self.terminals.has_thread(thread)
+            || self.has_port(thread)
+    }
+
+    /// Whether a client looks at a development server of the thread.
+    pub(crate) fn has_port(&self, thread: &str) -> bool {
+        self.ports.get().is_some_and(|ports| ports.has_tunnel(thread) || ports.has_preview(thread))
     }
 
     fn has_queued(&self, thread: &str) -> bool {

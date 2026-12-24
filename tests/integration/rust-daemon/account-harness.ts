@@ -71,6 +71,7 @@ export class Daemon {
   readonly home: string;
   readonly dir: string;
   projectId = "";
+  extraEnv: Record<string, string> = {};
 
   /** `received`: what the relay got from every device. */
   private constructor(readonly fx: Fixture, readonly received: string[]) {
@@ -123,7 +124,7 @@ export class Daemon {
 
   env(): Record<string, string> {
     return { ...(existsSync(join(this.home, "relay-token")) && { BOSUN_SHARED_TOKEN_RELAY: "1" }), HOME: this.dir, BOSUN_HOME: this.home, PATH: `${join(this.dir, "bin")}:/usr/bin:/bin`, BOSUN_LOCAL_SOCKET_DIR: this.sockets,
-      BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug" };
+      BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug", ...this.extraEnv };
   }
   start() {
     this.proc = Bun.spawn(["sh", "-c", `exec ${RUST_BOSUND} run >> ${this.logFile} 2>&1`], { env: this.env(), stdio: ["ignore", "ignore", "ignore"] });

@@ -4,8 +4,10 @@ import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { signActivityKey, type PushDelivery } from "@bosun/identity";
+import { buildPortMessage, openPortMessage, signActivityKey, type PushDelivery } from "@bosun/identity";
 import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
+import { LiveDevelopmentPorts } from "../../apps/client/src/data/live-development-ports.ts";
+import type { VerifiedServerSnapshot } from "../../apps/client/src/data/server-discovery.ts";
 import type { TestClient } from "../../apps/bosund/src/testing/e2e.ts";
 import { Daemon, hasRustDaemon, RUST_BOSUND, until } from "./rust-daemon/account-harness.ts";
 
@@ -292,6 +294,41 @@ esac
     const refused = Bun.spawnSync([RUST_BOSUND, "run"], { env: { ...daemon.env(), BOSUN_SHARED_TOKEN_RELAY: "1" }, timeout: 15_000 });
     expect(refused.exitCode).toBe(1);
     expect(refused.stderr.toString()).toContain("relay token missing: set BOSUN_RELAY_TOKEN or write BOSUN_HOME/relay-token");
+  }, 60_000);
+
+  test("a client previews the web server of a thread's agent", async () => {
+    daemon = await Daemon.create();
+    daemon.extraEnv = { BOSUN_DEV_PORTS: "1" };
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const other = await daemon.createThread(client);
+    await daemon.send(client, thread, "SERVE WAIT");
+    const ports = new LiveDevelopmentPorts({
+      current: () => client.ws?.readyState === WebSocket.OPEN,
+      send: (scope, id, body) => { client.ws!.send(buildPortMessage(client.list, client.keys, scope.machineId, body, id)); return true; },
+      open: async (raw, invalid, badHint) => openPortMessage(raw, client.list, client.keys, invalid, badHint),
+      previews: () => true,
+    });
+    client.ws!.addEventListener("message", (event: MessageEvent) => {
+      const raw = JSON.parse(String(event.data));
+      if (raw.t === "device_direct") void ports.receive(raw);
+    });
+    const target = { threadId: thread, machineId: daemon.fx.machine.device };
+    let snapshot: VerifiedServerSnapshot | undefined;
+    let unwatch = ports.watch(target, value => { snapshot = value; });
+    try {
+      await until(() => snapshot?.listeners.length === 1, 15_000, "the listener of the thread");
+      expect(await ports.preview(target, snapshot!.listeners[0]!)).toMatch(/^HTTP\/1\.[01] 200 OK\n\nBosun HTTP fixture$/);
+      unwatch();
+      snapshot = undefined;
+      unwatch = ports.watch({ ...target, threadId: other }, value => { snapshot = value; });
+      await until(() => snapshot !== undefined, 5000, "the other thread's list");
+      expect(snapshot!.listeners).toEqual([]);
+    } finally {
+      unwatch();
+      await client.call({ op: "interrupt", thread });
+    }
   }, 60_000);
 
   test("a relay that forgot devices gets nothing until it knows them again", async () => {

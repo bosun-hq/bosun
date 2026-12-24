@@ -411,6 +411,9 @@ pub(crate) async fn handle_device_direct_message(
 
     // Keep TerminalManager's DeviceList view synced with the latest verified list.
     shared.sync_terminal_device_list(&session.list);
+    if crate::ports::receive(shared, msg, source.into()) {
+        return;
+    }
     let resolver = EngineTerminalCwdResolver {
         shared: Arc::clone(shared),
     };
@@ -2065,7 +2068,7 @@ async fn handle_thread_delete(
         shared.terminals.has_thread(thread)
             || shared.account_copy_of(thread).is_some_and(|copy| shared.terminals.has_thread(&copy))
     };
-    if threads.iter().any(has_terminal) {
+    if threads.iter().any(|thread| has_terminal(thread) || shared.has_port(thread)) {
         return send_del_rejected(session, "busy");
     }
 

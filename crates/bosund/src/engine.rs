@@ -642,6 +642,7 @@ pub async fn start_daemon(
         remote_relay_url: Mutex::new(None),
         remote_live_relay_url: Mutex::new(None),
         direct_bridge: Arc::clone(&direct_bridge),
+        ports: Default::default(),
         direct_lan: Arc::clone(&direct_lan),
         usage_import_status: Mutex::new(UsageImportStatus::Idle),
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
@@ -703,6 +704,8 @@ pub async fn start_daemon(
             }
         });
     }
+
+    crate::ports::start(&shared, development_token.is_some(), shutdown_rx.clone());
 
     // Forward outbound `device_direct` frames routed by `DeviceDirectBridge` onto live sockets.
     let direct_router_handle = {
@@ -1443,6 +1446,8 @@ pub(crate) fn reconcile_agy_discovery_summary(
     }
 }
 
+pub(crate) type SharedPorts = Arc<crate::ports::Ports<crate::ports::EngineHost>>;
+
 pub(crate) struct EngineShared {
     pub(crate) paths: BosunPaths,
     pub(crate) identity: DeviceIdentity,
@@ -1507,6 +1512,7 @@ pub(crate) struct EngineShared {
     pub(crate) remote_relay_url: Mutex<Option<String>>,
     pub(crate) remote_live_relay_url: Mutex<Option<String>>,
     pub(crate) direct_bridge: Arc<DeviceDirectBridge>,
+    pub(crate) ports: std::sync::OnceLock<SharedPorts>,
     pub(crate) direct_lan: Arc<DirectLanManager>,
     pub(crate) usage_import_status: Mutex<UsageImportStatus>,
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
@@ -8310,6 +8316,10 @@ async fn run_in_process_engine(
                     }
                     DirectLanEvent::InboundDirect { value, .. } => {
                         let active_sess = remote_session.as_ref().unwrap_or(&session);
+                        shared.sync_terminal_device_list(&active_sess.list);
+                        if crate::ports::receive(&shared, &value, crate::ports::Route::Private) {
+                            continue;
+                        }
                         engine_dispatch::handle_device_direct_message(
                             active_sess,
                             &shared,
@@ -8319,6 +8329,9 @@ async fn run_in_process_engine(
                         .await;
                     }
                     DirectLanEvent::RouteClosed { peer_device, lost } => {
+                        if let Some(ports) = shared.ports.get() {
+                            ports.connection_changed(Some(&peer_device), crate::ports::Route::Private);
+                        }
                         if lost
                             && !shared.direct_bridge.is_peer_online_local(&peer_device)
                             && !shared.direct_bridge.is_peer_online_remote(&peer_device)
@@ -8386,6 +8399,7 @@ async fn run_in_process_engine(
                             "welcome" => {
                                 shared.uplink_pause();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
+                                crate::ports::observe(&shared, &val, crate::ports::Route::Relay);
                                 remote_sync = RemoteSyncState::default();
                                 crate::thread_move::mailbox_pending(&shared, &rs.account);
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
@@ -10301,6 +10315,7 @@ async fn handle_inbound_message(
         "thread_delete_state" => shared.on_deletion_answer(msg),
         "blob_touched" => shared.on_blobs_renewed(msg["id"].as_str().unwrap_or_default()),
         "queued" | "error" => {
+            crate::ports::observe(shared, msg, source.into());
             shared.meta_reads.receive(msg);
             shared.on_deletion_answer(msg);
             commands::on_mailbox_answer(shared, source, msg);
@@ -10310,6 +10325,7 @@ async fn handle_inbound_message(
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
+            crate::ports::observe(shared, msg, source.into());
             if t == "presence" || t == "direct_presence" {
                 if let (Some(dev), Some(false)) = (
                     msg.get("device").and_then(Value::as_str),
@@ -10362,6 +10378,7 @@ struct DiscoveryExtras {
     runtime_billing: Option<Value>,
     runtime_update_checks: Option<Value>,
     runtime_updates: HashMap<RuntimeId, Value>,
+    development_ports: bool,
     direct_lan: Option<DirectLanInventory>,
     permission_caps: Option<Value>,
     mcp_servers: Option<Value>,
@@ -10451,6 +10468,7 @@ impl DiscoveryExtras {
             runtime_billing: Some(shared.machine_prefs.runtime_billing_snapshot_json()),
             runtime_update_checks: Some(shared.machine_prefs.runtime_update_checks_snapshot_json()),
             runtime_updates: HashMap::new(),
+            development_ports: shared.ports.get().is_some(),
             direct_lan: Some(shared.direct_lan.inventory()),
             permission_caps: Some(
                 shared
@@ -10632,11 +10650,13 @@ fn build_discovery_inventory_with_extras(
         "taskUserRetry": true,
         "pauseActions": true,
         "threadFork": true,
-        "developmentPortPreviews": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
     });
     let map = inv.as_object_mut().unwrap();
+    if extras.development_ports {
+        map.insert("developmentPortPreviews".into(), json!(true));
+    }
     if let Some(ref tp) = extras.terminal_policy {
         map.insert("terminalPolicy".into(), tp.clone());
     }
@@ -12367,12 +12387,13 @@ pub(crate) mod tests {
             "taskUserRetry",
             "pauseActions",
             "threadFork",
-            "developmentPortPreviews",
             "prCheckoutRefusalDetails",
             "clientTaskSend",
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
+        // Only with BOSUN_DEV_PORTS=1.
+        assert!(inv.get("developmentPortPreviews").is_none());
 
         // Parity structured inventory sections
         assert_eq!(inv["terminalPolicy"]["mode"], "account");

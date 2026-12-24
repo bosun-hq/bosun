@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use crate::crypto::{b64u, random_bytes};
+use crate::ports::Launch;
 use crate::relay::LocalIpcRequest;
 
 /// Named so that no runtime takes it for a secret and keeps it from the shell.
@@ -17,6 +18,8 @@ struct Sessions {
     tokens: HashMap<String, String>,
     /// Thread by the first process of its agent.
     agents: HashMap<u32, String>,
+    /// The same processes with their start time, for the development ports.
+    launches: HashMap<u32, Launch>,
 }
 
 static SESSIONS: LazyLock<Mutex<Sessions>> = LazyLock::new(Default::default);
@@ -27,11 +30,20 @@ pub(crate) fn token(thread: &str) -> String {
 }
 
 pub(crate) fn agent_started(pid: u32, thread: &str) {
-    SESSIONS.lock().unwrap().agents.insert(pid, thread.to_owned());
+    let launch = crate::ports::capture_launch(pid, thread);
+    let mut sessions = SESSIONS.lock().unwrap();
+    sessions.agents.insert(pid, thread.to_owned());
+    sessions.launches.extend(launch.map(|launch| (pid, launch)));
 }
 
 pub(crate) fn agent_ended(pid: u32) {
-    SESSIONS.lock().unwrap().agents.remove(&pid);
+    let mut sessions = SESSIONS.lock().unwrap();
+    sessions.agents.remove(&pid);
+    sessions.launches.remove(&pid);
+}
+
+pub(crate) fn launches() -> Vec<Launch> {
+    SESSIONS.lock().unwrap().launches.values().cloned().collect()
 }
 
 /// The thread whose agent started `pid`, directly or through other processes.
