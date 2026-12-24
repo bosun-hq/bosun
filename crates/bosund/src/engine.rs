@@ -12,6 +12,8 @@
 //!   and encrypted command dispatch (`thread_create`, `send`, `queue_edit`, `interrupt`,
 //!   `thread_settings`, `quota_refresh`, `runtime_refresh`, `machine_*`, `project_remove`, `task_*`).
 
+pub(crate) mod late_tools;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -623,6 +625,8 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(events.context_usages()?),
+        late_tools: Default::default(),
+        agy_questions: cfg.agy_questions_allowed(),
         run_progress: RunProgress::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
@@ -1482,6 +1486,9 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
+    pub(crate) late_tools: late_tools::LateTools,
+    /// The `agyQuestions` setting as it was at startup.
+    agy_questions: bool,
     pub(crate) run_progress: RunProgress,
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
@@ -1584,7 +1591,7 @@ impl EngineShared {
         self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
-    fn create_runtime_adapter(
+    pub(crate) fn create_runtime_adapter(
         &self,
         thread_id: &str,
         runtime: RuntimeId,
@@ -1596,7 +1603,7 @@ impl EngineShared {
             }
         }
         let _ = thread_id;
-        RuntimeRegistry::create_adapter(runtime)
+        RuntimeRegistry::create_adapter(runtime, self.agy_questions)
     }
     pub(crate) fn current_orchestrator(&self) -> Option<Arc<Orchestrator>> {
         self.orchestrator.lock().unwrap().clone()
@@ -4248,6 +4255,7 @@ fn flush_unsettled_turn_state(
 
     if has_thread_key {
         for (call_id, tracked) in tool_calls.drain() {
+            let Err(tracked) = shared.late_tools.keep(shared, thread_id, &call_id, tracked) else { continue };
             let duration_ms = tracked.started_at.elapsed().as_millis() as u64;
             match tracked.kind {
                 TrackedToolKind::Command {
@@ -7240,6 +7248,8 @@ impl EngineSession {
                     now_ms,
                 );
                 shared.apply_sign_in(rt);
+                rt.summary.relays_questions =
+                    crate::runtimes::agy::relays_questions(&rt.summary, shared.agy_questions).then_some(true);
                 continue;
             }
             if self.runtime_probe_override.is_none() {
@@ -11248,6 +11258,8 @@ pub(crate) mod tests {
     mod scripted;
     #[cfg(unix)]
     mod claude_turns;
+    #[cfg(unix)]
+    mod agy_turns;
     mod codex_turns;
 
     use super::*;
@@ -13726,7 +13738,7 @@ done
 "#;
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
             (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new()), agy_script),
+            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {

@@ -7,7 +7,7 @@ use std::sync::{Arc, Weak};
 use tracing::warn;
 
 use crate::crypto::{b64u, genesis_hash, random_bytes, thread_id_of};
-use crate::engine::{EngineShared, ThreadRuntimeState};
+use crate::engine::{late_tools::Finish, EngineShared, ThreadRuntimeState};
 use crate::identity_ext::{build_thread_grant, commit_thread_key};
 use crate::protocol::{PermissionMode, RecordBody, RuntimeId};
 use crate::thread_ops::{build_thread_genesis_record, ThreadGenesisInput, ThreadParent};
@@ -59,6 +59,32 @@ impl NativeChildren {
         if let Some(shared) = self.shared.upgrade() {
             let _ = shared.emit_thread_record(thread, body);
         }
+    }
+
+    /// Tool calls that outlive their turn: see `engine::late_tools`.
+    pub(crate) fn expect_tool(&self, call: &str) -> bool {
+        self.shared.upgrade().is_some_and(|shared| shared.late_tools.expect(&shared, &self.parent, call))
+    }
+
+    pub(crate) fn finish_tool(&self, call: &str, finish: Finish) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.late_tools.finish(&shared, &self.parent, call, finish);
+        }
+    }
+
+    pub(crate) fn close_tools(&self, call: Option<&str>) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.late_tools.close(&shared, &self.parent, call);
+        }
+    }
+
+    /// A notice that belongs to no run.
+    pub(crate) fn warn(&self, code: &str, text: &str) {
+        self.record(&self.parent, &RecordBody {
+            item: crate::runtimes::new_interaction_id("ntc"), kind: "notice".to_owned(), run: None,
+            ts: Utc::now().timestamp_millis(), status: "completed".to_owned(),
+            data: json!({ "level": "warning", "code": code, "text": text }), native: None,
+        });
     }
 
     pub(crate) fn delta(&self, thread: &str, item: &str, idx: u64, text: &str) {

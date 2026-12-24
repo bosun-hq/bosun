@@ -397,11 +397,12 @@ impl RuntimeRegistry {
         id.parse::<RuntimeId>().is_ok()
     }
 
-    pub fn create_adapter(runtime: RuntimeId) -> Arc<dyn RuntimeAdapter> {
+    /// `agy_questions`: whether the operator lets questions of Antigravity become cards.
+    pub fn create_adapter(runtime: RuntimeId, agy_questions: bool) -> Arc<dyn RuntimeAdapter> {
         match runtime {
             RuntimeId::Claude => Arc::new(claude::ClaudeAdapter::new()),
             RuntimeId::Codex => Arc::new(codex::CodexAdapter::new()),
-            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new()),
+            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new(agy_questions)),
         }
     }
 }

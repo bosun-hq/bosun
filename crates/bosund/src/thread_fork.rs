@@ -16,7 +16,7 @@ use crate::files;
 use crate::protocol::RecordBody;
 use crate::run_progress::is_terminal;
 use crate::runtime_handoff;
-use crate::runtimes::{AdapterError, RuntimeRegistry};
+use crate::runtimes::AdapterError;
 use crate::store::EventStore;
 use crate::thread_ops::{ForkSeedChoice, ForkedFrom, ParsedThreadFork, ParsedThreadForkSeedSettle};
 
@@ -344,7 +344,7 @@ impl EngineShared {
         self.events.forget_native_session(thread)?;
         if let Some((adapter, _)) = self.supervisor.get_adapter(thread).await {
             let _ = adapter.shutdown().await;
-            self.supervisor.register(thread, RuntimeRegistry::create_adapter(adapter.runtime_id()), None).await;
+            self.supervisor.register(thread, self.create_runtime_adapter(thread, adapter.runtime_id()), None).await;
         }
         Ok(())
     }
