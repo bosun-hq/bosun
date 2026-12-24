@@ -105,6 +105,8 @@ result u1 ok
     let answer: Value = serde_json::from_str(&f.log()).unwrap();
     assert_eq!(answer["response"]["response"]["behavior"], "deny");
     assert_eq!(answer["response"]["response"]["message"], "The user declined this action and said: Use the docs instead");
+    let declined = std::iter::from_fn(|| rx.try_recv().ok()).any(|e| matches!(e, TurnEvent::ToolCallDeclined { .. }));
+    assert!(declined);
 }
 
 #[tokio::test]

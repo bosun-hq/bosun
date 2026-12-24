@@ -862,6 +862,24 @@ fn build_claude_control_deny(
     })
 }
 
+fn report_declined(events: Option<&mpsc::UnboundedSender<TurnEvent>>, tool_use_id: &Value) {
+    if let (Some(tx), Some(id)) = (events, tool_use_id.as_str()) {
+        let _ = tx.send(TurnEvent::ToolCallDeclined { call_id: id.to_owned() });
+    }
+}
+
+async fn answer_claude<W: AsyncWrite + Unpin>(
+    stdin: &Arc<Mutex<W>>,
+    events: Option<&mpsc::UnboundedSender<TurnEvent>>,
+    reply: &Value,
+) {
+    let answer = &reply["response"]["response"];
+    if answer["behavior"] == "deny" {
+        report_declined(events, &answer["toolUseID"]);
+    }
+    write_claude_stdin(stdin, reply).await;
+}
+
 async fn write_claude_stdin<W: AsyncWrite + Unpin>(stdin: &Arc<Mutex<W>>, payload: &Value) {
     let mut guard = stdin.lock().await;
     let _ = guard.write_all(format!("{payload}\n").as_bytes()).await;
@@ -1207,11 +1225,14 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             ),
             None => json!({}),
         };
+        if answer["hookSpecificOutput"]["permissionDecision"] == "deny" {
+            report_declined(events_tx.as_ref(), &request["input"]["tool_use_id"]);
+        }
         let reply = json!({
             "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": answer },
         });
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
     if subtype != "can_use_tool" {
@@ -1223,7 +1244,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 "error": format!("Unsupported control request subtype: {subtype}"),
             }
         });
-        write_claude_stdin(&stdin, &ack).await;
+        answer_claude(&stdin, events_tx.as_ref(), &ack).await;
         return;
     }
 
@@ -1250,7 +1271,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             && crate::task_mcp::is_bosun_task_tool(split_name)
         {
             let allow = build_claude_control_allow(&request_id, input, tool_use_id.as_deref());
-            write_claude_stdin(&stdin, &allow).await;
+            answer_claude(&stdin, events_tx.as_ref(), &allow).await;
             return;
         }
     }
@@ -1264,7 +1285,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             if let Some(ref tx) = events_tx {
                 let _ = tx.send(TurnEvent::Notice {
                     level: "warning".to_owned(),
@@ -1282,7 +1303,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         };
         let q_req_id = new_interaction_id("qst");
@@ -1346,7 +1367,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 )
             }
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
 
@@ -1359,7 +1380,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         };
         let markdown = match extract_plan_markdown(&input) {
@@ -1378,7 +1399,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                     });
                 }
                 let deny = build_claude_control_deny(&request_id, text, false, tool_use_id.as_deref());
-                write_claude_stdin(&stdin, &deny).await;
+                answer_claude(&stdin, events_tx.as_ref(), &deny).await;
                 return;
             }
         };
@@ -1544,7 +1565,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 )
             }
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     }
 
@@ -1569,7 +1590,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             } else {
                 build_claude_control_allow(&request_id, input, tool_use_id.as_deref())
             };
-            write_claude_stdin(&stdin, &reply).await;
+            answer_claude(&stdin, events_tx.as_ref(), &reply).await;
             return;
         }
     }
@@ -1589,7 +1610,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 tool_use_id.as_deref(),
             )
         };
-        write_claude_stdin(&stdin, &reply).await;
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
     };
 
@@ -1618,7 +1639,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
             return;
         }
     }
@@ -1632,7 +1653,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
     match policy::decide(&ctx, &thread_id, &runtime_gen, &tool_name, &input, &policy_action) {
         RuleEffect::Allow if !plan_check => {
             let allow = build_claude_control_allow(&request_id, input, tool_use_id.as_deref());
-            write_claude_stdin(&stdin, &allow).await;
+            answer_claude(&stdin, events_tx.as_ref(), &allow).await;
         }
         RuleEffect::Deny => {
             let deny = build_claude_control_deny(
@@ -1641,7 +1662,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 false,
                 tool_use_id.as_deref(),
             );
-            write_claude_stdin(&stdin, &deny).await;
+            answer_claude(&stdin, events_tx.as_ref(), &deny).await;
         }
         RuleEffect::Ask | RuleEffect::Allow => {
             let apr_id = new_interaction_id("apr");
@@ -1807,7 +1828,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                     )
                 }
             };
-            write_claude_stdin(&stdin, &reply).await;
+            answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         }
     }
 }

@@ -104,7 +104,7 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
 ];
 
 /// Offered only to a child whose parent asked for a structured result.
-const RESULT_TOOL: &str = "submit_task_result";
+pub(crate) const RESULT_TOOL: &str = "submit_task_result";
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
     BOSUN_TASK_TOOLS.contains(&name) || PROJECT_TOOLS.contains(&name) || name == RESULT_TOOL

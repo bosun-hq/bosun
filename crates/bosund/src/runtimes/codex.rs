@@ -2255,6 +2255,11 @@ impl CodexProcess {
                         if completed && params["item"]["type"] == "agentMessage" {
                             events.extend(turn_items::follow_up_questions(own, &params, &runtime_gen));
                         }
+                        if let Some(call_id) = codex_item_id(&params, &params["item"])
+                            .filter(|_| completed && params["item"]["status"] == "declined")
+                        {
+                            events.insert(0, TurnEvent::ToolCallDeclined { call_id });
+                        }
                         compacted |= completed && params["item"]["type"] == "contextCompaction";
                     }
                     "item/fileChange/patchUpdated" => {

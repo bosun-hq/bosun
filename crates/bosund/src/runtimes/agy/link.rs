@@ -559,6 +559,9 @@ impl Link {
         // The grant is known before the CLI can act on it.
         let allowed = option.is_some_and(|(allow, _)| allow);
         guard(&self.integrity).answered(tool, id, allowed, merged);
+        if !allowed {
+            self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
+        }
         let reply = option.map_or_else(
             || acp_cancelled_permission_reply(id),
             |(_, option)| acp_allow_once_permission_reply(id, option),

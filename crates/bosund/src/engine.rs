@@ -5160,6 +5160,7 @@ impl EngineTurnDispatcher {
                 // Codex can finish an explicitly identified summary after other turn activity.
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
+                let mut declined_calls: std::collections::HashSet<String> = Default::default();
                 // One checklist per turn, updated in place and closed with the turn.
                 let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
@@ -5504,7 +5505,7 @@ impl EngineTurnDispatcher {
                             call_id,
                             name,
                             kind,
-                            input,
+                            mut input,
                         } => {
                             if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
@@ -5631,6 +5632,9 @@ impl EngineTurnDispatcher {
                                 } else {
                                     kind
                                 };
+                                if crate::task_outcome::is_submission(&server, &name) {
+                                    input = Value::Null;
+                                }
                                 let native_ref =
                                     native_operation_ref(runtime, &stream_tid, &call_id);
                                 tool_calls.insert(
@@ -5700,7 +5704,10 @@ impl EngineTurnDispatcher {
                                 continue;
                             }
                             let now_ts = Utc::now().timestamp_millis();
-                            let terminal_status = if is_interrupted {
+                            let is_declined = declined_calls.remove(&call_id);
+                            let terminal_status = if is_declined {
+                                "declined"
+                            } else if is_interrupted {
                                 "interrupted"
                             } else if is_error {
                                 "failed"
@@ -5844,6 +5851,9 @@ impl EngineTurnDispatcher {
                                             ..
                                         },
                                 }) => {
+                                    if crate::task_outcome::is_submission(&server, &name) {
+                                        output = crate::task_outcome::shown_submission(is_error);
+                                    }
                                     let duration_ms = Some(started_at.elapsed().as_millis() as u64);
                                     let ok = !is_error && !is_interrupted;
                                     let (sanitized_output, sealed_attachments) =
@@ -5891,6 +5901,7 @@ impl EngineTurnDispatcher {
                                         })
                                     {
                                         rec.native = native_ref;
+                                        rec.status = terminal_status.to_owned();
                                         let _ = stream_shared.emit_thread_record(&stream_tid, &rec);
                                     }
                                 }
@@ -6030,6 +6041,9 @@ impl EngineTurnDispatcher {
                                     }
                                 }
                             }
+                        }
+                        TurnEvent::ToolCallDeclined { call_id } => {
+                            declined_calls.insert(call_id);
                         }
                         TurnEvent::ToolCallProgress { call_id, message } => {
                             if !has_thread_key || message.trim().is_empty() {

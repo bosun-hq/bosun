@@ -494,3 +494,27 @@ async fn a_message_with_files_joins_the_running_turn() {
     f.wait(|_| [picture, &files[0], &earlier].iter().all(|path| !Path::new(path).exists()).then_some(())).await;
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_refused_call_is_declined_and_a_result_submission_shows_nothing() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin
+          item started '{"type":"commandExecution","id":"a","command":"make","cwd":"/p","status":"inProgress"}'
+          item completed '{"type":"commandExecution","id":"a","command":"make","cwd":"/p","status":"declined"}'
+          item started '{"type":"fileChange","id":"b","status":"inProgress","changes":[{"path":"a","kind":{"type":"add"},"diff":"x"}]}'
+          item completed '{"type":"fileChange","id":"b","status":"declined","changes":[{"path":"a","kind":{"type":"add"},"diff":"x"}]}'
+          item started '{"type":"mcpToolCall","id":"c","status":"inProgress","server":"bosun","tool":"submit_task_result","arguments":{"result":{"secret":1}}}'
+          item completed '{"type":"mcpToolCall","id":"c","status":"completed","server":"bosun","tool":"submit_task_result","arguments":{"result":{"secret":1}},"result":{"content":[{"type":"text","text":"{\"accepted\":true}"}]}}'
+          item started '{"type":"mcpToolCall","id":"d","status":"inProgress","server":"bosun","tool":"submit_task_result","arguments":{"result":2}}'
+          item completed '{"type":"mcpToolCall","id":"d","status":"failed","server":"bosun","tool":"submit_task_result","arguments":{"result":2},"error":{"message":"schema"}}'
+          finish completed;;"#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.of_kind("command").pop().unwrap().status, "declined");
+    assert_eq!(f.of_kind("file_change").pop().unwrap().status, "declined");
+    let calls = f.of_kind("tool_call");
+    assert_eq!(calls.iter().map(|c| c.status.as_str()).collect::<Vec<_>>(), ["running", "completed", "running", "failed"]);
+    assert!(calls.iter().all(|c| c.data["input"].is_null()), "{calls:?}");
+    assert!(calls[1].data["output"].is_null() && calls[1].data["error"].is_null());
+    assert_eq!(calls[3].data["error"], json!({ "message": "Bosun task result submission failed" }));
+    f.daemon.shutdown().await;
+}

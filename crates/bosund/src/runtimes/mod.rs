@@ -167,6 +167,10 @@ pub enum TurnEvent {
         call_id: String,
         message: String,
     },
+    /// Bosun or the person refused this call. Its completion follows.
+    ToolCallDeclined {
+        call_id: String,
+    },
     PlanUpdated {
         text: Option<String>,
         steps: Vec<Value>,
