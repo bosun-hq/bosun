@@ -125,6 +125,9 @@ pub struct MachineView {
     pub permission_cap: Option<PermissionMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<serde_json::Value>,
+    /// How long finished worktrees are kept (`off`, `1h`, `2h`, `6h`, `24h`), as the machine reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_cleanup: Option<String>,
     pub runtimes: Vec<RuntimeStatusView>,
     pub last_seen_ms: i64,
 }
@@ -316,6 +319,27 @@ pub struct PendingAttachment {
     pub bytes: Option<Vec<u8>>,
 }
 
+/// Answer to one question: picked option labels and optional free text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuestionAnswer {
+    pub selected: Vec<String>,
+    #[serde(default)]
+    pub other: Option<String>,
+}
+
+/// How the user closes a question card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuestionReply {
+    /// Answers a card's only question, by option ID or label.
+    First {
+        selected: Vec<String>,
+        freeform: Option<String>,
+    },
+    /// Answers every question, keyed by question ID.
+    Each(std::collections::BTreeMap<String, QuestionAnswer>),
+    Skip,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QueuedMessageView {
@@ -407,12 +431,20 @@ pub enum TimelineItemView {
     QuestionCard {
         id: String,
         request_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bind: Option<String>,
+        /// First question's prompt and options; `questions` holds every signed question.
         prompt: String,
         multi_select: bool,
         options: Vec<QuestionOption>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        questions: Vec<serde_json::Value>,
         selected: Vec<String>,
         freeform_answer: Option<String>,
         answered: bool,
+        /// Closed without an answer (skipped, cancelled or expired).
+        #[serde(default)]
+        skipped: bool,
         ts_ms: i64,
     },
     PlanReview {

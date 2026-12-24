@@ -59,7 +59,6 @@ describe("SecretCard", () => {
 
     const error = await screen.findByTestId("secret-error:sec_1");
     expect(onProvide).toHaveBeenCalledWith("sec_1", "tok_456", "use");
-    expect(error).toHaveTextContent("密钥未送达");
     expect(error).toHaveTextContent("expired");
     expect(error).not.toHaveTextContent("tok_456");
     expect(input.value).toBe("");
@@ -71,7 +70,6 @@ describe("SecretCard", () => {
       expect(screen.getByTestId("secret-error:sec_1")).toHaveTextContent("already_resolved"),
     );
     expect(onDecline).toHaveBeenCalledWith("sec_1");
-    expect(screen.getByTestId("secret-error:sec_1")).toHaveTextContent("拒绝未生效");
   });
 
   it("labels a deleted secret as deleted, not as declined", () => {

@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bosun_client_core::{
-    ActionOutcome, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
+    ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
     CreateThreadRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
@@ -2176,6 +2176,318 @@ async fn live_set_thread_model_routes_same_runtime_vs_cross_runtime_switch_with_
 
     engine.disconnect_relay();
     drop(engine);
+    server_task.abort();
+    let _ = std::fs::remove_dir_all(&data_dir);
+}
+
+#[tokio::test]
+async fn live_queue_edits_decline_reason_and_secret_decline_reach_the_daemon() {
+    let client_id = create_device(DeviceRole::Client);
+    let machine_id = create_device(DeviceRole::Machine);
+    let bundle =
+        create_local_identity_bundle(&machine_id, Some(client_id.clone()), 1_765_000_000_000)
+            .unwrap();
+    let account_id = bundle.account.clone();
+    let mut list = DeviceList::new(&account_id).unwrap();
+    for entry in &bundle.entries {
+        list.append(entry).unwrap();
+    }
+    let tnonce = b64u(&random_bytes::<16>());
+    let thread_id = thread_id_of(&account_id, &machine_id.device, &tnonce).unwrap();
+    let thread_key = random_bytes::<32>();
+    let committed = commit_thread_key(
+        &account_id, &thread_id, &tnonce, "k1", thread_key, 0, &machine_id,
+    )
+    .unwrap();
+    let thread_grants = build_thread_grant(&committed, &list, &machine_id).unwrap();
+
+    let user_message = |item: &str, status: &str, text: &str| RecordBody {
+        item: item.into(),
+        kind: "user_message".into(),
+        run: None,
+        ts: 1_765_000_002_000,
+        status: status.into(),
+        data: if status == "completed" {
+            json!({ "text": text, "origin": "user" })
+        } else {
+            json!({ "text": text, "origin": "user", "queue": { "position": 1 } })
+        },
+        native: None,
+    };
+    let approval = RecordBody {
+        item: "itm_apr".into(),
+        kind: "approval_request".into(),
+        run: None,
+        ts: 1_765_000_002_000,
+        status: "waiting".into(),
+        data: json!({ "request": "apr_1", "bind": "bind_1", "tool": "shell", "command": "rm -rf build" }),
+        native: None,
+    };
+    let question = |item: &str, request: &str| RecordBody {
+        item: item.into(),
+        kind: "question".into(),
+        run: None,
+        ts: 1_765_000_002_000,
+        status: "waiting".into(),
+        data: json!({
+            "request": request,
+            "bind": "bind_q",
+            "questions": [
+                { "id": "db", "prompt": "Database?", "multiSelect": false, "allowOther": false,
+                  "options": [{ "label": "SQLite" }, { "label": "Postgres" }] },
+                { "id": "notes", "prompt": "Anything else?", "allowOther": true, "options": [] },
+            ],
+        }),
+        native: None,
+    };
+    let mut wake = user_message("itm_wake", "pending", "Scheduled check");
+    wake.data["origin"] = json!("agent");
+    // Records 1-5 arrive on subscribe; the daemon publishes the rest after a command.
+    let bodies = [
+        approval,
+        question("itm_question", "req_1"),
+        question("itm_optional", "req_2"),
+        wake,
+        user_message("itm_q0", "pending", "Queued on another device"),
+        user_message("itm_q0", "completed", "Queued on another device"),
+        user_message("itm_q1", "pending", "Edited"),
+        user_message("itm_q1", "cancelled", "Edited"),
+    ];
+    let mut prev = genesis_hash();
+    let mut records = Vec::new();
+    for (idx, body) in bodies.iter().enumerate() {
+        let (env, hash) = build_record(
+            &thread_id, 0, (idx + 1) as u64, &prev, body, "k1", &thread_key, &machine_id, None,
+        )
+        .unwrap();
+        prev = hash;
+        records.push(serde_json::to_value(&env).unwrap());
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_srv = Arc::clone(&seen);
+    let (srv_account, srv_client, srv_machine, srv_thread) =
+        (account_id.clone(), client_id.clone(), machine_id.clone(), thread_id.clone());
+    let server_task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        accept_and_authenticate(
+            &mut ws,
+            &srv_account,
+            &srv_client.device,
+            &srv_client.sign_public,
+            std::slice::from_ref(&srv_machine.device),
+        )
+        .await;
+        for frame in bundle.entries.iter().chain(&bundle.grants) {
+            ws.send(Message::Text(frame.to_string().into())).await.unwrap();
+        }
+        for grant in &thread_grants {
+            ws.send(Message::Text(grant.to_string().into())).await.unwrap();
+        }
+        while let Some(Ok(Message::Text(text))) = ws.next().await {
+            let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+            if frame["t"] == "sub" && frame["thread"] == srv_thread {
+                for record in &records[..5] {
+                    ws.send(Message::Text(record.to_string().into())).await.unwrap();
+                }
+            }
+            if frame["t"] != "cmd" {
+                continue;
+            }
+            let env: CommandEnvelope = serde_json::from_value(frame).unwrap();
+            let mut body = open_signed_command(&env, &srv_client.sign_public, &srv_machine).unwrap();
+            body.as_object_mut().unwrap().remove("ckpt");
+            seen_srv.lock().unwrap().push(body.clone());
+            let mut reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted" });
+            // Signed records precede the ACK, as in bosund.
+            let published = match (body["op"].as_str().unwrap(), body["text"].as_str()) {
+                ("send", _) => {
+                    reply["item"] = json!("itm_q1");
+                    &records[5..6]
+                }
+                ("queue_edit", Some("Too late")) => {
+                    reply["outcome"] = json!("rejected");
+                    reply["reason"] = json!("already_dispatched");
+                    &[][..]
+                }
+                ("answer", _) if body["answer"]["db"]["selected"] == json!(["MySQL"]) => {
+                    reply["outcome"] = json!("rejected");
+                    reply["reason"] = json!("invalid_answer");
+                    &[][..]
+                }
+                ("secret_decline", _) => {
+                    reply["outcome"] = json!("rejected");
+                    reply["reason"] = json!("unsupported_op");
+                    &[][..]
+                }
+                ("queue_edit", Some(_)) => &records[6..7],
+                ("queue_edit", None) if body["cancel"] == true => &records[7..8],
+                _ => &[][..],
+            };
+            for record in published {
+                ws.send(Message::Text(record.to_string().into())).await.unwrap();
+            }
+            let reply_env = build_signed_command(
+                &srv_machine,
+                &srv_client.device,
+                &srv_client.box_public,
+                &format!("res_{}", b64u(&random_bytes::<12>())),
+                &reply,
+            )
+            .unwrap();
+            ws.send(Message::Text(serde_json::to_string(&reply_env).unwrap().into()))
+                .await
+                .unwrap();
+        }
+    });
+
+    let data_dir = std::env::temp_dir().join(format!("bosun-actions-{}", b64u(&random_bytes::<8>())));
+    let engine = ClientEngine::new_live(LiveEngineConfig {
+        data_dir: Some(data_dir.clone()),
+        credentials: Arc::new(bosun_client_core::MemoryCredentialStore::new()),
+        relay_url: format!("ws://{addr}/v0/ws"),
+        account_id: Some(account_id.clone()),
+        email: Some("actions@bosun.test".into()),
+        device_identity: Some(client_id.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    engine
+        .dispatch(ClientAction::ConnectLiveRelay { relay_url: format!("ws://{addr}/v0/ws") })
+        .await
+        .unwrap();
+    let detail = || engine.all_thread_details().remove(&thread_id);
+    let queue = || -> Vec<(String, String)> {
+        detail()
+            .map(|d| d.queued_messages.into_iter().map(|m| (m.id, m.text)).collect())
+            .unwrap_or_default()
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while queue().is_empty() {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("a pending message from the daemon must show as queued");
+    assert_eq!(queue(), [("itm_q0".to_owned(), "Queued on another device".to_owned())]);
+    let in_timeline = |id: &str| detail().unwrap().timeline.iter().any(|it| it.id() == id);
+    assert!(!in_timeline("itm_q0"));
+    assert!(in_timeline("itm_wake"));
+
+    // Queueing adopts the daemon's item ID; a dispatched message moves to the timeline.
+    engine.queue_message(&thread_id, "Draft", vec![]).await.unwrap();
+    assert_eq!(queue(), [("itm_q1".to_owned(), "Draft".to_owned())]);
+    assert!(in_timeline("itm_q0"));
+
+    let edit = |text: &str| ClientAction::EditQueued {
+        thread_id: thread_id.clone(),
+        queued_id: "itm_q1".into(),
+        text: text.into(),
+    };
+    engine.dispatch(edit("Edited")).await.unwrap();
+    assert_eq!(queue(), [("itm_q1".to_owned(), "Edited".to_owned())]);
+
+    // A refused edit is an error and leaves the shown text alone.
+    let refused = engine.dispatch(edit("Too late")).await.unwrap_err().to_string();
+    assert!(refused.contains("already_dispatched"), "{refused}");
+    assert_eq!(queue(), [("itm_q1".to_owned(), "Edited".to_owned())]);
+
+    engine.remove_queued(&thread_id, "itm_q1").await.unwrap();
+    assert!(queue().is_empty());
+    assert!(!in_timeline("itm_q1"));
+
+    engine
+        .dispatch(ClientAction::DecideApproval {
+            thread_id: thread_id.clone(),
+            request_id: "apr_1".into(),
+            decision: ApprovalDecision::Deny,
+            feedback: Some("  Use trash instead ".into()),
+        })
+        .await
+        .unwrap();
+
+    // Questions: a refused answer keeps the card open; an accepted one or a skip closes it.
+    let closed = |request: &str| {
+        detail().unwrap().timeline.iter().find_map(|it| match it {
+            TimelineItemView::QuestionCard { request_id, answered, skipped, .. }
+                if request_id == request =>
+            {
+                Some((*answered, *skipped))
+            }
+            _ => None,
+        })
+    };
+    let answer = |request: &str, pick: &str| ClientAction::AnswerQuestion {
+        thread_id: thread_id.clone(),
+        request_id: request.into(),
+        reply: QuestionReply::Each(BTreeMap::from([
+            ("db".into(), QuestionAnswer { selected: vec![pick.into()], other: Some(" ".into()) }),
+            ("notes".into(), QuestionAnswer { selected: vec![], other: Some("Keep it small".into()) }),
+        ])),
+    };
+    let refused = engine.dispatch(answer("req_1", "MySQL")).await.unwrap_err().to_string();
+    assert!(refused.contains("invalid_answer"), "{refused}");
+    assert_eq!(closed("req_1"), Some((false, false)));
+    engine.dispatch(answer("req_1", "SQLite")).await.unwrap();
+    assert_eq!(closed("req_1"), Some((true, false)));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &json!({
+            "op": "answer", "thread": thread_id, "item": "itm_question", "request": "req_1",
+            "bind": "bind_q", "origin": "user",
+            "answer": {
+                "db": { "selected": ["SQLite"], "other": null, "note": null },
+                "notes": { "selected": [], "other": "Keep it small", "note": null },
+            },
+        })
+    );
+    engine
+        .dispatch(ClientAction::AnswerQuestion {
+            thread_id: thread_id.clone(),
+            request_id: "req_2".into(),
+            reply: QuestionReply::Skip,
+        })
+        .await
+        .unwrap();
+    assert_eq!(closed("req_2"), Some((true, true)));
+    assert_eq!(
+        seen.lock().unwrap().last().unwrap(),
+        &json!({
+            "op": "answer", "thread": thread_id, "item": "itm_optional", "request": "req_2",
+            "bind": "bind_q", "origin": "user", "answer": {}, "decline": true,
+        })
+    );
+
+    // bosund has no `secret_decline` yet, so its refusal must surface instead of a silent success.
+    let unsupported = engine
+        .dispatch(ClientAction::DeclineSecret {
+            thread_id: thread_id.clone(),
+            request_id: "itm_secret".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(unsupported.contains("unsupported_op"), "{unsupported}");
+
+    let mut seen = seen.lock().unwrap().clone();
+    assert_eq!(
+        seen.pop().unwrap(),
+        json!({ "op": "secret_decline", "thread": thread_id, "item": "itm_secret" })
+    );
+    assert_eq!(
+        seen[1],
+        json!({ "op": "queue_edit", "thread": thread_id, "queuedItem": "itm_q1", "text": "Edited" })
+    );
+    assert_eq!(
+        seen.iter().find(|c| c["op"] == "approve").unwrap(),
+        &json!({
+            "op": "approve", "thread": thread_id, "request": "apr_1", "bind": "bind_1",
+            "decision": "decline", "scope": "once", "feedback": "Use trash instead",
+        })
+    );
     server_task.abort();
     let _ = std::fs::remove_dir_all(&data_dir);
 }

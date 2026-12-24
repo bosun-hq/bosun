@@ -85,11 +85,11 @@ jobs:
           BOSUN_PLAY_SERVICE_ACCOUNT: ${{ secrets.BOSUN_PLAY_SERVICE_ACCOUNT }}
           BOSUN_PLAY_DRAFT: ${{ inputs.draft }}
         run: |
+          bash .github/scripts/require-settings.sh bosun-android-release secret:BOSUN_PLAY_SERVICE_ACCOUNT
           umask 077
           NSH_PLAY_CREDENTIALS=$(mktemp "$RUNNER_TEMP/bosun-play.XXXXXXXX")
           export NSH_PLAY_CREDENTIALS
           trap 'rm -f -- "$NSH_PLAY_CREDENTIALS"' EXIT
-          test -n "$BOSUN_PLAY_SERVICE_ACCOUNT"
           printf '%s' "$BOSUN_PLAY_SERVICE_ACCOUNT" > "$NSH_PLAY_CREDENTIALS"
           unset BOSUN_PLAY_SERVICE_ACCOUNT
           mode=--draft

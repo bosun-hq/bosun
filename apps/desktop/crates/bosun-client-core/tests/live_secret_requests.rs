@@ -822,12 +822,23 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
         })
         .await
         .unwrap_err();
-    assert!(matches!(&err, EngineError::RequestNotFound(_)), "got {err:?}");
+    // A refusal for a request this client holds no verified record of cannot carry the request
+    // id and binding. It is left to the machine to judge, and its rejection is what the caller
+    // sees: never a local success.
     assert!(
-        ops_named(&executed_ops, "secret_provide").is_empty()
-            && ops_named(&executed_ops, "secret_decline").is_empty(),
+        matches!(&err, EngineError::CommandRejected(code) if code == "stale_secret"),
+        "got {err:?}"
+    );
+    assert!(
+        ops_named(&executed_ops, "secret_provide").is_empty(),
         "a locally refused answer must never be sent"
     );
+    {
+        let declines = ops_named(&executed_ops, "secret_decline");
+        assert_eq!(declines.len(), 1);
+        assert_eq!(keys_without_checkpoint(&declines[0]), key_set(&["op", "thread", "item"]));
+        assert_eq!(declines[0]["item"], "sec_missing");
+    }
 
     // 3. No delivery given + a consumer on the request: `use`. The machine's `completed` record
     //    then replaces the card.
@@ -999,7 +1010,7 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
         }
     });
     wait_until("the held secret_decline to reach the machine", || {
-        ops_named(&executed_ops, "secret_decline").len() == 1
+        ops_named(&executed_ops, "secret_decline").len() == 2
     })
     .await;
     assert_eq!(
@@ -1025,17 +1036,19 @@ async fn live_secret_requests_are_projected_sealed_to_the_machine_and_never_fake
         (SecretRequestStatus::Cancelled, None)
     );
     {
+        // The first one is the refusal of the unknown request above.
         let declines = ops_named(&executed_ops, "secret_decline");
-        assert_eq!(declines.len(), 1);
+        assert_eq!(declines.len(), 2);
+        let decline = &declines[1];
         assert_eq!(
-            keys_without_checkpoint(&declines[0]),
+            keys_without_checkpoint(decline),
             key_set(&["op", "thread", "item", "request", "bind", "origin"])
         );
-        assert_eq!(declines[0]["thread"], thread_id.as_str());
-        assert_eq!(declines[0]["item"], "itm_sec_decline");
-        assert_eq!(declines[0]["request"], "sec_decline");
-        assert_eq!(declines[0]["bind"], "bind_decline");
-        assert_eq!(declines[0]["origin"], "user");
+        assert_eq!(decline["thread"], thread_id.as_str());
+        assert_eq!(decline["item"], "itm_sec_decline");
+        assert_eq!(decline["request"], "sec_decline");
+        assert_eq!(decline["bind"], "bind_decline");
+        assert_eq!(decline["origin"], "user");
     }
 
     // 8. Later records of the machine move the cards on. A cancelled record carries its

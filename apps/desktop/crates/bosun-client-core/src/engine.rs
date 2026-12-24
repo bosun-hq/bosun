@@ -75,10 +75,10 @@ use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
     MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
-    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretDelivery,
-    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
-    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageSnapshotView, WakeJobView, visible_runtimes,
+    QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
+    SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
+    ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    UsageChartStyle, UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 #[derive(Debug, Error)]
@@ -212,6 +212,11 @@ pub enum ClientAction {
         text: String,
         attachments: Vec<PendingAttachment>,
     },
+    EditQueued {
+        thread_id: String,
+        queued_id: String,
+        text: String,
+    },
     RemoveQueued {
         thread_id: String,
         queued_id: String,
@@ -224,6 +229,8 @@ pub enum ClientAction {
         thread_id: String,
         request_id: String,
         decision: ApprovalDecision,
+        /// Optional reason typed while declining; sent inside the signed `approve` command.
+        feedback: Option<String>,
     },
     /// Batch approval: signs and dispatches one independent decision per `(request_id, decision)`.
     DecideApprovalsBatch {
@@ -233,8 +240,7 @@ pub enum ClientAction {
     AnswerQuestion {
         thread_id: String,
         request_id: String,
-        selected: Vec<String>,
-        freeform: Option<String>,
+        reply: QuestionReply,
     },
     DecidePlan {
         thread_id: String,
@@ -267,10 +273,15 @@ pub enum ClientAction {
         /// delivery the request offers (`use`, then `runtime_login`, then `file`).
         delivery: Option<SecretDelivery>,
     },
-    /// Tells the machine the user will not provide the requested secret.
+    /// Tells the machine the user will not provide the requested secret (`secret_decline`).
     DeclineSecret {
         thread_id: String,
         request_id: String,
+    },
+    /// Sets how long a machine keeps finished worktrees (`workspace_cleanup_settings`).
+    SetWorkspaceCleanup {
+        machine_id: String,
+        after: String,
     },
     ReplySubtask {
         thread_id: String,
@@ -406,14 +417,6 @@ impl std::fmt::Debug for ClientAction {
                 .field("value", &"<redacted>")
                 .field("delivery", delivery)
                 .finish(),
-            Self::DeclineSecret {
-                thread_id,
-                request_id,
-            } => f
-                .debug_struct("DeclineSecret")
-                .field("thread_id", thread_id)
-                .field("request_id", request_id)
-                .finish(),
             Self::SelectThread { thread_id } => f
                 .debug_struct("SelectThread")
                 .field("thread_id", thread_id)
@@ -460,6 +463,16 @@ impl std::fmt::Debug for ClientAction {
                 .field("text_len", &text.len())
                 .field("attachments", &attachments.len())
                 .finish(),
+            Self::EditQueued {
+                thread_id,
+                queued_id,
+                text,
+            } => f
+                .debug_struct("EditQueued")
+                .field("thread_id", thread_id)
+                .field("queued_id", queued_id)
+                .field("text_len", &text.len())
+                .finish(),
             Self::RemoveQueued {
                 thread_id,
                 queued_id,
@@ -477,11 +490,13 @@ impl std::fmt::Debug for ClientAction {
                 thread_id,
                 request_id,
                 decision,
+                feedback,
             } => f
                 .debug_struct("DecideApproval")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .field("decision", decision)
+                .field("feedback_len", &feedback.as_ref().map(String::len))
                 .finish(),
             Self::DecideApprovalsBatch {
                 thread_id,
@@ -531,6 +546,19 @@ impl std::fmt::Debug for ClientAction {
                 .field("model", model)
                 .field("effort", effort)
                 .field("fast", fast)
+                .finish(),
+            Self::DeclineSecret {
+                thread_id,
+                request_id,
+            } => f
+                .debug_struct("DeclineSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
+                .finish(),
+            Self::SetWorkspaceCleanup { machine_id, after } => f
+                .debug_struct("SetWorkspaceCleanup")
+                .field("machine_id", machine_id)
+                .field("after", after)
                 .finish(),
             Self::ReplySubtask {
                 thread_id,
@@ -1458,8 +1486,6 @@ struct EngineData {
     /// Latest verified `"thread"` header state per thread (writer, runtime, runtimeEpoch, imported).
     /// Cross-runtime switches (`thread_runtime_switch`) require a verified header and its exact epoch.
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
-    /// Wire identifiers of verified `question` records keyed by `(thread_id, request_id)`.
-    question_wire: HashMap<(String, String), QuestionWire>,
     /// Wire identifiers of verified `secret_request` records keyed by `(thread_id, request_id)`.
     secret_wire: HashMap<(String, String), SecretWire>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
@@ -1506,17 +1532,6 @@ struct EngineData {
     dev_token: Option<String>,
     relay_handle: Option<RelayHandle>,
     active_stream_tasks: HashMap<String, JoinHandle<()>>,
-}
-
-/// Wire identifiers of a verified `question` record needed to author the signed `answer`
-/// command (the projected `QuestionCard` only carries display fields).
-#[derive(Debug, Clone)]
-struct QuestionWire {
-    item_id: String,
-    bind: String,
-    question_ids: Vec<String>,
-    /// `(projected option id, wire label)` of the first question.
-    options: Vec<(String, String)>,
 }
 
 /// Wire identifiers of a verified `secret_request` record: an answer must repeat the daemon's
@@ -1633,7 +1648,6 @@ impl ClientEngine {
                 machine_sign_pks: HashMap::new(),
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
-                question_wire: HashMap::new(),
                 secret_wire: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
@@ -2001,7 +2015,6 @@ impl ClientEngine {
             machine_sign_pks: HashMap::new(),
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
-            question_wire: HashMap::new(),
             secret_wire: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
@@ -3139,6 +3152,9 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
                     (guard.mode, detail.summary.machine_id.clone())
                 };
+                let attachment_count = attachments.len();
+                // The daemon names the queued item; later edits and removals must use that ID.
+                let mut item_id = None;
                 if mode == EngineMode::Live {
                     let refs = self
                         .upload_live_attachments(&thread_id, attachments)
@@ -3152,25 +3168,83 @@ impl ClientEngine {
                     if !refs.is_empty() {
                         payload["attachments"] = Value::Array(refs);
                     }
-                    self.send_live_command_and_await_ack(&machine_id, &payload)
+                    let (_, ack) = self
+                        .send_live_command_and_await_ack(&machine_id, &payload)
                         .await?;
-                    // A locally minted `qmsg_*` bubble is unknown to the daemon: it could never
-                    // be cancelled (`queue_edit` needs the daemon's item id) and would never
-                    // clear once the queued message runs. The verified record is authoritative.
-                    return Ok(ActionOutcome::Ok);
+                    item_id = ack.get("item").and_then(Value::as_str).map(str::to_owned);
                 }
+                let id = match item_id {
+                    Some(id) => id,
+                    // Live without the daemon's item id: a locally minted bubble could never be
+                    // edited or cancelled (`queue_edit` needs that id) and would never clear, so
+                    // wait for the daemon's verified record instead.
+                    None if mode == EngineMode::Live => return Ok(ActionOutcome::Ok),
+                    None => format!("qmsg_{}", Uuid::new_v4().simple()),
+                };
                 let ts = now_ms();
                 self.mutate(|d| {
                     let detail = d
                         .thread_details
                         .get_mut(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    // The signed record may have arrived before the ACK, queued or already sent.
+                    if detail.queued_messages.iter().any(|m| m.id == id)
+                        || detail.timeline.iter().any(|it| it.id() == id)
+                    {
+                        return Ok(ActionOutcome::Ok);
+                    }
                     detail.queued_messages.push(QueuedMessageView {
-                        id: format!("qmsg_{}", Uuid::new_v4().simple()),
+                        id,
                         text,
-                        attachment_count: attachments.len(),
+                        attachment_count,
                         queued_at_ms: ts,
                     });
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::EditQueued {
+                thread_id,
+                queued_id,
+                text,
+            } => {
+                if text.trim().is_empty() {
+                    return Err(EngineError::InvalidInput(
+                        "Queued message cannot be empty".into(),
+                    ));
+                }
+                let (mode, machine_id) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (guard.mode, detail.summary.machine_id.clone())
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({
+                            "op": "queue_edit",
+                            "thread": thread_id,
+                            "queuedItem": queued_id,
+                            "text": text,
+                        }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    match detail.queued_messages.iter_mut().find(|m| m.id == queued_id) {
+                        Some(message) => message.text = text,
+                        // Live: the edited message may have been sent before this ACK landed.
+                        None if mode == EngineMode::Live => {}
+                        None => return Err(EngineError::RequestNotFound(queued_id)),
+                    }
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
@@ -3194,8 +3268,8 @@ impl ClientEngine {
                         &json!({
                             "op": "queue_edit",
                             "thread": thread_id,
-                            "item": queued_id,
-                            "action": "cancel",
+                            "queuedItem": queued_id,
+                            "cancel": true,
                         }),
                     )
                     .await?;
@@ -3207,7 +3281,8 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
                     let before = detail.queued_messages.len();
                     detail.queued_messages.retain(|m| m.id != queued_id);
-                    if detail.queued_messages.len() == before && mode == EngineMode::Demo {
+                    // Live: the daemon's `cancelled` record may have removed it before this ACK.
+                    if mode != EngineMode::Live && detail.queued_messages.len() == before {
                         return Err(EngineError::RequestNotFound(queued_id));
                     }
                     sync_selected_if_matches(d, &thread_id);
@@ -3487,6 +3562,7 @@ impl ClientEngine {
                 thread_id,
                 request_id,
                 decision,
+                feedback,
             } => {
                 let (mode, machine_id, bind_opt) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -3516,7 +3592,7 @@ impl ClientEngine {
                         ApprovalDecision::AllowForSession => ("approve_session", "session"),
                         ApprovalDecision::Deny => ("decline", "once"),
                     };
-                    let payload = json!({
+                    let mut payload = json!({
                         "op": "approve",
                         "thread": thread_id,
                         "request": request_id,
@@ -3524,6 +3600,9 @@ impl ClientEngine {
                         "bind": bind_opt.unwrap_or_default(),
                         "scope": wire_scope,
                     });
+                    if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        payload["feedback"] = json!(fb);
+                    }
                     let (cmd_id, _) = self
                         .send_live_command_and_await_ack(&machine_id, &payload)
                         .await?;
@@ -3579,6 +3658,7 @@ impl ClientEngine {
                                 thread_id: thread_id.clone(),
                                 request_id,
                                 decision,
+                                feedback: None,
                             }))
                             .await?
                         {
@@ -3623,104 +3703,114 @@ impl ClientEngine {
             ClientAction::AnswerQuestion {
                 thread_id,
                 request_id,
-                selected,
-                freeform,
+                reply,
             } => {
-                let (engine_mode, machine_id, wire) = {
-                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    let detail = d
+                let (mode, machine_id, item_id, bind, answers) = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (
-                        d.mode,
-                        detail.summary.machine_id.clone(),
-                        d.question_wire
-                            .get(&(thread_id.clone(), request_id.clone()))
-                            .cloned(),
-                    )
-                };
-                if engine_mode == EngineMode::Live {
-                    // Deliver the answer to the writer and await its `command_result`; mutating
-                    // only local state would show the card as answered while the run stays
-                    // blocked on the machine (wire shape: `apps/bosund/src/commands.ts` `answer`).
-                    let wire =
-                        wire.ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
-                    let labels: Vec<String> = selected
+                    let (item_id, bind, options, first_id) = detail
+                        .timeline
                         .iter()
-                        .map(|sel| {
-                            wire.options
-                                .iter()
-                                .find(|(id, _)| id == sel)
-                                .map(|(_, label)| label.clone())
-                                .unwrap_or_else(|| sel.clone())
+                        .find_map(|item| match item {
+                            TimelineItemView::QuestionCard {
+                                id, request_id: rid, bind, questions, options, ..
+                            } if rid == &request_id => Some((
+                                id.clone(),
+                                bind.clone(),
+                                options,
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                            )),
+                            _ => None,
                         })
-                        .collect();
-                    let other = freeform
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty());
-                    let mut body = Map::new();
-                    body.insert("op".into(), json!("answer"));
-                    body.insert("thread".into(), json!(thread_id));
-                    body.insert("item".into(), json!(wire.item_id));
-                    body.insert("request".into(), json!(request_id));
-                    body.insert("bind".into(), json!(wire.bind));
-                    body.insert("origin".into(), json!("user"));
-                    if labels.is_empty() && other.is_none() {
-                        body.insert("decline".into(), json!(true));
-                        body.insert("answer".into(), json!({}));
-                    } else {
-                        // The card only projects the first question; the daemon requires an
-                        // answer for every question, so refuse instead of sending a partial one.
-                        let [question_id] = wire.question_ids.as_slice() else {
-                            return Err(EngineError::InvalidInput(
-                                "此问题包含多个子问题，桌面端暂不支持作答，请在 Web 客户端回答".into(),
-                            ));
-                        };
-                        let mut entry = Map::new();
-                        entry.insert("selected".into(), json!(labels));
-                        if let Some(text) = other {
-                            entry.insert("other".into(), json!(text));
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    // `None` skips the question.
+                    let answers = match reply {
+                        QuestionReply::Skip => None,
+                        QuestionReply::Each(answers) => Some(answers),
+                        QuestionReply::First { selected, freeform } => {
+                            // Native cards pick by option ID; the wire names options by label.
+                            let selected = selected
+                                .into_iter()
+                                .map(|pick| {
+                                    options
+                                        .iter()
+                                        .find(|o| o.id == pick)
+                                        .map_or(pick, |o| o.label.clone())
+                                })
+                                .collect();
+                            Some(BTreeMap::from([(
+                                first_id.unwrap_or("q0").to_owned(),
+                                QuestionAnswer { selected, other: freeform },
+                            )]))
                         }
-                        let mut answer = Map::new();
-                        answer.insert(question_id.clone(), Value::Object(entry));
-                        body.insert("answer".into(), Value::Object(answer));
+                    };
+                    if answers.as_ref().is_some_and(BTreeMap::is_empty) {
+                        return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
-                    self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
-                        .await?;
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                };
+                if mode == EngineMode::Live {
+                    let mut payload = json!({
+                        "op": "answer",
+                        "thread": thread_id,
+                        "item": item_id,
+                        "request": request_id,
+                        "bind": bind.unwrap_or_default(),
+                        "origin": "user",
+                        "answer": {},
+                    });
+                    match &answers {
+                        None => payload["decline"] = json!(true),
+                        Some(answers) => {
+                            for (question, answer) in answers {
+                                let other =
+                                    answer.other.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                                payload["answer"][question] =
+                                    json!({ "selected": answer.selected, "other": other, "note": null });
+                            }
+                        }
+                    }
+                    // Only a daemon `command_result` may mark the question answered.
+                    self.send_live_command_and_await_ack(&machine_id, &payload).await?;
                 }
                 self.mutate(|d| {
-                let detail = d
-                    .thread_details
-                    .get_mut(&thread_id)
-                    .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                let mut found = false;
-                for item in &mut detail.timeline {
-                    if let TimelineItemView::QuestionCard {
-                        request_id: rid,
-                        selected: sel,
-                        freeform_answer,
-                        answered,
-                        ..
-                    } = item
-                        && rid == &request_id
-                    {
-                        *sel = selected.clone();
-                        *freeform_answer = freeform.clone();
-                        *answered = true;
-                        found = true;
-                        break;
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::QuestionCard {
+                            request_id: rid,
+                            questions,
+                            selected,
+                            freeform_answer,
+                            answered,
+                            skipped,
+                            ..
+                        } = item
+                            && rid == &request_id
+                            // The daemon's resolved record may have arrived before this ACK.
+                            && !*answered
+                        {
+                            *answered = true;
+                            *skipped = answers.is_none();
+                            let first_id =
+                                questions.first().and_then(|q| q.get("id")).and_then(Value::as_str);
+                            if let Some(answer) = answers.as_ref().and_then(|all| match first_id {
+                                Some(id) => all.get(id),
+                                None => all.values().next(),
+                            }) {
+                                *selected = answer.selected.clone();
+                                *freeform_answer = answer.other.clone();
+                            }
+                        }
                     }
-                }
-                // In Live mode the daemon already accepted the answer; never report a failure
-                // just because its verified record replaced the card before this continuation.
-                if !found && engine_mode == EngineMode::Demo {
-                    return Err(EngineError::RequestNotFound(request_id));
-                }
-                recompute_attention(&mut d.state, &d.thread_details);
-                sync_selected_if_matches(d, &thread_id);
-                Ok(ActionOutcome::Ok)
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
                 })
             }
 
@@ -4263,7 +4353,7 @@ impl ClientEngine {
                 thread_id,
                 request_id,
             } => {
-                let (engine_mode, machine_id, wire) = {
+                let (engine_mode, machine_id, wire, projected_item) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = d
                         .thread_details
@@ -4275,21 +4365,39 @@ impl ClientEngine {
                         d.secret_wire
                             .get(&(thread_id.clone(), request_id.clone()))
                             .cloned(),
+                        detail.timeline.iter().find_map(|item| match item {
+                            TimelineItemView::SecretRequest { id, request_id: rid, .. }
+                                if rid == &request_id || id == &request_id =>
+                            {
+                                Some(id.clone())
+                            }
+                            _ => None,
+                        }),
                     )
                 };
                 if engine_mode == EngineMode::Live {
                     // The agent keeps waiting until the machine hears the refusal, so the card
                     // only changes once the machine accepted it.
-                    let wire =
-                        wire.ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
-                    let mut body = Map::new();
-                    body.insert("op".into(), json!("secret_decline"));
-                    body.insert("thread".into(), json!(thread_id));
-                    body.insert("item".into(), json!(wire.item_id));
-                    body.insert("request".into(), json!(request_id));
-                    body.insert("bind".into(), json!(wire.bind));
-                    body.insert("origin".into(), json!("user"));
-                    self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
+                    let body = match wire {
+                        // The machine accepts a refusal only when it repeats the request id and
+                        // binding of the verified `secret_request` record.
+                        Some(wire) => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": wire.item_id,
+                            "request": request_id,
+                            "bind": wire.bind,
+                            "origin": "user",
+                        }),
+                        // Let the machine judge a request this client has no verified record of;
+                        // its refusal is returned to the caller.
+                        None => json!({
+                            "op": "secret_decline",
+                            "thread": thread_id,
+                            "item": projected_item.unwrap_or_else(|| request_id.clone()),
+                        }),
+                    };
+                    self.send_live_command_and_await_ack(&machine_id, &body)
                         .await?;
                 }
                 self.mutate(|d| {
@@ -4300,11 +4408,12 @@ impl ClientEngine {
                     let mut found = false;
                     for item in &mut detail.timeline {
                         if let TimelineItemView::SecretRequest {
+                            id,
                             request_id: rid,
                             status,
                             ..
                         } = item
-                            && rid == &request_id
+                            && (rid == &request_id || id == &request_id)
                         {
                             found = true;
                             // In Live mode the machine's own record may already have replaced
@@ -4324,6 +4433,29 @@ impl ClientEngine {
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::SetWorkspaceCleanup { machine_id, after } => {
+                let mode = {
+                    let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.state.machines.iter().any(|m| m.id == machine_id) {
+                        return Err(EngineError::MachineNotFound(machine_id));
+                    }
+                    guard.mode
+                };
+                if mode == EngineMode::Live {
+                    self.send_live_command_and_await_ack(
+                        &machine_id,
+                        &json!({ "op": "workspace_cleanup_settings", "after": after }),
+                    )
+                    .await?;
+                }
+                self.mutate(|d| {
+                    if let Some(machine) = d.state.machines.iter_mut().find(|m| m.id == machine_id) {
+                        machine.workspace_cleanup = Some(after);
+                    }
                     Ok(ActionOutcome::Ok)
                 })
             }
@@ -6032,7 +6164,6 @@ impl ClientEngine {
             d.machine_sign_pks.clear();
             d.machine_box_pks.clear();
             d.verified_thread_headers.clear();
-            d.question_wire.clear();
             d.secret_wire.clear();
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
@@ -6710,6 +6841,7 @@ impl ClientEngine {
                 thread_id: thread_id.into(),
                 request_id: request_id.into(),
                 decision,
+                feedback: None,
             })
             .await?
         {
@@ -6745,8 +6877,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::AnswerQuestion {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
-            selected,
-            freeform,
+            reply: QuestionReply::First { selected, freeform },
         })
         .await?;
         Ok(())
@@ -8796,6 +8927,10 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         active_runs,
         permission_cap: machine_cap,
         usage: machine_usage,
+        workspace_cleanup: inventory
+            .pointer("/workspaceCleanup/after")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
         runtimes,
         last_seen_ms,
     };
@@ -10975,10 +11110,14 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or(&item_id)
                 .to_owned();
-            let first_q = data
-                .get("questions")
-                .and_then(Value::as_array)
-                .and_then(|arr| arr.first());
+            let questions =
+                data.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let first_q = questions.first();
+            let first_answer = first_q
+                .and_then(|q| q.get("id"))
+                .and_then(Value::as_str)
+                .and_then(|id| data.get("answer")?.get(id))
+                .and_then(|a| serde_json::from_value::<QuestionAnswer>(a.clone()).ok());
             let prompt = first_q
                 .and_then(|q| q.get("prompt"))
                 .and_then(Value::as_str)
@@ -11008,45 +11147,20 @@ fn apply_verified_record_body(
                         .collect()
                 })
                 .unwrap_or_default();
-            d.question_wire.insert(
-                (thread_id.to_owned(), request_id.clone()),
-                QuestionWire {
-                    item_id: item_id.clone(),
-                    bind: data
-                        .get("bind")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_owned(),
-                    question_ids: data
-                        .get("questions")
-                        .and_then(Value::as_array)
-                        .map(|arr| {
-                            arr.iter()
-                                .enumerate()
-                                .map(|(i, q)| {
-                                    q.get("id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_owned)
-                                        .unwrap_or_else(|| format!("q_{i}"))
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                    options: options
-                        .iter()
-                        .map(|o| (o.id.clone(), o.label.clone()))
-                        .collect(),
-                },
-            );
+            let (selected, freeform_answer) =
+                first_answer.map(|a| (a.selected, a.other)).unwrap_or_default();
             let view = TimelineItemView::QuestionCard {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
+                bind: data.get("bind").and_then(Value::as_str).map(str::to_owned),
                 prompt,
                 multi_select,
                 options,
-                selected: vec![],
-                freeform_answer: None,
+                questions,
+                selected,
+                freeform_answer,
                 answered: status != "waiting",
+                skipped: !matches!(status, "waiting" | "completed"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -11113,24 +11227,55 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
-            let view = TimelineItemView::UserMessage {
-                id: item_id.clone(),
-                text: text.clone(),
-                attachments: vec![],
-                ts_ms: ts,
-            };
+            // `pending`/`waiting` messages are still in the daemon's queue, not in the conversation.
+            // Agent-origin ones (wakes, subtask results) are not the user's to edit or remove.
+            let from_user = data.get("origin").and_then(Value::as_str) != Some("agent");
+            let queued = from_user && matches!(status, "pending" | "waiting");
+            // Removed or expired before it was ever sent.
+            let withdrawn = from_user && status == "cancelled" && data.get("queue").is_some();
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
-                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
-                    *slot = view;
+                if queued {
+                    let attachment_count = data
+                        .get("attachments")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    if let Some(message) =
+                        detail.queued_messages.iter_mut().find(|m| m.id == item_id)
+                    {
+                        message.text = text.clone();
+                        message.attachment_count = attachment_count;
+                    } else {
+                        detail.queued_messages.push(QueuedMessageView {
+                            id: item_id.clone(),
+                            text: text.clone(),
+                            attachment_count,
+                            queued_at_ms: ts,
+                        });
+                    }
                 } else {
-                    detail.timeline.push(view);
+                    detail.queued_messages.retain(|m| m.id != item_id);
                 }
-                detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
-                detail.summary.preview = text.chars().take(90).collect();
             }
-            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
-                sum.updated_at_ms = sum.updated_at_ms.max(ts);
-                sum.preview = text.chars().take(90).collect();
+            if !queued && !withdrawn {
+                let view = TimelineItemView::UserMessage {
+                    id: item_id.clone(),
+                    text: text.clone(),
+                    attachments: vec![],
+                    ts_ms: ts,
+                };
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                        *slot = view;
+                    } else {
+                        detail.timeline.push(view);
+                    }
+                    detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
+                    detail.summary.preview = text.chars().take(90).collect();
+                }
+                if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+                    sum.updated_at_ms = sum.updated_at_ms.max(ts);
+                    sum.preview = text.chars().take(90).collect();
+                }
             }
         }
         "assistant_message" => {

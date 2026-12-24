@@ -63,12 +63,14 @@ jobs:
           BOSUN_ANDROID_KEY_PASSWORD: ${{ secrets.BOSUN_ANDROID_KEY_PASSWORD }}
           BOSUN_ANDROID_FIREBASE_CONFIG: ${{ vars.BOSUN_ANDROID_FIREBASE_CONFIG }}
         run: |
+          bash .github/scripts/require-settings.sh bosun-android-release \
+            secret:BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64 secret:BOSUN_ANDROID_KEYSTORE_PASSWORD \
+            secret:BOSUN_ANDROID_KEY_ALIAS secret:BOSUN_ANDROID_KEY_PASSWORD
           umask 077
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.1.12297006"
           export BOSUN_ANDROID_NSH_SOURCE="$GITHUB_WORKSPACE/.nsh/android-upstream"
           export BOSUN_ANDROID_KEYSTORE_FILE=$(mktemp "$RUNNER_TEMP/bosun-upload.XXXXXXXX")
           trap 'rm -f -- "$BOSUN_ANDROID_KEYSTORE_FILE"' EXIT
-          test -n "$BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64"
           printf '%s' "$BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$BOSUN_ANDROID_KEYSTORE_FILE"
           unset BOSUN_ANDROID_UPLOAD_KEYSTORE_BASE64
           BOSUN_ANDROID_VERSION_CODE=$(jq -er '.build | select(type == "number")' apps/client/nsh.json)

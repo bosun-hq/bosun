@@ -21,7 +21,8 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, ScheduleWakeInput, SecretDelivery, ThemeMode,
+    PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput,
+    SecretDelivery, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -720,6 +721,13 @@ enum DesktopBridgeAction {
         #[serde(default)]
         attachments: Vec<BridgeAttachment>,
     },
+    EditQueued {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "queuedId")]
+        queued_id: String,
+        text: String,
+    },
     RemoveQueued {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -736,14 +744,18 @@ enum DesktopBridgeAction {
         #[serde(rename = "requestId")]
         request_id: String,
         decision: String,
+        #[serde(default)]
+        feedback: Option<String>,
     },
     AnswerQuestion {
         #[serde(rename = "threadId")]
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
-        selected: Vec<String>,
-        freeform: Option<String>,
+        #[serde(default)]
+        answers: BTreeMap<String, QuestionAnswer>,
+        #[serde(default)]
+        skip: bool,
     },
     ReviewPlan {
         #[serde(rename = "threadId")]
@@ -772,6 +784,11 @@ enum DesktopBridgeAction {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
+    },
+    SetWorkspaceCleanup {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        after: String,
     },
     ReplySubtask {
         #[serde(rename = "threadId")]
@@ -1153,6 +1170,15 @@ async fn handle_bridge_action(
             },
             Err(reason) => return write_invalid_attachment(stream, &reason).await,
         },
+        DesktopBridgeAction::EditQueued {
+            thread_id,
+            queued_id,
+            text,
+        } => ClientAction::EditQueued {
+            thread_id,
+            queued_id,
+            text,
+        },
         DesktopBridgeAction::RemoveQueued {
             thread_id,
             queued_id,
@@ -1165,6 +1191,7 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
             decision,
+            feedback,
         } => {
             // Fail closed: an unrecognised decision must never be coerced into an approval.
             let parsed_dec = match decision.as_str() {
@@ -1186,18 +1213,22 @@ async fn handle_bridge_action(
                 thread_id,
                 request_id,
                 decision: parsed_dec,
+                feedback,
             }
         }
         DesktopBridgeAction::AnswerQuestion {
             thread_id,
             request_id,
-            selected,
-            freeform,
+            answers,
+            skip,
         } => ClientAction::AnswerQuestion {
             thread_id,
             request_id,
-            selected,
-            freeform,
+            reply: if skip {
+                QuestionReply::Skip
+            } else {
+                QuestionReply::Each(answers)
+            },
         },
         DesktopBridgeAction::ReviewPlan {
             thread_id,
@@ -1251,6 +1282,9 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
         },
+        DesktopBridgeAction::SetWorkspaceCleanup { machine_id, after } => {
+            ClientAction::SetWorkspaceCleanup { machine_id, after }
+        }
         DesktopBridgeAction::ReplySubtask {
             thread_id,
             subtask_id,
@@ -1761,6 +1795,7 @@ async fn write_json_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bosun_client_core::{SecretRequestStatus, TimelineItemView};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn raw_http(addr: SocketAddr, raw_req: &str) -> (u16, String, String) {
@@ -3215,5 +3250,90 @@ mod tests {
                 let _ = client.await;
             }
         });
+    }
+
+    #[test]
+    fn desktop_web_host_applies_queue_edit_secret_decline_and_cleanup_actions() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_actions_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let engine = ClientEngine::new_demo();
+        let details = engine.all_thread_details();
+        let (queue_thread, queued_id) = details
+            .iter()
+            .find_map(|(tid, d)| Some((tid.clone(), d.queued_messages.first()?.id.clone())))
+            .unwrap();
+        let (secret_thread, secret_request) = details
+            .iter()
+            .find_map(|(tid, d)| {
+                d.timeline.iter().find_map(|it| match it {
+                    TimelineItemView::SecretRequest { request_id, .. } => {
+                        Some((tid.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        let (question_thread, question_request) = details
+            .iter()
+            .find_map(|(tid, d)| {
+                d.timeline.iter().find_map(|it| match it {
+                    TimelineItemView::QuestionCard { request_id, answered: false, .. } => {
+                        Some((tid.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        let machine_id = engine.state().machines[0].id.clone();
+        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |body: Value| {
+                let body = body.to_string();
+                raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await
+                .0
+            };
+            let edit = |text: &str| json!({ "kind": "editQueued", "threadId": queue_thread, "queuedId": queued_id, "text": text });
+            assert_eq!(act(edit("Edited from the desktop")).await, 200);
+            assert_eq!(act(edit("  ")).await, 400);
+            assert_eq!(act(json!({ "kind": "declineSecret", "threadId": secret_thread, "requestId": secret_request })).await, 200);
+            // An answer without content is refused, never taken as a skip.
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request })).await, 400);
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request, "answers": { "q0": { "selected": ["A"], "other": null } } })).await, 200);
+            assert_eq!(act(json!({ "kind": "setWorkspaceCleanup", "machineId": machine_id, "after": "6h" })).await, 200);
+        });
+
+        let details = engine.all_thread_details();
+        assert_eq!(details[&queue_thread].queued_messages[0].text, "Edited from the desktop");
+        assert!(details[&secret_thread].timeline.iter().any(|it| matches!(
+            it,
+            TimelineItemView::SecretRequest { request_id, status: SecretRequestStatus::Cancelled, .. }
+                if request_id == &secret_request
+        )));
+        assert!(details[&question_thread].timeline.iter().any(|it| matches!(
+            it,
+            TimelineItemView::QuestionCard { request_id, selected, answered: true, skipped: false, .. }
+                if request_id == &question_request && selected == &["A"]
+        )));
+        assert_eq!(engine.state().machines[0].workspace_cleanup.as_deref(), Some("6h"));
+
+        let approve: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "approve", "threadId": "t", "requestId": "r", "decision": "decline", "feedback": "why",
+        }))
+        .unwrap();
+        assert!(matches!(approve, DesktopBridgeAction::Approve { feedback: Some(f), .. } if f == "why"));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
