@@ -21,7 +21,7 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, ThemeMode,
+    PendingAttachment, PlanDecision, ScheduleWakeInput, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -666,6 +666,67 @@ enum DesktopBridgeAction {
         #[serde(rename = "relayUrl")]
         relay_url: String,
     },
+    RefreshWakeJobs {
+        #[serde(rename = "machineId")]
+        machine_id: Option<String>,
+    },
+    ScheduleWake {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        title: String,
+        #[serde(rename = "wakeKind")]
+        wake_kind: String,
+        action: Option<String>,
+        #[serde(rename = "continuationPrompt")]
+        continuation_prompt: Option<String>,
+        timezone: String,
+        #[serde(rename = "runAtMs")]
+        run_at_ms: Option<i64>,
+        #[serde(rename = "delayMs")]
+        delay_ms: Option<i64>,
+        #[serde(rename = "intervalMs")]
+        interval_ms: Option<i64>,
+        #[serde(rename = "cronExpr")]
+        cron_expr: Option<String>,
+        #[serde(rename = "misfirePolicy")]
+        misfire_policy: Option<String>,
+        #[serde(rename = "maxRetries")]
+        max_retries: Option<u32>,
+        #[serde(rename = "minIntervalMs")]
+        min_interval_ms: Option<i64>,
+        #[serde(rename = "idempotencyKey")]
+        idempotency_key: Option<String>,
+        #[serde(rename = "permissionMode")]
+        permission_mode: Option<PermissionMode>,
+        #[serde(rename = "projectId")]
+        project_id: Option<String>,
+    },
+    PauseWake {
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
+    ResumeWake {
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
+    CancelWake {
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
+    DeleteWake {
+        #[serde(rename = "jobId")]
+        job_id: String,
+    },
+    RefreshUsage {
+        #[serde(rename = "machineId")]
+        machine_id: Option<String>,
+    },
+    RefreshRuntimes {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+    },
     SignOut,
 }
 
@@ -995,6 +1056,56 @@ async fn handle_bridge_action(
         DesktopBridgeAction::ConnectLiveRelay { relay_url } => {
             ClientAction::ConnectLiveRelay { relay_url }
         }
+        DesktopBridgeAction::RefreshWakeJobs { machine_id } => {
+            ClientAction::RefreshWakeJobs { machine_id }
+        }
+        DesktopBridgeAction::ScheduleWake {
+            thread_id,
+            machine_id,
+            title,
+            wake_kind,
+            action,
+            continuation_prompt,
+            timezone,
+            run_at_ms,
+            delay_ms,
+            interval_ms,
+            cron_expr,
+            misfire_policy,
+            max_retries,
+            min_interval_ms,
+            idempotency_key,
+            permission_mode,
+            project_id,
+        } => ClientAction::ScheduleWake(ScheduleWakeInput {
+            thread_id,
+            machine_id,
+            title,
+            kind: wake_kind,
+            action,
+            continuation_prompt,
+            timezone,
+            run_at_ms,
+            delay_ms,
+            interval_ms,
+            cron_expr,
+            misfire_policy,
+            max_retries,
+            min_interval_ms,
+            idempotency_key,
+            permission_mode,
+            project_id,
+        }),
+        DesktopBridgeAction::PauseWake { job_id } => ClientAction::PauseWake { job_id },
+        DesktopBridgeAction::ResumeWake { job_id } => ClientAction::ResumeWake { job_id },
+        DesktopBridgeAction::CancelWake { job_id } => ClientAction::CancelWake { job_id },
+        DesktopBridgeAction::DeleteWake { job_id } => ClientAction::DeleteWake { job_id },
+        DesktopBridgeAction::RefreshUsage { machine_id } => {
+            ClientAction::RefreshUsage { machine_id }
+        }
+        DesktopBridgeAction::RefreshRuntimes { machine_id } => {
+            ClientAction::RefreshRuntimes { machine_id }
+        }
         DesktopBridgeAction::SignOut => ClientAction::SignOut,
     };
 
@@ -1057,6 +1168,19 @@ async fn handle_bridge_action(
                     "sas": sas,
                     "expiresAt": expires_at_ms,
                     "autoCompleting": auto_completing,
+                }),
+                ActionOutcome::WakeJob(job) => json!({
+                    "kind": "wakeJob",
+                    "job": job,
+                }),
+                ActionOutcome::WakeJobs(jobs) => json!({
+                    "kind": "wakeJobs",
+                    "jobs": jobs,
+                }),
+                ActionOutcome::WakeDeleted { job_id, deleted } => json!({
+                    "kind": "wakeDeleted",
+                    "jobId": job_id,
+                    "deleted": deleted,
                 }),
                 ActionOutcome::RelayConnecting => json!({ "kind": "relayConnecting" }),
             };
@@ -1862,6 +1986,76 @@ mod tests {
 
             engine.disconnect_relay();
             server_task.abort();
+        });
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_web_host_enforces_token_and_rejects_demo_wake_without_false_success() {
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_wake_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            // 1. Missing token rejected with 401 on scheduleWake
+            let body = serde_json::to_string(&json!({
+                "kind": "scheduleWake",
+                "threadId": "thr_1",
+                "machineId": "dev_1",
+                "title": "Unauth wake",
+                "wakeKind": "delay",
+                "timezone": "Asia/Shanghai",
+                "delayMs": 60000
+            }))
+            .unwrap();
+            let (st_unauth, _, _) = raw_http(
+                addr,
+                &format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert_eq!(st_unauth, 401);
+
+            // 2. Demo mode rejects real scheduleWake honestly (never fakes success!)
+            let (st_demo, _, resp_demo) = raw_http(
+                addr,
+                &format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+            )
+            .await;
+            assert_eq!(st_demo, 400);
+            let parsed_demo: Value = serde_json::from_str(&resp_demo).unwrap();
+            assert_eq!(parsed_demo["ok"], false);
+
+            // 3. GET /api/desktop/state includes `wakeJobs` array
+            let (st_state, _, state_body) = raw_http(
+                addr,
+                &format!(
+                    "GET /api/desktop/state HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(st_state, 200);
+            let snap: Value = serde_json::from_str(&state_body).unwrap();
+            assert!(snap["state"]["wakeJobs"].is_array());
         });
 
         let _ = std::fs::remove_dir_all(&tmp);

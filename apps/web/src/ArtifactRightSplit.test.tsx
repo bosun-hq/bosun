@@ -336,4 +336,58 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       demo.close();
     }
   });
+
+  it("renders compiled multi-file static site bundles inside right SplitPane (desktop) and single-view (mobile) with strict sandbox & CSP while preserving drafts", () => {
+    const demo = new DemoDataSource();
+    const siteArtifact: ArtifactItem = {
+      kind: "artifact",
+      id: "itm_site_bundle_1",
+      title: "release-metrics-site",
+      artifactKind: "site",
+      version: 1,
+      bytes: 2_600_000,
+      mime: "application/x-tar",
+      state: "active",
+      ts: Date.now(),
+      previewHtml: `<!doctype html><html><head><style data-bosun-bundle-css="styles/main.css">.ok{color:#00684f}</style></head><body><h1>Multi-File Static Metrics</h1><img src="data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=" alt="chart"></body></html>`,
+    };
+    const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(demo)), demo, {
+      thread: (id: string) => {
+        const snap = demo.thread(id);
+        if (!snap || id !== "thr_web_push") return snap;
+        return { ...snap, items: [...snap.items, siteArtifact] };
+      },
+    });
+
+    // Desktop right SplitPane
+    setViewport(1440, 900);
+    const { unmount } = render(<App initialSource={source} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "保留主会话草稿" } });
+    fireEvent.click(screen.getByTestId("artifact-card:itm_site_bundle_1"));
+
+    expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
+    const iframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
+    expect(iframe.getAttribute("sandbox")).toBe("");
+    expect(iframe.getAttribute("referrerpolicy")).toBe("no-referrer");
+    const srcdoc = iframe.getAttribute("srcdoc") ?? "";
+    expect(srcdoc).toContain("script-src 'none'");
+    expect(srcdoc).toContain("connect-src 'none'");
+    expect(srcdoc).toContain("Multi-File Static Metrics");
+    expect(srcdoc).toContain("data:image/svg+xml;base64,");
+    expect((screen.getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("保留主会话草稿");
+    unmount();
+
+    // Mobile single-view preview
+    setViewport(390, 844);
+    const { unmount: unmountMob } = render(<App initialSource={source} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+    fireEvent.click(screen.getByTestId("artifact-card:itm_site_bundle_1"));
+    expect(screen.getByTestId("mobile-artifact-screen")).toBeInTheDocument();
+    const mobIframe = screen.getByTestId("artifact-preview-iframe") as HTMLIFrameElement;
+    expect(mobIframe.getAttribute("sandbox")).toBe("");
+    expect(mobIframe.getAttribute("srcdoc")).toContain("Multi-File Static Metrics");
+    unmountMob();
+    demo.close();
+  });
 });

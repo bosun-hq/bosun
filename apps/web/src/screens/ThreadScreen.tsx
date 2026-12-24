@@ -25,7 +25,7 @@ import {
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
-import { ActiveBrowserShareBanner } from "../components/AutomationPanels.tsx";
+import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
@@ -74,6 +74,7 @@ export function ThreadScreen({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  onManageWakes,
 }: {
   source: BosunDataSource;
   threadId: ThreadId;
@@ -105,6 +106,7 @@ export function ThreadScreen({
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
+  onManageWakes?: (threadId: ThreadId) => void;
 }) {
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
@@ -624,6 +626,16 @@ export function ThreadScreen({
           </div>
         </div>
       )}
+
+      {/* Authoritative Next-Wake Strip directly above Composer (desktop, split child pane, and mobile) */}
+      <ThreadWakeBar
+        source={source}
+        threadId={threadId}
+        {...(machine ? { machineOnline: machine.online } : {})}
+        desktop={desktop}
+        secondary={secondary}
+        {...(onManageWakes ? { onManage: onManageWakes } : {})}
+      />
 
       <MobileComposer
         machine={machine}

@@ -356,7 +356,7 @@ export function ArtifactPreviewPane({
             <div className="bosun-artifact-pane__empty-title">暂无可预览内容</div>
             <div className="bosun-artifact-pane__empty-desc">
               {item.artifactKind === "site"
-                ? "当前 Web 端暂不支持直接展开多文件站点压缩包，请在桌面端外部浏览器查看。"
+                ? "该多文件站点压缩包暂未生成在线静态预览，可重试或在桌面端外部浏览器查看。"
                 : canOpenNativeExternal
                   ? "该产物的正文尚未同步到此预览，可在系统浏览器中打开查看。"
                   : "该产物的正文尚未同步到此客户端，暂无法在此预览。"}

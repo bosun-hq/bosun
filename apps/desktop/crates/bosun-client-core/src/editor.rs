@@ -338,41 +338,14 @@ impl LocalPairClient {
 
     /// Connects to the local relay Unix socket (supports 2 MiB frames).
     pub fn connect_local_relay(explicit_path: Option<&Path>) -> Result<Self, EditorError> {
-        let path = match explicit_path {
-            Some(p) => {
-                if !p.is_absolute()
-                    || p.components().any(|c| matches!(c, Component::ParentDir))
-                    || p.file_name().and_then(|s| s.to_str()) != Some("local-relay.sock")
-                {
-                    return Err(EditorError::LocalPairUnavailable);
-                }
-                p.to_path_buf()
-            }
-            None => run_directory()
-                .ok_or(EditorError::LocalPairUnavailable)?
-                .join("local-relay.sock"),
-        };
+        let path = resolve_local_relay_socket_path(explicit_path)?;
         Self::connect_path(&path, LOCAL_RELAY_MAX_BYTES)
     }
 
     /// Connects to a specific private Unix domain socket after validating parent modes, socket mode (`0600`),
     /// and same-UID peer credentials.
     pub fn connect_path(path: &Path, max_bytes: usize) -> Result<Self, EditorError> {
-        let uid = unsafe { libc::getuid() };
-        let inode = validate_pair_socket_identity(path, uid)?;
-        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
-            .map_err(|_| EditorError::LocalPairUnavailable)?;
-        let addr = SockAddr::unix(path).map_err(|_| EditorError::LocalPairUnavailable)?;
-        socket
-            .connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|_| EditorError::LocalPairUnavailable)?;
-        let stream = UnixStream::from(socket);
-        if !peer_uid_matches(&stream, uid) {
-            return Err(EditorError::LocalPairUnavailable);
-        }
-        if validate_pair_socket_identity(path, uid)? != inode {
-            return Err(EditorError::LocalPairUnavailable);
-        }
+        let (stream, inode, uid) = connect_verified_unix_stream(path)?;
         Ok(Self {
             stream,
             path: path.to_path_buf(),
@@ -541,6 +514,65 @@ fn read_owner_file(path: &Path, max_bytes: u64) -> Option<String> {
 #[cfg(not(unix))]
 fn read_owner_file(_path: &Path, _max_bytes: u64) -> Option<String> {
     None
+}
+
+#[cfg(unix)]
+pub fn resolve_local_relay_socket_path(explicit_path: Option<&Path>) -> Result<PathBuf, EditorError> {
+    match explicit_path {
+        Some(p) => {
+            if !p.is_absolute()
+                || p.components().any(|c| matches!(c, Component::ParentDir))
+                || p.file_name().and_then(|s| s.to_str()) != Some("local-relay.sock")
+            {
+                return Err(EditorError::LocalPairUnavailable);
+            }
+            Ok(p.to_path_buf())
+        }
+        None => Ok(run_directory()
+            .ok_or(EditorError::LocalPairUnavailable)?
+            .join("local-relay.sock")),
+    }
+}
+
+#[cfg(unix)]
+fn connect_verified_unix_stream(path: &Path) -> Result<(UnixStream, (u64, u64), u32), EditorError> {
+    let uid = unsafe { libc::getuid() };
+    let inode = validate_pair_socket_identity(path, uid)?;
+    let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
+        .map_err(|_| EditorError::LocalPairUnavailable)?;
+    let addr = SockAddr::unix(path).map_err(|_| EditorError::LocalPairUnavailable)?;
+    socket
+        .connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|_| EditorError::LocalPairUnavailable)?;
+    let stream = UnixStream::from(socket);
+    if !peer_uid_matches(&stream, uid) {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    if validate_pair_socket_identity(path, uid)? != inode {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    Ok((stream, inode, uid))
+}
+
+#[cfg(unix)]
+pub fn connect_verified_local_relay_stream(
+    explicit_path: Option<&Path>,
+) -> Result<(UnixStream, PathBuf, (u64, u64), u32), EditorError> {
+    let path = resolve_local_relay_socket_path(explicit_path)?;
+    let (stream, inode, uid) = connect_verified_unix_stream(&path)?;
+    Ok((stream, path, inode, uid))
+}
+
+#[cfg(unix)]
+pub fn verify_local_relay_inode(
+    path: &Path,
+    uid: u32,
+    expected_inode: (u64, u64),
+) -> Result<(), EditorError> {
+    if validate_pair_socket_identity(path, uid)? != expected_inode {
+        return Err(EditorError::LocalPairUnavailable);
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

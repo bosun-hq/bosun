@@ -1104,4 +1104,229 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
       vi.useRealTimers();
     }
   });
+
+  it("renders authoritative next-wake strip directly above thread composer with date, timezone, relative time, multiple/paused/fired/offline/child-pane/mobile states, and preserves drafts on manage/cancel", async () => {
+    setViewport(1440, 900);
+    const nowUtc = Date.UTC(2026, 11, 24, 10, 0, 0); // 2026-12-24 18:00 Asia/Shanghai
+    const firstDue = Date.UTC(2026, 11, 25, 1, 0, 0); // 2026-12-25 09:00 Asia/Shanghai
+    const secondDue = Date.UTC(2026, 11, 25, 2, 0, 0); // 2026-12-24 18:00 America/Los_Angeles
+    const childDue = Date.UTC(2026, 11, 24, 11, 30, 0); // 2026-12-24 19:30 Asia/Shanghai
+
+    const listeners = new Set<(ev: DataEvent) => void>();
+    const emit = (ev: DataEvent) => {
+      for (const fn of listeners) fn(ev);
+    };
+    let connState: "connected" | "offline" = "connected";
+    let jobs: WakeJobRecord[] = [
+      {
+        id: "wake_t1_primary",
+        accountId: "acc_test",
+        threadId: "thr_web_push",
+        machineId: "dev_macbook_pro",
+        title: "早间回归检查",
+        kind: "cron",
+        cronExpr: "0 9 * * 1-5",
+        state: "scheduled",
+        timezone: "Asia/Shanghai",
+        nextRunAtMs: firstDue,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "k_p1",
+        permissionMode: "auto_edit",
+        createdAtMs: nowUtc - 60_000,
+        updatedAtMs: nowUtc - 10_000,
+      },
+      {
+        id: "wake_t1_paused",
+        accountId: "acc_test",
+        threadId: "thr_web_push",
+        machineId: "dev_macbook_pro",
+        title: "已暂停的晚间巡检",
+        kind: "delay",
+        state: "paused",
+        timezone: "America/Los_Angeles",
+        nextRunAtMs: secondDue,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "k_p2",
+        permissionMode: "auto_edit",
+        createdAtMs: nowUtc - 60_000,
+        updatedAtMs: nowUtc - 20_000,
+      },
+      {
+        id: "wake_child_1",
+        accountId: "acc_test",
+        threadId: "thr_sub_sw_verify",
+        machineId: "dev_macbook_pro",
+        title: "子会话测试复检",
+        kind: "delay",
+        state: "waiting_online",
+        timezone: "Asia/Shanghai",
+        nextRunAtMs: childDue,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "k_c1",
+        permissionMode: "auto_edit",
+        createdAtMs: nowUtc - 60_000,
+        updatedAtMs: nowUtc - 5_000,
+      },
+    ];
+
+    const cancelCalls: string[] = [];
+    const resumeCalls: string[] = [];
+    const baseDemo = new DemoDataSource(() => nowUtc);
+    const source: BosunDataSource = Object.assign(Object.create(Object.getPrototypeOf(baseDemo)), baseDemo, {
+      connection: () => connState,
+      subscribe: (fn: (ev: DataEvent) => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+      wakeJobs: () => jobs.map(j => ({ ...j })),
+      cancelWake: async (jobId: string) => {
+        cancelCalls.push(jobId);
+        jobs = jobs.map(j => (j.id === jobId ? { ...j, state: "cancelled", revision: j.revision + 1 } : j));
+        emit({ type: "automation" });
+        return jobs.find(j => j.id === jobId)!;
+      },
+      resumeWake: async (jobId: string) => {
+        resumeCalls.push(jobId);
+        jobs = jobs.map(j => (j.id === jobId ? { ...j, state: "scheduled", revision: j.revision + 1 } : j));
+        emit({ type: "automation" });
+        return jobs.find(j => j.id === jobId)!;
+      },
+    });
+
+    vi.useFakeTimers();
+    vi.setSystemTime(nowUtc);
+    try {
+      const { unmount } = render(<App initialSource={source} />);
+
+      fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+
+      // 1. Composer strip appears directly above composer with date, timezone, relative time, title, and +1 expand
+      const wakeBar = screen.getByTestId("thread-wake-bar");
+      expect(within(wakeBar).getByTestId("thread-wake-datetime")).toHaveTextContent("2026-12-25 09:00");
+      expect(within(wakeBar).getByTestId("thread-wake-timezone")).toHaveTextContent("Asia/Shanghai");
+      expect(within(wakeBar).getByTestId("thread-wake-relative")).toHaveTextContent("15 小时后");
+      expect(within(wakeBar).getByTestId("thread-wake-title")).toHaveTextContent("早间回归检查");
+
+      // Enter unsent composer draft before interacting with Wake bar
+      const composer = screen.getByTestId("composer-input") as HTMLTextAreaElement;
+      fireEvent.change(composer, { target: { value: "保留未发送草稿文本" } });
+      expect(composer.value).toBe("保留未发送草稿文本");
+
+      // Expand multiple wakes -> shows paused job in America/Los_Angeles timezone
+      fireEvent.click(within(wakeBar).getByTestId("thread-wake-expand"));
+      const secondaryItem = within(wakeBar).getByTestId("thread-wake-item:wake_t1_paused");
+      expect(secondaryItem).toHaveTextContent("已暂停");
+      expect(secondaryItem).toHaveTextContent("2026-12-24 18:00");
+      expect(secondaryItem).toHaveTextContent("America/Los_Angeles");
+
+      // 2. Open right-split child pane -> child pane independently shows its own `waiting_online` wake strip!
+      fireEvent.click(screen.getByTestId("thread-subtasks-panel:toggle-routine"));
+      fireEvent.click(screen.getByTestId("subtask-locate:itm_sub_1"));
+      const childWakeBar = screen.getByTestId("thread-wake-bar:secondary:thr_sub_sw_verify");
+      expect(within(childWakeBar).getByTestId("thread-wake-state")).toHaveTextContent("等待在线");
+      expect(within(childWakeBar).getByTestId("thread-wake-datetime")).toHaveTextContent("2026-12-24 19:30");
+
+      // 3. Manage opens Tasks -> schedules tab AND returning preserves BOTH parent composer draft & child right-split!
+      fireEvent.click(within(wakeBar).getByTestId("thread-wake-manage"));
+      expect(screen.getByTestId("wake-webhook-panel")).toBeInTheDocument();
+      fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+      const parentComposerValue = () =>
+        (screen.getAllByTestId("composer-input")[0] as HTMLTextAreaElement).value;
+      expect(parentComposerValue()).toBe("保留未发送草稿文本");
+      expect(screen.getByTestId("thread-wake-bar:secondary:thr_sub_sw_verify")).toBeInTheDocument();
+
+      // 4. Cancel primary wake -> advances strip to paused job, shows Resume, AND preserves draft!
+      await act(async () => {
+        fireEvent.click(within(screen.getByTestId("thread-wake-bar")).getByTestId("thread-wake-cancel"));
+        await Promise.resolve();
+      });
+      expect(cancelCalls).toEqual(["wake_t1_primary"]);
+      const afterCancelBar = screen.getByTestId("thread-wake-bar");
+      expect(afterCancelBar.getAttribute("data-primary-wake-id")).toBe("wake_t1_paused");
+      expect(within(afterCancelBar).getByTestId("thread-wake-state")).toHaveTextContent("已暂停");
+      expect(within(afterCancelBar).getByTestId("thread-wake-resume")).toBeInTheDocument();
+      expect(parentComposerValue()).toBe("保留未发送草稿文本");
+
+      // 5. Offline state disables cancel & resume honestly without clearing draft
+      await act(async () => {
+        connState = "offline";
+        emit({ type: "connection", state: "offline" });
+      });
+      expect(within(screen.getByTestId("thread-wake-bar")).getByTestId("thread-wake-offline")).toBeInTheDocument();
+      expect(within(screen.getByTestId("thread-wake-bar")).getByTestId("thread-wake-cancel")).toBeDisabled();
+      expect(within(screen.getByTestId("thread-wake-bar")).getByTestId("thread-wake-resume")).toBeDisabled();
+
+      // Reconnect -> Resume works -> Fired (`completed`) removes strip cleanly!
+      await act(async () => {
+        connState = "connected";
+        emit({ type: "connection", state: "connected" });
+      });
+      await act(async () => {
+        fireEvent.click(within(screen.getByTestId("thread-wake-bar")).getByTestId("thread-wake-resume"));
+        await Promise.resolve();
+      });
+      expect(resumeCalls).toEqual(["wake_t1_paused"]);
+
+      await act(async () => {
+        jobs = jobs.map(j => (j.id === "wake_t1_paused" ? { ...j, state: "completed", lastFiredAtMs: secondDue } : j));
+        emit({ type: "automation" });
+      });
+      expect(screen.queryByTestId("thread-wake-bar")).not.toBeInTheDocument();
+      expect(parentComposerValue()).toBe("保留未发送草稿文本");
+
+      // 6. Switch to thread with no wake -> clean empty, switch to mobile 390px on child thread -> strip renders & preserves draft
+      fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+      expect(screen.queryByTestId("thread-wake-bar")).not.toBeInTheDocument();
+      unmount();
+
+      setViewport(390, 844);
+      jobs = [
+        {
+          id: "wake_mobile_1",
+          accountId: "acc_test",
+          threadId: "thr_web_push",
+          machineId: "dev_macbook_pro",
+          title: "移动端唤醒检查",
+          kind: "at",
+          state: "scheduled",
+          timezone: "Asia/Shanghai",
+          nextRunAtMs: firstDue,
+          misfirePolicy: "coalesce_once",
+          retryCount: 0,
+          maxRetries: 3,
+          minIntervalMs: 60_000,
+          revision: 1,
+          idempotencyKey: "k_mob",
+          permissionMode: "auto_edit",
+          createdAtMs: nowUtc - 60_000,
+          updatedAtMs: nowUtc - 10_000,
+        },
+      ];
+      const { unmount: unmountMob } = render(<App initialSource={source} />);
+      fireEvent.click(screen.getByTestId("thread-row:thr_web_push"));
+      const mobBar = screen.getByTestId("thread-wake-bar");
+      expect(within(mobBar).getByTestId("thread-wake-datetime")).toHaveTextContent("2026-12-25 09:00");
+      expect(within(mobBar).getByTestId("thread-wake-timezone")).toHaveTextContent("Asia/Shanghai");
+      fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "手机草稿" } });
+      fireEvent.click(within(mobBar).getByTestId("thread-wake-manage"));
+      expect(screen.getByTestId("wake-webhook-panel")).toBeInTheDocument();
+      unmountMob();
+      baseDemo.close();
+    } finally {
+      setViewport(1440, 900);
+      vi.useRealTimers();
+    }
+  });
 });

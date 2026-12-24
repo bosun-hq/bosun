@@ -29,9 +29,11 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             name: "MacBook Pro (M4 Max)".into(),
             platform: "macos-arm64".into(),
             online: true,
+            presence_unknown: false,
             is_local: true,
             active_runs: 1,
             permission_cap: Some(PermissionMode::AutoEdit),
+            usage: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
                 RuntimeStatusView {
@@ -47,6 +49,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: Some(0.11),
                     limited: false,
+                    observed_at_ms: Some(DEMO_BASE_TS),
+                    limits: vec![],
+                    quota_groups: vec![],
+                    native_usage: vec![],
+                    login_probe_failed: false,
+                    api_key_auth: false,
                     models: vec![
                         ModelOptionView {
                             id: "claude-sonnet-4-6".into(),
@@ -85,6 +93,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: Some(0.64),
                     limited: false,
+                    observed_at_ms: Some(DEMO_BASE_TS),
+                    limits: vec![],
+                    quota_groups: vec![],
+                    native_usage: vec![],
+                    login_probe_failed: false,
+                    api_key_auth: false,
                     models: vec![
                         ModelOptionView {
                             id: "gpt-5.3-codex".into(),
@@ -124,6 +138,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     permission_cap: Some(PermissionMode::ApprovalRequired),
                     remaining_fraction: None,
                     limited: false,
+                    observed_at_ms: None,
+                    limits: vec![],
+                    quota_groups: vec![],
+                    native_usage: vec![],
+                    login_probe_failed: false,
+                    api_key_auth: false,
                     models: vec![ModelOptionView {
                         id: "gemini-2.5-pro".into(),
                         label: "Gemini 2.5 Pro".into(),
@@ -143,9 +163,11 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             name: "linux-gpu-box".into(),
             platform: "linux-x86_64".into(),
             online: true,
+            presence_unknown: false,
             is_local: false,
             active_runs: 0,
             permission_cap: Some(PermissionMode::AutoEdit),
+            usage: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
                 RuntimeStatusView {
@@ -161,6 +183,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: Some(0.81),
                     limited: false,
+                    observed_at_ms: Some(DEMO_BASE_TS - 12_000),
+                    limits: vec![],
+                    quota_groups: vec![],
+                    native_usage: vec![],
+                    login_probe_failed: false,
+                    api_key_auth: false,
                     models: vec![ModelOptionView {
                         id: "claude-sonnet-4-6".into(),
                         label: "Claude Sonnet 4.6".into(),
@@ -187,6 +215,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: None,
                     limited: false,
+                    observed_at_ms: None,
+                    limits: vec![],
+                    quota_groups: vec![],
+                    native_usage: vec![],
+                    login_probe_failed: false,
+                    api_key_auth: false,
                     models: vec![],
                 },
             ],
@@ -795,6 +829,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         selected_thread_id: Some(thr1_summary.id.clone()),
         active_thread: Some(thr1_detail),
         subtasks,
+        wake_jobs: vec![],
         usage,
         settings: SettingsView {
             relay_url: "wss://relay.bosun.sh/ws".into(),

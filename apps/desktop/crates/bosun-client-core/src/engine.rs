@@ -48,6 +48,8 @@ use crate::local_store::{
 };
 use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
 use crate::power;
+#[cfg(unix)]
+use crate::relay::{prepare_local_direct_relay, spawn_local_unix_relay};
 use crate::relay::{
     BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
     RelayWireMessage, build_signed_command, build_signed_command_with_checkpoint,
@@ -55,12 +57,12 @@ use crate::relay::{
     verify_device_on_relay_ws,
 };
 use crate::state::{
-    AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, MachineView,
-    ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView, PlanDecision,
-    PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption, QueuedMessageView,
-    RuntimeStatusView, SearchHit, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
-    UsageChartStyle, UsageSnapshotView, visible_runtimes,
+    AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, MachineView, ModelOptionView, NoticeTone, PendingAttachment,
+    PendingDeviceJoinView, PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView,
+    QuestionOption, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
+    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
+    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 #[derive(Debug, Error)]
@@ -112,6 +114,40 @@ pub struct CreateThreadRequest {
     pub permission_mode: PermissionMode,
     pub title: Option<String>,
     pub initial_prompt: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScheduleWakeInput {
+    pub thread_id: String,
+    pub machine_id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_prompt: Option<String>,
+    pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delay_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub misfire_policy: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_interval_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idempotency_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
 }
 
 /// Every user-initiated command supported by `ClientEngine::dispatch`.
@@ -230,6 +266,33 @@ pub enum ClientAction {
     },
     ConnectLiveRelay {
         relay_url: String,
+    },
+    /// Connects Mac/Linux desktop `LocalOnly` direct mode to local `bosund` over the verified
+    /// same-UID `local-relay.sock` (reusing persisted local credentials or bootstrapping fresh).
+    ConnectLocalRelay {
+        socket_path: Option<PathBuf>,
+    },
+    RefreshWakeJobs {
+        machine_id: Option<String>,
+    },
+    ScheduleWake(ScheduleWakeInput),
+    PauseWake {
+        job_id: String,
+    },
+    ResumeWake {
+        job_id: String,
+    },
+    CancelWake {
+        job_id: String,
+    },
+    DeleteWake {
+        job_id: String,
+    },
+    RefreshUsage {
+        machine_id: Option<String>,
+    },
+    RefreshRuntimes {
+        machine_id: String,
     },
     SendEmailOtp {
         service_url: String,
@@ -455,6 +518,32 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("ConnectLiveRelay")
                 .field("relay_url", relay_url)
                 .finish(),
+            Self::ConnectLocalRelay { socket_path } => f
+                .debug_struct("ConnectLocalRelay")
+                .field("socket_path", socket_path)
+                .finish(),
+            Self::RefreshWakeJobs { machine_id } => f
+                .debug_struct("RefreshWakeJobs")
+                .field("machine_id", machine_id)
+                .finish(),
+            Self::ScheduleWake(req) => f
+                .debug_struct("ScheduleWake")
+                .field("thread_id", &req.thread_id)
+                .field("machine_id", &req.machine_id)
+                .field("kind", &req.kind)
+                .finish(),
+            Self::PauseWake { job_id } => f.debug_struct("PauseWake").field("job_id", job_id).finish(),
+            Self::ResumeWake { job_id } => f.debug_struct("ResumeWake").field("job_id", job_id).finish(),
+            Self::CancelWake { job_id } => f.debug_struct("CancelWake").field("job_id", job_id).finish(),
+            Self::DeleteWake { job_id } => f.debug_struct("DeleteWake").field("job_id", job_id).finish(),
+            Self::RefreshUsage { machine_id } => f
+                .debug_struct("RefreshUsage")
+                .field("machine_id", machine_id)
+                .finish(),
+            Self::RefreshRuntimes { machine_id } => f
+                .debug_struct("RefreshRuntimes")
+                .field("machine_id", machine_id)
+                .finish(),
             Self::SendEmailOtp { service_url, email } => f
                 .debug_struct("SendEmailOtp")
                 .field("service_url", service_url)
@@ -534,6 +623,12 @@ pub enum ActionOutcome {
         sas: String,
         expires_at_ms: u64,
         auto_completing: bool,
+    },
+    WakeJob(WakeJobView),
+    WakeJobs(Vec<WakeJobView>),
+    WakeDeleted {
+        job_id: String,
+        deleted: bool,
     },
 }
 
@@ -779,6 +874,16 @@ struct EngineData {
     pending_join_responders: HashMap<String, oneshot::Sender<bool>>,
     /// Deduplication set of rendezvous IDs already handled on this session.
     seen_join_announcements: HashSet<String>,
+    /// Verified local-mode account ID while connected directly to local `bosund` (`LocalOnly`).
+    local_direct_account_id: Option<String>,
+    /// Verified local daemon device ID while connected directly to local `bosund` (`LocalOnly`).
+    local_direct_daemon_device: Option<String>,
+    /// Authoritative Wake/Cron jobs grouped by owning machine ID.
+    wake_jobs_by_machine: HashMap<String, Vec<WakeJobView>>,
+    /// Authoritative mapping `job_id -> machine_id` so mutations never guess a machine.
+    wake_owner_machine: HashMap<String, String>,
+    /// Monotonic per-machine mutation generation preventing stale `wake_list` overwrites.
+    wake_mutation_gen: HashMap<String, u64>,
     dev_token: Option<String>,
     relay_handle: Option<RelayHandle>,
     active_stream_tasks: HashMap<String, JoinHandle<()>>,
@@ -863,6 +968,11 @@ impl ClientEngine {
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
                 seen_join_announcements: HashSet::new(),
+                local_direct_account_id: None,
+                local_direct_daemon_device: None,
+                wake_jobs_by_machine: HashMap::new(),
+                wake_owner_machine: HashMap::new(),
+                wake_mutation_gen: HashMap::new(),
                 dev_token: None,
                 relay_handle: None,
                 active_stream_tasks: HashMap::new(),
@@ -1123,6 +1233,7 @@ impl ClientEngine {
             selected_thread_id: None,
             active_thread: None,
             subtasks: vec![],
+            wake_jobs: vec![],
             usage: UsageSnapshotView {
                 window_label: "Last 14 days".into(),
                 total_tokens: 0,
@@ -1196,6 +1307,11 @@ impl ClientEngine {
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
             seen_join_announcements: HashSet::new(),
+            local_direct_account_id: None,
+            local_direct_daemon_device: None,
+            wake_jobs_by_machine: HashMap::new(),
+            wake_owner_machine: HashMap::new(),
+            wake_mutation_gen: HashMap::new(),
             dev_token: config.dev_token,
             relay_handle: None,
             active_stream_tasks: HashMap::new(),
@@ -3049,6 +3165,53 @@ impl ClientEngine {
                 Ok(ActionOutcome::RelayConnecting)
             }
 
+            ClientAction::ConnectLocalRelay { socket_path } => {
+                self.connect_local_relay_internal(socket_path).await?;
+                Ok(ActionOutcome::RelayConnecting)
+            }
+
+            ClientAction::RefreshWakeJobs { machine_id } => {
+                let jobs = self.refresh_wake_jobs_live(machine_id).await?;
+                Ok(ActionOutcome::WakeJobs(jobs))
+            }
+
+            ClientAction::ScheduleWake(input) => {
+                let job = self.schedule_wake_live(input).await?;
+                Ok(ActionOutcome::WakeJob(job))
+            }
+
+            ClientAction::PauseWake { job_id } => {
+                let job = self.mutate_wake_live(&job_id, "wake_pause").await?;
+                Ok(ActionOutcome::WakeJob(job))
+            }
+
+            ClientAction::ResumeWake { job_id } => {
+                let job = self.mutate_wake_live(&job_id, "wake_resume").await?;
+                Ok(ActionOutcome::WakeJob(job))
+            }
+
+            ClientAction::CancelWake { job_id } => {
+                let job = self.mutate_wake_live(&job_id, "wake_cancel").await?;
+                Ok(ActionOutcome::WakeJob(job))
+            }
+
+            ClientAction::DeleteWake { job_id } => {
+                let deleted = self.delete_wake_live(&job_id).await?;
+                Ok(ActionOutcome::WakeDeleted { job_id, deleted })
+            }
+
+            ClientAction::RefreshUsage { machine_id } => {
+                self.refresh_usage_or_runtimes_live(machine_id, "quota_refresh")
+                    .await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::RefreshRuntimes { machine_id } => {
+                self.refresh_usage_or_runtimes_live(Some(machine_id), "runtime_refresh")
+                    .await?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::SendEmailOtp { service_url, email } => {
                 let (http_origin, _) = normalize_service_endpoints(&service_url)?;
                 let client = AccountHttpClient::new(&http_origin)?;
@@ -3720,6 +3883,11 @@ impl ClientEngine {
                 }
                 let world = build_demo_world();
                 d.mode = EngineMode::Demo;
+                d.local_direct_account_id = None;
+                d.local_direct_daemon_device = None;
+                d.wake_jobs_by_machine.clear();
+                d.wake_owner_machine.clear();
+                d.wake_mutation_gen.clear();
                 d.state = world.state;
                 d.thread_details = world.thread_details;
                 d.artifact_blobs = world.artifact_blobs;
@@ -3738,6 +3906,8 @@ impl ClientEngine {
     fn connect_live_relay_internal(&self, relay_url: String) -> Result<(), EngineError> {
         let (account_id, identity, dev_token) = self.mutate(|d| {
             d.mode = EngineMode::Live;
+            d.local_direct_account_id = None;
+            d.local_direct_daemon_device = None;
             d.state.settings.relay_url = relay_url.clone();
             d.state.connection_state = ConnectionState::Connecting;
             if let Some(old) = d.relay_handle.take() {
@@ -3775,6 +3945,10 @@ impl ClientEngine {
                 d.seen_meta_digests.clear();
                 d.pending_outbound_meta.clear();
                 d.latest_discovery_seq.clear();
+                d.wake_jobs_by_machine.clear();
+                d.wake_owner_machine.clear();
+                d.wake_mutation_gen.clear();
+                d.state.wake_jobs.clear();
             }
             d.subscribed_threads.clear();
             d.thread_meta_subs.clear();
@@ -3802,6 +3976,523 @@ impl ClientEngine {
                 engine.handle_relay_event(ev);
             }
         });
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    async fn connect_local_relay_internal(
+        &self,
+        socket_path: Option<PathBuf>,
+    ) -> Result<(), EngineError> {
+        {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(guard.state.auth_state, AuthState::SignedIn { .. }) {
+                return Err(EngineError::InvalidInput(
+                    "已登录云端账号时请使用中继连接，避免覆盖账号上下文。".into(),
+                ));
+            }
+        }
+        let prep = prepare_local_direct_relay(
+            socket_path.as_deref(),
+            self.inner.credentials.as_ref(),
+            Duration::from_secs(10),
+        )
+        .await?;
+
+        self.mutate(|d| {
+            for (_, h) in d.active_stream_tasks.drain() {
+                h.abort();
+            }
+            if let Some(old) = d.relay_handle.take() {
+                old.close();
+            }
+            d.mode = EngineMode::Live;
+            d.identity = prep.identity.clone();
+            d.hlc_clock = HlcClock::new(prep.identity.device.clone());
+            d.local_direct_account_id = Some(prep.account_id.clone());
+            d.local_direct_daemon_device = Some(prep.daemon_device.clone());
+            d.device_list = DeviceList::new(&prep.account_id).ok();
+            d.keyring = Some(Keyring::new(&prep.account_id));
+            d.local_device_revoked = false;
+            d.devs_synced = false;
+            d.last_devs_after = None;
+            d.grant_cursor = 0;
+            d.last_grants_after = None;
+            d.last_discs_after = None;
+            d.verified_grant_envelopes.clear();
+            d.verified_disc_envelopes.clear();
+            d.pending_dev_entries.clear();
+            d.pending_grants.clear();
+            d.pending_discoveries.clear();
+            d.pending_records.clear();
+            d.subscribed_threads.clear();
+            d.thread_record_heads.clear();
+            d.thread_latest_incoming_pos.clear();
+            d.thread_streams.clear();
+            d.thread_meta_states.clear();
+            d.thread_meta_cursors.clear();
+            d.thread_meta_subs.clear();
+            d.seen_meta_digests.clear();
+            d.pending_outbound_meta.clear();
+            d.online_devices.clear();
+            d.latest_discovery_seq.clear();
+            d.machine_permission_caps.clear();
+            d.machine_runtime_caps.clear();
+            d.machine_sign_pks.clear();
+            d.machine_box_pks.clear();
+            d.verified_thread_headers.clear();
+            d.wake_jobs_by_machine.clear();
+            d.wake_owner_machine.clear();
+            d.wake_mutation_gen.clear();
+            d.state.auth_state = AuthState::LocalOnly;
+            d.state.onboarding_completed = true;
+            d.state.settings.local_daemon_running = true;
+            d.state.connection_state = ConnectionState::Connecting;
+            d.state.wake_jobs.clear();
+            Ok(())
+        })?;
+
+        let (handle, mut events) = spawn_local_unix_relay(
+            prep.socket_path,
+            prep.account_id,
+            prep.identity,
+            BackoffSchedule::default(),
+            Duration::from_secs(10),
+        )?;
+        {
+            let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard.relay_handle = Some(handle);
+        }
+
+        let engine = self.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = events.recv().await {
+                engine.handle_relay_event(ev);
+            }
+        });
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    async fn connect_local_relay_internal(
+        &self,
+        _socket_path: Option<PathBuf>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::InvalidInput(
+            "本地直连通道仅支持 Unix 域套接字平台。".into(),
+        ))
+    }
+
+    fn sync_wake_jobs_state(d: &mut EngineData) {
+        let mut all: Vec<WakeJobView> = Vec::new();
+        d.wake_owner_machine.clear();
+        for (machine_id, jobs) in &d.wake_jobs_by_machine {
+            for job in jobs {
+                d.wake_owner_machine
+                    .insert(job.id.clone(), machine_id.clone());
+                all.push(job.clone());
+            }
+        }
+        all.sort_by(|a, b| {
+            b.updated_at_ms
+                .cmp(&a.updated_at_ms)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        d.state.wake_jobs = all;
+    }
+
+    fn require_live_wake_mode(&self) -> Result<(), EngineError> {
+        let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.mode == EngineMode::Demo {
+            return Err(EngineError::InvalidInput(
+                "演示模式不执行真实定时唤醒调度，请连接本地守护进程或在线中继。".into(),
+            ));
+        }
+        if guard.local_device_revoked {
+            return Err(EngineError::DeviceRevoked(guard.identity.device.clone()));
+        }
+        if guard.state.connection_state != ConnectionState::Connected {
+            return Err(EngineError::Relay(RelayError::Closed));
+        }
+        Ok(())
+    }
+
+    fn resolve_target_machines(&self, machine_id: Option<&str>) -> Result<Vec<String>, EngineError> {
+        let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mid) = machine_id {
+            let trimmed = mid.trim();
+            if trimmed.is_empty() {
+                return Err(EngineError::InvalidInput("machineId is required".into()));
+            }
+            let active = match guard.device_list.as_ref().filter(|l| l.head().is_some()) {
+                Some(list) => list
+                    .require_active(trimmed, Some(DeviceRole::Machine))
+                    .is_ok(),
+                None => guard.machine_box_pks.contains_key(trimmed),
+            };
+            if !active {
+                return Err(EngineError::MachineNotFound(trimmed.to_owned()));
+            }
+            return Ok(vec![trimmed.to_owned()]);
+        }
+        let mut targets: Vec<String> = guard
+            .state
+            .machines
+            .iter()
+            .filter(|m| m.online)
+            .map(|m| m.id.clone())
+            .collect();
+        if targets.is_empty()
+            && let Some(ref local_dev) = guard.local_direct_daemon_device
+            && guard.online_devices.contains(local_dev)
+        {
+            targets.push(local_dev.clone());
+        }
+        Ok(targets)
+    }
+
+    async fn refresh_wake_jobs_live(
+        &self,
+        machine_id: Option<String>,
+    ) -> Result<Vec<WakeJobView>, EngineError> {
+        self.require_live_wake_mode()?;
+        let targets = self.resolve_target_machines(machine_id.as_deref())?;
+        if targets.is_empty() {
+            if let Some(mid) = machine_id {
+                return Err(EngineError::MachineNotFound(mid));
+            }
+            return Ok(self.state().wake_jobs);
+        }
+
+        let mut first_err: Option<EngineError> = None;
+        let mut refreshed_any = false;
+        for target_machine in targets {
+            let start_gen = {
+                let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                *guard.wake_mutation_gen.get(&target_machine).unwrap_or(&0)
+            };
+            let res = self
+                .send_live_command_and_await_ack_opts(
+                    &target_machine,
+                    &json!({ "op": "wake_list" }),
+                    false,
+                )
+                .await;
+            match res {
+                Ok((_, body)) => {
+                    let Some(arr) = body.get("jobs").and_then(Value::as_array) else {
+                        if first_err.is_none() {
+                            first_err = Some(EngineError::CommandRejected(
+                                "daemon wake_list response missing jobs array".into(),
+                            ));
+                        }
+                        continue;
+                    };
+                    let mut parsed: Vec<WakeJobView> = Vec::with_capacity(arr.len());
+                    let mut parse_failed = false;
+                    for raw_job in arr {
+                        match serde_json::from_value::<WakeJobView>(raw_job.clone()) {
+                            Ok(mut job) => {
+                                if job.machine_id.trim().is_empty() {
+                                    job.machine_id = target_machine.clone();
+                                }
+                                parsed.push(job);
+                            }
+                            Err(err) => {
+                                parse_failed = true;
+                                if first_err.is_none() {
+                                    first_err = Some(EngineError::CommandRejected(format!(
+                                        "invalid wake_list job entry: {err}"
+                                    )));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if parse_failed {
+                        continue;
+                    }
+                    refreshed_any = true;
+                    let _ = self.mutate(|d| {
+                        let current_gen =
+                            *d.wake_mutation_gen.get(&target_machine).unwrap_or(&0);
+                        if current_gen != start_gen {
+                            return Ok(());
+                        }
+                        d.wake_jobs_by_machine.insert(target_machine.clone(), parsed);
+                        Self::sync_wake_jobs_state(d);
+                        Ok(())
+                    });
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if !refreshed_any
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
+        Ok(self.state().wake_jobs)
+    }
+
+    async fn schedule_wake_live(
+        &self,
+        input: ScheduleWakeInput,
+    ) -> Result<WakeJobView, EngineError> {
+        self.require_live_wake_mode()?;
+        let thread_id = input.thread_id.trim();
+        let machine_id = input.machine_id.trim();
+        let title = input.title.trim();
+        let kind = input.kind.trim();
+        if thread_id.is_empty() || machine_id.is_empty() || title.is_empty() {
+            return Err(EngineError::InvalidInput(
+                "threadId, machineId, and title are required".into(),
+            ));
+        }
+        if !matches!(kind, "at" | "delay" | "next_check" | "cron" | "ci_wait") {
+            return Err(EngineError::InvalidInput(format!(
+                "unsupported wake kind: {kind}"
+            )));
+        }
+        let action = input.action.as_deref().unwrap_or("notify_only");
+        if !matches!(action, "notify_only" | "continue_thread") {
+            return Err(EngineError::InvalidInput(format!(
+                "unsupported wake action: {action}"
+            )));
+        }
+        let continuation_prompt = input
+            .continuation_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if action == "continue_thread" && continuation_prompt.is_none() {
+            return Err(EngineError::InvalidInput(
+                "continuationPrompt is required for continue_thread wake jobs".into(),
+            ));
+        }
+        let timezone = if input.timezone.trim().is_empty() {
+            "UTC".to_owned()
+        } else {
+            input.timezone.trim().to_owned()
+        };
+        let mut payload = json!({
+            "op": "wake_schedule",
+            "thread": thread_id,
+            "machineId": machine_id,
+            "title": title,
+            "kind": kind,
+            "action": action,
+            "timezone": timezone,
+            "misfirePolicy": input.misfire_policy.as_deref().unwrap_or("coalesce_once"),
+        });
+        let map = payload.as_object_mut().unwrap();
+        if let Some(prompt) = continuation_prompt {
+            map.insert("continuationPrompt".into(), json!(prompt));
+        }
+        if let Some(v) = input.run_at_ms {
+            map.insert("runAtMs".into(), json!(v));
+        }
+        if let Some(v) = input.delay_ms {
+            map.insert("delayMs".into(), json!(v));
+        }
+        if let Some(v) = input.interval_ms {
+            map.insert("intervalMs".into(), json!(v));
+        }
+        if let Some(ref expr) = input.cron_expr
+            && !expr.trim().is_empty()
+        {
+            map.insert("cronExpr".into(), json!(expr.trim()));
+        }
+        if let Some(v) = input.max_retries {
+            map.insert("maxRetries".into(), json!(v));
+        }
+        if let Some(v) = input.min_interval_ms {
+            map.insert("minIntervalMs".into(), json!(v));
+        }
+        if let Some(ref key) = input.idempotency_key
+            && !key.trim().is_empty()
+        {
+            map.insert("idempotencyKey".into(), json!(key.trim()));
+        }
+        if let Some(mode) = input.permission_mode {
+            map.insert(
+                "permissionMode".into(),
+                json!(permission_mode_wire_str(mode)),
+            );
+        }
+        if let Some(ref pid) = input.project_id
+            && !pid.trim().is_empty()
+        {
+            map.insert("projectId".into(), json!(pid.trim()));
+        }
+
+        let (_, body) = self
+            .send_live_command_and_await_ack_opts(machine_id, &payload, true)
+            .await?;
+        let raw_job = body.get("job").cloned().ok_or_else(|| {
+            EngineError::CommandRejected("daemon wake_schedule ACK missing authoritative job".into())
+        })?;
+        let mut job: WakeJobView = serde_json::from_value(raw_job).map_err(|e| {
+            EngineError::CommandRejected(format!("invalid wake_schedule job ACK: {e}"))
+        })?;
+        if job.id.trim().is_empty() {
+            return Err(EngineError::CommandRejected(
+                "daemon wake_schedule ACK returned empty job id".into(),
+            ));
+        }
+        if job.machine_id.trim().is_empty() {
+            job.machine_id = machine_id.to_owned();
+        }
+        let owner_machine = job.machine_id.clone();
+        self.mutate(|d| {
+            let mut_gen = d.wake_mutation_gen.entry(owner_machine.clone()).or_insert(0);
+            *mut_gen = mut_gen.saturating_add(1);
+            let list = d.wake_jobs_by_machine.entry(owner_machine).or_default();
+            if let Some(existing) = list.iter_mut().find(|j| j.id == job.id) {
+                *existing = job.clone();
+            } else {
+                list.push(job.clone());
+            }
+            Self::sync_wake_jobs_state(d);
+            Ok(())
+        })?;
+        Ok(job)
+    }
+
+    async fn mutate_wake_live(
+        &self,
+        job_id: &str,
+        op: &str,
+    ) -> Result<WakeJobView, EngineError> {
+        self.require_live_wake_mode()?;
+        let machine_id = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .wake_owner_machine
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| EngineError::RequestNotFound(job_id.to_owned()))?
+        };
+        let (_, body) = self
+            .send_live_command_and_await_ack_opts(
+                &machine_id,
+                &json!({ "op": op, "jobId": job_id }),
+                true,
+            )
+            .await?;
+        let raw_job = body.get("job").cloned().ok_or_else(|| {
+            EngineError::CommandRejected(format!("daemon {op} ACK missing authoritative job"))
+        })?;
+        let mut job: WakeJobView = serde_json::from_value(raw_job).map_err(|e| {
+            EngineError::CommandRejected(format!("invalid {op} job ACK: {e}"))
+        })?;
+        if job.id != job_id {
+            return Err(EngineError::CommandRejected(format!(
+                "daemon {op} ACK job id mismatch"
+            )));
+        }
+        if job.machine_id.trim().is_empty() {
+            job.machine_id = machine_id.clone();
+        }
+        self.mutate(|d| {
+            let mut_gen = d.wake_mutation_gen.entry(machine_id.clone()).or_insert(0);
+            *mut_gen = mut_gen.saturating_add(1);
+            let list = d.wake_jobs_by_machine.entry(machine_id).or_default();
+            if let Some(existing) = list.iter_mut().find(|j| j.id == job.id) {
+                *existing = job.clone();
+            } else {
+                list.push(job.clone());
+            }
+            Self::sync_wake_jobs_state(d);
+            Ok(())
+        })?;
+        Ok(job)
+    }
+
+    async fn delete_wake_live(&self, job_id: &str) -> Result<bool, EngineError> {
+        self.require_live_wake_mode()?;
+        let machine_id = {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .wake_owner_machine
+                .get(job_id)
+                .cloned()
+                .ok_or_else(|| EngineError::RequestNotFound(job_id.to_owned()))?
+        };
+        let (_, body) = self
+            .send_live_command_and_await_ack_opts(
+                &machine_id,
+                &json!({ "op": "wake_delete", "jobId": job_id }),
+                true,
+            )
+            .await?;
+        if body.get("deleted").and_then(Value::as_bool) != Some(true) {
+            return Err(EngineError::CommandRejected(
+                "daemon did not confirm wake_delete".into(),
+            ));
+        }
+        self.mutate(|d| {
+            let mut_gen = d.wake_mutation_gen.entry(machine_id.clone()).or_insert(0);
+            *mut_gen = mut_gen.saturating_add(1);
+            if let Some(list) = d.wake_jobs_by_machine.get_mut(&machine_id) {
+                list.retain(|j| j.id != job_id);
+            }
+            Self::sync_wake_jobs_state(d);
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
+    async fn refresh_usage_or_runtimes_live(
+        &self,
+        machine_id: Option<String>,
+        op: &str,
+    ) -> Result<(), EngineError> {
+        {
+            let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.mode == EngineMode::Demo {
+                return Ok(());
+            }
+            if guard.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(guard.identity.device.clone()));
+            }
+            if guard.state.connection_state != ConnectionState::Connected {
+                return Err(EngineError::Relay(RelayError::Closed));
+            }
+        }
+        let targets = self.resolve_target_machines(machine_id.as_deref())?;
+        if targets.is_empty() {
+            if let Some(mid) = machine_id {
+                return Err(EngineError::MachineNotFound(mid));
+            }
+            return Ok(());
+        }
+        let mut first_err: Option<EngineError> = None;
+        let mut succeeded = false;
+        for target in targets {
+            match self
+                .send_live_command_and_await_ack_opts(&target, &json!({ "op": op }), false)
+                .await
+            {
+                Ok(_) => succeeded = true,
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
+        }
+        if !succeeded
+            && let Some(err) = first_err
+        {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -3878,6 +4569,12 @@ impl ClientEngine {
                 old.close();
             }
             d.mode = EngineMode::Live;
+            d.local_direct_account_id = None;
+            d.local_direct_daemon_device = None;
+            d.wake_jobs_by_machine.clear();
+            d.wake_owner_machine.clear();
+            d.wake_mutation_gen.clear();
+            d.state.wake_jobs.clear();
             d.identity = device.clone();
             d.hlc_clock = HlcClock::new(device.device.clone());
             d.device_list = verified_list;
@@ -3994,6 +4691,11 @@ impl ClientEngine {
                 let _ = tx.send(false);
             }
             d.seen_join_announcements.clear();
+            d.local_direct_account_id = None;
+            d.local_direct_daemon_device = None;
+            d.wake_jobs_by_machine.clear();
+            d.wake_owner_machine.clear();
+            d.wake_mutation_gen.clear();
             d.thread_details.clear();
             d.artifact_blobs.clear();
             d.state.auth_state = AuthState::SignedOut;
@@ -4006,6 +4708,7 @@ impl ClientEngine {
             d.state.selected_thread_id = None;
             d.state.active_thread = None;
             d.state.subtasks.clear();
+            d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
         })?;
@@ -4363,6 +5066,16 @@ impl ClientEngine {
         target_machine_id: &str,
         payload: &Value,
     ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_and_await_ack_opts(target_machine_id, payload, true)
+            .await
+    }
+
+    async fn send_live_command_and_await_ack_opts(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+    ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, String>>();
         let (identity, box_pk, relay_handle, checkpoint) = {
@@ -4397,7 +5110,8 @@ impl ClientEngine {
                 let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                 guard.pending_cmd_acks.remove(cmd_id);
             }
-            if let Ok(store_guard) = self.inner.store.lock()
+            if persist_outbox
+                && let Ok(store_guard) = self.inner.store.lock()
                 && let Some(store) = store_guard.as_ref()
             {
                 let _ = store.acknowledge_command(cmd_id);
@@ -4421,7 +5135,7 @@ impl ClientEngine {
                 return Err(EngineError::Relay(err));
             }
         };
-        {
+        if persist_outbox {
             let store_guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(store) = store_guard.as_ref() {
                 store.enqueue_command(&cmd_id, payload)?;
@@ -4512,6 +5226,7 @@ impl ClientEngine {
 
     fn handle_relay_event(&self, event: RelayEvent) {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        let mut hydrate_local_wakes: Option<String> = None;
         let _ = self.mutate(|d| {
             match event {
                 RelayEvent::Connecting { attempt } => {
@@ -4763,6 +5478,10 @@ impl ClientEngine {
                                     Some(format!("next={next}")),
                                 );
                             }
+                        } else if let Some(ref local_dev) = d.local_direct_daemon_device
+                            && d.online_devices.contains(local_dev)
+                        {
+                            hydrate_local_wakes = Some(local_dev.clone());
                         }
                     }
                     RelayWireMessage::Record {
@@ -4907,6 +5626,9 @@ impl ClientEngine {
                     RelayWireMessage::Presence { device, online } => {
                         if online {
                             d.online_devices.insert(device.clone());
+                            if d.local_direct_daemon_device.as_deref() == Some(device.as_str()) {
+                                hydrate_local_wakes = Some(device.clone());
+                            }
                         } else {
                             d.online_devices.remove(&device);
                         }
@@ -5057,6 +5779,12 @@ impl ClientEngine {
                 }
             });
         }
+        if let Some(target_machine) = hydrate_local_wakes {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
+            });
+        }
     }
 }
 
@@ -5066,7 +5794,8 @@ fn active_account_id(d: &EngineData) -> String {
     }
     match &d.state.auth_state {
         AuthState::SignedIn { account_id, .. } => account_id.clone(),
-        _ => String::new(),
+        AuthState::LocalOnly => d.local_direct_account_id.clone().unwrap_or_default(),
+        AuthState::SignedOut => String::new(),
     }
 }
 
@@ -5527,8 +6256,18 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                 .filter_map(|rt| {
                     let rt_id = rt.get("id").and_then(Value::as_str).and_then(parse_wire_runtime_id)?;
                     let installed = rt.get("installed").and_then(Value::as_bool).unwrap_or(true);
-                    let logged_in = rt.get("login").and_then(Value::as_str) == Some("logged_in")
+                    let login_str = rt.get("login").and_then(Value::as_str);
+                    let logged_in = login_str == Some("logged_in")
                         || rt.get("loggedIn").and_then(Value::as_bool) == Some(true);
+                    let login_probe_failed = rt
+                        .get("loginProbeFailed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                        || login_str == Some("unknown");
+                    let api_key_auth = rt
+                        .get("apiKeyAuth")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
                     let healthy = rt.get("healthy").and_then(Value::as_bool).unwrap_or(true);
                     let enabled = !disabled_rts.contains(&rt_id);
                     let version = rt.get("version").and_then(Value::as_str).map(str::to_owned);
@@ -5593,24 +6332,37 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                                 .collect()
                         })
                         .unwrap_or_default();
-                    let (remaining_fraction, limited) = rt
+                    let raw_limits: Vec<Value> = rt
                         .get("limits")
                         .and_then(Value::as_array)
-                        .and_then(|limits| {
-                            limits.iter().find_map(|lim| {
-                                let rem = lim.get("remaining").and_then(Value::as_f64);
-                                let is_lim = lim
-                                    .get("limited")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false);
-                                if rem.is_some() || is_lim {
-                                    Some((rem, is_lim))
-                                } else {
-                                    None
-                                }
-                            })
-                        })
-                        .unwrap_or((None, false));
+                        .cloned()
+                        .unwrap_or_default();
+                    let raw_quota_groups: Vec<Value> = rt
+                        .get("quotaGroups")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let raw_native_usage: Vec<Value> = rt
+                        .get("nativeUsage")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let observed_at_ms = raw_limits
+                        .iter()
+                        .filter_map(|lim| lim.get("observedAt").and_then(Value::as_i64))
+                        .chain(
+                            raw_quota_groups
+                                .iter()
+                                .filter_map(|grp| grp.get("windows").and_then(Value::as_array))
+                                .flatten()
+                                .filter_map(|win| win.get("observedAt").and_then(Value::as_i64)),
+                        )
+                        .max()
+                        .or(Some(last_seen_ms));
+                    let (remaining_fraction, limited) = extract_scalar_quota_fallback(
+                        &raw_limits,
+                        &raw_quota_groups,
+                    );
                     let default_model = models
                         .iter()
                         .find(|m| m.is_default)
@@ -5630,6 +6382,12 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         permission_cap: rt_cap,
                         remaining_fraction,
                         limited,
+                        observed_at_ms,
+                        limits: raw_limits,
+                        quota_groups: raw_quota_groups,
+                        native_usage: raw_native_usage,
+                        login_probe_failed,
+                        api_key_auth,
                         models,
                     })
                 })
@@ -5642,14 +6400,18 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         .values()
         .filter(|t| t.summary.machine_id == machine_id && t.is_running)
         .count() as u32;
+    let is_local = d.local_direct_daemon_device.as_deref() == Some(machine_id);
+    let machine_usage = inventory.get("usage").cloned();
     let machine_view = MachineView {
         id: machine_id.to_owned(),
         name: name.clone(),
         platform,
         online,
-        is_local: false,
+        presence_unknown: false,
+        is_local,
         active_runs,
         permission_cap: machine_cap,
+        usage: machine_usage,
         runtimes,
         last_seen_ms,
     };
@@ -5658,6 +6420,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
     } else {
         d.state.machines.push(machine_view);
     }
+    rebuild_live_quota_bars(&mut d.state);
 
     // Upsert verified machine projects (deduplicated by machine_id + project_id)
     if let Some(proj_arr) = inventory.get("projects").and_then(Value::as_array) {
@@ -7979,6 +8742,140 @@ fn apply_verified_record_body(
 
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);
+}
+
+fn extract_scalar_quota_fallback(
+    limits: &[Value],
+    quota_groups: &[Value],
+) -> (Option<f64>, bool) {
+    for lim in limits {
+        let rem = lim.get("remaining").and_then(Value::as_f64);
+        let is_lim = lim.get("limited").and_then(Value::as_bool).unwrap_or(false);
+        if rem.is_some() || is_lim {
+            return (rem, is_lim);
+        }
+    }
+    for grp in quota_groups {
+        if let Some(windows) = grp.get("windows").and_then(Value::as_array) {
+            for win in windows {
+                let rem = win.get("remaining").and_then(Value::as_f64);
+                let is_lim = win.get("limited").and_then(Value::as_bool).unwrap_or(false);
+                if rem.is_some() || is_lim {
+                    return (rem, is_lim);
+                }
+            }
+        }
+    }
+    (None, false)
+}
+
+fn format_reset_in_label(reset_at_ms: i64, now: i64) -> String {
+    let diff_ms = reset_at_ms - now;
+    if diff_ms <= 0 {
+        return "即将重置".into();
+    }
+    let mins = (diff_ms + 59_999) / 60_000;
+    if mins < 60 {
+        return format!("{mins}m 后重置");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    if hours < 24 {
+        return if rem_mins > 0 {
+            format!("{hours}h {rem_mins}m 后重置")
+        } else {
+            format!("{hours}h 后重置")
+        };
+    }
+    let days = hours / 24;
+    let rem_hours = hours % 24;
+    if rem_hours > 0 {
+        format!("{days}d {rem_hours}h 后重置")
+    } else {
+        format!("{days}d 后重置")
+    }
+}
+
+fn rebuild_live_quota_bars(state: &mut AppState) {
+    let now = now_ms();
+    let mut bars: Vec<QuotaBarView> = Vec::new();
+    for m in &state.machines {
+        for rt in &m.runtimes {
+            if !rt.logged_in || !rt.enabled || !rt.installed {
+                continue;
+            }
+            let mut added = false;
+            for (idx, lim) in rt.limits.iter().enumerate() {
+                let rem = lim.get("remaining").and_then(Value::as_f64);
+                let is_lim = lim.get("limited").and_then(Value::as_bool).unwrap_or(false);
+                let Some(rem_val) = rem.or(if is_lim { Some(0.0) } else { None }) else {
+                    continue;
+                };
+                let clamped = rem_val.clamp(0.0, 1.0);
+                let win = lim
+                    .get("window")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let resets_in_label = lim
+                    .get("resetAt")
+                    .and_then(Value::as_i64)
+                    .map(|r| format_reset_in_label(r, now))
+                    .unwrap_or_default();
+                bars.push(QuotaBarView {
+                    id: format!("{}:{}:{idx}", m.id, runtime_wire_str(rt.id)),
+                    runtime: rt.id,
+                    label: format!("{} ({win})", rt.display_name),
+                    remaining_fraction: clamped,
+                    used_fraction: (1.0 - clamped).clamp(0.0, 1.0),
+                    low_remaining_warning: is_lim || clamped <= 0.15,
+                    resets_in_label,
+                });
+                added = true;
+            }
+            if !added {
+                for grp in &rt.quota_groups {
+                    let grp_label = grp
+                        .get("label")
+                        .and_then(Value::as_str)
+                        .or_else(|| grp.get("key").and_then(Value::as_str))
+                        .unwrap_or(rt.display_name.as_str());
+                    if let Some(windows) = grp.get("windows").and_then(Value::as_array) {
+                        for (idx, win) in windows.iter().enumerate() {
+                            let rem = win.get("remaining").and_then(Value::as_f64);
+                            let is_lim = win
+                                .get("limited")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                            let Some(rem_val) = rem.or(if is_lim { Some(0.0) } else { None }) else {
+                                continue;
+                            };
+                            let clamped = rem_val.clamp(0.0, 1.0);
+                            let resets_in_label = win
+                                .get("resetAt")
+                                .and_then(Value::as_i64)
+                                .map(|r| format_reset_in_label(r, now))
+                                .unwrap_or_default();
+                            bars.push(QuotaBarView {
+                                id: format!(
+                                    "{}:{}:{}:{idx}",
+                                    m.id,
+                                    runtime_wire_str(rt.id),
+                                    grp.get("key").and_then(Value::as_str).unwrap_or("default")
+                                ),
+                                runtime: rt.id,
+                                label: grp_label.to_owned(),
+                                remaining_fraction: clamped,
+                                used_fraction: (1.0 - clamped).clamp(0.0, 1.0),
+                                low_remaining_warning: is_lim || clamped <= 0.15,
+                                resets_in_label,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    state.usage.quotas = bars;
 }
 
 fn canonical_permission_mode(mode: PermissionMode) -> PermissionMode {

@@ -24,7 +24,9 @@ import {
 import {
   buildGlobalInboxItems,
   formatRelativeTime,
+  formatWakeDateTimeInTimezone,
   formatWakeTimeInTimezone,
+  selectThreadWakeSummary,
   type BosunDataSource,
   type BrowserShareScope,
   type BrowserShareSessionRecord,
@@ -55,7 +57,11 @@ function isDocumentVisible(): boolean {
  * due times (with bounded follow-up backoff), and on a chained visible interval to catch remote cancellations.
  * Never mutates jobs locally, never persists outbox reads, and never invokes unrelated RPCs.
  */
-function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRecord[]): void {
+function useWakeListReconciler(
+  source: BosunDataSource,
+  jobs: readonly WakeJobRecord[],
+  enabled = true,
+): void {
   const [, setSourceRev] = useState(0);
   const [connected, setConnected] = useState(() => source.connection() === "connected");
   const [visibleEpoch, setVisibleEpoch] = useState(0);
@@ -100,6 +106,7 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
       pollTimerRef.current = null;
     }
     if (
+      !enabled ||
       disposedRef.current ||
       !isDocumentVisible() ||
       source.connection() !== "connected" ||
@@ -111,11 +118,12 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
       pollTimerRef.current = null;
       triggerRef.current("poll");
     }, WAKE_VISIBLE_POLL_MS);
-  }, [source]);
+  }, [source, enabled]);
 
   const trigger = useCallback(
     (reason: "mount" | "foreground" | "due" | "poll", targetMachineId?: MachineId) => {
       if (
+        !enabled ||
         disposedRef.current ||
         !isDocumentVisible() ||
         source.connection() !== "connected" ||
@@ -179,7 +187,7 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
     queuedDueRef.current = { queued: false };
     dueAttemptsRef.current.clear();
 
-    if (!connected || typeof source.refreshWakeJobs !== "function") {
+    if (!enabled || !connected || typeof source.refreshWakeJobs !== "function") {
       clearTimers();
       return () => {
         disposedRef.current = true;
@@ -227,7 +235,7 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
         window.removeEventListener("focus", onFocus);
       }
     };
-  }, [source, connected, trigger, clearTimers]);
+  }, [source, enabled, connected, trigger, clearTimers]);
 
   // 2. Post-due reconciliation timer (bounded backoff if daemon firing lags behind due timestamp)
   const dueSignature = jobs
@@ -240,7 +248,7 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
       clearTimeout(dueTimerRef.current);
       dueTimerRef.current = null;
     }
-    if (!connected || typeof source.refreshWakeJobs !== "function" || !isDocumentVisible()) {
+    if (!enabled || !connected || typeof source.refreshWakeJobs !== "function" || !isDocumentVisible()) {
       return;
     }
 
@@ -294,7 +302,281 @@ function useWakeListReconciler(source: BosunDataSource, jobs: readonly WakeJobRe
         dueTimerRef.current = null;
       }
     };
-  }, [source, connected, dueSignature, visibleEpoch, dueCheckEpoch, trigger]);
+  }, [source, enabled, connected, dueSignature, visibleEpoch, dueCheckEpoch, trigger]);
+}
+
+function wakeStripBadge(job: WakeJobRecord, sessionOffline: boolean, machineOnline?: boolean): {
+  label: string;
+  tone: "info" | "warning" | "neutral";
+} {
+  if (sessionOffline) {
+    return { label: "离线", tone: "warning" };
+  }
+  if (job.state === "running") {
+    return { label: "唤醒中", tone: "info" };
+  }
+  if (job.state === "waiting_online" || machineOnline === false) {
+    return { label: "等待在线", tone: "warning" };
+  }
+  if (job.state === "paused") {
+    return { label: "已暂停", tone: "neutral" };
+  }
+  return { label: "下次唤醒", tone: "info" };
+}
+
+/**
+ * Compact next-wake strip docked directly above the active thread composer (desktop, right-split child pane,
+ * and mobile). Renders strictly authoritative daemon Wake jobs for `threadId` with explicit date, job timezone,
+ * live relative countdown, expandable multi-job list, and manage/resume/cancel controls without disturbing drafts.
+ */
+export function ThreadWakeBar({
+  source,
+  threadId,
+  machineOnline,
+  desktop = false,
+  secondary = false,
+  onManage,
+}: {
+  source: BosunDataSource;
+  threadId: ThreadId;
+  machineOnline?: boolean;
+  desktop?: boolean;
+  secondary?: boolean;
+  onManage?: (threadId: ThreadId) => void;
+}) {
+  const allJobs = source.wakeJobs?.() ?? [];
+  const summary = useMemo(() => selectThreadWakeSummary(allJobs, threadId), [allJobs, threadId]);
+  const [expanded, setExpanded] = useState(false);
+  const [busyJobId, setBusyJobId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  // Reconcile authoritative wake_list only while this thread actually has active wake jobs.
+  useWakeListReconciler(source, summary?.all ?? [], summary !== null);
+
+  useEffect(() => {
+    setExpanded(false);
+    setActionError(null);
+    setBusyJobId(null);
+  }, [threadId]);
+
+  useEffect(() => {
+    if (!summary) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, [summary !== null, threadId]);
+
+  if (!summary) return null;
+
+  const { primary, all } = summary;
+  const sessionOffline = source.connection() !== "connected";
+  const canMutate = !sessionOffline;
+  const primaryBadge = wakeStripBadge(primary, sessionOffline, machineOnline);
+  const primaryParts =
+    typeof primary.nextRunAtMs === "number"
+      ? formatWakeDateTimeInTimezone(primary.nextRunAtMs, primary.timezone, nowMs)
+      : null;
+  const primaryTimezone = primaryParts?.timezoneLabel ?? (primary.timezone.trim() || "本地时区");
+
+  const runJobAction = async (jobId: string, label: string, fn: (() => Promise<unknown>) | undefined) => {
+    setActionError(null);
+    if (!canMutate) {
+      setActionError("当前已离线，请恢复连接后再操作定时唤醒。");
+      return;
+    }
+    if (!fn) {
+      setActionError(`当前连接暂不支持${label}。`);
+      return;
+    }
+    setBusyJobId(jobId);
+    try {
+      await fn();
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : `${label}失败`);
+    } finally {
+      setBusyJobId(prev => (prev === jobId ? null : prev));
+    }
+  };
+
+  const dockClass = [
+    "bosun-wake-dock",
+    desktop ? "bosun-wake-dock--desktop" : "",
+    secondary ? "bosun-wake-dock--secondary" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  return (
+    <div
+      className={dockClass}
+      data-testid={secondary ? `thread-wake-bar:secondary:${threadId}` : "thread-wake-bar"}
+      data-thread-id={threadId}
+      data-primary-wake-id={primary.id}
+    >
+      <div className="composer-inner">
+        <div className="bosun-wake-strip" role="region" aria-label="当前会话定时唤醒">
+          <div className="bosun-wake-strip__row">
+            <div className="bosun-wake-strip__main">
+              <div className="bosun-wake-strip__top">
+                <CalendarClock size={13} strokeWidth={1.8} aria-hidden="true" className="bosun-wake-strip__icon" />
+                <span className={`badge badge--${primaryBadge.tone}`} data-testid="thread-wake-state">
+                  {primaryBadge.label}
+                </span>
+                {primaryParts ? (
+                  <span className="bosun-wake-strip__when tabular" data-testid="thread-wake-datetime">
+                    {primaryParts.dateTimeLabel}
+                  </span>
+                ) : (
+                  <span className="bosun-wake-strip__when mono" data-testid="thread-wake-datetime">
+                    {primary.cronExpr ? `cron ${primary.cronExpr}` : primary.kind}
+                  </span>
+                )}
+                <span className="bosun-wake-strip__tz mono" data-testid="thread-wake-timezone">
+                  {primaryTimezone}
+                </span>
+                {primaryParts && (
+                  <span className="bosun-wake-strip__rel tabular" data-testid="thread-wake-relative">
+                    {primary.state === "paused"
+                      ? `已暂停 · ${primaryParts.relativeLabel}`
+                      : primary.state === "running"
+                        ? "触发执行中"
+                        : primaryParts.relativeLabel}
+                  </span>
+                )}
+              </div>
+              <div className="bosun-wake-strip__meta">
+                <span className="bosun-wake-strip__title" data-testid="thread-wake-title">
+                  {primary.title}
+                </span>
+                {sessionOffline && (
+                  <span className="bosun-wake-strip__offline-hint" data-testid="thread-wake-offline">
+                    当前离线，仅展示最近同步计划
+                  </span>
+                )}
+                {!sessionOffline && (primary.state === "waiting_online" || machineOnline === false) && (
+                  <span className="bosun-wake-strip__offline-hint" data-testid="thread-wake-waiting-online">
+                    目标机器离线，恢复在线后合并触发
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="bosun-wake-strip__actions">
+              {all.length > 1 && (
+                <button
+                  type="button"
+                  className="bosun-batch-quiet-btn bosun-wake-strip__btn tabular"
+                  data-testid="thread-wake-expand"
+                  aria-expanded={expanded}
+                  onClick={() => setExpanded(v => !v)}
+                >
+                  {expanded ? <ChevronDown size={12} strokeWidth={1.8} /> : <ChevronRight size={12} strokeWidth={1.8} />}
+                  <span>+{all.length - 1} 个</span>
+                </button>
+              )}
+              {primary.state === "paused" && source.resumeWake && (
+                <button
+                  type="button"
+                  className="bosun-batch-quiet-btn bosun-wake-strip__btn"
+                  data-testid="thread-wake-resume"
+                  disabled={!canMutate || busyJobId === primary.id}
+                  title={!canMutate ? "离线状态暂不可恢复" : "恢复该定时唤醒"}
+                  onClick={() =>
+                    void runJobAction(primary.id, "恢复定时唤醒", () => source.resumeWake!(primary.id))
+                  }
+                >
+                  恢复
+                </button>
+              )}
+              {onManage && (
+                <button
+                  type="button"
+                  className="bosun-batch-quiet-btn bosun-wake-strip__btn"
+                  data-testid="thread-wake-manage"
+                  onClick={() => onManage(threadId)}
+                >
+                  管理
+                </button>
+              )}
+              {source.cancelWake && (
+                <button
+                  type="button"
+                  className="bosun-batch-quiet-btn bosun-wake-strip__btn bosun-wake-strip__btn--danger"
+                  data-testid="thread-wake-cancel"
+                  disabled={!canMutate || busyJobId === primary.id}
+                  title={!canMutate ? "离线状态暂不可取消" : "取消该定时唤醒"}
+                  onClick={() =>
+                    void runJobAction(primary.id, "取消定时唤醒", () => source.cancelWake!(primary.id))
+                  }
+                >
+                  取消
+                </button>
+              )}
+            </div>
+          </div>
+
+          {expanded && all.length > 1 && (
+            <div className="bosun-wake-strip__list" data-testid="thread-wake-list">
+              {all.slice(1).map(job => {
+                const badge = wakeStripBadge(job, sessionOffline, machineOnline);
+                const parts =
+                  typeof job.nextRunAtMs === "number"
+                    ? formatWakeDateTimeInTimezone(job.nextRunAtMs, job.timezone, nowMs)
+                    : null;
+                const tz = parts?.timezoneLabel ?? (job.timezone.trim() || "本地时区");
+                return (
+                  <div key={job.id} className="bosun-wake-strip__item" data-testid={`thread-wake-item:${job.id}`}>
+                    <div className="bosun-wake-strip__item-info">
+                      <span className={`badge badge--${badge.tone}`}>{badge.label}</span>
+                      <span className="bosun-wake-strip__item-title">{job.title}</span>
+                      <span className="bosun-wake-strip__item-when tabular">
+                        {parts ? `${parts.dateTimeLabel} · ${tz} · ${parts.relativeLabel}` : `${job.cronExpr ?? job.kind} · ${tz}`}
+                      </span>
+                    </div>
+                    <div className="bosun-wake-strip__item-actions">
+                      {job.state === "paused" && source.resumeWake && (
+                        <button
+                          type="button"
+                          className="bosun-batch-quiet-btn bosun-wake-strip__btn"
+                          data-testid={`thread-wake-resume:${job.id}`}
+                          disabled={!canMutate || busyJobId === job.id}
+                          onClick={() =>
+                            void runJobAction(job.id, "恢复定时唤醒", () => source.resumeWake!(job.id))
+                          }
+                        >
+                          恢复
+                        </button>
+                      )}
+                      {source.cancelWake && (
+                        <button
+                          type="button"
+                          className="bosun-batch-quiet-btn bosun-wake-strip__btn bosun-wake-strip__btn--danger"
+                          data-testid={`thread-wake-cancel:${job.id}`}
+                          disabled={!canMutate || busyJobId === job.id}
+                          onClick={() =>
+                            void runJobAction(job.id, "取消定时唤醒", () => source.cancelWake!(job.id))
+                          }
+                        >
+                          取消
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {actionError && (
+            <div className="bosun-wake-strip__error" role="alert" data-testid="thread-wake-error">
+              {actionError}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1308,7 +1590,7 @@ export function WakeAndWebhookPanel({
         ) : (
           <div className="bosun-auto-policy-note" data-testid="wake-unavailable-notice">
             <ShieldOff size={15} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-            <span>当前连接暂不支持创建定时唤醒与 Cron 计划（桌面本地桥接暂未开放该写入接口，请在在线中继 Web 会话中使用）。</span>
+            <span>当前连接暂不支持创建定时唤醒与 Cron 计划，请连接本地守护进程或在线中继会话。</span>
           </div>
         )}
 

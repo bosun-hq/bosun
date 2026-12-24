@@ -1,5 +1,17 @@
 import { sealBox, sha256 } from "@bosun/crypto";
-import { ThreadBlobTransfers } from "@bosun/crypto/blob-transfer";
+import {
+  BlobIntegrityError,
+  BlobNetworkError,
+  BlobNotFoundError,
+  BlobQuotaError,
+  BlobStorageUnavailableError,
+  ThreadBlobTransfers,
+} from "@bosun/crypto/blob-transfer";
+import { S3ClientError, UserS3Client } from "@bosun/crypto/s3-client";
+import {
+  AccountSettingsSubscription,
+  readUserS3StorageSetting,
+} from "@bosun/identity/account-settings";
 import {
   authenticateThreadMeta,
   buildCommand,
@@ -46,8 +58,14 @@ import {
   type PermissionMode,
   type ReadPosition,
   type RecordBody,
+  type UserS3StorageConfig,
   type WorkspaceCleanupAfter,
 } from "@bosun/protocol";
+import {
+  compileStaticSiteBundle,
+  MAX_WEB_SINGLE_ARTIFACT_BYTES,
+  MAX_WEB_SITE_ARCHIVE_BYTES,
+} from "./artifact-bundle.ts";
 import { formatRelativeTime } from "./models/format.ts";
 import { runtimeMeta } from "./models/runtime-visibility.ts";
 import type { WebLocalStore } from "./indexeddb-local-store.ts";
@@ -120,6 +138,8 @@ export interface WebLiveSessionOptions {
   commandAckTimeoutMs?: number;
   /** Timeout waiting for relay `push_registered` acknowledgment (ms). Defaults to 5000. */
   pushAckTimeoutMs?: number;
+  /** Optional BYOS S3 client factory override (used by isolated tests without network access). */
+  s3ClientFactory?: (config: UserS3StorageConfig) => Pick<UserS3Client, "downloadBlob">;
   /** When true, restore fails if persisted device keys are absent instead of generating new ones. */
   requireExistingKeys?: boolean;
 }
@@ -597,7 +617,11 @@ export class WebLiveSession implements BosunDataSource {
   private readonly localStore: WebLocalStore;
   private readonly openSocket: (url: string) => WebSocket;
   private readonly fetchImpl: FetchLike | undefined;
+  private readonly s3ClientFactory:
+    | ((config: UserS3StorageConfig) => Pick<UserS3Client, "downloadBlob">)
+    | undefined;
   private readonly allowInsecureLoopback: boolean;
+  private accountSettingsSub: AccountSettingsSubscription | null = null;
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
   private device: DeviceIdentity | null = null;
@@ -627,6 +651,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly pendingEntries: unknown[] = [];
   private readonly pendingDiscoveries: Record<string, unknown>[] = [];
   private readonly pendingGrants: Record<string, unknown>[] = [];
+  private readonly pendingAcctMessages: Record<string, unknown>[] = [];
   private readonly verifiedGrantEnvelopes: Record<string, unknown>[] = [];
   private devsSynced = false;
   private lastDevsAfter: number | null = null;
@@ -704,6 +729,7 @@ export class WebLiveSession implements BosunDataSource {
     this.localStore = options.localStore;
     this.openSocket = options.openSocket ?? ((url: string) => new WebSocket(url));
     this.fetchImpl = options.fetchImpl;
+    this.s3ClientFactory = options.s3ClientFactory;
     this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
     this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
@@ -1492,6 +1518,7 @@ export class WebLiveSession implements BosunDataSource {
       this.sendWire({ v: 0, t: "grants", after: this.grantCursor });
       this.lastDiscsAfter = "";
       this.sendWire({ v: 0, t: "discs", account: this.accountId });
+      this.startAccountSettingsSubscription();
       this.pruneInactiveAutomationMachines();
       for (const machine of this.machinesMap.values()) {
         if (machine.online) {
@@ -1528,6 +1555,12 @@ export class WebLiveSession implements BosunDataSource {
         }
         // Otherwise zero-progress cursor: stop paging to prevent infinite loop.
       }
+      return;
+    }
+
+    if (type === "acct" || type === "accts_end") {
+      if (this.accountSettingsSub) this.accountSettingsSub.receive(msg);
+      else this.pendingAcctMessages.push(msg);
       return;
     }
 
@@ -2982,6 +3015,42 @@ export class WebLiveSession implements BosunDataSource {
     });
   }
 
+  private startAccountSettingsSubscription(): void {
+    let accountKeys = this.keyrings.get(this.accountId);
+    if (!accountKeys) {
+      accountKeys = new Keyring(this.accountId);
+      this.keyrings.set(this.accountId, accountKeys);
+    }
+    this.accountSettingsSub = null;
+    this.pendingAcctMessages.length = 0;
+    const sub = new AccountSettingsSubscription(
+      { list: this.list, accountKeys },
+      after => {
+        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+        this.sendWire({
+          v: 0,
+          t: "accts",
+          account: this.accountId,
+          ...(after ? { after } : {}),
+        });
+        return true;
+      },
+    );
+    this.accountSettingsSub = sub;
+    for (const queued of this.pendingAcctMessages.splice(0)) {
+      sub.receive(queued);
+    }
+  }
+
+  private resolveUserS3Config(storageId: string): UserS3StorageConfig | null {
+    const snap = this.accountSettingsSub?.snapshot();
+    if (!snap) return null;
+    const state = readUserS3StorageSetting(snap);
+    if (state.status !== "configured") return null;
+    // Allow reads even when `enabled === false` (paused) so historical BYOS artifacts remain viewable.
+    return state.config.storageId === storageId ? state.config : null;
+  }
+
   async loadArtifactPreview(threadId: ThreadId, artifactId: string): Promise<void> {
     const artKey = `${threadId}:${artifactId}`;
     const snap = this.threadsMap.get(threadId);
@@ -2997,31 +3066,112 @@ export class WebLiveSession implements BosunDataSource {
       throw new ProtocolError("unavailable", "该产物的正文尚未同步到此客户端，暂无法在此预览");
     }
     const data = verified.data;
-    if (data.artifactKind === "site") {
-      throw new ProtocolError("unsupported", "当前 Web 端暂不支持直接展开多文件站点压缩包产物");
+    const isSite = data.artifactKind === "site";
+    const isHtml = data.artifactKind === "html";
+    const isTextLike =
+      data.artifactKind === "markdown" ||
+      data.artifactKind === "text";
+    if (!isSite && !isHtml && !isTextLike) {
+      throw new ProtocolError("unsupported", `暂不支持在 Web 端内联预览 ${data.artifactKind} 类型产物`);
     }
-    if (data.storageId) {
-      throw new ProtocolError("unsupported", "该产物存储在自定义对象存储中，当前 Web 端暂不支持直接拉取");
+    const maxBytes = isSite ? MAX_WEB_SITE_ARCHIVE_BYTES : MAX_WEB_SINGLE_ARTIFACT_BYTES;
+    if (data.bytes > maxBytes) {
+      const limitMb = Math.round(maxBytes / (1024 * 1024));
+      throw new ProtocolError("too_large", `产物超过 ${limitMb} MB 安全上限，暂不支持在 Web 端内联预览`);
     }
-    const MAX_INLINE_PREVIEW_BYTES = 2 * 1024 * 1024;
-    if (data.bytes > MAX_INLINE_PREVIEW_BYTES) {
-      throw new ProtocolError("too_large", "产物超过 2 MB，暂不支持在 Web 端内联预览");
-    }
-    if (this.state !== "connected") {
+    if (!data.storageId && this.state !== "connected") {
       throw new ProtocolError("disconnected", "未连接中继，恢复连接后可加载产物");
     }
     const inFlight = this.artifactPreviewLoads.get(artKey);
     if (inFlight) return inFlight;
 
     const loadTask = (async () => {
-      const plaintext = await this.blobs.download(threadId, {
-        size: data.bytes,
-        blob: data.blob,
-        fileKey: data.fileKey,
-      });
-      if (b64u(sha256(plaintext)) !== data.sha256) {
+      let plaintext: Uint8Array;
+      if (data.storageId) {
+        const s3Config = this.resolveUserS3Config(data.storageId);
+        if (!s3Config) {
+          throw new ProtocolError(
+            "unsupported",
+            "该产物存储在个人对象存储中，当前账号未同步匹配的对象存储配置（或配置已移除）。",
+          );
+        }
+        const s3Client = this.s3ClientFactory
+          ? this.s3ClientFactory(s3Config)
+          : new UserS3Client(s3Config, {
+              ...(this.fetchImpl ? { fetch: this.fetchImpl as typeof fetch } : {}),
+            });
+        try {
+          plaintext = await s3Client.downloadBlob({
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+            storageId: data.storageId,
+          });
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err;
+          if (err instanceof S3ClientError) {
+            if (err.code === "integrity_failed") {
+              throw new ProtocolError("integrity", "对象存储产物密文完整性校验失败，已阻止显示");
+            }
+            if (err.code === "size_exceeded") {
+              throw new ProtocolError("too_large", "对象存储产物超出声明体积上限，已阻止显示");
+            }
+            if (err.code === "object_not_found") {
+              throw new ProtocolError("not_found", "对象存储中未找到该产物文件");
+            }
+            if (err.code === "network_error" || err.code === "timeout") {
+              throw new ProtocolError(
+                "unavailable",
+                "无法从个人对象存储拉取该产物（请确认存储桶允许当前 Web 域名跨域读取 CORS 且网络可达）",
+              );
+            }
+            throw new ProtocolError("unavailable", err.message);
+          }
+          throw new ProtocolError("unavailable", err instanceof Error ? err.message : "对象存储读取失败");
+        }
+      } else {
+        try {
+          plaintext = await this.blobs.download(threadId, {
+            size: data.bytes,
+            blob: data.blob,
+            fileKey: data.fileKey,
+          });
+        } catch (err) {
+          if (err instanceof ProtocolError) throw err;
+          if (err instanceof BlobIntegrityError) {
+            throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
+          }
+          if (err instanceof BlobNotFoundError) {
+            throw new ProtocolError("not_found", "未找到该产物文件或已过期");
+          }
+          if (err instanceof BlobQuotaError) {
+            throw new ProtocolError("unavailable", "产物存储配额受限，暂无法加载");
+          }
+          if (err instanceof BlobStorageUnavailableError || err instanceof BlobNetworkError) {
+            throw new ProtocolError("unavailable", "暂无法从中继存储下载该产物，请稍后重试");
+          }
+          throw new ProtocolError("unavailable", err instanceof Error ? err.message : "产物下载失败");
+        }
+      }
+
+      if (plaintext.byteLength !== data.bytes || b64u(sha256(plaintext)) !== data.sha256) {
         throw new ProtocolError("integrity", "产物内容完整性校验失败，已阻止显示");
       }
+      if (this.closed) return;
+
+      let previewHtml: string | undefined;
+      let previewText: string | undefined;
+      if (isSite) {
+        const compiled = await compileStaticSiteBundle(plaintext, {
+          ...(data.entry ? { entry: data.entry } : {}),
+        });
+        previewHtml = compiled.html;
+      } else if (isHtml) {
+        previewHtml = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
+      } else {
+        previewText = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
+      }
+
       if (this.closed) return;
       const latestSnap = this.threadsMap.get(threadId);
       const latestItem = latestSnap?.items.find(
@@ -3030,11 +3180,10 @@ export class WebLiveSession implements BosunDataSource {
       if (!latestItem || latestItem.state !== "active" || latestItem.version !== data.version) {
         return;
       }
-      const decoded = new TextDecoder("utf-8", { fatal: false }).decode(plaintext);
-      if (data.artifactKind === "html") {
-        latestItem.previewHtml = decoded;
-      } else {
-        latestItem.previewText = decoded;
+      if (previewHtml !== undefined) {
+        latestItem.previewHtml = previewHtml;
+      } else if (previewText !== undefined) {
+        latestItem.previewText = previewText;
       }
       this.emit({ type: "thread", threadId });
     })();

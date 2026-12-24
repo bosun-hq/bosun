@@ -4688,6 +4688,225 @@ a:focus-visible,
   background: var(--surface);
 }
 
+/* Authoritative Next-Wake Strip directly above Composer */
+.bosun-wake-dock {
+  padding: 4px 10px 4px;
+  background: var(--bg);
+  flex-shrink: 0;
+}
+
+.bosun-wake-dock--desktop {
+  padding: 4px 24px 4px;
+  background: var(--surface);
+}
+
+.bosun-wake-dock--secondary {
+  padding: 4px 12px 4px;
+  background: var(--surface);
+}
+
+.bosun-wake-strip {
+  border-radius: 12px;
+  border: 1px solid var(--hairline);
+  background: var(--fill-weak);
+  padding: 6px 8px 6px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.bosun-wake-strip__row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bosun-wake-strip__main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.bosun-wake-strip__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bosun-wake-strip__icon {
+  color: var(--subtitle);
+  flex-shrink: 0;
+}
+
+.bosun-wake-strip__when {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--title);
+  white-space: nowrap;
+}
+
+.bosun-wake-strip__tz {
+  font-size: 11px;
+  color: var(--helper);
+  overflow-wrap: anywhere;
+}
+
+.bosun-wake-strip__rel {
+  font-size: 11.5px;
+  color: var(--subtitle);
+  white-space: nowrap;
+}
+
+.bosun-wake-strip__meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.bosun-wake-strip__title {
+  font-size: 12px;
+  color: var(--description);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.bosun-wake-strip__offline-hint {
+  font-size: 11px;
+  color: var(--warning-fg);
+}
+
+.bosun-wake-strip__actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bosun-wake-strip__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+}
+
+.bosun-wake-strip__btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.bosun-wake-strip__btn--danger:hover:not(:disabled) {
+  background: var(--danger-bg);
+  color: var(--danger-fg);
+}
+
+.bosun-wake-strip__list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-wake-strip__item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bosun-wake-strip__item-info {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+}
+
+.bosun-wake-strip__item-title {
+  color: var(--body);
+  font-weight: 500;
+  overflow-wrap: break-word;
+}
+
+.bosun-wake-strip__item-when {
+  color: var(--helper);
+  overflow-wrap: anywhere;
+}
+
+.bosun-wake-strip__item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.bosun-wake-strip__error {
+  font-size: 11.5px;
+  color: var(--danger-fg);
+  padding: 4px 8px;
+  border-radius: 8px;
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+}
+
+.bosun-wake-dock--secondary .bosun-wake-strip__row {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.bosun-wake-dock--secondary .bosun-wake-strip__actions {
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 639px) {
+  .bosun-wake-strip {
+    padding: 8px 10px;
+  }
+
+  .bosun-wake-strip__row,
+  .bosun-wake-strip__item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 6px;
+  }
+
+  .bosun-wake-strip__title {
+    white-space: normal;
+    overflow-wrap: break-word;
+  }
+
+  .bosun-wake-strip__actions,
+  .bosun-wake-strip__item-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    padding-top: 4px;
+    border-top: 1px solid var(--hairline);
+    gap: 6px;
+  }
+
+  .bosun-wake-strip__btn {
+    min-height: 32px;
+    padding: 0 10px;
+  }
+}
+
 .bosun-batch-stack {
   display: flex;
   flex-direction: column;

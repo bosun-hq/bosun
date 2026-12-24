@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChevronDown, ChevronRight, ListTodo, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
@@ -29,7 +29,7 @@ import { isSubtaskAttention, SubtaskCard } from "../components/TimelineCards.tsx
 const ENDED_PAGE = 20;
 
 type TaskFilter = "all" | "attention" | "running" | "finished";
-type TaskCenterTab = TaskBoardViewMode | "inbox" | "plans" | "schedules" | "browser";
+export type TaskCenterTab = TaskBoardViewMode | "inbox" | "plans" | "schedules" | "browser";
 type MobileTaskCenterTab = Exclude<TaskCenterTab, "map">;
 
 interface ParentTaskGroup {
@@ -158,12 +158,14 @@ function DesktopTaskGroup({
 export function TasksTab({
   source,
   desktop = false,
+  requestedTab,
   onOpenThread,
   onOpenSubtask,
   onOpenMachineSettings,
 }: {
   source: BosunDataSource;
   desktop?: boolean;
+  requestedTab?: { tab: TaskCenterTab; seq: number } | null;
   onOpenThread: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
@@ -172,9 +174,15 @@ export function TasksTab({
   const machines = source.machines();
   const threads = source.threads();
 
-  const [taskView, setTaskView] = useState<TaskCenterTab>("list");
+  const [taskView, setTaskView] = useState<TaskCenterTab>(() => requestedTab?.tab ?? "list");
   const [showAllEnded, setShowAllEnded] = useState(false);
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
+
+  useEffect(() => {
+    if (requestedTab?.tab) {
+      setTaskView(requestedTab.tab);
+    }
+  }, [requestedTab?.seq, requestedTab?.tab]);
 
   // Mobile filter state
   const [filter, setFilter] = useState<TaskFilter>("all");

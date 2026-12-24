@@ -16,6 +16,9 @@ const SIGNIN_PLACEHOLDER_MARKER = 'placeholder="https://relay.bosun.sh"';
 
 export function resolveBosunApiOrigin(raw: string | undefined): ResolvedBosunApiOrigin | null {
   if (raw === undefined) return null;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error("Invalid VITE_BOSUN_API_ORIGIN: must not contain control characters");
+  }
   const trimmed = raw.trim();
   if (trimmed === "") return null;
 

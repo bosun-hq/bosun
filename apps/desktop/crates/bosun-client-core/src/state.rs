@@ -82,6 +82,18 @@ pub struct RuntimeStatusView {
     pub remaining_fraction: Option<f64>,
     #[serde(default)]
     pub limited: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limits: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_groups: Vec<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_usage: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub login_probe_failed: bool,
+    #[serde(default)]
+    pub api_key_auth: bool,
     pub models: Vec<ModelOptionView>,
 }
 
@@ -105,10 +117,14 @@ pub struct MachineView {
     pub name: String,
     pub platform: String,
     pub online: bool,
+    #[serde(default)]
+    pub presence_unknown: bool,
     pub is_local: bool,
     pub active_runs: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_cap: Option<PermissionMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<serde_json::Value>,
     pub runtimes: Vec<RuntimeStatusView>,
     pub last_seen_ms: i64,
 }
@@ -688,6 +704,64 @@ pub struct PendingDeviceJoinView {
     pub expires_at_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeRunView {
+    pub run_id: String,
+    pub job_id: String,
+    pub dedup_key: String,
+    pub scheduled_for_ms: i64,
+    pub fired_at_ms: i64,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Authoritative daemon Wake/Cron schedule record mirrored into `AppState`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WakeJobView {
+    pub id: String,
+    pub account_id: String,
+    pub thread_id: String,
+    pub machine_id: String,
+    pub title: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuation_prompt: Option<String>,
+    pub state: String,
+    pub timezone: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron_expr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interval_ms: Option<i64>,
+    pub misfire_policy: String,
+    pub retry_count: u32,
+    pub max_retries: u32,
+    pub min_interval_ms: i64,
+    pub revision: u64,
+    pub idempotency_key: String,
+    pub permission_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_fired_at_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recent_runs: Vec<WakeRunView>,
+}
+
 /// Top-level immutable snapshot of the Bosun Desktop client state.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -704,6 +778,8 @@ pub struct AppState {
     pub selected_thread_id: Option<String>,
     pub active_thread: Option<ThreadDetailView>,
     pub subtasks: Vec<SubtaskView>,
+    #[serde(default)]
+    pub wake_jobs: Vec<WakeJobView>,
     pub usage: UsageSnapshotView,
     pub settings: SettingsView,
     pub toasts: Vec<ToastMessage>,

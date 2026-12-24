@@ -64,6 +64,176 @@ export function formatWakeTimeInTimezone(tsMs: number, timezone?: string): strin
   }).format(date);
 }
 
+export interface WakeDateTimeParts {
+  /** Calendar date in the job's timezone (`YYYY-MM-DD`), or `"—"` if invalid. */
+  dateLabel: string;
+  /** 24-hour clock time in the job's timezone (`HH:mm`), or `"—"` if invalid. */
+  timeLabel: string;
+  /** Combined `YYYY-MM-DD HH:mm` strictly in the job's timezone, or `"—"` if invalid. */
+  dateTimeLabel: string;
+  /** Validated IANA timezone label used for formatting, or `"本地时区"` on fallback. */
+  timezoneLabel: string;
+  /** Human-readable relative countdown/overdue label relative to `nowMs`. */
+  relativeLabel: string;
+}
+
+/**
+ * Formats a Wake trigger timestamp into a concise relative countdown (`X 分钟后`, `X 小时 Y 分后`, `X 天后`)
+ * or honest overdue text (`已到点`, `已逾 X 分钟`) when the due time has passed before daemon confirmation.
+ */
+export function formatWakeRelativeTime(tsMs: number, nowMs = Date.now()): string {
+  if (!Number.isFinite(tsMs) || !Number.isFinite(nowMs)) return "—";
+  const diffMs = tsMs - nowMs;
+  if (diffMs > 0) {
+    if (diffMs < 60_000) return "1 分钟内";
+    const totalMin = Math.ceil(diffMs / 60_000);
+    if (totalMin < 60) return `${totalMin} 分钟后`;
+    const totalHr = Math.floor(totalMin / 60);
+    const remMin = totalMin % 60;
+    if (totalHr < 24) {
+      return remMin > 0 ? `${totalHr} 小时 ${remMin} 分后` : `${totalHr} 小时后`;
+    }
+    const days = Math.floor(totalHr / 24);
+    const remHr = totalHr % 24;
+    return remHr > 0 ? `${days} 天 ${remHr} 小时后` : `${days} 天后`;
+  }
+  const absMs = Math.abs(diffMs);
+  if (absMs < 60_000) return "已到点";
+  const overdueMin = Math.floor(absMs / 60_000);
+  if (overdueMin < 60) return `已逾 ${overdueMin} 分钟`;
+  const overdueHr = Math.floor(overdueMin / 60);
+  if (overdueHr < 24) return `已逾 ${overdueHr} 小时`;
+  return `已逾 ${Math.floor(overdueHr / 24)} 天`;
+}
+
+/**
+ * Formats a Wake timestamp into explicit date (`YYYY-MM-DD`), 24h time (`HH:mm`),
+ * validated timezone label, and relative time strictly in the job's configured timezone.
+ */
+export function formatWakeDateTimeInTimezone(
+  tsMs: number,
+  timezone?: string,
+  nowMs = Date.now(),
+): WakeDateTimeParts {
+  const date = new Date(tsMs);
+  if (!Number.isFinite(date.getTime())) {
+    return {
+      dateLabel: "—",
+      timeLabel: "—",
+      dateTimeLabel: "—",
+      timezoneLabel: timezone?.trim() || "本地时区",
+      relativeLabel: "—",
+    };
+  }
+  const tz = timezone?.trim();
+  const buildParts = (timeZone?: string) => {
+    const fmt = new Intl.DateTimeFormat("en-US", {
+      ...(timeZone ? { timeZone } : {}),
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    });
+    const map = new Map<string, string>();
+    for (const p of fmt.formatToParts(date)) {
+      if (p.type !== "literal") map.set(p.type, p.value);
+    }
+    const y = map.get("year") ?? "0000";
+    const m = map.get("month") ?? "01";
+    const d = map.get("day") ?? "01";
+    const hh = map.get("hour") === "24" ? "00" : (map.get("hour") ?? "00");
+    const mm = map.get("minute") ?? "00";
+    const dateLabel = `${y}-${m}-${d}`;
+    const timeLabel = `${hh}:${mm}`;
+    return {
+      dateLabel,
+      timeLabel,
+      dateTimeLabel: `${dateLabel} ${timeLabel}`,
+    };
+  };
+
+  if (tz) {
+    try {
+      const formatted = buildParts(tz);
+      return {
+        ...formatted,
+        timezoneLabel: tz,
+        relativeLabel: formatWakeRelativeTime(tsMs, nowMs),
+      };
+    } catch {
+      // Invalid IANA timezone: degrade safely to host timezone.
+    }
+  }
+  const fallback = buildParts();
+  return {
+    ...fallback,
+    timezoneLabel: "本地时区",
+    relativeLabel: formatWakeRelativeTime(tsMs, nowMs),
+  };
+}
+
+export interface ThreadWakeSummary {
+  /** Highest-priority active wake job for this thread (running -> earliest scheduled/waiting_online -> paused). */
+  primary: WakeJobRecord;
+  /** All non-terminal wake jobs scoped strictly to this thread, in display priority order. */
+  all: WakeJobRecord[];
+  activeCount: number;
+  pausedCount: number;
+  runningCount: number;
+  waitingOnlineCount: number;
+}
+
+const ACTIVE_WAKE_STATES = new Set<WakeState>(["running", "scheduled", "waiting_online", "paused"]);
+
+function wakeStateRank(state: WakeState): number {
+  if (state === "running") return 0;
+  if (state === "scheduled" || state === "waiting_online") return 1;
+  return 2; // paused
+}
+
+/**
+ * Selects non-terminal authoritative Wake jobs belonging strictly to `threadId` and orders them so
+ * `primary` is always the next wake to surface directly above the thread composer.
+ * Terminal states (`completed`, `cancelled`, `exhausted`) are excluded so fired/cancelled wakes clear automatically.
+ */
+export function selectThreadWakeSummary(
+  jobs: readonly WakeJobRecord[],
+  threadId: ThreadId,
+): ThreadWakeSummary | null {
+  const active = jobs.filter(j => j.threadId === threadId && ACTIVE_WAKE_STATES.has(j.state));
+  if (active.length === 0) return null;
+
+  const sorted = [...active].sort((a, b) => {
+    const rankDiff = wakeStateRank(a.state) - wakeStateRank(b.state);
+    if (rankDiff !== 0) return rankDiff;
+    const aNext = typeof a.nextRunAtMs === "number" && Number.isFinite(a.nextRunAtMs) ? a.nextRunAtMs : Number.MAX_SAFE_INTEGER;
+    const bNext = typeof b.nextRunAtMs === "number" && Number.isFinite(b.nextRunAtMs) ? b.nextRunAtMs : Number.MAX_SAFE_INTEGER;
+    if (aNext !== bNext) return aNext - bNext;
+    if (b.updatedAtMs !== a.updatedAtMs) return b.updatedAtMs - a.updatedAtMs;
+    return a.id.localeCompare(b.id);
+  });
+
+  let pausedCount = 0;
+  let runningCount = 0;
+  let waitingOnlineCount = 0;
+  for (const job of sorted) {
+    if (job.state === "paused") pausedCount += 1;
+    else if (job.state === "running") runningCount += 1;
+    else if (job.state === "waiting_online") waitingOnlineCount += 1;
+  }
+
+  return {
+    primary: sorted[0]!,
+    all: sorted,
+    activeCount: sorted.length - pausedCount,
+    pausedCount,
+    runningCount,
+    waitingOnlineCount,
+  };
+}
+
 export interface WakeJobRecord {
   id: string;
   accountId: string;

@@ -16,12 +16,15 @@ import { b64u, resultCommandId } from "@bosun/protocol";
 import {
   buildGlobalInboxItems,
   DemoDataSource,
+  formatWakeDateTimeInTimezone,
+  formatWakeRelativeTime,
   formatWakeTimeInTimezone,
   MemoryDeviceKeyStore,
   MemoryLocalStore,
   nextShanghaiWeekdayNineAmMs,
   resolveAuthorizedSubtaskChild,
   saveDeviceKeys,
+  selectThreadWakeSummary,
   WebLiveSession,
   type BrowserShareSessionRecord,
   type ChildDecisionRecord,
@@ -1096,5 +1099,65 @@ describe("P0 & P1 Automation & Global Inbox (client-core)", () => {
       expect(formatWakeTimeInTimezone(cronJob.nextRunAtMs!, cronJob.timezone)).toBe("09:00");
       demo.close();
     }
+  });
+
+  it("selects thread-scoped next wake accurately (prioritizing running -> earliest scheduled -> paused, excluding terminal) and formats date/timezone/relative", () => {
+    const nowUtc = Date.UTC(2026, 11, 24, 10, 0, 0); // 2026-12-24 18:00 Asia/Shanghai
+    const nextUtc = Date.UTC(2026, 11, 25, 1, 0, 0); // 2026-12-25 09:00 Asia/Shanghai (15h later)
+
+    const sh = formatWakeDateTimeInTimezone(nextUtc, "Asia/Shanghai", nowUtc);
+    expect(sh.dateLabel).toBe("2026-12-25");
+    expect(sh.timeLabel).toBe("09:00");
+    expect(sh.dateTimeLabel).toBe("2026-12-25 09:00");
+    expect(sh.timezoneLabel).toBe("Asia/Shanghai");
+    expect(sh.relativeLabel).toBe("15 小时后");
+
+    const la = formatWakeDateTimeInTimezone(nextUtc, "America/Los_Angeles", nowUtc);
+    expect(la.dateLabel).toBe("2026-12-24");
+    expect(la.timeLabel).toBe("17:00");
+    expect(la.timezoneLabel).toBe("America/Los_Angeles");
+
+    // Overdue / due relative formatting never fabricates completion
+    expect(formatWakeRelativeTime(nowUtc - 20_000, nowUtc)).toBe("已到点");
+    expect(formatWakeRelativeTime(nowUtc - 5 * 60_000, nowUtc)).toBe("已逾 5 分钟");
+
+    const base = {
+      accountId: "acc_1",
+      machineId: "dev_m1",
+      kind: "delay" as const,
+      timezone: "Asia/Shanghai",
+      misfirePolicy: "coalesce_once" as const,
+      retryCount: 0,
+      maxRetries: 3,
+      minIntervalMs: 60_000,
+      revision: 1,
+      idempotencyKey: "k",
+      permissionMode: "auto_edit" as const,
+      createdAtMs: nowUtc - 10_000,
+      updatedAtMs: nowUtc - 5_000,
+    };
+
+    const jobs: WakeJobRecord[] = [
+      { ...base, id: "wake_other_thread", threadId: "thr_other", title: "其他会话", state: "scheduled", nextRunAtMs: nowUtc + 60_000 },
+      { ...base, id: "wake_completed", threadId: "thr_1", title: "已触发完成", state: "completed", nextRunAtMs: nowUtc - 10_000 },
+      { ...base, id: "wake_cancelled", threadId: "thr_1", title: "已取消", state: "cancelled", nextRunAtMs: nowUtc + 120_000 },
+      { ...base, id: "wake_paused", threadId: "thr_1", title: "暂停的巡检", state: "paused", nextRunAtMs: nowUtc + 300_000 },
+      { ...base, id: "wake_later", threadId: "thr_1", title: "晚一点", state: "scheduled", nextRunAtMs: nowUtc + 3_600_000 },
+      { ...base, id: "wake_earliest", threadId: "thr_1", title: "最早触发", state: "scheduled", nextRunAtMs: nowUtc + 600_000 },
+    ];
+
+    const summary = selectThreadWakeSummary(jobs, "thr_1");
+    expect(summary).not.toBeNull();
+    expect(summary!.primary.id).toBe("wake_earliest");
+    expect(summary!.all.map(j => j.id)).toEqual(["wake_earliest", "wake_later", "wake_paused"]);
+    expect(summary!.pausedCount).toBe(1);
+    expect(summary!.activeCount).toBe(2);
+
+    // Terminal-only thread returns null so fired/cancelled wakes disappear cleanly
+    const terminalOnly = selectThreadWakeSummary(
+      [{ ...base, id: "wake_done_only", threadId: "thr_done", title: "已完成", state: "completed" }],
+      "thr_done",
+    );
+    expect(terminalOnly).toBeNull();
   });
 });

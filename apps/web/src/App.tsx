@@ -55,7 +55,7 @@ import {
   SignInScreen,
   type WebAuthServices,
 } from "./screens/SignInScreen.tsx";
-import { TasksTab } from "./screens/TasksTab.tsx";
+import { TasksTab, type TaskCenterTab } from "./screens/TasksTab.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { ThreadsTab } from "./screens/ThreadsTab.tsx";
 import {
@@ -252,6 +252,7 @@ function BosunShell({
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
+  const [taskCenterRequest, setTaskCenterRequest] = useState<{ tab: TaskCenterTab; seq: number } | null>(null);
   const [desktopSettings, setDesktopSettings] = useState<{
     section: DesktopSettingsSection;
     machineId?: string;
@@ -418,6 +419,7 @@ function BosunShell({
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
   }, [workspace.clearDrafts]);
 
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
@@ -1189,6 +1191,16 @@ function BosunShell({
     setNewThreadFocusSeq(n => n + 1);
   };
 
+  const openManageWakes = () => {
+    setTaskCenterRequest(prev => ({ tab: "schedules", seq: (prev?.seq ?? 0) + 1 }));
+    setPaletteOpen(false);
+    setFindOpen(false);
+    setMobileArtifact(null);
+    setDesktopSettings(null);
+    setCreatingThread(false);
+    setTab("tasks");
+  };
+
   const navigateDesktop = (route: DesktopRoute) => {
     if (route === "settings") {
       setPaletteOpen(false);
@@ -1545,6 +1557,7 @@ function BosunShell({
                   onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
+                  onManageWakes={openManageWakes}
                 />
               )}
 
@@ -1595,6 +1608,7 @@ function BosunShell({
                             onNewThread={openNewThread}
                             onToggleTerminal={() => setTerminalOpen(v => !v)}
                             onOpenMachineSettings={openMachineSettings}
+                            onManageWakes={openManageWakes}
                           />
                         ) : (
                           <NewThreadScreen
@@ -1620,6 +1634,7 @@ function BosunShell({
                 <TasksTab
                   source={source}
                   desktop
+                  requestedTab={taskCenterRequest}
                   onOpenThread={id => openThread(id)}
                   onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}
@@ -1715,6 +1730,7 @@ function BosunShell({
                     onOpenSubtask={openSubtaskSplit}
                     onOpenArtifact={openArtifactPreview}
                     onOpenMachineSettings={openMachineSettings}
+                    onManageWakes={openManageWakes}
                   />
                 )}
                 onClose={() => setRightSplitOpenFor(activeSnapshot.summary.id, false)}
@@ -1954,6 +1970,7 @@ function BosunShell({
                   onOpenSubtask={openSubtaskSplit}
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
+                  onManageWakes={openManageWakes}
                 />
               </div>
             )}
@@ -1978,6 +1995,7 @@ function BosunShell({
             )}
             <TasksTab
               source={source}
+              requestedTab={taskCenterRequest}
               onOpenThread={id => openThread(id)}
               onOpenSubtask={openSubtaskSplit}
               onOpenMachineSettings={() => openMachineSettings()}
@@ -2018,6 +2036,7 @@ function BosunShell({
               setActiveThreadId(null);
             } else if (nextTab === "settings") {
               setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
             }
           }}
         />
@@ -2066,6 +2085,7 @@ function BosunShell({
           setCreatingThread(false);
           if (route === "settings") {
             setSettingsSubpage({ kind: "root" });
+    setTaskCenterRequest(null);
           } else {
             setActiveThreadId(null);
           }

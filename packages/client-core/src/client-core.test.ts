@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  accountKey,
   addEntry,
   buildGrant,
   commitThreadKey,
@@ -9,9 +10,12 @@ import {
   deviceSigner,
   genesisEntry,
   joinRequest,
+  keyActiveEntry,
+  Keyring,
   newKey,
   newThread,
 } from "@bosun/identity";
+import { stageAccountSetting, USER_S3_SETTING_FIELD } from "@bosun/identity/account-settings";
 import {
   b64u,
   buildRecord,
@@ -21,8 +25,9 @@ import {
   genesisHash,
   ProtocolError,
   relayAuthDigest,
+  type UserS3StorageConfig,
 } from "@bosun/protocol";
-import { ed25519Verify, sealBlob, sha256 } from "@bosun/crypto";
+import { ed25519Verify, generateStorageId, sealBlob, sha256 } from "@bosun/crypto";
 import {
   batchGroups,
   batchKey,
@@ -55,6 +60,7 @@ import {
   WebLiveSession,
   type ApprovalItem,
   type Machine,
+  type WakeJobRecord,
 } from "./index.ts";
 
 describe("WebDeviceKeys & MemoryDeviceKeyStore", () => {
@@ -1478,10 +1484,10 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     const tamperedItem = session.thread(thr.thread)?.items.find(i => i.id === "art_live_tampered_2");
     expect(tamperedItem?.kind === "artifact" ? tamperedItem.previewHtml : undefined).toBeUndefined();
 
-    // 3. Site archive and custom S3 storage report honest unsupported errors instead of fake content
+    // 3. Invalid/unarchived site blob and unconfigured custom S3 storage report honest errors instead of fake content
     const siteErr = await session.loadArtifactPreview(thr.thread, "art_live_site_0003").then(() => null, e => e);
     expect(siteErr).toBeInstanceOf(ProtocolError);
-    expect((siteErr as ProtocolError).code).toBe("unsupported");
+    expect(["unsupported", "integrity"]).toContain((siteErr as ProtocolError).code);
 
     const byosErr = await session.loadArtifactPreview(thr.thread, "art_live_byos_0004").then(() => null, e => e);
     expect(byosErr).toBeInstanceOf(ProtocolError);
@@ -1527,5 +1533,368 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     expect((postDelErr as ProtocolError).code).toBe("not_found");
 
     session.close();
+  });
+
+  test("WebLiveSession.loadArtifactPreview supports >2 MiB HTML, synced BYOS S3 (including paused), and multi-file static site bundles with SHA-256 verification", async () => {
+    const now = Date.now();
+    const { keys } = createAccount();
+    const clientDev = createDevice("client");
+    const machineDev = createDevice("machine");
+
+    const genesis = genesisEntry(keys, joinRequest(clientDev, keys.account), now);
+    const list = DeviceList.verify([genesis], { account: keys.account });
+    const addMach = addEntry(list, deviceSigner(clientDev), joinRequest(machineDev, keys.account), now + 1);
+    list.append(addMach);
+    const acctKeyBundle = accountKey({ list, author: clientDev, at: now + 2 });
+    list.append(acctKeyBundle.entry);
+    const acctKeyActivate = keyActiveEntry(list, deviceSigner(clientDev), acctKeyBundle.material.key, now + 3);
+    list.append(acctKeyActivate);
+    const acctGrantForClient = acctKeyBundle.grants.find(g => g.to === clientDev.device)!;
+
+    const accountRing = new Keyring(keys.account);
+    accountRing.add(acctKeyBundle.material);
+
+    // Sync a paused (`enabled: false`) BYOS S3 setting so historical artifacts remain readable!
+    const byosConfig: UserS3StorageConfig = {
+      v: 1,
+      storageId: generateStorageId(),
+      provider: "r2",
+      endpoint: "https://acct.r2.cloudflarestorage.com",
+      region: "auto",
+      bucket: "bosun-artifacts",
+      prefix: "enc/",
+      accessKeyId: "AKIAEXAMPLE00000001",
+      secretAccessKey: "secret-access-key-0000000000000001",
+      forcePathStyle: true,
+      allowInsecureLocal: false,
+      enabled: false,
+      updatedAt: now + 4,
+    };
+    const acctSettingEnv = await stageAccountSetting(
+      { list, accountKeys: accountRing },
+      {
+        update: async (_id, stage) => stage(undefined),
+      },
+      clientDev,
+      USER_S3_SETTING_FIELD,
+      { value: byosConfig, hlc: { wall: now + 4, n: 0, dev: clientDev.device } },
+    );
+
+    const thr = newThread(keys.account, machineDev.device);
+    const thrKeyMat = newKey(thr.thread);
+    const committedThreadKey = commitThreadKey(thrKeyMat, thr, machineDev);
+    const threadGrantForClient = buildGrant(
+      committedThreadKey,
+      { id: clientDev.device, box: clientDev.box.publicKey },
+      machineDev,
+      list,
+    );
+    const threadKey = { id: thrKeyMat.key, key: thrKeyMat.secret };
+
+    const utf8Enc = new TextEncoder();
+    // 1. >2 MiB single-file HTML (2.4 MiB) hosted on relay
+    const largeHtml = `<!doctype html><html><body><h1>Large Report 2.4MB</h1><!-- ${"X".repeat(2_400_000)} --></body></html>`;
+    const largeBytes = utf8Enc.encode(largeHtml);
+    const largeSealed = sealBlob(largeBytes);
+    const largeSha = b64u(sha256(largeBytes));
+
+    // 2. BYOS S3 hosted HTML artifact
+    const s3Html = `<!doctype html><html><body><h1>BYOS S3 Artifact OK</h1></body></html>`;
+    const s3Bytes = utf8Enc.encode(s3Html);
+    const s3Sealed = sealBlob(s3Bytes);
+    const s3Sha = b64u(sha256(s3Bytes));
+
+    // 3. Multi-file static TAR bundle with relative CSS & SVG image + script that must be stripped
+    const makeTarEntry = (name: string, content: Uint8Array) => {
+      const hdr = new Uint8Array(512);
+      hdr.set(utf8Enc.encode(name).subarray(0, 100), 0);
+      hdr.set(utf8Enc.encode("0000644\0"), 100);
+      hdr.set(utf8Enc.encode("0000000\0"), 108);
+      hdr.set(utf8Enc.encode("0000000\0"), 116);
+      hdr.set(utf8Enc.encode(`${content.byteLength.toString(8).padStart(11, "0")}\0`), 124);
+      hdr.set(utf8Enc.encode(`${Math.floor(now / 1000).toString(8).padStart(11, "0")}\0`), 136);
+      hdr.fill(0x20, 148, 156);
+      hdr[156] = 0x30;
+      hdr.set(utf8Enc.encode("ustar\0"), 257);
+      hdr.set(utf8Enc.encode("00"), 263);
+      let sum = 0;
+      for (let i = 0; i < 512; i++) sum += hdr[i]!;
+      hdr.set(utf8Enc.encode(`${sum.toString(8).padStart(6, "0")}\0 `), 148);
+      const padded = Math.ceil(content.byteLength / 512) * 512;
+      const out = new Uint8Array(512 + padded);
+      out.set(hdr, 0);
+      out.set(content, 512);
+      return out;
+    };
+    const eIndex = makeTarEntry(
+      "index.html",
+      utf8Enc.encode(`<!doctype html><html><head><link rel="stylesheet" href="assets/style.css"><script>alert(1)</script></head><body><h1>Multi-File Static Site</h1><img src="assets/pic.svg"></body></html>`),
+    );
+    const eCss = makeTarEntry("assets/style.css", utf8Enc.encode(`.bundle-ok { color: #123456; }`));
+    const eSvg = makeTarEntry("assets/pic.svg", utf8Enc.encode(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`));
+    const tarBytes = new Uint8Array(eIndex.byteLength + eCss.byteLength + eSvg.byteLength + 1024);
+    tarBytes.set(eIndex, 0);
+    tarBytes.set(eCss, eIndex.byteLength);
+    tarBytes.set(eSvg, eIndex.byteLength + eCss.byteLength);
+    const siteSealed = sealBlob(tarBytes);
+    const siteSha = b64u(sha256(tarBytes));
+
+    const relayBlobs = new Map<string, Uint8Array>([
+      [largeSealed.reference.blob, largeSealed.ciphertext],
+      [siteSealed.reference.blob, siteSealed.ciphertext],
+    ]);
+
+    const writer = { deviceId: machineDev.device, signingSeed: machineDev.sign.seed };
+    const r1 = buildRecord({
+      thread: thr.thread, epoch: 0, seq: 1, prev: genesisHash(), threadKey, writer,
+      body: {
+        item: "art_large_html_01", kind: "artifact", status: "completed", ts: now,
+        data: {
+          artifact: "art_large_html_01", version: 1, state: "active", title: "large-2.4mb.html",
+          artifactKind: "html", bytes: largeBytes.byteLength, sha256: largeSha,
+          blob: largeSealed.reference.blob, fileKey: largeSealed.reference.fileKey, replies: false, updatedAt: now,
+        },
+      },
+    });
+    const r2 = buildRecord({
+      thread: thr.thread, epoch: 0, seq: 2, prev: r1.hash, threadKey, writer,
+      body: {
+        item: "art_byos_s3_02", kind: "artifact", status: "completed", ts: now + 1,
+        data: {
+          artifact: "art_byos_s3_02", version: 1, state: "active", title: "s3-report.html",
+          artifactKind: "html", bytes: s3Bytes.byteLength, sha256: s3Sha,
+          blob: s3Sealed.reference.blob, fileKey: s3Sealed.reference.fileKey,
+          storageId: byosConfig.storageId, replies: false, updatedAt: now + 1,
+        },
+      },
+    });
+    const r3 = buildRecord({
+      thread: thr.thread, epoch: 0, seq: 3, prev: r2.hash, threadKey, writer,
+      body: {
+        item: "art_site_tar_03", kind: "artifact", status: "completed", ts: now + 2,
+        data: {
+          artifact: "art_site_tar_03", version: 1, state: "active", title: "static-site",
+          artifactKind: "site", entry: "index.html", files: 3, bytes: tarBytes.byteLength, sha256: siteSha,
+          blob: siteSealed.reference.blob, fileKey: siteSealed.reference.fileKey, replies: false, updatedAt: now + 2,
+        },
+      },
+    });
+
+    const keyStore = new MemoryDeviceKeyStore();
+    await saveDeviceKeys(keyStore, clientDev);
+    const localStore = new MemoryLocalStore();
+    const emitRef: { send: ((payload: object) => void) | null } = { send: null };
+    const s3Downloads: string[] = [];
+
+    class MockExtendedArtifactSocket {
+      readyState: number = WebSocket.OPEN;
+      onopen: (() => void) | null = null;
+      onmessage: ((e: { data: string }) => void) | null = null;
+      onclose: ((e: { code: number; reason: string }) => void) | null = null;
+      onerror: ((e: Event) => void) | null = null;
+      constructor() {
+        emitRef.send = payload => this.onmessage?.({ data: JSON.stringify(payload) });
+        queueMicrotask(() => this.onopen?.());
+      }
+      send(raw: string) {
+        const msg = JSON.parse(raw) as Record<string, unknown>;
+        if (msg.t === "hello") {
+          emitRef.send?.({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(9)), relay: "ws://127.0.0.1:49998", at: Date.now() });
+        } else if (msg.t === "auth") {
+          emitRef.send?.({ v: 0, t: "welcome", threadDelete: false, online: [clientDev.device, machineDev.device] });
+        } else if (msg.t === "devs") {
+          emitRef.send?.(genesis);
+          emitRef.send?.(addMach);
+          emitRef.send?.(acctKeyBundle.entry);
+          emitRef.send?.(acctKeyActivate);
+          emitRef.send?.({ v: 0, t: "devs_end", more: false });
+        } else if (msg.t === "grants") {
+          emitRef.send?.(acctGrantForClient);
+          emitRef.send?.(threadGrantForClient);
+          emitRef.send?.({ v: 0, t: "grants_end", more: false });
+        } else if (msg.t === "discs") {
+          emitRef.send?.({ v: 0, t: "discs_end", more: false });
+        } else if (msg.t === "accts") {
+          emitRef.send?.(acctSettingEnv);
+          emitRef.send?.({ v: 0, t: "accts_end", account: keys.account, count: 1, more: false });
+        } else if (msg.t === "sub" && msg.thread === thr.thread) {
+          emitRef.send?.(r1.envelope);
+          emitRef.send?.(r2.envelope);
+          emitRef.send?.(r3.envelope);
+          emitRef.send?.({ v: 0, t: "sub_end", thread: thr.thread, more: false });
+        } else if (msg.t === "blob_get" && typeof msg.id === "string" && typeof msg.blob === "string") {
+          emitRef.send?.({
+            v: 0, t: "blob_get_url", id: msg.id, blob: msg.blob,
+            url: `http://127.0.0.1:49998/blobs/${msg.blob}`, expiresAt: Date.now() + 60_000,
+          });
+        }
+      }
+      close() {
+        this.readyState = WebSocket.CLOSED;
+      }
+    }
+
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:49998/ws",
+      accountId: keys.account,
+      keyStore,
+      localStore,
+      allowInsecureLoopback: true,
+      openSocket: () => new MockExtendedArtifactSocket() as unknown as WebSocket,
+      s3ClientFactory: cfg => ({
+        downloadBlob: async ref => {
+          s3Downloads.push(`${cfg.storageId}:${ref.blob}`);
+          return s3Bytes;
+        },
+      }),
+      fetchImpl: async input => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const blobId = urlStr.split("/").pop() ?? "";
+        const bytes = relayBlobs.get(blobId);
+        if (!bytes) return new Response("not found", { status: 404 });
+        return new Response(new Uint8Array(bytes), {
+          status: 200,
+          headers: { "Content-Length": String(bytes.byteLength) },
+        });
+      },
+    });
+
+    await session.start();
+    const deadline = Date.now() + 2_000;
+    while ((session.thread(thr.thread)?.items.length ?? 0) < 3 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 10));
+    }
+
+    // 1. >2 MiB single-file HTML succeeds
+    await session.loadArtifactPreview(thr.thread, "art_large_html_01");
+    const loadedLarge = session.thread(thr.thread)?.items.find(i => i.id === "art_large_html_01");
+    expect(loadedLarge?.kind === "artifact" ? loadedLarge.previewHtml : "").toContain("Large Report 2.4MB");
+
+    // 2. Synced BYOS S3 (even paused) downloads, verifies SHA-256, and renders
+    await session.loadArtifactPreview(thr.thread, "art_byos_s3_02");
+    expect(s3Downloads).toEqual([`${byosConfig.storageId}:${s3Sealed.reference.blob}`]);
+    const loadedS3 = session.thread(thr.thread)?.items.find(i => i.id === "art_byos_s3_02");
+    expect(loadedS3?.kind === "artifact" ? loadedS3.previewHtml : "").toContain("BYOS S3 Artifact OK");
+
+    // 3. Multi-file static TAR bundle unpacks, inlines CSS + SVG, strips scripts
+    await session.loadArtifactPreview(thr.thread, "art_site_tar_03");
+    const loadedSite = session.thread(thr.thread)?.items.find(i => i.id === "art_site_tar_03");
+    const siteHtml = loadedSite?.kind === "artifact" ? (loadedSite.previewHtml ?? "") : "";
+    expect(siteHtml).toContain("Multi-File Static Site");
+    expect(siteHtml).toContain(".bundle-ok { color: #123456; }");
+    expect(siteHtml).toContain("data:image/svg+xml;base64,");
+    expect(siteHtml).not.toContain("<script");
+
+    session.close();
+  });
+
+  test("DesktopBridgeDataSource projects Wake/Cron jobs, dispatches authenticated Wake/quota actions, and never fakes success", async () => {
+    const actions: Record<string, unknown>[] = [];
+    let currentJobs: WakeJobRecord[] = [
+      {
+        id: "wake_local_1",
+        accountId: "acc_local",
+        threadId: "thr_1",
+        machineId: "dev_mac",
+        title: "本地巡检",
+        kind: "delay",
+        action: "notify_only",
+        state: "scheduled",
+        timezone: "Asia/Shanghai",
+        nextRunAtMs: Date.UTC(2026, 11, 25, 1, 0, 0),
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "k1",
+        permissionMode: "auto_edit",
+        createdAtMs: 1_700_000_000_000,
+        updatedAtMs: 1_700_000_000_000,
+      },
+    ];
+
+    const makeSnapshot = () => ({
+      state: {
+        connectionState: { kind: "connected" },
+        authState: { kind: "local_only" },
+        machines: [],
+        projects: [],
+        threads: [],
+        attention: [],
+        subtasks: [],
+        wakeJobs: currentJobs,
+        usage: { totalTokens: 0, totalCostUsd: 0, activeSessions: 0, daily: [], byRuntime: [], quotas: [] },
+      },
+      threadDetails: {},
+    });
+
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41999", token: "tok_wake_bridge", client: "bosun-desktop" },
+      makeSnapshot(),
+      {
+        fetchImpl: async (_url, init) => {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          actions.push(body);
+          if (body.kind === "scheduleWake") {
+            const created: WakeJobRecord = {
+              ...currentJobs[0]!,
+              id: "wake_local_2",
+              title: String(body.title),
+              kind: String(body.wakeKind) as WakeJobRecord["kind"],
+            };
+            currentJobs = [...currentJobs, created];
+            return new Response(JSON.stringify({ ok: true, outcome: { kind: "wakeJob", job: created }, snapshot: makeSnapshot() }), { status: 200 });
+          }
+          if (body.kind === "pauseWake") {
+            const paused: WakeJobRecord = { ...currentJobs[0]!, state: "paused" };
+            currentJobs = [paused, ...currentJobs.slice(1)];
+            return new Response(JSON.stringify({ ok: true, outcome: { kind: "wakeJob", job: paused }, snapshot: makeSnapshot() }), { status: 200 });
+          }
+          if (body.kind === "deleteWake") {
+            currentJobs = currentJobs.filter(j => j.id !== body.jobId);
+            return new Response(JSON.stringify({ ok: true, outcome: { kind: "wakeDeleted", jobId: body.jobId, deleted: true }, snapshot: makeSnapshot() }), { status: 200 });
+          }
+          if (body.kind === "refreshWakeJobs") {
+            return new Response(JSON.stringify({ ok: true, outcome: { kind: "wakeJobs", jobs: currentJobs }, snapshot: makeSnapshot() }), { status: 200 });
+          }
+          if (body.kind === "refreshUsage" || body.kind === "refreshRuntimes") {
+            return new Response(JSON.stringify({ ok: true, outcome: { kind: "ok" }, snapshot: makeSnapshot() }), { status: 200 });
+          }
+          return new Response(JSON.stringify({ ok: false, error: "unsupported" }), { status: 400 });
+        },
+      },
+    );
+
+    expect(bridge.wakeJobs().map(j => j.id)).toEqual(["wake_local_1"]);
+    const created = await bridge.scheduleWake({
+      threadId: "thr_1",
+      machineId: "dev_mac",
+      title: "本地 Cron",
+      kind: "cron",
+      cronExpr: "0 9 * * 1-5",
+      timezone: "Asia/Shanghai",
+    });
+    expect(created.id).toBe("wake_local_2");
+    expect(actions[0]?.kind).toBe("scheduleWake");
+    expect(actions[0]?.wakeKind).toBe("cron");
+
+    await bridge.pauseWake("wake_local_1");
+    expect(bridge.wakeJobs().find(j => j.id === "wake_local_1")?.state).toBe("paused");
+    await bridge.deleteWake("wake_local_2");
+    expect(bridge.wakeJobs().map(j => j.id)).toEqual(["wake_local_1"]);
+
+    await bridge.refreshWakeJobs("dev_mac");
+    await bridge.refreshUsage("dev_mac");
+    await bridge.refreshRuntimes("dev_mac");
+    expect(actions.map(a => a.kind)).toEqual([
+      "scheduleWake",
+      "pauseWake",
+      "deleteWake",
+      "refreshWakeJobs",
+      "refreshUsage",
+      "refreshRuntimes",
+    ]);
+    bridge.close();
   });
 });

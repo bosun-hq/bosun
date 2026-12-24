@@ -4,29 +4,41 @@
 //! `devs` sync, `grants` fetch, `discs` discovery, `sub` thread catch-up/live streaming,
 //! `cmd` submission + `ack`, and exponential backoff reconnection.
 
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use bosun_crypto::{
-    AccountKeys, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, parse_recovery_code,
-    random_bytes,
+    AccountKeys, account_from_entropy, b64u, ed25519_sign, from_b64u_fixed, key_commit,
+    parse_recovery_code, random_bytes,
 };
 use bosun_protocol::{
-    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, ListCheckpoint,
-    MetaEnvelope, MetaStreamCursor, RelayAuthChallenge, RelayAuthMode, build_add_entry,
-    build_command, build_grant, build_key_active_entry, build_key_entry, build_revoke_entry,
-    committed_account_key, entry_hash, join_request, open_command, open_escrow_grant, open_grant,
-    parse_meta_stream_cursor, relay_auth_digest, relay_auth_response, verify_recovery_keys,
+    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, JoinRequest,
+    ListCheckpoint, MetaEnvelope, MetaStreamCursor, RelayAuthChallenge, RelayAuthMode,
+    StoredDevice, build_add_entry, build_command, build_genesis_entry, build_grant,
+    build_key_active_entry, build_key_entry, build_revoke_entry, committed_account_key,
+    create_device, entry_hash, export_device, import_device, join_request, open_command,
+    open_escrow_grant, open_grant, parse_meta_stream_cursor, relay_auth_digest,
+    relay_auth_response, verify_recovery_keys,
 };
-use zeroize::Zeroize;
+use chrono::Utc;
+use zeroize::{Zeroize, Zeroizing};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+#[cfg(unix)]
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, watch};
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{debug, warn};
 use url::Url;
+
+#[cfg(unix)]
+use crate::credentials::{CredentialKey, CredentialStore};
+#[cfg(unix)]
+use crate::editor;
 
 #[derive(Debug, Error)]
 pub enum RelayError {
@@ -1198,6 +1210,500 @@ where
 /// Utility helper for generating a fresh 32-byte base64url challenge nonce.
 pub fn random_challenge_nonce() -> String {
     b64u(&bosun_crypto::random_bytes::<32>())
+}
+
+// ---------------------------------------------------------------------------
+// Local Direct Relay Transport (`local-relay.sock`, same-UID `0600` Unix socket)
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+const MAX_LOCAL_RELAY_LINE_BYTES: usize = 2 * 1024 * 1024;
+#[cfg(unix)]
+const LOCAL_DIRECT_CREDENTIAL_ID: &str = "local-direct-v0";
+
+#[cfg(unix)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredLocalDirectProfile {
+    v: u8,
+    account_id: String,
+    daemon_device: String,
+    device: StoredDevice,
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub struct LocalDirectBootstrapResult {
+    pub socket_path: PathBuf,
+    pub account_id: String,
+    pub daemon_device: String,
+    pub identity: DeviceIdentity,
+    pub bootstrapped: bool,
+}
+
+#[cfg(unix)]
+async fn write_ndjson_line<W>(writer: &mut W, text: &str) -> Result<(), RelayError>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    if text.len() > MAX_LOCAL_RELAY_LINE_BYTES || text.contains('\n') || text.contains('\r') {
+        return Err(RelayError::Protocol("Invalid local relay NDJSON frame".into()));
+    }
+    let mut frame = Vec::with_capacity(text.len() + 1);
+    frame.extend_from_slice(text.as_bytes());
+    frame.push(b'\n');
+    writer
+        .write_all(&frame)
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    writer
+        .flush()
+        .await
+        .map_err(|e| RelayError::Transport(e.to_string()))
+}
+
+#[cfg(unix)]
+async fn read_ndjson_line<R>(
+    reader: &mut BufReader<R>,
+    timeout: Duration,
+) -> Result<String, RelayError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let fut = async {
+        let mut buf: Vec<u8> = Vec::with_capacity(256);
+        loop {
+            let chunk = reader
+                .fill_buf()
+                .await
+                .map_err(|e| RelayError::Transport(e.to_string()))?;
+            if chunk.is_empty() {
+                return Err(RelayError::Transport(
+                    "Local relay closed connection unexpectedly".into(),
+                ));
+            }
+            if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+                if buf.len() + pos > MAX_LOCAL_RELAY_LINE_BYTES {
+                    return Err(RelayError::Protocol(
+                        "Local relay frame exceeded 2 MiB limit".into(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk[..pos]);
+                reader.consume(pos + 1);
+                if buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
+                return String::from_utf8(buf)
+                    .map_err(|_| RelayError::Protocol("Local relay frame is not valid UTF-8".into()));
+            }
+            if buf.len() + chunk.len() > MAX_LOCAL_RELAY_LINE_BYTES {
+                return Err(RelayError::Protocol(
+                    "Local relay frame exceeded 2 MiB limit".into(),
+                ));
+            }
+            buf.extend_from_slice(chunk);
+            let consumed = chunk.len();
+            reader.consume(consumed);
+        }
+    };
+    tokio::time::timeout(timeout, fut)
+        .await
+        .map_err(|_| RelayError::Transport("Timed out waiting for local relay message".into()))?
+}
+
+/// Probes the verified same-UID `local-relay.sock`, reuses the persisted isolated local-direct
+/// client identity if it matches the daemon's active local account (enabling authoritative
+/// restart readback), or bootstraps a fresh local-only account + daemon enrollment if the daemon
+/// is unbootstrapped. Fails closed if the local daemon is already paired to a different account.
+#[cfg(unix)]
+pub async fn prepare_local_direct_relay(
+    explicit_socket: Option<&Path>,
+    credentials: &dyn CredentialStore,
+    timeout: Duration,
+) -> Result<LocalDirectBootstrapResult, RelayError> {
+    let (std_stream, socket_path, inode, uid) =
+        editor::connect_verified_local_relay_stream(explicit_socket)
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let stream = tokio::net::UnixStream::from_std(std_stream)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let cred_key = CredentialKey::LocalModeDevice(LOCAL_DIRECT_CREDENTIAL_ID.to_owned());
+    let stored_profile: Option<StoredLocalDirectProfile> = match credentials.get_bytes(&cred_key) {
+        Ok(Some(raw)) => serde_json::from_slice::<StoredLocalDirectProfile>(&raw).ok().filter(|p| p.v == 1),
+        Ok(None) => None,
+        Err(err) => {
+            return Err(RelayError::AuthFailed(format!(
+                "Unable to read local-mode credentials: {err}"
+            )));
+        }
+    };
+
+    editor::verify_local_relay_inode(&socket_path, uid, inode)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let probe = json!({ "v": 0, "t": "local_status" });
+    write_ndjson_line(&mut write_half, &probe.to_string()).await?;
+    let status_line = read_ndjson_line(&mut reader, timeout).await?;
+    let status: Value =
+        serde_json::from_str(&status_line).map_err(|e| RelayError::Protocol(e.to_string()))?;
+    if status.get("t").and_then(Value::as_str) != Some("local_status_result") {
+        let code = status
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("unexpected_local_status");
+        return Err(RelayError::Protocol(format!(
+            "Local daemon rejected local_status: {code}"
+        )));
+    }
+
+    let daemon_device = status
+        .get("device")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RelayError::Protocol("local_status_result missing device".into()))?
+        .to_owned();
+    let existing_account = status
+        .get("account")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let local_mode = status
+        .get("localMode")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    // Case 1: Local daemon already bootstrapped and matches our persisted local-mode identity.
+    if let Some(ref existing_acc) = existing_account {
+        if let Some(ref prof) = stored_profile
+            && prof.account_id == *existing_acc
+            && prof.daemon_device == daemon_device
+        {
+            let identity = import_device(&prof.device)
+                .map_err(|e| RelayError::AuthFailed(format!("Invalid persisted local device: {e}")))?;
+            return Ok(LocalDirectBootstrapResult {
+                socket_path,
+                account_id: existing_acc.clone(),
+                daemon_device,
+                identity,
+                bootstrapped: false,
+            });
+        }
+        let reason = if local_mode {
+            "本地守护进程已绑定至另一份本地客户端身份，已阻止越权接入。"
+        } else {
+            "本地守护进程已配对至 Bosun 账号，请登录该账号以管理定时任务。"
+        };
+        return Err(RelayError::AuthFailed(reason.into()));
+    }
+
+    // Case 2: Unbootstrapped local daemon -> mint local-only account + client identity,
+    // obtain daemon's signed JoinRequest, persist client credentials FIRST (fail closed!),
+    // then run verified `local_bootstrap`.
+    let mut entropy = random_bytes::<16>();
+    let account_keys = account_from_entropy(&entropy, None)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    entropy.zeroize();
+    let account_id = account_keys.account.clone();
+    let client = create_device(DeviceRole::Client);
+
+    editor::verify_local_relay_inode(&socket_path, uid, inode)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let jr_probe = json!({ "v": 0, "t": "local_status", "account": account_id });
+    write_ndjson_line(&mut write_half, &jr_probe.to_string()).await?;
+    let jr_line = read_ndjson_line(&mut reader, timeout).await?;
+    let jr_resp: Value =
+        serde_json::from_str(&jr_line).map_err(|e| RelayError::Protocol(e.to_string()))?;
+    if jr_resp.get("t").and_then(Value::as_str) != Some("local_status_result") {
+        let code = jr_resp
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("unexpected_local_status");
+        return Err(RelayError::Protocol(format!(
+            "Local daemon rejected joinRequest status query: {code}"
+        )));
+    }
+    let daemon_jr: JoinRequest = serde_json::from_value(
+        jr_resp
+            .get("joinRequest")
+            .cloned()
+            .ok_or_else(|| RelayError::Protocol("Local daemon did not provide joinRequest".into()))?,
+    )
+    .map_err(|e| RelayError::Protocol(format!("Invalid daemon joinRequest: {e}")))?;
+    if daemon_jr.device != daemon_device || daemon_jr.role != DeviceRole::Machine {
+        return Err(RelayError::AuthFailed(
+            "Local daemon joinRequest identity mismatch".into(),
+        ));
+    }
+    let daemon_box_pub = from_b64u_fixed::<32>(&daemon_jr.box_key)
+        .map_err(|e| RelayError::Crypto(format!("Invalid daemon box key: {e}")))?;
+
+    let at = Utc::now().timestamp_millis().max(1) as u64;
+    let mut list = DeviceList::new(&account_id).map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let e1 = build_genesis_entry(&account_keys, &join_request(&client, &account_id), at)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    list.append(&e1).map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    let mut k1_secret = random_bytes::<32>();
+    let k1_commit = key_commit(&k1_secret);
+    let e2 = build_key_entry(&list, &client.device, &client.sign_seed, "k1", &k1_commit, at + 1)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    list.append(&e2).map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    let e3 = build_add_entry(
+        &list,
+        &client.device,
+        &client.sign_seed,
+        &daemon_jr,
+        at + 2,
+    )
+    .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    list.append(&e3).map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    let e4 = build_key_active_entry(&list, &client.device, &client.sign_seed, "k1", at + 3)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    list.append(&e4).map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    let committed = committed_account_key(&account_id, "k1", k1_secret)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    k1_secret.zeroize();
+    let grant_daemon = build_grant(&committed, &daemon_device, &daemon_box_pub, &client, &list)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+    let grant_client = build_grant(&committed, &client.device, &client.box_public, &client, &list)
+        .map_err(|e| RelayError::Crypto(e.to_string()))?;
+
+    // Persist local-direct client identity BEFORE mutating the daemon so restart readback is
+    // guaranteed even if the app exits immediately after `local_bootstrap`.
+    let new_profile = StoredLocalDirectProfile {
+        v: 1,
+        account_id: account_id.clone(),
+        daemon_device: daemon_device.clone(),
+        device: export_device(&client),
+    };
+    let encoded_profile = Zeroizing::new(
+        serde_json::to_vec(&new_profile).map_err(|e| RelayError::Protocol(e.to_string()))?,
+    );
+    credentials
+        .set_bytes(&cred_key, &encoded_profile)
+        .map_err(|e| {
+            RelayError::AuthFailed(format!(
+                "Failed to persist local-mode client credentials before bootstrap: {e}"
+            ))
+        })?;
+
+    editor::verify_local_relay_inode(&socket_path, uid, inode)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let bootstrap_msg = json!({
+        "v": 0,
+        "t": "local_bootstrap",
+        "account": account_id,
+        "entries": [e1, e2, e3, e4],
+        "grants": [grant_daemon, grant_client],
+    });
+    write_ndjson_line(&mut write_half, &bootstrap_msg.to_string()).await?;
+    let boot_line = read_ndjson_line(&mut reader, timeout).await?;
+    let boot_resp: Value =
+        serde_json::from_str(&boot_line).map_err(|e| RelayError::Protocol(e.to_string()))?;
+    if boot_resp.get("t").and_then(Value::as_str) != Some("local_bootstrap_ok") {
+        let code = boot_resp
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("bootstrap_failed");
+        return Err(RelayError::AuthFailed(format!(
+            "Local daemon rejected local_bootstrap: {code}"
+        )));
+    }
+
+    Ok(LocalDirectBootstrapResult {
+        socket_path,
+        account_id,
+        daemon_device,
+        identity: client,
+        bootstrapped: true,
+    })
+}
+
+/// Spawns a persistent reconnecting Bosun v0 relay client over the verified same-UID `local-relay.sock`.
+#[cfg(unix)]
+pub fn spawn_local_unix_relay(
+    socket_path: PathBuf,
+    account_id: String,
+    identity: DeviceIdentity,
+    backoff: BackoffSchedule,
+    handshake_timeout: Duration,
+) -> Result<(RelayHandle, mpsc::Receiver<RelayEvent>), RelayError> {
+    editor::resolve_local_relay_socket_path(Some(&socket_path))
+        .map_err(|e| RelayError::InvalidUrl(e.to_string()))?;
+    let (out_tx, mut out_rx) = mpsc::channel::<RelayOutbound>(128);
+    let (ev_tx, ev_rx) = mpsc::channel::<RelayEvent>(256);
+    let (shut_tx, mut shut_rx) = watch::channel(false);
+
+    tokio::spawn(async move {
+        let mut attempt: u32 = 0;
+        loop {
+            if *shut_rx.borrow() {
+                break;
+            }
+            attempt = attempt.saturating_add(1);
+            let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
+
+            match run_single_local_unix_session(
+                &socket_path,
+                &account_id,
+                &identity,
+                handshake_timeout,
+                &mut out_rx,
+                &ev_tx,
+                &mut shut_rx,
+            )
+            .await
+            {
+                Ok(()) => break,
+                Err(err) => {
+                    let delay = backoff.delay_for_attempt(attempt);
+                    warn!(%err, attempt, retry_ms = delay.as_millis() as u64, "local relay disconnected");
+                    let _ = ev_tx
+                        .send(RelayEvent::Disconnected {
+                            reason: err.to_string(),
+                            next_retry_ms: delay.as_millis() as u64,
+                        })
+                        .await;
+                    tokio::select! {
+                        _ = shut_rx.changed() => break,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+            }
+        }
+    });
+
+    Ok((
+        RelayHandle {
+            outbound: out_tx,
+            shutdown: Arc::new(RelayShutdownGuard { shutdown: shut_tx }),
+        },
+        ev_rx,
+    ))
+}
+
+#[cfg(unix)]
+async fn run_single_local_unix_session(
+    socket_path: &Path,
+    account_id: &str,
+    identity: &DeviceIdentity,
+    handshake_timeout: Duration,
+    out_rx: &mut mpsc::Receiver<RelayOutbound>,
+    ev_tx: &mpsc::Sender<RelayEvent>,
+    shut_rx: &mut watch::Receiver<bool>,
+) -> Result<(), RelayError> {
+    let (std_stream, verified_path, inode, uid) =
+        editor::connect_verified_local_relay_stream(Some(socket_path))
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+    std_stream
+        .set_nonblocking(true)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let stream = tokio::net::UnixStream::from_std(std_stream)
+        .map_err(|e| RelayError::Transport(e.to_string()))?;
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    // 1. Bosun v0 relay challenge/auth handshake over local-relay.sock.
+    let hello = json!({
+        "v": 0,
+        "t": "hello",
+        "account": account_id,
+        "device": identity.device,
+        "mode": "device",
+    });
+    write_ndjson_line(&mut write_half, &hello.to_string()).await?;
+
+    let first_line = read_ndjson_line(&mut reader, handshake_timeout).await?;
+    let (device, online, meta_resume) = match parse_relay_message(&first_line)? {
+        RelayWireMessage::Welcome {
+            device,
+            online,
+            meta_resume,
+        } => (device, online, meta_resume),
+        RelayWireMessage::Challenge(challenge) => {
+            let auth = relay_auth_response(account_id, identity, &challenge)
+                .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
+            let auth_text =
+                serde_json::to_string(&auth).map_err(|e| RelayError::Protocol(e.to_string()))?;
+            write_ndjson_line(&mut write_half, &auth_text).await?;
+            let reply_line = read_ndjson_line(&mut reader, handshake_timeout).await?;
+            match parse_relay_message(&reply_line)? {
+                RelayWireMessage::Welcome {
+                    device,
+                    online,
+                    meta_resume,
+                } => (device, online, meta_resume),
+                RelayWireMessage::Error { code, message } => {
+                    return Err(RelayError::AuthFailed(format!("{code}: {message}")));
+                }
+                other => {
+                    return Err(RelayError::AuthFailed(format!(
+                        "Expected welcome from local relay, got {other:?}"
+                    )));
+                }
+            }
+        }
+        RelayWireMessage::Error { code, message } => {
+            return Err(RelayError::AuthFailed(format!("{code}: {message}")));
+        }
+        other => {
+            return Err(RelayError::Protocol(format!(
+                "Expected challenge or welcome from local relay, got {other:?}"
+            )));
+        }
+    };
+
+    let _ = ev_tx
+        .send(RelayEvent::Connected {
+            device,
+            online,
+            meta_resume,
+        })
+        .await;
+
+    // 2. Bidirectional NDJSON pump with continuous socket-inode verification before writes.
+    loop {
+        tokio::select! {
+            _ = shut_rx.changed() => {
+                if *shut_rx.borrow() {
+                    let _ = write_half.shutdown().await;
+                    return Ok(());
+                }
+            }
+            maybe_out = out_rx.recv() => {
+                let Some(msg) = maybe_out else {
+                    let _ = write_half.shutdown().await;
+                    return Ok(());
+                };
+                editor::verify_local_relay_inode(&verified_path, uid, inode)
+                    .map_err(|e| RelayError::Transport(e.to_string()))?;
+                let text = msg.to_wire_json()?;
+                write_ndjson_line(&mut write_half, &text).await?;
+            }
+            maybe_line = read_ndjson_line(&mut reader, Duration::from_secs(3600)) => {
+                let line = maybe_line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match parse_relay_message(&line) {
+                    Ok(parsed) => {
+                        if ev_tx.send(RelayEvent::Message(parsed)).await.is_err() {
+                            return Ok(());
+                        }
+                    }
+                    Err(err) => {
+                        debug!(%err, "ignoring malformed local relay message");
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn validate_ws_url(raw: &str) -> Result<Url, RelayError> {

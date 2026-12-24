@@ -4,7 +4,7 @@
 //! ONE shared Web UI (`apps/web/dist`) full-bleed inside a native macOS `WKWebView` attached to
 //! the native window, alongside system-browser Artifact previews (`ArtifactHost`).
 
-use bosun_client_core::ClientAction;
+use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, init_desktop_engine,
@@ -41,6 +41,16 @@ fn main() {
             relay_url,
         })) {
             eprintln!("Bosun Desktop failed to initiate live relay auto-connect: {err}");
+        }
+    } else if !config.offline
+        && !config.demo
+        && matches!(engine.state().auth_state, AuthState::LocalOnly)
+        && engine.state().settings.local_daemon_running
+    {
+        if let Err(err) = bridge.block_on(engine.dispatch(ClientAction::ConnectLocalRelay {
+            socket_path: None,
+        })) {
+            eprintln!("Bosun Desktop local direct relay connect skipped: {err}");
         }
     }
 

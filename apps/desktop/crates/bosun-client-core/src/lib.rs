@@ -38,6 +38,7 @@ pub use editor::{
 };
 pub use engine::{
     ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,
+    ScheduleWakeInput,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
@@ -50,6 +51,10 @@ pub use local_store::{
 pub use power::{KeepAwakeGuard, PowerError, set_keep_awake};
 pub use private_ws::{
     PrivateWsConnection, PrivateWsError, PrivateWsEvent, parse_pin, validate_private_destination,
+};
+#[cfg(unix)]
+pub use relay::{
+    LocalDirectBootstrapResult, prepare_local_direct_relay, spawn_local_unix_relay,
 };
 pub use relay::{
     BackoffSchedule, RelayClient, RelayClientConfig, RelayError, RelayEvent, RelayHandle,
@@ -64,7 +69,8 @@ pub use state::{
     QuestionOption, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
     ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
-    UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind, visible_runtimes,
+    UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind, WakeJobView, WakeRunView,
+    visible_runtimes,
 };
 
 // Re-export protocol & crypto crates so `bosun-desktop` can use common enums directly.

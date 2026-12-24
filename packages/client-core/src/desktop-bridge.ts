@@ -7,6 +7,7 @@ import {
   type RuntimeSummary,
 } from "@bosun/identity";
 import { ProtocolError } from "@bosun/protocol";
+import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import type { FetchLike } from "./web-account.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
@@ -268,6 +269,7 @@ interface RustAppState {
     createdAtMs: number;
   }[];
   subtasks: RustSubtaskView[];
+  wakeJobs?: WakeJobRecord[];
   usage: {
     totalTokens: number;
     totalCostUsd: number;
@@ -682,6 +684,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
     this.emit({ type: "subtasks" });
+    this.emit({ type: "automation" });
     this.emit({ type: "usage" });
     this.emit({ type: "devices" });
     this.emit({ type: "device_joins" });
@@ -706,19 +709,32 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       headers: this.headers({ "Content-Type": "application/json" }),
       body: JSON.stringify(action),
     });
-    const data = (await resp.json()) as {
+    let data: {
       ok?: boolean;
       error?: string;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
-    };
-    if (!resp.ok || data.ok === false) {
-      throw new Error(data.error || `Desktop bridge action failed (${resp.status})`);
+    } | null = null;
+    try {
+      data = (await resp.json()) as {
+        ok?: boolean;
+        error?: string;
+        outcome?: Record<string, unknown>;
+        snapshot?: BridgeSnapshotPayload;
+      };
+    } catch {
+      data = null;
     }
-    if (data.snapshot) {
+    if (!resp.ok || data?.ok === false) {
+      throw new ProtocolError(
+        resp.status === 401 || resp.status === 403 ? "unauthorized" : "internal",
+        data?.error || `Desktop bridge action failed (${resp.status})`,
+      );
+    }
+    if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
     }
-    return data.outcome ?? {};
+    return data?.outcome ?? {};
   }
 
   connection(): ConnectionState {
@@ -1881,18 +1897,120 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "signOut" });
   }
 
-  async refreshUsage(_machineId?: MachineId): Promise<void> {
+  wakeJobs(): WakeJobRecord[] {
+    const raw = this.snapshot?.state.wakeJobs;
+    if (!Array.isArray(raw)) return [];
+    return raw.map(job => ({
+      ...job,
+      ...(Array.isArray(job.recentRuns) ? { recentRuns: [...job.recentRuns] } : {}),
+    }));
+  }
+
+  async refreshWakeJobs(machineId?: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({
+      kind: "refreshWakeJobs",
+      ...(machineId ? { machineId } : {}),
+    });
+    if (!Array.isArray(outcome.jobs)) {
+      throw new ProtocolError("invalid_response", "守护进程未返回有效的定时任务列表");
+    }
+  }
+
+  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({
+      kind: "scheduleWake",
+      threadId: input.threadId,
+      machineId: input.machineId,
+      title: input.title,
+      wakeKind: input.kind,
+      ...(input.action ? { action: input.action } : {}),
+      ...(input.continuationPrompt ? { continuationPrompt: input.continuationPrompt } : {}),
+      timezone: input.timezone,
+      ...(input.runAtMs !== undefined ? { runAtMs: input.runAtMs } : {}),
+      ...(input.delayMs !== undefined ? { delayMs: input.delayMs } : {}),
+      ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+      ...(input.cronExpr ? { cronExpr: input.cronExpr } : {}),
+      ...(input.misfirePolicy ? { misfirePolicy: input.misfirePolicy } : {}),
+      ...(input.maxRetries !== undefined ? { maxRetries: input.maxRetries } : {}),
+      ...(input.minIntervalMs !== undefined ? { minIntervalMs: input.minIntervalMs } : {}),
+      ...(input.idempotencyKey ? { idempotencyKey: input.idempotencyKey } : {}),
+      ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+    });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || typeof job.id !== "string" || !job.id.trim()) {
+      throw new ProtocolError("invalid_response", "守护进程未确认定时唤醒计划");
+    }
+    return job;
+  }
+
+  async pauseWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "pauseWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认暂停该定时唤醒");
+    }
+  }
+
+  async resumeWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "resumeWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认恢复该定时唤醒");
+    }
+  }
+
+  async cancelWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "cancelWake", jobId });
+    const job = outcome.job as WakeJobRecord | undefined;
+    if (!job || typeof job !== "object" || job.id !== jobId) {
+      throw new ProtocolError("invalid_response", "守护进程未确认取消该定时唤醒");
+    }
+  }
+
+  async deleteWake(jobId: string): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接本地守护进程或中继");
+    }
+    const outcome = await this.dispatchAction({ kind: "deleteWake", jobId });
+    if (outcome.deleted !== true) {
+      throw new ProtocolError("invalid_response", "守护进程未确认删除该定时唤醒");
+    }
+  }
+
+  async refreshUsage(machineId?: MachineId): Promise<void> {
     if (this.connection() !== "connected") {
       throw new ProtocolError("disconnected", "未连接中继");
     }
-    const resp = await this.fetchImpl(`${this.config.baseUrl}/api/desktop/state`, {
-      headers: this.headers(),
+    await this.dispatchAction({
+      kind: "refreshUsage",
+      ...(machineId ? { machineId } : {}),
     });
-    if (!resp.ok) {
-      throw new ProtocolError("internal", `刷新桌面状态失败 (${resp.status})`);
+  }
+
+  async refreshRuntimes(machineId: MachineId): Promise<void> {
+    if (this.connection() !== "connected") {
+      throw new ProtocolError("disconnected", "未连接中继");
     }
-    const data = (await resp.json()) as BridgeSnapshotPayload;
-    this.applySnapshot(data);
+    await this.dispatchAction({
+      kind: "refreshRuntimes",
+      machineId,
+    });
   }
 
   close(): void {

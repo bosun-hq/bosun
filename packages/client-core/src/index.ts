@@ -1,5 +1,6 @@
 export * from "./types.ts";
 export * from "./automation.ts";
+export * from "./artifact-bundle.ts";
 export * from "./models/format.ts";
 export * from "./models/runtime-visibility.ts";
 export * from "./models/reset-time.ts";
