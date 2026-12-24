@@ -498,7 +498,8 @@ struct CmdOutput {
 }
 
 async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> CmdOutput {
-    let mut cmd = Command::new(program);
+    let gh = std::env::var("BOSUN_GH_EXECUTABLE").ok().filter(|v| program == "gh" && !v.is_empty());
+    let mut cmd = Command::new(gh.as_deref().unwrap_or(program));
     cmd.args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

@@ -366,6 +366,7 @@ pub async fn start_daemon(
     if daemon_lock.is_none() {
         return Err("another bosund instance already holds .daemon.lock in BOSUN_HOME".into());
     }
+    crate::sign_out::finish_pending_as_daemon(&paths)?;
 
     let identity = load_or_create_identity(&paths)?;
     let mut cfg = load_or_create_config(&paths, &identity)?;
@@ -688,8 +689,9 @@ pub async fn start_daemon(
 
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
     settle_tasks_after_restart(&shared);
-    crate::projects::watch_projects(
+    crate::local_changes::watch_local_changes(
         Arc::clone(&projects),
+        Arc::clone(&terminals),
         Arc::clone(&shared.discovery_notify),
         shutdown_rx.clone(),
     );
@@ -865,9 +867,9 @@ pub async fn start_daemon(
     let env_live_relay = env::var("BOSUN_LIVE_RELAY_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let env_account_relay = env::var("BOSUN_RELAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let env_account_relay = ["BOSUN_ACCOUNT_URL", "BOSUN_RELAY_URL"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|s| !s.trim().is_empty()));
     let live_relay_url = env_live_relay.or_else(|| cfg.live_relay.clone());
     let (remote_relay_url, initial_remote_account) = if let Some(ref url) = opts.relay_override {
         let acc = attached_account

@@ -3425,6 +3425,15 @@ impl TerminalManager {
 
     /// Rechecks policy, vetoes, fences, and active client membership across all live sessions.
     pub fn recheck_policy(&self) -> usize {
+        self.drop_sessions(|session| self.inner.session_auth_error(session).is_some())
+    }
+
+    /// Ends the sessions of a project that is no longer registered.
+    pub fn drop_project(&self, project: &str) -> usize {
+        self.drop_sessions(|session| session.binding.project == project)
+    }
+
+    fn drop_sessions(&self, ended: impl Fn(&ManagedSession) -> bool) -> usize {
         let sessions: Vec<Arc<ManagedSession>> = self
             .inner
             .sessions
@@ -3435,7 +3444,7 @@ impl TerminalManager {
             .collect();
         let mut dropped = 0usize;
         for s in sessions {
-            if self.inner.session_auth_error(&s).is_some()
+            if ended(&s)
                 && self.inner.remove_session(&s.binding.terminal).is_some()
             {
                 self.inner.drop_detached_session(s, TerminalExitReason::Closed);

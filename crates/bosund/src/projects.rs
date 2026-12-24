@@ -10,11 +10,10 @@ use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use tokio::sync::{watch, Notify};
 use tracing::warn;
 
 use crate::service::{
@@ -732,28 +731,6 @@ impl ProjectRegistry {
             thread::sleep(Duration::from_millis(20));
         }
     }
-}
-
-/// Tells clients about projects another process added or removed.
-pub fn watch_projects(
-    projects: Arc<ProjectRegistry>,
-    changed: Arc<Notify>,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    tokio::spawn(async move {
-        let mut last = projects.list();
-        loop {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                _ = shutdown.wait_for(|stop| *stop) => return,
-            }
-            let now = projects.list();
-            if now != last {
-                last = now;
-                changed.notify_one();
-            }
-        }
-    });
 }
 
 #[cfg(unix)]
