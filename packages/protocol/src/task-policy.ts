@@ -32,6 +32,8 @@ type TaskRequestData = Omit<TaskDecisionBinding, "target"> & {
   runtime: string;
   mode: TaskPolicyRule["maxMode"];
   textPreview: string;
+  /** The whole task. Without it, a preview that was cut is all there is. */
+  text?: string;
   expiresAt: number;
   policyRevision: number;
   /** Present only for an attempt that names a subtask profile (§8.6). */
@@ -73,7 +75,7 @@ export function parseTaskRequest(record: RecordBody, options: { profiles?: boole
   const extra = status === "completed" ? ["decision", "decidedBy", "at"]
     : status === "cancelled" ? ["reason"] : [];
   const profiled = options.profiles === true && Object.hasOwn(data, "profile");
-  const fields = [...BASE_FIELDS, ...extra, ...(profiled ? ["profile"] : [])];
+  const fields = [...BASE_FIELDS, ...extra, ...(profiled ? ["profile"] : []), ...(Object.hasOwn(data, "text") ? ["text"] : [])];
   if (profiled) {
     try { parseTaskRequestProfile(data.runtime, data.profile); }
     catch { throw new ProtocolError("invalid", "invalid task request record"); }
@@ -84,7 +86,8 @@ export function parseTaskRequest(record: RecordBody, options: { profiles?: boole
     !isAttempt(data.attempt) || !data.attempt.startsWith(data.task + ".") || data.attempt.length <= data.task.length + 1 ||
     !isSpawnDigest(data.spawnDigest) || !isId(data.project) || !isId(data.runtime) ||
     (data.mode !== "read_only" && data.mode !== "approval_required" && data.mode !== "auto") ||
-    typeof data.textPreview !== "string" || !isPolicyRevision(data.expiresAt) || !isPolicyRevision(data.policyRevision) ||
+    typeof data.textPreview !== "string" ||
+    (data.text !== undefined && (typeof data.text !== "string" || !data.text.startsWith(data.textPreview))) || !isPolicyRevision(data.expiresAt) || !isPolicyRevision(data.policyRevision) ||
     (status === "completed" && ((data.decision !== "accept" && data.decision !== "decline") ||
       !isId(data.decidedBy) || !isPolicyRevision(data.at))) ||
     (status === "cancelled" && data.reason !== "expired" && !(options.profiles === true && data.reason === "withdrawn"))) {

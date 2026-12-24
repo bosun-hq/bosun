@@ -4,7 +4,7 @@ import {
   deviceSigner, genesisEntry, joinRequest, newKey, newThread, openCommand, signThreadDeleted, type DeviceIdentity,
 } from "@bosun/identity";
 import { b64u, buildRecord, compareHlc, genesisHash, type Hlc, type RecordBody } from "@bosun/protocol";
-import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, ThreadMovedError, WebLiveSession, type MoveThreadInput } from "./index.ts";
+import { MemoryDeviceKeyStore, MemoryLocalStore, saveDeviceKeys, ThreadCreatedError, ThreadMovedError, WebLiveSession, type MoveThreadInput } from "./index.ts";
 
 type Wire = Record<string, unknown>;
 
@@ -149,6 +149,7 @@ async function createWorld() {
     if (body.op === "thread_create") {
       if (t) return rejected("thread_exists");
       const { role, home, title, continues } = body;
+      if (continues && !(Number(body.expiresAt) > Date.now())) return rejected("expired");
       open(id, machine, String(body.nonce), {
         ...(role ? { role } : {}), ...(home ? { home } : {}), ...(title ? { title } : {}),
         ...(continues ? { continues: (continues as Wire).thread } : {}),
@@ -382,9 +383,37 @@ describe("a move that stops halfway", () => {
     const again = await w.connect(w.phone, store);
     await until(() => again.threadMove(w.old)?.canFinish === true);
     const { threadId } = await again.finishMove(w.old);
-    const creates = w.handled.filter(h => h.body.op === "thread_create").map(h => h.body.thread);
-    expect(creates).toEqual([threadId, threadId]);
+    const creates = w.handled.filter(h => h.body.op === "thread_create").map(h => h.body);
+    expect(creates.map(c => c.thread)).toEqual([threadId, threadId]);
+    // A later time would outlast the wait of a device that wants to cancel.
+    expect(creates[1]!.expiresAt).toBe(creates[0]!.expiresAt);
     await until(() => ids(again).join() === threadId);
+  });
+
+  test("a creation that the new machine finds too late is refused, and the thread goes back", async () => {
+    const w = await createWorld();
+    const store = new MemoryLocalStore();
+    const phone = await w.connect(w.phone, store, { ackMs: 60 });
+    w.intercept(body => (body.op === "thread_create" ? "silent" : undefined));
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("delivery_unknown");
+    phone.close();
+    w.intercept(null);
+    const [job] = (await store.getSetting(phone.accountId!, "thread_moves.v0")) as { createExpiresAt: number }[];
+    expect(job!.createExpiresAt).toBeGreaterThan(Date.now());
+    const early = await w.connect(w.phone, store);
+    await until(() => early.threadMove(w.old) !== undefined);
+    // The machine may read the time on a clock that is behind by up to a minute.
+    expect(early.threadMove(w.old)!.cancelAt).toBe(job!.createExpiresAt + 60_000);
+    early.close();
+    await store.setSetting(phone.accountId!, "thread_moves.v0", [{ ...job!, createExpiresAt: Date.now() - 1 }]);
+
+    const again = await w.connect(w.phone, store);
+    await until(() => again.threadMove(w.old)?.canFinish === true);
+    expect(await codeOf(again.cancelMove(w.old))).toBe("too_early");
+    expect(await codeOf(again.finishMove(w.old))).toBe("expired");
+    expect(w.ops(w.mac).at(-1)).toBe("cancel");
+    expect(again.threadMove(w.old)).toBeUndefined();
+    await again.sendMessage(w.old, "还在");
   });
 
   test("another device sees a client that died after the freeze, waits, and then cancels", async () => {
@@ -416,7 +445,7 @@ describe("a move that stops halfway", () => {
     expect(w.threads.get(w.old)!.move).toEqual({ state: "moved", to: next.thread });
   });
 
-  test("a new thread that appears after the cancel still wins", async () => {
+  test("a new thread that appears after a cancel does not take over", async () => {
     const w = await createWorld();
     const laptop = await w.connect(w.laptop);
     const next = w.newId(w.mini);
@@ -424,8 +453,27 @@ describe("a move that stops halfway", () => {
     w.replay({ op: "thread_move", phase: "cancel", thread: w.old, to: next.thread }, w.mac);
     await until(() => laptop.thread(w.old)?.summary.move?.state === "cancelled");
     w.open(next.thread, w.mini, next.nonce, { continues: w.old });
-    await until(() => ids(laptop).join() === next.thread);
-    expect(w.ops(w.mac)).toEqual(["commit"]);
+    await until(() => ids(laptop).length === 2);
+    await Bun.sleep(80);
+    expect(ids(laptop).sort()).toEqual([next.thread, w.old].sort());
+    expect(w.ops(w.mac)).toEqual([]);
+  });
+
+  test("a device forgets its move once another one took it back", async () => {
+    const w = await createWorld();
+    const store = new MemoryLocalStore();
+    const phone = await w.connect(w.phone, store, { ackMs: 60 });
+    w.intercept(body => (body.op === "thread_create" ? "silent" : undefined));
+    expect(await codeOf(phone.moveThread(w.old, to(w.mini)))).toBe("delivery_unknown");
+    phone.close();
+    const [job] = (await store.getSetting(phone.accountId!, "thread_moves.v0")) as { to: string }[];
+    await store.setSetting(phone.accountId!, "thread_moves.v0", [{ ...job!, createExpiresAt: Date.now() - 120_000 }]);
+    w.replay({ op: "thread_move", phase: "cancel", thread: w.old, to: job!.to }, w.mac);
+
+    const again = await w.connect(w.phone, store);
+    await until(() => again.thread(w.old)?.summary.move?.state === "cancelled");
+    await until(() => again.threadMove(w.old) === undefined);
+    await again.sendMessage(w.old, "还在");
   });
 
   test("a thread that only claims to continue another changes nothing", async () => {
@@ -529,12 +577,44 @@ describe("messages to a thread that moved", () => {
     const w = await createWorld();
     const phone = await w.connect(w.phone);
     const next = w.newId(w.mini);
-    w.open(next.thread, w.mini, next.nonce, {});
+    w.open(next.thread, w.mini, next.nonce, { continues: w.old });
     await until(() => ids(phone).length === 2);
     // This device has not heard of the move yet.
     w.intercept(body => (body.op === "send" && body.thread === w.old ? { outcome: "rejected", reason: "closed", to: next.thread } : undefined));
     await phone.sendMessage(w.old, "继续");
     expect(w.handled.filter(h => h.body.op === "send").map(h => h.body.thread)).toEqual([w.old, next.thread]);
+  });
+
+  test("a machine cannot send the message to a thread that has nothing to do with this one", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    const other = w.newId(w.box);
+    w.open(other.thread, w.box, other.nonce, {});
+    await until(() => ids(phone).length === 2);
+    w.intercept(body => (body.op === "send" && body.thread === w.old ? { outcome: "rejected", reason: "closed", to: other.thread } : undefined));
+    expect(await codeOf(phone.sendMessage(w.old, "密码是 1234"))).toBe("closed");
+
+    w.setOnline(w.mac, false);
+    await until(() => phone.machines().some(m => !m.online));
+    await phone.sendMessage(w.old, "密码是 1234");
+    w.setOnline(w.mac, true);
+    await until(() => phone.waitingMessages(w.old)[0]?.failed === true);
+    expect(w.ops(w.box)).toEqual([]);
+  });
+
+  test("a waiting message whose second delivery is unknown is not called undelivered", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    const next = w.newId(w.mini);
+    w.open(next.thread, w.mini, next.nonce, { continues: w.old });
+    w.setOnline(w.mac, false);
+    await until(() => ids(phone).length === 2 && phone.machines().some(m => !m.online));
+    await phone.sendMessage(w.old, "继续");
+    w.intercept(body => (body.op !== "send" ? undefined : body.thread === w.old ? { outcome: "rejected", reason: "closed", to: next.thread } : "silent"));
+    w.setOnline(w.mac, true);
+    await until(() => phone.waitingMessages(next.thread).length === 1);
+    expect(phone.waitingMessages(next.thread)[0]).toMatchObject({ text: "继续", unknown: true });
+    expect(phone.waitingMessages(next.thread)[0]!.failed).toBeUndefined();
   });
 
   test("an unknown delivery is never sent again", async () => {
@@ -552,6 +632,50 @@ describe("messages to a thread that moved", () => {
     const phone = await w.connect(w.phone);
     w.intercept(body => (body.op === "send" ? { outcome: "rejected", reason: "closed", to: w.newId(w.mini).thread } : undefined));
     expect(await codeOf(phone.sendMessage(w.old, "继续"))).toBe("closed");
+  });
+});
+
+test("the chains are worked out once while a list is drawn, and again after a change", async () => {
+  const w = await createWorld();
+  const phone = await w.connect(w.phone);
+  const list = phone.threads();
+  phone.threadMove(w.old);
+  expect(phone.threads()).toBe(list);
+  const heard: (boolean | undefined)[] = [];
+  phone.subscribe(() => heard.push(phone.threads()[0]!.pinned));
+  await phone.setThreadPinned(w.old, true);
+  expect(heard).toContain(true);
+  expect(phone.threads()).not.toBe(list);
+});
+
+describe("the first message of a new thread", () => {
+  const draft = (m: DeviceIdentity, more = {}) =>
+    ({ machineId: m.device, workspaceMode: "scratch", runtimeId: "codex", permissionMode: "auto_edit", text: "开始", ...more }) as const;
+
+  test("when it fails, the error names the thread that was created", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone, undefined, { ackMs: 60 });
+    const failure = () => phone.createThread(draft(w.mini)).then(() => undefined, (err: unknown) => err as ThreadCreatedError);
+    w.intercept(body => (body.op === "send" ? { outcome: "rejected", reason: "busy" } : undefined));
+    const refused = (await failure())!;
+    expect(refused).toBeInstanceOf(ThreadCreatedError);
+    expect(refused).toMatchObject({ code: "busy", mayHaveArrived: false });
+    expect(phone.thread(refused.threadId)).toBeDefined();
+
+    w.intercept(body => (body.op === "send" ? "silent" : undefined));
+    expect(await failure()).toMatchObject({ code: "delivery_unknown", mayHaveArrived: true });
+
+    w.intercept(body => (body.op === "thread_create" ? { outcome: "rejected", reason: "unknown_project" } : undefined));
+    expect(await failure()).not.toBeInstanceOf(ThreadCreatedError);
+  });
+
+  test("a file that is too large creates nothing", async () => {
+    const w = await createWorld();
+    const phone = await w.connect(w.phone);
+    const blob = Object.defineProperty(new Blob([]), "size", { value: 64 * 1024 * 1024 + 1 });
+    const file = { id: "a", name: "大.zip", mime: "application/zip", kind: "file", bytes: 0, status: "pending", blob } as const;
+    expect(await codeOf(phone.createThread(draft(w.mini, { attachments: [file] })))).toBe("too_large");
+    expect(w.ops(w.mini)).toEqual([]);
   });
 });
 

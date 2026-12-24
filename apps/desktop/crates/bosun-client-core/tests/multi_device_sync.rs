@@ -946,7 +946,7 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
         }
         data
     };
-    let pending = request(json!({}));
+    let pending = request(json!({ "text": text }));
     let settled = request(json!({ "decision": "accept", "decidedBy": h.laptop.device, "at": 1 }));
     h.append(
         "itm_thread",
@@ -966,16 +966,7 @@ async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
     assert!(state.threads.is_empty(), "{:?}", state.threads);
     assert_eq!(state.selected_thread_id, None);
     assert_eq!(state.incoming_tasks[0].machine_id, h.machine.device);
-    assert_eq!(state.incoming_tasks[0].full_text, None);
-
-    // The approval on the source machine lists the whole task. In this harness one machine is both.
-    h.publish(
-        "itm_apr",
-        "approval_request",
-        "completed",
-        json!({ "request": "apr_1", "action": { "input": { "tasks": [{ "attempt": "tsk_1.a1", "text": text }] } } }),
-    );
-    wait_until(|| engine.state().incoming_tasks[0].full_text.as_deref() == Some(text.as_str())).await;
+    assert_eq!(state.incoming_tasks[0].record["data"]["text"], json!(text));
 
     h.relay.lock().unwrap().reply = json!({ "rememberSkipped": true });
     let thread = h.thread.clone();
