@@ -1,7 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createAccount, createDevice, genesisEntry, joinRequest } from "@bosun/identity";
+import { parseBootstrapEmail } from "./accounts.ts";
 import { emailSignIn, sessionCookie, testAccountAuth, webRequests } from "./access-fixture.ts";
 import { sql } from "drizzle-orm";
+import { Store } from "./store.ts";
+import { startPostgresAccount } from "./postgres-account.ts";
 import { testPostgresDatabase, testPostgresStore, testPostgresUrl } from "./test-postgres.ts";
 import { serveRelay, startRelay } from "./server.ts";
 
@@ -212,4 +218,241 @@ test.skipIf(!testPostgresUrl)("PostgreSQL replaces the signed genesis once per f
       expect(await store.devEntries(replacement.account)).toHaveLength(1);
     } finally { await relay.stop(); }
   } finally { await database.close(); }
+});
+
+test("parseBootstrapEmail normalizes valid emails and fails closed on invalid values", async () => {
+  expect(parseBootstrapEmail(undefined)).toBeUndefined();
+  expect(parseBootstrapEmail("")).toBeUndefined();
+  expect(parseBootstrapEmail("   ")).toBeUndefined();
+  expect(parseBootstrapEmail("Admin@Example.com")).toBe("admin@example.com");
+  expect(parseBootstrapEmail("  Admin+Beta@Bosun.Test  ")).toBe("admin+beta@bosun.test");
+
+  for (const invalid of [
+    "not-an-email",
+    "a@b.com,c@d.com",
+    "a@b.com;c@d.com",
+    "Admin <admin@example.com>",
+    "admin@example.com\n",
+    "admin@example.com\r",
+    "admin @example.com",
+    "@example.com",
+    "admin@",
+    "admin@localhost",
+    "admin@.example.com",
+    "admin@example..com",
+    ".admin@example.com",
+    "admin.@example.com",
+    "a".repeat(65) + "@example.com",
+    "a@" + "b".repeat(250) + ".com",
+  ]) {
+    expect(() => parseBootstrapEmail(invalid)).toThrow("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  }
+
+  const auth = testAccountAuth("invite");
+  expect(() => startRelay({
+    dbPath: ":memory:",
+    accountAuth: { ...auth.options, bootstrapEmail: "bad-email" },
+  })).toThrow("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+
+  const dir = mkdtempSync(join(tmpdir(), "bosun-bootstrap-email-env-"));
+  const tokenFile = join(dir, "dev-token");
+  try {
+    await Bun.write(tokenFile, "synthetic-token");
+    const bad = Bun.spawnSync([process.execPath, "src/main.ts"], {
+      cwd: import.meta.dir + "/..",
+      env: {
+        BOSUN_SHARED_TOKEN_RELAY: "1",
+        BOSUN_API_DEV_TOKEN_FILE: tokenFile,
+        BOSUN_API_BOOTSTRAP_EMAIL: "a@example.com,b@example.com",
+        PORT: "0",
+      },
+    });
+    expect(bad.exitCode).not.toBe(0);
+    expect(bad.stderr.toString()).toContain("BOSUN_API_BOOTSTRAP_EMAIL must be a valid email address");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+async function assertBootstrapEmailEnforcement(
+  makeRelay: (auth: ReturnType<typeof testAccountAuth>, extra: { bootstrapEmail: string }) => Promise<ReturnType<typeof serveRelay>>,
+) {
+  const auth = testAccountAuth("invite");
+  const bootstrapInput = "  Admin@Bosun.Test  ";
+  const bootstrapNormalized = "admin@bosun.test";
+  let oauthProfile = { id: 101, email: "other@example.com", verified: true };
+  const realFetch = globalThis.fetch;
+  const mockFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === "https://github.com/login/oauth/access_token") {
+      return Promise.resolve(Response.json({ access_token: "fixture-token", token_type: "bearer" }));
+    }
+    if (url === "https://api.github.com/user") {
+      return Promise.resolve(Response.json({ id: oauthProfile.id, login: "fixture-user", email: oauthProfile.email }));
+    }
+    if (url === "https://api.github.com/user/emails") {
+      return Promise.resolve(Response.json([{ email: oauthProfile.email, verified: oauthProfile.verified, primary: true }]));
+    }
+    return realFetch(input, init);
+  };
+  const fetchFixture = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: realFetch.preconnect }));
+  const relay = await makeRelay(auth, { bootstrapEmail: bootstrapInput });
+  try {
+    await relay.ready;
+    const request = webRequests(relay);
+    const origin = auth.options.origin;
+    const countUsers = async () => relay.store instanceof Store
+      ? relay.store.db.query<{ count: number }, []>('SELECT count(*) AS count FROM "user"').get()!.count
+      : Number((await relay.store.db.execute<{ count: string }>(sql`SELECT count(*)::text AS count FROM "user"`))[0]!.count);
+    const countAdmins = async () => relay.store instanceof Store
+      ? relay.store.db.query<{ count: number }, []>("SELECT count(*) AS count FROM relay_admin").get()!.count
+      : Number((await relay.store.db.execute<{ count: string }>(sql`SELECT count(*)::text AS count FROM relay_admin`))[0]!.count);
+    const countVerifications = async (email: string) => relay.store instanceof Store
+      ? relay.store.db.query<{ count: number }, [string]>("SELECT count(*) AS count FROM verification WHERE identifier = ?").get(`sign-in-otp-${email}`)!.count
+      : Number((await relay.store.db.execute<{ count: string }>(sql`SELECT count(*)::text AS count FROM verification WHERE identifier = ${`sign-in-otp-${email}`}`))[0]!.count);
+    const githubAttempt = async () => {
+      const start = await request("/api/auth/sign-in/social", {
+        provider: "github", disableRedirect: true, callbackURL: origin + "/admin", errorCallbackURL: origin + "/admin/sign-in",
+      }, { headers: { Origin: origin } });
+      expect(start.ok).toBeTrue();
+      const { url } = await start.json() as { url: string };
+      const state = new URL(url).searchParams.get("state")!;
+      const stateCookie = start.headers.getSetCookie().map(value => value.split(";", 1)[0]).join("; ");
+      return request("/api/auth/callback/github?" + new URLSearchParams({ state, code: "fixture" }), undefined, {
+        headers: { Cookie: stateCookie }, redirect: "manual",
+      });
+    };
+
+    // 1. Wrong first user: OTP delivery is suppressed (no mail sent, no verification row retained).
+    const wrongSend = await request("/api/auth/email-otp/send-verification-otp", { email: "other@example.com", type: "sign-in" });
+    expect(wrongSend.status).toBe(200);
+    expect(auth.sent.has("other@example.com")).toBe(false);
+    expect(await countVerifications("other@example.com")).toBe(0);
+    expect((await request("/api/auth/sign-in/email-otp", { email: "other@example.com", otp: "123456" })).status).toBe(400);
+    expect(await countUsers()).toBe(0);
+    expect(await countAdmins()).toBe(0);
+
+    // 2. Wrong first user via OAuth signup (even with verified email) is rejected without creating user/admin/session.
+    oauthProfile = { id: 101, email: "other@example.com", verified: true };
+    const wrongOauth = await githubAttempt();
+    expect(wrongOauth.headers.getSetCookie().some(value => /^better-auth\.session_token=/.test(value))).toBeFalse();
+    expect(await countUsers()).toBe(0);
+    expect(await countAdmins()).toBe(0);
+
+    // 2b. Even if a direct DB insert attempts to create a verified non-bootstrap user before admin exists, SQLite trigger / PG guard rejects it.
+    if (relay.store instanceof Store) {
+      const sqliteDb = relay.store.db;
+      expect(() => sqliteDb.query(
+        'INSERT INTO "user" (id, name, email, "emailVerified", "createdAt", "updatedAt") VALUES (?, ?, ?, 1, 1, 1)',
+      ).run("rogue-user", "Rogue", "other@example.com")).toThrow("Registration unavailable");
+    } else {
+      // Seed a real hashed OTP for wrong email and verify sign-in/email-otp returns 403 Registration unavailable!
+      const otpHash = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode("654321"))).toString("base64url");
+      await relay.store.db.execute(sql`
+        INSERT INTO "verification" (id, identifier, value, "expiresAt", "createdAt", "updatedAt")
+        VALUES ('seed-wrong-otp', 'sign-in-otp-other@example.com', ${`${otpHash}:0`}, now() + interval '5 minutes', now(), now())
+      `);
+      const forgedSignIn = await request("/api/auth/sign-in/email-otp", { email: "other@example.com", otp: "654321" });
+      expect(forgedSignIn.status).toBe(403);
+    }
+    expect(await countUsers()).toBe(0);
+    expect(await countAdmins()).toBe(0);
+
+    // 3. Bootstrap email with unverified OAuth email is ALSO rejected (no verification bypass).
+    oauthProfile = { id: 102, email: bootstrapNormalized, verified: false };
+    const unverifiedBootstrapOauth = await githubAttempt();
+    expect(unverifiedBootstrapOauth.headers.getSetCookie().some(value => /^better-auth\.session_token=/.test(value))).toBeFalse();
+    expect(await countUsers()).toBe(0);
+    expect(await countAdmins()).toBe(0);
+
+    // 4. Correct normalized bootstrap email (mixed case) receives OTP, still requires real OTP verification, and becomes admin.
+    const adminSend = await request("/api/auth/email-otp/send-verification-otp", { email: "Admin@Bosun.Test", type: "sign-in" });
+    expect(adminSend.status).toBe(200);
+    const adminOtp = auth.sent.get(bootstrapNormalized);
+    expect(adminOtp).toBeDefined();
+    const wrongOtp = adminOtp === "000000" ? "111111" : "000000";
+    expect((await request("/api/auth/sign-in/email-otp", { email: "Admin@Bosun.Test", otp: wrongOtp })).status).toBe(400);
+    expect(await countAdmins()).toBe(0);
+
+    const adminSignIn = await request("/api/auth/sign-in/email-otp", { email: "Admin@Bosun.Test", otp: adminOtp });
+    expect(adminSignIn.status).toBe(200);
+    const adminCookie = sessionCookie(adminSignIn);
+    expect(await countUsers()).toBe(1);
+    expect(await countAdmins()).toBe(1);
+
+    // 5. After admin exists, normal invite policy applies: uninvited users rejected for BOTH OTP delivery and OAuth signup.
+    const uninvitedSend = await request("/api/auth/email-otp/send-verification-otp", { email: "uninvited@example.com", type: "sign-in" });
+    expect(uninvitedSend.status).toBe(200);
+    expect(auth.sent.has("uninvited@example.com")).toBe(false);
+    expect(await countVerifications("uninvited@example.com")).toBe(0);
+
+    oauthProfile = { id: 103, email: "uninvited@example.com", verified: true };
+    const uninvitedOauth = await githubAttempt();
+    expect(uninvitedOauth.headers.getSetCookie().some(value => /^better-auth\.session_token=/.test(value))).toBeFalse();
+    expect(await countUsers()).toBe(1);
+
+    // 6. Admin can invite a second user, who can then sign in via normal verification and is NOT an admin.
+    const inviteRes = await request("/admin/invite", undefined, {
+      method: "POST",
+      headers: { cookie: adminCookie, Origin: origin },
+      body: new URLSearchParams({ email: "invited@example.com" }),
+      redirect: "manual",
+    });
+    expect(inviteRes.status).toBe(303);
+    const memberCookie = sessionCookie(await emailSignIn(request, auth.sent, "invited@example.com"));
+    expect(await countUsers()).toBe(2);
+    expect(await countAdmins()).toBe(1);
+    const memberInvite = await request("/admin/invite", undefined, {
+      method: "POST",
+      headers: { cookie: memberCookie, Origin: origin },
+      body: new URLSearchParams({ email: "third@example.com" }),
+      redirect: "manual",
+    });
+    expect(memberInvite.status).toBe(403);
+
+    // 7. After an admin exists, bootstrapEmail no longer grants special signup privileges even if that email is unused.
+    if (relay.store instanceof Store) {
+      relay.store.db.query('UPDATE "user" SET email = ? WHERE email = ?').run("renamed-admin@bosun.test", bootstrapNormalized);
+    } else {
+      await relay.store.db.execute(sql`UPDATE "user" SET email = 'renamed-admin@bosun.test' WHERE email = ${bootstrapNormalized}`);
+    }
+    auth.sent.delete(bootstrapNormalized);
+    const postAdminBootstrapSend = await request("/api/auth/email-otp/send-verification-otp", { email: bootstrapNormalized, type: "sign-in" });
+    expect(postAdminBootstrapSend.status).toBe(200);
+    expect(auth.sent.has(bootstrapNormalized)).toBe(false);
+    oauthProfile = { id: 104, email: bootstrapNormalized, verified: true };
+    const postAdminBootstrapOauth = await githubAttempt();
+    expect(postAdminBootstrapOauth.headers.getSetCookie().some(value => /^better-auth\.session_token=/.test(value))).toBeFalse();
+    expect(await countUsers()).toBe(2);
+  } finally {
+    fetchFixture.mockRestore();
+    await relay.stop();
+  }
+}
+
+test("BOSUN_API_BOOTSTRAP_EMAIL restricts initial admin OTP delivery and OAuth/email user creation, then preserves invite policy (SQLite)", () =>
+  assertBootstrapEmailEnforcement(async (auth, { bootstrapEmail }) => startRelay({
+    dbPath: ":memory:",
+    accountAuth: {
+      ...auth.options,
+      bootstrapEmail,
+      github: { clientId: "fixture", clientSecret: "fixture" },
+    },
+  })));
+
+test.skipIf(!testPostgresUrl)("BOSUN_API_BOOTSTRAP_EMAIL restricts initial admin OTP delivery and OAuth/email user creation, then preserves invite policy (PostgreSQL transaction mode)", async () => {
+  const database = await testPostgresDatabase(testPostgresUrl!);
+  try {
+    await assertBootstrapEmailEnforcement(async (auth, { bootstrapEmail }) => startPostgresAccount({
+      hostname: "127.0.0.1",
+      dbPath: ":memory:",
+      accountAuth: {
+        ...auth.options,
+        bootstrapEmail,
+        github: { clientId: "fixture", clientSecret: "fixture" },
+      },
+    }, database.url, () => {}, undefined, { poolMode: "transaction" }));
+  } finally {
+    await database.close();
+  }
 });

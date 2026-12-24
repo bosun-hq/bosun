@@ -11,7 +11,7 @@ import {
 import { isIP } from "node:net";
 import type { ServerWebSocket } from "bun";
 import { InProcessActorHost, type ActorHost } from "./actor.ts";
-import { LOGIN_METHODS_PATH, relayAccount, relayAccounts, type AccountOptions } from "./accounts.ts";
+import { LOGIN_METHODS_PATH, parseBootstrapEmail, relayAccount, relayAccounts, type AccountOptions } from "./accounts.ts";
 import { AccountSettingsRelay, PgAccountSettingsRelay } from "./account-settings.ts";
 import { applyCorsHeaders, corsPreflightResponse, normalizeWebOrigins } from "./cors.ts";
 import { Pairings } from "./pair.ts";
@@ -178,6 +178,9 @@ export function serveRelay(
     throw new Error("Invalid web push VAPID public key");
   }
   const parsedAccountOrigin = opts.accountAuth ? URL.parse(opts.accountAuth.origin) : null;
+  if (opts.accountAuth?.bootstrapEmail !== undefined) {
+    parseBootstrapEmail(opts.accountAuth.bootstrapEmail);
+  }
   const parsedRelayOrigin = opts.origin ? URL.parse(opts.origin) : null;
   const allowLoopbackHttp = parsedAccountOrigin
     ? isRelayLoopback(parsedAccountOrigin.hostname)
