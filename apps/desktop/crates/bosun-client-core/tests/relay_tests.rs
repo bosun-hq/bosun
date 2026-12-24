@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, QuestionAnswer, QuestionReply, AttentionKind, BackoffSchedule, ClientAction, ClientEngine, ConnectionState,
-    CreateThreadRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
+    CreateThreadRequest, SuccessorRequest, EngineError, LiveEngineConfig, PlanDecision, PlanReviewStatus,
     RelayClient, RelayClientConfig, RelayEvent, RelayWireMessage, SubtaskStatus, TimelineItemView,
     build_signed_command, open_signed_command,
 };
@@ -614,6 +614,10 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Live Auto Plan Thread".into()),
             initial_prompt: Some("Draft plan for local cache".into()),
+            effort: None,
+            role: None,
+            home: None,
+            successor: None,
         }))
         .await
         .unwrap();
@@ -799,6 +803,15 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
             permission_mode: PermissionMode::AutoEdit,
             title: Some("Agy Profile Thread".into()),
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
+            successor: Some(SuccessorRequest {
+                nonce: "A".repeat(22),
+                continues: json!({ "thread": "thr_old", "history": "User:\nhi" }),
+                expires_at: 1_900_000_000_000,
+                context: None,
+            }),
         }))
         .await
         .unwrap();
@@ -867,6 +880,10 @@ async fn live_client_engine_plan_review_auto_thread_and_subtask_controls_end_to_
         .expect("agy thread_create command");
     assert_eq!(agy_cmd["mode"], "approval_required");
     assert_eq!(agy_cmd["profile"], "agy_native_default");
+    // The ID was chosen before, because the old machine had to name it.
+    assert_eq!(agy_cmd["nonce"], "A".repeat(22));
+    assert_eq!(agy_cmd["continues"], json!({ "thread": "thr_old", "history": "User:\nhi" }));
+    assert_eq!(agy_cmd["expiresAt"], json!(1_900_000_000_000_u64));
     let approved_cmd = ops
         .iter()
         .find(|v| v["op"] == "approve" && v["request"] == "pln_ok_1")

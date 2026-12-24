@@ -1,24 +1,57 @@
+import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
+  readDiscoveredProjects,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
   type RuntimeQuotaWindow,
   type RuntimeSummary,
 } from "@bosun/identity";
-import { b64u, ProtocolError, WORKSPACE_CLEANUP_DELAYS } from "@bosun/protocol";
+import {
+  b64u,
+  ProtocolError,
+  readProjectFolders,
+  WORKSPACE_CLEANUP_DELAYS,
+  type FolderNavigation,
+  type ProjectFolders,
+  type RecordBody,
+} from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
   collectAuthoritativeFileDiffs,
+  approvalGrants,
   formatApprovalCommand,
   normalizeDiffPath,
   parseRecordFileChanges,
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
+import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
+import { readThreadMove } from "./models/thread-chain.ts";
+import {
+  ThreadCreatedError,
+  threadMovedError,
+  ThreadMover,
+  type MoveJob,
+  type MoveThreadInput,
+  type MoveThreadResult,
+  type ThreadMoveStatus,
+} from "./thread-mover.ts";
+import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import type { FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
+import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
+import {
+  assertIncomingDecision,
+  incomingTaskAttention,
+  readIncomingTask,
+  type IncomingTask,
+  type IncomingTaskDecision,
+  type IncomingTaskOutcome,
+} from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { followUpReply, readSubtaskResult } from "./models/thread-messages.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -26,6 +59,7 @@ import type {
   ArtifactItem,
   AttentionItem,
   BosunDataSource,
+  CloneProjectInput,
   ConnectionState,
   CreateThreadInput,
   DataEvent,
@@ -58,6 +92,7 @@ import type {
   UsageRange,
   UsageSnapshot,
   WaitingKind,
+  WaitingMessage,
   WorkspaceCleanupAfter,
   WorkspaceMode,
 } from "./types.ts";
@@ -185,6 +220,12 @@ interface RustMachineView {
   isLocal: boolean;
   lastSeenMs: number;
   permissionCap?: string | null;
+  supportsProjectChat?: boolean;
+  supportsProjectContext?: boolean;
+  supportsProjectFolders?: boolean;
+  supportsProjectClone?: boolean;
+  supportsThreadMove?: boolean;
+  discovered?: unknown;
   usage?: unknown;
   workspaceCleanup?: string | null;
   runtimes: RustRuntimeStatus[];
@@ -195,6 +236,7 @@ interface RustProjectView {
   machineId: string;
   name: string;
   path: string;
+  remote?: string | null;
   branch?: string | null;
 }
 
@@ -221,6 +263,15 @@ interface RustThreadSummary {
   archived: boolean;
   preview: string;
   updatedAtMs: number;
+  role?: string;
+  createdAtMs?: number;
+  homeThreadId?: string;
+  continues?: string;
+  move?: unknown;
+  movedTo?: string;
+  localChanges?: boolean;
+  projectContext?: unknown;
+  result?: { summary: string; ts: number };
 }
 
 interface RustSubtaskView {
@@ -279,6 +330,7 @@ interface RustAppState {
     createdAtMs: number;
   }[];
   subtasks: RustSubtaskView[];
+  incomingTasks?: { threadId: string; machineId: string; record: RecordBody }[];
   wakeJobs?: WakeJobRecord[];
   usage: {
     totalTokens: number;
@@ -315,6 +367,8 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
   };
+  removedMachineIds?: string[];
+  deletedThreadIds?: string[];
   pendingDeviceJoins?: {
     id: string;
     device: string;
@@ -361,8 +415,10 @@ export interface BridgeSnapshotPayload {
   buildInfo?: { client?: string; webDistDir?: string };
 }
 
-/** Largest single attachment the Rust core will seal (`MAX_BLOB_PLAINTEXT_BYTES`). */
-const MAX_BRIDGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+/** The Rust core sends no more with one message. */
+/** How long a refusal by this device can take. A machine that is offline does not answer at all. */
+const OFFLINE_ANSWER_MS = 500;
+const MAX_BRIDGE_ATTACHMENTS = 16;
 /** All attachments of one message must fit the loopback host's request limit once base64url-encoded. */
 const MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
 
@@ -383,6 +439,7 @@ interface BridgeAttachmentPayload {
 async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promise<BridgeAttachmentPayload[]> {
   const out: BridgeAttachmentPayload[] = [];
   let total = 0;
+  if ((attachments?.length ?? 0) > MAX_BRIDGE_ATTACHMENTS) throw new ProtocolError("too_many", ATTACHMENT_ERROR_TEXT.too_many!);
   for (const att of attachments ?? []) {
     let bytes: Uint8Array | null = null;
     if (att.blob) bytes = new Uint8Array(await att.blob.arrayBuffer());
@@ -392,7 +449,7 @@ async function bridgeAttachmentPayload(attachments?: PendingAttachment[]): Promi
       continue;
     }
     total += bytes.byteLength;
-    if (bytes.byteLength > MAX_BRIDGE_ATTACHMENT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
+    if (bytes.byteLength > MAX_BLOB_PLAINTEXT_BYTES || total > MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES) {
       throw new ProtocolError("too_large", `附件超过 64 MB，无法发送：${att.name}`);
     }
     out.push({ id: att.id, name: att.name, mime: att.mime, bytes: bytes.byteLength, data: b64u(bytes) });
@@ -630,6 +687,38 @@ function mapConnectionState(raw: unknown): ConnectionState {
   return "offline";
 }
 
+const MOVE_JOBS_KEY = "bosun.thread-moves.v0";
+
+/** Only this device knows how to go on with a move it started, so that has to survive a restart. */
+function loadMoveJobs(): MoveJob[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(MOVE_JOBS_KEY) ?? "[]");
+    return Array.isArray(saved) ? (saved as MoveJob[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveMoveJobs(jobs: readonly MoveJob[]): void {
+  try {
+    localStorage.setItem(MOVE_JOBS_KEY, JSON.stringify(jobs));
+  } catch {
+    // Without storage the move still completes while the app stays open.
+  }
+}
+
+interface SnapshotIndex {
+  snapshot: BridgeSnapshotPayload | null;
+  machines: ReadonlyMap<string, { online?: boolean; presenceUnknown?: boolean }>;
+  removedMachines: ReadonlySet<string>;
+  deletedThreads: ReadonlySet<string>;
+  /** By machine and project, and by project alone for one its own machine does not list. */
+  projectPaths: Map<string, string>;
+  /** The thread that sent off the subtask a thread works on. */
+  parents: Map<string, string>;
+  threads: Map<ThreadId, ThreadSummary>;
+}
+
 export class DesktopBridgeDataSource implements BosunDataSource {
   readonly mode = "live" as const;
   readonly clientKind = "bosun-desktop" as const;
@@ -643,6 +732,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly fetchImpl: FetchLike;
   private readonly listeners = new Set<(event: DataEvent) => void>();
   private snapshot: BridgeSnapshotPayload | null = null;
+  private indexed: SnapshotIndex | null = null;
   /** Verified artifact previews by thread + artifact; an entry only counts for its own version. */
   private readonly artifactPreviewCache = new Map<string, BridgeArtifactPreview>();
   private readonly artifactPreviewLoads = new Map<string, Promise<void>>();
@@ -650,6 +740,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private abortController: AbortController | null = null;
   private eventsStarted = false;
   private closed = false;
+  // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
+  private readonly mover: ThreadMover;
 
   constructor(
     config: DesktopBridgeConfig,
@@ -658,6 +750,31 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   ) {
     this.config = config;
     this.fetchImpl = options?.fetchImpl ?? ((input, init) => fetch(input, init));
+    this.mover = new ThreadMover({
+      accountId: () => this.accountId,
+      connected: () => this.connection() === "connected",
+      allThreads: () => this.allThreads(),
+      snapshot: id => this.thread(id),
+      machine: id => this.machines().find(m => m.id === id),
+      isDeleted: id => this.isThreadDeleted(id),
+      moveCommand: async (_machineId, body) =>
+        (await this.dispatchAction({ kind: "moveThread", threadId: body.thread, to: body.to, phase: body.phase })).move,
+      createSuccessor: async input => void (await this.createThread(input)),
+      setMeta: async (threadId, { field, value }) => {
+        switch (field) {
+          case "title": return void (await this.dispatchAction({ kind: "setThreadTitle", threadId, title: value }));
+          case "movedTo": return void (await this.dispatchAction({ kind: "setThreadMovedTo", threadId, to: value }));
+          case "pinned": return this.setThreadPinned(threadId, value);
+          case "archived": return this.setThreadArchived(threadId, value);
+        }
+      },
+      loadJobs: async () => loadMoveJobs(),
+      saveJobs: async jobs => saveMoveJobs(jobs),
+      changed: threadId => {
+        this.emit({ type: "thread", threadId });
+        this.emit({ type: "threads" });
+      },
+    });
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
@@ -821,6 +938,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private emit(event: DataEvent): void {
+    this.mover?.threadsChanged();
+    if (event.type === "threads") this.mover?.scheduleRecovery();
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -839,6 +958,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     let data: {
       ok?: boolean;
       error?: string;
+      code?: string;
+      to?: string;
       outcome?: Record<string, unknown>;
       snapshot?: BridgeSnapshotPayload;
     } | null = null;
@@ -846,6 +967,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       data = (await resp.json()) as {
         ok?: boolean;
         error?: string;
+        code?: string;
+        to?: string;
         outcome?: Record<string, unknown>;
         snapshot?: BridgeSnapshotPayload;
       };
@@ -853,10 +976,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       data = null;
     }
     if (!resp.ok || data?.ok === false) {
-      throw new ProtocolError(
-        resp.status === 401 || resp.status === 403 ? "unauthorized" : "internal",
-        data?.error || `Desktop bridge action failed (${resp.status})`,
-      );
+      const moved = threadMovedError({ reason: data?.code, to: data?.to });
+      if (moved) throw moved;
+      const code = resp.status === 401 || resp.status === 403 ? "unauthorized" : (data?.code ?? "internal");
+      const refusal = data?.code && code !== "delivery_unknown" ? rejectionText(data.code) : undefined;
+      throw new ProtocolError(code, refusal ?? (data?.error || `这台电脑上的 Bosun 没有完成操作（${resp.status}），请重试。`));
     }
     if (data?.snapshot) {
       this.applySnapshot(data.snapshot);
@@ -878,6 +1002,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: p.id,
           name: p.name,
           path: p.path,
+          ...(p.remote ? { remote: p.remote } : {}),
           ...(p.branch ? { branch: p.branch } : {}),
         }));
       const disabledRuntimes = m.runtimes
@@ -893,6 +1018,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
       const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
       const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      const discovered = readDiscoveredProjects(m.discovered) ?? [];
       const workspaceCleanup = WORKSPACE_CLEANUP_DELAYS.find(delay => delay === m.workspaceCleanup);
       return {
         id: m.id,
@@ -910,6 +1036,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
+        ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
+        ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
+        ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
+        ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
+        ...(discovered.length > 0 ? { discovered } : {}),
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
@@ -991,12 +1123,15 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private mapThreadSummary(t: RustThreadSummary, detail?: RustThreadDetail): ThreadSummary {
     const rtId = normalizeRuntimeId(t.runtime);
     const rtInfo = runtimeMeta(rtId);
+    const index = this.index();
+    const machine = index.machines.get(t.machineId);
+    const machineRemoved = index.removedMachines.has(t.machineId);
     const waiting = new Set<WaitingKind>();
-    if (detail) {
+    if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
         const k = raw.kind;
         if (k === "approval_request" && raw.status === "pending") waiting.add("approval");
-        else if (k === "question_card" && raw.answered === false) waiting.add("question");
+        else if (k === "question_card" && raw.answered === false && !this.replyIsOnItsWay(t.id, raw)) waiting.add("question");
         else if (k === "plan_review" && raw.status === "pending") waiting.add("plan");
         else if (k === "secret_request" && raw.status === "pending") waiting.add("secret");
       }
@@ -1012,18 +1147,25 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const derivedParent =
       (typeof t.parentThreadId === "string" && t.parentThreadId.trim() && t.parentThreadId !== t.id
         ? t.parentThreadId.trim()
-        : undefined) ??
-      (this.snapshot?.state.subtasks ?? []).find(
-        sub => sub.childThreadId === t.id && sub.threadId && sub.threadId !== t.id,
-      )?.threadId;
+        : undefined) ?? index.parents.get(t.id);
     const projectPath = t.projectId
-      ? ((this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId && p.machineId === t.machineId)?.path ??
-          (this.snapshot?.state.projects ?? []).find(p => p.id === t.projectId)?.path ??
-          "")
+      ? (index.projectPaths.get(`${t.machineId}\n${t.projectId}`) ?? index.projectPaths.get(t.projectId) ?? "")
       : "";
+    const projectContext = readProjectContext(t.projectContext);
+    const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
+    const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
+      ...(t.continues ? { continues: t.continues } : {}),
+      ...(move ? { move } : {}),
+      ...(t.movedTo ? { movedTo: t.movedTo } : {}),
+      ...(t.localChanges ? { localChanges: true } : {}),
+      ...(projectContext ? { projectContext } : {}),
+      ...(result ? { result } : {}),
+      ...(t.role === "project" ? { role: "project" as const } : {}),
+      ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
       title: t.title,
       location: {
         machineId: t.machineId,
@@ -1039,6 +1181,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(t.effort ? { effort: t.effort } : {}),
         ...(t.fast ? { fast: true } : {}),
         permissionMode: normalizePermissionMode(t.permissionMode),
+        ...(machineRemoved ? { machineRemoved: true } : {}),
       },
       ...(typeof t.runtimeEpoch === "number" ? { runtimeEpoch: t.runtimeEpoch } : {}),
       updatedAt: t.updatedAtMs,
@@ -1048,15 +1191,49 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
-      running: Boolean(detail?.isRunning),
+      // Nobody can tell whether a run on a machine that can't be reached goes on.
+      running: Boolean(detail?.isRunning) && !(machine && !machine.online && !machine.presenceUnknown),
       lastPreview: t.preview,
     };
   }
 
   threads(): ThreadSummary[] {
-    if (!this.snapshot) return [];
-    const details = this.snapshot.threadDetails ?? {};
-    return (this.snapshot.state.threads ?? []).map(t => this.mapThreadSummary(t, details[t.id]));
+    return this.mover.chains().heads;
+  }
+
+  private allThreads(): ThreadSummary[] {
+    return [...this.index().threads.values()];
+  }
+
+  /** What each thread is looked up in. It belongs to one snapshot, which never changes. */
+  private index(): SnapshotIndex {
+    if (this.indexed && this.indexed.snapshot === this.snapshot) return this.indexed;
+    const state = this.snapshot?.state;
+    const byId = <T extends { id: string }>(rows: readonly T[] | undefined) => {
+      const out = new Map<string, T>();
+      for (const row of rows ?? []) if (!out.has(row.id)) out.set(row.id, row);
+      return out;
+    };
+    const index: SnapshotIndex = {
+      snapshot: this.snapshot,
+      machines: byId(state?.machines),
+      removedMachines: new Set(state?.removedMachineIds),
+      deletedThreads: new Set(state?.deletedThreadIds),
+      projectPaths: new Map(),
+      parents: new Map(),
+      threads: new Map(),
+    };
+    for (const { id, machineId, path } of state?.projects ?? []) {
+      for (const key of [`${machineId}\n${id}`, id]) if (!index.projectPaths.has(key)) index.projectPaths.set(key, path);
+    }
+    for (const { childThreadId: child, threadId } of state?.subtasks ?? []) {
+      if (child && threadId && threadId !== child && !index.parents.has(child)) index.parents.set(child, threadId);
+    }
+    this.indexed = index;
+    for (const t of state?.threads ?? []) {
+      index.threads.set(t.id, this.mapThreadSummary(t, this.snapshot?.threadDetails?.[t.id]));
+    }
+    return index;
   }
 
   private mapSubtaskView(sub: RustSubtaskView): SubtaskItem {
@@ -1090,27 +1267,32 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       permissionMode: effectiveMode,
       state: mapSubtaskState(sub.status),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: sub.currentAction } : {}),
+      ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
-      ...(sub.errorDetail ? { errorDetail: sub.errorDetail } : {}),
+      ...(sub.blockingReason && mapSubtaskState(String(sub.status)) === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
+      ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
       ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
       ...(sub.canRetry ? { canRetry: true } : {}),
-      summary: sub.latestOutput,
+      summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
   }
 
+  isThreadDeleted(threadId: ThreadId): boolean {
+    return this.index().deletedThreads.has(threadId);
+  }
+
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
     if (!this.snapshot) return undefined;
     const detail = this.snapshot.threadDetails?.[threadId];
-    if (!detail) return undefined;
+    if (!detail || this.snapshot.state.incomingTasks?.some(t => t.threadId === threadId)) return undefined;
     const summary = this.mapThreadSummary(detail.summary, detail);
     const projectPath = summary.location.path || undefined;
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
@@ -1125,7 +1307,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         items.push({
           kind: "user",
           id,
-          md: String(raw.text ?? ""),
+          ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
         });
@@ -1236,15 +1418,20 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           const single = parseSingleFileChange(raw, { ...(projectPath ? { projectPath } : {}) });
           if (single) approvalDiffs = [single];
         }
-        const rawType = String(raw.type ?? raw.tool ?? "").toLowerCase();
+        const rawType = String(raw.approval_type ?? raw.type ?? raw.tool ?? "").toLowerCase();
         const approvalType: ApprovalItem["type"] =
           rawType === "file_change" || rawType.includes("file") || approvalDiffs.length > 0
             ? "file_change"
             : rawType === "network"
               ? "network"
+              : rawType === "permissions"
+                ? "permissions"
               : rawType === "tool"
                 ? "tool"
                 : "command";
+        const command = approvalType === "permissions" ? formatApprovalCommand({ type: rawType }, []) : formatApprovalCommand(raw, approvalDiffs);
+        const grants = approvalGrants(raw.grants);
+        const hosts = Array.isArray(raw.hosts) ? raw.hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
         items.push({
           kind: "approval",
           id: requestId,
@@ -1252,10 +1439,15 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           bindDigest: String(raw.bind ?? requestId),
           type: approvalType,
           who: `${summary.location.runtime} · ${summary.location.machineName}`,
-          cwd: typeof raw.cwd === "string" && raw.cwd ? raw.cwd : summary.location.project,
-          command: formatApprovalCommand(raw, approvalDiffs),
-          reason: String(raw.reason ?? raw.title ?? ""),
+          cwd: typeof raw.cwd === "string" ? raw.cwd : "",
+          command,
+          ...(raw.command_complete === true && raw.approval_type === "command" && raw.command === command
+            ? { commandComplete: true as const }
+            : {}),
+          reason: daemonText(String(raw.reason ?? (raw.title !== command ? raw.title : undefined) ?? ""), this.machineNameOf),
           state,
+          ...(hosts.length > 0 ? { hosts } : {}),
+          ...(grants.length > 0 ? { grants } : {}),
           ...(approvalDiffs.length > 0 ? { diffs: approvalDiffs } : {}),
           ...(decisionId
             ? {
@@ -1287,7 +1479,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: requestId,
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
-          state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
+          ...(raw.follow_up === true ? { followUp: true as const } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
@@ -1404,11 +1597,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           state:
             stRaw === "submitted"
               ? "saved"
-              : stRaw === "cancelled"
-                ? "declined"
-                : stRaw === "deleted"
-                  ? "deleted"
-                  : "waiting",
+              : stRaw === "cancelled" || stRaw === "deleted"
+                ? stRaw
+                : "waiting",
           ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
             ? { deliveredMode }
             : {}),
@@ -1431,7 +1622,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             machineOnline: true,
             runtime: summary.location.runtime,
             state: mapSubtaskState(String(raw.status ?? "running")),
-            summary: String(raw.summary ?? ""),
+            summary: daemonText(String(raw.summary ?? ""), this.machineNameOf),
             updatedAt: ts,
             ts,
           });
@@ -1472,6 +1663,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(previewText !== undefined ? { previewText } : {}),
           ts,
         });
+      } else if (kind === "thread_result") {
+        items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
       } else if (kind === "notice") {
         const toneRaw = String(raw.tone ?? "info");
         const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
@@ -1479,8 +1672,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "notice",
           id,
           tone,
-          title: String(raw.text ?? ""),
-          body: "",
+          ...noticeText(tone === "danger" ? "error" : "notice", {
+            ...(raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : { [tone === "danger" ? "message" : "title"]: raw.text }),
+          }, this.machineNameOf),
           ts,
         });
       }
@@ -1540,7 +1734,42 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
+  private readonly machineNameOf = (machineId: string): string | undefined =>
+    this.snapshot?.state.machines?.find(m => m.id === machineId)?.name;
+
+  incomingTasks(): IncomingTask[] {
+    const state = this.snapshot?.state;
+    if (!state?.incomingTasks?.length) return [];
+    const machines = this.machines();
+    return state.incomingTasks
+      .filter(entry => !state.removedMachineIds?.includes(entry.machineId))
+      .flatMap(({ threadId, machineId, record }) => {
+        const task = readIncomingTask(record, { threadId, target: machineId }, { machines, nameOf: this.machineNameOf });
+        return task?.state === "pending" ? [task] : [];
+      })
+      .sort((a, b) => b.ts - a.ts);
+  }
+
+  async decideIncomingTask(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome> {
+    const task = this.incomingTasks().find(t => t.id === id);
+    assertIncomingDecision(task, decision, this.connection() === "connected");
+    const outcome = await this.dispatchAction({
+      kind: "decideIncomingTask",
+      threadId: task.threadId,
+      requestId: task.requestId,
+      accept: decision === "accept",
+      remember: remember && !task.onceOnly,
+    });
+    return outcome.rememberSkipped === true ? { rememberSkipped: true } : {};
+  }
+
   attentionItems(): AttentionItem[] {
+    const threadAttention = this.threadAttention();
+    const incoming = this.incomingTasks().map(incomingTaskAttention);
+    return incoming.length ? [...incoming, ...threadAttention].sort((a, b) => b.ts - a.ts) : threadAttention;
+  }
+
+  private threadAttention(): AttentionItem[] {
     if (!this.snapshot) return [];
     const threadsById = new Map((this.snapshot.state.threads ?? []).map(t => [t.id, t]));
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
@@ -1566,8 +1795,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         runtime: runtimeMeta(runtimeId).label,
         kind,
         itemId: a.requestId,
-        title: a.title,
-        subtitle: a.subtitle,
+        title: daemonText(a.title, this.machineNameOf),
+        subtitle: daemonText(a.subtitle, this.machineNameOf),
         ts: a.createdAtMs,
       };
     });
@@ -1845,26 +2074,115 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return () => this.listeners.delete(listener);
   }
 
-  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const payload = await bridgeAttachmentPayload(attachments);
+  readonly sendsFiles = true;
+
+  /** Messages sent while their machine was offline. They leave once the thread shows them. */
+  private waiting: (WaitingMessage & { threadId: ThreadId })[] = [];
+
+  waitingMessages(threadId: ThreadId): WaitingMessage[] {
+    const own = this.waiting.filter(w => w.threadId === threadId);
+    if (own.length === 0) return own;
+    const items = this.thread(threadId)?.items ?? [];
+    // A machine that closed the thread refuses whatever still waited for it.
+    const closed = this.index().threads.get(threadId)?.move?.state === "moved";
+    return own
+      .filter(w => !items.some(i => i.kind === "user" && i.ts >= w.sentAt && i.md === w.text))
+      .map(w => (closed ? { ...w, failed: true } : w));
+  }
+
+  /** A message for an offline machine also answers the follow-up questions before it. */
+  private replyIsOnItsWay(threadId: ThreadId, raw: Record<string, unknown>): boolean {
+    const asked = Number(raw.ts_ms ?? raw.tsMs ?? 0);
+    return raw.follow_up === true && this.waiting.some(w => w.threadId === threadId && !w.failed && w.sentAt >= asked);
+  }
+
+  async dismissWaitingMessage(threadId: ThreadId, id: string): Promise<void> {
+    this.waiting = this.waiting.filter(w => w.id !== id);
+    this.emit({ type: "thread", threadId });
+  }
+
+  private machineIsOffline(threadId: ThreadId): boolean {
+    const machineId = this.snapshot?.state.threads?.find(t => t.id === threadId)?.machineId;
+    const machine = this.snapshot?.state.machines?.find(m => m.id === machineId);
+    return Boolean(machine && !machine.online && !machine.presenceUnknown);
+  }
+
+  private async deliver(
+    kind: "sendMessage" | "steer" | "queueMessage",
+    threadId: ThreadId,
+    text: string,
+    attachments: BridgeAttachmentPayload[],
+  ): Promise<void> {
+    const sentAt = Date.now();
+    const message = { id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt };
+    const wait = () => {
+      this.waiting.push(message);
+      this.emit({ type: "thread", threadId });
+    };
+    const sent = this.dispatchAction({ kind, threadId, text, attachments });
     try {
-      await this.dispatchAction({ kind: "sendMessage", threadId, text, attachments: payload });
+      if (!this.machineIsOffline(threadId)) {
+        await sent;
+        return;
+      }
+      // Nobody answers there. A refusal by this device comes at once, and anything later is about a message on its way.
+      const answered = await Promise.race([
+        sent.then(() => true),
+        new Promise<false>(resolve => setTimeout(resolve, OFFLINE_ANSWER_MS, false)),
+      ]);
+      if (answered) return;
+      wait();
+      sent.then(
+        () => void this.dismissWaitingMessage(threadId, message.id),
+        (err: unknown) => {
+          if (err instanceof ProtocolError && err.code === "delivery_unknown") return;
+          this.waiting = this.waiting.map(w => (w.id === message.id ? { ...w, failed: true } : w));
+          this.emit({ type: "thread", threadId });
+        },
+      );
     } catch (err) {
+      // The relay keeps the message until its machine is back.
+      if (err instanceof ProtocolError && err.code === "delivery_unknown" && this.machineIsOffline(threadId)) {
+        wait();
+        return;
+      }
+      if (err instanceof ProtocolError && err.code === "stale_run") {
+        throw new ProtocolError("stale_run", "当前没有正在运行的回复，请直接发送或加入队列。");
+      }
       throw localizeAttachmentError(err);
     }
   }
 
-  async steer(threadId: ThreadId, text: string): Promise<void> {
-    await this.dispatchAction({ kind: "steer", threadId, text });
+  async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const files = await bridgeAttachmentPayload(attachments);
+    await this.mover.deliver(threadId, target => this.deliver("sendMessage", target, text, files));
+  }
+
+  async steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
+    const files = await bridgeAttachmentPayload(attachments);
+    // The run this was meant for ended with the move.
+    await this.mover.deliver(threadId, (target, moved) => this.deliver(moved ? "sendMessage" : "steer", target, text, files));
   }
 
   async queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
-    const payload = await bridgeAttachmentPayload(attachments);
-    try {
-      await this.dispatchAction({ kind: "queueMessage", threadId, text, attachments: payload });
-    } catch (err) {
-      throw localizeAttachmentError(err);
-    }
+    const files = await bridgeAttachmentPayload(attachments);
+    await this.mover.deliver(threadId, target => this.deliver("queueMessage", target, text, files));
+  }
+
+  moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {
+    return this.mover.move(threadId, input);
+  }
+
+  threadMove(threadId: ThreadId): ThreadMoveStatus | undefined {
+    return this.mover.status(threadId);
+  }
+
+  finishMove(threadId: ThreadId): Promise<MoveThreadResult> {
+    return this.mover.finish(threadId);
+  }
+
+  cancelMove(threadId: ThreadId): Promise<void> {
+    return this.mover.cancel(threadId);
   }
 
   async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
@@ -1897,6 +2215,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
+    const item = this.thread(threadId)?.items.find((i): i is QuestionItem => i.kind === "question" && i.id === itemId);
+    if (item?.followUp) {
+      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      return;
+    }
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,
@@ -2052,6 +2375,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async createThread(input: CreateThreadInput): Promise<ThreadId> {
+    // Reads the files first, so a file that is too large does not leave an empty thread behind.
+    assertAttachmentsFit(input.attachments);
+    const files = await bridgeAttachmentPayload(input.attachments);
+    const title = input.title || titleFromMessage(input.text);
+    const context = input.context && { goal: input.context.goal, rules: input.context.rules, decisions: input.context.decisions };
     const outcome = await this.dispatchAction({
       kind: "createThread",
       machineId: input.machineId,
@@ -2060,9 +2388,52 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       runtimeId: input.runtimeId,
       ...(input.model ? { model: input.model } : {}),
       permissionMode: input.permissionMode,
-      text: input.text,
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.home ? { home: input.home } : {}),
+      ...(title ? { title } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+      text: "",
+      ...(input.id && input.continues
+        ? { successor: { nonce: input.id.nonce, continues: input.continues, expiresAt: input.expiresAt, ...(context ? { context } : {}) } }
+        : {}),
     });
-    return String(outcome.threadId ?? "");
+    const threadId = String(outcome.threadId ?? "");
+    // Sent apart, so that a message that fails still tells which thread was created.
+    if (files.length || input.text.trim()) {
+      try {
+        await this.deliver("sendMessage", threadId, input.text, files);
+      } catch (err) {
+        throw new ThreadCreatedError(threadId, err);
+      }
+    }
+    return threadId;
+  }
+
+  async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
+    const outcome = await this.dispatchAction({ kind: "browseFolders", machineId, ...navigation });
+    const page = readProjectFolders(outcome.projectFolders);
+    if (!page) throw new ProtocolError("invalid", "机器返回的文件夹列表无法识别");
+    return page;
+  }
+
+  async addFolder(machineId: MachineId, folder: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addFolder", machineId, folder });
+    return String(outcome.projectId);
+  }
+
+  async addDiscovered(machineId: MachineId, candidate: string): Promise<string> {
+    const outcome = await this.dispatchAction({ kind: "addDiscovered", machineId, candidate });
+    return String(outcome.projectId);
+  }
+
+  async cloneProject(machineId: MachineId, input: CloneProjectInput): Promise<string> {
+    const { folder, remote, name } = input;
+    const outcome = await this.dispatchAction({ kind: "cloneProject", machineId, folder, remote, name });
+    return String(outcome.projectId);
+  }
+
+  async setProjectContext(chatId: ThreadId, context: ProjectContext): Promise<void> {
+    await this.dispatchAction({ kind: "setProjectContext", threadId: chatId, context });
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
@@ -2360,6 +2731,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   close(): void {
+    this.mover.close();
     this.closed = true;
     this.abortController?.abort();
     this.listeners.clear();

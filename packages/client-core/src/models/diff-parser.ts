@@ -379,31 +379,91 @@ export function parseRecordFileChanges(
   return [...byPath.values()];
 }
 
+function formatCommandValue(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim()) return value;
+  if (Array.isArray(value)) {
+    const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  if (value && typeof value === "object") {
+    const shell = (value as Record<string, unknown>).shell;
+    if (typeof shell === "string" && shell.trim()) return shell;
+  }
+  return undefined;
+}
+
+function approvalAction(data: Record<string, unknown>): Record<string, unknown> {
+  return data.action && typeof data.action === "object" ? (data.action as Record<string, unknown>) : {};
+}
+
+export function approvalCwd(data: Record<string, unknown>): string {
+  const cwd = data.cwd ?? approvalAction(data).cwd;
+  return typeof cwd === "string" ? cwd : "";
+}
+
+/** What approving gives besides the command or the changes on the card, one line for each. */
+export function approvalGrants(action: unknown): string[] {
+  if (!action || typeof action !== "object") return [];
+  const { permissions, additionalPermissions, grantRoot, env } = action as Record<string, unknown>;
+  const lines: string[] = [];
+  // A form that is not known here is shown as it is. Nothing may be approved unseen.
+  const raw = (value: unknown) => (typeof value === "string" ? value : JSON.stringify(value));
+  const isSet = (value: unknown) =>
+    value !== undefined && value !== null && (typeof value !== "object" || Object.keys(value).length > 0);
+  for (const wanted of [permissions, additionalPermissions]) {
+    if (!isSet(wanted)) continue;
+    if (typeof wanted !== "object") {
+      lines.push(`权限：${raw(wanted)}`);
+      continue;
+    }
+    const { network, fileSystem, ...others } = wanted as Record<string, unknown>;
+    if (isSet(network)) {
+      const { enabled, ...rest } = typeof network === "object" ? (network as Record<string, unknown>) : { rest: network };
+      if (enabled === true && Object.keys(rest).length === 0) lines.push("访问网络");
+      else lines.push(`网络：${raw(network)}`);
+    }
+    if (isSet(fileSystem)) {
+      const parts = typeof fileSystem === "object" && !Array.isArray(fileSystem) ? Object.entries(fileSystem as object) : [["", fileSystem]];
+      for (const [access, paths] of parts as [string, unknown][]) {
+        if (!isSet(paths)) continue;
+        const verb = access === "read" ? "读取" : access === "write" ? "写入" : "";
+        if (verb && Array.isArray(paths)) lines.push(...paths.map(path => `${verb} ${raw(path)}`));
+        else lines.push(`文件权限：${access ? `${access} ` : ""}${raw(paths)}`);
+      }
+    }
+    for (const [name, value] of Object.entries(others)) if (isSet(value)) lines.push(`${name}：${raw(value)}`);
+  }
+  if (isSet(grantRoot)) lines.push(`写入 ${raw(grantRoot)}`);
+  if (isSet(env)) lines.push(`环境变量 ${typeof env === "object" ? Object.keys(env as object).join("、") : raw(env)}`);
+  return [...new Set(lines)];
+}
+
+/** The hosts an approval opens. Codex keeps them in the action. */
+export function approvalHosts(data: Record<string, unknown>): string[] {
+  const hosts = Array.isArray(data.hosts) && data.hosts.length > 0 ? data.hosts : approvalAction(data).hosts;
+  return Array.isArray(hosts) ? hosts.filter((h): h is string => typeof h === "string" && h.length > 0) : [];
+}
+
+/** Whether an approval record is a command whose text shows everything that approving it grants. */
+export function isCompleteCommandApproval(data: Record<string, unknown>): boolean {
+  if (data.type !== "command") return false;
+  const action = approvalAction(data);
+  const command = formatCommandValue(data.command) ? data.command : action.command;
+  if (!formatCommandValue(command)) return false;
+  if (Array.isArray(command) && command.some(part => typeof part !== "string" || !part)) return false;
+  const isSet = (value: unknown) =>
+    value !== undefined && value !== null && (typeof value !== "object" || Object.keys(value).length > 0);
+  return ![data.hosts, data.changes, data.diffs, action.env, action.additionalPermissions, action.network].some(isSet);
+}
+
 /** Format a readable plain-text summary for an approval card's command/header line. */
 export function formatApprovalCommand(
   data: Record<string, unknown>,
   diffs: readonly UnifiedFileDiff[],
 ): string {
-  const formatCmdValue = (value: unknown): string | undefined => {
-    if (typeof value === "string" && value.trim()) return value;
-    if (Array.isArray(value)) {
-      const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
-      if (parts.length > 0) return parts.join(" ");
-    }
-    if (value && typeof value === "object") {
-      const shell = (value as Record<string, unknown>).shell;
-      if (typeof shell === "string" && shell.trim()) return shell;
-    }
-    return undefined;
-  };
-
-  const direct = formatCmdValue(data.command);
-  if (direct) return direct;
-
-  if (data.action && typeof data.action === "object") {
-    const nested = formatCmdValue((data.action as Record<string, unknown>).command);
-    if (nested) return nested;
-  }
+  const command = formatCommandValue(data.command) ?? formatCommandValue(approvalAction(data).command);
+  if (command) return command;
+  if (data.type === "permissions") return "在这一轮里增加权限";
 
   if (diffs.length === 1) {
     const first = diffs[0]!;

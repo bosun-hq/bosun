@@ -15,7 +15,7 @@ use bosun_protocol::ArtifactKind;
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
-    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
+    OpenedRecord, PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
     WorkspaceMode, build_genesis_entry, build_grant, build_key_entry, build_meta,
     committed_account_key, compare_read_position, create_device, device_from_secrets,
     empty_meta_cursor, entry_hash, equal_meta_cursor, export_device, extend_meta_cursor,
@@ -73,13 +73,18 @@ use crate::relay::{
 use crate::secret_answer::seal_secret_answer;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
-    MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
+    IncomingTaskView, MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
-    ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
-    UsageChartStyle, UsageSnapshotView, WakeJobView, visible_runtimes,
+    ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
+    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
+
+mod ended_threads;
+mod follow_ups;
+mod snapshots;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -99,6 +104,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
+    #[error("Command rejected by daemon: {code}")]
+    ThreadMoved { code: String, to: String },
     /// The command may have run, so callers must not present it as failed or send it again on their own.
     #[error("机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。")]
     DeliveryUnknown,
@@ -148,6 +156,32 @@ pub struct CreateThreadRequest {
     pub permission_mode: PermissionMode,
     pub title: Option<String>,
     pub initial_prompt: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
+    /// `"project"` starts a project's main chat.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// The main chat of the project that the thread belongs to.
+    #[serde(default)]
+    pub home: Option<String>,
+    /// Set when the thread carries on one from another machine.
+    #[serde(default)]
+    pub successor: Option<SuccessorRequest>,
+}
+
+/// What a new thread needs to carry on one from another machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuccessorRequest {
+    /// Chosen before the old machine was asked, because it has to name the new thread.
+    pub nonce: String,
+    /// `{thread, history, package?}`, sent as it is.
+    pub continues: Value,
+    /// The machine creates nothing after this time (Unix ms).
+    pub expires_at: u64,
+    /// The project context for a main chat.
+    #[serde(default)]
+    pub context: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +243,7 @@ pub enum ClientAction {
     SteerMessage {
         thread_id: String,
         text: String,
+        attachments: Vec<PendingAttachment>,
     },
     QueueMessage {
         thread_id: String,
@@ -228,6 +263,31 @@ pub enum ClientAction {
         thread_id: String,
     },
     CreateThread(CreateThreadRequest),
+    /// Replaces what a project's threads share. `context.rev` names the version it was based on.
+    SetProjectContext {
+        thread_id: String,
+        context: Value,
+    },
+    /// Looks at, registers or clones a directory on a machine.
+    Directory {
+        machine_id: String,
+        action: DirectoryAction,
+    },
+    /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
+    MoveThread {
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        thread_id: String,
+        title: String,
+    },
+    /// Names the thread that carries this one on.
+    SetThreadMovedTo {
+        thread_id: String,
+        to: String,
+    },
     DecideApproval {
         thread_id: String,
         request_id: String,
@@ -294,6 +354,14 @@ pub enum ClientAction {
     CancelSubtask {
         thread_id: String,
         subtask_id: String,
+    },
+    /// Accepts or declines a task another machine sent (`task_decide`). With `remember` the target treats every
+    /// later task of that machine the same way.
+    DecideIncomingTask {
+        thread_id: String,
+        request_id: String,
+        accept: bool,
+        remember: bool,
     },
     RetrySubtask {
         thread_id: String,
@@ -397,7 +465,7 @@ pub enum ClientAction {
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
-    /// or auto-provisions & enrolls a fresh Mac via the bundled standalone TS CLI over `pair.sock`.
+    /// or auto-provisions & enrolls a fresh Mac via the bundled daemon over `pair.sock`.
     ReconcileLocalMachine,
     SwitchToDemo,
     DismissToast {
@@ -451,7 +519,7 @@ impl std::fmt::Debug for ClientAction {
                 .field("text_len", &text.len())
                 .field("attachments", &attachments.len())
                 .finish(),
-            Self::SteerMessage { thread_id, text } => f
+            Self::SteerMessage { thread_id, text, .. } => f
                 .debug_struct("SteerMessage")
                 .field("thread_id", thread_id)
                 .field("text_len", &text.len())
@@ -489,6 +557,33 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .finish(),
             Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => f
+                .debug_struct("MoveThread")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .field("phase", phase)
+                .finish(),
+            Self::SetThreadTitle { thread_id, .. } => f
+                .debug_struct("SetThreadTitle")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::SetThreadMovedTo { thread_id, to } => f
+                .debug_struct("SetThreadMovedTo")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .finish(),
+            Self::SetProjectContext { thread_id, .. } => f
+                .debug_struct("SetProjectContext")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::Directory { machine_id, .. } => f
+                .debug_struct("Directory")
+                .field("machine_id", machine_id)
+                .finish(),
             Self::DecideApproval {
                 thread_id,
                 request_id,
@@ -579,6 +674,17 @@ impl std::fmt::Debug for ClientAction {
                 .debug_struct("CancelSubtask")
                 .field("thread_id", thread_id)
                 .field("subtask_id", subtask_id)
+                .finish(),
+            Self::DecideIncomingTask {
+                request_id,
+                accept,
+                remember,
+                ..
+            } => f
+                .debug_struct("DecideIncomingTask")
+                .field("request_id", request_id)
+                .field("accept", accept)
+                .field("remember", remember)
                 .finish(),
             Self::RetrySubtask {
                 thread_id,
@@ -731,7 +837,7 @@ impl std::fmt::Debug for ClientAction {
 pub enum LocalMachineReconcileOutcome {
     /// Detected an already-paired local daemon for this exact `(account_id, relay_origin)` and active `device_id`; reused with zero duplicates.
     ReusedExisting { device_id: String },
-    /// Started bundled standalone TS CLI daemon on a clean Mac and enrolled it over verified same-UID `pair.sock`.
+    /// Started the bundled daemon on a clean Mac and enrolled it over verified same-UID `pair.sock`.
     AutoEnrolled { device_id: String },
     /// Local daemon is bound to a different account or service; refused takeover and preserved existing identity.
     RefusedForeignAccount {
@@ -750,13 +856,57 @@ pub enum LocalMachineReconcileOutcome {
     Skipped,
 }
 
+/// A machine names its folders by handles, so no path leaves this device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryAction {
+    /// The home folder without a `folder`. With one, its `child` or its next page.
+    Browse {
+        folder: Option<String>,
+        child: Option<u32>,
+    },
+    Register {
+        folder: String,
+    },
+    RegisterDiscovered {
+        candidate: String,
+    },
+    Clone {
+        folder: String,
+        remote: String,
+        name: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMovePhase {
+    Prepare,
+    Commit,
+    Cancel,
+}
+
+/// Packing and uploading a large workspace takes minutes.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Folder commands must reach the machine within a minute. This leaves room for a clock that is off.
+const DIRECTORY_COMMAND_TTL_MS: i64 = 30_000;
+const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
+/// The machine answers a clone when it is done, which takes minutes for a large repository.
+const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+
 /// Structured result returned by `ClientEngine::dispatch`.
 #[derive(Debug, Clone)]
 pub enum ActionOutcome {
     Ok,
     ThreadCreated { thread_id: String },
+    /// One page of folders, as the machine sent it.
+    Folders(Value),
+    ProjectRegistered { project_id: String },
+    /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
+    ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
+    /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
+    IncomingTaskDecided { remember_skipped: bool },
     ArtifactOpened(ArtifactSessionInfo),
     /// Verified artifact content for an inline preview: `html` for an `html` artifact, `text`
     /// for `markdown` / `text`.
@@ -1317,10 +1467,14 @@ struct PendingCommand {
 
 enum CommandFailure {
     Rejected(String),
+    Moved { code: String, to: String },
     Unknown,
 }
 
 enum OutboundSyncAction {
+    SendRaw {
+        raw: Value,
+    },
     ResendCommand {
         envelope: Value,
     },
@@ -1576,12 +1730,15 @@ struct EngineData {
     deferred_meta: HashMap<String, Vec<DeferredMeta>>,
     /// Titles from `thread` records. A `title` metadata value is shown instead while it is set.
     record_titles: HashMap<String, String>,
+    /// Full texts of dispatched subtasks, by the machine that sent them and the attempt.
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, PendingCommand>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
     pending_blob_exchanges: HashMap<String, oneshot::Sender<Value>>,
     /// The relay's `welcome` said this account binds stored blobs to their thread.
     relay_thread_delete: bool,
+    ended: ended_threads::EndedThreads,
+    snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
     /// The single in-progress browser OAuth sign-in, if any.
@@ -1738,10 +1895,12 @@ impl ClientEngine {
                 verified_thread_headers: HashMap::new(),
                 secret_wire: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
+                deferred_meta: HashMap::new(),
+                record_titles: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
-            deferred_meta: HashMap::new(),
-            record_titles: HashMap::new(),
+                ended: Default::default(),
+                snapshots: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
                 active_pairing_join: None,
@@ -2032,6 +2191,7 @@ impl ClientEngine {
             selected_thread_id: None,
             active_thread: None,
             subtasks: vec![],
+            incoming_tasks: vec![],
             wake_jobs: vec![],
             usage: UsageSnapshotView {
                 window_label: "Last 14 days".into(),
@@ -2053,6 +2213,8 @@ impl ClientEngine {
                 default_permission_mode: PermissionMode::AutoEdit,
             },
             pending_device_joins: vec![],
+            removed_machine_ids: Vec::new(),
+            deleted_thread_ids: Vec::new(),
             toasts: vec![],
         };
 
@@ -2107,10 +2269,12 @@ impl ClientEngine {
             verified_thread_headers: HashMap::new(),
             secret_wire: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
-            pending_blob_exchanges: HashMap::new(),
-            relay_thread_delete: false,
             deferred_meta: HashMap::new(),
             record_titles: HashMap::new(),
+            pending_blob_exchanges: HashMap::new(),
+            relay_thread_delete: false,
+            ended: Default::default(),
+            snapshots: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
             active_pairing_join: None,
@@ -3182,29 +3346,44 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
-            ClientAction::SteerMessage { thread_id, text } => {
-                if text.trim().is_empty() {
+            ClientAction::SteerMessage {
+                thread_id,
+                text,
+                attachments,
+            } => {
+                if text.trim().is_empty() && attachments.is_empty() {
                     return Err(EngineError::InvalidInput("Steer text cannot be empty".into()));
                 }
-                let (mode, machine_id) = {
+                let (mode, machine_id, run) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    (guard.mode, detail.summary.machine_id.clone())
+                    (
+                        guard.mode,
+                        detail.summary.machine_id.clone(),
+                        guard.active_run_items.get(&thread_id).cloned(),
+                    )
                 };
                 if mode == EngineMode::Live {
-                    self.send_live_command_and_await_ack(
-                        &machine_id,
-                        &json!({
-                            "op": "send",
-                            "thread": thread_id,
-                            "delivery": "steer",
-                            "text": text,
-                        }),
-                    )
-                    .await?;
+                    // The daemon refuses a steer that does not name the run it is meant for.
+                    let run = run.ok_or_else(|| EngineError::CommandRejected("stale_run".into()))?;
+                    let refs = self
+                        .upload_live_attachments(&thread_id, attachments)
+                        .await?;
+                    let mut payload = json!({
+                        "op": "send",
+                        "thread": thread_id,
+                        "delivery": "steer",
+                        "expectedRun": run,
+                        "text": text,
+                    });
+                    if !refs.is_empty() {
+                        payload["attachments"] = Value::Array(refs);
+                    }
+                    self.send_live_command_and_await_ack(&machine_id, &payload)
+                        .await?;
                     // The daemon's verified steer `user_message` record is authoritative.
                     return Ok(ActionOutcome::Ok);
                 }
@@ -3219,6 +3398,7 @@ impl ClientEngine {
                         tone: NoticeTone::Info,
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
+                        data: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -3429,8 +3609,9 @@ impl ClientEngine {
                     detail.timeline.push(TimelineItemView::Notice {
                         id: format!("itm_int_{}", Uuid::new_v4().simple()),
                         tone: NoticeTone::Warning,
-                        text: "Run interrupted by user".into(),
+                        text: "你停止了这次运行".into(),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -3445,7 +3626,14 @@ impl ClientEngine {
                 let ts = now_ms();
                 let initial_prompt = req.initial_prompt.clone();
 
-                let (engine_mode, account_id, relay_handle_opt, validated_machine_model, machine_cap) = {
+                let (
+                    engine_mode,
+                    account_id,
+                    relay_handle_opt,
+                    validated_machine_model,
+                    machine_cap,
+                    remote_context,
+                ) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let machine = d
                         .state
@@ -3479,12 +3667,26 @@ impl ClientEngine {
                     let cap = effective_cap_for(&d, &req.machine_id, req.runtime)
                         .or(rt.permission_cap)
                         .or(machine.permission_cap);
+                    // Another machine cannot read the main chat, so the thread takes a copy along.
+                    let remote_context = req
+                        .home
+                        .as_deref()
+                        .and_then(|home| d.state.threads.iter().find(|t| t.id == home))
+                        .filter(|home| home.machine_id != req.machine_id)
+                        .and_then(|home| home.project.project_context.clone())
+                        .map(|mut context| {
+                            if let Some(fields) = context.as_object_mut() {
+                                fields.remove("rev");
+                            }
+                            context
+                        });
                     (
                         d.mode,
                         account_id,
                         d.relay_handle.clone(),
                         (machine, model),
                         cap,
+                        remote_context,
                     )
                 };
 
@@ -3501,7 +3703,10 @@ impl ClientEngine {
                 };
 
                 let thread_id = if engine_mode == EngineMode::Live {
-                    let nonce = b64u(&bosun_crypto::random_bytes::<16>());
+                    let nonce = match &req.successor {
+                        Some(successor) => successor.nonce.clone(),
+                        None => b64u(&bosun_crypto::random_bytes::<16>()),
+                    };
                     let tid = bosun_crypto::thread_id_of(&account_id, &req.machine_id, &nonce)
                         .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
                     let mut body = Map::new();
@@ -3538,8 +3743,39 @@ impl ClientEngine {
                     {
                         body.insert("model".into(), json!(m));
                     }
-                    self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
-                        .await?;
+                    let title = req
+                        .title
+                        .as_ref()
+                        .filter(|_| req.role.is_some() || req.home.is_some());
+                    for (key, value) in [
+                        ("effort", req.effort.as_ref()),
+                        ("role", req.role.as_ref()),
+                        ("home", req.home.as_ref()),
+                        ("title", title),
+                    ] {
+                        if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                            body.insert(key.into(), json!(value));
+                        }
+                    }
+                    if let Some(context) = remote_context {
+                        body.insert("context".into(), context);
+                    }
+                    let mut timeout = COMMAND_ACK_TIMEOUT;
+                    if let Some(successor) = &req.successor {
+                        timeout = MOVE_TIMEOUT;
+                        body.insert("continues".into(), successor.continues.clone());
+                        body.insert("expiresAt".into(), json!(successor.expires_at));
+                        if let Some(context) = &successor.context {
+                            body.insert("context".into(), context.clone());
+                        }
+                    }
+                    self.send_live_command_within(
+                        &req.machine_id,
+                        &Value::Object(body),
+                        true,
+                        timeout,
+                    )
+                    .await?;
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -3573,6 +3809,7 @@ impl ClientEngine {
                             req.initial_prompt
                                 .as_deref()
                                 .map(title_from_message)
+                                .filter(|t| !t.is_empty())
                         })
                         .unwrap_or_else(|| {
                             format!("New {} thread", req.runtime.metadata().display_name)
@@ -3599,7 +3836,7 @@ impl ClientEngine {
                         runtime: req.runtime,
                         runtime_epoch: 0,
                         model,
-                        effort: None,
+                        effort: req.effort.clone(),
                         fast: false,
                         permission_mode: effective_mode,
                         workspace_mode: if is_scratch {
@@ -3616,6 +3853,16 @@ impl ClientEngine {
                         archived: false,
                         preview: String::new(),
                         updated_at_ms: ts,
+                        project: ThreadProjectView {
+                            role: req.role.clone(),
+                            home_thread_id: req.home.clone(),
+                            created_at_ms: Some(ts),
+                            continues: req.successor.as_ref().and_then(|successor| {
+                                let old = successor.continues.get("thread")?;
+                                old.as_str().map(str::to_owned)
+                            }),
+                            ..ThreadProjectView::default()
+                        },
                     };
 
                     let detail = ThreadDetailView {
@@ -3652,6 +3899,123 @@ impl ClientEngine {
                 }
 
                 Ok(ActionOutcome::ThreadCreated { thread_id })
+            }
+
+            ClientAction::SetProjectContext {
+                thread_id,
+                mut context,
+            } => {
+                let rev = context
+                    .get("rev")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| EngineError::InvalidInput("project context has no rev".into()))?;
+                let stored_rev = |summary: &ThreadSummaryView| {
+                    summary
+                        .project
+                        .project_context
+                        .as_ref()
+                        .and_then(|c| c.get("rev"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                };
+                let (mode, machine_id, current_rev) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        stored_rev(&detail.summary),
+                    )
+                };
+                if mode == EngineMode::Live {
+                    // Not kept for a later retry: by then the text it replaces may have changed.
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &json!({
+                            "op": "project_context_set",
+                            "thread": thread_id,
+                            "rev": rev,
+                            "goal": context.get("goal"),
+                            "rules": context.get("rules"),
+                            "decisions": context.get("decisions"),
+                        }),
+                        false,
+                    )
+                    .await?;
+                } else if rev != current_rev {
+                    return Err(EngineError::CommandRejected("conflict".into()));
+                }
+                // The record follows the receipt. Until then this shows what was just accepted.
+                context["rev"] = json!(rev + 1);
+                self.mutate(|d| {
+                    update_thread_summary(d, &thread_id, |summary| {
+                        if stored_rev(summary) <= rev {
+                            summary.project.project_context = Some(context.clone());
+                        }
+                    });
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => {
+                let (machine_id, moved_to) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode != EngineMode::Live {
+                        return Err(EngineError::CommandRejected("unsupported".into()));
+                    }
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let meta = d.thread_meta_states.get(&thread_id);
+                    (
+                        detail.summary.machine_id.clone(),
+                        meta.and_then(|ms| ms.fields.get("movedTo")).cloned(),
+                    )
+                };
+                let mut payload = json!({
+                    "op": "thread_move",
+                    "thread": thread_id,
+                    "phase": phase,
+                    "to": to,
+                });
+                if phase == ThreadMovePhase::Prepare {
+                    payload["expiresAt"] = json!(now_ms() + MOVE_TIMEOUT.as_millis() as i64);
+                }
+                if phase == ThreadMovePhase::Commit {
+                    // The newest choice with its clock, so that the old machine picks the same one
+                    // as every client.
+                    let (to, hlc) =
+                        moved_to.ok_or_else(|| EngineError::CommandRejected("invalid".into()))?;
+                    payload["to"] = to;
+                    payload["hlc"] = json!(hlc);
+                }
+                let (_, body) = self
+                    .send_live_command_within(&machine_id, &payload, true, MOVE_TIMEOUT)
+                    .await?;
+                Ok(ActionOutcome::ThreadMove(
+                    body.get("move").cloned().unwrap_or(Value::Null),
+                ))
+            }
+
+            ClientAction::SetThreadTitle { thread_id, title } => {
+                self.set_thread_meta(&thread_id, "title", json!(title)).await
+            }
+
+            ClientAction::SetThreadMovedTo { thread_id, to } => {
+                self.set_thread_meta(&thread_id, "movedTo", json!(to)).await
+            }
+
+            ClientAction::Directory { machine_id, action } => {
+                self.directory_command(&machine_id, action).await
             }
 
             ClientAction::DecideApproval {
@@ -3801,23 +4165,25 @@ impl ClientEngine {
                 request_id,
                 reply,
             } => {
-                let (mode, machine_id, item_id, bind, answers) = {
+                let (mode, machine_id, item_id, bind, answers, follow_up) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let (item_id, bind, options, first_id) = detail
+                    let (item_id, bind, options, first_id, questions, follow_up) = detail
                         .timeline
                         .iter()
                         .find_map(|item| match item {
                             TimelineItemView::QuestionCard {
-                                id, request_id: rid, bind, questions, options, ..
+                                id, request_id: rid, bind, questions, options, follow_up, ..
                             } if rid == &request_id => Some((
                                 id.clone(),
                                 bind.clone(),
                                 options,
                                 questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                                questions,
+                                *follow_up,
                             )),
                             _ => None,
                         })
@@ -3846,8 +4212,22 @@ impl ClientEngine {
                     if answers.as_ref().is_some_and(BTreeMap::is_empty) {
                         return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
-                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                    let follow_up = follow_up
+                        .then(|| answers.as_ref().map(|answers| follow_ups::reply(questions, answers)));
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers, follow_up)
                 };
+                // Nothing waits for this one. The answer is an ordinary message.
+                if let Some(reply) = follow_up {
+                    let text = reply.ok_or_else(|| {
+                        EngineError::InvalidInput("A follow-up question cannot be skipped".into())
+                    })?;
+                    return Box::pin(self.dispatch(ClientAction::SendMessage {
+                        thread_id,
+                        text,
+                        attachments: vec![],
+                    }))
+                    .await;
+                }
                 if mode == EngineMode::Live {
                     let mut payload = json!({
                         "op": "answer",
@@ -4438,6 +4818,7 @@ impl ClientEngine {
                             "Sealed {env_name_label} ({secret_byte_len} bytes) and zeroized local memory"
                         ),
                         ts_ms: now_ms(),
+                        data: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -4601,7 +4982,7 @@ impl ClientEngine {
                         .find(|s| s.id == subtask_id && s.thread_id == thread_id)
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Running;
-                    sub.latest_output = format!("User replied: {text}");
+                    sub.latest_output = format!("你的回复：{text}");
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4614,7 +4995,7 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Running;
-                                *summary = format!("Continuing with reply: {text}");
+                                *summary = format!("收到回复，继续执行：{text}");
                             }
                         }
                     }
@@ -4669,9 +5050,9 @@ impl ClientEngine {
                         .ok_or_else(|| EngineError::SubtaskNotFound(subtask_id.clone()))?;
                     sub.status = SubtaskStatus::Cancelled;
                     sub.phase = "cancelled".into();
-                    sub.current_action = "Cancelled by user".into();
+                    sub.current_action = "已由你取消".into();
                     sub.can_retry = true;
-                    sub.latest_output = "Cancelled by user".into();
+                    sub.latest_output = "已由你取消".into();
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -4684,13 +5065,56 @@ impl ClientEngine {
                                 && sid == &subtask_id
                             {
                                 *status = SubtaskStatus::Cancelled;
-                                *summary = "Cancelled".into();
+                                *summary = "已取消".into();
                             }
                         }
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DecideIncomingTask {
+                thread_id,
+                request_id,
+                accept,
+                remember,
+            } => {
+                let (machine_id, payload) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let task = d
+                        .state
+                        .incoming_tasks
+                        .iter()
+                        .find(|t| t.thread_id == thread_id && t.record["item"] == request_id.as_str())
+                        .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    if task.record["status"] != "pending" {
+                        return Err(EngineError::CommandRejected("stale_task".into()));
+                    }
+                    let data = &task.record["data"];
+                    let mut payload = json!({
+                        "op": "task_decide",
+                        "task": data["task"],
+                        "attempt": data["attempt"],
+                        "request": data["request"],
+                        "spawnDigest": data["spawnDigest"],
+                        "decision": if accept { "accept" } else { "decline" },
+                    });
+                    // The target never remembers a decision about a task with its own permission profile.
+                    if let Some(profile) = data.get("profile") {
+                        payload["profile"] = profile.clone();
+                    } else if remember {
+                        payload["remember"] = json!(true);
+                    }
+                    (task.machine_id.clone(), payload)
+                };
+                // Not kept for a retry: the user decides about the request as it is now.
+                let (_, result) = self
+                    .send_live_command_and_await_ack_opts(&machine_id, &payload, false)
+                    .await?;
+                Ok(ActionOutcome::IncomingTaskDecided {
+                    remember_skipped: result.get("rememberSkipped") == Some(&json!(true)),
                 })
             }
 
@@ -4760,12 +5184,12 @@ impl ClientEngine {
                     sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
-                    sub.current_action = format!("Retrying attempt #{}", sub.attempt);
+                    sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
                     sub.blocking_reason = None;
                     sub.error_detail = None;
                     sub.can_retry = false;
                     sub.latest_output =
-                        format!("Retrying attempt #{} on {}", sub.attempt, sub.machine_name);
+                        format!("正在“{}”上进行第 {} 次尝试", sub.machine_name, sub.attempt);
                     sub.updated_at_ms = now_ms();
                     if let Some(detail) = d.thread_details.get_mut(&thread_id) {
                         for item in &mut detail.timeline {
@@ -5503,6 +5927,10 @@ impl ClientEngine {
                 d.devs_synced = false;
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
+                d.ended = Default::default();
+                d.snapshots = Default::default();
+                d.state.removed_machine_ids.clear();
+                d.state.deleted_thread_ids.clear();
                 d.last_grants_after = None;
                 d.last_discs_after = None;
                 d.verified_grant_envelopes.clear();
@@ -5595,6 +6023,10 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.snapshots = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -6168,6 +6600,10 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.snapshots = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -6240,6 +6676,10 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.snapshots = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -6306,6 +6746,7 @@ impl ClientEngine {
             d.state.selected_thread_id = None;
             d.state.active_thread = None;
             d.state.subtasks.clear();
+            d.state.incoming_tasks.clear();
             d.state.wake_jobs.clear();
             d.state.pending_device_joins.clear();
             Ok(())
@@ -6361,7 +6802,7 @@ impl ClientEngine {
     ///   `device_id` with zero duplicates or identity overwrite (starting it if stopped on disk).
     /// - Refuses takeover without mutation when bound to a different account/relay or revoked.
     /// - Preserves native local-only daemons without overwriting local state.
-    /// - On a clean fresh Mac, starts the bundled standalone TypeScript CLI daemon and enrolls it
+    /// - On a clean fresh Mac, starts the bundled daemon and enrolls it
     ///   over the verified same-UID `0600` Unix socket `pair.sock` (never remote machines).
     pub async fn reconcile_local_machine(
         &self,
@@ -6477,13 +6918,15 @@ impl ClientEngine {
                         existing_relay: st.paired_relay.clone(),
                     });
                 }
-                if st.local_mode {
+                // A daemon that was used before sign-in can still join the account.
+                if st.local_mode && !st.can_pair {
                     return Some(LocalMachineReconcileOutcome::PreservedLocalOnly {
                         device_id: st.device_id.clone(),
                     });
                 }
                 if let Some(ref existing_acc) = st.account_id
                     && existing_acc != &account_id
+                    && !st.local_mode
                 {
                     return Some(LocalMachineReconcileOutcome::RefusedForeignAccount {
                         existing_account: Some(existing_acc.clone()),
@@ -6678,7 +7121,7 @@ impl ClientEngine {
                 return Ok(apply_existing_outcome(existing_outcome, &status, true).await);
             }
 
-            // Clean fresh Mac (unpaired, not local-only): ensure bundled standalone TS CLI daemon
+            // Clean fresh Mac (unpaired, not local-only): ensure the bundled daemon
             // is running and exposes `pair.sock`, then re-inspect BEFORE pairing.
             let Some(sock_dir) = editor::resolve_local_socket_dir(socket_dir_override.as_deref())
             else {
@@ -6750,7 +7193,7 @@ impl ClientEngine {
                         break;
                     }
                     status = inspect_now();
-                    if status.paired || status.local_mode {
+                    if status.paired || (status.local_mode && !status.can_pair) {
                         break;
                     }
                     if let Some(child) = spawned_child.as_mut()
@@ -6884,6 +7327,7 @@ impl ClientEngine {
         self.dispatch(ClientAction::SteerMessage {
             thread_id: thread_id.into(),
             text: text.into(),
+            attachments: vec![],
         })
         .await?;
         Ok(())
@@ -7421,13 +7865,6 @@ impl ClientEngine {
         thread_id: &str,
         meta: &ActiveArtifact,
     ) -> Result<Vec<u8>, EngineError> {
-        // The user's own object storage needs credentials this client does not hold.
-        if meta.storage_id.is_some() {
-            return Err(artifact_error(
-                "unsupported",
-                "the artifact is kept in the account's own object storage, which this client cannot read",
-            ));
-        }
         let limit = if meta.kind == ArtifactKind::Site {
             MAX_ARTIFACT_SITE_ARCHIVE_BYTES
         } else {
@@ -7438,19 +7875,49 @@ impl ClientEngine {
             .ok()
             .filter(|_| meta.bytes <= limit)
             .ok_or_else(too_large)?;
-        let ciphertext_len = blob_ciphertext_bytes(size).map_err(|_| too_large())?;
+        let reference = BlobReference {
+            blob: meta.blob.clone(),
+            file_key: meta.file_key.clone(),
+            size,
+            storage_id: meta.storage_id.clone(),
+        };
+        let plaintext = self.download_blob(thread_id, &reference).await?;
+        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
+            return Err(artifact_error(
+                "integrity",
+                "the content does not match the signed record",
+            ));
+        }
+        Ok(plaintext)
+    }
+
+    /// Fetches one object from the account relay's object storage and opens it.
+    async fn download_blob(
+        &self,
+        thread_id: &str,
+        reference: &BlobReference,
+    ) -> Result<Vec<u8>, EngineError> {
+        // The user's own object storage needs credentials this client does not hold.
+        if reference.storage_id.is_some() {
+            return Err(artifact_error(
+                "unsupported",
+                "the object is kept in the account's own object storage, which this client cannot read",
+            ));
+        }
+        let ciphertext_len = blob_ciphertext_bytes(reference.size)
+            .map_err(|_| artifact_error("too_large", "the object exceeds the size limit"))?;
 
         let reply = self
             .blob_exchange(
                 "blob_get",
                 thread_id,
-                json!({ "blob": meta.blob }),
+                json!({ "blob": reference.blob }),
                 &["blob_get_url"],
                 BLOB_EXCHANGE_TIMEOUT,
             )
             .await
             .map_err(BlobExchangeError::into_artifact_error)?;
-        if reply.get("blob").and_then(Value::as_str) != Some(meta.blob.as_str()) {
+        if reply.get("blob").and_then(Value::as_str) != Some(reference.blob.as_str()) {
             return Err(artifact_error("transfer", "the relay answered for another object"));
         }
         let expires_at = reply.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
@@ -7484,22 +7951,9 @@ impl ClientEngine {
                 }
                 BlobDownloadError::Transfer => artifact_error("transfer", "the download failed"),
             })?;
-        let reference = BlobReference {
-            blob: meta.blob.clone(),
-            file_key: meta.file_key.clone(),
-            size,
-            storage_id: None,
-        };
-        let plaintext = open_blob(&reference, &ciphertext, false).map_err(|_| {
+        open_blob(reference, &ciphertext, false).map_err(|_| {
             artifact_error("integrity", "the stored object failed authentication")
-        })?;
-        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
-            return Err(artifact_error(
-                "integrity",
-                "the content does not match the signed record",
-            ));
-        }
-        Ok(plaintext)
+        })
     }
 
     /// Serves the current verified version of a Live artifact from a loopback session: `html`
@@ -7649,11 +8103,125 @@ impl ClientEngine {
             .await
     }
 
+    async fn set_thread_meta(
+        &self,
+        thread_id: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<ActionOutcome, EngineError> {
+        let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        self.mutate(|d| {
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            if d.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+            }
+            if !d.thread_details.contains_key(thread_id) {
+                return Err(EngineError::ThreadNotFound(thread_id.to_owned()));
+            }
+            apply_and_queue_local_meta_update(
+                d,
+                &self.inner.store,
+                thread_id,
+                field,
+                value,
+                &mut outbound,
+            );
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, thread_id);
+            Ok(())
+        })?;
+        for (relay, action) in outbound {
+            if let OutboundSyncAction::PublishMetaRaw { raw_json } = action {
+                let _ = relay.submit_meta_raw(raw_json).await;
+            }
+        }
+        Ok(ActionOutcome::Ok)
+    }
+
+    /// Never kept for a later retry: it acts on what the user sees right now.
+    async fn directory_command(
+        &self,
+        machine_id: &str,
+        action: DirectoryAction,
+    ) -> Result<ActionOutcome, EngineError> {
+        if self.inner.data.lock().unwrap_or_else(|e| e.into_inner()).mode != EngineMode::Live {
+            return Err(EngineError::CommandRejected("unsupported".into()));
+        }
+        let expires_at = now_ms() + DIRECTORY_COMMAND_TTL_MS;
+        let timeout = match action {
+            DirectoryAction::Clone { .. } => CLONE_TIMEOUT,
+            _ => COMMAND_ACK_TIMEOUT,
+        };
+        let payload = match action {
+            DirectoryAction::Browse { folder, child } => {
+                let mut payload = json!({ "op": "project_folders", "expiresAt": expires_at });
+                if let Some(folder) = folder {
+                    payload["folder"] = json!(folder);
+                    match child {
+                        Some(child) => payload["child"] = json!(child),
+                        None => payload["next"] = json!(true),
+                    }
+                }
+                let (_, body) = self
+                    .send_live_command_within(machine_id, &payload, false, timeout)
+                    .await?;
+                let page = body.get("projectFolders").cloned();
+                return page.map(ActionOutcome::Folders).ok_or_else(|| {
+                    EngineError::CommandRejected("daemon ACK missing projectFolders".into())
+                });
+            }
+            DirectoryAction::Register { folder } => {
+                json!({ "op": "project_folder_add", "folder": folder, "expiresAt": expires_at })
+            }
+            DirectoryAction::RegisterDiscovered { candidate } => {
+                json!({ "op": "project_add", "candidate": candidate })
+            }
+            DirectoryAction::Clone {
+                folder,
+                remote,
+                name,
+            } => json!({
+                "op": "project_clone",
+                "folder": folder,
+                "remote": remote,
+                "name": name,
+                "expiresAt": expires_at,
+            }),
+        };
+        let (_, body) = self
+            .send_live_command_within(machine_id, &payload, false, timeout)
+            .await?;
+        let project_id = body.get("project").and_then(Value::as_str);
+        project_id
+            .map(|id| ActionOutcome::ProjectRegistered {
+                project_id: id.to_owned(),
+            })
+            .ok_or_else(|| EngineError::CommandRejected("daemon ACK missing project".into()))
+    }
+
     async fn send_live_command_and_await_ack_opts(
         &self,
         target_machine_id: &str,
         payload: &Value,
         persist_outbox: bool,
+    ) -> Result<(String, Value), EngineError> {
+        self.send_live_command_within(
+            target_machine_id,
+            payload,
+            persist_outbox,
+            COMMAND_ACK_TIMEOUT,
+        )
+        .await
+    }
+
+    async fn send_live_command_within(
+        &self,
+        target_machine_id: &str,
+        payload: &Value,
+        persist_outbox: bool,
+        ack_timeout: Duration,
     ) -> Result<(String, Value), EngineError> {
         let cmd_id = format!("cmd_{}", b64u(&bosun_crypto::random_bytes::<18>()));
         let (tx, rx) = oneshot::channel::<Result<Value, CommandFailure>>();
@@ -7731,12 +8299,13 @@ impl ClientEngine {
             return Err(EngineError::Relay(err));
         }
 
-        match tokio::time::timeout(Duration::from_secs(15), rx).await {
+        match tokio::time::timeout(ack_timeout, rx).await {
             Ok(Ok(Ok(result_body))) => Ok((cmd_id, result_body)),
             Ok(Ok(Err(failure))) => {
                 cleanup_failed(&cmd_id);
                 Err(match failure {
                     CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
                     CommandFailure::Unknown => EngineError::DeliveryUnknown,
                 })
             }
@@ -7850,6 +8419,8 @@ impl ClientEngine {
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
+                    d.snapshots.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -7894,6 +8465,8 @@ impl ClientEngine {
                     d.last_devs_after = None;
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
+                    d.snapshots.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -7927,6 +8500,9 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            if d.devs_synced {
+                                ended_threads::follow_removed_writers(d, &mut outbound);
+                            }
                         }
                     }
                     RelayWireMessage::DevsEnd {
@@ -7964,6 +8540,7 @@ impl ClientEngine {
                             }
                         } else {
                             d.devs_synced = true;
+                            ended_threads::request_deletions(d, &self.inner.store, &mut outbound);
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
@@ -8117,16 +8694,23 @@ impl ClientEngine {
                     RelayWireMessage::Record {
                         thread, envelope, ..
                     } => {
-                        if d.pending_records.len() < 4096 {
+                        if !ended_threads::collect_record(d, &thread, &envelope)
+                            && !snapshots::take_record(self, d, &thread, &envelope, &mut outbound)
+                            && d.pending_records.len() < 4096
+                        {
                             d.pending_records.push((thread, envelope));
                         }
                         drain_verified_records(d, &self.inner.store);
                     }
-                    RelayWireMessage::PageEnd { thread, more, .. } => {
+                    RelayWireMessage::PageEnd { thread, epoch, more } => {
                         // Note: `apps/account` sends all catch-up pages automatically on a single
                         // `sub` (re-subbing on `more: true` would cancel its ongoing catch-up).
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
+                        if !more {
+                            ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
+                        }
+                        snapshots::page_end(d, &thread, epoch, more, &mut outbound);
                         if !more && !d.relay_supports_meta_resume {
                             flush_pending_meta_for_thread(
                                 d,
@@ -8238,15 +8822,16 @@ impl ClientEngine {
                                 }
                                 if let Some(pending) = d.pending_cmd_acks.remove(reply_to) {
                                     let outcome = body.get("outcome").and_then(Value::as_str);
+                                    // A directory that is already registered comes back as a
+                                    // rejection that names its project.
+                                    let registered = body.get("reason").and_then(Value::as_str)
+                                        == Some("duplicate")
+                                        && body.get("project").is_some_and(Value::is_string);
                                     let result = match outcome {
+                                        _ if registered => Ok(body),
                                         Some("accepted") => Ok(body),
                                         Some("indeterminate") => Err(CommandFailure::Unknown),
-                                        _ => Err(CommandFailure::Rejected(
-                                            body.get("reason")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("rejected")
-                                                .to_owned(),
-                                        )),
+                                        _ => Err(rejection(&body)),
                                     };
                                     let _ = pending.waiter.send(result);
                                 }
@@ -8365,6 +8950,11 @@ impl ClientEngine {
                             let _ = store.acknowledge_command(&id);
                         }
                     }
+                    RelayWireMessage::Unknown(raw)
+                        if raw["t"] == "thread_deleted" || raw["t"] == "thread_deletions_page" =>
+                    {
+                        ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
+                    }
                     RelayWireMessage::BlobReply(reply) => {
                         if let Some(waiter) = reply
                             .get("id")
@@ -8385,6 +8975,8 @@ impl ClientEngine {
                             }));
                         }
                     }
+                    RelayWireMessage::Error { code, id: None, .. }
+                        if code == "invalid" && snapshots::refused(d, &mut outbound) => {}
                     // The relay refused one command and stored nothing.
                     RelayWireMessage::Error { code, id: Some(id), .. } => {
                         if let Ok(store_guard) = self.inner.store.lock()
@@ -8406,44 +8998,7 @@ impl ClientEngine {
         });
 
         // One task for the batch, so requests reach the relay in the order they were queued.
-        tokio::spawn(async move {
-            for (rh, action) in outbound {
-                match action {
-                    OutboundSyncAction::ResendCommand { envelope } => {
-                        let _ = rh.submit_command_raw(envelope).await;
-                    }
-                    OutboundSyncAction::RequestDevs { account, after } => {
-                        let _ = rh.request_devs(account, after).await;
-                    }
-                    OutboundSyncAction::RequestGrants { after } => {
-                        let _ = rh.request_grants(after).await;
-                    }
-                    OutboundSyncAction::RequestDiscs { account, after } => {
-                        let _ = rh.subscribe_discovery_after(account, after).await;
-                    }
-                    OutboundSyncAction::SubscribeThread {
-                        thread_id,
-                        epoch,
-                        after,
-                        meta_resume,
-                    } => {
-                        let _ = rh
-                            .subscribe_thread_with_meta(thread_id, epoch, after, meta_resume)
-                            .await;
-                    }
-                    OutboundSyncAction::AckMetaPage {
-                        thread_id,
-                        id,
-                        next,
-                    } => {
-                        let _ = rh.acknowledge_meta_page(thread_id, id, next).await;
-                    }
-                    OutboundSyncAction::PublishMetaRaw { raw_json } => {
-                        let _ = rh.submit_meta_raw(raw_json).await;
-                    }
-                }
-            }
-        });
+        tokio::spawn(send_outbound(outbound));
         if let Some(target_machine) = hydrate_local_wakes {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -8457,6 +9012,48 @@ impl ClientEngine {
             });
         }
         self.stop_retired_artifact_sessions();
+    }
+}
+
+async fn send_outbound(outbound: Vec<(RelayHandle, OutboundSyncAction)>) {
+    for (rh, action) in outbound {
+        match action {
+            OutboundSyncAction::ResendCommand { envelope } => {
+                let _ = rh.submit_command_raw(envelope).await;
+            }
+            OutboundSyncAction::SendRaw { raw } => {
+                let _ = rh.submit_command_raw(raw).await;
+            }
+            OutboundSyncAction::RequestDevs { account, after } => {
+                let _ = rh.request_devs(account, after).await;
+            }
+            OutboundSyncAction::RequestGrants { after } => {
+                let _ = rh.request_grants(after).await;
+            }
+            OutboundSyncAction::RequestDiscs { account, after } => {
+                let _ = rh.subscribe_discovery_after(account, after).await;
+            }
+            OutboundSyncAction::SubscribeThread {
+                thread_id,
+                epoch,
+                after,
+                meta_resume,
+            } => {
+                let _ = rh
+                    .subscribe_thread_with_meta(thread_id, epoch, after, meta_resume)
+                    .await;
+            }
+            OutboundSyncAction::AckMetaPage {
+                thread_id,
+                id,
+                next,
+            } => {
+                let _ = rh.acknowledge_meta_page(thread_id, id, next).await;
+            }
+            OutboundSyncAction::PublishMetaRaw { raw_json } => {
+                let _ = rh.submit_meta_raw(raw_json).await;
+            }
+        }
     }
 }
 
@@ -8520,7 +9117,15 @@ fn queue_thread_subscriptions(
         return;
     };
     for thread_id in threads {
+        if ended_threads::is_writer_removed(d, &thread_id) {
+            ended_threads::follow_removed_writer(d, &thread_id, out);
+            continue;
+        }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            if let Some(request) = snapshots::first_request(d, &thread_id) {
+                out.push((rh.clone(), request));
+                continue;
+            }
             let (epoch, seq) = d
                 .thread_record_heads
                 .get(&thread_id)
@@ -8669,6 +9274,7 @@ fn apply_verified_dev_entries(
             persist_account_setting(store_mutex, &acc, SETTING_SYNC_DEVS, raw_entries);
         }
     }
+    ended_threads::mark_removed_machines(d);
 }
 
 /// Strictly verifies & decrypts buffered `grant` envelopes via `bosun_protocol::open_grant`
@@ -8701,6 +9307,9 @@ fn drain_verified_grants(
     let mut persisted_changed = false;
     let batch = std::mem::take(&mut d.pending_grants);
     for raw in batch {
+        if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+            continue;
+        }
         match open_grant(&raw, list, &d.identity) {
             Ok(opened) => {
                 if keyring.add_opened_grant(&opened).is_ok() {
@@ -8853,7 +9462,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
     let platform = inventory
         .get("os")
         .and_then(Value::as_str)
-        .unwrap_or("macOS")
+        .unwrap_or("Linux")
         .to_owned();
     let last_seen_ms = inventory
         .get("at")
@@ -9097,6 +9706,15 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
         presence_unknown: false,
         is_local,
         active_runs,
+        supports_project_chat: inventory.get("projectChat").and_then(Value::as_bool) == Some(true),
+        supports_project_context: inventory.get("projectContext").and_then(Value::as_bool)
+            == Some(true),
+        supports_project_folders: inventory.get("projectFolders").and_then(Value::as_bool)
+            == Some(true),
+        supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
+            == Some(true),
+        supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
+        discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
         workspace_cleanup: inventory
@@ -9122,6 +9740,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             };
             let pname = p.get("name").and_then(Value::as_str).unwrap_or(pid);
             let ppath = p.get("path").and_then(Value::as_str).unwrap_or("");
+            let remote = p.get("remote").and_then(Value::as_str).map(str::to_owned);
             let branch = p.get("branch").and_then(Value::as_str).map(str::to_owned);
             let thread_count = d
                 .thread_details
@@ -9136,6 +9755,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                 machine_id: machine_id.to_owned(),
                 name: pname.to_owned(),
                 path: ppath.to_owned(),
+                remote,
                 branch,
                 is_git: true,
                 thread_count,
@@ -9245,26 +9865,15 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                 continue;
             };
 
+            // `ended_threads` checks the records of a removed machine against the signed cutoff.
+            if author.revoked_seq.is_some() {
+                continue;
+            }
+
             // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
             let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
                 continue;
             };
-
-            // Enforce revocation cutoff if the machine was revoked.
-            if author.revoked_seq.is_some() {
-                let Some(cutoff) = list.cutoff(&env.author, &env.thread) else {
-                    continue;
-                };
-                if (env.epoch, env.seq) > (cutoff.epoch, cutoff.seq) {
-                    continue;
-                }
-                if env.epoch == cutoff.epoch
-                    && env.seq == cutoff.seq
-                    && b64u(&hash) != cutoff.hash
-                {
-                    continue;
-                }
-            }
 
             // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
             if let Some((last_epoch, last_seq, last_hash, _)) =
@@ -9297,85 +9906,19 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                     continue;
                 }
             } else {
-                if env.seq > 1 {
+                // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
+                if (env.epoch, env.seq) != (0, 1) {
                     remaining.push((outer_thread, raw));
                     continue;
                 }
-                if env.epoch == 0 && env.prev != b64u(&genesis_hash()) {
+                if env.prev != b64u(&genesis_hash()) {
                     continue;
                 }
             }
 
-            d.thread_record_heads.insert(
-                env.thread.clone(),
-                (env.epoch, env.seq, hash, env.key.clone()),
-            );
             progressed = true;
-
-            let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
-            if is_incoming_unread_record(&body_val) {
-                let pos = ReadPosition {
-                    epoch: env.epoch,
-                    seq: env.seq,
-                };
-                d.thread_latest_incoming_pos
-                    .entry(env.thread.clone())
-                    .and_modify(|cur| {
-                        if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
-                            *cur = pos;
-                        }
-                    })
-                    .or_insert(pos);
-            }
-            let refused_artifact = is_refused_artifact_record(d, &env.thread, &body_val);
-            apply_verified_record_body(d, &env.thread, &env.author, &body_val);
-            recompute_thread_unread_from_meta(d, &env.thread);
-
-            // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
-            if let Ok(mut store_guard) = store_mutex.lock()
-                && let Some(store) = store_guard.as_mut()
-            {
-                let mut proj = ProjectionBatch::default();
-                if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
-                    proj.threads.push(stored_thread_from_summary(summary));
-                }
-                proj.cursors.push(StoredCursor {
-                    thread_id: env.thread.clone(),
-                    head_hash: Some(b64u(&hash)),
-                    frame_key: Some(env.key.clone()),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                });
-                let searchable = body
-                    .data
-                    .get("text")
-                    .or_else(|| body.data.get("markdown"))
-                    .or_else(|| body.data.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                // The chain position always advances; the stored item only when the record was
-                // not a refused artifact record.
-                if !refused_artifact {
-                    proj.records.push(StoredRecord {
-                        thread_id: env.thread.clone(),
-                        position: LogPosition {
-                            epoch: env.epoch as i64,
-                            seq: env.seq as i64,
-                        },
-                        first_epoch: None,
-                        first_seq: None,
-                        item_id: body.item.clone(),
-                        item: body_val,
-                        searchable,
-                        seed: false,
-                        seed_order: None,
-                    });
-                }
-                let _ = store.apply_projection(proj);
-            }
+            let record = OpenedRecord { envelope: env, body, hash };
+            apply_opened_record(d, store_mutex, record);
         }
 
         d.pending_records = remaining;
@@ -9387,6 +9930,85 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
     if applied_any {
         sync_keep_awake(d);
     }
+}
+
+/// Applies one verified record in memory and in the store.
+fn apply_opened_record(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    record: OpenedRecord,
+) {
+    let OpenedRecord { envelope: env, body, hash } = record;
+    d.thread_record_heads.insert(
+        env.thread.clone(),
+        (env.epoch, env.seq, hash, env.key.clone()),
+    );
+    let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
+    if is_incoming_unread_record(&body_val) {
+        let pos = ReadPosition {
+            epoch: env.epoch,
+            seq: env.seq,
+        };
+        d.thread_latest_incoming_pos
+            .entry(env.thread.clone())
+            .and_modify(|cur| {
+                if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
+                    *cur = pos;
+                }
+            })
+            .or_insert(pos);
+    }
+    let refused_artifact = is_refused_artifact_record(d, &env.thread, &body_val);
+    apply_verified_record_body(d, &env.thread, &env.author, &body_val);
+    recompute_thread_unread_from_meta(d, &env.thread);
+
+    // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
+    if let Ok(mut store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_mut()
+    {
+        let mut proj = ProjectionBatch::default();
+        let listed = d.state.threads.iter().find(|t| t.id == env.thread);
+        let kept = d.thread_details.get(&env.thread).map(|t| &t.summary);
+        if let Some(summary) = listed.or(kept) {
+            proj.threads.push(stored_thread_from_summary(summary));
+        }
+        proj.cursors.push(StoredCursor {
+            thread_id: env.thread.clone(),
+            head_hash: Some(b64u(&hash)),
+            frame_key: Some(env.key.clone()),
+            position: LogPosition {
+                epoch: env.epoch as i64,
+                seq: env.seq as i64,
+            },
+        });
+        // The chain position always advances. A refused artifact record is not stored.
+        if !refused_artifact {
+            proj.records.push(StoredRecord {
+                thread_id: env.thread.clone(),
+                position: LogPosition {
+                    epoch: env.epoch as i64,
+                    seq: env.seq as i64,
+                },
+                first_epoch: None,
+                first_seq: None,
+                item_id: body.item.clone(),
+                item: body_val,
+                searchable: searchable_text(&body.data),
+                seed: false,
+                seed_order: None,
+            });
+        }
+        let _ = store.apply_projection(proj);
+    }
+}
+
+fn searchable_text(data: &Value) -> String {
+    data.get("text")
+        .or_else(|| data.get("markdown"))
+        .or_else(|| data.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Holds the system keep-awake assertion only while some thread has an active run (and the
@@ -9428,6 +10050,11 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             },
             "branch": summary.branch,
             "updatedAtMs": summary.updated_at_ms,
+            "role": summary.project.role,
+            "home": summary.project.home_thread_id,
+            "parentThread": summary.project.parent_thread_id,
+            "createdAt": summary.project.created_at_ms,
+            "continues": summary.project.continues,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -9824,6 +10451,11 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+fn moved_to_of(ms: &MetaState) -> Option<String> {
+    let (value, _) = ms.fields.get("movedTo")?;
+    value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
+}
+
 fn apply_verified_meta_update(
     d: &mut EngineData,
     store_mutex: &Mutex<Option<LocalStore>>,
@@ -9864,6 +10496,11 @@ fn apply_verified_meta_update(
             if let Some(ws) = work_status_opt {
                 detail.summary.work_status = ws;
             }
+        }
+        if let Some(to) = moved_to_of(&ms) {
+            update_thread_summary(d, thread_id, |summary| {
+                summary.project.moved_to = Some(to.clone());
+            });
         }
         if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
             if let Some(p) = pinned_opt {
@@ -10170,12 +10807,14 @@ fn flush_pending_meta_for_thread(
 /// Where each stored item belongs in the timeline. Rows hold an item's latest version, but live the item stays
 /// where it first appeared, so a restart must not move it. A user message is the exception: one that waited in
 /// the queue belongs where it was sent to the agent.
-fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64)> {
+fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64, i64)> {
     let position = |row: &crate::local_store::TimelineRow| {
-        if row.item.get("kind").and_then(Value::as_str) == Some("user_message") {
-            (row.epoch, row.seq)
+        if row.item.get("kind").and_then(Value::as_str) == Some("user_message")
+            && !snapshots::is_from_snapshot(row)
+        {
+            (row.epoch, row.seq, 0)
         } else {
-            (row.first_epoch, row.first_seq)
+            (row.first_epoch, row.first_seq, row.seed_order.unwrap_or(0))
         }
     };
     // Every attempt of a subtask shares one card.
@@ -10185,7 +10824,7 @@ fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<Stri
             .flatten()
             .map(str::to_owned)
     };
-    let mut tasks: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut tasks: HashMap<String, (i64, i64, i64)> = HashMap::new();
     for row in rows {
         if let Some(task) = task_of(row) {
             let first = tasks.entry(task).or_insert_with(|| position(row));
@@ -10206,6 +10845,8 @@ fn restore_verified_state_from_store(
     account_id: &str,
     warnings: &mut Vec<(String, String)>,
 ) -> Result<(), EngineError> {
+    d.ended.load(store, account_id);
+
     // 1. Re-verify persisted DeviceList entries (`sync.devs.v0`).
     let mut devs_ok = false;
     if let Some(Value::Array(raw_devs)) = store.get_setting(Some(account_id), SETTING_SYNC_DEVS)?
@@ -10261,6 +10902,9 @@ fn restore_verified_state_from_store(
             store.get_setting(Some(account_id), SETTING_SYNC_GRANTS)?
         {
             for raw in raw_grants {
+                if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+                    continue;
+                }
                 match open_grant(&raw, list, &d.identity) {
                     Ok(opened) => {
                         if keyring.add_opened_grant(&opened).is_ok() {
@@ -10399,7 +11043,7 @@ fn restore_verified_state_from_store(
             Some("scratch") => WorkspaceMode::Scratch,
             _ => WorkspaceMode::Worktree,
         };
-        let summary = ThreadSummaryView {
+        let mut summary = ThreadSummaryView {
             id: tid.clone(),
             title,
             machine_id: writer_id.clone(),
@@ -10456,7 +11100,9 @@ fn restore_verified_state_from_store(
                 .get("updatedAtMs")
                 .and_then(Value::as_i64)
                 .unwrap_or_else(now_ms),
+            project: ThreadProjectView::default(),
         };
+        read_thread_identity(&mut summary, &stored.header);
         d.state.threads.push(summary.clone());
         d.thread_details.insert(
             tid.clone(),
@@ -10495,13 +11141,19 @@ fn restore_verified_state_from_store(
                 break;
             }
         }
-        rows.sort_by_key(|r| (r.epoch, r.seq));
+        // The items of a snapshot share its position. Their time tells which one changed last.
+        rows.sort_by_key(|r| (r.epoch, r.seq, r.item["ts"].as_i64(), r.seed_order));
         let order = timeline_item_order(&rows);
         for row in rows {
             if is_incoming_unread_record(&row.item) {
+                let closed = snap.cursors.iter().find(|c| {
+                    snapshots::is_from_snapshot(&row) && c.position.epoch == row.epoch - 1
+                });
+                let (epoch, seq) =
+                    closed.map_or((row.epoch, row.seq), |c| (c.position.epoch, c.position.seq));
                 let pos = ReadPosition {
-                    epoch: row.epoch.max(0) as u64,
-                    seq: row.seq.max(0) as u64,
+                    epoch: epoch.max(0) as u64,
+                    seq: seq.max(0) as u64,
                 };
                 d.thread_latest_incoming_pos
                     .entry(tid.clone())
@@ -10517,7 +11169,7 @@ fn restore_verified_state_from_store(
         if let Some(detail) = d.thread_details.get_mut(&tid) {
             detail.timeline.sort_by_key(|it| {
                 let item = it.id().split("::fc::").next().unwrap_or_default();
-                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX))
+                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX, i64::MAX))
             });
         }
 
@@ -10570,6 +11222,11 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(to) = moved_to_of(&ms) {
+                update_thread_summary(d, &tid, |summary| {
+                    summary.project.moved_to = Some(to.clone());
+                });
+            }
             if let Some(detail) = d.thread_details.get_mut(&tid) {
                 detail.summary.pinned = pinned;
                 detail.summary.archived = archived;
@@ -10609,7 +11266,61 @@ fn restore_verified_state_from_store(
         .map(|t| t.id.clone());
     recompute_attention(&mut d.state, &d.thread_details);
     sync_active_thread(d, initial_sel);
+    ended_threads::mark_removed_machines(d);
     Ok(())
+}
+
+fn rejection(result: &Value) -> CommandFailure {
+    let code = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("rejected")
+        .to_owned();
+    match result.get("to").and_then(Value::as_str) {
+        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
+            code,
+            to: to.to_owned(),
+        },
+        _ => CommandFailure::Rejected(code),
+    }
+}
+
+fn update_thread_summary(
+    d: &mut EngineData,
+    thread_id: &str,
+    mut change: impl FnMut(&mut ThreadSummaryView),
+) {
+    if let Some(detail) = d.thread_details.get_mut(thread_id) {
+        change(&mut detail.summary);
+    }
+    if let Some(summary) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+        change(summary);
+    }
+}
+
+/// Reads a thread's place in a project from its record, or from the header kept on this device.
+fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
+    let other_thread = |pointer: &str| {
+        header
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && *id != summary.id)
+            .map(str::to_owned)
+    };
+    let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
+    let home = other_thread("/home");
+    let continues = other_thread("/continues");
+    let project = &mut summary.project;
+    project.parent_thread_id = parent.or(project.parent_thread_id.take());
+    project.home_thread_id = home.or(project.home_thread_id.take());
+    project.continues = continues.or(project.continues.take());
+    if header.get("role").and_then(Value::as_str) == Some("project") {
+        project.role = Some("project".into());
+    }
+    if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
+        project.created_at_ms = Some(created);
+    }
 }
 
 /// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
@@ -10624,6 +11335,38 @@ fn active_machine_box_key(d: &EngineData, machine_id: &str) -> Result<[u8; 32], 
         None => d.machine_box_pks.get(machine_id).copied(),
     }
     .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))
+}
+
+/// A machine keeps the tasks other machines send it in a thread of its own. It is no conversation, so it stays out
+/// of the thread list. Its details stay, for syncing.
+fn is_incoming_tasks_record(kind: &str, data: &Value) -> bool {
+    kind == "task_request"
+        || (kind == "thread" && data.get("purpose").and_then(Value::as_str) == Some("incoming_tasks"))
+}
+
+fn hide_incoming_tasks_thread(d: &mut EngineData, thread_id: &str) {
+    d.state.threads.retain(|t| t.id != thread_id);
+    if d.state.selected_thread_id.as_deref() == Some(thread_id) {
+        sync_active_thread(d, None);
+    }
+}
+
+/// Keeps the newest record of one request. The clients read it, so they check it in one place.
+fn upsert_incoming_task(d: &mut EngineData, thread_id: &str, machine_id: &str, body: &Value) {
+    let view = IncomingTaskView {
+        thread_id: thread_id.to_owned(),
+        machine_id: machine_id.to_owned(),
+        record: body.clone(),
+    };
+    let slot = d
+        .state
+        .incoming_tasks
+        .iter_mut()
+        .find(|t| t.thread_id == thread_id && t.record["item"] == body["item"]);
+    match slot {
+        Some(slot) => *slot = view,
+        None => d.state.incoming_tasks.push(view),
+    }
 }
 
 fn apply_verified_record_body(
@@ -10697,8 +11440,12 @@ fn apply_verified_record_body(
             archived: false,
             preview: String::new(),
             updated_at_ms: ts,
+            project: ThreadProjectView::default(),
         };
-        d.state.threads.insert(0, summary.clone());
+        let listed = !is_incoming_tasks_record(kind, &data);
+        if listed {
+            d.state.threads.insert(0, summary.clone());
+        }
         d.thread_details.insert(
             thread_id.to_owned(),
             ThreadDetailView {
@@ -10713,9 +11460,12 @@ fn apply_verified_record_body(
                 changed_files: vec![],
             },
         );
-        if d.state.selected_thread_id.is_none() {
+        if listed && d.state.selected_thread_id.is_none() {
             sync_active_thread(d, Some(thread_id.to_owned()));
         }
+    }
+    if is_incoming_tasks_record(kind, &data) {
+        hide_incoming_tasks_thread(d, thread_id);
     }
 
     if kind == "user_message" && !matches!(status, "pending" | "waiting" | "cancelled") {
@@ -10723,7 +11473,51 @@ fn apply_verified_record_body(
     }
 
     match kind {
+        "task_request" => upsert_incoming_task(d, thread_id, writer_id, body),
+        "project_context" => {
+            if data.get("rev").and_then(Value::as_u64).is_some() {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.project_context = Some(data.clone());
+                });
+            }
+        }
+        "thread_moved" => {
+            let state = data
+                .get("state")
+                .and_then(|state| serde_json::from_value::<ThreadMoveState>(state.clone()).ok());
+            if let (Some(state), Some(to)) = (state, data.get("to").and_then(Value::as_str)) {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.move_record = Some(ThreadMoveView {
+                        state,
+                        to: to.to_owned(),
+                        at: ts,
+                    });
+                });
+            }
+        }
+        "thread_result" => {
+            let text = data.get("summary").and_then(Value::as_str).unwrap_or_default().trim();
+            if !text.is_empty() {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.result = Some(ThreadResultView {
+                        summary: text.to_owned(),
+                        ts,
+                    });
+                    summary.updated_at_ms = summary.updated_at_ms.max(ts);
+                });
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    // A thread that was continued and finished again shows its result at the end.
+                    detail.timeline.retain(|item| item.id() != item_id);
+                    detail.timeline.push(TimelineItemView::ThreadResult {
+                        id: item_id.clone(),
+                        markdown: text.to_owned(),
+                        ts_ms: ts,
+                    });
+                }
+            }
+        }
         "thread" => {
+            update_thread_summary(d, thread_id, |summary| read_thread_identity(summary, &data));
             let rt_opt = data
                 .get("runtime")
                 .and_then(Value::as_str)
@@ -10885,11 +11679,22 @@ fn apply_verified_record_body(
             }
         }
         "workspace" | "workspace_attachment" => {
-            if let Some(detail) = d.thread_details.get_mut(thread_id) {
-                detail.summary.workspace_mode = WorkspaceMode::Worktree;
-            }
-            if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
+            // Absent when the machine does not say whether this work exists anywhere else.
+            let changed = |key: &str| {
+                data.get(key)
+                    .map(|v| v.as_bool().unwrap_or(false) || v.as_u64().is_some_and(|n| n > 0))
+            };
+            let local_changes = match (changed("dirty"), changed("unpushed")) {
+                (None, None) => None,
+                (dirty, unpushed) => Some(dirty == Some(true) || unpushed == Some(true)),
+            };
+            let detail = d.thread_details.get_mut(thread_id).map(|t| &mut t.summary);
+            let listed = d.state.threads.iter_mut().find(|t| t.id == thread_id);
+            for sum in detail.into_iter().chain(listed) {
                 sum.workspace_mode = WorkspaceMode::Worktree;
+                if let Some(local_changes) = local_changes {
+                    sum.project.local_changes = local_changes;
+                }
             }
         }
         "plan_review" => {
@@ -11111,17 +11916,21 @@ fn apply_verified_record_body(
                 .and_then(|n| n.parse::<u32>().ok())
                 .unwrap_or(1);
             let task_status = match data.get("state").and_then(Value::as_str).unwrap_or(status) {
-                "running" => SubtaskStatus::Running,
+                "running" | "stalled" | "cancelling" => SubtaskStatus::Running,
                 "waiting_input" | "waiting_approval" => SubtaskStatus::WaitingInput,
                 "done" | "completed" => SubtaskStatus::Completed,
                 "cancelled" => SubtaskStatus::Cancelled,
-                "failed" => SubtaskStatus::Failed,
+                "failed" | "declined" | "not_started" => SubtaskStatus::Failed,
                 _ => SubtaskStatus::Queued,
             };
-            let target_machine = data
-                .get("target")
-                .or_else(|| data.get("machine"))
-                .and_then(Value::as_str)
+            // The daemon nests the target and the result. Older cards kept them flat.
+            let text_at = |paths: &[&str]| {
+                paths
+                    .iter()
+                    .filter_map(|path| data.pointer(path).and_then(Value::as_str))
+                    .find(|text| !text.trim().is_empty())
+            };
+            let target_machine = text_at(&["/target/machine", "/target", "/machine"])
                 .filter(|s| !s.is_empty())
                 .unwrap_or(writer_id)
                 .to_owned();
@@ -11139,9 +11948,7 @@ fn apply_verified_record_body(
                 .find(|m| m.id == target_machine)
                 .map(|m| m.online)
                 .unwrap_or_else(|| d.online_devices.contains(&target_machine));
-            let task_rt = data
-                .get("runtime")
-                .and_then(Value::as_str)
+            let task_rt = text_at(&["/target/runtime", "/runtime"])
                 .and_then(parse_wire_runtime_id)
                 .unwrap_or(RuntimeId::Codex);
             let cap = effective_cap_for(d, &target_machine, task_rt);
@@ -11164,12 +11971,7 @@ fn apply_verified_record_body(
                 .and_then(Value::as_str)
                 .unwrap_or(&task_id)
                 .to_owned();
-            let latest_output = data
-                .get("result")
-                .or_else(|| data.get("resultSummary"))
-                .or_else(|| data.get("summary"))
-                .or_else(|| data.get("currentAction"))
-                .and_then(Value::as_str)
+            let latest_output = text_at(&["/result/summary", "/result", "/resultSummary", "/summary", "/now", "/currentAction"])
                 .unwrap_or_default()
                 .to_owned();
             let progress_completed = data
@@ -11205,9 +12007,7 @@ fn apply_verified_record_body(
                         _ => "building",
                     })
                     .to_owned(),
-                current_action: data
-                    .get("currentAction")
-                    .and_then(Value::as_str)
+                current_action: text_at(&["/now", "/currentAction"])
                     .unwrap_or_default()
                     .to_owned(),
                 depends_on: data
@@ -11222,19 +12022,11 @@ fn apply_verified_record_body(
                     .unwrap_or_default(),
                 progress_completed,
                 progress_total,
-                blocking_reason: data
-                    .get("blockingReason")
-                    .and_then(Value::as_str)
+                blocking_reason: text_at(&["/pending/question", "/blockingReason"])
                     .map(str::to_owned),
-                error_detail: data
-                    .get("error")
-                    .or_else(|| data.get("errorDetail"))
-                    .and_then(Value::as_str)
+                error_detail: text_at(&["/error", "/errorDetail", "/reason"])
                     .map(str::to_owned),
-                result_summary: data
-                    .get("result")
-                    .or_else(|| data.get("resultSummary"))
-                    .and_then(Value::as_str)
+                result_summary: text_at(&["/result/summary", "/result", "/resultSummary"])
                     .map(str::to_owned),
                 attempt: attempt_num,
                 attempt_id,
@@ -11297,10 +12089,20 @@ fn apply_verified_record_body(
                         ApprovalStatus::ApprovedOnce
                     }
                 }
+                "cancelled" => ApprovalStatus::Cancelled,
                 _ => ApprovalStatus::Denied,
             };
             let changes = extract_file_change_entries(&data);
             let combined_diff = combine_file_change_diffs(&changes, data.get("diff").and_then(Value::as_str));
+            let data_text = |key: &str| {
+                data.get(key)
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.trim().is_empty())
+                    .map(str::to_owned)
+            };
+            let approval_type = data_text("type");
+            let is_command = approval_type.as_deref() == Some("command");
+            let command = approval_command_text(&data);
             let view = TimelineItemView::ApprovalRequest {
                 id: item_id.clone(),
                 request_id: request_id.clone(),
@@ -11311,16 +12113,23 @@ fn apply_verified_record_body(
                     .and_then(Value::as_str)
                     .unwrap_or("command")
                     .to_owned(),
-                title: data
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("待审批操作")
-                    .to_owned(),
-                command: data
-                    .get("command")
-                    .or_else(|| data.get("path"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
+                title: data_text("title")
+                    .or_else(|| command.clone())
+                    .or_else(|| data_text("path"))
+                    .unwrap_or_else(|| "待审批操作".to_owned()),
+                command_complete: is_command && command.is_some() && !approval_asks_for_more(&data),
+                command: command
+                    .or_else(|| if is_command { None } else { data_text("path") })
+                    .or_else(|| data.pointer("/action/permissions").map(Value::to_string)),
+                grants: approval_grants(&data),
+                cwd: data_text("cwd").or_else(|| {
+                    data.pointer("/action/cwd")
+                        .and_then(Value::as_str)
+                        .filter(|cwd| !cwd.is_empty())
+                        .map(str::to_owned)
+                }),
+                hosts: approval_hosts(&data),
+                approval_type,
                 reason: data
                     .get("reason")
                     .and_then(Value::as_str)
@@ -11488,6 +12297,7 @@ fn apply_verified_record_body(
                 freeform_answer,
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
+                follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -11499,6 +12309,7 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
+                follow_ups::settle(&mut detail.timeline);
             }
         }
         "secret_request" => {
@@ -11596,6 +12407,7 @@ fn apply_verified_record_body(
                     } else {
                         detail.timeline.push(view);
                     }
+                    follow_ups::settle(&mut detail.timeline);
                     detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                     detail.summary.preview = text.chars().take(90).collect();
                 }
@@ -11760,7 +12572,8 @@ fn apply_verified_record_body(
             }
         }
         "run" => {
-            let running = status == "running";
+            // A run that waits for an approval is still the run that a steer has to name.
+            let running = matches!(status, "running" | "pending" | "waiting");
             let interrupted = matches!(status, "interrupted" | "cancelled");
             if running {
                 d.active_run_items.insert(
@@ -11814,8 +12627,12 @@ fn apply_verified_record_body(
                 apply_artifact_record(d, thread_id, record);
             }
         }
+        // The status of the branch's pull request is not a message.
+        "notice" if item_id == "itm_pr_snapshot" => {}
         "notice" | "error" => {
-            if kind == "error" {
+            // While the runtime retries, the run goes on.
+            let failed = kind == "error" && data["willRetry"] != true;
+            if failed {
                 d.active_run_items.remove(thread_id);
                 if let Some(stream) = d.thread_streams.get_mut(thread_id) {
                     stream.assistant = None;
@@ -11830,19 +12647,21 @@ fn apply_verified_record_body(
             let text = data
                 .get("body")
                 .or_else(|| data.get("message"))
+                .or_else(|| data.get("text"))
                 .or_else(|| data.get("title"))
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
             let view = TimelineItemView::Notice {
                 id: item_id.clone(),
-                tone: if kind == "error" {
+                tone: if failed {
                     NoticeTone::Error
                 } else {
                     NoticeTone::Info
                 },
                 text,
                 ts_ms: ts,
+                data: Some(data),
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
@@ -12180,6 +12999,69 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
         }
     }
     (add, del)
+}
+
+/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+fn approval_command_text(data: &Value) -> Option<String> {
+    let format = |value: &Value| -> Option<String> {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            Value::Array(argv) => argv
+                .iter()
+                .map(|part| part.as_str().map_or_else(|| part.to_string(), str::to_owned))
+                .collect::<Vec<_>>()
+                .join(" "),
+            Value::Object(object) => object.get("shell")?.as_str()?.to_owned(),
+            _ => return None,
+        };
+        (!text.trim().is_empty()).then_some(text)
+    };
+    data.get("command")
+        .and_then(format)
+        .or_else(|| data.pointer("/action/command").and_then(format))
+}
+
+fn approval_hosts(data: &Value) -> Vec<String> {
+    let hosts = |at: &str| data.pointer(at).and_then(Value::as_array).filter(|h| !h.is_empty());
+    hosts("/hosts")
+        .or_else(|| hosts("/action/hosts"))
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|host| !host.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What the card has to show besides the command and the changes, for `approvalGrants` in
+/// `packages/client-core/src/models/diff-parser.ts`.
+fn approval_grants(data: &Value) -> Option<Value> {
+    let grants: serde_json::Map<String, Value> =
+        ["permissions", "additionalPermissions", "grantRoot", "env"]
+            .into_iter()
+            .filter_map(|key| {
+                let value = data.get("action")?.get(key).filter(|v| !v.is_null())?;
+                Some((key.to_owned(), value.clone()))
+            })
+            .collect();
+    (!grants.is_empty()).then_some(Value::Object(grants))
+}
+
+/// Whether approving grants something the command text does not show.
+/// Mirrors `isCompleteCommandApproval` in `packages/client-core/src/models/diff-parser.ts`.
+fn approval_asks_for_more(data: &Value) -> bool {
+    let is_set = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(fields)) => !fields.is_empty(),
+        Some(_) => true,
+    };
+    is_set(data.get("hosts"))
+        || is_set(data.get("changes"))
+        || is_set(data.get("diffs"))
+        || ["env", "additionalPermissions", "network"]
+            .iter()
+            .any(|key| is_set(data.pointer(&format!("/action/{key}"))))
 }
 
 fn extract_file_change_entries(data: &Value) -> Vec<FileChangeEntryView> {

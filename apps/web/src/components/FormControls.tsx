@@ -26,6 +26,8 @@ export function ChoiceSelect<T extends string = string>({
   emptyLabel = "—",
   align = "end",
   onOpen,
+  trigger,
+  triggerClassName,
 }: {
   value: T;
   options: readonly ChoiceOption<T>[];
@@ -38,6 +40,9 @@ export function ChoiceSelect<T extends string = string>({
   emptyLabel?: string;
   align?: "start" | "end";
   onOpen?: () => void;
+  /** Replaces the selected label, for a control that opens a menu of actions. */
+  trigger?: React.ReactNode;
+  triggerClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -70,7 +75,10 @@ export function ChoiceSelect<T extends string = string>({
     const maxHeight = Math.max(120, Math.min(240, openUp ? rect.top - 12 : spaceBelow - 12));
     setMenuStyle({
       position: "fixed",
-      left: clampedLeft,
+      // A label wider than the trigger grows away from the edge that the menu is aligned to.
+      ...(align === "end" && rect.right >= maxW + 8
+        ? { right: Math.max(8, window.innerWidth - rect.right) }
+        : { left: clampedLeft }),
       minWidth: minW,
       maxWidth: maxW,
       maxHeight,
@@ -211,7 +219,7 @@ export function ChoiceSelect<T extends string = string>({
         data-testid={testId}
         data-value={value}
         disabled={disabled}
-        className={`bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${compact ? " bosun-choice__trigger--compact" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
+        className={triggerClassName ?? `bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${compact ? " bosun-choice__trigger--compact" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
         onMouseDown={e => e.stopPropagation()}
         onClick={e => {
           e.stopPropagation();
@@ -220,13 +228,17 @@ export function ChoiceSelect<T extends string = string>({
         }}
         onKeyDown={handleKeyDown}
       >
-        <span className="truncate bosun-choice__label">{displayLabel}</span>
-        <ChevronsUpDown
-          size={12}
-          strokeWidth={1.8}
-          aria-hidden="true"
-          style={{ color: "var(--subtitle)", flexShrink: 0 }}
-        />
+        {trigger ?? (
+          <>
+            <span className="truncate bosun-choice__label">{displayLabel}</span>
+            <ChevronsUpDown
+              size={12}
+              strokeWidth={1.8}
+              aria-hidden="true"
+              style={{ color: "var(--subtitle)", flexShrink: 0 }}
+            />
+          </>
+        )}
       </button>
 
       {open && !disabled && typeof document !== "undefined" &&

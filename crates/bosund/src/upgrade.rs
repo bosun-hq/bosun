@@ -43,6 +43,7 @@ use crate::identity_ext::{
     parse_checkpoint, parse_command_envelope, parse_device_entry, DeviceList, IdentityError,
     ListCheckpoint, MAX_DIRECT_BYTES, MAX_SAFE_INTEGER,
 };
+use crate::live_frames::Pace;
 use crate::local_relay::{
     InProcessRelayClient, LocalAccountUpgradeRequest, LocalRelayBroker, UpgradeAccountFn,
 };
@@ -455,7 +456,7 @@ fn static_protocol_code(code: &str) -> &'static str {
 // Authenticated One-Shot Remote Upgrade Socket (`withPairDevice` equivalent)
 // ---------------------------------------------------------------------------
 
-struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
+pub(crate) struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
     parsed: ParsedRelayUrl,
     stream: WebSocketStream<S>,
     timeout: Duration,
@@ -463,7 +464,7 @@ struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
 }
 
 impl RemoteUpgradeSocket<MaybeTlsStream<TcpStream>> {
-    async fn connect(
+    pub(crate) async fn connect(
         relay_url: &str,
         account: &str,
         device: &DeviceIdentity,
@@ -636,7 +637,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         }
     }
 
-    async fn send_json(&mut self, value: &Value) -> Result<(), IdentityError> {
+    pub(crate) async fn receive(&mut self) -> Result<Value, IdentityError> {
+        Self::recv_json_on(&mut self.stream, self.timeout).await
+    }
+
+    pub(crate) async fn send_json(&mut self, value: &Value) -> Result<(), IdentityError> {
         let text = serde_json::to_string(value)?;
         Self::send_raw_on(&mut self.stream, self.timeout, text).await
     }
@@ -1745,6 +1750,12 @@ fn read_attachment_state(home: &Path) -> Result<StoredAttachmentState, IdentityE
     })
 }
 
+/// The account this machine belongs to, and its relay.
+pub(crate) fn paired_account(home: &Path) -> Result<Option<(String, String)>, IdentityError> {
+    let stored = read_attachment_state(home)?;
+    Ok(stored.attached_account.zip(stored.pair_relay))
+}
+
 fn persist_upgrade_commit(
     ctx: &UpgradeContext,
     account: &str,
@@ -1788,6 +1799,10 @@ fn persist_upgrade_commit(
             ("pair_checkpoint", ckpt_json.as_str()),
             ("local_origin_account", local_account),
         ] {
+            // A machine that was never used locally has no local account yet.
+            if v.is_empty() {
+                continue;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO local_relay_state (k, v) VALUES (?1, ?2)",
                 params![k, v],
@@ -2098,7 +2113,8 @@ pub fn make_upgrade_account_handler(ctx: Arc<UpgradeContext>) -> UpgradeAccountH
 // ---------------------------------------------------------------------------
 
 /// Transport target for `device_direct` routing and failover.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DirectRouteTarget {
     Local,
     Remote,
@@ -2386,6 +2402,9 @@ pub struct RemoteRelayOptions {
     pub heartbeat_interval: Duration,
     pub handshake_timeout: Duration,
     pub direct_bridge: Option<Arc<DeviceDirectBridge>>,
+    /// The token of a development relay that knows no device signatures.
+    pub shared_token: Option<String>,
+    pub(crate) pace: Arc<Pace>,
 }
 
 impl RemoteRelayOptions {
@@ -2404,6 +2423,8 @@ impl RemoteRelayOptions {
             heartbeat_interval: HEARTBEAT_INTERVAL,
             handshake_timeout: DEFAULT_UPGRADE_RPC_TIMEOUT,
             direct_bridge: None,
+            shared_token: None,
+            pace: Default::default(),
         }
     }
 }
@@ -2704,7 +2725,9 @@ async fn run_remote_session_loop(
                     "device": opts.identity.device,
                     "mode": "device",
                 });
-                if opts.live_relay_url.is_some() {
+                if let Some(token) = &opts.shared_token {
+                    hello = json!({ "v": PROTOCOL_VERSION, "t": "hello", "device": opts.identity.device, "token": token });
+                } else if opts.live_relay_url.is_some() {
                     hello
                         .as_object_mut()
                         .unwrap()
@@ -2715,7 +2738,7 @@ async fn run_remote_session_loop(
                     &mut ws_tx,
                     &mut ws_rx,
                     &hello.to_string(),
-                    &expected_origin_str,
+                    opts.shared_token.is_none().then_some(expected_origin_str.as_str()),
                     &opts.account_id,
                     &opts.identity,
                     opts.handshake_timeout,
@@ -2784,7 +2807,10 @@ async fn run_remote_session_loop(
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
                                 }
-                                maybe_out = outbound_rx.recv() => {
+                                maybe_out = async {
+                                    opts.pace.ready().await;
+                                    outbound_rx.recv().await
+                                } => {
                                     let Some(out_text) = maybe_out else {
                                         let _ = ws_tx.send(Message::Close(Some(CloseFrame {
                                             code: CloseCode::Normal,
@@ -2796,6 +2822,7 @@ async fn run_remote_session_loop(
                                         warn!("dropping outbound remote relay frame exceeding MAX_ENVELOPE_BYTES");
                                         continue;
                                     }
+                                    opts.pace.sent();
                                     if let Err(err) = ws_tx.send(Message::Text(out_text)).await {
                                         break SessionDisconnect::TransportError(err.to_string());
                                     }
@@ -2906,6 +2933,10 @@ async fn run_remote_session_loop(
                 opts.max_backoff
             }
             SessionDisconnect::Closed { code, reason } => {
+                if reason == "message rate limit" {
+                    warn!("the relay closed the connection because of too many messages");
+                    opts.pace.slow_down();
+                }
                 let _ = status_tx.send(RemoteRelayStatus::Disconnected {
                     close_code: code,
                     reason,
@@ -2949,7 +2980,7 @@ async fn perform_session_handshake<S: AsyncRead + AsyncWrite + Unpin>(
     ws_tx: &mut futures_util::stream::SplitSink<WebSocketStream<S>, Message>,
     ws_rx: &mut futures_util::stream::SplitStream<WebSocketStream<S>>,
     hello_text: &str,
-    expected_origin_str: &str,
+    challenged_by: Option<&str>,
     account_id: &str,
     identity: &DeviceIdentity,
     timeout: Duration,
@@ -2959,48 +2990,50 @@ async fn perform_session_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|_| SessionDisconnect::TransportError("hello send timeout".to_owned()))?
         .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
 
-    // Wait for `challenge`.
-    let challenge_val = recv_handshake_json(ws_tx, ws_rx, timeout).await?;
-    if challenge_val.get("t").and_then(Value::as_str) == Some("challenge") {
-        if let Some(actual_relay) = challenge_val.get("relay").and_then(Value::as_str) {
-            if actual_relay != expected_origin_str {
+    if let Some(expected_origin_str) = challenged_by {
+        // Wait for `challenge`.
+        let challenge_val = recv_handshake_json(ws_tx, ws_rx, timeout).await?;
+        if challenge_val.get("t").and_then(Value::as_str) == Some("challenge") {
+            if let Some(actual_relay) = challenge_val.get("relay").and_then(Value::as_str) {
+                if actual_relay != expected_origin_str {
+                    let _ = ws_tx
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::from(4000u16),
+                            reason: Cow::Borrowed("invalid relay challenge"),
+                        })))
+                        .await;
+                    return Err(SessionDisconnect::OriginMismatch {
+                        expected: expected_origin_str.to_owned(),
+                        actual: actual_relay.to_owned(),
+                    });
+                }
+            }
+        }
+        let challenge = match validate_relay_challenge(&challenge_val, expected_origin_str) {
+            Ok(ch) => ch,
+            Err(err) => {
                 let _ = ws_tx
                     .send(Message::Close(Some(CloseFrame {
                         code: CloseCode::from(4000u16),
                         reason: Cow::Borrowed("invalid relay challenge"),
                     })))
                     .await;
-                return Err(SessionDisconnect::OriginMismatch {
-                    expected: expected_origin_str.to_owned(),
-                    actual: actual_relay.to_owned(),
+                return Err(SessionDisconnect::Closed {
+                    code: Some(4000),
+                    reason: err.to_string(),
                 });
             }
-        }
-    }
-    let challenge = match validate_relay_challenge(&challenge_val, expected_origin_str) {
-        Ok(ch) => ch,
-        Err(err) => {
-            let _ = ws_tx
-                .send(Message::Close(Some(CloseFrame {
-                    code: CloseCode::from(4000u16),
-                    reason: Cow::Borrowed("invalid relay challenge"),
-                })))
-                .await;
-            return Err(SessionDisconnect::Closed {
-                code: Some(4000),
-                reason: err.to_string(),
-            });
-        }
-    };
+        };
 
-    let auth = relay_auth_response(account_id, identity, &challenge)
-        .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
-    let auth_text = serde_json::to_string(&auth)
-        .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
-    tokio::time::timeout(timeout, ws_tx.send(Message::Text(auth_text)))
-        .await
-        .map_err(|_| SessionDisconnect::TransportError("auth send timeout".to_owned()))?
-        .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
+        let auth = relay_auth_response(account_id, identity, &challenge)
+            .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
+        let auth_text = serde_json::to_string(&auth)
+            .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
+        tokio::time::timeout(timeout, ws_tx.send(Message::Text(auth_text)))
+            .await
+            .map_err(|_| SessionDisconnect::TransportError("auth send timeout".to_owned()))?
+            .map_err(|e| SessionDisconnect::TransportError(e.to_string()))?;
+    }
 
     // Wait for `welcome`.
     let (welcome_raw, welcome_val) = recv_handshake_raw_and_json(ws_tx, ws_rx, timeout).await?;
@@ -3401,7 +3434,7 @@ mod tests {
             &mut c_tx,
             &mut c_rx,
             &hello,
-            expected_ws_origin,
+            Some(expected_ws_origin),
             &bundle.account,
             &machine,
             Duration::from_secs(3),
@@ -3473,7 +3506,7 @@ mod tests {
             &mut c_tx2,
             &mut c_rx2,
             &hello,
-            expected_ws_origin,
+            Some(expected_ws_origin),
             &bundle.account,
             &machine,
             Duration::from_secs(3),

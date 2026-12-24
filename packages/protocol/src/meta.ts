@@ -14,6 +14,7 @@ const DRAFT_TEXT_BYTES = 65_536;
 const DRAFT_LIST_ITEMS = 32;
 const DRAFT_LIST_BYTES = 16_384;
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/;
+export const THREAD_ID = /^thr_[A-Za-z0-9_-]{1,100}$/;
 const META_FIELDS = ["v", "t", "thread", "author", "key", "nonce", "ct", "sig"] as const;
 const loneSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 const encoder = new TextEncoder();
@@ -37,6 +38,8 @@ export type MetaUpdate = { hlc: Hlc } & (
   | { field: "ticket"; value: string | null }
   | { field: "workStatus"; value: WorkStatus | null }
   | { field: "pinned" | "archived"; value: boolean }
+  /** The thread on another machine that carries this one on (§5.17). */
+  | { field: "movedTo"; value: string }
   | { field: "readUpTo"; value: ReadPosition }
   | { field: `draft:${string}`; value: MetaDraft | null }
 );
@@ -129,13 +132,18 @@ function draft(raw: unknown): MetaDraft | null {
   return { text: string(value.text, DRAFT_TEXT_BYTES, "bytes"), refs, attachments };
 }
 
+/** The clock of one update. The signature that carries it says whose it may be. */
+export function parseHlc(raw: unknown): Hlc {
+  const clock = exact(raw, ["wall", "n", "dev"]);
+  return { wall: int(clock.wall), n: int(clock.n), dev: id(clock.dev) };
+}
+
 /** Unknown field names are ignored. Known fields, their values and the author binding are checked. */
 export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
   const { field, value, hlc: rawHlc } = exact(raw, ["field", "value", "hlc"]);
   if (typeof field !== "string") invalid("Expected a metadata field name");
-  const clock = exact(rawHlc, ["wall", "n", "dev"]);
-  if (clock.dev !== author) throw new ProtocolError("wrong_author", "Metadata clock belongs to another device");
-  const hlc = { wall: int(clock.wall), n: int(clock.n), dev: id(clock.dev) };
+  const hlc = parseHlc(rawHlc);
+  if (hlc.dev !== author) throw new ProtocolError("wrong_author", "Metadata clock belongs to another device");
   switch (field) {
     case "title": return { field, value: value === null ? null : string(value, 200, "characters"), hlc };
     case "ticket": {
@@ -150,6 +158,9 @@ export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
     case "pinned":
     case "archived":
       if (typeof value !== "boolean") invalid("Expected a metadata boolean");
+      return { field, value, hlc };
+    case "movedTo":
+      if (typeof value !== "string" || !THREAD_ID.test(value)) invalid("Invalid metadata movedTo");
       return { field, value, hlc };
     case "readUpTo": {
       const position = exact(value, ["epoch", "seq"]);

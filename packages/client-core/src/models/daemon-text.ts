@@ -1,0 +1,202 @@
+/**
+ * The machine writes some texts in English, or as bare codes. This is the one place that turns them into what the
+ * user reads. A text that is not known here stays as it is: it can be the agent's own words.
+ */
+
+/** The name of a machine, or undefined when this device does not know it. */
+export type MachineNameOf = (machineId: string) => string | undefined;
+
+const text = (value: unknown): string => (typeof value === "string" ? value.trim() : "");
+
+const UNKNOWN_MACHINE = "一台未知的机器";
+
+/** Why a machine or the relay refused, and what to do about it. */
+const REJECTION_TEXT: Readonly<Record<string, string>> = {
+  // Connection
+  offline: "连接断开了，恢复后重试。",
+  disconnected: "连接断开了，恢复后重试。",
+  target_offline: "这台机器不在线，等它上线后重试。",
+  timeout: "这台机器没有回应，请重试。",
+  unavailable: "这台机器现在无法处理这个操作，请稍后重试。",
+  internal_error: "这台机器处理时出错了，请重试。",
+  busy: "这台机器正在处理别的请求，请稍后重试。",
+  rate_limited: "操作太频繁，请稍后重试。",
+  too_large: "内容太长，请缩短后重试。",
+  unsupported: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
+  unsupported_op: "这台机器暂时不支持这个操作，请先更新那台机器上的 Bosun。",
+  // Someone or something else was first
+  stale: "这个请求已经处理过或过期了，请查看最新内容。",
+  stale_run: "当前没有正在运行的回复，请直接发送或加入队列。",
+  stale_request: "这个请求已经处理过或过期了，请查看最新内容。",
+  stale_task: "这个任务已经不再等待处理，可能在别的设备上处理过，或者被撤回了。",
+  stale_attempt: "这个任务已经重新开始，请查看最新的一次。",
+  stale_revision: "内容刚刚在别处改过，请查看后重试。",
+  stale_runtime: "这个线程刚刚换了运行时，请查看后重试。",
+  conflict: "内容刚刚在别处改过，请查看后重试。",
+  invalid_state: "当前状态不能这样操作，请查看最新内容。",
+  thread_not_ready: "这个线程还没有准备好，请稍后重试。",
+  thread_exists: "这个线程已经存在，请刷新后查看。",
+  same_runtime: "这个线程已经在用这个运行时。",
+  subtask_terminal: "这个子任务已经结束。",
+  already_closed: "这个任务已经结束。",
+  duplicate_active_task: "同一个任务已经在运行。",
+  decision_already_resolved: "这个问题已经有了决定。",
+  expired: "这个请求已经过期，需要重新发起。",
+  // Something is gone
+  not_found: "没有找到对应的内容，它可能已经被删除。",
+  unknown_thread: "这台机器上没有这个线程，它可能已经被删除。",
+  missing_thread: "这台机器上没有这个线程，它可能已经被删除。",
+  unknown_parent_thread: "发起任务的线程已经不在了。",
+  unknown_task: "没有找到这个任务，它可能已经结束。",
+  unknown_subtask: "没有找到这个子任务，它可能已经结束。",
+  unknown_project: "这台机器上没有这个项目目录，请先在那台机器上添加仓库。",
+  unknown_target: "没有找到要派发的机器，它可能已经从账号中移除。",
+  // Permission
+  denied: "这个操作没有被允许。",
+  not_client: "这台设备没有处理这个请求的权限，请换一台已登录的设备。",
+  fork: "设备列表不一致，为安全起见没有执行。请重新连接后再试。",
+  device_revoked: "这台设备已从账号中移除，请重新登录。",
+  wrong_account: "那台机器属于另一个账号。",
+  wrong_target_machine: "这个线程在另一台机器上，请刷新后重试。",
+  policy_rejected: "目标机器的接单规则不允许这个任务。",
+  child_spawn_denied: "这个线程不能再派发子任务。",
+  project_not_allowed: "目标机器不接受发往这个项目的任务。",
+  runtime_not_allowed: "目标机器不允许用这个运行时执行任务。",
+  mode_not_allowed: "目标机器不允许这么高的权限，请降低权限后重试。",
+  permission_mode_exceeds_cap: "超过了这台机器允许的最高权限，请选择更低的权限。",
+  exceeds_thread_permission_mode: "超过了这个线程当前的权限，请先调整线程权限。",
+  project_scope_mismatch: "这个操作超出了线程所在的项目。",
+  untrusted_continuation_source: "不能从这个来源继续线程。",
+  // Runtime
+  runtime_unavailable: "运行时没有安装或没有登录，请在那台机器上检查后重试。",
+  runtime_disabled: "这个运行时已停用，请在机器设置中启用。",
+  runtime_error: "运行时出错了，请重试。",
+  unsupported_target: "目标机器不能运行这种任务。",
+  unsupported_setting: "这个运行时不支持这项设置。",
+  orchestrator_unavailable: "这台机器现在无法派发任务，请稍后重试。",
+  queue_unavailable: "消息没有排上队，请重试。",
+  daemon_restarted: "Bosun 在那台机器上重启了，任务没有完成，请重试。",
+};
+
+export function isRejectionCode(code: string): boolean {
+  return Object.hasOwn(REJECTION_TEXT, code);
+}
+
+/** A sentence for a refusal. The code stays visible when there is nothing better to say, so it can be reported. */
+export function rejectionText(code: string): string {
+  return isRejectionCode(code) ? REJECTION_TEXT[code]! : `这台机器没有接受这个操作（${code}）。`;
+}
+
+const EXACT_TEXT: Readonly<Record<string, string>> = {
+  "Waiting for target machine": "等待目标机器响应",
+  "Waiting for target approval": "等待在目标机器上接受",
+  "Accepted by target machine": "目标机器已接受",
+  "Running on target machine": "正在目标机器上运行",
+  "Waiting for tool approval on target": "等待批准操作",
+  "Waiting for input on target": "等待回复",
+  "Bosun restarted before the task started": "任务开始前 Bosun 重启了",
+  "Interrupted by a Bosun restart": "因 Bosun 重启而中断",
+  "Run interrupted by user": "你停止了这次运行",
+  "Interrupted during previous shutdown.": "因上次关闭而中断",
+  "Cancelled by user": "已由你取消",
+  "Authentication failed. The runtime is retrying.": "登录验证失败，运行时正在重试。",
+};
+
+/** Why a machine asks before it starts subtasks: `code` or `code:<id>`, as in the spawn approval. */
+function spawnReason(reason: string, nameOf: MachineNameOf): string | undefined {
+  const at = reason.indexOf(":");
+  const code = at < 0 ? reason : reason.slice(0, at);
+  const id = at < 0 ? "" : reason.slice(at + 1);
+  const machine = () => nameOf(id) ?? UNKNOWN_MACHINE;
+  switch (code) {
+    case "untrusted_remote_target":
+      return `“${machine()}”还没有设为自动接受任务`;
+    case "explicit_ask_policy":
+      return `“${machine()}”要求每次都先询问`;
+    case "cross_workspace_project":
+      return "会在这个线程之外的项目里工作";
+    case "strict_caller_mode":
+      return "这个线程的权限要求逐项批准";
+    case "previously_declined_retry":
+      return "之前拒绝过这个任务";
+    case "profile_consent_required":
+      return "这个运行时会使用它自己的权限设置";
+    case "explicit_confirmation_required":
+      return "需要你确认";
+    default:
+      return undefined;
+  }
+}
+
+/** One text the machine wrote for the user. */
+export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined): string {
+  const value = raw.trim();
+  if (Object.hasOwn(EXACT_TEXT, value)) return EXACT_TEXT[value]!;
+
+  const scope = /^Confirmed scope for (\d+) subtask\(s\): (.+)$/.exec(value);
+  if (scope) {
+    const reasons = scope[2]!.split(", ").map(r => spawnReason(r, nameOf));
+    // A reason that is not known must still be read before approving.
+    return reasons.every(r => r !== undefined) ? `要派发 ${scope[1]} 个子任务：${[...new Set(reasons)].join("；")}` : raw;
+  }
+  const impact = /^Dispatch (\d+) subtask\(s\) across (\d+) target machine\(s\)$/.exec(value);
+  if (impact) return `向 ${impact[2]} 台机器派发 ${impact[1]} 个子任务`;
+  const ended = /^Target ended task \((\w+)\): ([a-z_]+)$/.exec(value);
+  if (ended && isRejectionCode(ended[2]!)) return REJECTION_TEXT[ended[2]!]!;
+  const resumed = /^Resumed after answer from /.exec(value);
+  if (resumed) return "收到回答后继续";
+  const retrying = /^Retrying attempt \S+$/.exec(value);
+  if (retrying) return "正在重试";
+  const blocked = /^Blocked: ([\s\S]+)$/.exec(value);
+  if (blocked) return `等待回答：${blocked[1]}`;
+  return raw;
+}
+
+/** Why a task ended: a code the machine sent, or a text. */
+export function daemonReason(raw: string, nameOf?: MachineNameOf): string {
+  return isRejectionCode(raw.trim()) ? REJECTION_TEXT[raw.trim()]! : daemonText(raw, nameOf);
+}
+
+export interface NoticeText {
+  title: string;
+  body: string;
+}
+
+/** What a `notice` or `error` record says. Notices with a code carry data instead of a text. */
+export function noticeText(kind: "notice" | "error", data: Record<string, unknown>, nameOf?: MachineNameOf): NoticeText {
+  const written = daemonText(text(data.body) || text(data.message) || text(data.text), nameOf);
+  const title = daemonText(text(data.title), nameOf);
+  // The run went on, so it is not a failure.
+  if (data.willRetry === true) return { title: "运行时遇到临时错误，已自动重试", body: written };
+  if (kind === "error") return { title: title || "运行异常", body: written || errorClassText(text(data.class)) };
+  switch (data.code) {
+    case "settings_changed":
+      return { title: "已更新线程设置", body: [text(data.model), text(data.effort)].filter(Boolean).join(" · ") };
+    case "runtime_handoff":
+      return {
+        title: "已切换运行时",
+        body: data.workspace === "same" ? "" : "新的运行时不在原来的工作目录里，请先确认改动还在。",
+      };
+    case "interrupt_requested":
+      return { title: "已请求停止", body: "" };
+    case "server_restarted":
+      return { title: "Bosun 在那台机器上重启了，这次运行已中断", body: "" };
+    case "task_result_delivered":
+      return { title: "子任务的结果已交回这个线程", body: "" };
+    default:
+      return title ? { title, body: written } : { title: written || "提示", body: "" };
+  }
+}
+
+function errorClassText(errorClass: string): string {
+  switch (errorClass) {
+    case "runtime_unavailable":
+      return REJECTION_TEXT.runtime_unavailable!;
+    case "permission_error":
+      return "没有足够的权限，请检查后重试。";
+    case "transport_error":
+      return "网络中断了，请重试。";
+    default:
+      return "";
+  }
+}

@@ -238,6 +238,19 @@ describe("Bug 2: WebLiveSession authoritative run lifecycle (no premature runnin
       await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "err_retry_1") === true);
       expect(session.thread(h.threadId)?.summary.running).toBe(true);
 
+      // The status of the branch's pull request belongs to the thread and is not a message.
+      const pullRequest = (snapshot: unknown, ts: number) => h.pushLive(h.seal({
+        item: "itm_pr_snapshot", kind: "notice", status: "completed", ts,
+        data: { code: "pr_snapshot", snapshot, syncError: null },
+      }));
+      const url = "https://github.com/acme/app/pull/7";
+      pullRequest({ url, title: "Lock rows", state: "OPEN", checks: [{ state: "SUCCESS" }, { state: "FAILURE" }] }, now + 3);
+      await h.waitUntil(() => session.thread(h.threadId)?.summary.pullRequest !== undefined);
+      expect(session.thread(h.threadId)?.summary.pullRequest).toEqual({ repo: "acme/app", number: 7, url, title: "Lock rows", state: "checks_failed" });
+      expect(session.thread(h.threadId)?.items.some(i => i.id === "itm_pr_snapshot")).toBe(false);
+      pullRequest(null, now + 3);
+      await h.waitUntil(() => session.thread(h.threadId)?.summary.pullRequest === undefined);
+
       // 3. File change + approval waiting -> running stays true while waiting badge surfaces!
       const fcRunning = h.seal({
         item: "codex:fc_1",
@@ -746,6 +759,80 @@ describe("Bug 3: Unified diff & changedFiles mapping, deduplication, and stale-e
       expect(collected.changedFiles).toEqual(["smoke.txt", "src/config.ts"]);
     } finally {
       bridge.close();
+    }
+  });
+});
+
+describe("records of a project", () => {
+  test("reads the shared context, the owner, the result and the task cards, live and after a restart", async () => {
+    const h = await createLiveHarness();
+    const ts = Date.now();
+    h.seal({
+      item: "itm_thread",
+      kind: "thread",
+      status: "completed",
+      ts,
+      data: { title: "主对话", machine: h.machineId, runtime: "claude", runtimeEpoch: 0, mode: "auto_edit", project: null, role: "project", home: "thr_home" },
+    });
+    const context = (rev: number, goal: string) => ({
+      item: "itm_context",
+      kind: "project_context" as const,
+      status: "completed" as const,
+      ts: ts + rev,
+      data: { rev, goal, rules: "先写测试", decisions: [{ id: "dec_1", text: "用 Redis", ts }, { id: "broken" }] },
+    });
+    h.seal(context(1, "旧目标"));
+    h.seal({
+      item: "itm_task",
+      kind: "task",
+      status: "completed",
+      ts: ts + 3,
+      data: {
+        task: "tsk_1",
+        title: "压测",
+        state: "completed",
+        target: { machine: h.machineId, runtime: "claude", project: null },
+        result: { summary: "P95 是 180 毫秒" },
+      },
+    });
+    h.seal({
+      item: "itm_task_2",
+      kind: "task",
+      status: "waiting",
+      ts: ts + 4,
+      data: { task: "tsk_2", title: "上线", state: "waiting", target: { machine: h.machineId, runtime: "codex" }, pending: { question: "现在上线吗？" } },
+    });
+
+    const check = (session: ReturnType<typeof h.createSession>, goal: string) => {
+      const { summary, items } = session.thread(h.threadId)!;
+      expect(summary).toMatchObject({ role: "project", homeThreadId: "thr_home" });
+      expect(summary.projectContext).toMatchObject({ goal, rules: "先写测试", decisions: [{ id: "dec_1", text: "用 Redis" }] });
+      const [done, waiting] = items.filter(i => i.kind === "subtask");
+      expect(done).toMatchObject({ machineId: h.machineId, runtime: "Claude Code", resultSummary: "P95 是 180 毫秒" });
+      expect(waiting).toMatchObject({ runtime: "Codex", summary: "", pendingPrompt: "现在上线吗？" });
+    };
+
+    const session = h.createSession();
+    try {
+      await session.start();
+      await h.waitUntil(() => (session.thread(h.threadId)?.items.filter(i => i.kind === "subtask").length ?? 0) === 2);
+      check(session, "旧目标");
+
+      h.pushLive(h.seal(context(2, "新目标")));
+      h.pushLive(h.seal({ item: "itm_result", kind: "thread_result", status: "completed", ts: ts + 5, data: { summary: "已上线" } }));
+      await h.waitUntil(() => session.thread(h.threadId)?.summary.result?.summary === "已上线");
+      check(session, "新目标");
+    } finally {
+      session.close();
+    }
+
+    const restored = h.createSession();
+    try {
+      await restored.start();
+      await h.waitUntil(() => restored.thread(h.threadId)?.summary.result?.summary === "已上线");
+      check(restored, "新目标");
+    } finally {
+      restored.close();
     }
   });
 });

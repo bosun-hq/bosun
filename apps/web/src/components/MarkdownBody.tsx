@@ -79,7 +79,8 @@ function CodeBlock({ language, code }: { language: string; code: string }) {
   );
 }
 
-export function MarkdownBody({ markdown }: { markdown: string }) {
+/** Parsing is slow, and the app draws every message again whenever anything changes. */
+export const MarkdownBody = React.memo(function MarkdownBody({ markdown }: { markdown: string }) {
   return (
     <div className="md-body">
       <ReactMarkdown
@@ -104,4 +105,4 @@ export function MarkdownBody({ markdown }: { markdown: string }) {
       </ReactMarkdown>
     </div>
   );
-}
+});

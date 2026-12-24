@@ -3560,7 +3560,7 @@ impl DirectLanInner {
     }
 }
 
-fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
+pub(crate) fn ring_crypto_provider() -> rustls::crypto::CryptoProvider {
     #[allow(deprecated)]
     {
         rustls::crypto::ring::default_provider()

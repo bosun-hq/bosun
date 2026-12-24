@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::config::BosunPaths;
 use crate::crypto::{base32_encode, random_bytes};
+use crate::project_context::SeenContext;
 use crate::protocol::{
     QueueAck, QueueItem, QueueStatus, QueueVia, RuntimeId, RuntimeLimitSummary, RuntimeModel,
     RuntimeQuotaGroup,
@@ -44,7 +45,7 @@ pub enum StoreError {
     QueueItemBusy(String),
 }
 
-fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -57,7 +58,7 @@ fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn checkpoint_truncate_conn(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+pub(crate) fn checkpoint_truncate_conn(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
     let row = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })?;
@@ -107,8 +108,16 @@ pub struct ThreadRow {
     pub updated_at: i64,
 }
 
+/// A sealed record the account relay has not confirmed yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OutboxRecord {
+    pub(crate) epoch: u64,
+    pub(crate) seq: u64,
+    pub(crate) envelope: String,
+}
+
 pub struct EventStore {
-    conn: Mutex<Connection>,
+    pub(crate) conn: Mutex<Connection>,
 }
 
 impl EventStore {
@@ -140,8 +149,51 @@ impl EventStore {
                payload_json TEXT NOT NULL,
                appended_at  INTEGER NOT NULL,
                PRIMARY KEY (thread_id, epoch, seq)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_outbox (
+               thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL,
+               envelope  TEXT NOT NULL,
+               PRIMARY KEY (thread_id, epoch, seq)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_cursor (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS uplink_grants (
+               n         INTEGER PRIMARY KEY AUTOINCREMENT,
+               scope     TEXT NOT NULL,
+               key_id    TEXT NOT NULL,
+               recipient TEXT NOT NULL,
+               envelope  TEXT NOT NULL,
+               UNIQUE (scope, key_id, recipient)
+             );
+             CREATE TABLE IF NOT EXISTS project_context_seen (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE,
+               session   TEXT NOT NULL,
+               source    TEXT NOT NULL,
+               rev       INTEGER NOT NULL
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS parked_sessions (
+               thread_id         TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               runtime           TEXT NOT NULL,
+               native_session_id TEXT NOT NULL,
+               session_payer     TEXT,
+               epoch             INTEGER NOT NULL,
+               seq               INTEGER NOT NULL,
+               PRIMARY KEY (thread_id, runtime)
              ) WITHOUT ROWID;",
         )?;
+        conn.execute_batch(crate::account_store::SCHEMA)?;
+        conn.execute_batch(crate::s3_deletes::SCHEMA)?;
+        let has_payer = conn.prepare("PRAGMA table_info(threads)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .any(|name| name.is_ok_and(|name| name == "session_payer"));
+        if !has_payer {
+            conn.execute("ALTER TABLE threads ADD COLUMN session_payer TEXT", [])?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
         })
@@ -221,16 +273,44 @@ impl EventStore {
         record_hash: &str,
         payload_json: &str,
     ) -> Result<ThreadHead, StoreError> {
+        self.append_record_with_envelope(thread_id, runtime, epoch, seq, record_hash, payload_json, None)
+    }
+
+    /// Appends a record and, for an account-synced thread, queues its sealed envelope for the relay
+    /// in the same transaction.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn append_record_with_envelope(
+        &self,
+        thread_id: &str,
+        runtime: RuntimeId,
+        epoch: u64,
+        seq: u64,
+        record_hash: &str,
+        payload_json: &str,
+        envelope: Option<&str>,
+    ) -> Result<ThreadHead, StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
 
+        // The session of the runtime that the thread leaves knows everything up to its last turn.
+        tx.execute(
+            "INSERT OR REPLACE INTO parked_sessions
+             SELECT t.thread_id, t.runtime, t.native_session_id, t.session_payer, r.epoch, r.seq
+             FROM threads t JOIN records r ON r.thread_id = t.thread_id
+             WHERE t.thread_id = ?1 AND t.runtime <> ?2 AND t.native_session_id IS NOT NULL
+               AND json_extract(r.payload_json, '$.kind') = 'run'
+             ORDER BY r.epoch DESC, r.seq DESC LIMIT 1",
+            params![thread_id, runtime.as_str()],
+        )?;
         tx.execute(
             "INSERT INTO threads (thread_id, runtime, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?3)
              ON CONFLICT(thread_id) DO UPDATE SET
                native_session_id = CASE WHEN threads.runtime = excluded.runtime
                                         THEN threads.native_session_id ELSE NULL END,
+               session_payer = CASE WHEN threads.runtime = excluded.runtime
+                                    THEN threads.session_payer ELSE NULL END,
                runtime = excluded.runtime,
                updated_at = excluded.updated_at",
             params![thread_id, runtime.as_str(), ts],
@@ -272,6 +352,18 @@ impl EventStore {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![thread_id, epoch as i64, seq as i64, record_hash, payload_json, ts],
         )?;
+        if let Some(envelope) = envelope {
+            tx.execute(
+                "INSERT INTO uplink_outbox (thread_id, epoch, seq, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, epoch as i64, seq as i64, envelope],
+            )?;
+            if (epoch, seq) == (0, 1) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO uplink_cursor (thread_id, epoch, seq) VALUES (?1, 0, 0)",
+                    params![thread_id],
+                )?;
+            }
+        }
         tx.commit()?;
 
         Ok(ThreadHead {
@@ -336,60 +428,67 @@ impl EventStore {
              ORDER BY epoch DESC, seq DESC LIMIT 1",
             params![thread, log_epoch, seq], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,i64>(1)?)),
         ).optional()?.unwrap_or((log_epoch, seq));
-        // Never allow the record/byte limits below to hide a secret request.
-        // Even later assistant messages may quote its unlabelled value.
-        let secret: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
-            params![thread, log_epoch, seq], |r| r.get(0),
+        Ok(Some((source, history_before(&conn, thread, log_epoch, seq)?)))
+    }
+
+    /// The conversation to give a new native session of the same runtime when the thread has had
+    /// turns but no session holds them any more. `item` is the message about to be sent.
+    pub(crate) fn lost_session_history(
+        &self,
+        thread: &str,
+        item: Option<&str>,
+        current_run: &str,
+    ) -> Result<Option<Vec<crate::protocol::RecordBody>>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let position = |r: &rusqlite::Row<'_>| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?));
+        let sent = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1
+             AND json_extract(payload_json,'$.item') = ?2 ORDER BY epoch, seq LIMIT 1",
+            params![thread, item], position,
+        ).optional()?.unwrap_or((i64::MAX, i64::MAX));
+        let last_run = conn.query_row(
+            "SELECT epoch,seq FROM records WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+             AND json_extract(payload_json,'$.kind') = 'run'
+             AND json_extract(payload_json,'$.item') <> ?4
+             AND json_extract(payload_json,'$.status') <> 'running'
+             ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread, sent.0, sent.1, current_run], position,
+        ).optional()?;
+        let Some(last_run) = last_run else { return Ok(None) };
+        let (epoch, seq) = if sent.0 == i64::MAX { last_run } else { sent };
+        history_before(&conn, thread, epoch, seq).map(Some)
+    }
+
+    /// Forgets the native session, so the next turn starts a new one.
+    pub fn clear_native_session(&self, thread_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(DROP_PARKED, [thread_id])?;
+        conn.execute(
+            "UPDATE threads SET native_session_id = NULL, session_payer = NULL, updated_at = ?2 WHERE thread_id = ?1",
+            params![thread_id, now_ms()],
         )?;
-        if secret {
-            return Ok(Some((source, Vec::new())));
-        }
-        // Limit memory independently of thread length. Load interaction binds
-        // for masking only. No reasoning, native payloads or tool output on wire.
+        Ok(())
+    }
+
+    /// The session that `runtime` had in this thread before a switch, and the items changed since.
+    pub(crate) fn parked_session(
+        &self,
+        thread: &str,
+        runtime: RuntimeId,
+    ) -> Result<Option<(String, std::collections::HashSet<String>)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let parked = conn.query_row(
+            "SELECT native_session_id, session_payer, epoch, seq FROM parked_sessions WHERE thread_id = ?1 AND runtime = ?2",
+            params![thread, runtime.as_str()],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        ).optional()?;
+        let Some((native, payer, epoch, seq)) = parked else { return Ok(None) };
+        conn.execute("UPDATE threads SET session_payer = ?2 WHERE thread_id = ?1", params![thread, payer])?;
         let mut stmt = conn.prepare(
-            "SELECT payload_json FROM records WHERE thread_id = ?1
-             AND (epoch,seq) < (?2,?3)
-             AND json_extract(payload_json,'$.kind') IN
-                 ('user_message','assistant_message','command','tool_call','file_change','plan',
-                  'approval_request','question','plan_review')
-             ORDER BY epoch DESC, seq DESC LIMIT 512",
+            "SELECT DISTINCT json_extract(payload_json,'$.item') FROM records WHERE thread_id = ?1 AND (epoch,seq) > (?2,?3)",
         )?;
-        let mut rows = stmt.query(params![thread, log_epoch, seq])?;
-        let mut history = Vec::new();
-        let mut bytes = 0;
-        while let Some(row) = rows.next()? {
-            let raw: String = row.get(0)?;
-            bytes += raw.len();
-            if bytes > 2 * 1024 * 1024 {
-                break;
-            }
-            history.push(serde_json::from_str(&raw)?);
-        }
-        history.reverse();
-        // Older/large interactions can lie outside that window. Read just their
-        // binding keys. Fail closed on an unusually large key set.
-        let mut binds = conn.prepare(
-            "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
-             WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
-             AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
-        )?;
-        let mut keys = binds.query(params![thread, log_epoch, seq])?;
-        let mut count = 0;
-        while let Some(row) = keys.next()? {
-            let key: String = row.get(0)?;
-            count += 1;
-            if count > 1024 || key.len() > 1024 {
-                return Ok(Some((source, Vec::new())));
-            }
-            history.push(crate::protocol::RecordBody {
-                kind: "approval_request".into(), item: String::new(), run: None,
-                ts: 0, status: "completed".into(), native: None,
-                data: serde_json::json!({"bind":key}),
-            });
-        }
-        Ok(Some((source, history)))
+        let since = stmt.query_map(params![thread, epoch, seq], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(Some((native, since)))
     }
 
     pub fn head(&self, thread_id: &str) -> Result<Option<ThreadHead>, StoreError> {
@@ -445,6 +544,249 @@ impl EventStore {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// All records of a thread in order, a page at a time.
+    pub(crate) fn record_pages<'a>(
+        &'a self,
+        thread_id: &'a str,
+    ) -> impl Iterator<Item = Result<Vec<StoredRecord>, StoreError>> + 'a {
+        const PAGE: usize = 1024;
+        let mut after = Some((0, 0));
+        std::iter::from_fn(move || {
+            let page = self.records_after(thread_id, after?, PAGE);
+            after = match &page {
+                Ok(records) if records.len() == PAGE => records.last().map(|r| (r.epoch, r.seq)),
+                _ => None,
+            };
+            Some(page)
+        })
+    }
+
+    /// Last record the account relay confirmed, or `None` if that was never tracked.
+    pub(crate) fn uplink_cursor(&self, thread_id: &str) -> Result<Option<(u64, u64)>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT epoch, seq FROM uplink_cursor WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?)
+    }
+
+    /// Advances the confirmed position and drops the envelopes up to it.
+    pub(crate) fn confirm_uplink(&self, thread_id: &str, (epoch, seq): (u64, u64)) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO uplink_cursor (thread_id, epoch, seq)
+             SELECT thread_id, ?2, ?3 FROM threads WHERE thread_id = ?1
+             ON CONFLICT (thread_id) DO UPDATE SET epoch = excluded.epoch, seq = excluded.seq
+             WHERE (excluded.epoch, excluded.seq) > (epoch, seq)",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM uplink_outbox WHERE thread_id = ?1 AND (epoch, seq) <= (?2, ?3)",
+            params![thread_id, epoch as i64, seq as i64],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn outbox_after(
+        &self,
+        thread_id: &str,
+        (epoch, seq): (u64, u64),
+        limit: usize,
+    ) -> Result<Vec<OutboxRecord>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare_cached(
+            "SELECT epoch, seq, envelope FROM uplink_outbox
+             WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+             ORDER BY epoch, seq LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![thread_id, epoch as i64, seq as i64, limit as i64], |r| {
+                Ok(OutboxRecord {
+                    epoch: r.get::<_, i64>(0)? as u64,
+                    seq: r.get::<_, i64>(1)? as u64,
+                    envelope: r.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Sequence numbers queued after `(epoch, seq)` within the same epoch.
+    pub(crate) fn outbox_seqs(&self, thread_id: &str, (epoch, seq): (u64, u64)) -> Result<HashSet<u64>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare("SELECT seq FROM uplink_outbox WHERE thread_id = ?1 AND epoch = ?2 AND seq > ?3")?;
+        let seqs = stmt
+            .query_map(params![thread_id, epoch as i64, seq as i64], |r| r.get::<_, i64>(0))?
+            .map(|seq| seq.map(|s| s as u64))
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(seqs)
+    }
+
+    /// Queues envelopes for records already in the log and updates the hashes of re-sealed ones.
+    pub(crate) fn put_outbox(&self, thread_id: &str, records: &[(String, OutboxRecord)]) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        for (hash, record) in records {
+            tx.execute(
+                "UPDATE records SET record_hash = ?1 WHERE thread_id = ?2 AND epoch = ?3 AND seq = ?4",
+                params![hash, thread_id, record.epoch as i64, record.seq as i64],
+            )?;
+            tx.execute(
+                "INSERT OR REPLACE INTO uplink_outbox (thread_id, epoch, seq, envelope) VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, record.epoch as i64, record.seq as i64, record.envelope],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn outbox_threads(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT DISTINCT thread_id FROM uplink_outbox")?;
+        let threads = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(threads)
+    }
+
+    pub(crate) fn clear_outbox(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM uplink_outbox WHERE thread_id = ?1", params![thread_id])?;
+        Ok(())
+    }
+
+    /// Forgets which records the account relay has, along with everything queued for it.
+    pub(crate) fn forget_uplink(&self, thread_id: &str) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute("DELETE FROM uplink_outbox WHERE thread_id = ?1", params![thread_id])?;
+        conn.execute("DELETE FROM uplink_cursor WHERE thread_id = ?1", params![thread_id])?;
+        Ok(())
+    }
+
+    pub(crate) fn put_pending_grant(
+        &self,
+        scope: &str,
+        key: &str,
+        recipient: &str,
+        envelope: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "INSERT OR REPLACE INTO uplink_grants (scope, key_id, recipient, envelope) VALUES (?1, ?2, ?3, ?4)",
+            params![scope, key, recipient, envelope],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn remove_pending_grant(&self, scope: &str, key: &str, recipient: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "DELETE FROM uplink_grants WHERE scope = ?1 AND key_id = ?2 AND recipient = ?3",
+            params![scope, key, recipient],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_grants(&self) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT envelope FROM uplink_grants ORDER BY n")?;
+        let grants = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(grants)
+    }
+
+    /// Returns the newest stored body of `item`, across epochs.
+    pub fn latest_record_of_item(
+        &self,
+        thread_id: &str,
+        item: &str,
+    ) -> Result<Option<String>, StoreError> {
+        // `instr` skips parsing large bodies that cannot match.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM records
+                 WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0
+                   AND json_extract(payload_json, '$.item') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, item],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn latest_record_of_kind(&self, thread_id: &str, kind: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    /// Returns the status of the newest stored record of `kind`, across epochs.
+    pub(crate) fn latest_status_of_kind(
+        &self,
+        thread_id: &str,
+        kind: &str,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT json_extract(payload_json, '$.status') FROM records
+                 WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, kind],
+                |r| r.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn seen_project_context(&self, thread_id: &str) -> Result<Option<SeenContext>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT session, source, rev FROM project_context_seen WHERE thread_id = ?1",
+                params![thread_id],
+                |r| Ok(SeenContext { session: r.get(0)?, source: r.get(1)?, rev: r.get(2)? }),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn set_seen_project_context(
+        &self,
+        thread_id: &str,
+        seen: Option<&SeenContext>,
+    ) -> Result<(), StoreError> {
+        let conn = self.conn.lock().unwrap();
+        match seen {
+            None => conn.execute("DELETE FROM project_context_seen WHERE thread_id = ?1", params![thread_id])?,
+            Some(seen) => conn.execute(
+                "INSERT OR REPLACE INTO project_context_seen (thread_id, session, source, rev)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![thread_id, seen.session, seen.source, seen.rev],
+            )?,
+        };
+        Ok(())
     }
 
     /// Returns the stored `record_hash` for a specific `(thread_id, epoch, seq)` row.
@@ -509,6 +851,16 @@ impl EventStore {
 // ---------------------------------------------------------------------------
 // 2. QueueStore (`queue.sqlite`) — durable always-sendable per-thread queue
 // ---------------------------------------------------------------------------
+
+/// What becomes of a message whose turn ended with the process. The runtime may have acted on it, so
+/// it is never sent twice unasked.
+pub(crate) enum AfterRestart {
+    Stop,
+    /// The next turn goes on with the work of the interrupted one.
+    Continue,
+    /// It stays in the queue until the user has decided.
+    Ask,
+}
 
 pub struct QueueStore {
     conn: Mutex<Connection>,
@@ -583,7 +935,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
     ) -> Result<QueueAck, StoreError> {
-        self.enqueue_with_hold(thread_id, payload_json, via, false)
+        self.enqueue_with_hold(thread_id, payload_json, via, false, None)
     }
 
     pub(crate) fn enqueue_with_hold(
@@ -592,6 +944,7 @@ impl QueueStore {
         payload_json: &str,
         via: QueueVia,
         held: bool,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -603,9 +956,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?8, ?9, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, held, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -633,6 +986,7 @@ impl QueueStore {
         thread_id: &str,
         payload_json: &str,
         via: QueueVia,
+        dedup_key: Option<&str>,
     ) -> Result<QueueAck, StoreError> {
         let ts = now_ms();
         let id = gen_queue_id();
@@ -649,9 +1003,9 @@ impl QueueStore {
 
         tx.execute(
             "INSERT INTO message_queue
-               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?7)",
-            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts],
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?8, ?7, ?7)",
+            params![id, thread_id, seq as i64, sort_order, payload_json, via.as_str(), ts, dedup_key],
         )?;
 
         let depth: i64 = tx.query_row(
@@ -986,6 +1340,16 @@ impl QueueStore {
         Ok(item)
     }
 
+    /// Takes one queued item for delivery. False when it is held or no longer waiting.
+    pub(crate) fn claim(&self, thread_id: &str, item_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET status = 'delivering', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3 AND status = 'queued' AND held = 0",
+            params![now_ms(), item_id, thread_id],
+        )?;
+        Ok(changed == 1)
+    }
+
     pub fn mark_delivered(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
@@ -1026,16 +1390,69 @@ impl QueueStore {
         Ok(())
     }
 
+    /// Notes that the runtime is about to get the messages that this thread's turn took.
+    pub(crate) fn mark_sent(&self, thread_id: &str) -> Result<(), StoreError> {
+        self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET payload_json = json_set(payload_json, '$.sent', json('true'))
+             WHERE thread_id = ?1 AND status = 'delivering'",
+            params![thread_id],
+        )?;
+        Ok(())
+    }
+
+    /// Settles messages whose turn ended with the last process.
+    pub(crate) fn settle_sent(&self, after: impl Fn(&str) -> AfterRestart) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        let sent: Vec<(String, String, bool)> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, coalesce(json_extract(payload_json, '$.continues'), 0) FROM message_queue
+                 WHERE status IN ('queued', 'delivering') AND json_extract(payload_json, '$.sent')
+                 ORDER BY thread_id, sort_order, queue_seq",
+            )?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut continued = std::collections::HashSet::new();
+        for (id, thread, again) in &sent {
+            let sql = match after(thread) {
+                AfterRestart::Ask => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(payload_json, '$.sent') WHERE id = ?1"
+                }
+                // Once, so work that ends the process cannot do so forever.
+                AfterRestart::Continue if !again && continued.insert(thread) => {
+                    "UPDATE message_queue SET status = 'delivering', updated_at = ?2,
+                       payload_json = json_remove(json_set(payload_json, '$.continues', json('true')), '$.sent') WHERE id = ?1"
+                }
+                _ => "UPDATE message_queue SET status = 'delivered', updated_at = ?2 WHERE id = ?1",
+            };
+            tx.execute(sql, params![id, now_ms()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Crash recovery on startup: resets any `'delivering'` rows left by an unclean exit
     /// back to `'queued'`, and returns the distinct thread IDs that have pending queued items.
+    /// The run that such a message named is over, so its next turn gets a new one.
     pub fn recover_in_flight(&self) -> Result<(usize, Vec<String>), StoreError> {
         let ts = now_ms();
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let reset = tx.execute(
-            "UPDATE message_queue SET status = 'queued', updated_at = ?1
+            "UPDATE message_queue SET status = 'queued', updated_at = ?1,
+               payload_json = CASE WHEN json_extract(payload_json, '$.run') IS NULL THEN payload_json
+                 ELSE json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run') END
              WHERE status = 'delivering'",
             params![ts],
+        )?;
+        // The process may have stopped before it published the message, so its turn publishes it.
+        tx.execute(
+            "UPDATE message_queue
+             SET payload_json = json_remove(json_set(payload_json, '$.signedQueue', json('true')), '$.run')
+             WHERE status = 'queued' AND json_extract(payload_json, '$.signedQueue') = 0",
+            [],
         )?;
         let threads = {
             let mut stmt = tx.prepare(
@@ -1074,6 +1491,23 @@ impl QueueStore {
             .query_map(params![thread_id], Self::map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok((rev, items))
+    }
+
+    /// Finds the message `item`, also after it ran or was cancelled.
+    pub(crate) fn find_message(&self, thread_id: &str, item: &str) -> Result<Option<QueueItem>, StoreError> {
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue
+                 WHERE dedup_key = ?2
+                    OR (thread_id = ?1 AND status IN ('queued', 'delivering') AND json_extract(payload_json, '$.item') = ?2)",
+                params![thread_id, item],
+                Self::map_row,
+            )
+            .optional()?)
     }
 
     pub fn depth(&self, thread_id: &str) -> Result<usize, StoreError> {
@@ -1825,6 +2259,73 @@ impl DaemonStores {
         let _ = self.usage.checkpoint_truncate()?;
         Ok(())
     }
+}
+
+/// Records fit for a history prefix, in writer order, before one position in the log.
+/// Forgets the session kept for the runtime that the thread uses now.
+pub(crate) const DROP_PARKED: &str = "DELETE FROM parked_sessions WHERE thread_id = ?1
+    AND runtime = (SELECT runtime FROM threads WHERE thread_id = ?1)";
+
+fn history_before(
+    conn: &Connection,
+    thread: &str,
+    log_epoch: i64,
+    seq: i64,
+) -> Result<Vec<crate::protocol::RecordBody>, StoreError> {
+    // Never allow the record/byte limits below to hide a secret request.
+    // Even later assistant messages may quote its unlabelled value.
+    let secret: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3) AND json_extract(payload_json,'$.kind') = 'secret_request')",
+        params![thread, log_epoch, seq], |r| r.get(0),
+    )?;
+    if secret {
+        return Ok(Vec::new());
+    }
+    // Limit memory independently of thread length. Load interaction binds
+    // for masking only. No reasoning, native payloads or tool output on wire.
+    let mut stmt = conn.prepare(
+        "SELECT payload_json FROM records WHERE thread_id = ?1
+         AND (epoch,seq) < (?2,?3)
+         AND json_extract(payload_json,'$.kind') IN
+             ('user_message','assistant_message','command','tool_call','file_change','plan',
+              'approval_request','question','plan_review')
+         ORDER BY epoch DESC, seq DESC LIMIT 512",
+    )?;
+    let mut rows = stmt.query(params![thread, log_epoch, seq])?;
+    let mut history = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        bytes += raw.len();
+        if bytes > 2 * 1024 * 1024 {
+            break;
+        }
+        history.push(serde_json::from_str(&raw)?);
+    }
+    history.reverse();
+    // Older/large interactions can lie outside that window. Read just their
+    // binding keys. Fail closed on an unusually large key set.
+    let mut binds = conn.prepare(
+        "SELECT DISTINCT json_extract(payload_json,'$.data.bind') FROM records
+         WHERE thread_id = ?1 AND (epoch,seq) < (?2,?3)
+         AND json_type(payload_json,'$.data.bind') = 'text' LIMIT 1025",
+    )?;
+    let mut keys = binds.query(params![thread, log_epoch, seq])?;
+    let mut count = 0;
+    while let Some(row) = keys.next()? {
+        let key: String = row.get(0)?;
+        count += 1;
+        if count > 1024 || key.len() > 1024 {
+            return Ok(Vec::new());
+        }
+        history.push(crate::protocol::RecordBody {
+            kind: "approval_request".into(), item: String::new(), run: None,
+            ts: 0, status: "completed".into(), native: None,
+            data: serde_json::json!({"bind":key}),
+        });
+    }
+    Ok(history)
 }
 
 #[cfg(test)]

@@ -1,0 +1,128 @@
+//! Model, effort and speed of a thread, checked against what its runtime offers.
+
+use serde_json::Value;
+
+use crate::engine::{EngineShared, ThreadRuntimeState};
+use crate::protocol::{ModelEffort, RuntimeId, RuntimeModel};
+use crate::thread_ops::{model_effort_wire_str, parse_model_effort};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct RunSettings {
+    pub(crate) model: Option<String>,
+    pub(crate) effort: Option<ModelEffort>,
+    pub(crate) fast: bool,
+}
+
+/// A change of one setting. Null goes back to the default.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Change<T> {
+    Keep,
+    Reset,
+    Set(T),
+}
+
+impl<T> Change<T> {
+    fn read(value: Option<&Value>, parse: impl Fn(&Value) -> Option<T>) -> Result<Self, &'static str> {
+        match value {
+            None => Ok(Self::Keep),
+            Some(Value::Null) => Ok(Self::Reset),
+            Some(value) => parse(value).map(Self::Set).ok_or("unsupported_setting"),
+        }
+    }
+}
+
+impl RunSettings {
+    pub(crate) fn of(state: &ThreadRuntimeState) -> Self {
+        Self {
+            model: state.model.clone(),
+            effort: state.effort.as_deref().and_then(|effort| parse_model_effort(effort).ok()),
+            fast: state.fast.unwrap_or(false),
+        }
+    }
+
+    pub(crate) fn effort_str(&self) -> Option<String> {
+        self.effort.map(|effort| model_effort_wire_str(effort).to_owned())
+    }
+
+    /// These settings with the changes that `body` names. A new model keeps the effort and speed only if
+    /// it has them. While the runtime's models are unknown, nothing can be checked and nothing is dropped.
+    pub(crate) fn patched(&self, body: &Value, models: &[RuntimeModel]) -> Result<Self, &'static str> {
+        let model = Change::read(body.get("model"), |value| value.as_str().map(str::to_owned))?;
+        let effort = Change::read(body.get("effort"), |value| parse_model_effort(value.as_str()?).ok())?;
+        let fast = Change::read(body.get("fast"), Value::as_bool)?;
+        let unknown = models.is_empty();
+        let default = models.iter().find(|entry| entry.default == Some(true)).map(|entry| entry.id.clone());
+
+        let before = self.model.clone().or_else(|| default.clone());
+        let next = match model {
+            Change::Keep => before,
+            Change::Reset => default,
+            Change::Set(id) if unknown || models.iter().any(|entry| entry.id == id) => Some(id),
+            Change::Set(_) => return Err("unsupported_setting"),
+        };
+        let entry = models.iter().find(|entry| Some(&entry.id) == next.as_ref());
+        let changed = self.model != next;
+        let has_effort = |effort| {
+            unknown || entry.and_then(|entry| entry.efforts.as_ref()).is_some_and(|efforts| efforts.contains(&effort))
+        };
+        let has_fast = unknown || entry.is_some_and(|entry| entry.fast == Some(true));
+        let default_effort = entry.and_then(|entry| entry.default_effort);
+        let effort = match effort {
+            Change::Set(effort) if !has_effort(effort) => return Err("unsupported_setting"),
+            Change::Set(effort) => Some(effort),
+            Change::Keep if !changed || self.effort.is_some_and(has_effort) => self.effort,
+            Change::Keep | Change::Reset => default_effort,
+        };
+        let fast = match fast {
+            Change::Set(true) if !has_fast => return Err("unsupported_setting"),
+            Change::Set(fast) => fast,
+            Change::Keep => self.fast && (!changed || has_fast),
+            Change::Reset => false,
+        };
+        Ok(Self { model: next, effort, fast })
+    }
+}
+
+impl EngineShared {
+    /// The models that `runtime` offers, or none while they are unknown.
+    pub(crate) fn models_of(&self, runtime: RuntimeId) -> Vec<RuntimeModel> {
+        let runtimes = self.cached_runtimes.lock().unwrap();
+        runtimes.iter().find(|entry| entry.id == runtime).and_then(|entry| entry.summary.models.clone()).unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn models() -> Vec<RuntimeModel> {
+        serde_json::from_value(json!([
+            { "id": "big", "label": "Big", "default": true, "efforts": ["low", "high"], "defaultEffort": "high", "fast": true },
+            { "id": "small", "label": "Small", "efforts": ["low"], "defaultEffort": "low" },
+        ]))
+        .unwrap()
+    }
+
+    fn settings(model: &str, effort: ModelEffort, fast: bool) -> RunSettings {
+        RunSettings { model: Some(model.into()), effort: Some(effort), fast }
+    }
+
+    #[test]
+    fn a_new_model_drops_what_it_lacks_and_refuses_what_was_asked_for() {
+        let big = settings("big", ModelEffort::High, true);
+        let small = big.patched(&json!({ "model": "small" }), &models()).unwrap();
+        assert_eq!(small, settings("small", ModelEffort::Low, false));
+        assert_eq!(small.patched(&json!({ "model": null }), &models()).unwrap(), settings("big", ModelEffort::Low, false));
+        for patch in [
+            json!({ "model": "other" }), json!({ "model": "small", "effort": "high" }), json!({ "model": "small", "fast": true }),
+            json!({ "effort": "extreme" }), json!({ "fast": 1 }),
+        ] {
+            assert_eq!(big.patched(&patch, &models()), Err("unsupported_setting"), "{patch}");
+        }
+        assert_eq!(big.patched(&json!({ "effort": null, "fast": null }), &models()).unwrap(), settings("big", ModelEffort::High, false));
+        let new = RunSettings::default();
+        assert_eq!(new.patched(&json!({}), &models()).unwrap(), settings("big", ModelEffort::High, false));
+        assert_eq!(big.patched(&json!({ "model": "other" }), &[]).unwrap(), settings("other", ModelEffort::High, true));
+    }
+}

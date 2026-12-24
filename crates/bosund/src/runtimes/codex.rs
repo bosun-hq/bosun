@@ -2,6 +2,13 @@
 //! 5-minute idle release, transparent `thread/resume`, live tool/diff/rate-limit/context events,
 //! `effort`/`serviceTier`/attachments support, and interactive approvals & questions.
 
+mod approvals;
+#[cfg(unix)]
+mod bun_path;
+mod child_transcript;
+pub(super) mod failure;
+mod turn_items;
+
 use chrono::Utc;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -10,10 +17,10 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{mpsc, oneshot, watch, Mutex};
-use tracing::debug;
+use tokio::sync::{mpsc, oneshot, watch, Mutex, Notify};
+use tracing::{debug, warn};
 
 use crate::approvals::{
     classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
@@ -24,7 +31,11 @@ use crate::approvals::{
 use crate::config::user_home;
 use crate::crypto::{b64u, hmac_sha256, random_bytes};
 use crate::protocol::{PermissionMode, RuntimeId};
+use crate::thread_ops::{FailureClass, RunFailure};
 use crate::runtimes::catalog::parse_codex_rate_limits;
+use crate::native_children::NativeChildren;
+use crate::runtimes::agent_group::{AgentGroup, AgentGroupGuard};
+use crate::runtimes::billing::{codex_payer, BillingGate};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
     ensure_loopback_no_proxy, format_attachment_prompt_suffix, is_image_attachment,
@@ -56,9 +67,16 @@ pub fn codex_launch_env() -> HashMap<String, String> {
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         "Bosun".to_owned(),
     );
-    env.remove("CODEX_ACCESS_TOKEN");
+    remove_codex_credentials(&mut env);
     ensure_loopback_no_proxy(&mut env);
     env
+}
+
+/// Codex uses its saved login. An inherited credential could bill a different account.
+fn remove_codex_credentials(env: &mut HashMap<String, String>) {
+    for key in ["CODEX_ACCESS_TOKEN", "OPENAI_API_KEY", "CODEX_API_KEY"] {
+        env.remove(key);
+    }
 }
 
 /// Scrubbed Codex launch environment merged with session `extra_env` (`BOSUN_*`, etc.).
@@ -69,7 +87,7 @@ pub fn codex_launch_env_with_extra(extra: &HashMap<String, String>) -> HashMap<S
         "CODEX_INTERNAL_ORIGINATOR_OVERRIDE".to_owned(),
         "Bosun".to_owned(),
     );
-    env.remove("CODEX_ACCESS_TOKEN");
+    remove_codex_credentials(&mut env);
     ensure_loopback_no_proxy(&mut env);
     env
 }
@@ -90,8 +108,29 @@ pub fn build_codex_app_server_args() -> Vec<String> {
         "web_search=disabled".to_owned(),
         "-c".to_owned(),
         "allow_login_shell=false".to_owned(),
+        // Commands get the inherited environment without its keys, tokens and secrets.
+        "-c".to_owned(),
+        "shell_environment_policy.ignore_default_excludes=false".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.network_access=false".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.exclude_tmpdir_env_var=true".to_owned(),
+        "-c".to_owned(),
+        "sandbox_workspace_write.exclude_slash_tmp=true".to_owned(),
     ]);
     args
+}
+
+/// Sets `PATH` for the commands Codex runs, as one TOML string. A relative or empty entry would
+/// find programs in the project.
+fn codex_shell_path_args(path: &str) -> [String; 2] {
+    let dirs: Vec<&str> = path.split(':').filter(|dir| dir.starts_with('/')).collect();
+    let path = if dirs.is_empty() { "/usr/bin:/bin:/usr/sbin:/sbin".to_owned() } else { dirs.join(":") };
+    let literal = Value::from(path).to_string().replace('\u{7f}', "\\u007f");
+    [
+        "-c".to_owned(),
+        format!("shell_environment_policy.set.PATH={literal}"),
+    ]
 }
 
 /// Maps Bosun `PermissionMode` to Codex `(sandbox, approvalPolicy)`.
@@ -121,11 +160,25 @@ pub fn codex_turn_policies(mode: PermissionMode, cwd: &str) -> (&'static str, Va
                     "type": "workspaceWrite",
                     "writableRoots": roots,
                     "networkAccess": false,
+                    "excludeTmpdirEnvVar": true,
+                    "excludeSlashTmp": true,
                 }),
             )
         }
         PermissionMode::FullAccess => ("never", json!({ "type": "dangerFullAccess" })),
     }
+}
+
+/// One user message: the text, with the paths of its files, and its images.
+fn codex_input(text: String, attachments: Vec<PathBuf>) -> Vec<Value> {
+    let (images, files): (Vec<_>, Vec<_>) = attachments.into_iter().partition(|path| is_image_attachment(path));
+    let text = match format_attachment_prompt_suffix(&files) {
+        Some(suffix) if text.is_empty() => suffix,
+        Some(suffix) => format!("{text}\n{suffix}"),
+        None => text,
+    };
+    let images = images.iter().map(|path| json!({ "type": "localImage", "path": path.to_string_lossy() }));
+    std::iter::once(json!({ "type": "text", "text": text })).chain(images).collect()
 }
 
 fn codex_reasoning_summary(config: &Value) -> &'static str {
@@ -233,6 +286,29 @@ fn sanitize_bosun_mcp_tool_input(raw: &Value) -> Value {
     sanitize_bosun_mcp_entry(raw)
 }
 
+/// Codex writes an unset field as `null`, which must not hide the field that is set.
+fn without_nulls(item: &Value) -> Value {
+    let mut item = item.clone();
+    if let Some(fields) = item.as_object_mut() {
+        fields.retain(|_, value| !value.is_null());
+    }
+    item
+}
+
+/// Codex names the kind of a change `{"type":"update","move_path":null}`. The record holds the name.
+fn codex_file_changes(item: &Value) -> Value {
+    let mut changes = item.get("changes").cloned().unwrap_or_else(|| json!([]));
+    for change in changes.as_array_mut().into_iter().flatten() {
+        let Some(kind) = change["kind"]["type"].as_str().map(str::to_owned) else { continue };
+        let moved = change["kind"]["move_path"].as_str().map(str::to_owned);
+        change["kind"] = json!(kind);
+        if let Some(moved) = moved {
+            change["movePath"] = json!(moved);
+        }
+    }
+    changes
+}
+
 fn is_codex_image_gen_extension(item: &Value) -> bool {
     let is_ext = matches!(
         item.get("type").and_then(Value::as_str),
@@ -254,6 +330,7 @@ fn codex_image_gen_prompt(item: &Value) -> Option<String> {
 }
 
 fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<TurnEvent> {
+    let item = &without_nulls(item);
     let call_id = codex_item_id(params, item)?;
     let item_type = item.get("type").and_then(Value::as_str)?;
     if matches!(item_type, "imageGeneration" | "imageGenerationCall")
@@ -302,7 +379,7 @@ fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<
             name: "fileChange".to_owned(),
             kind: "file_change".to_owned(),
             input: json!({
-                "changes": item.get("changes").cloned().unwrap_or_else(|| json!([])),
+                "changes": codex_file_changes(item),
             }),
         }),
         "mcpToolCall" | "dynamicToolCall" | "functionCallOutput" => {
@@ -369,6 +446,7 @@ fn parse_codex_item_started_with_params(params: &Value, item: &Value) -> Option<
 }
 
 fn parse_codex_item_completed_with_params(params: &Value, item: &Value) -> Option<TurnEvent> {
+    let item = &without_nulls(item);
     let call_id = codex_item_id(params, item)?;
     let item_type = item.get("type").and_then(Value::as_str)?;
     let status = item.get("status").and_then(Value::as_str);
@@ -482,7 +560,7 @@ fn parse_codex_item_completed_with_params(params: &Value, item: &Value) -> Optio
                 call_id,
                 name: "fileChange".to_owned(),
                 output: json!({
-                    "changes": item.get("changes").cloned().unwrap_or_else(|| json!([])),
+                    "changes": codex_file_changes(item),
                 }),
                 is_error,
                 diff,
@@ -784,14 +862,11 @@ pub fn parse_codex_notifications(method: &str, params: &Value) -> Vec<TurnEvent>
                 .or_else(|| params["status"].as_str())
                 .unwrap_or("completed");
             if status == "failed" {
-                let msg = params["turn"]["error"]["message"]
-                    .as_str()
-                    .unwrap_or("Codex turn failed")
-                    .to_owned();
+                let failure = failure::classify(&params["turn"]["error"], None, None).failure;
                 vec![TurnEvent::Failed {
-                    class: "provider_error".into(),
-                    retryable: true,
-                    message: msg,
+                    class: failure.class.as_str().to_owned(),
+                    retryable: failure.retryable,
+                    message: failure.message,
                 }]
             } else {
                 vec![TurnEvent::Completed {
@@ -800,6 +875,19 @@ pub fn parse_codex_notifications(method: &str, params: &Value) -> Vec<TurnEvent>
                     interrupted: matches!(status, "interrupted" | "cancelled"),
                 }]
             }
+        }
+        "configWarning" | "deprecationNotice" | "warning" | "guardianWarning" => {
+            let text = ["text", "message", "summary"]
+                .iter()
+                .find_map(|key| params[*key].as_str())
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .unwrap_or("Codex configuration notice");
+            vec![TurnEvent::Notice {
+                level: "warning".to_owned(),
+                code: method.to_owned(),
+                text: text.to_owned(),
+            }]
         }
         _ => Vec::new(),
     }
@@ -903,10 +991,52 @@ pub fn build_codex_question_answers(
     json!({ "answers": Value::Object(map) })
 }
 
-async fn write_codex_reply(stdin: &Arc<Mutex<ChildStdin>>, payload: &Value) {
-    let mut s = stdin.lock().await;
-    let _ = s.write_all(format!("{payload}\n").as_bytes()).await;
-    let _ = s.flush().await;
+/// `None` once Bosun has closed the stream to let the app-server exit.
+type CodexStdin = Arc<Mutex<Option<ChildStdin>>>;
+
+async fn write_codex_frame(stdin: &CodexStdin, payload: &Value) -> std::io::Result<()> {
+    let mut guard = stdin.lock().await;
+    let s = guard.as_mut().ok_or(std::io::ErrorKind::BrokenPipe)?;
+    s.write_all(format!("{payload}\n").as_bytes()).await?;
+    s.flush().await
+}
+
+async fn write_codex_reply(stdin: &CodexStdin, payload: &Value) {
+    let _ = write_codex_frame(stdin, payload).await;
+}
+
+const MAX_CODEX_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads one line into `line`. Returns `false` at the end of the stream. A line over the limit
+/// is dropped, so one huge tool result can't use up the daemon's memory or end the session.
+pub(super) async fn read_json_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    line: &mut Vec<u8>,
+) -> std::io::Result<bool> {
+    line.clear();
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let end = chunk.iter().position(|&b| b == b'\n');
+        let part = &chunk[..end.unwrap_or(chunk.len())];
+        oversized |= line.len() + part.len() > MAX_CODEX_FRAME_BYTES;
+        if oversized {
+            line.clear();
+        } else {
+            line.extend_from_slice(part);
+        }
+        let used = end.map_or(chunk.len(), |at| at + 1);
+        reader.consume(used);
+        if end.is_some() {
+            if oversized {
+                warn!("dropped a runtime message over the size limit");
+            }
+            return Ok(true);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -915,9 +1045,11 @@ struct CodexHooks {
     extras: RuntimeSessionExtras,
     mode_override: Option<PermissionMode>,
     attachments: Vec<PathBuf>,
+    billing: Option<Arc<BillingGate>>,
+    children: Option<Arc<NativeChildren>>,
 }
 
-fn codex_approval_outcome(
+pub(super) fn codex_approval_outcome(
     item_id: String,
     request_id: String,
     decision: String,
@@ -933,14 +1065,18 @@ fn codex_approval_outcome(
     }
 }
 
-fn map_codex_decision(choice: ApprovalChoice, cancelled: bool) -> &'static str {
-    if cancelled {
-        return "decline";
-    }
-    match choice {
-        ApprovalChoice::ApproveOnce => "accept",
-        ApprovalChoice::ApproveSession => "acceptForSession",
-        ApprovalChoice::Decline | ApprovalChoice::Cancel => "decline",
+fn notify_unsupported_input(events: Option<&mpsc::UnboundedSender<TurnEvent>>, secret: bool) {
+    let (code, text) = if secret {
+        ("native_secret_unsupported", "Ask for credentials through Bosun's request_secret tool.")
+    } else {
+        ("mcp_elicitation_unsupported", "Bosun cancelled an MCP input request it cannot display.")
+    };
+    if let Some(tx) = events {
+        let _ = tx.send(TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: code.to_owned(),
+            text: text.to_owned(),
+        });
     }
 }
 
@@ -1110,7 +1246,7 @@ fn claim_external_mcp_call(
     }))
 }
 
-async fn reply_mcp_elicitation(stdin: &Arc<Mutex<ChildStdin>>, request_id: &Value, action: &str) {
+async fn reply_mcp_elicitation(stdin: &CodexStdin, request_id: &Value, action: &str) {
     write_codex_reply(
         stdin,
         &json!({
@@ -1183,12 +1319,14 @@ async fn handle_codex_server_request(
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     hooks: Arc<StdMutex<CodexHooks>>,
-    patches: Arc<Mutex<HashMap<String, Value>>>,
+    patches: Arc<approvals::Patches>,
     req_turn_gen: u64,
     turn_gen: Arc<AtomicU64>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
     matches_live_task_call: bool,
     external_mcp: Option<ExternalMcpClaim>,
+    child: bool,
+    withdrawn: oneshot::Receiver<()>,
 ) {
     let stdin = Arc::clone(&rpc.stdin);
     let (interaction_ctx, mode_override) = {
@@ -1204,501 +1342,54 @@ async fn handle_codex_server_request(
         .or_else(|| interaction_ctx.as_ref().map(|c| c.mode))
         .unwrap_or(fallback_mode);
     let events_tx = active_turn_tx.lock().await.clone();
+    let mut withdrawn = Some(withdrawn);
+    let mut approvals = || approvals::ApprovalRequests {
+        rpc: Arc::clone(&rpc),
+        req_id: req_id.clone(),
+        thread_id: thread_id.clone(),
+        cwd: cwd.clone(),
+        runtime_gen: runtime_gen.clone(),
+        mode: live_mode,
+        interaction: interaction_ctx.clone(),
+        events: events_tx.clone(),
+        req_turn_gen,
+        turn_gen: Arc::clone(&turn_gen),
+        child,
+        withdrawn: withdrawn.take().expect("one request"),
+    };
 
     match method.as_str() {
-        "item/commandExecution/requestApproval" => {
-            if live_mode == PermissionMode::FullAccess {
-                write_codex_reply(
-                    &stdin,
-                    &json!({ "id": req_id, "result": { "decision": "acceptForSession" } }),
-                )
-                .await;
-                return;
+        "item/commandExecution/requestApproval" => approvals().command(params).await,
+        "item/fileChange/requestApproval" => approvals().file_change(params, &patches).await,
+        "item/permissions/requestApproval" => approvals().permissions(params).await,
+        "item/tool/call" => {
+            // Bosun registers no client tools. Tell the model, and let the turn go on.
+            if let Some(tx) = events_tx.as_ref() {
+                let call_id = params["callId"].as_str().or_else(|| params["itemId"].as_str())
+                    .map_or_else(|| new_interaction_id("call"), str::to_owned);
+                let name = params["tool"].as_str().unwrap_or("tool").to_owned();
+                let _ = tx.send(TurnEvent::ToolCallStarted {
+                    call_id: call_id.clone(),
+                    name: name.clone(),
+                    kind: params["namespace"].as_str().unwrap_or("codex").to_owned(),
+                    input: sanitize_bosun_mcp_tool_input(&params["arguments"]),
+                });
+                let _ = tx.send(TurnEvent::ToolCallCompleted {
+                    call_id,
+                    name,
+                    output: json!("Codex requested an unregistered client tool"),
+                    is_error: true,
+                    diff: None,
+                });
             }
-            let raw_cmd = params.get("command").cloned().unwrap_or(Value::Null);
-            let req_cwd = params
-                .get("cwd")
-                .and_then(Value::as_str)
-                .map(PathBuf::from)
-                .unwrap_or_else(|| cwd.clone());
-            let cwd_str = req_cwd.to_string_lossy().into_owned();
-
-            let (mut policy_action, summary, normalized_cmd) = match &raw_cmd {
-                Value::Array(arr) => {
-                    let argv: Vec<String> = arr
-                        .iter()
-                        .filter_map(|v| v.as_str().map(str::to_owned))
-                        .collect();
-                    let summary = argv.join(" ");
-                    let pa = ApprovalPolicyAction::command("Bash", argv.clone());
-                    (pa, summary, json!(argv))
-                }
-                Value::String(s) => {
-                    let pa = ApprovalPolicyAction {
-                        kind: Some(ActionKind::Command),
-                        tool: "Bash".to_owned(),
-                        shell_segments: parse_shell_command_segments(s),
-                        ..Default::default()
-                    };
-                    (pa, s.clone(), json!({ "shell": s }))
-                }
-                _ => {
-                    let pa = ApprovalPolicyAction {
-                        kind: Some(ActionKind::Command),
-                        tool: "Bash".to_owned(),
-                        ..Default::default()
-                    };
-                    (pa, "command".to_owned(), Value::Null)
-                }
-            };
-
-            let action = json!({
-                "command": normalized_cmd,
-                "cwd": cwd_str,
-                "env": params.get("env").cloned().unwrap_or(Value::Null),
-                "additionalPermissions": params.get("additionalPermissions").cloned().unwrap_or(Value::Null),
-                "network": params.get("networkApprovalContext").cloned().unwrap_or(Value::Null),
-                "environmentId": params.get("environmentId").cloned().unwrap_or(Value::Null),
-                "policyAmendment": params.get("proposedExecpolicyAmendment").cloned().unwrap_or(Value::Null),
-                "networkPolicyAmendments": params.get("proposedNetworkPolicyAmendments").cloned().unwrap_or(Value::Null),
-            });
-
-            let Some(ctx) = interaction_ctx else {
-                let effective = mode_override.unwrap_or(fallback_mode);
-                let decision = if effective == PermissionMode::FullAccess {
-                    "accept"
-                } else {
-                    "decline"
-                };
-                write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": decision } })).await;
-                return;
-            };
-
-            let exact_key = compute_exact_action_key(
-                ctx.project_id.as_deref(),
-                Some(&cwd_str),
-                Some("codex"),
-                ApprovalType::Command,
-                &action,
-            )
-            .ok();
-            policy_action.exact_action_key = exact_key.clone();
-
-            let eval_ctx = PolicyEvalContext {
-                project: ctx.project_id.clone(),
-                thread: Some(thread_id.clone()),
-                runtime_gen: Some(runtime_gen.clone()),
-            };
-            let effective_mode = mode_override
-                .or_else(|| ctx.permissions.thread_mode(&thread_id))
-                .unwrap_or(ctx.mode);
-
-            match ctx
-                .permissions
-                .evaluate(effective_mode, &policy_action, &eval_ctx)
-            {
-                RuleEffect::Allow => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "accept" } })).await;
-                }
-                RuleEffect::Deny => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "decline" } })).await;
-                }
-                RuleEffect::Ask => {
-                    let apr_id = new_interaction_id("apr");
-                    let item_id = new_interaction_id("itm");
-                    let choices = vec![
-                        ApprovalChoice::ApproveOnce,
-                        ApprovalChoice::ApproveSession,
-                        ApprovalChoice::Decline,
-                        ApprovalChoice::Cancel,
-                    ];
-                    let mut scopes = vec![ApprovalScope::Once, ApprovalScope::Session];
-                    if ctx.project_id.is_some() {
-                        scopes.push(ApprovalScope::Project);
-                    }
-                    scopes.push(ApprovalScope::Machine);
-
-                    let native = json!({
-                        "provider": "codex",
-                        "thread": thread_id,
-                        "item": params.get("itemId").cloned().unwrap_or(Value::Null),
-                        "requestId": req_id,
-                    });
-                    // Bind the optional Bosun follow-up to the exact native approval.
-                    // The command rule key above does not include presentation metadata.
-                    let mut action = action;
-                    let supports_feedback = params["itemId"].as_str().is_some_and(|id| !id.is_empty());
-                    if supports_feedback {
-                        action["declineFeedback"] = json!(NATIVE_DECLINE_FEEDBACK);
-                    }
-                    let details = PendingApprovalDetails {
-                        item_id: item_id.clone(),
-                        run_id: None,
-                        approval_type: ApprovalType::Command,
-                        action_kind: Some(ActionKind::Command),
-                        tool: Some("Bash".to_owned()),
-                        action: action.clone(),
-                        choices: choices.clone(),
-                        scopes: scopes.clone(),
-                        native: native.clone(),
-                        runtime_gen: runtime_gen.clone(),
-                        project: ctx.project_id.clone(),
-                        workspace: Some(cwd_str.clone()),
-                        runtime: Some("codex".to_owned()),
-                        reason: params.get("reason").and_then(Value::as_str).map(str::to_owned),
-                        title: None,
-                        cwd: Some(cwd_str.clone()),
-                        path: None,
-                        command: Some(normalized_cmd.clone()),
-                        changes: None,
-                        plan_hash: None,
-                        plan_modes: Vec::new(),
-                        exact_action_key: exact_key,
-                        profile: None,
-                    };
-                    let bind = compute_bind_digest(&details.bind_input(&apr_id))
-                        .unwrap_or_else(|_| sha256_b64u(&apr_id));
-
-                    if turn_gen.load(Ordering::SeqCst) != req_turn_gen {
-                        write_codex_reply(
-                            &stdin,
-                            &json!({ "id": req_id, "result": { "decision": "decline" } }),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let rx = ctx.broker.register_approval(
-                        thread_id,
-                        apr_id.clone(),
-                        bind.clone(),
-                        details,
-                    );
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalRequested {
-                            item_id: item_id.clone(),
-                            request_id: apr_id.clone(),
-                            bind,
-                            approval_type: "command".to_owned(),
-                            tool: "Bash".to_owned(),
-                            summary: summary.chars().take(200).collect(),
-                            detail: json!({
-                                "command": normalized_cmd,
-                                "cwd": cwd_str,
-                                "action": action,
-                                "native": native,
-                                "choices": choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                                "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            }),
-                        });
-                    }
-                    let resolution = rx.await.ok();
-                    let (codex_decision, event_decision) = match resolution.as_ref() {
-                        Some(res) => (
-                            map_codex_decision(res.decision, res.cancelled),
-                            if res.cancelled {
-                                "cancel".to_owned()
-                            } else {
-                                res.decision.as_str().to_owned()
-                            },
-                        ),
-                        None => ("decline", "cancel".to_owned()),
-                    };
-                    if let Some(ref tx) = events_tx {
-                        let feedback_resolution = resolution.filter(|_| {
-                            supports_feedback && turn_gen.load(Ordering::SeqCst) == req_turn_gen
-                        });
-                        // Publish before replying: a runtime may finish immediately on decline.
-                        let _ = tx.send(codex_approval_outcome(
-                            item_id, apr_id, event_decision, feedback_resolution,
-                        ));
-                    }
-                    write_codex_reply(
-                        &stdin,
-                        &json!({ "id": req_id, "result": { "decision": codex_decision } }),
-                    )
-                    .await;
-                }
-            }
-        }
-        "item/fileChange/requestApproval" => {
-            if matches!(
-                live_mode,
-                PermissionMode::FullAccess | PermissionMode::Auto | PermissionMode::AutoEdit
-            ) {
-                write_codex_reply(
-                    &stdin,
-                    &json!({ "id": req_id, "result": { "decision": "accept" } }),
-                )
-                .await;
-                return;
-            }
-            let native_item_id = params.get("itemId").and_then(Value::as_str);
-            let changes_val = match params.get("changes").filter(|v| v.is_array()) {
-                Some(c) => c.clone(),
-                None => {
-                    if let Some(id_str) = native_item_id {
-                        patches
-                            .lock()
-                            .await
-                            .get(id_str)
-                            .cloned()
-                            .unwrap_or_else(|| json!([]))
-                    } else {
-                        json!([])
-                    }
-                }
-            };
-
-            let Some(ctx) = interaction_ctx else {
-                let effective = mode_override.unwrap_or(fallback_mode);
-                let decision = if matches!(
-                    effective,
-                    PermissionMode::Auto | PermissionMode::AutoEdit | PermissionMode::FullAccess
-                ) {
-                    "accept"
-                } else {
-                    "decline"
-                };
-                write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": decision } })).await;
-                return;
-            };
-
-            let project_root = ctx.project_root.clone().unwrap_or_else(|| cwd.clone());
-            let cwd_str = cwd.to_string_lossy().into_owned();
-            let mut canonical_paths = Vec::new();
-            let mut lexical_paths = Vec::new();
-            let mut outside_project = false;
-            let mut protected_edit = false;
-            let mut path_targets_unknown = false;
-            let mut all_add = true;
-            let mut any_delete = false;
-            let mut bound_changes = Vec::new();
-
-            if let Some(arr) = changes_val.as_array() {
-                if arr.is_empty() {
-                    path_targets_unknown = true;
-                    all_add = false;
-                }
-                for entry in arr {
-                    let raw_path = entry.get("path").and_then(Value::as_str).unwrap_or("");
-                    let diff = entry.get("diff").and_then(Value::as_str).unwrap_or("");
-                    let kind_str = entry
-                        .pointer("/kind/type")
-                        .or_else(|| entry.get("kind"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("update");
-                    if kind_str != "add" {
-                        all_add = false;
-                    }
-                    if kind_str == "delete" {
-                        any_delete = true;
-                    }
-                    let cls = classify_approval_path(&project_root, raw_path);
-                    if cls.outside_project {
-                        outside_project = true;
-                    }
-                    if cls.protected_path || cls.regular_file_or_new != Some(true) {
-                        protected_edit = true;
-                    }
-                    if !cls.resolved || cls.canonical.is_none() {
-                        path_targets_unknown = true;
-                    }
-                    if let Some(c) = cls.canonical {
-                        canonical_paths.push(c);
-                    }
-                    if let Some(l) = cls.lexical {
-                        lexical_paths.push(l);
-                    }
-                    bound_changes.push(json!({
-                        "path": raw_path,
-                        "kind": kind_str,
-                        "diffSha256": sha256_b64u(diff),
-                    }));
-                }
-            } else {
-                path_targets_unknown = true;
-                all_add = false;
-            }
-
-            let rule_tool = if any_delete {
-                "Delete"
-            } else if all_add {
-                "Write"
-            } else {
-                "Edit"
-            };
-            let action_kind = if all_add {
-                ActionKind::Create
-            } else {
-                ActionKind::Edit
-            };
-            let action = json!({
-                "changes": bound_changes,
-                "grantRoot": params.get("grantRoot").cloned().unwrap_or(Value::Null),
-            });
-            let exact_key = compute_exact_action_key(
-                ctx.project_id.as_deref(),
-                Some(&cwd_str),
-                Some("codex"),
-                ApprovalType::FileChange,
-                &action,
-            )
-            .ok();
-
-            let policy_action = ApprovalPolicyAction {
-                kind: Some(action_kind),
-                tool: rule_tool.to_owned(),
-                paths: canonical_paths,
-                lexical_paths,
-                outside_project,
-                path_targets_unknown,
-                protected_edit,
-                exact_action_key: exact_key.clone(),
-                ..Default::default()
-            };
-
-            let eval_ctx = PolicyEvalContext {
-                project: ctx.project_id.clone(),
-                thread: Some(thread_id.clone()),
-                runtime_gen: Some(runtime_gen.clone()),
-            };
-            let effective_mode = mode_override
-                .or_else(|| ctx.permissions.thread_mode(&thread_id))
-                .unwrap_or(ctx.mode);
-
-            match ctx
-                .permissions
-                .evaluate(effective_mode, &policy_action, &eval_ctx)
-            {
-                RuleEffect::Allow => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "accept" } })).await;
-                }
-                RuleEffect::Deny => {
-                    write_codex_reply(&stdin, &json!({ "id": req_id, "result": { "decision": "decline" } })).await;
-                }
-                RuleEffect::Ask => {
-                    let apr_id = new_interaction_id("apr");
-                    let item_id = new_interaction_id("itm");
-                    let eligible = !protected_edit && !outside_project;
-                    let mut choices = vec![
-                        ApprovalChoice::ApproveOnce,
-                        ApprovalChoice::Decline,
-                        ApprovalChoice::Cancel,
-                    ];
-                    let mut scopes = vec![ApprovalScope::Once];
-                    if eligible {
-                        choices.insert(1, ApprovalChoice::ApproveSession);
-                        scopes.push(ApprovalScope::Session);
-                        if ctx.project_id.is_some() {
-                            scopes.push(ApprovalScope::Project);
-                        }
-                        scopes.push(ApprovalScope::Machine);
-                    }
-                    let combined_diff = combine_codex_changes_diff(Some(&changes_val));
-                    let summary = changes_val
-                        .as_array()
-                        .and_then(|a| a.first())
-                        .and_then(|c| c.get("path"))
-                        .and_then(Value::as_str)
-                        .map(|p| format!("{rule_tool} {p}"))
-                        .unwrap_or_else(|| "fileChange".to_owned());
-
-                    let native = json!({
-                        "provider": "codex",
-                        "thread": thread_id,
-                        "item": params.get("itemId").cloned().unwrap_or(Value::Null),
-                        "requestId": req_id,
-                    });
-                    let details = PendingApprovalDetails {
-                        item_id: item_id.clone(),
-                        run_id: None,
-                        approval_type: ApprovalType::FileChange,
-                        action_kind: Some(action_kind),
-                        tool: Some(rule_tool.to_owned()),
-                        action: action.clone(),
-                        choices: choices.clone(),
-                        scopes: scopes.clone(),
-                        native: native.clone(),
-                        runtime_gen: runtime_gen.clone(),
-                        project: ctx.project_id.clone(),
-                        workspace: Some(cwd_str.clone()),
-                        runtime: Some("codex".to_owned()),
-                        reason: params.get("reason").and_then(Value::as_str).map(str::to_owned),
-                        title: None,
-                        cwd: Some(cwd_str),
-                        path: None,
-                        command: None,
-                        changes: Some(changes_val.clone()),
-                        plan_hash: None,
-                        plan_modes: Vec::new(),
-                        exact_action_key: exact_key,
-                        profile: None,
-                    };
-                    let bind = compute_bind_digest(&details.bind_input(&apr_id))
-                        .unwrap_or_else(|_| sha256_b64u(&apr_id));
-
-                    if turn_gen.load(Ordering::SeqCst) != req_turn_gen {
-                        write_codex_reply(
-                            &stdin,
-                            &json!({ "id": req_id, "result": { "decision": "decline" } }),
-                        )
-                        .await;
-                        return;
-                    }
-
-                    let rx = ctx.broker.register_approval(
-                        thread_id,
-                        apr_id.clone(),
-                        bind.clone(),
-                        details,
-                    );
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalRequested {
-                            item_id: item_id.clone(),
-                            request_id: apr_id.clone(),
-                            bind,
-                            approval_type: "file_change".to_owned(),
-                            tool: rule_tool.to_owned(),
-                            summary,
-                            detail: json!({
-                                "changes": changes_val,
-                                "diff": combined_diff,
-                                "action": action,
-                                "native": native,
-                                "choices": choices.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
-                                "scopes": scopes.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
-                            }),
-                        });
-                    }
-                    let (codex_decision, event_decision) = match rx.await {
-                        Ok(res) => (
-                            map_codex_decision(res.decision, res.cancelled),
-                            if res.cancelled {
-                                "cancel".to_owned()
-                            } else {
-                                res.decision.as_str().to_owned()
-                            },
-                        ),
-                        Err(_) => ("decline", "cancel".to_owned()),
-                    };
-                    if let Some(ref tx) = events_tx {
-                        let _ = tx.send(TurnEvent::ApprovalResolved {
-                            item_id,
-                            request_id: apr_id,
-                            decision: event_decision,
-                        });
-                    }
-                    write_codex_reply(
-                        &stdin,
-                        &json!({ "id": req_id, "result": { "decision": codex_decision } }),
-                    )
-                    .await;
-                }
-            }
+            write_codex_reply(&stdin, &json!({
+                "id": req_id,
+                "result": { "success": false, "contentItems": [] },
+            })).await;
         }
         "item/tool/requestUserInput" => {
             if is_native_secret_prompt(&params) {
+                notify_unsupported_input(events_tx.as_ref(), true);
                 write_codex_reply(
                     &stdin,
                     &json!({
@@ -1736,6 +1427,7 @@ async fn handle_codex_server_request(
                 return;
             }
 
+            let asked_in = thread_id.clone();
             let rx = ctx.broker.register_question(
                 thread_id,
                 item_id.clone(),
@@ -1753,24 +1445,34 @@ async fn handle_codex_server_request(
                 });
             }
 
-            let reply = match rx.await {
-                Ok(res) if !res.decline && !res.cancelled => {
+            let withdrawn = withdrawn.take().expect("one request");
+            let answer = tokio::select! {
+                answer = rx => answer.ok(),
+                Ok(()) = withdrawn => {
+                    ctx.broker.cancel_question(&asked_in, &q_req_id);
+                    None
+                }
+            };
+            let reply = match answer {
+                Some(res) if !res.decline && !res.cancelled => {
                     if let Some(ref tx) = events_tx {
                         let _ = tx.send(TurnEvent::QuestionResolved {
                             item_id,
                             request_id: q_req_id,
                             declined: false,
+                            resolution: Some(res.clone()),
                         });
                     }
                     let result = build_codex_question_answers(&questions, &res.answer);
                     json!({ "id": req_id, "result": result })
                 }
-                _ => {
+                answer => {
                     if let Some(ref tx) = events_tx {
                         let _ = tx.send(TurnEvent::QuestionResolved {
                             item_id,
                             request_id: q_req_id,
                             declined: true,
+                            resolution: answer,
                         });
                     }
                     json!({ "id": req_id, "result": { "answers": {} } })
@@ -1812,6 +1514,7 @@ async fn handle_codex_server_request(
                 && tool_name.is_some_and(crate::task_mcp::is_bosun_task_tool);
 
             if !is_valid_bosun_elicitation && external_mcp.is_none() {
+                notify_unsupported_input(events_tx.as_ref(), is_native_secret_prompt(&params));
                 reply_mcp_elicitation(&stdin, &req_id, "cancel").await;
                 return;
             }
@@ -1995,6 +1698,10 @@ async fn handle_codex_server_request(
                         ctx.broker.cancel_approval(&thread_id, &apr_id, "mcp_call_ended");
                         None
                     }
+                    Ok(()) = withdrawn.take().expect("one request") => {
+                        ctx.broker.cancel_approval(&thread_id, &apr_id, "resolved_elsewhere");
+                        None
+                    }
                     result = rx => result.ok(),
                 };
                 resolution.filter(|_| {
@@ -2003,7 +1710,13 @@ async fn handle_codex_server_request(
                         && turn_gen.load(Ordering::SeqCst) == req_turn_gen
                 })
             } else {
-                rx.await.ok()
+                tokio::select! {
+                    Ok(()) = withdrawn.take().expect("one request") => {
+                        ctx.broker.cancel_approval(&thread_id, &apr_id, "resolved_elsewhere");
+                        None
+                    }
+                    result = rx => result.ok(),
+                }
             };
             let (elicit_action, event_decision) = match resolution.as_ref() {
                 Some(res) if !res.cancelled && res.decision.is_approved() => {
@@ -2034,7 +1747,7 @@ async fn handle_codex_server_request(
 }
 
 struct CodexRpc {
-    stdin: Arc<Mutex<ChildStdin>>,
+    stdin: CodexStdin,
     pending: Mutex<HashMap<u64, oneshot::Sender<Result<Value, AdapterError>>>>,
     next_id: AtomicU64,
     alive: AtomicBool,
@@ -2058,30 +1771,22 @@ impl CodexRpc {
         self.pending.lock().await.insert(id, tx);
 
         let frame = json!({ "id": id, "method": method, "params": params });
-        let result = async {
-            {
-                let mut s = self.stdin.lock().await;
-                s.write_all(format!("{frame}\n").as_bytes())
-                    .await
-                    .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-                s.flush()
-                    .await
-                    .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-            }
-
-            tokio::time::timeout(timeout, rx)
+        // The deadline covers the write too: an app-server that stops reading blocks it.
+        let result = tokio::time::timeout(timeout, async {
+            write_codex_frame(&self.stdin, &frame)
                 .await
-                .map_err(|_| {
-                    AdapterError::Timeout(RuntimeId::Codex, format!("codex RPC {method} timed out"))
-                })?
-                .map_err(|_| {
-                    AdapterError::Protocol(
-                        RuntimeId::Codex,
-                        format!("codex RPC {method} channel dropped"),
-                    )
-                })?
-        }
-        .await;
+                .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
+            rx.await.map_err(|_| {
+                AdapterError::Protocol(
+                    RuntimeId::Codex,
+                    format!("codex RPC {method} channel dropped"),
+                )
+            })?
+        })
+        .await
+        .unwrap_or_else(|_| {
+            Err(AdapterError::Timeout(RuntimeId::Codex, format!("codex RPC {method} timed out")))
+        });
         if result.is_err() {
             self.pending.lock().await.remove(&id);
         }
@@ -2089,12 +1794,83 @@ impl CodexRpc {
     }
 }
 
+/// Tells the messages of the running turn from late ones of an earlier turn.
+#[derive(Default)]
+struct TurnRouting {
+    turn: Option<String>,
+    dispatch: u64,
+    ended: Option<String>,
+}
+
+impl TurnRouting {
+    /// The response to `turn/start` and `turn/started` both name the turn, in either order.
+    fn started(&mut self, turn: Option<&str>, dispatch: u64) {
+        if self.dispatch != dispatch {
+            self.ended = None;
+        }
+        if turn.is_none() || self.ended.as_deref() != turn {
+            self.turn = turn.map(str::to_owned);
+            self.dispatch = dispatch;
+        }
+    }
+
+    fn accepts(&mut self, method: &str, params: &Value, dispatch: u64) -> bool {
+        let turn = params["turnId"].as_str().or_else(|| params["turn"]["id"].as_str());
+        if method == "turn/started" {
+            self.started(turn, dispatch);
+            return true;
+        }
+        let Some(turn) = turn else { return true };
+        if self.ended.as_deref() == Some(turn)
+            || self.turn.as_deref().is_some_and(|active| active != turn || self.dispatch != dispatch)
+        {
+            return false;
+        }
+        if method == "turn/completed" {
+            self.ended = self.turn.take().or_else(|| Some(turn.to_owned()));
+        }
+        true
+    }
+}
+
+/// Items are numbered per native thread.
+fn patch_key(params: &Value, item: &str) -> String {
+    format!("{}/{item}", params["threadId"].as_str().unwrap_or(""))
+}
+
+/// Keeps the patch of each running file change for its `item/fileChange/requestApproval`.
+fn track_patch(patches: &approvals::Patches, method: &str, params: &Value) {
+    let (item, changes) = match method {
+        "item/started" if params["item"]["type"] == "fileChange" => (&params["item"]["id"], params["item"].get("changes")),
+        "item/fileChange/patchUpdated" => (&params["itemId"], params.get("changes")),
+        "item/completed" if params["item"]["type"] == "fileChange" => (&params["item"]["id"], None),
+        _ => return,
+    };
+    let Some(item) = item.as_str() else {
+        return;
+    };
+    patches.set(&patch_key(params, item), changes.cloned());
+}
+
 struct CodexProcess {
+    /// Removed once the app-server is gone.
+    #[cfg(unix)]
+    bun_path: Option<bun_path::BunPath>,
+    group: AgentGroupGuard,
     child: Child,
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     turn_gen: Arc<AtomicU64>,
+    /// Counts `turn/start` requests, so a late message of an earlier turn can't reach a new one.
+    dispatches: Arc<AtomicU64>,
+    /// The model picked for the next turn, for its usage record.
+    turn_model: Arc<StdMutex<Option<String>>>,
+    /// The thread is being created here, so it has used nothing yet.
+    new_thread: Arc<AtomicBool>,
+    /// The native error behind the last failed turn, for `send_turn` to classify.
+    turn_error: Arc<StdMutex<Option<Value>>>,
     interrupt_requested: Arc<AtomicBool>,
+    interrupted: Arc<Notify>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
     native_thread_id: Arc<StdMutex<Option<String>>>,
     reader_task: tokio::task::JoinHandle<()>,
@@ -2107,13 +1883,22 @@ impl CodexProcess {
         thread_id: String,
         fallback_mode: PermissionMode,
         hooks: Arc<StdMutex<CodexHooks>>,
+        group: &AgentGroup,
     ) -> Result<Self, AdapterError> {
         let extra_env = {
             let g = hooks.lock().unwrap_or_else(|e| e.into_inner());
             g.extras.extra_env.clone()
         };
         let env = codex_launch_env_with_extra(&extra_env);
-        let args = build_codex_app_server_args();
+        let mut args = build_codex_app_server_args();
+        let path = env.get("PATH").map_or("", String::as_str);
+        #[cfg(unix)]
+        let bun_path = bun_path::BunPath::new(cwd, path, &user_home());
+        #[cfg(unix)]
+        let with_bun = bun_path.as_ref().map(bun_path::BunPath::search_path);
+        #[cfg(unix)]
+        let path = with_bun.as_deref().unwrap_or(path);
+        args.extend(codex_shell_path_args(path));
         let mut cmd = Command::new(binary);
         cmd.args(&args)
             .current_dir(cwd)
@@ -2123,10 +1908,12 @@ impl CodexProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
+        AgentGroup::prepare(&mut cmd);
 
         let mut child = cmd
             .spawn()
             .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
+        let group = group.track(&child, &env);
         let stdin = child
             .stdin
             .take()
@@ -2137,7 +1924,7 @@ impl CodexProcess {
             .ok_or_else(|| AdapterError::Unavailable(RuntimeId::Codex, "missing stdout".into()))?;
 
         let rpc = Arc::new(CodexRpc {
-            stdin: Arc::new(Mutex::new(stdin)),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
             pending: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             alive: AtomicBool::new(true),
@@ -2146,7 +1933,16 @@ impl CodexProcess {
             Arc::new(Mutex::new(None));
         let turn_gen = Arc::new(AtomicU64::new(0));
         let interrupt_requested = Arc::new(AtomicBool::new(false));
-        let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let reader_interrupt = Arc::clone(&interrupt_requested);
+        let dispatches = Arc::new(AtomicU64::new(0));
+        let reader_dispatches = Arc::clone(&dispatches);
+        let turn_model = Arc::new(StdMutex::new(None::<String>));
+        let reader_turn_model = Arc::clone(&turn_model);
+        let new_thread = Arc::new(AtomicBool::new(false));
+        let reader_new_thread = Arc::clone(&new_thread);
+        let turn_error = Arc::new(StdMutex::new(None::<Value>));
+        let reader_turn_error = Arc::clone(&turn_error);
+        let patches = Arc::new(approvals::Patches::default());
         let runtime_gen = new_interaction_id("gen");
         let task_mcp_registration = Arc::new(StdMutex::new(None));
         let reader_task_mcp_registration = Arc::clone(&task_mcp_registration);
@@ -2161,32 +1957,59 @@ impl CodexProcess {
         let reader_cwd = cwd.to_path_buf();
 
         let reader_task = tokio::spawn(async move {
-            let mut lines = BufReader::new(stdout).lines();
+            let mut stdout = BufReader::new(stdout);
+            let mut line = Vec::new();
+            let mut routing = TurnRouting::default();
+            let mut warnings: HashSet<String> = HashSet::new();
+            let mut subagents = child_transcript::Children::default();
+            let mut usage = turn_items::UsageMeter::default();
+            // `thread/compacted` can stand in for a compaction item, or repeat it.
+            let (mut compacted, mut compaction_noted) = (false, false);
+            let mut open_requests: HashMap<String, oneshot::Sender<()>> = HashMap::new();
             let mut saw_v2_event = false;
             let mut reasoning_started_at_ms: HashMap<String, i64> = HashMap::new();
+            let mut ended_reasoning: HashSet<String> = HashSet::new();
             let mut started_tool_items: HashSet<String> = HashSet::new();
-            let mut native_turn_id = None;
+            let mut native_turn_id: Option<String> = None;
             let mut task_calls: HashMap<String, Value> = HashMap::new();
             let mut external_calls = HashMap::new();
             let mut external_turn_thread = None::<String>;
-            while let Ok(Some(line)) = lines.next_line().await {
-                if line.trim().is_empty() {
+            while let Ok(true) = read_json_line(&mut stdout, &mut line).await {
+                if line.trim_ascii().is_empty() {
                     continue;
                 }
-                let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+                let Ok(frame) = serde_json::from_slice::<Value>(&line) else {
                     debug!("ignoring non-JSON line from codex app-server");
                     continue;
                 };
 
                 if frame.get("method").is_none() {
                     if let Some(id) = frame.get("id").and_then(Value::as_u64) {
+                        // Only `thread/start` and `thread/resume` name a thread and its model.
+                        if let (Some(_), Some(model)) =
+                            (frame["result"]["thread"]["id"].as_str(), frame["result"]["model"].as_str())
+                        {
+                            usage.model = Some(model.to_owned());
+                        }
+                        if frame["result"]["thread"]["id"].is_string()
+                            && reader_new_thread.swap(false, Ordering::SeqCst)
+                        {
+                            usage.start_at_zero();
+                        }
+                        if let Some(turn) = frame["result"]["turn"]["id"].as_str() {
+                            routing.started(Some(turn), reader_dispatches.load(Ordering::SeqCst));
+                        }
                         if let Some(tx) = reader_rpc.pending.lock().await.remove(&id) {
                             if let Some(err) = frame.get("error") {
-                                let msg = err["message"]
-                                    .as_str()
-                                    .unwrap_or("Codex RPC error")
-                                    .to_owned();
-                                let _ = tx.send(Err(AdapterError::Rejected(RuntimeId::Codex, msg)));
+                                let _ = tx.send(Err(AdapterError::Rpc {
+                                    runtime: RuntimeId::Codex,
+                                    code: err["code"].as_i64(),
+                                    message: err["message"]
+                                        .as_str()
+                                        .unwrap_or("Codex RPC error")
+                                        .to_owned(),
+                                    data: err["data"].clone(),
+                                }));
                             } else {
                                 let _ = tx
                                     .send(Ok(frame.get("result").cloned().unwrap_or(Value::Null)));
@@ -2199,14 +2022,65 @@ impl CodexProcess {
                 let method = frame["method"].as_str().unwrap_or_default().to_owned();
                 let params = frame.get("params").cloned().unwrap_or(Value::Null);
 
+                let own_thread =
+                    reader_native_thread_id.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let foreign = params["threadId"].as_str().zip(own_thread.as_deref())
+                    .is_some_and(|(thread, own)| thread != own);
+                if let Some(own) = &own_thread {
+                    subagents.bind(own, reader_hooks.lock().unwrap_or_else(|e| e.into_inner()).children.clone());
+                }
+                if frame.get("id").is_none() {
+                    // Also the patches of subagents: their approvals name only the item.
+                    track_patch(&reader_patches, &method, &params);
+                    // A subagent runs in a thread of its own on the same connection. Its turns and
+                    // messages must not end or enter this thread's turn.
+                    if method == "thread/tokenUsage/updated"
+                        && own_thread.as_deref().is_none_or(|own| params["threadId"] == own)
+                    {
+                        // Also the total that a resumed thread repeats before its first turn.
+                        usage.observe(&params["tokenUsage"]);
+                    }
+                    if foreign {
+                        if let Some(event) = subagents.foreign(&method, &params) {
+                            match reader_turn.lock().await.as_ref() {
+                                Some(tx) => drop(tx.send(event)),
+                                None => subagents.write_card(event),
+                            }
+                        }
+                        continue;
+                    }
+                    if !routing.accepts(&method, &params, reader_dispatches.load(Ordering::SeqCst)) {
+                        continue;
+                    }
+                    // The app-server can repeat one warning under two methods.
+                    if matches!(method.as_str(), "configWarning" | "warning")
+                        && !warnings.insert(params["message"].as_str().or(params["summary"].as_str()).unwrap_or("").to_owned())
+                    {
+                        continue;
+                    }
+                }
+
+                if method == "serverRequest/resolved" {
+                    // Answered by Bosun already, or ended by Codex itself.
+                    if let Some(withdraw) = open_requests.remove(&params["requestId"].to_string()) {
+                        let _ = withdraw.send(());
+                    }
+                    continue;
+                }
+
                 if method == "turn/started" || method.starts_with("item/") {
                     saw_v2_event = true;
                 }
 
-                // Track fileChange patch snapshots for subsequent `item/fileChange/requestApproval`.
                 match method.as_str() {
                     "turn/started" => {
+                        usage.begin();
+                        if let Some(model) = reader_turn_model.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+                            usage.model = Some(model);
+                        }
+                        (compacted, compaction_noted) = (false, false);
                         reasoning_started_at_ms.clear();
+                        ended_reasoning.clear();
                         started_tool_items.clear();
                         native_turn_id = params
                             .pointer("/turn/id")
@@ -2283,33 +2157,9 @@ impl CodexProcess {
                                 }
                             }
                         }
-                        if params.pointer("/item/type").and_then(Value::as_str) == Some("fileChange")
-                        {
-                            if let (Some(id_str), Some(changes)) = (
-                                params.pointer("/item/id").and_then(Value::as_str),
-                                params.pointer("/item/changes"),
-                            ) {
-                                reader_patches
-                                    .lock()
-                                    .await
-                                    .insert(id_str.to_owned(), changes.clone());
-                            }
-                        }
-                    }
-                    "item/fileChange/patchUpdated" => {
-                        if let (Some(id_str), Some(changes)) = (
-                            params.get("itemId").and_then(Value::as_str),
-                            params.get("changes"),
-                        ) {
-                            reader_patches
-                                .lock()
-                                .await
-                                .insert(id_str.to_owned(), changes.clone());
-                        }
                     }
                     "item/completed" => {
                         if let Some(id_str) = params.pointer("/item/id").and_then(Value::as_str) {
-                            reader_patches.lock().await.remove(id_str);
                             task_calls.remove(id_str);
                             if external_turn_thread
                                 .as_deref()
@@ -2372,6 +2222,9 @@ impl CodexProcess {
                     } else {
                         None
                     };
+                    open_requests.retain(|_, tx: &mut oneshot::Sender<()>| !tx.is_closed());
+                    let (withdraw, withdrawn) = oneshot::channel();
+                    open_requests.insert(req_id.to_string(), withdraw);
                     tokio::spawn(handle_codex_server_request(
                         req_id,
                         method,
@@ -2389,6 +2242,8 @@ impl CodexProcess {
                         Arc::clone(&reader_task_mcp_registration),
                         matches_live_task_call,
                         external_mcp,
+                        foreign,
+                        withdrawn,
                     ));
                     continue;
                 }
@@ -2410,7 +2265,58 @@ impl CodexProcess {
                 {
                     continue;
                 }
+                // A late delta must not open the finished item again.
+                if method.starts_with("item/reasoning/")
+                    && params["itemId"].as_str().is_some_and(|id| ended_reasoning.contains(id))
+                {
+                    continue;
+                }
                 let mut events = parse_codex_notifications(&method, &params);
+                let own = own_thread.as_deref().unwrap_or_default();
+                match method.as_str() {
+                    "item/started" | "item/completed" => {
+                        let completed = method == "item/completed";
+                        if let Some(cards) = subagents.item(&params, completed) {
+                            events = cards;
+                        }
+                        if completed && params["item"]["type"] == "agentMessage" {
+                            events.extend(turn_items::follow_up_questions(own, &params, &runtime_gen));
+                        }
+                        if let Some(call_id) = codex_item_id(&params, &params["item"])
+                            .filter(|_| completed && params["item"]["status"] == "declined")
+                        {
+                            events.insert(0, TurnEvent::ToolCallDeclined { call_id });
+                        }
+                        compacted |= completed && params["item"]["type"] == "contextCompaction";
+                    }
+                    "item/fileChange/patchUpdated" => {
+                        if let Some(call_id) = params["itemId"].as_str() {
+                            events.push(TurnEvent::FileChangeUpdated {
+                                call_id: call_id.to_owned(),
+                                changes: codex_file_changes(&params),
+                            });
+                        }
+                    }
+                    "thread/compacted" => compaction_noted = true,
+                    "model/rerouted" => {
+                        if let Some(model) = params["toModel"].as_str() {
+                            usage.model = Some(model.to_owned());
+                        }
+                    }
+                    "turn/completed" => {
+                        if compaction_noted && !compacted {
+                            events.insert(0, TurnEvent::CompactionCompleted);
+                        }
+                        let turn = params["turn"]["id"].as_str().unwrap_or("turn");
+                        if let Some(record) = usage.finish(turn, own) {
+                            events.insert(0, record);
+                        }
+                        if matches!(params["turn"]["status"].as_str(), Some("interrupted" | "cancelled")) {
+                            events.splice(0..0, subagents.interrupted());
+                        }
+                    }
+                    _ => {}
+                }
 
                 // Track reasoning start timestamps and started tool calls so `item/completed`
                 // can backfill `duration_ms` and synthesize missing `ToolCallStarted` when a
@@ -2428,6 +2334,7 @@ impl CodexProcess {
                             duration_ms,
                             ..
                         } => {
+                            ended_reasoning.insert(item_id.clone());
                             if let Some(start) = reasoning_started_at_ms.remove(item_id) {
                                 if duration_ms.is_none() {
                                     if let Some(end) = params
@@ -2479,6 +2386,24 @@ impl CodexProcess {
                     external_turn_thread = None;
                     external_calls.clear();
                 }
+                if method == "error" && params["willRetry"] != true {
+                    *reader_turn_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(params["error"].clone());
+                } else if method == "error" {
+                    let failure = failure::classify(&params["error"], None, None).failure;
+                    if failure.class != FailureClass::UsageLimit {
+                        events.push(TurnEvent::Retrying {
+                            class: failure.class.as_str().to_owned(),
+                            message: failure.message,
+                        });
+                    }
+                } else if method == "turn/completed" {
+                    let error = &params["turn"]["error"];
+                    if !error.is_null() {
+                        *reader_turn_error.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some(error.clone());
+                    }
+                }
                 if !events.is_empty() {
                     if let Some(tx) = reader_turn.lock().await.as_ref() {
                         for ev in events {
@@ -2489,6 +2414,23 @@ impl CodexProcess {
             }
 
             reader_rpc.alive.store(false, Ordering::SeqCst);
+            // Nothing else will end the turn that was running.
+            reader_turn_gen.fetch_add(1, Ordering::SeqCst);
+            if let Some(tx) = reader_turn.lock().await.take() {
+                let _ = tx.send(if reader_interrupt.load(Ordering::SeqCst) {
+                    TurnEvent::Completed {
+                        text: String::new(),
+                        native_session_id: None,
+                        interrupted: true,
+                    }
+                } else {
+                    TurnEvent::Failed {
+                        class: FailureClass::TransportError.as_str().to_owned(),
+                        retryable: true,
+                        message: failure::DISCONNECTED.to_owned(),
+                    }
+                });
+            }
             let mut map = reader_rpc.pending.lock().await;
             for (_, tx) in map.drain() {
                 let _ = tx.send(Err(AdapterError::Protocol(
@@ -2499,11 +2441,19 @@ impl CodexProcess {
         });
 
         Ok(Self {
+            #[cfg(unix)]
+            bun_path,
+            group,
             child,
             rpc,
             active_turn_tx,
             turn_gen,
+            dispatches,
+            turn_model,
+            new_thread,
+            turn_error,
             interrupt_requested,
+            interrupted: Arc::new(Notify::new()),
             task_mcp_registration,
             native_thread_id,
             reader_task,
@@ -2515,14 +2465,9 @@ impl CodexProcess {
             Some(p) => json!({ "method": method, "params": p }),
             None => json!({ "method": method }),
         };
-        let mut s = self.rpc.stdin.lock().await;
-        s.write_all(format!("{frame}\n").as_bytes())
+        write_codex_frame(&self.rpc.stdin, &frame)
             .await
-            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        s.flush()
-            .await
-            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))?;
-        Ok(())
+            .map_err(|e| AdapterError::Io(RuntimeId::Codex, e))
     }
 
     async fn request_with_timeout(
@@ -2555,23 +2500,41 @@ impl CodexProcess {
 
     async fn shutdown(mut self) -> Result<(), AdapterError> {
         self.rpc.alive.store(false, Ordering::SeqCst);
+        // End of input lets the app-server write out its state. Kill it only if it stays.
+        let grace = Duration::from_secs(2);
+        if let Ok(mut stdin) = tokio::time::timeout(grace, self.rpc.stdin.lock()).await {
+            stdin.take();
+        }
+        self.group.leave(grace).await;
         let _ = self.child.start_kill();
-        let _ = tokio::time::timeout(Duration::from_secs(2), self.child.wait()).await;
-        self.reader_task.abort();
+        let _ = tokio::time::timeout(grace, self.child.wait()).await;
+        // The reader ends a turn that is still running when it sees the end of the output.
+        if tokio::time::timeout(grace, &mut self.reader_task).await.is_err() {
+            self.reader_task.abort();
+        }
         Ok(())
     }
 }
+
+/// How long a stop waits for a turn that is just starting.
+const START_WAIT: Duration = Duration::from_millis(200);
+
+/// How long Codex has to end a turn that was stopped.
+const STOP_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 
 struct CodexState {
     process: Option<CodexProcess>,
     thread_id: Option<String>,
     active_turn_id: Option<String>,
     config: Option<RuntimeSessionConfig>,
+    /// The model provider that Codex uses for this thread.
+    provider: Option<String>,
 }
 
 /// Official `codex app-server` JSON-RPC 2.0 adapter with idle release + `thread/resume`,
 /// interactive approvals/questions, live tool/diff/rate-limit/context usage, effort & fast tier.
 pub struct CodexAdapter {
+    group: AgentGroup,
     state: Mutex<CodexState>,
     hooks: Arc<StdMutex<CodexHooks>>,
 }
@@ -2579,11 +2542,13 @@ pub struct CodexAdapter {
 impl CodexAdapter {
     pub fn new() -> Self {
         Self {
+            group: AgentGroup::default(),
             state: Mutex::new(CodexState {
                 process: None,
                 thread_id: None,
                 active_turn_id: None,
                 config: None,
+                provider: None,
             }),
             hooks: Arc::new(StdMutex::new(CodexHooks::default())),
         }
@@ -2601,6 +2566,17 @@ impl CodexAdapter {
     fn snapshot_extras_and_mode(&self) -> (RuntimeSessionExtras, Option<PermissionMode>) {
         let g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         (g.extras.clone(), g.mode_override)
+    }
+
+    /// Asks Codex who pays for the next message, and refuses it if that is not the right account.
+    async fn admit_payer(&self, rpc: &CodexRpc, provider: Option<&str>, config: &Value) -> Result<(), AdapterError> {
+        let gate = self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing.clone();
+        let Some(gate) = gate else { return Ok(()) };
+        let account = rpc
+            .request_with_timeout("account/read", json!({ "refreshToken": false }), Duration::from_secs(5))
+            .await
+            .unwrap_or(Value::Null);
+        gate.admit(codex_payer(&account, provider, config))
     }
 
     fn take_attachments(&self) -> Vec<PathBuf> {
@@ -2639,6 +2615,14 @@ impl RuntimeAdapter for CodexAdapter {
         g.interaction_ctx = Some(ctx);
     }
 
+    fn set_native_children(&self, children: Arc<NativeChildren>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).children = Some(children);
+    }
+
+    fn set_billing_gate(&self, gate: Arc<BillingGate>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).billing = Some(gate);
+    }
+
     fn set_session_extras(&self, extras: RuntimeSessionExtras) {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.extras = extras;
@@ -2672,6 +2656,7 @@ impl RuntimeAdapter for CodexAdapter {
                 config.thread_id.clone(),
                 effective_mode,
                 Arc::clone(&self.hooks),
+                &self.group,
             )
             .await?;
             proc.initialize().await?;
@@ -2688,7 +2673,7 @@ impl RuntimeAdapter for CodexAdapter {
                         "http_headers": {
                             "Authorization": mcp.auth_header,
                         },
-                        "tool_timeout_sec": crate::task_mcp::TASK_TOOL_TIMEOUT_SEC,
+                        "tool_timeout_sec": crate::secrets::REQUEST_TOOL_TIMEOUT_SEC,
                     }),
                 );
                 if !mcp.guidance.trim().is_empty() {
@@ -2716,7 +2701,10 @@ impl RuntimeAdapter for CodexAdapter {
                 }
             }
 
-            let native_tid = if let Some(ref existing) = config.native_session_id {
+            let provider = |res: &Value| {
+                res["modelProvider"].as_str().or_else(|| res["thread"]["modelProvider"].as_str()).map(str::to_owned)
+            };
+            let (native_tid, provider) = if let Some(ref existing) = config.native_session_id {
                 let mut params = json!({
                     "threadId": existing,
                     "cwd": config.cwd,
@@ -2731,12 +2719,20 @@ impl RuntimeAdapter for CodexAdapter {
                 if !open_config.is_empty() {
                     params["config"] = Value::Object(open_config);
                 }
-                let res = proc.request("thread/resume", params).await?;
-                res["thread"]["id"]
+                let res = match proc.request("thread/resume", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let err = failure::refine(&proc.rpc, err, true).await;
+                        let _ = proc.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .unwrap_or(existing)
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             } else {
                 let mut params = json!({
                     "cwd": config.cwd,
@@ -2754,8 +2750,16 @@ impl RuntimeAdapter for CodexAdapter {
                 if !open_config.is_empty() {
                     params["config"] = Value::Object(open_config);
                 }
-                let res = proc.request("thread/start", params).await?;
-                res["thread"]["id"]
+                proc.new_thread.store(true, Ordering::SeqCst);
+                let res = match proc.request("thread/start", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        let err = failure::refine(&proc.rpc, err, false).await;
+                        let _ = proc.shutdown().await;
+                        return Err(err);
+                    }
+                };
+                let id = res["thread"]["id"]
                     .as_str()
                     .or_else(|| res["threadId"].as_str())
                     .ok_or_else(|| {
@@ -2764,7 +2768,8 @@ impl RuntimeAdapter for CodexAdapter {
                             "thread/start returned no thread id".into(),
                         )
                     })?
-                    .to_owned()
+                    .to_owned();
+                (id, provider(&res))
             };
 
             *proc
@@ -2820,6 +2825,7 @@ impl RuntimeAdapter for CodexAdapter {
             st.process = Some(proc);
             st.thread_id = Some(native_tid.clone());
             st.config = Some(config);
+            st.provider = provider;
             Ok(native_tid)
         })
     }
@@ -2852,37 +2858,21 @@ impl RuntimeAdapter for CodexAdapter {
                             )
                         })?;
                     cfg.native_session_id = self.state.lock().await.thread_id.clone();
+                    // The old process has gone, but its reader task and exit status remain.
+                    let old = self.state.lock().await.process.take();
+                    if let Some(old) = old {
+                        let _ = old.shutdown().await;
+                    }
                     self.start_or_resume(cfg).await?;
                 }
             }
 
             let (extras, mode_override) = self.snapshot_extras_and_mode();
             let attachments = self.take_attachments();
-            let mut image_paths = Vec::new();
-            let mut file_paths = Vec::new();
-            for path in attachments {
-                if is_image_attachment(&path) {
-                    image_paths.push(path);
-                } else {
-                    file_paths.push(path);
-                }
-            }
-            let prompt_text = match format_attachment_prompt_suffix(&file_paths) {
-                Some(suffix) if !req.prompt.is_empty() => format!("{}\n{suffix}", req.prompt),
-                Some(suffix) => suffix,
-                None => req.prompt,
-            };
-
-            let mut input_blocks = vec![json!({ "type": "text", "text": prompt_text })];
-            for img in image_paths {
-                input_blocks.push(json!({
-                    "type": "localImage",
-                    "path": img.to_string_lossy(),
-                }));
-            }
+            let input_blocks = codex_input(req.prompt, attachments);
 
             let (tap_tx, mut tap_rx) = mpsc::unbounded_channel::<TurnEvent>();
-            let (native_tid, bosun_tid, proc_interrupt_flag) = {
+            let (native_tid, bosun_tid, proc_interrupt_flag, interrupted, rpc, turn_error) = {
                 let mut st = self.state.lock().await;
                 let tid = st.thread_id.clone().ok_or_else(|| {
                     AdapterError::Protocol(RuntimeId::Codex, "missing codex threadId".into())
@@ -2907,23 +2897,34 @@ impl RuntimeAdapter for CodexAdapter {
                 })?;
                 // `turn/start.summary` overrides the effective config, even for a resumed thread.
                 // Preserve provider-specific preferences and fall back to Codex's automatic summary.
-                let summary = match proc
+                let config = proc
                     .request_with_timeout(
                         "config/read",
                         json!({ "cwd": cwd_str, "includeLayers": false }),
                         Duration::from_secs(2),
                     )
                     .await
-                {
-                    Ok(config) => codex_reasoning_summary(&config),
-                    Err(_) => {
-                        debug!("Codex reasoning summary config unavailable");
-                        "auto"
-                    }
-                };
+                    .unwrap_or_else(|_| {
+                        debug!("Codex configuration unavailable");
+                        Value::Null
+                    });
+                let summary = codex_reasoning_summary(&config);
+                self.admit_payer(&proc.rpc, st.provider.as_deref(), &config).await?;
+                #[cfg(unix)]
+                if let Some(bun) = &proc.bun_path {
+                    bun.refresh();
+                }
                 proc.interrupt_requested.store(false, Ordering::SeqCst);
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
+                proc.dispatches.fetch_add(1, Ordering::SeqCst);
+                proc.turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                *proc.turn_model.lock().unwrap_or_else(|e| e.into_inner()) = req.model.clone();
                 let interrupt_flag = Arc::clone(&proc.interrupt_requested);
+                let interrupted = Arc::clone(&proc.interrupted);
+                // Save the session before the turn runs, so it survives a daemon crash.
+                if let Some(ref outer) = events_tx {
+                    let _ = outer.send(TurnEvent::SessionStarted { native_session_id: tid.clone() });
+                }
                 *proc.active_turn_tx.lock().await = Some(tap_tx);
 
                 let mut params = json!({
@@ -2933,30 +2934,104 @@ impl RuntimeAdapter for CodexAdapter {
                     "approvalPolicy": approval_policy,
                     "sandboxPolicy": sandbox_policy,
                 });
+                if let Some(ref item) = extras.message_item {
+                    params["clientUserMessageId"] = json!(item);
+                }
                 if let Some(ref model) = req.model {
                     params["model"] = json!(model);
                 }
                 if let Some(effort) = extras.effort {
                     params["effort"] = json!(model_effort_str(effort));
                 }
-                if extras.fast == Some(true) {
-                    params["serviceTier"] = json!("priority");
-                }
-                let start_res = proc.request("turn/start", params).await?;
+                // The tier stays with the native thread, so name it even when fast mode is off.
+                let fast = extras.fast == Some(true);
+                params["serviceTier"] = json!(if fast { "priority" } else { "default" });
+                let rpc = Arc::clone(&proc.rpc);
+                let turn_error = Arc::clone(&proc.turn_error);
+                let start_res = match proc.request("turn/start", params).await {
+                    Ok(res) => res,
+                    Err(err) => {
+                        proc.active_turn_tx.lock().await.take();
+                        proc.turn_gen.fetch_add(1, Ordering::SeqCst);
+                        let refused = matches!(err, AdapterError::Rpc { .. });
+                        let err = failure::refine(&proc.rpc, err, true).await;
+                        if !refused {
+                            // Codex may have started the turn. Don't leave it running unseen.
+                            if let Some(proc) = st.process.take() {
+                                let _ = proc.shutdown().await;
+                            }
+                            return Err(AdapterError::Failed(
+                                RuntimeId::Codex,
+                                RunFailure::generic(
+                                    FailureClass::TransportError,
+                                    false,
+                                    "Codex disconnected before delivery could be confirmed",
+                                ),
+                            ));
+                        }
+                        return Err(err);
+                    }
+                };
                 st.active_turn_id = start_res["turn"]["id"]
                     .as_str()
                     .or_else(|| start_res["turnId"].as_str())
                     .map(str::to_owned);
-                (tid, bosun_tid, interrupt_flag)
+                (tid, bosun_tid, interrupt_flag, interrupted, rpc, turn_error)
             };
 
             let mut accumulated = String::new();
             let mut segment_had_deltas = false;
             let mut had_completed_segment = false;
             let mut turn_interrupted = false;
-            let mut failed_msg: Option<String> = None;
+            let mut failed: Option<RunFailure> = None;
 
-            while let Some(ev) = tap_rx.recv().await {
+            let stop_ignored = async {
+                while !proc_interrupt_flag.load(Ordering::SeqCst) {
+                    interrupted.notified().await;
+                }
+                tokio::time::sleep(STOP_LIMIT).await;
+            };
+            tokio::pin!(stop_ignored);
+            loop {
+                let ev = tokio::select! {
+                    ev = tap_rx.recv() => ev,
+                    _ = &mut stop_ignored => {
+                        warn!(thread = %bosun_tid, "Codex did not end a stopped turn, ending its process");
+                        turn_interrupted = true;
+                        let process = self.state.lock().await.process.take();
+                        if let Some(process) = process {
+                            let _ = process.shutdown().await;
+                        }
+                        // Codex never says so itself, and what it wrote so far would stay unfinished.
+                        if let Some(outer) = &events_tx {
+                            let _ = outer.send(TurnEvent::Completed {
+                                text: accumulated.clone(),
+                                native_session_id: Some(native_tid.clone()),
+                                interrupted: true,
+                            });
+                        }
+                        break;
+                    }
+                };
+                let Some(mut ev) = ev else {
+                    break;
+                };
+                if let TurnEvent::Failed { class, retryable, message } = &mut ev {
+                    turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
+                    let raw = turn_error.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    let disconnected = class == FailureClass::TransportError.as_str()
+                        && message == failure::DISCONNECTED;
+                    let failure = if disconnected {
+                        RunFailure::generic(FailureClass::TransportError, true, message.clone())
+                    } else {
+                        let raw = raw.unwrap_or(Value::Null);
+                        failure::qualify(&rpc, failure::classify(&raw, None, None), &raw).await
+                    };
+                    *class = failure.class.as_str().to_owned();
+                    *retryable = failure.retryable;
+                    *message = failure.message.clone();
+                    failed = Some(failure);
+                }
                 if let Some(ref outer) = events_tx {
                     let _ = outer.send(ev.clone());
                 }
@@ -2983,11 +3058,7 @@ impl RuntimeAdapter for CodexAdapter {
                             interrupted || proc_interrupt_flag.load(Ordering::SeqCst);
                         break;
                     }
-                    TurnEvent::Failed { message, .. } => {
-                        turn_interrupted = proc_interrupt_flag.load(Ordering::SeqCst);
-                        failed_msg = Some(message);
-                        break;
-                    }
+                    TurnEvent::Failed { .. } => break,
                     _ => {}
                 }
             }
@@ -3019,8 +3090,8 @@ impl RuntimeAdapter for CodexAdapter {
                 }
             }
 
-            if let Some(msg) = failed_msg {
-                return Err(AdapterError::Rejected(RuntimeId::Codex, msg));
+            if let Some(failure) = failed {
+                return Err(AdapterError::Failed(RuntimeId::Codex, failure));
             }
             Ok(TurnResult {
                 text: accumulated,
@@ -3030,30 +3101,53 @@ impl RuntimeAdapter for CodexAdapter {
         })
     }
 
-    fn steer_text<'a>(
+    fn can_steer(&self) -> bool {
+        true
+    }
+
+    fn steer<'a>(
         &'a self,
         item: &'a str,
-        text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        Some(Box::pin(async move {
-            let st = self.state.lock().await;
-            let (Some(proc), Some(tid), Some(turn)) = (
-                st.process.as_ref(), st.thread_id.as_ref(), st.active_turn_id.as_ref(),
-            ) else {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+        text: String,
+        attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async move {
+            // A stop must not wait for the answer, so the lock is not held during the request.
+            let (rpc, thread, turn, provider, cwd) = {
+                let st = self.state.lock().await;
+                let (Some(proc), Some(thread), Some(turn)) =
+                    (st.process.as_ref(), st.thread_id.clone(), st.active_turn_id.clone())
+                else {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "no active turn".into()));
+                };
+                if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
+                    return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
+                }
+                (Arc::clone(&proc.rpc), thread, turn, st.provider.clone(), st.config.as_ref().map(|c| c.cwd.clone()))
             };
-            if proc.interrupt_requested.load(Ordering::SeqCst) || proc.active_turn_tx.lock().await.is_none() {
-                return Err(AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into()));
-            }
-            let result = proc.request("turn/steer", json!({
-                "threadId": tid, "expectedTurnId": turn, "clientUserMessageId": item,
-                "input": [{ "type": "text", "text": text }],
-            })).await?;
+            let config = rpc
+                .request_with_timeout("config/read", json!({ "cwd": cwd, "includeLayers": false }), Duration::from_secs(2))
+                .await
+                .unwrap_or(Value::Null);
+            self.admit_payer(&rpc, provider.as_deref(), &config).await?;
+            let result = rpc.request_with_timeout("turn/steer", json!({
+                "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
+                "input": codex_input(text, attachments),
+            }), Duration::from_secs(30)).await.map_err(|e| match e {
+                // The turn ended meanwhile, or it takes no messages.
+                AdapterError::Rpc { code, ref data, .. }
+                    if code == Some(-32600) || !data["codexErrorInfo"]["activeTurnNotSteerable"].is_null()
+                        || data["codexErrorInfo"] == "activeTurnNotSteerable" =>
+                {
+                    AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into())
+                }
+                e => e,
+            })?;
             if result["turnId"].as_str() != Some(turn.as_str()) {
                 return Err(AdapterError::Protocol(RuntimeId::Codex, "steer turn mismatch".into()));
             }
             Ok(())
-        }))
+        })
     }
 
     fn interrupt<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
@@ -3061,6 +3155,7 @@ impl RuntimeAdapter for CodexAdapter {
             let st = self.state.lock().await;
             if let Some(ref proc) = st.process {
                 proc.interrupt_requested.store(true, Ordering::SeqCst);
+                proc.interrupted.notify_one();
                 proc.turn_gen.fetch_add(1, Ordering::SeqCst);
             }
             if let Some(ref cfg) = st.config {
@@ -3074,17 +3169,13 @@ impl RuntimeAdapter for CodexAdapter {
                     let _ = ctx.broker.cancel_thread(&cfg.thread_id, "interrupted");
                 }
             }
-            if let (Some(proc), Some(tid), Some(turn_id)) = (
-                st.process.as_ref(),
-                st.thread_id.as_ref(),
-                st.active_turn_id.as_ref(),
-            ) {
-                let _ = proc
-                    .request(
-                        "turn/interrupt",
-                        json!({ "threadId": tid, "turnId": turn_id }),
-                    )
-                    .await;
+            let request = st.process.as_ref().zip(st.thread_id.as_ref()).zip(st.active_turn_id.as_ref()).map(
+                |((proc, thread), turn)| (Arc::clone(&proc.rpc), json!({ "threadId": thread, "turnId": turn })),
+            );
+            // `send_turn` needs the state to end a turn that Codex does not.
+            drop(st);
+            if let Some((rpc, params)) = request {
+                let _ = rpc.request_with_timeout("turn/interrupt", params, STOP_LIMIT).await;
             }
             Ok(())
         })
@@ -3092,7 +3183,13 @@ impl RuntimeAdapter for CodexAdapter {
 
     fn shutdown<'a>(&'a self) -> AdapterFuture<'a, Result<(), AdapterError>> {
         Box::pin(async move {
-            let proc = self.state.lock().await.process.take();
+            // The lock is held while a turn starts, and a process that still opens isn't in the state.
+            let idle = tokio::time::timeout(START_WAIT, self.state.lock()).await;
+            let mut proc = idle.ok().and_then(|mut st| st.process.take());
+            if proc.is_none() {
+                self.group.stop().await;
+                proc = self.state.lock().await.process.take();
+            }
             if let Some(p) = proc {
                 p.shutdown().await?;
             }
@@ -3100,6 +3197,10 @@ impl RuntimeAdapter for CodexAdapter {
         })
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "codex/lifecycle_tests.rs"]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3405,6 +3506,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: Some(ModelEffort::Xhigh),
             fast: Some(true),
             extra_env: HashMap::from([("BOSUN_HOME".into(), home.path().display().to_string())]),
@@ -3551,7 +3653,9 @@ done
                 json!({
                     "type": "workspaceWrite",
                     "writableRoots": ["/work/repo"],
-                    "networkAccess": false
+                    "networkAccess": false,
+                    "excludeTmpdirEnvVar": true,
+                    "excludeSlashTmp": true
                 })
             )
         );
@@ -3930,6 +4034,7 @@ done
             mode: PermissionMode::ApprovalRequired,
         });
         adapter.set_session_extras(RuntimeSessionExtras {
+            message_item: None,
             effort: None,
             fast: None,
             extra_env: HashMap::new(),

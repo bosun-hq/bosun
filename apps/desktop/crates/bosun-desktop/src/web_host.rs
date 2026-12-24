@@ -20,9 +20,9 @@ use std::time::Duration;
 
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
-    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, ScheduleWakeInput,
-    SecretDelivery, ThemeMode,
+    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
+    EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
+    ScheduleWakeInput, SecretDelivery, SuccessorRequest, ThemeMode, ThreadMovePhase,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -713,6 +713,8 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         text: String,
+        #[serde(default)]
+        attachments: Vec<BridgeAttachment>,
     },
     QueueMessage {
         #[serde(rename = "threadId")]
@@ -803,6 +805,15 @@ enum DesktopBridgeAction {
         #[serde(rename = "subtaskId")]
         subtask_id: String,
     },
+    DecideIncomingTask {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
+        accept: bool,
+        #[serde(default)]
+        remember: bool,
+    },
     RetrySubtask {
         #[serde(rename = "threadId")]
         thread_id: String,
@@ -822,6 +833,55 @@ enum DesktopBridgeAction {
         #[serde(rename = "permissionMode")]
         permission_mode: Option<PermissionMode>,
         text: String,
+        effort: Option<String>,
+        role: Option<String>,
+        home: Option<String>,
+        title: Option<String>,
+        successor: Option<SuccessorRequest>,
+    },
+    MoveThread {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        title: String,
+    },
+    SetThreadMovedTo {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        to: String,
+    },
+    SetProjectContext {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        context: Value,
+    },
+    BrowseFolders {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: Option<String>,
+        child: Option<u32>,
+    },
+    AddFolder {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: String,
+    },
+    AddDiscovered {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        candidate: String,
+    },
+    CloneProject {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        folder: String,
+        remote: String,
+        name: String,
     },
     SetThreadPermissionMode {
         #[serde(rename = "threadId")]
@@ -1155,9 +1215,18 @@ async fn handle_bridge_action(
             },
             Err(reason) => return write_invalid_attachment(stream, &reason).await,
         },
-        DesktopBridgeAction::Steer { thread_id, text } => {
-            ClientAction::SteerMessage { thread_id, text }
-        }
+        DesktopBridgeAction::Steer {
+            thread_id,
+            text,
+            attachments,
+        } => match to_pending_attachments(attachments) {
+            Ok(attachments) => ClientAction::SteerMessage {
+                thread_id,
+                text,
+                attachments,
+            },
+            Err(reason) => return write_invalid_attachment(stream, &reason).await,
+        },
         DesktopBridgeAction::QueueMessage {
             thread_id,
             text,
@@ -1301,6 +1370,17 @@ async fn handle_bridge_action(
             thread_id,
             subtask_id,
         },
+        DesktopBridgeAction::DecideIncomingTask {
+            thread_id,
+            request_id,
+            accept,
+            remember,
+        } => ClientAction::DecideIncomingTask {
+            thread_id,
+            request_id,
+            accept,
+            remember,
+        },
         DesktopBridgeAction::RetrySubtask {
             thread_id,
             subtask_id,
@@ -1316,6 +1396,11 @@ async fn handle_bridge_action(
             model,
             permission_mode,
             text,
+            effort,
+            role,
+            home,
+            title,
+            successor,
         } => {
             let Some(rt) = try_parse_runtime_id(&runtime_id) else {
                 write_unsupported_runtime(stream, &runtime_id).await?;
@@ -1333,10 +1418,64 @@ async fn handle_bridge_action(
                 runtime: rt,
                 model,
                 permission_mode: effective_mode,
-                title: None,
+                title,
                 initial_prompt: Some(text),
+                effort,
+                role,
+                home,
+                successor,
             })
         }
+        DesktopBridgeAction::MoveThread {
+            thread_id,
+            to,
+            phase,
+        } => ClientAction::MoveThread {
+            thread_id,
+            to,
+            phase,
+        },
+        DesktopBridgeAction::SetThreadTitle { thread_id, title } => {
+            ClientAction::SetThreadTitle { thread_id, title }
+        }
+        DesktopBridgeAction::SetThreadMovedTo { thread_id, to } => {
+            ClientAction::SetThreadMovedTo { thread_id, to }
+        }
+        DesktopBridgeAction::SetProjectContext { thread_id, context } => {
+            ClientAction::SetProjectContext { thread_id, context }
+        }
+        DesktopBridgeAction::BrowseFolders {
+            machine_id,
+            folder,
+            child,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Browse { folder, child },
+        },
+        DesktopBridgeAction::AddFolder { machine_id, folder } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Register { folder },
+        },
+        DesktopBridgeAction::AddDiscovered {
+            machine_id,
+            candidate,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::RegisterDiscovered { candidate },
+        },
+        DesktopBridgeAction::CloneProject {
+            machine_id,
+            folder,
+            remote,
+            name,
+        } => ClientAction::Directory {
+            machine_id,
+            action: DirectoryAction::Clone {
+                folder,
+                remote,
+                name,
+            },
+        },
         DesktopBridgeAction::SetThreadPermissionMode { thread_id, mode } => {
             ClientAction::SetThreadPermissionMode { thread_id, mode }
         }
@@ -1525,6 +1664,13 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::ThreadMove(result) => json!({ "kind": "threadMove", "move": result }),
+                ActionOutcome::Folders(page) => {
+                    json!({ "kind": "folders", "projectFolders": page })
+                }
+                ActionOutcome::ProjectRegistered { project_id } => {
+                    json!({ "kind": "projectRegistered", "projectId": project_id })
+                }
                 ActionOutcome::ApprovalSigned {
                     request_id,
                     decision_id,
@@ -1540,6 +1686,10 @@ async fn handle_bridge_action(
                     "kind": "approvalBatchSigned",
                     "count": count,
                     "decisionIds": decision_ids
+                }),
+                ActionOutcome::IncomingTaskDecided { remember_skipped } => json!({
+                    "kind": "incomingTaskDecided",
+                    "rememberSkipped": remember_skipped,
                 }),
                 ActionOutcome::ArtifactOpened(info) => json!({
                     "kind": "artifactOpened",
@@ -1633,12 +1783,23 @@ async fn handle_bridge_action(
             write_json_response(stream, 200, "OK", &val).await
         }
         Err(err) => {
-            write_json_response(
-                stream,
-                400,
-                "Bad Request",
-                &json!({ "ok": false, "error": err.to_string() }),
-            )
+            let mut body = json!({ "ok": false, "error": err.to_string() });
+            match &err {
+                EngineError::CommandRejected(reason) => body["code"] = json!(reason),
+                EngineError::ThreadMoved { code, to } => {
+                    body["code"] = json!(code);
+                    body["to"] = json!(to);
+                }
+                EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
+                EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
+                EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),
+                EngineError::MachineNotFound(_) => body["code"] = json!("unknown_target"),
+                EngineError::ThreadNotFound(_) => body["code"] = json!("unknown_thread"),
+                EngineError::SubtaskNotFound(_) => body["code"] = json!("unknown_subtask"),
+                EngineError::RequestNotFound(_) => body["code"] = json!("stale_request"),
+                _ => {}
+            }
+            write_json_response(stream, 400, "Bad Request", &body)
             .await
         }
     }
@@ -2691,6 +2852,160 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    #[test]
+    fn desktop_web_host_applies_queue_edit_secret_decline_and_cleanup_actions() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_actions_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let engine = ClientEngine::new_demo();
+        let details = engine.all_thread_details();
+        let (queue_thread, queued_id) = details
+            .iter()
+            .find_map(|(tid, d)| Some((tid.clone(), d.queued_messages.first()?.id.clone())))
+            .unwrap();
+        let (secret_thread, secret_request) = details
+            .iter()
+            .find_map(|(tid, d)| {
+                d.timeline.iter().find_map(|it| match it {
+                    TimelineItemView::SecretRequest { request_id, .. } => {
+                        Some((tid.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        let (question_thread, question_request) = details
+            .iter()
+            .find_map(|(tid, d)| {
+                d.timeline.iter().find_map(|it| match it {
+                    TimelineItemView::QuestionCard { request_id, answered: false, .. } => {
+                        Some((tid.clone(), request_id.clone()))
+                    }
+                    _ => None,
+                })
+            })
+            .unwrap();
+        let machine_id = engine.state().machines[0].id.clone();
+        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |body: Value| {
+                let body = body.to_string();
+                raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await
+                .0
+            };
+            let edit = |text: &str| json!({ "kind": "editQueued", "threadId": queue_thread, "queuedId": queued_id, "text": text });
+            assert_eq!(act(edit("Edited from the desktop")).await, 200);
+            assert_eq!(act(edit("  ")).await, 400);
+            assert_eq!(act(json!({ "kind": "declineSecret", "threadId": secret_thread, "requestId": secret_request })).await, 200);
+            // An answer without content is refused, never taken as a skip.
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request })).await, 400);
+            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request, "answers": { "q0": { "selected": ["A"], "other": null } } })).await, 200);
+            assert_eq!(act(json!({ "kind": "setWorkspaceCleanup", "machineId": machine_id, "after": "6h" })).await, 200);
+        });
+
+        let details = engine.all_thread_details();
+        assert_eq!(details[&queue_thread].queued_messages[0].text, "Edited from the desktop");
+        assert!(details[&secret_thread].timeline.iter().any(|it| matches!(
+            it,
+            TimelineItemView::SecretRequest { request_id, status: SecretRequestStatus::Cancelled, .. }
+                if request_id == &secret_request
+        )));
+        assert!(details[&question_thread].timeline.iter().any(|it| matches!(
+            it,
+            TimelineItemView::QuestionCard { request_id, selected, answered: true, skipped: false, .. }
+                if request_id == &question_request && selected == &["A"]
+        )));
+        assert_eq!(engine.state().machines[0].workspace_cleanup.as_deref(), Some("6h"));
+
+        let approve: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "approve", "threadId": "t", "requestId": "r", "decision": "decline", "feedback": "why",
+        }))
+        .unwrap();
+        assert!(matches!(approve, DesktopBridgeAction::Approve { feedback: Some(f), .. } if f == "why"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_web_host_starts_a_project_and_reports_a_stale_context_as_conflict() {
+        let tmp = std::env::temp_dir().join(format!("bosun_web_host_project_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
+        let engine = ClientEngine::new_demo();
+        let machine_id = engine.state().machines[0].id.clone();
+        let bridge = RuntimeBridge::new(engine).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let token = host.token_for_test().to_owned();
+
+        bridge.block_on(async {
+            let act = async |body: Value| {
+                let body = body.to_string();
+                let (status, _, reply) = raw_http(
+                    addr,
+                    &format!(
+                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        addr.port(),
+                        body.len()
+                    ),
+                )
+                .await;
+                (status, serde_json::from_str::<Value>(&reply).unwrap())
+            };
+            let (status, created) = act(json!({
+                "kind": "createThread", "machineId": machine_id, "workspaceMode": "scratch",
+                "runtimeId": "claude", "role": "project", "title": "接口性能", "text": "",
+            }))
+            .await;
+            assert_eq!(status, 200, "{created}");
+            let chat = created["outcome"]["threadId"].as_str().unwrap().to_owned();
+            let save = |rev: u64| {
+                json!({ "kind": "setProjectContext", "threadId": chat, "context": {
+                    "rev": rev, "goal": "降到 200 毫秒", "rules": "", "decisions": [],
+                } })
+            };
+            let (status, saved) = act(save(0)).await;
+            assert_eq!(status, 200, "{saved}");
+            let thread = saved["snapshot"]["state"]["threads"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == chat.as_str())
+                .unwrap()
+                .clone();
+            assert_eq!(thread["role"], "project");
+            assert_eq!(thread["title"], "接口性能");
+            assert_eq!(thread["projectContext"]["rev"], 1);
+            assert_eq!(thread["projectContext"]["goal"], "降到 200 毫秒");
+
+            let (status, stale) = act(save(0)).await;
+            assert_eq!(status, 400);
+            assert_eq!(stale["code"], "conflict");
+
+            let (status, child) = act(json!({
+                "kind": "createThread", "machineId": machine_id, "workspaceMode": "scratch",
+                "runtimeId": "claude", "home": chat, "title": "加缓存", "text": "加一层缓存",
+            }))
+            .await;
+            assert_eq!(status, 200, "{child}");
+            assert!(child["snapshot"]["state"]["threads"].as_array().unwrap().iter().any(|t| {
+                t["id"] == child["outcome"]["threadId"] && t["homeThreadId"] == chat.as_str()
+            }));
+        });
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// Minimal account service for the OAuth bridge test: advertises GitHub only and answers every
     /// poll with 202 while recording the poll secrets it was sent.
     async fn start_oauth_stub_account_service() -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
@@ -3250,90 +3565,5 @@ mod tests {
                 let _ = client.await;
             }
         });
-    }
-
-    #[test]
-    fn desktop_web_host_applies_queue_edit_secret_decline_and_cleanup_actions() {
-        let tmp = std::env::temp_dir().join(format!("bosun_web_host_actions_{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        std::fs::write(tmp.join("index.html"), "<!doctype html>").unwrap();
-        let engine = ClientEngine::new_demo();
-        let details = engine.all_thread_details();
-        let (queue_thread, queued_id) = details
-            .iter()
-            .find_map(|(tid, d)| Some((tid.clone(), d.queued_messages.first()?.id.clone())))
-            .unwrap();
-        let (secret_thread, secret_request) = details
-            .iter()
-            .find_map(|(tid, d)| {
-                d.timeline.iter().find_map(|it| match it {
-                    TimelineItemView::SecretRequest { request_id, .. } => {
-                        Some((tid.clone(), request_id.clone()))
-                    }
-                    _ => None,
-                })
-            })
-            .unwrap();
-        let (question_thread, question_request) = details
-            .iter()
-            .find_map(|(tid, d)| {
-                d.timeline.iter().find_map(|it| match it {
-                    TimelineItemView::QuestionCard { request_id, answered: false, .. } => {
-                        Some((tid.clone(), request_id.clone()))
-                    }
-                    _ => None,
-                })
-            })
-            .unwrap();
-        let machine_id = engine.state().machines[0].id.clone();
-        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
-        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
-        let addr = host.addr();
-        let token = host.token_for_test().to_owned();
-
-        bridge.block_on(async {
-            let act = async |body: Value| {
-                let body = body.to_string();
-                raw_http(
-                    addr,
-                    &format!(
-                        "POST /api/desktop/action HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        addr.port(),
-                        body.len()
-                    ),
-                )
-                .await
-                .0
-            };
-            let edit = |text: &str| json!({ "kind": "editQueued", "threadId": queue_thread, "queuedId": queued_id, "text": text });
-            assert_eq!(act(edit("Edited from the desktop")).await, 200);
-            assert_eq!(act(edit("  ")).await, 400);
-            assert_eq!(act(json!({ "kind": "declineSecret", "threadId": secret_thread, "requestId": secret_request })).await, 200);
-            // An answer without content is refused, never taken as a skip.
-            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request })).await, 400);
-            assert_eq!(act(json!({ "kind": "answerQuestion", "threadId": question_thread, "requestId": question_request, "answers": { "q0": { "selected": ["A"], "other": null } } })).await, 200);
-            assert_eq!(act(json!({ "kind": "setWorkspaceCleanup", "machineId": machine_id, "after": "6h" })).await, 200);
-        });
-
-        let details = engine.all_thread_details();
-        assert_eq!(details[&queue_thread].queued_messages[0].text, "Edited from the desktop");
-        assert!(details[&secret_thread].timeline.iter().any(|it| matches!(
-            it,
-            TimelineItemView::SecretRequest { request_id, status: SecretRequestStatus::Cancelled, .. }
-                if request_id == &secret_request
-        )));
-        assert!(details[&question_thread].timeline.iter().any(|it| matches!(
-            it,
-            TimelineItemView::QuestionCard { request_id, selected, answered: true, skipped: false, .. }
-                if request_id == &question_request && selected == &["A"]
-        )));
-        assert_eq!(engine.state().machines[0].workspace_cleanup.as_deref(), Some("6h"));
-
-        let approve: DesktopBridgeAction = serde_json::from_value(json!({
-            "kind": "approve", "threadId": "t", "requestId": "r", "decision": "decline", "feedback": "why",
-        }))
-        .unwrap();
-        assert!(matches!(approve, DesktopBridgeAction::Approve { feedback: Some(f), .. } if f == "why"));
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

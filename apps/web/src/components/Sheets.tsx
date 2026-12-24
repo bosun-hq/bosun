@@ -443,6 +443,7 @@ export function ChoiceSheet<T extends string>({
             <button
               key={choice.id}
               type="button"
+              data-testid={testId ? `${testId}:${choice.id}` : undefined}
               style={{
                 display: "flex",
                 alignItems: "center",

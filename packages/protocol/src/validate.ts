@@ -2,6 +2,7 @@ import { foldReasoningDuration } from "./reasoning.ts";
 import { parseArtifactRecord, sanitizeUserMessageVia } from "./artifact.ts";
 import { sanitizeUserMessageNotAfter } from "./send.ts";
 import { parseWorkspaceAttachment, parseWorkspaceNotice, parseWorkspaceRecord } from "./workspace.ts";
+import { parseThreadMovedRecord } from "./thread-move.ts";
 import { parseTaskRequest } from "./task-policy.ts";
 import { parseTaskOutputRecord, parseTaskRecord, parseTaskResultNotice } from "./task-orchestration.ts";
 // Dependency-free validators for wire objects. Every entry point from the network must call these.
@@ -85,6 +86,7 @@ export function parseRecordBody(value: unknown): RecordBody {
   if (kind === "workspace") return parseWorkspaceRecord(body);
   if (kind === "workspace_attachment") return parseWorkspaceAttachment(body);
   if (kind === "artifact") return parseArtifactRecord(body) as RecordBody;
+  if (kind === "thread_moved") return parseThreadMovedRecord(body);
   if (kind === "notice" && body.data.code === "worktree_cleaned") return parseWorkspaceNotice(body);
   if (kind === "notice" && body.data.code === "task_result_delivered" && Object.hasOwn(body.data, "task")) {
     return parseTaskResultNotice(body);

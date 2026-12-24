@@ -3,6 +3,7 @@
 //! Matches `@bosun/protocol` and `@bosun/identity`.
 
 pub mod envelopes;
+pub mod history;
 pub mod identity;
 pub mod types;
 
@@ -13,6 +14,7 @@ pub use envelopes::{
     parse_meta_envelope, parse_record_envelope, relay_auth_digest, relay_auth_response,
     verify_and_open_discovery, verify_discovery_envelope,
 };
+pub use history::{OpenedRecord, open_thread_history};
 pub use identity::{
     AccountSettingEnvelope, CommittedKey, CutoffItem, CutoffKey, DeviceEntry, DeviceIdentity,
     DeviceInfo, DeviceList, DeviceOp, DeviceRole, EMPTY_META_CURSOR, EMPTY_META_CURSOR_HASH,
@@ -28,7 +30,7 @@ pub use identity::{
     open_local_project_add_proof, parse_account_setting_envelope, parse_checkpoint,
     parse_device_entry, parse_grant, parse_meta_stream_cursor, parse_thread_deleted,
     require_account_settings_write_key, sign_thread_deleted, valid_recovery_box_key,
-    verify_account_setting_envelope, verify_grant, verify_join_request, verify_key_authority,
+    verify_account_setting_envelope, verify_grant, verify_join_request, verify_journaled_thread_deletion, verify_key_authority,
     verify_local_project_add_challenge, verify_recovery_keys, verify_thread_deleted_envelope,
 };
 pub use types::{

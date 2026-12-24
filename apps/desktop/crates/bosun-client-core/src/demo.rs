@@ -9,8 +9,8 @@ use crate::state::{
     AppState, ApprovalStatus, AttentionItem, AttentionKind, AuthState, ConnectionState,
     MachineView, ModelOptionView, NoticeTone, PlanReviewStatus, ProjectView, QuestionOption,
     QueuedMessageView, QuotaBarView, RuntimeStatusView, SecretRequestStatus, SettingsView,
-    SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView,
-    TimelineItemView, UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView,
+    SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView, ThreadProjectView,
+    ThreadSummaryView, TimelineItemView, UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView,
     WaitingKind,
 };
 
@@ -32,6 +32,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             presence_unknown: false,
             is_local: true,
             active_runs: 1,
+            supports_project_chat: true,
+            supports_project_context: true,
+            supports_project_folders: false,
+            supports_project_clone: false,
+            supports_thread_move: false,
+            discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
@@ -167,6 +173,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             presence_unknown: false,
             is_local: false,
             active_runs: 0,
+            supports_project_chat: true,
+            supports_project_context: true,
+            supports_project_folders: false,
+            supports_project_clone: false,
+            supports_thread_move: false,
+            discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
@@ -235,6 +247,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             machine_id: "dev_demo_macbook_0000000001".into(),
             name: "bosun".into(),
             path: "/Users/demo/dev/bosun".into(),
+            remote: None,
             branch: Some("feat/gpui-desktop".into()),
             is_git: true,
             thread_count: 3,
@@ -244,6 +257,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             machine_id: "dev_demo_macbook_0000000001".into(),
             name: "bosun-web-pwa".into(),
             path: "/Users/demo/dev/bosun/apps/web".into(),
+            remote: None,
             branch: Some("feat/mobile-pwa".into()),
             is_git: true,
             thread_count: 1,
@@ -253,6 +267,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             machine_id: "dev_demo_linux_000000000002".into(),
             name: "relay-infra".into(),
             path: "/srv/bosun/relay-infra".into(),
+            remote: None,
             branch: Some("main".into()),
             is_git: true,
             thread_count: 1,
@@ -282,6 +297,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Awaiting approval for cargo test and benchmark report ready".into(),
         updated_at_ms: DEMO_BASE_TS,
+        project: ThreadProjectView::default(),
     };
 
     let thr1_detail = ThreadDetailView {
@@ -347,7 +363,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 bind: Some("bind_demo_apr1".into()),
                 tool: "bash".into(),
                 title: "Run workspace test suite".into(),
+                approval_type: Some("command".into()),
                 command: Some("cargo test --manifest-path apps/desktop/Cargo.toml".into()),
+                command_complete: true,
+                cwd: None,
+                hosts: vec![],
+                grants: None,
                 reason: Some("Verify crypto vectors, SQLCipher FTS, and relay handshake".into()),
                 diff: None,
                 changes: vec![],
@@ -361,7 +382,12 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 bind: Some("bind_demo_apr2".into()),
                 tool: "bash".into(),
                 title: "Run clippy lints across desktop crates".into(),
+                approval_type: Some("command".into()),
                 command: Some("cargo clippy --manifest-path apps/desktop/Cargo.toml --all-targets".into()),
+                command_complete: true,
+                cwd: None,
+                hosts: vec![],
+                grants: None,
                 reason: Some("Confirm zero compiler or clippy warnings before handoff".into()),
                 diff: None,
                 changes: vec![],
@@ -375,6 +401,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 bind: None,
                 questions: vec![],
                 skipped: false,
+                follow_up: false,
                 prompt: "How should GPUI Desktop open HTML/site artifacts when clicked?".into(),
                 multi_select: false,
                 options: vec![
@@ -496,6 +523,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Streaming virtualized timeline layout for 390px iOS Safari viewport...".into(),
         updated_at_ms: DEMO_BASE_TS - 5_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr2_detail = ThreadDetailView {
@@ -548,6 +576,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: false,
         preview: "Verified trigram and 2-char CJK short-gram queries complete in < 4ms.".into(),
         updated_at_ms: DEMO_BASE_TS - 3_600_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr3_detail = ThreadDetailView {
@@ -600,6 +629,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         archived: true,
         preview: "Archived notes on deprecating nsh-core bindings.".into(),
         updated_at_ms: DEMO_BASE_TS - 86_400_000,
+        project: ThreadProjectView::default(),
     };
 
     let thr4_detail = ThreadDetailView {
@@ -609,6 +639,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             tone: NoticeTone::Info,
             text: "Archived legacy NSH WebView teardown checklist (archived-only sentinel token: nsh_retired_marker).".into(),
             ts_ms: DEMO_BASE_TS - 86_400_000,
+            data: None,
         }],
         streaming_text: None,
         streaming_reasoning: None,
@@ -860,6 +891,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         },
         toasts: vec![],
         pending_device_joins: vec![],
+        removed_machine_ids: Vec::new(),
+        incoming_tasks: Vec::new(),
+        deleted_thread_ids: Vec::new(),
     };
 
     recompute_attention(&mut state, &thread_details);
@@ -887,6 +921,19 @@ pub(crate) fn recompute_attention(
 ) {
     let mut attention = Vec::new();
     for summary in &mut state.threads {
+        // Nobody waits for an answer in a thread whose machine is gone, or that moved to another one.
+        if state.removed_machine_ids.contains(&summary.machine_id)
+            || summary.project.is_handed_over()
+        {
+            summary.pending_attention_count = 0;
+            summary.work_status = WorkStatus::Done;
+            summary.badge = if summary.unread_count > 0 {
+                ThreadBadge::Unread
+            } else {
+                ThreadBadge::Done
+            };
+            continue;
+        }
         let Some(detail) = thread_details.get(&summary.id) else {
             continue;
         };
@@ -914,7 +961,7 @@ pub(crate) fn recompute_attention(
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Approval,
                         title: title.clone(),
-                        subtitle: command.clone().unwrap_or_else(|| "Tool approval".into()),
+                        subtitle: command.clone().unwrap_or_else(|| "工具审批".into()),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -935,8 +982,8 @@ pub(crate) fn recompute_attention(
                         thread_title: summary.title.clone(),
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Question,
-                        title: "Question awaiting answer".into(),
-                        subtitle: prompt.clone(),
+                        title: prompt.clone(),
+                        subtitle: "等待回答".into(),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -958,7 +1005,7 @@ pub(crate) fn recompute_attention(
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::PlanReview,
                         title: title.clone(),
-                        subtitle: "Review and approve implementation plan".into(),
+                        subtitle: "确认执行计划".into(),
                         created_at_ms: *ts_ms,
                     });
                 }
@@ -980,7 +1027,7 @@ pub(crate) fn recompute_attention(
                         thread_title: summary.title.clone(),
                         machine_name: summary.machine_name.clone(),
                         kind: AttentionKind::Secret,
-                        title: format!("Secret requested: {env_name}"),
+                        title: format!("需要密钥：{env_name}"),
                         subtitle: description.clone(),
                         created_at_ms: *ts_ms,
                     });
@@ -1005,7 +1052,15 @@ pub(crate) fn recompute_attention(
     }
 
     for sub in &state.subtasks {
-        if sub.status == SubtaskStatus::WaitingInput {
+        // The request itself, when this device has it, already asks for the user.
+        let asks_in_child = sub
+            .child_thread_id
+            .as_ref()
+            .is_some_and(|child| attention.iter().any(|item| &item.thread_id == child));
+        if sub.status == SubtaskStatus::WaitingInput
+            && !asks_in_child
+            && !state.removed_machine_ids.contains(&sub.machine_id)
+        {
             attention.push(AttentionItem {
                 id: format!("att_sub_{}", sub.id),
                 request_id: sub.id.clone(),

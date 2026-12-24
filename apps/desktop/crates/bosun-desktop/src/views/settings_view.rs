@@ -374,6 +374,7 @@ impl BosunApp {
             .children(runtimes.into_iter().map(|rt| {
                 let rt_id = rt.id;
                 let next_enabled = !rt.enabled;
+                let signed_in = rt.is_signed_in();
                 let mid_sw = mid.clone();
                 let help_key = format!("set-{mid}-{}", rt_id.as_str());
                 let help_open = self.expanded_login_help.contains(&help_key);
@@ -381,9 +382,9 @@ impl BosunApp {
 
                 let (dot_color, status_text) = if !rt.installed {
                     (theme.helper, "未安装")
-                } else if rt.logged_in && rt.healthy {
+                } else if rt.is_signed_in() && rt.healthy {
                     (theme.success, "已登录 · 就绪")
-                } else if !rt.logged_in {
+                } else if !rt.is_signed_in() {
                     (theme.warning, "未登录（不会出现在选择器中）")
                 } else {
                     (theme.danger, "异常")
@@ -452,7 +453,7 @@ impl BosunApp {
                                             ElementId::Name(
                                                 format!("set-rt-help-{}", rt_id.as_str()).into(),
                                             ),
-                                            if rt.logged_in { "详情" } else { "登录命令" },
+                                            if signed_in { "详情" } else { "登录命令" },
                                             theme,
                                             cx.listener(move |this, _, _, cx| {
                                                 if !this.expanded_login_help.remove(&hk) {

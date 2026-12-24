@@ -77,6 +77,8 @@ pub const MAX_ARTIFACT_REPLY_PRETTY_BYTES: usize = 256 * 1024;
 pub const LIMIT_ITEM: &str = "itm_limit";
 /// Fixed item ID of the thread header record (§3.3).
 pub const THREAD_HEADER_ITEM: &str = "itm_thread";
+/// `role` of a project's main chat, in `thread_create` and in the thread header.
+pub const PROJECT_CHAT_ROLE: &str = "project";
 /// Maximum jitter added to `resetAt` when scheduling auto-resume (§5.7).
 pub const LIMIT_JITTER_MAX_MS: i64 = 90_000;
 /// Auto-resume stops after this many postponements (§5.7).
@@ -773,6 +775,53 @@ pub struct ParsedThreadCreate {
     pub fast: Option<bool>,
     pub workspace: WorkspaceSelection,
     pub title: Option<String>,
+    /// `role: "project"`: the project's main chat.
+    pub project_chat: bool,
+    /// The thread on another machine that this one takes over.
+    pub continues: Option<Continues>,
+    /// When the person's device gives up on a creation with `continues`, in milliseconds.
+    pub expires_at: Option<i64>,
+    /// The main chat this Thread belongs to.
+    pub home: Option<String>,
+    /// The project's context, for when the main chat is on another machine.
+    pub context: Option<crate::project_context::ProjectContext>,
+}
+
+/// The longest `continues.history`, in bytes.
+pub const MAX_CONTINUES_HISTORY_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Continues {
+    pub thread: String,
+    /// A summary of the earlier conversation, written by the client.
+    pub history: String,
+    /// The `package` the other machine returned from `thread_move`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<BlobReference>,
+}
+
+fn parse_continues(value: &Value, thread: &str) -> Result<Continues, ThreadOpError> {
+    let map = as_obj(value)?;
+    ensure_allowed_keys(map, &["thread", "history", "package"])?;
+    let from = read_id(map, "thread")?;
+    if !is_thread_id(&from) || from == thread {
+        return Err(ThreadOpError::invalid("continues.thread must be another thread"));
+    }
+    let history = map
+        .get("history")
+        .and_then(Value::as_str)
+        .filter(|text| text.len() <= MAX_CONTINUES_HISTORY_BYTES)
+        .ok_or_else(|| ThreadOpError::invalid("continues.history must be a short text"))?;
+    let package = match map.get("package") {
+        None => None,
+        Some(package) => {
+            ensure_allowed_keys(as_obj(package)?, &["blob", "fileKey", "size", "storageId"])?;
+            let package: BlobReference = serde_json::from_value(package.clone())
+                .map_err(|_| ThreadOpError::invalid("continues.package must be a blob"))?;
+            Some(package)
+        }
+    };
+    Ok(Continues { thread: from, history: history.to_owned(), package })
 }
 
 impl ParsedThreadCreate {
@@ -792,15 +841,38 @@ impl ParsedThreadCreate {
             .ok_or_else(|| ThreadOpError::invalid("nonce must be base64url"))?
             .to_owned();
 
+        let project_chat = match map.get("role").filter(|v| !v.is_null()) {
+            None => false,
+            Some(role) if role == PROJECT_CHAT_ROLE => true,
+            Some(_) => return Err(ThreadOpError::invalid("role must be project")),
+        };
+
+        let home = match map.get("home").filter(|v| !v.is_null()) {
+            None => None,
+            Some(_) => Some(read_id(map, "home")?),
+        };
+        if home.as_ref().is_some_and(|home| project_chat || *home == thread || !is_thread_id(home)) {
+            return Err(ThreadOpError::invalid("home must be the main chat of this Thread"));
+        }
+        let context = match map.get("context").filter(|v| !v.is_null()) {
+            None => None,
+            // A main chat brings it along from the machine it was on.
+            Some(_) if home.is_none() && !(project_chat && map.contains_key("continues")) => {
+                return Err(ThreadOpError::invalid("context requires home"));
+            }
+            Some(value) => Some(crate::project_context::ProjectContext::parse_snapshot(value)?),
+        };
+
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
-            ensure_allowed_keys(
-                map,
-                &[
-                    "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast",
-                    "mode", "ckpt", "profile",
-                ],
-            )?;
+            let mut allowed = vec![
+                "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
+                "ckpt", "profile", "role", "continues", "expiresAt", "home", "context",
+            ];
+            if project_chat || home.is_some() {
+                allowed.push("title");
+            }
+            ensure_allowed_keys(map, &allowed)?;
         }
 
         let project = if scratch {
@@ -862,13 +934,25 @@ impl ParsedThreadCreate {
             parse_workspace_selection(map, true)?
         };
 
-        let title = if scratch {
-            None
-        } else {
-            map.get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty() && utf16_len(s) <= MAX_COMMAND_TEXT_UNITS)
-                .map(str::to_owned)
+        let title = map
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && utf16_len(s) <= MAX_COMMAND_TEXT_UNITS)
+            .map(str::to_owned);
+
+        let continues = match map.get("continues") {
+            None => None,
+            Some(value) => Some(parse_continues(value, &thread)?),
+        };
+        // Creating it after the device cancelled the move would leave two threads.
+        let expires_at = match (&continues, map.get("expiresAt")) {
+            (None, None) => None,
+            (Some(_), Some(at)) => Some(
+                at.as_i64()
+                    .filter(|at| *at >= 0)
+                    .ok_or_else(|| ThreadOpError::invalid("expiresAt must be a time"))?,
+            ),
+            _ => return Err(ThreadOpError::invalid("expiresAt belongs to continues")),
         };
 
         Ok(Self {
@@ -883,7 +967,17 @@ impl ParsedThreadCreate {
             fast,
             workspace,
             title,
+            project_chat,
+            continues,
+            expires_at,
+            home,
+            context,
         })
+    }
+
+    /// Whether the device that asked for it has given up meanwhile.
+    pub(crate) fn expired(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= chrono::Utc::now().timestamp_millis())
     }
 
     /// Profile enforcement matching `apps/bosund/src/bosund.ts:admitCreateProfile` (§5.3).
@@ -1066,7 +1160,7 @@ impl ParsedSend {
     }
 }
 
-fn parse_attachment_metas(items: &[Value]) -> Result<Vec<AttachmentMeta>, ThreadOpError> {
+pub(crate) fn parse_attachment_metas(items: &[Value]) -> Result<Vec<AttachmentMeta>, ThreadOpError> {
     let mut out = Vec::with_capacity(items.len());
     for item in items {
         let obj = item.as_object().ok_or_else(|| {
@@ -3573,6 +3667,20 @@ pub enum FailureClass {
     Unknown,
 }
 
+impl FailureClass {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            FailureClass::UsageLimit => "usage_limit",
+            FailureClass::ProviderError => "provider_error",
+            FailureClass::TransportError => "transport_error",
+            FailureClass::PermissionError => "permission_error",
+            FailureClass::ValidationError => "validation_error",
+            FailureClass::RuntimeUnavailable => "runtime_unavailable",
+            FailureClass::Unknown => "unknown",
+        }
+    }
+}
+
 /// Wire `run.data.failure` (`packages/protocol/src/types.ts:Failure`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -3586,9 +3694,25 @@ pub struct RunFailure {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reset_at: Option<Option<i64>>,
+    /// Names this failure in the `error` record, for a client that translates it.
+    #[serde(skip)]
+    pub code: Option<&'static str>,
 }
 
 impl RunFailure {
+    pub fn with_code(self, code: &'static str) -> Self {
+        Self { code: Some(code), ..self }
+    }
+
+    /// The data of the `error` record that shows this failure in the thread.
+    pub fn error_data(&self) -> Value {
+        let mut data = json!({ "class": self.class.as_str(), "retryable": self.retryable, "message": self.message });
+        if let Some(code) = self.code {
+            data["code"] = json!(code);
+        }
+        data
+    }
+
     pub fn generic(class: FailureClass, retryable: bool, message: impl Into<String>) -> Self {
         Self {
             class,
@@ -3597,6 +3721,7 @@ impl RunFailure {
             window: None,
             account: None,
             reset_at: None,
+            code: None,
         }
     }
 
@@ -3614,6 +3739,7 @@ impl RunFailure {
             window: Some(window),
             account: Some(account.into()),
             reset_at: Some(reset_at),
+            code: None,
         }
     }
 
@@ -5558,7 +5684,8 @@ pub fn materialize_attachments(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }
@@ -5691,7 +5818,8 @@ pub(crate) async fn materialize_attachments_with_scope(
 
         let mut filename =
             sanitize_attachment_filename(idx, att.name.as_deref(), att.mime.as_deref());
-        if !used_names.insert(filename.clone()) {
+        // Another message of the running turn can have a file of this name.
+        if !used_names.insert(filename.clone()) || dir.join(&filename).exists() {
             filename = format!("{}-{filename}", b64u(&random_bytes::<4>()));
             used_names.insert(filename.clone());
         }
@@ -6013,6 +6141,41 @@ mod tests {
         assert_eq!(scratch.fast, Some(true));
         assert_eq!(scratch.workspace, WorkspaceSelection::Shared);
         assert_eq!(scratch.validate_profile().unwrap(), None);
+
+        // A project's main chat may be a scratch thread, and then has a title too.
+        let create = |extra: Value| {
+            let mut body = json!({
+                "op": "thread_create", "thread": SAMPLE_THREAD, "nonce": "abc123",
+                "project": null, "runtime": "claude",
+            });
+            body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            ParsedThreadCreate::parse(&body)
+        };
+        let main_chat = create(json!({ "role": "project", "title": "Bosun" })).unwrap();
+        assert!(main_chat.project_chat);
+        assert_eq!(main_chat.title.as_deref(), Some("Bosun"));
+        assert!(create(json!({ "role": "project", "project": "prj_1" })).unwrap().project_chat);
+        assert!(!scratch.project_chat);
+        for refused in [json!({ "title": "Bosun" }), json!({ "role": "lead" }), json!({ "role": true })] {
+            assert_eq!(create(refused).unwrap_err().code(), "invalid");
+        }
+
+        // A Thread names its main chat, and takes a copy of the context when that is elsewhere.
+        let home = SAMPLE_THREAD.replacen('a', "b", 1);
+        let context = json!({ "goal": "G", "rules": "", "decisions": [] });
+        let opened = create(json!({ "home": home, "title": "加缓存", "context": context })).unwrap();
+        assert_eq!((opened.home.as_deref(), opened.title.as_deref()), (Some(home.as_str()), Some("加缓存")));
+        assert!(opened.context.is_some());
+        for (refused, code) in [
+            (json!({ "home": SAMPLE_THREAD }), "invalid"),
+            (json!({ "home": "prj_1" }), "invalid"),
+            (json!({ "home": home, "role": "project" }), "invalid"),
+            (json!({ "context": context }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G" } }), "invalid"),
+            (json!({ "home": home, "context": { "goal": "G".repeat(70_000), "rules": "", "decisions": [] } }), "too_large"),
+        ] {
+            assert_eq!(create(refused).unwrap_err().code(), code);
+        }
 
         // Scratch thread forbids workspace/base/extra keys
         assert_eq!(

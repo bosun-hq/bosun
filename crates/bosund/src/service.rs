@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use thiserror::Error;
 
-use crate::config::{read_config, user_home, BosunPaths};
+use crate::config::BosunPaths;
 use crate::crypto::random_bytes;
 
 pub const LAUNCHD_LABEL: &str = "dev.bosun.bosund";
@@ -478,10 +478,15 @@ pub fn parse_fish_user_paths(text: &str) -> Vec<String> {
 }
 
 /// Assembles a clean, deduplicated daemon PATH for launchd/systemd units.
+pub fn service_path(home: &Path) -> String {
+    tool_dirs(home).join(":")
+}
+
+/// Directories where tools usually live, searched after PATH.
 ///
 /// Matches `apps/bosund/src/runtimes.ts` (`defaultExtraDirs`) + `service.ts` (`servicePath`)
 /// plus `~/.cargo/bin` and existing Antigravity CLI directories.
-pub fn service_path(home: &Path) -> String {
+pub fn tool_dirs(home: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
     dirs.extend(fish_user_paths(home));
 
@@ -524,7 +529,16 @@ pub fn service_path(home: &Path) -> String {
             deduped.push(dir);
         }
     }
-    deduped.join(":")
+    deduped
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `name` is a valid NUL-terminated string.
+    path.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +700,34 @@ pub fn read_process_uid(pid: u32) -> Option<u32> {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse::<u32>().ok()
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is a valid zeroed `proc_bsdinfo` struct with exact byte size `size`.
+    let rc = unsafe {
+        libc::proc_pidinfo(
+            libc::c_int::try_from(pid).ok()?,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            size,
+        )
+    };
+    (rc == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn parent_pid(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat[stat.rfind(')')? + 1..].split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub(crate) fn parent_pid(_pid: u32) -> Option<u32> {
+    None
 }
 
 #[cfg(target_os = "linux")]
@@ -1208,12 +1250,13 @@ pub fn parse_launchctl_print(stdout: &str) -> (String, Option<u32>) {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("state = ") {
-            if let Some(tok) = rest.split_whitespace().next() {
+            // The job's own state comes first, before those of its endpoints.
+            if let Some(tok) = rest.split_whitespace().next().filter(|_| state.is_empty()) {
                 state = tok.to_owned();
             }
         } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
             if let Ok(parsed) = rest.trim().parse::<u32>() {
-                if parsed > 0 {
+                if parsed > 0 && pid.is_none() {
                     pid = Some(parsed);
                 }
             }
@@ -1455,7 +1498,7 @@ pub fn read_codesign_team_id(_bin: &Path) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// High-level user service installation, removal & status
+// Daemon log (unit installation, removal and status are in `service_manager`)
 // ---------------------------------------------------------------------------
 
 pub fn prepare_daemon_log(paths: &BosunPaths) -> Result<(), ServiceError> {
@@ -1472,290 +1515,6 @@ pub fn prepare_daemon_log(paths: &BosunPaths) -> Result<(), ServiceError> {
         let _ = opts.open(&paths.daemon_log);
     }
     Ok(())
-}
-
-pub fn install_user_service(
-    paths: &BosunPaths,
-    bin_path: &Path,
-    staging: bool,
-) -> Result<PathBuf, ServiceError> {
-    let home = user_home();
-    if !home.is_absolute() || !bin_path.is_absolute() || !paths.home.is_absolute() {
-        return Err(ServiceError::InvalidInput(
-            "service paths must be absolute".into(),
-        ));
-    }
-    prepare_daemon_log(paths)?;
-
-    let cfg = read_config(paths).ok().flatten();
-    let env_relay = env::var("BOSUN_ACCOUNT_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| env::var("BOSUN_RELAY_URL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| cfg.as_ref().and_then(|c| c.relay.clone()));
-    let env_live = env::var("BOSUN_LIVE_RELAY_URL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| cfg.as_ref().and_then(|c| c.live_relay.clone()));
-
-    let program_arguments = vec![bin_path.to_string_lossy().into_owned(), "daemon".to_owned()];
-
-    #[cfg(target_os = "macos")]
-    {
-        let uid = current_uid();
-        if uid == 0 {
-            return Err(ServiceError::InvalidInput(
-                "user service cannot be installed as root".into(),
-            ));
-        }
-        let label = if staging {
-            STAGING_LAUNCHD_LABEL
-        } else {
-            LAUNCHD_LABEL
-        };
-        let plist_path = launchd_plist_path(&home, staging);
-        if let Some(parent) = plist_path.parent() {
-            fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let mut spec = LaunchdPlistSpec::new(
-            label,
-            program_arguments,
-            &home,
-            &paths.home,
-            &paths.daemon_log,
-        );
-        spec.staging_local = staging;
-        if staging {
-            let relay = env_relay.unwrap_or_else(|| DEFAULT_STAGING_RELAY_URL.to_owned());
-            is_valid_staging_relay(&relay, env_live.as_deref())
-                .map_err(ServiceError::InvalidInput)?;
-            spec.relay_url = Some(relay);
-            spec.live_relay_url = env_live;
-        }
-        let content = render_managed_launchd_plist(&spec);
-        atomic_write_private(&plist_path, content.as_bytes(), 0o600)?;
-
-        launchctl_bootout(uid, label, &plist_path);
-        let _ = Command::new("/bin/launchctl")
-            .args(["enable", &format!("gui/{uid}/{label}")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        launchctl_bootstrap(uid, label, &plist_path)?;
-        Ok(plist_path)
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let unit_name = if staging {
-            STAGING_SYSTEMD_UNIT
-        } else {
-            SYSTEMD_UNIT
-        };
-        let unit_file = systemd_unit_path(&home, staging);
-        if let Some(parent) = unit_file.parent() {
-            fs::create_dir_all(parent).map_err(|source| ServiceError::Io {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-        let mut spec =
-            SystemdUnitSpec::new(program_arguments, &home, &paths.home, &paths.daemon_log);
-        spec.staging_local = staging;
-        if staging {
-            let relay = env_relay.unwrap_or_else(|| DEFAULT_STAGING_RELAY_URL.to_owned());
-            is_valid_staging_relay(&relay, env_live.as_deref())
-                .map_err(ServiceError::InvalidInput)?;
-            spec.relay_url = Some(relay);
-            spec.live_relay_url = env_live;
-        }
-        let content = render_managed_systemd_unit(&spec);
-        atomic_write_private(&unit_file, content.as_bytes(), 0o600)?;
-
-        run_systemctl(&["--user", "daemon-reload"])?;
-        run_systemctl(&["--user", "enable", "--now", "--", unit_name])?;
-        run_systemctl(&["--user", "restart", "--", unit_name])?;
-        Ok(unit_file)
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (program_arguments, env_relay, env_live, staging);
-        Err(ServiceError::UnsupportedPlatform(
-            env::consts::OS.to_owned(),
-        ))
-    }
-}
-
-pub fn uninstall_user_service(staging: bool) -> Result<(), ServiceError> {
-    let home = user_home();
-
-    #[cfg(target_os = "macos")]
-    {
-        let uid = current_uid();
-        let label = if staging {
-            STAGING_LAUNCHD_LABEL
-        } else {
-            LAUNCHD_LABEL
-        };
-        let plist_path = launchd_plist_path(&home, staging);
-        launchctl_bootout(uid, label, &plist_path);
-        if plist_path.exists() {
-            fs::remove_file(&plist_path).map_err(|source| ServiceError::Io {
-                path: plist_path,
-                source,
-            })?;
-        }
-        Ok(())
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let unit_name = if staging {
-            STAGING_SYSTEMD_UNIT
-        } else {
-            SYSTEMD_UNIT
-        };
-        let unit_file = systemd_unit_path(&home, staging);
-        let _ = run_systemctl(&["--user", "disable", "--now", "--", unit_name]);
-        if unit_file.exists() {
-            fs::remove_file(&unit_file).map_err(|source| ServiceError::Io {
-                path: unit_file,
-                source,
-            })?;
-        }
-        let _ = run_systemctl(&["--user", "daemon-reload"]);
-        Ok(())
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (home, staging);
-        Err(ServiceError::UnsupportedPlatform(
-            env::consts::OS.to_owned(),
-        ))
-    }
-}
-
-pub fn service_status(staging: bool) -> ServiceStatus {
-    let home = user_home();
-
-    #[cfg(target_os = "macos")]
-    {
-        let uid = current_uid();
-        let label = if staging {
-            STAGING_LAUNCHD_LABEL
-        } else {
-            LAUNCHD_LABEL
-        };
-        let unit_file = launchd_plist_path(&home, staging);
-        let installed = unit_file.exists();
-        match launchctl_is_loaded(uid, label) {
-            Some(job) => ServiceStatus {
-                platform: ServicePlatform::Launchd,
-                unit_file,
-                installed,
-                loaded: job.loaded,
-                running: job.running,
-                pid: job.pid,
-                disabled: job.disabled,
-                detail: job.state,
-            },
-            None => ServiceStatus {
-                platform: ServicePlatform::Launchd,
-                unit_file,
-                installed,
-                loaded: false,
-                running: false,
-                pid: None,
-                disabled: false,
-                detail: "unavailable".to_owned(),
-            },
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    {
-        let unit_name = if staging {
-            STAGING_SYSTEMD_UNIT
-        } else {
-            SYSTEMD_UNIT
-        };
-        let unit_file = systemd_unit_path(&home, staging);
-        let installed = unit_file.exists();
-        let enabled = Command::new("systemctl")
-            .args(["--user", "is-enabled", unit_name])
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        let active = Command::new("systemctl")
-            .args(["--user", "is-active", unit_name])
-            .stdin(Stdio::null())
-            .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-            .unwrap_or_default();
-        let loaded = enabled == "enabled" || enabled == "enabled-runtime";
-        let running = active == "active";
-        let disabled = enabled == "disabled" || enabled == "masked";
-        let detail = format!(
-            "{}, {}",
-            if enabled.is_empty() { "unknown" } else { &enabled },
-            if active.is_empty() { "unknown" } else { &active }
-        );
-        ServiceStatus {
-            platform: ServicePlatform::Systemd,
-            unit_file,
-            installed,
-            loaded,
-            running,
-            pid: None,
-            disabled,
-            detail,
-        }
-    }
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (home, staging);
-        ServiceStatus {
-            platform: ServicePlatform::Systemd,
-            unit_file: PathBuf::new(),
-            installed: false,
-            loaded: false,
-            running: false,
-            pid: None,
-            disabled: false,
-            detail: "unsupported".to_owned(),
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn run_systemctl(args: &[&str]) -> Result<(), ServiceError> {
-    let out = Command::new("systemctl")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|source| ServiceError::Io {
-            path: PathBuf::from("systemctl"),
-            source,
-        })?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-    Err(ServiceError::CommandFailed {
-        cmd: format!("systemctl {}", args.join(" ")),
-        code: out.status.code(),
-        detail,
-    })
 }
 
 #[cfg(test)]
@@ -1947,6 +1706,9 @@ gui/501/dev.bosun.bosund.staging = {
     path = /Users/me/Library/LaunchAgents/dev.bosun.bosund.staging.plist
     state = running
     pid = 4242
+    endpoints = {
+        state = active
+    }
 }
 "#;
         let (state, pid) = parse_launchctl_print(print_sample);

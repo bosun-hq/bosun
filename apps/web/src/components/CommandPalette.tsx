@@ -670,7 +670,7 @@ export function CommandPalette({
         let senderLabel = "系统";
         let haystack = "";
         if (item.kind === "user") {
-          senderLabel = "你";
+          senderLabel = item.subtaskResult ? "子任务" : "你";
           haystack = item.md;
         } else if (item.kind === "assistant") {
           senderLabel = "Agent";
@@ -1328,7 +1328,7 @@ export function CommandPalette({
         .slice(-2)
         .map(it => ({
           id: it.id,
-          sender: it.kind === "user" ? "你" : "Agent",
+          sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
           text: makeSafeExcerpt(it.md, undefined, 136),
         }));
 
@@ -1536,7 +1536,7 @@ export function CommandPalette({
           .slice(-2)
           .map(it => ({
             id: it.id,
-            sender: it.kind === "user" ? "你" : "Agent",
+            sender: it.kind !== "user" ? "Agent" : it.subtaskResult ? "子任务" : "你",
             text: makeSafeExcerpt(it.md, undefined, 120),
           }));
         const branch = sessionMeta?.branch || summary?.location.branch;

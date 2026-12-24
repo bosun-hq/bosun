@@ -186,6 +186,12 @@ describe("Runtime Visibility IRON RULE", () => {
 
     const visible = visibleMachineRuntimes(machine);
     expect(visible.map(r => r.id)).toEqual(["claude"]);
+    const codexWith = (over: object) =>
+      visibleMachineRuntimes({ runtimes: [{ id: "codex", version: "1", login: "unknown", healthy: true, accountCount: 0, limits: [], ...over }] })
+        .map(r => r.id);
+    expect(codexWith({ apiKeyAuth: true })).toEqual(["codex"]);
+    expect(codexWith({ loginProbeFailed: true })).toEqual([]);
+    expect(codexWith({ apiKeyAuth: true, login: "logged_out" })).toEqual([]);
 
     const catalogs = runtimeCatalogs(machine);
     expect(catalogs).toHaveLength(1);
@@ -1177,12 +1183,20 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       await bridge.approve("thr_1", "apr_2", "decline");
       await bridge.declineSecret("thr_1", "sec_1");
       await bridge.setWorkspaceCleanup("dev_m1", "1h");
+      await bridge.addFolder("dev_m1", "f".repeat(24));
+      await bridge.addDiscovered("dev_m1", "cand_x");
+      await bridge.cloneProject("dev_m1", { folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" });
+      await expect(bridge.browseFolders("dev_m1", { folder: "f".repeat(24), child: 2 })).rejects.toMatchObject({ code: "invalid" });
       expect(dispatched).toEqual([
         { kind: "editQueued", threadId: "thr_1", queuedId: "itm_q", text: "Edited" },
         { kind: "approve", threadId: "thr_1", requestId: "apr_1", decision: "decline", feedback: "Use trash instead" },
         { kind: "approve", threadId: "thr_1", requestId: "apr_2", decision: "decline" },
         { kind: "declineSecret", threadId: "thr_1", requestId: "sec_1" },
         { kind: "setWorkspaceCleanup", machineId: "dev_m1", after: "1h" },
+        { kind: "addFolder", machineId: "dev_m1", folder: "f".repeat(24) },
+        { kind: "addDiscovered", machineId: "dev_m1", candidate: "cand_x" },
+        { kind: "cloneProject", machineId: "dev_m1", folder: "f".repeat(24), remote: "https://github.com/a/b.git", name: "b" },
+        { kind: "browseFolders", machineId: "dev_m1", folder: "f".repeat(24), child: 2 },
       ]);
       dispatched.length = 0;
       const answer = { db: { selected: ["SQLite"], other: null }, notes: { selected: [], other: "Keep it small" } };
@@ -1986,5 +2000,83 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
       "refreshRuntimes",
     ]);
     bridge.close();
+  });
+
+  test("DesktopBridgeDataSource hands files over with every kind of message and keeps the daemon's reason", async () => {
+    const actions: Record<string, unknown>[] = [];
+    let refuse: { error: string; code?: string } | null = null;
+    const bridge = new DesktopBridgeDataSource(
+      { baseUrl: "http://127.0.0.1:41999", token: "tok", client: "bosun-desktop" },
+      undefined,
+      {
+        fetchImpl: async (_url, init) => {
+          actions.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+          return refuse
+            ? new Response(JSON.stringify({ ok: false, ...refuse }), { status: 400 })
+            : new Response(JSON.stringify({ ok: true, outcome: { threadId: "thr_new" } }), { status: 200 });
+        },
+      },
+    );
+    const file = { id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, blob: new Blob(["hi"]) } as never;
+    const wire = [{ id: "att_1", name: "a.txt", mime: "text/plain", bytes: 2, data: "aGk" }];
+    expect(bridge.sendsFiles).toBe(true);
+    await bridge.sendMessage("thr_1", "one", [file]);
+    await bridge.steer("thr_1", "two", [file]);
+    await bridge.queueMessage("thr_1", "three", [file]);
+    expect(actions.map(a => [a.kind, a.attachments])).toEqual([["sendMessage", wire], ["steer", wire], ["queueMessage", wire]]);
+
+    actions.length = 0;
+    const base = { machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit" } as const;
+    expect(await bridge.createThread({ ...base, text: "看附件", attachments: [file] })).toBe("thr_new");
+    expect(actions).toMatchObject([
+      { kind: "createThread", title: "看附件", text: "" },
+      { kind: "sendMessage", threadId: "thr_new", text: "看附件", attachments: wire },
+    ]);
+
+    refuse = { error: "command rejected: stale_run", code: "stale_run" };
+    await expect(bridge.steer("thr_1", "late")).rejects.toMatchObject({ code: "stale_run", message: expect.stringContaining("没有正在运行") });
+    refuse = { error: "command rejected: conflict", code: "conflict" };
+    await expect(bridge.setProjectContext("thr_1", { rev: 0, goal: "", rules: "", decisions: [] })).rejects.toMatchObject({ code: "conflict" });
+    refuse = { error: "Attachment upload failed (quota): full" };
+    await expect(bridge.sendMessage("thr_1", "x", [file])).rejects.toThrow("附件存储已满");
+    bridge.close();
+  });
+
+  test("WebLiveSession.createThread sends the files with the first message and declares a project's main chat", async () => {
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:8787/ws",
+      accountId: createAccount().keys.account,
+      keyStore: new MemoryDeviceKeyStore(),
+      localStore: new MemoryLocalStore(),
+    });
+    const created: Record<string, unknown>[] = [];
+    const sent: unknown[][] = [];
+    Object.assign(session, {
+      signDispatchAndAwaitAck: async (_machine: string, body: Record<string, unknown>) => void created.push(body),
+      followThread: async () => {},
+      sendMessage: async (...args: unknown[]) => void sent.push(args),
+    });
+    const file = { id: "att_1", name: "notes.txt", mimeType: "text/plain", size: 2 } as never;
+    const base = { machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit" } as const;
+    const plain = await session.createThread({ ...base, text: "", attachments: [file] });
+    expect(sent).toEqual([[plain, "", [file]]]);
+    expect(created[0]).not.toHaveProperty("role");
+
+    const chat = await session.createThread({ ...base, role: "project", title: "接口性能", text: "" });
+    expect(created[1]).toMatchObject({ role: "project", title: "接口性能", project: null });
+    expect(session.threads().find(t => t.id === chat)).toMatchObject({ role: "project", title: "接口性能" });
+    expect(sent).toHaveLength(1);
+
+    // The machine that holds the main chat reads the project's context itself. Any other one gets a copy.
+    const context = { rev: 3, goal: "降到 200 毫秒", rules: "", decisions: [{ id: "dec_1", text: "用 Redis", ts: 1 }] };
+    session.threads().find(t => t.id === chat)!.projectContext = context;
+    await session.createThread({ ...base, home: chat, title: "加缓存", text: "" });
+    expect(created[2]).toMatchObject({ home: chat, title: "加缓存" });
+    expect(created[2]).not.toHaveProperty("context");
+    const { rev: _, ...copy } = context;
+    const remote = await session.createThread({ ...base, machineId: "dev_b", home: chat, title: "压测", text: "" });
+    expect(created[3]).toMatchObject({ home: chat, context: copy });
+    expect(session.threads().find(t => t.id === remote)?.homeThreadId).toBe(chat);
+    session.close();
   });
 });

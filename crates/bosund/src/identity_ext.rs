@@ -918,6 +918,10 @@ impl DeviceList {
         self.devices.get(device)
     }
 
+    pub(crate) fn has_removed_client(&self) -> bool {
+        self.devices.values().any(|d| d.role == DeviceRole::Client && d.revoked_seq.is_some())
+    }
+
     pub fn is_active(&self, device: &str) -> bool {
         self.devices
             .get(device)

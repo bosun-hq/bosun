@@ -1978,6 +1978,15 @@ impl InteractionBroker {
         let _ = entry.tx.send(resolution);
     }
 
+    /// Closes a question that its runtime no longer waits for. The waiting side must be gone already.
+    pub(crate) fn cancel_question(&self, thread: &str, request_id: &str) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.questions.get(request_id).is_some_and(|entry| entry.thread == thread) {
+            guard.questions.remove(request_id);
+            guard.mark_question_resolved(request_id.to_owned());
+        }
+    }
+
     /// Cancels all pending approvals and questions for `thread`, unblocking every waiter.
     pub fn cancel_thread(&self, thread: &str, reason: &str) -> CancelledThreadInteractions {
         let mut cancelled = CancelledThreadInteractions::default();
@@ -2107,13 +2116,13 @@ fn approval_base_data(
         data.insert("tool".into(), Value::String(tool.clone()));
     }
     if let Some(path) = &details.path {
-        data.insert("path".into(), Value::String(path.clone()));
+        data.insert("path".into(), Value::String(crate::runtimes::approval_display::visible(path)));
     }
     if let Some(cmd) = &details.command {
-        data.insert("command".into(), cmd.clone());
+        data.insert("command".into(), crate::runtimes::approval_display::command(cmd));
     }
     if let Some(cwd) = &details.cwd {
-        data.insert("cwd".into(), Value::String(cwd.clone()));
+        data.insert("cwd".into(), Value::String(crate::runtimes::approval_display::visible(cwd)));
     }
     if let Some(changes) = &details.changes {
         data.insert("changes".into(), changes.clone());
@@ -3851,6 +3860,19 @@ impl PermissionPolicyStore {
         evaluate_approval_policy(effective_mode, action, &rules, remembered)
     }
 
+    /// Whether a rule of the person's asks for this action, whatever the mode allows.
+    pub(crate) fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context)
+            .iter()
+            .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
+    }
+
+    /// Whether any rule here asks or denies. A runtime that doesn't ask for every action can't
+    /// enforce one.
+    pub(crate) fn has_restrictive_rule(&self, context: &PolicyEvalContext) -> bool {
+        self.applicable_rules(context).iter().any(|rule| rule.effect != RuleEffect::Allow)
+    }
+
     /// Creates a new patterned rule or updates an existing revision (`permission_rule_edit`).
     pub fn upsert_rule(
         &self,
@@ -4385,6 +4407,8 @@ pub struct ManagedMcpServer {
     pub status: McpServerStatus,
     pub tools: Vec<ManagedMcpTool>,
     pub enforces_rules: bool,
+    /// The risk of its tools is known, so nobody can classify them.
+    pub fixed_risk: bool,
     pub oauth: Option<McpOAuthRegistration>,
 }
 
@@ -4559,6 +4583,7 @@ pub fn discover_claude_mcp_file(path: &Path, scope: McpServerScope) -> Vec<Manag
             },
             tools,
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
     }
@@ -4702,6 +4727,7 @@ pub fn discover_codex_mcp_config(path: &Path) -> Vec<ManagedMcpServer> {
             },
             tools: Vec::new(),
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
     }
@@ -4970,6 +4996,7 @@ impl McpManager {
                         McpToolSettingValue::AlwaysAllow
                     }
                     RuleEffect::Deny => McpToolSettingValue::Deny,
+                    _ if server.fixed_risk => McpToolSettingValue::AlwaysAllow,
                     _ => McpToolSettingValue::Ask,
                 };
                 tools.push(McpToolSummary {
@@ -5098,6 +5125,9 @@ impl McpManager {
             return Err("not_found");
         };
         let metadata_risk = tool.metadata_risk;
+        if server.fixed_risk {
+            return if risk == metadata_risk || risk == McpRisk::Unclassified { Ok(()) } else { Err("risk_changed") };
+        }
         let effective = if risk == McpRisk::Unclassified {
             if let Some(map) = guard.classifications.get_mut(server_id) {
                 map.remove(tool_id);
@@ -6194,6 +6224,7 @@ enabled = false
                 metadata_risk: McpRisk::Read,
             }],
             enforces_rules: true,
+            fixed_risk: false,
             oauth: Some(McpOAuthRegistration {
                 issuer: "https://auth.example.com".into(),
                 authorize_url: "https://auth.example.com/oauth/authorize".into(),
@@ -6542,6 +6573,7 @@ enabled = false
                 },
             ],
             enforces_rules: true,
+            fixed_risk: false,
             oauth: None,
         });
         let ro_id = mcp

@@ -443,7 +443,7 @@ const json = <T>(v: T): T => JSON.parse(JSON.stringify(v));
 
 export interface FixtureIdentities { account: AccountKeys; client: DeviceIdentity; machine: DeviceIdentity; peer: DeviceIdentity }
 
-export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, port: relayPort, deletionFixture, observeFrame, secondClient, loopback = true, identities, hostname, onListen }: {
+export async function fixture({ signedRelay = false, activatedAccountKey = false, blobs, metaPrune, metaLimits, pageSize, push, port: relayPort, deletionFixture, observeFrame, secondClient, loopback = true, identities, hostname, onListen }: {
   secondClient?: boolean;
   /** Match the clients' IPv4 loopback address so a wildcard listener cannot share their port. */
   loopback?: boolean;
@@ -452,7 +452,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
   identities?: FixtureIdentities;
   /** The relay's listen address; `onListen` makes it reachable on this machine's loopback, where the daemons connect. */
   hostname?: string; onListen?: (port: number) => Promise<() => Promise<void>>;
-  signedRelay?: boolean; activatedAccountKey?: boolean; pageSize?: number; port?: number; blobs?: Parameters<typeof startRelay>[0]["blobs"];
+  signedRelay?: boolean; activatedAccountKey?: boolean; pageSize?: number; push?: NonNullable<RelayOptions["push"]>; port?: number; blobs?: Parameters<typeof startRelay>[0]["blobs"];
   metaPrune?: boolean;
   metaLimits?: Parameters<typeof startRelay>[0]["metaLimits"];
 } = {}): Promise<Fixture> {
@@ -463,7 +463,7 @@ export async function fixture({ signedRelay = false, activatedAccountKey = false
   const relayOptions = { dbPath: relayDb, ...(relayPort !== undefined && { port: relayPort }), ...(pageSize !== undefined && { pageSize }),
     ...(deletionFixture || loopback ? { hostname: "127.0.0.1" } : {}),
     ...(deletionFixture ? {} : signedRelay ? { accountAuth: auth.options } : { devToken: TOKEN }),
-    ...(blobs && { blobs }), ...(observeFrame && { observeFrame }), ...(hostname !== undefined && { hostname }),
+    ...(blobs && { blobs }), ...(push && { push }), ...(observeFrame && { observeFrame }), ...(hostname !== undefined && { hostname }),
     ...(metaPrune !== undefined && { metaPrune }), ...(metaLimits && { metaLimits }) };
   const openRelay = (options: RelayOptions) => {
     if (!deletionFixture) return startRelay(options);

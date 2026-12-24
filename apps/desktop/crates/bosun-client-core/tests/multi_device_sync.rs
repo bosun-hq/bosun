@@ -4,14 +4,17 @@ use std::time::Duration;
 
 use bosun_client_core::bosun_crypto::{b64u, genesis_hash, random_bytes, thread_id_of};
 use bosun_client_core::bosun_protocol::{
-    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, FrameBody, FrameCounter,
-    Hlc, MetaUpdate, RecordBody, WorkspaceMode, build_add_entry, build_frame, build_meta,
-    build_record, build_thread_grant, commit_thread_key, create_device,
-    create_local_identity_bundle, join_request,
+    CommandEnvelope, CommittedKey, CutoffItem, CutoffKey, DeviceIdentity, DeviceList, DeviceRole,
+    FrameBody, FrameCounter, Hlc, MetaUpdate, RecordBody, ThreadDeletionHead, WorkspaceMode,
+    build_add_entry, build_frame, build_meta, build_record, build_revoke_entry, build_thread_grant,
+    commit_thread_key, create_device, create_local_identity_bundle, join_request,
+    sign_thread_deleted,
 };
 use bosun_client_core::{
-    ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore,
-    TimelineItemView, build_signed_command,
+    ActionOutcome, ClientAction, ClientEngine, ConnectionState, DirectoryAction, EngineError,
+    LiveEngineConfig, MemoryCredentialStore, ThreadMovePhase, ThreadMoveState, TimelineItemView,
+    build_signed_command,
+    open_signed_command,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -55,6 +58,9 @@ struct RelayState {
     drop_commands: usize,
     /// The relay refuses every command with this code.
     refuse_commands: Option<&'static str>,
+    deletions: Vec<Value>,
+    /// Replaces fields of the machine's answer.
+    reply: Value,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -308,6 +314,62 @@ impl Harness {
         engine
     }
 
+    /// The machine deletes the thread for good and the relay drops its log.
+    fn delete_thread(&self) -> Value {
+        let nonce = self.keys[0].authority.as_ref().unwrap().tnonce.clone();
+        let head = ThreadDeletionHead {
+            epoch: self.epoch,
+            seq: self.seq,
+            hash: b64u(&self.prev),
+        };
+        let marker =
+            sign_thread_deleted(&self.list, &self.machine, &self.thread, &nonce, head).unwrap();
+        let mut relay = self.relay.lock().unwrap();
+        relay.deletions.push(marker.clone());
+        relay.records.clear();
+        relay.grants.truncate(1);
+        marker
+    }
+
+    /// The laptop removes the machine and signs how far this thread's history is genuine.
+    fn remove_machine(&mut self, with_cutoff: bool) -> Value {
+        let cutoff = CutoffItem {
+            thread: self.thread.clone(),
+            epoch: self.epoch,
+            seq: self.seq,
+            hash: b64u(&self.prev),
+            keys: self.keys[..=self.epoch as usize]
+                .iter()
+                .map(|key| CutoffKey {
+                    key: key.key.clone(),
+                    commit: key.commit.clone(),
+                    from_epoch: key.from_epoch,
+                })
+                .collect(),
+        };
+        let entry = build_revoke_entry(
+            &self.list,
+            &self.laptop.device,
+            &self.laptop.sign_seed,
+            &self.machine.device,
+            1_765_300_000_020,
+            if with_cutoff { vec![cutoff] } else { vec![] },
+        )
+        .unwrap();
+        self.list.append(&entry).unwrap();
+        self.relay.lock().unwrap().devs.push(entry.clone());
+        entry
+    }
+
+    async fn dial(&self, engine: &ClientEngine) {
+        engine
+            .dispatch(ClientAction::ConnectLiveRelay {
+                relay_url: self.url.clone(),
+            })
+            .await
+            .unwrap();
+    }
+
     fn title(&self, engine: &ClientEngine) -> String {
         let state = engine.state();
         let thread = state.threads.iter().find(|t| t.id == self.thread);
@@ -355,7 +417,7 @@ async fn serve(
             let challenge = json!({ "v": 0, "t": "challenge", "nonce": b64u(&random_bytes::<32>()), "relay": "relay.local.test", "at": now_ms() });
             let _ = ws.send(Message::Text(challenge.to_string().into())).await;
             let _ = ws.next().await; // auth
-            let welcome = json!({ "v": 0, "t": "welcome", "device": desktop.device, "online": [machine.device] });
+            let welcome = json!({ "v": 0, "t": "welcome", "device": desktop.device, "online": [machine.device], "threadDelete": true });
             let _ = ws.send(Message::Text(welcome.to_string().into())).await;
             loop {
                 let text = tokio::select! {
@@ -394,6 +456,11 @@ async fn serve(
                             out.push(json!({ "v": 0, "t": "page_end", "thread": msg["thread"], "epoch": 0, "more": false }).to_string());
                             out.extend(relay.metas.iter().cloned());
                         }
+                        Some("thread_deletions") => {
+                            let entries: Vec<Value> = relay.deletions.iter().skip(after as usize).cloned().collect();
+                            let head = relay.deletions.len();
+                            out.push(json!({ "v": 0, "t": "thread_deletions_page", "id": msg["id"], "after": after, "next": head, "head": head, "entries": entries }).to_string());
+                        }
                         Some("cmd") => {
                             relay.commands.push(msg.clone());
                             if relay.drop_commands > 0 {
@@ -403,7 +470,10 @@ async fn serve(
                                 out.push(json!({ "v": 0, "t": "error", "code": code, "id": msg["id"] }).to_string());
                             } else {
                                 let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
-                                let reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
+                                let mut reply = json!({ "op": "command_result", "replyTo": env.id, "outcome": "accepted", "disposition": "applied" });
+                                for (key, value) in relay.reply.as_object().into_iter().flatten() {
+                                    reply[key] = value.clone();
+                                }
                                 let reply = build_signed_command(&machine, &desktop.device, &desktop.box_public, &format!("res_{}", env.id), &reply).unwrap();
                                 out.push(serde_json::to_string(&reply).unwrap());
                             }
@@ -608,7 +678,7 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
         "itm_workspace",
         "workspace",
         "completed",
-        json!({ "id": h.thread, "branch": "bosun/x" }),
+        json!({ "id": h.thread, "branch": "bosun/x", "dirty": false, "unpushed": 2 }),
     );
     for raw in [first, second, own] {
         h.send(&raw);
@@ -620,4 +690,425 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
     })
     .await;
     assert_eq!(h.title(&engine), "你好");
+    assert!(engine.state().threads[0].project.local_changes);
+}
+
+#[tokio::test]
+async fn directory_commands_name_folders_by_handle_and_are_not_kept_for_later() {
+    let h = Harness::new().await;
+    let engine = h.connect().await;
+    let act = async |action: DirectoryAction, reply: Value| {
+        h.relay.lock().unwrap().reply = reply;
+        let result = engine
+            .dispatch(ClientAction::Directory {
+                machine_id: h.machine.device.clone(),
+                action,
+            })
+            .await;
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        let fields = body.as_object_mut().unwrap();
+        fields.remove("ckpt");
+        if let Some(expires_at) = fields.remove("expiresAt") {
+            let ahead = expires_at.as_i64().unwrap() - now_ms();
+            assert!((20_000..=30_000).contains(&ahead), "{ahead}");
+        }
+        (result, body)
+    };
+    let page = json!({ "folder": "A".repeat(24), "names": ["work"], "more": false, "canAdd": false });
+    let folder = "A".repeat(24);
+
+    let (home, body) = act(
+        DirectoryAction::Browse { folder: None, child: None },
+        json!({ "projectFolders": page }),
+    )
+    .await;
+    assert!(matches!(home, Ok(ActionOutcome::Folders(found)) if found == page));
+    assert_eq!(body, json!({ "op": "project_folders" }));
+
+    let (_, body) = act(
+        DirectoryAction::Browse { folder: Some(folder.clone()), child: Some(0) },
+        json!({ "projectFolders": page }),
+    )
+    .await;
+    assert_eq!(body, json!({ "op": "project_folders", "folder": folder, "child": 0 }));
+
+    let (cloned, body) = act(
+        DirectoryAction::Clone {
+            folder: folder.clone(),
+            remote: "https://github.com/a/b.git".into(),
+            name: "b".into(),
+        },
+        json!({ "project": "prj_1" }),
+    )
+    .await;
+    assert!(matches!(cloned, Ok(ActionOutcome::ProjectRegistered { project_id }) if project_id == "prj_1"));
+    assert_eq!(
+        body,
+        json!({ "op": "project_clone", "folder": folder, "remote": "https://github.com/a/b.git", "name": "b" })
+    );
+
+    // An already registered directory is refused, and the refusal names its project.
+    let (known, body) = act(
+        DirectoryAction::RegisterDiscovered { candidate: "cand_x".into() },
+        json!({ "outcome": "rejected", "reason": "duplicate", "project": "prj_2" }),
+    )
+    .await;
+    assert!(matches!(known, Ok(ActionOutcome::ProjectRegistered { project_id }) if project_id == "prj_2"));
+    assert_eq!(body, json!({ "op": "project_add", "candidate": "cand_x" }));
+
+    let (expired, _) = act(
+        DirectoryAction::Register { folder },
+        json!({ "outcome": "rejected", "reason": "unknown_candidate" }),
+    )
+    .await;
+    assert!(matches!(expired, Err(EngineError::CommandRejected(reason)) if reason == "unknown_candidate"));
+}
+
+fn say(h: &mut Harness, item: &str, text: &str) {
+    h.publish(
+        item,
+        "assistant_message",
+        "completed",
+        json!({ "markdown": text }),
+    );
+}
+
+#[tokio::test]
+async fn a_thread_deleted_on_another_device_disappears_and_stays_gone() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    let engine = h.connect().await;
+    wait_until(|| !h.items(&engine).is_empty()).await;
+
+    let marker = h.delete_thread();
+    let mut forged = marker.clone();
+    forged["sig"] = json!(b64u(&random_bytes::<64>()));
+    h.send(&forged);
+    settle().await;
+    assert_eq!(engine.state().threads.len(), 1);
+
+    h.send(&marker);
+    wait_until(|| engine.state().threads.is_empty()).await;
+    assert_eq!(engine.state().deleted_thread_ids, [h.thread.clone()]);
+    assert!(engine.all_thread_details().is_empty());
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+
+    // An old grant that arrives again must not bring it back.
+    let grant = h.grant(0);
+    h.relay.lock().unwrap().grants.push(grant);
+    let engine = h.open();
+    assert!(engine.state().threads.is_empty());
+    h.dial(&engine).await;
+    settle().await;
+    assert!(engine.state().threads.is_empty());
+}
+
+#[tokio::test]
+async fn a_deletion_missed_while_offline_applies_on_the_next_connection() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    let engine = h.connect().await;
+    wait_until(|| !h.items(&engine).is_empty()).await;
+    let _ = h.push.send(Push::Drop);
+    h.delete_thread();
+    // The machine can be removed later. The journal still proves the deletion.
+    h.remove_machine(false);
+    wait_until(|| engine.state().threads.is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_new_device_reads_a_removed_machine_up_to_the_signed_cutoff() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "真实内容");
+    h.append(
+        "ap1",
+        "approval_request",
+        "pending",
+        json!({ "requestId": "ap1", "title": "运行命令" }),
+    );
+    h.remove_machine(true);
+    // Signed with the removed machine's key after the cutoff.
+    h.append(
+        "a2",
+        "assistant_message",
+        "completed",
+        json!({ "markdown": "伪造" }),
+    );
+    let engine = h.connect().await;
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    settle().await;
+    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("真实内容"));
+    assert_eq!(h.markdown(&engine, "a2"), None);
+    let state = engine.state();
+    assert_eq!(state.removed_machine_ids, [h.machine.device.clone()]);
+    assert_eq!(state.threads[0].machine_name, "已移除的机器");
+    assert!(state.attention.is_empty());
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+
+    let engine = h.open();
+    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("真实内容"));
+    assert_eq!(
+        engine.state().removed_machine_ids,
+        [h.machine.device.clone()]
+    );
+}
+
+#[tokio::test]
+async fn a_history_that_does_not_reach_the_cutoff_stays_hidden() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    h.remove_machine(true);
+    h.relay.lock().unwrap().records.pop();
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| !engine.state().removed_machine_ids.is_empty()).await;
+    settle().await;
+    assert!(engine.state().threads.is_empty());
+}
+
+#[tokio::test]
+async fn removing_a_machine_live_fetches_what_this_device_missed() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    // The relay stored this record, but the push never arrived.
+    h.append(
+        "a1",
+        "assistant_message",
+        "completed",
+        json!({ "markdown": "错过的内容" }),
+    );
+    let entry = h.remove_machine(true);
+    h.send(&entry);
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    say(&mut h, "a2", "移除之后");
+    settle().await;
+    assert_eq!(h.markdown(&engine, "a2"), None);
+}
+
+#[tokio::test]
+async fn a_key_that_arrives_late_fills_in_the_start_of_a_removed_machines_history() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "第一段");
+    h.rotate();
+    say(&mut h, "a2", "第二段");
+    let (old, new) = (h.grant(0), h.grant(1));
+    h.relay.lock().unwrap().grants.truncate(1);
+    h.relay.lock().unwrap().grants.push(new);
+    h.remove_machine(true);
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| h.markdown(&engine, "a2").is_some()).await;
+    assert_eq!(h.markdown(&engine, "a1"), None);
+    h.send(&old);
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    assert_eq!(h.items(&engine), ["a1", "a2"]);
+}
+
+#[tokio::test]
+async fn a_sent_message_shows_once() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    settle().await;
+    engine
+        .send_message(h.thread.clone(), "ship it", vec![])
+        .await
+        .unwrap();
+    // The machine writes the message under an id of its own.
+    h.publish(
+        "itm_from_machine",
+        "user_message",
+        "completed",
+        json!({ "text": "ship it" }),
+    );
+    wait_until(|| !h.items(&engine).is_empty()).await;
+    settle().await;
+    assert_eq!(h.items(&engine), ["itm_from_machine"]);
+}
+
+#[tokio::test]
+async fn a_task_from_another_machine_is_a_request_and_never_a_thread() {
+    let mut h = Harness::new().await;
+    let text = "改".repeat(500);
+    let request = |extra: Value| {
+        let mut data = json!({
+            "request": "req_1", "source": h.machine.device, "task": "tsk_1", "attempt": "tsk_1.a1",
+            "spawnDigest": "A".repeat(43), "project": "prj_1", "runtime": "codex", "mode": "auto",
+            "textPreview": "改".repeat(341), "expiresAt": now_ms() + 60_000, "policyRevision": 1,
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            data[key] = value.clone();
+        }
+        data
+    };
+    let pending = request(json!({ "text": text }));
+    let settled = request(json!({ "decision": "accept", "decidedBy": h.laptop.device, "at": 1 }));
+    h.append(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({
+            "machine": h.machine.device, "runtime": "bosun", "mode": "read_only",
+            "project": { "id": "incoming_tasks", "path": "" }, "purpose": "incoming_tasks",
+        }),
+    );
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| engine.all_thread_details().contains_key(&h.thread)).await;
+    h.publish("req_1", "task_request", "pending", pending);
+    wait_until(|| engine.state().incoming_tasks.len() == 1).await;
+    let state = engine.state();
+    assert!(state.threads.is_empty(), "{:?}", state.threads);
+    assert_eq!(state.selected_thread_id, None);
+    assert_eq!(state.incoming_tasks[0].machine_id, h.machine.device);
+    assert_eq!(state.incoming_tasks[0].record["data"]["text"], json!(text));
+
+    h.relay.lock().unwrap().reply = json!({ "rememberSkipped": true });
+    let thread = h.thread.clone();
+    let decide = |accept: bool| ClientAction::DecideIncomingTask {
+        thread_id: thread.clone(),
+        request_id: "req_1".into(),
+        accept,
+        remember: true,
+    };
+    let outcome = engine.dispatch(decide(true)).await.unwrap();
+    assert!(matches!(outcome, ActionOutcome::IncomingTaskDecided { remember_skipped: true }));
+    let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+    let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+    let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+    body.as_object_mut().unwrap().remove("ckpt");
+    assert_eq!(
+        body,
+        json!({
+            "op": "task_decide", "task": "tsk_1", "attempt": "tsk_1.a1", "request": "req_1",
+            "spawnDigest": "A".repeat(43), "decision": "accept", "remember": true,
+        })
+    );
+
+    h.publish("req_1", "task_request", "completed", settled);
+    wait_until(|| engine.state().incoming_tasks[0].record["status"] == "completed").await;
+    let again = engine.dispatch(decide(false)).await;
+    assert!(matches!(again, Err(EngineError::CommandRejected(reason)) if reason == "stale_task"));
+
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let cached = h.open().state();
+    assert!(cached.threads.is_empty(), "{:?}", cached.threads);
+    assert_eq!(cached.incoming_tasks.len(), 1);
+    assert_eq!(cached.incoming_tasks[0].record["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_move_between_machines_reads_the_same_after_a_restart() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    let next = thread_id_of(&h.account, &h.laptop.device, &b64u(&random_bytes::<16>())).unwrap();
+    let project = |engine: &ClientEngine| engine.state().threads[0].project.clone();
+    let act = async |action: ClientAction, reply: Value| {
+        h.relay.lock().unwrap().reply = reply;
+        let result = engine.dispatch(action).await;
+        let sent = h.relay.lock().unwrap().commands.last().unwrap().clone();
+        let env: CommandEnvelope = serde_json::from_value(sent).unwrap();
+        let mut body = open_signed_command(&env, &h.desktop.sign_public, &h.machine).unwrap();
+        body.as_object_mut().unwrap().remove("ckpt");
+        (result, body)
+    };
+    let step = |phase: ThreadMovePhase| ClientAction::MoveThread {
+        thread_id: h.thread.clone(),
+        to: next.clone(),
+        phase,
+    };
+
+    let answer = json!({ "to": next, "skipped": [".env"], "schedules": 1, "queued": 0 });
+    let (prepared, mut body) = act(step(ThreadMovePhase::Prepare), json!({ "move": answer })).await;
+    assert!(matches!(prepared, Ok(ActionOutcome::ThreadMove(got)) if got == answer));
+    let expires = body.as_object_mut().unwrap().remove("expiresAt").unwrap();
+    assert!((200_000..=300_000).contains(&(expires.as_i64().unwrap() - now_ms())));
+    assert_eq!(
+        body,
+        json!({ "op": "thread_move", "thread": h.thread, "phase": "prepare", "to": next })
+    );
+
+    // A refusal names the thread that carries on, so the caller knows where to send instead.
+    let send = ClientAction::SendMessage {
+        thread_id: h.thread.clone(),
+        text: "继续".into(),
+        attachments: vec![],
+    };
+    let refusal = json!({ "outcome": "rejected", "reason": "closed", "to": next });
+    let (refused, _) = act(send, refusal).await;
+    assert!(
+        matches!(refused, Err(EngineError::ThreadMoved { ref code, ref to }) if code == "closed" && *to == next)
+    );
+    engine
+        .dispatch(ClientAction::SetThreadMovedTo {
+            thread_id: h.thread.clone(),
+            to: next.clone(),
+        })
+        .await
+        .unwrap();
+    engine
+        .dispatch(ClientAction::SetThreadTitle {
+            thread_id: h.thread.clone(),
+            title: "新名称".into(),
+        })
+        .await
+        .unwrap();
+    let (_, body) = act(step(ThreadMovePhase::Commit), json!({})).await;
+    assert_eq!(body["hlc"]["dev"], h.desktop.device);
+    assert!(body["hlc"]["wall"].as_u64().unwrap() > 0);
+    assert_eq!((&body["phase"], &body["to"]), (&json!("commit"), &json!(next)));
+    assert_eq!(project(&engine).moved_to.as_ref(), Some(&next));
+    assert_eq!(h.title(&engine), "新名称");
+
+    for state in ["moving", "moved"] {
+        h.publish("itm_moved", "thread_moved", "completed", json!({ "state": state, "to": next }));
+    }
+    let moved = |engine: &ClientEngine| {
+        project(engine)
+            .move_record
+            .is_some_and(|m| m.state == ThreadMoveState::Moved && m.to == next && m.at > 0)
+    };
+    wait_until(|| moved(&engine)).await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let restarted = h.open();
+    assert!(moved(&restarted));
+    assert_eq!(project(&restarted).moved_to.as_ref(), Some(&next));
+}
+
+#[tokio::test]
+async fn a_name_for_the_next_thread_from_another_device_is_kept() {
+    let mut h = Harness::new().await;
+    let old = format!("thr_{}", "a".repeat(22));
+    h.publish(
+        "itm_thread",
+        "thread",
+        "completed",
+        json!({ "title": "记录标题", "runtime": "claude", "mode": "auto_edit", "continues": old }),
+    );
+    let engine = h.connect().await;
+    let thread = h.thread.clone();
+    wait_until(|| engine.state().threads[0].project.continues.is_some()).await;
+    settle().await;
+    h.meta("movedTo", json!("thr_next"));
+    wait_until(|| {
+        let state = engine.state();
+        let summary = state.threads.iter().find(|t| t.id == thread).unwrap();
+        summary.project.moved_to.as_deref() == Some("thr_next")
+    })
+    .await;
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+    let project = h.open().state().threads[0].project.clone();
+    assert_eq!(project.continues, Some(old));
+    assert_eq!(project.moved_to.as_deref(), Some("thr_next"));
 }

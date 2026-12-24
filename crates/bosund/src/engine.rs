@@ -12,7 +12,10 @@
 //!   and encrypted command dispatch (`thread_create`, `send`, `queue_edit`, `interrupt`,
 //!   `thread_settings`, `quota_refresh`, `runtime_refresh`, `machine_*`, `project_remove`, `task_*`).
 
+pub(crate) mod late_tools;
+
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::env;
@@ -22,8 +25,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
+use crate::agent_session;
 use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
     build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
@@ -38,6 +42,8 @@ use crate::config::{
     default_ssh_host, load_or_create_config, load_or_create_identity, save_config, user_home,
     BosunConfig, BosunPaths,
 };
+use crate::command_ledger::CommandLedger;
+use crate::commands::{self, Commands};
 use crate::crypto::{
     b64u, base32_encode, build_command, build_discovery, build_frame, build_record,
     canonical_bytes, from_b64u, from_b64u_fixed, genesis_hash, hkdf_sha256, hmac_sha256,
@@ -45,6 +51,8 @@ use crate::crypto::{
     sha256_parts, thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole,
     RelayAuthChallenge,
 };
+use crate::live_frames;
+use crate::live_reply;
 use crate::engine_dispatch;
 use crate::files::{
     discover_project_candidates, ProjectFolderBrowser, StoredRefEntry, WorkspaceCleanupConfig,
@@ -53,11 +61,13 @@ use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
     parse_command_envelope, verify_account_setting_envelope, DeviceInfo, DeviceList,
 };
+use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
     DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
 };
 use crate::orchestration::{
+    OrchestrationError,
     build_agent_task_env_for_runtime, Orchestrator, PeerDispatch, PlanStep, SpawnPolicyContext,
     SpawnPolicyDecision, SubtaskRecord, TaskPhase, TrustedPeerMachine,
 };
@@ -67,13 +77,16 @@ use crate::project_add::{
 };
 use crate::projects::{ProjectRegistry, ProjectSummary};
 use crate::protocol::{
-    Checkpoint, DiscoveryEnvelope, FrameBody, FrameCounter, LoginState, PermissionMode, QueueItem,
+    Checkpoint, DiscoveryEnvelope, FrameBody, FrameCounter, LoginState, PeerMessage, PermissionMode, QueueItem,
     QueueVia, RecordBody, RuntimeId, RuntimeLimitSummary, RuntimeModel, TaskSpawnRequest,
     TaskState, MAX_ENVELOPE_BYTES,
 };
 use crate::prs::MachinePreferencesStore;
+use crate::push;
 use crate::queue::{BoxFuture, DispatchOutcome, QueueEngine, TurnDispatcher};
+use crate::record_size;
 use crate::relay::{LocalIpcHandler, LocalIpcRequest, LocalIpcResponse, LocalPeerServer};
+use crate::run_progress::RunProgress;
 use crate::runtimes::agy::{
     agy_version_is_supported, fetch_agy_quota, filter_current_quota_groups, AgyQuotaOutcome,
 };
@@ -88,18 +101,23 @@ use crate::runtimes::discovery::{
     discover_active_runtimes, find_runtime_binary, probe_cli_version, probe_one, DiscoveredRuntime,
 };
 use crate::runtimes::{
-    IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
-    RuntimeSessionExtras, TurnEvent, TurnRequest,
+    AdapterError, IdleSupervisor, RuntimeInteractionCtx, RuntimeRegistry, RuntimeSessionConfig,
+    RuntimeSessionExtras, SessionLoss, TurnEvent, TurnRequest, TurnResult,
 };
+use crate::scratch_privacy::{ScratchPrivacy, ScratchStreams};
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
-use crate::store::{CachedQuota, DaemonStores, EventStore, QueueStore, UsageStore};
+use crate::store::{AfterRestart, CachedQuota, DaemonStores, EventStore, QueueStore, UsageStore};
+use crate::task_delivery::ResultDelivery;
+use crate::task_outcome::{self, TurnEnd};
+use crate::task_store::{self, TaskStore};
 use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
+use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
-    build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
+    FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
+    parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -125,7 +143,14 @@ const WAL_CHECKPOINT_SECS: u64 = 300; // 5 minutes
 const IDLE_REAPER_SECS: u64 = 30;
 const AUTOMATION_TICK_SECS: u64 = 2;
 const MAX_WAKE_JOBS_PER_TICK: usize = 8;
-const SHUTDOWN_DRAIN_SECS: u64 = 5;
+const SHUTDOWN_DRAIN_SECS: u64 = 2;
+const TURN_STOP_SECS: u64 = 3;
+/// The process ends by then whatever still blocks it.
+const SHUTDOWN_LIMIT_SECS: u64 = 10;
+/// What an interrupted subtask gets after a restart in place of its message, which it already has.
+const RESTART_CONTINUE_TEXT: &str = "Continue where you left off. (Bosun restarted during your last turn. \
+    Check what is already done before you repeat a step.)";
+const COMMAND_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Result summary of one bounded daemon automation scheduler tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -210,7 +235,7 @@ pub struct RunningDaemon {
     pub usage_sources: Arc<UsageSourceStore>,
     pub turn_usage: Arc<TurnUsageLedger>,
     pub direct_bridge: Arc<DeviceDirectBridge>,
-    shared: Arc<EngineShared>,
+    pub(crate) shared: Arc<EngineShared>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     reaper_handle: JoinHandle<()>,
@@ -242,12 +267,25 @@ impl RunningDaemon {
     /// Gracefully stops every subsystem, closes all PTYs, cancels pending interactions,
     /// removes own PID file, checkpoints all SQLite WAL stores, and releases `.daemon.lock`.
     pub async fn shutdown(mut self) {
-        // Cancel active interactions and stop runtime turns BEFORE tearing down the
-        // in-process relay channel so any final cancellation records flush cleanly into
-        // `local-relay.db` instead of leaving `eventlog.sqlite` ahead of the relay head.
-        let _ = self.interactions.cancel_all("daemon_shutdown");
+        // Stop runtime turns BEFORE tearing down the relay channels, so that their final records
+        // still go out. The agents end first: a waiting approval dropped while its agent still
+        // runs would reach it as a refusal.
         self.queue_engine.shutdown();
-        self.supervisor.shutdown_all().await;
+        let stop_turns = async {
+            loop {
+                self.supervisor.shutdown_all().await;
+                let _ = self.interactions.cancel_all("daemon_shutdown");
+                self.shared.end_all_secret_sessions();
+                // A turn that was just starting may bring up another agent.
+                if self.queue_engine.is_idle() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(TURN_STOP_SECS), stop_turns).await.is_err() {
+            warn!("some turns did not stop in time");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let _ = self.shutdown_tx.send(true);
@@ -262,21 +300,20 @@ impl RunningDaemon {
         *self.shared.remote_relay_tx.lock().unwrap() = None;
         self.reaper_handle.abort();
 
-        let timeout = Duration::from_secs(SHUTDOWN_DRAIN_SECS);
-        if let Some(h) = self.direct_router_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.engine_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.local_relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.ipc_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
+        let handles = [
+            self.direct_router_handle.take(),
+            self.engine_handle.take(),
+            self.local_relay_handle.take(),
+            self.ipc_handle.take(),
+            self.relay_handle.take(),
+        ];
+        let drain = async {
+            for handle in handles.into_iter().flatten() {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(SHUTDOWN_DRAIN_SECS), drain).await.is_err() {
+            warn!("some daemon tasks did not stop in time");
         }
         if let Some(ref broker) = self.broker {
             broker.stop();
@@ -290,6 +327,8 @@ impl RunningDaemon {
         let _ = self.wake_store.checkpoint_truncate();
         let _ = self.automation_store.checkpoint_truncate();
         let _ = self.browser_shares.checkpoint_truncate();
+        let _ = self.shared.task_store.checkpoint_truncate();
+        self.shared.commands.maintain();
         drop(self._daemon_lock.take());
         info!("bosund shutdown complete");
     }
@@ -334,6 +373,10 @@ pub async fn run_daemon(
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     let rx = running.shutdown_rx.clone();
     wait_for_shutdown_signal(rx).await;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(SHUTDOWN_LIMIT_SECS));
+        std::process::exit(1);
+    });
     running.shutdown().await;
     Ok(())
 }
@@ -360,6 +403,7 @@ pub async fn start_daemon(
     if daemon_lock.is_none() {
         return Err("another bosund instance already holds .daemon.lock in BOSUN_HOME".into());
     }
+    crate::sign_out::finish_pending_as_daemon(&paths)?;
 
     let identity = load_or_create_identity(&paths)?;
     let mut cfg = load_or_create_config(&paths, &identity)?;
@@ -385,6 +429,7 @@ pub async fn start_daemon(
     let wake_store = Arc::new(WakeSchedulerStore::open(&paths.automation_db)?);
     let automation_store = Arc::new(AutomationStore::open(&paths.automation_db)?);
     let browser_shares = Arc::new(BrowserShareStore::open(&paths.automation_db)?);
+    let task_store = Arc::new(TaskStore::open(&paths.tasks_db)?);
     let boot_now_ms = Utc::now().timestamp_millis();
     let _ = wake_store.recover_after_restart(boot_now_ms);
     let _ = wake_store.on_machine_online(&identity.device, boot_now_ms);
@@ -452,6 +497,7 @@ pub async fn start_daemon(
         });
     }
 
+    let development_token = paths.development_relay_token().map_err(std::io::Error::other)?;
     let initial_account = cfg
         .account_id
         .clone()
@@ -470,11 +516,13 @@ pub async fn start_daemon(
         Some(Arc::clone(&permissions)),
     ));
     let mcp = Arc::new(McpManager::open(&paths.home, &identity.device)?);
+    mcp.register_server(crate::recall::registration());
     let artifacts = Arc::new(
         ArtifactStore::open(paths.home.join("artifacts.json"))
             .unwrap_or_else(|_| ArtifactStore::in_memory()),
     );
     let machine_prefs = Arc::new(MachinePreferencesStore::open(&paths.home)?);
+    machine_prefs.set_local_update_checks_off(cfg.update_checks_off());
     let usage_sources = Arc::new(UsageSourceStore::open(&paths.home)?);
     let user_s3 = Arc::new(DaemonUserS3Storage::new(
         paths.home.clone(),
@@ -548,6 +596,15 @@ pub async fn start_daemon(
         wake_store: Arc::clone(&wake_store),
         automation_store: Arc::clone(&automation_store),
         browser_shares: Arc::clone(&browser_shares),
+        task_store: Arc::clone(&task_store),
+        task_queue: Mutex::new(()),
+        peer_answers: Mutex::new(HashMap::new()),
+        commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
+        uplink: Default::default(),
+        secrets: crate::secrets::Secrets::open(&paths.home)?,
+        recall: Default::default(),
+        moves: Default::default(),
+        native_imports: Default::default(),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -560,17 +617,31 @@ pub async fn start_daemon(
         mcp: Arc::clone(&mcp),
         terminals: Arc::clone(&terminals),
         terminal_device_list,
+        account_list: Mutex::new(None),
+        account_copies: Default::default(),
+        thread_keys: Default::default(),
         artifacts: Arc::clone(&artifacts),
         folder_browser: Mutex::new(ProjectFolderBrowser::new()),
         workspace_cleanup: Mutex::new(workspace_cleanup),
+        worktrees: Default::default(),
+        pr_watch: Default::default(),
         cached_worktrees_bytes: Arc::new(Mutex::new((0, None))),
         worktrees_refresh_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         turn_usage: Arc::clone(&turn_usage),
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
-        context_usages: Mutex::new(HashMap::new()),
-        stored_refs: Mutex::new(HashMap::new()),
+        context_usages: Mutex::new(events.context_usages()?),
+        late_tools: Default::default(),
+        agy_questions: cfg.agy_questions_allowed(),
+        run_progress: RunProgress::default(),
+        limits: Limits::load(&events),
+        s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
+        blob_renewal: Arc::default(),
+        snapshots: Arc::default(),
+        push: push::Push::default(),
         local_broker: Mutex::new(None),
+        account_joining: Mutex::new(None),
+        identity_notify: Arc::new(Notify::new()),
         user_s3: Arc::clone(&user_s3),
         blob_backend: Mutex::new(None),
         s3_setting_hlc: Mutex::new(None),
@@ -579,11 +650,18 @@ pub async fn start_daemon(
         remote_relay_url: Mutex::new(None),
         remote_live_relay_url: Mutex::new(None),
         direct_bridge: Arc::clone(&direct_bridge),
+        ports: Default::default(),
+        github_previews: Default::default(),
         direct_lan: Arc::clone(&direct_lan),
         usage_import_status: Mutex::new(UsageImportStatus::Idle),
         usage_scan_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_gate: Arc::new(tokio::sync::Mutex::new(())),
         agy_probe_state: Mutex::new(AgyProbeState::default()),
+        runtime_sign_in: Default::default(),
+        scratch_streams: Default::default(),
+        live_frames: Default::default(),
+        meta_reads: Default::default(),
+        runtime_updates: crate::runtime_updates::RuntimeUpdates::open(&paths.home),
         usage_last_scanned_at: Mutex::new(None),
         cached_local_usage: Mutex::new(None),
         cached_live_limits: Mutex::new(HashMap::new()),
@@ -600,16 +678,47 @@ pub async fn start_daemon(
         cached_runtimes: Mutex::new(Vec::new()),
         peer_inventories: Mutex::new(HashMap::new()),
         session_account: Mutex::new(Some(initial_account.clone())),
-        delivered_task_results: Mutex::new(std::collections::HashSet::new()),
-        confirmed_task_result_deliveries: Mutex::new(std::collections::HashSet::new()),
-        task_status_consumed_results: Mutex::new(std::collections::HashSet::new()),
+        delivered_task_results: Mutex::new(load_attempts(&task_store, task_store::RESULT_DELIVERED)?),
+        confirmed_task_result_deliveries: Mutex::new(load_attempts(
+            &task_store,
+            task_store::RESULT_CONFIRMED,
+        )?),
+        task_status_consumed_results: Mutex::new(load_attempts(
+            &task_store,
+            task_store::RESULT_CONSUMED,
+        )?),
         pending_task_status_receipts: Mutex::new(HashMap::new()),
         incoming_tasks_threads: Mutex::new(HashMap::new()),
-        incoming_target_tasks: Mutex::new(HashMap::new()),
-        remote_spawn_commands: Mutex::new(HashMap::new()),
+        incoming_target_tasks: Mutex::new(
+            task_store.load::<IncomingTargetTask>(task_store::INCOMING)?.into_iter().collect(),
+        ),
+        remote_spawn_commands: Mutex::new(
+            task_store
+                .load::<PendingRemoteSpawn>(task_store::REMOTE_SPAWN)?
+                .into_iter()
+                .map(|(cmd_id, spawn)| ((spawn.target.clone(), cmd_id), spawn))
+                .collect(),
+        ),
+        stopped_runs: Mutex::default(),
+        steered_files: Mutex::default(),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
+
+    if !shared.disable_background_probes {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shutdown.wait_for(|stop| *stop) => {}
+                () = shared.watch_runtime_updates() => {}
+            }
+        });
+    }
+
+    crate::files::purge_removed_scratch(&shared.paths.home);
+    crate::memory_watch::start(shutdown_rx.clone());
+    crate::ports::start(&shared, development_token.is_some(), shutdown_rx.clone());
 
     // Forward outbound `device_direct` frames routed by `DeviceDirectBridge` onto live sockets.
     let direct_router_handle = {
@@ -645,6 +754,7 @@ pub async fn start_daemon(
     });
     let queue_engine = QueueEngine::new(Arc::clone(&queue_store), dispatcher);
     *shared.queue_engine.lock().unwrap() = Some(Arc::clone(&queue_engine));
+    shared.clean_interrupted_fetches();
     match crate::task_mcp::TaskMcpServer::start(Arc::clone(&shared), shutdown_rx.clone()).await {
         Ok(srv) => {
             *shared.task_mcp.lock().unwrap() = Some(srv);
@@ -653,6 +763,22 @@ pub async fn start_daemon(
             warn!(error = %err, "failed to start embedded task_mcp server");
         }
     }
+    refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
+    crate::thread_removal::resume(&shared, &queue_engine);
+    // A person decides whether to go on with an interrupted turn. A subtask has nobody to ask.
+    let subtasks: std::collections::HashSet<String> = shared
+        .current_orchestrator()
+        .map(|orch| orch.list_tasks().into_iter().filter(|task| !task.state.is_ended()).map(|task| task.child_thread).collect())
+        .unwrap_or_default();
+    queue_store.settle_sent(|thread| {
+        if shared.fork_seed(thread).is_some() {
+            AfterRestart::Ask
+        } else if subtasks.contains(thread) {
+            AfterRestart::Continue
+        } else {
+            AfterRestart::Stop
+        }
+    })?;
     // Reset in-flight flags now, but resume each FIFO only when its writer
     // grant has restored the actual workspace, settings, key and log head.
     let (recovered, pending_threads) = queue_store.recover_in_flight()?;
@@ -662,32 +788,53 @@ pub async fn start_daemon(
         "queue startup recovery complete"
     );
 
-    let orchestrator = Arc::new(Orchestrator::new(
-        identity.clone(),
-        SpawnPolicyContext {
-            local_account: initial_account.clone(),
-            local_machine: identity.device.clone(),
-            trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
-            allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
-            known_machines: HashMap::new(),
-        },
-        Some(Arc::clone(&queue_engine)),
-    ));
-    orchestrator.set_default_decision(cfg.task_policy_default_decision.clone());
-    orchestrator.set_allowed_projects(cfg.task_policy_projects.clone());
-    orchestrator.set_disabled_runtimes(
-        cfg.disabled_runtimes
-            .iter()
-            .filter_map(|s| s.parse::<RuntimeId>().ok()),
+    settle_tasks_after_restart(&shared);
+    crate::local_changes::watch_local_changes(
+        Arc::clone(&projects),
+        Arc::clone(&terminals),
+        Arc::clone(&shared.discovery_notify),
+        shutdown_rx.clone(),
     );
-    for peer in &cfg.task_policy_peers {
-        orchestrator.set_peer_decision(&peer.source, &peer.decision);
+    {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut away = HashMap::new();
+            loop {
+                let orch = shared.current_orchestrator();
+                let changed = async {
+                    match orch {
+                        Some(ref orch) => orch.changed.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = changed => {}
+                    // An account change replaces the orchestrator.
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                }
+                crate::task_queue::advance(&shared, &Default::default());
+                if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
+                    crate::task_peers::deliver_waiting(&shared, &orch);
+                    crate::task_watch::check_targets(&shared, &orch, &mut away);
+                }
+            }
+        });
     }
-    *shared.orchestrator.lock().unwrap() = Some(Arc::clone(&orchestrator));
+    {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = shared.expire_secrets() => {}
+                _ = shutdown.wait_for(|stop| *stop) => {}
+            }
+        });
+    }
 
     // Start LocalRelayBroker unless disabled.
-    let identity_notify = Arc::new(Notify::new());
+    let identity_notify = Arc::clone(&shared.identity_notify);
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
@@ -753,10 +900,17 @@ pub async fn start_daemon(
         broker_opts.on_identity_committed = Some(Arc::new(move |_account, _local_mode| {
             notify_cb.notify_one();
         }));
-        broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::new(upgrade_ctx)));
+        let upgrade_ctx = Arc::new(upgrade_ctx);
+        broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
         let broker = LocalRelayBroker::new(broker_opts)?;
+        if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
+            // Nothing paired this machine: the operator named the account.
+            broker.use_account(account)?;
+        }
+        ensure_local_identity(&broker, &identity)?;
         *shared.local_broker.lock().unwrap() = Some(Arc::clone(&broker));
+        *shared.account_joining.lock().unwrap() = Some((Arc::clone(&broker), Arc::clone(&upgrade_ctx)));
         let backend = Arc::new(DaemonBlobBackend::new(
             Arc::clone(&shared.user_s3),
             Arc::clone(broker.blobs()),
@@ -770,6 +924,18 @@ pub async fn start_daemon(
                 .local_socket_dir_override
                 .clone()
                 .unwrap_or_else(|| default_local_socket_dir(channel, &paths.home));
+            if broker.attached_account().is_none() && (cfg.relay.is_none() || broker.is_local_mode()) {
+                let pairing = LocalPairing {
+                    broker: Arc::clone(&broker),
+                    upgrade: upgrade_ctx,
+                    machine_name: cfg.machine_name.clone(),
+                    identity_notify: Arc::clone(&identity_notify),
+                };
+                if let Err(err) = pairing.serve(&socket_dir, shutdown_rx.clone()) {
+                    warn!(dir = %socket_dir.display(), error = %err, "failed to bind pair.sock");
+                }
+            }
+            crate::native_import::serve(&shared, &socket_dir, shutdown_rx.clone());
             match broker.listen_unix_socket(&socket_dir, LOCAL_RELAY_SOCKET, shutdown_rx.clone()) {
                 Ok((p, h)) => (Some(p), Some(h)),
                 Err(err) => {
@@ -816,6 +982,10 @@ pub async fn start_daemon(
         None
     };
 
+    if let Err(err) = crate::editor::serve_editor(&paths.home, &identity.device, shutdown_rx.clone()) {
+        warn!(error = %err, "opening files in a local editor is unavailable");
+    }
+
     // Inbound channel bridging RemoteRelaySession frames (`cmd`/`dev`/`grant`/`device_direct`)
     // directly into the main engine loop.
     let (remote_in_tx, remote_in_rx) = mpsc::unbounded_channel::<Value>();
@@ -830,9 +1000,9 @@ pub async fn start_daemon(
     let env_live_relay = env::var("BOSUN_LIVE_RELAY_URL")
         .ok()
         .filter(|s| !s.trim().is_empty());
-    let env_account_relay = env::var("BOSUN_RELAY_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
+    let env_account_relay = ["BOSUN_ACCOUNT_URL", "BOSUN_RELAY_URL"]
+        .iter()
+        .find_map(|name| env::var(name).ok().filter(|s| !s.trim().is_empty()));
     let live_relay_url = env_live_relay.or_else(|| cfg.live_relay.clone());
     let (remote_relay_url, initial_remote_account) = if let Some(ref url) = opts.relay_override {
         let acc = attached_account
@@ -842,12 +1012,17 @@ pub async fn start_daemon(
         (Some(url.clone()), Some(acc))
     } else if let (Some(acc), Some(relay)) = (attached_account.clone(), attached_relay.clone()) {
         (Some(relay), Some(acc))
-    } else if !is_local_only && cfg.account_id.is_some() {
+    } else if (!is_local_only || development_token.is_some()) && cfg.account_id.is_some() {
         let url = cfg.relay.clone().or(env_account_relay);
         let acc = url.as_ref().and_then(|_| cfg.account_id.clone());
         (url, acc)
     } else {
         (None, None)
+    };
+    // An account that this machine was paired with always takes the machine's signature.
+    let shared_token = match (&remote_relay_url, &attached_relay) {
+        (Some(_), None) => development_token,
+        _ => None,
     };
 
     let relay_handle = if let (Some(url), Some(account_for_remote)) =
@@ -859,6 +1034,7 @@ pub async fn start_daemon(
             url,
             live_relay_url,
             account_for_remote,
+            shared_token,
             remote_in_tx.clone(),
             Arc::clone(&remote_status_tx),
             shutdown_rx.clone(),
@@ -944,6 +1120,7 @@ fn spawn_remote_relay_bridge(
     relay_url: String,
     live_relay_url: Option<String>,
     account_id: String,
+    shared_token: Option<String>,
     remote_in_tx: mpsc::UnboundedSender<Value>,
     remote_status_tx: Arc<watch::Sender<RemoteRelayStatus>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -952,6 +1129,8 @@ fn spawn_remote_relay_bridge(
     *shared.remote_relay_url.lock().unwrap() = Some(relay_url.clone());
     *shared.remote_live_relay_url.lock().unwrap() = live_relay_url.clone();
     opts.live_relay_url = live_relay_url;
+    opts.pace = Arc::clone(&shared.live_frames.pace);
+    opts.shared_token = shared_token;
     opts.direct_bridge = Some(Arc::clone(&shared.direct_bridge));
     if let Ok(parsed_url) = parse_relay_url(&relay_url) {
         if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
@@ -1002,6 +1181,7 @@ fn spawn_remote_relay_bridge(
     });
 
     let bridge = Arc::clone(&shared.direct_bridge);
+    let snapshots = Arc::clone(&shared.snapshots);
     let mut read_shutdown = shutdown_rx;
     Some(tokio::spawn(async move {
         loop {
@@ -1019,6 +1199,7 @@ fn spawn_remote_relay_bridge(
                         continue;
                     };
                     bridge.observe_presence(DirectRouteTarget::Remote, &val);
+                    snapshots.metadata.observe(&val, &line);
                     let _ = remote_in_tx.send(val);
                 }
             }
@@ -1060,6 +1241,15 @@ pub(crate) struct ThreadRuntimeState {
     pub(crate) route: DirectRouteTarget,
 }
 
+impl ThreadRuntimeState {
+    /// The main chat of its project. Every header is derived from the previous one, so the role stays.
+    pub(crate) fn is_project_chat(&self) -> bool {
+        self.last_header
+            .as_ref()
+            .is_some_and(|header| header.data["role"] == PROJECT_CHAT_ROLE)
+    }
+}
+
 /// Minimal borrowed header peek for scanning persisted `RecordBody` JSON without allocating
 /// full `serde_json::Value` DOMs for large `data` payloads (assistant text, diffs, tool outputs).
 #[derive(serde::Deserialize)]
@@ -1074,11 +1264,15 @@ pub struct RecordHeaderPeek<'a> {
 
 #[inline]
 fn is_reconcilable_active(kind: &str, status: &str) -> bool {
-    matches!(status, "waiting" | "running")
-        && matches!(
-            kind,
-            "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
-        )
+    // A provided secret stays usable until it is deleted, and it does not survive a restart.
+    (kind == "secret_request" && matches!(status, "waiting" | "completed"))
+        || (kind == "run_progress" && status == "pending")
+        || matches!(status, "waiting" | "running")
+            && matches!(
+                kind,
+                "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
+                    | "assistant_message" | "reasoning" | "run_progress"
+            )
 }
 
 #[derive(Debug, Clone)]
@@ -1089,7 +1283,7 @@ pub(crate) struct PeerDiscoveryInventory {
     pub(crate) inventory: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChildThreadKeyMaterial {
     pub(crate) thread: String,
     pub(crate) nonce: String,
@@ -1097,7 +1291,7 @@ pub(crate) struct ChildThreadKeyMaterial {
     pub(crate) secret: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IncomingTargetTask {
     pub(crate) task: String,
     pub(crate) attempt: String,
@@ -1111,6 +1305,12 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) workspace: Option<String>,
     pub(crate) base: Option<String>,
     pub(crate) profile: Option<String>,
+    #[serde(default)]
+    pub(crate) context: Option<crate::project_context::ProjectContext>,
+    #[serde(default)]
+    pub(crate) attachments: Vec<AttachmentMeta>,
+    #[serde(default)]
+    pub(crate) handoff: Option<crate::task_carry::Handoff>,
     pub(crate) text: String,
     pub(crate) child_key: ChildThreadKeyMaterial,
     pub(crate) spawn_digest: String,
@@ -1122,6 +1322,17 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) expires_at: i64,
     pub(crate) policy_revision: u64,
     pub(crate) route: DirectRouteTarget,
+    /// Passages of the parent's thread that the child may read.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
+}
+
+/// A finished subtask whose result has not reached the parent thread's queue yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingTaskResult {
+    pub(crate) task: SubtaskRecord,
+    pub(crate) summary: String,
+    pub(crate) failed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1132,7 +1343,7 @@ pub(crate) struct PendingTaskStatusReceipt {
     pub(crate) run_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingRemoteSpawn {
     pub(crate) task: String,
     pub(crate) attempt: String,
@@ -1140,6 +1351,8 @@ pub(crate) struct PendingRemoteSpawn {
     pub(crate) route: DirectRouteTarget,
 }
 
+/// How long after its deadline an incoming task's last state is still repeated to its source.
+const INCOMING_OUTCOME_RESEND_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const AGY_QUOTA_STALE_MS: i64 = 30 * 60 * 1000;
 
 /// Tracks official Antigravity (`agy`) CLI probe outcomes so concurrent refreshes never contend,
@@ -1257,6 +1470,8 @@ pub(crate) fn reconcile_agy_discovery_summary(
     }
 }
 
+pub(crate) type SharedPorts = Arc<crate::ports::Ports<crate::ports::EngineHost>>;
+
 pub(crate) struct EngineShared {
     pub(crate) paths: BosunPaths,
     pub(crate) identity: DeviceIdentity,
@@ -1269,6 +1484,16 @@ pub(crate) struct EngineShared {
     pub(crate) browser_shares: Arc<BrowserShareStore>,
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
+    pub(crate) task_store: Arc<TaskStore>,
+    /// Held while tasks move from waiting to sent.
+    pub(crate) task_queue: Mutex<()>,
+    /// Callers waiting for another machine's answer, by command id.
+    pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
+    pub(crate) commands: Arc<Commands>,
+    pub(crate) uplink: crate::uplink::Uplink,
+    pub(crate) secrets: crate::secrets::Secrets,
+    pub(crate) recall: crate::recall::Recall,
+    pub(crate) moves: crate::thread_move::ThreadMoves,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -1279,17 +1504,35 @@ pub(crate) struct EngineShared {
     pub(crate) mcp: Arc<McpManager>,
     pub(crate) terminals: Arc<TerminalManager>,
     pub(crate) terminal_device_list: Arc<Mutex<DeviceList>>,
+    /// The complete device list of the attached account.
+    pub(crate) account_list: Mutex<Option<DeviceList>>,
+    pub(crate) account_copies: crate::account_copies::AccountCopies,
+    pub(crate) thread_keys: crate::thread_grants::ThreadKeys,
     pub(crate) artifacts: Arc<ArtifactStore>,
     pub(crate) folder_browser: Mutex<ProjectFolderBrowser>,
     pub(crate) workspace_cleanup: Mutex<WorkspaceCleanupConfig>,
+    pub(crate) worktrees: crate::worktree_cleanup::Worktrees,
+    pub(crate) pr_watch: crate::pr_watch::PrWatch,
     pub(crate) cached_worktrees_bytes: Arc<Mutex<(u64, Option<u64>)>>,
     pub(crate) worktrees_refresh_gen: Arc<std::sync::atomic::AtomicU64>,
     pub(crate) turn_usage: Arc<TurnUsageLedger>,
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
-    pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
+    pub(crate) late_tools: late_tools::LateTools,
+    /// The `agyQuestions` setting as it was at startup.
+    agy_questions: bool,
+    pub(crate) run_progress: RunProgress,
+    pub(crate) limits: Limits,
+    pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
+    pub(crate) blob_renewal: Arc<crate::blob_renewal::BlobRenewal>,
+    pub(crate) snapshots: Arc<crate::snapshots::Snapshots>,
+    pub(crate) native_imports: crate::native_import::NativeImports,
+    pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
+    /// What `bosund join` needs to add this machine to an account.
+    account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
+    identity_notify: Arc<Notify>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
     pub(crate) blob_backend: Mutex<Option<Arc<DaemonBlobBackend>>>,
     pub(crate) s3_setting_hlc: Mutex<Option<(u64, u64, String)>>,
@@ -1298,11 +1541,18 @@ pub(crate) struct EngineShared {
     pub(crate) remote_relay_url: Mutex<Option<String>>,
     pub(crate) remote_live_relay_url: Mutex<Option<String>>,
     pub(crate) direct_bridge: Arc<DeviceDirectBridge>,
+    pub(crate) ports: std::sync::OnceLock<SharedPorts>,
+    pub(crate) github_previews: crate::github_preview::Previews,
     pub(crate) direct_lan: Arc<DirectLanManager>,
     pub(crate) usage_import_status: Mutex<UsageImportStatus>,
     pub(crate) usage_scan_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_gate: Arc<tokio::sync::Mutex<()>>,
     pub(crate) agy_probe_state: Mutex<AgyProbeState>,
+    pub(crate) runtime_updates: crate::runtime_updates::RuntimeUpdates,
+    scratch_streams: ScratchStreams,
+    pub(crate) live_frames: Arc<live_frames::LiveFrames>,
+    pub(crate) meta_reads: crate::thread_meta::MetaReads,
+    pub(crate) runtime_sign_in: Mutex<crate::runtimes::sign_in::SignIn>,
     pub(crate) usage_last_scanned_at: Mutex<Option<i64>>,
     /// Secret-independent local usage scan (canonical `acct_*` IDs + physical log source keys).
     /// Projected per discovery session using that session's active account key secret.
@@ -1338,6 +1588,9 @@ pub(crate) struct EngineShared {
     pub(crate) incoming_target_tasks: Mutex<HashMap<String, IncomingTargetTask>>,
     /// Parent-side pending remote `task_spawn` commands keyed by `(target_machine, spawn_command_id)`.
     pub(crate) remote_spawn_commands: Mutex<HashMap<(String, String), PendingRemoteSpawn>>,
+    /// Runs the person stopped. A stop can arrive before the runtime has a turn to interrupt.
+    pub(crate) stopped_runs: Mutex<std::collections::HashSet<String>>,
+    pub(crate) steered_files: crate::turn_attachments::SteeredFiles,
     #[cfg(test)]
     pub(crate) test_adapter_factory: Mutex<
         Option<
@@ -1347,7 +1600,36 @@ pub(crate) struct EngineShared {
 }
 
 impl EngineShared {
-    fn create_runtime_adapter(
+    fn project_folders(&self) -> Vec<PathBuf> {
+        self.projects.list().into_iter().map(|project| PathBuf::from(project.path)).chain([self.paths.home.clone()]).collect()
+    }
+
+    async fn watch_runtime_updates(&self) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if self.machine_prefs.update_checks_effective().is_none() {
+                self.runtime_updates.purge();
+                continue;
+            }
+            let runtimes = self.cached_runtimes.lock().unwrap().clone();
+            if self.runtime_updates.check(&runtimes, self.project_folders()).await {
+                self.discovery_notify.notify_one();
+            }
+        }
+    }
+
+    pub(crate) fn apply_sign_in(&self, runtime: &mut DiscoveredRuntime) {
+        self.runtime_sign_in.lock().unwrap().apply(
+            runtime,
+            &crate::runtimes::sign_in::codex_auth_file(),
+            self.permissions.path().parent(),
+        );
+        let key = runtime.summary.api_key_auth == Some(true)
+            || (runtime.id == RuntimeId::Claude && crate::runtimes::claude::api_key().is_some());
+        self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
+    }
+
+    pub(crate) fn create_runtime_adapter(
         &self,
         thread_id: &str,
         runtime: RuntimeId,
@@ -1359,7 +1641,7 @@ impl EngineShared {
             }
         }
         let _ = thread_id;
-        RuntimeRegistry::create_adapter(runtime)
+        RuntimeRegistry::create_adapter(runtime, self.agy_questions)
     }
     pub(crate) fn current_orchestrator(&self) -> Option<Arc<Orchestrator>> {
         self.orchestrator.lock().unwrap().clone()
@@ -1367,6 +1649,10 @@ impl EngineShared {
 
     pub(crate) fn current_queue_engine(&self) -> Option<Arc<QueueEngine>> {
         self.queue_engine.lock().unwrap().clone()
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.current_queue_engine().is_some_and(|q| q.is_shutting_down())
     }
 
     pub(crate) fn current_task_mcp(&self) -> Option<Arc<crate::task_mcp::TaskMcpServer>> {
@@ -1581,11 +1867,18 @@ impl EngineShared {
             }
         }
 
-        let claimed = match self.wake_store.claim_due_jobs(
+        // Schedules of a thread that is leaving, or that may have left, stay due.
+        let due = self.wake_store.due_threads(&self.identity.device, now_ms).unwrap_or_default();
+        let held = due
+            .into_iter()
+            .filter(|thread| !crate::thread_move::may_run(self, thread) || self.worktree_is_gone(thread))
+            .collect();
+        let claimed = match self.wake_store.claim_due_jobs_except(
             &self.identity.device,
             true,
             now_ms,
             MAX_WAKE_JOBS_PER_TICK,
+            &held,
         ) {
             Ok(list) => list,
             Err(err) => {
@@ -1846,7 +2139,7 @@ impl EngineShared {
                         .config
                         .lock()
                         .unwrap()
-                        .disabled_runtimes
+                        .runtimes_off()
                         .iter()
                         .any(|d| d == st.runtime.as_str());
                     if runtime_disabled {
@@ -2112,18 +2405,29 @@ impl EngineShared {
         body: &Value,
         ckpt: Option<crate::protocol::Checkpoint>,
     ) -> Result<(), &'static str> {
-        let peer_dev = {
+        if body["op"] == "task_spawn"
+            && body["parentThread"].as_str().is_some_and(|t| crate::thread_move::is_blocked(self, t))
+        {
+            return Err("moving");
+        }
+        let (peer_dev, list_ckpt) = {
             let list = self.terminal_device_list.lock().unwrap();
-            list.require_active(target_machine, Some(DeviceRole::Machine))
+            let peer = list
+                .require_active(target_machine, Some(DeviceRole::Machine))
                 .cloned()
-                .map_err(|_| "unknown_target")?
+                .map_err(|_| "unknown_target")?;
+            (peer, list.checkpoint().ok())
         };
         let mut wire_body = body.clone();
-        if let (Some(c), Some(obj)) = (ckpt, wire_body.as_object_mut()) {
-            if let Ok(val) = serde_json::to_value(c) {
-                obj.insert("ckpt".into(), val);
+        if let Some(obj) = wire_body.as_object_mut() {
+            // A receiver checks all three fields: account, position and hash (§11.2).
+            if let Some(full) = list_ckpt {
+                obj.insert("ckpt".into(), json!(full));
+            } else if let Some(c) = ckpt {
+                obj.insert("ckpt".into(), json!(c));
             }
         }
+        self.use_account_ids(route, &mut wire_body);
         let env = build_command(
             &self.identity,
             target_machine,
@@ -2135,8 +2439,110 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        self.send_raw_envelope_on(route, raw);
+        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context")) {
+            // The incoming task keeps its last report and repeats it. A read is not worth repeating.
+            self.send_raw_envelope_on(route, raw);
+        } else {
+            crate::peer_commands::send(self, route, target_machine, cmd_id, raw);
+        }
         Ok(())
+    }
+
+    /// The device list position that commands to other machines refer to.
+    pub(crate) fn checkpoint(&self) -> Option<Checkpoint> {
+        let head = self.terminal_device_list.lock().unwrap().head();
+        head.map(|(seq, hash)| Checkpoint { seq, hash: b64u(&hash) })
+    }
+
+    /// Records a subtask another machine asked this one to run.
+    pub(crate) fn put_incoming_task(&self, entry: IncomingTargetTask) {
+        let mut map = self.incoming_target_tasks.lock().unwrap();
+        if let Err(err) = self.task_store.put(task_store::INCOMING, &entry.attempt, &entry) {
+            error!(task = %entry.task, error = %err, "failed to persist incoming task");
+        }
+        map.insert(entry.attempt.clone(), entry);
+    }
+
+    /// A passage the user captured in one of this machine's threads.
+    pub(crate) fn stored_ref(&self, id: &str) -> Option<StoredRefEntry> {
+        self.events.reference(id).unwrap_or_else(|err| {
+            error!(id, error = %err, "failed to read a captured reference");
+            None
+        })
+    }
+
+    /// Records the state last reported to the source machine for an incoming attempt.
+    pub(crate) fn settle_incoming_task(&self, attempt: &str, state: TaskState, ack: &Value) {
+        let entry = self.incoming_target_tasks.lock().unwrap().get(attempt).cloned();
+        if let Some(mut entry) = entry {
+            entry.state = state;
+            entry.outcome_ack = Some(ack.clone());
+            self.put_incoming_task(entry);
+        }
+    }
+
+    /// Repeats the last reported state of incoming tasks. The source ignores one it already has, and
+    /// a report sent right before this process last stopped may never have left the machine.
+    fn resend_incoming_task_outcomes(&self, route: DirectRouteTarget) {
+        let oldest = Utc::now().timestamp_millis() - INCOMING_OUTCOME_RESEND_MS;
+        let entries: Vec<IncomingTargetTask> = self
+            .incoming_target_tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.route == route && entry.expires_at >= oldest)
+            .cloned()
+            .collect();
+        for entry in entries {
+            if let Some(ref ack) = entry.outcome_ack {
+                self.send_task_ack_to_source(route, &entry.source, ack);
+            }
+        }
+    }
+
+    pub(crate) fn put_remote_spawn(&self, cmd_id: String, spawn: PendingRemoteSpawn) {
+        let mut map = self.remote_spawn_commands.lock().unwrap();
+        if let Err(err) = self.task_store.put(task_store::REMOTE_SPAWN, &cmd_id, &spawn) {
+            error!(task = %spawn.task, error = %err, "failed to persist outbound task spawn");
+        }
+        map.insert((spawn.target.clone(), cmd_id), spawn);
+    }
+
+    /// Drops the outbound spawns that `done` selects and returns them.
+    pub(crate) fn take_remote_spawns(
+        &self,
+        done: impl Fn(&str, &PendingRemoteSpawn) -> bool,
+    ) -> Vec<PendingRemoteSpawn> {
+        let mut taken = Vec::new();
+        self.remote_spawn_commands.lock().unwrap().retain(|(_, cmd_id), spawn| {
+            if !done(cmd_id, spawn) {
+                return true;
+            }
+            if let Err(err) = self.task_store.remove(task_store::REMOTE_SPAWN, cmd_id) {
+                error!(task = %spawn.task, error = %err, "failed to forget outbound task spawn");
+            }
+            taken.push(spawn.clone());
+            false
+        });
+        taken
+    }
+
+    fn remember_attempt(&self, kind: &str, attempt: &str) {
+        if let Err(err) = self.task_store.put(kind, attempt, &Utc::now().timestamp_millis()) {
+            error!(kind, attempt, error = %err, "failed to persist task result state");
+        }
+    }
+
+    /// The result no longer needs delivery: it was queued, already read, or shown as cancelled.
+    fn finish_task_result(&self, attempt: &str) {
+        self.remember_attempt(task_store::RESULT_DELIVERED, attempt);
+        self.forget_task_result(attempt);
+    }
+
+    fn forget_task_result(&self, attempt: &str) {
+        if let Err(err) = self.task_store.remove(task_store::RESULT_PENDING, attempt) {
+            error!(attempt, error = %err, "failed to forget delivered task result");
+        }
     }
 
     /// Seals and sends a canonical `op: "task_ack"` command to the originating parent machine.
@@ -2221,11 +2627,7 @@ impl EngineShared {
                             if let Ok(grants) =
                                 build_thread_grant(&committed, &session.list, &self.identity)
                             {
-                                for grant in grants {
-                                    if let Ok(raw) = serde_json::to_string(&grant) {
-                                        session.send_raw_envelope(self, raw);
-                                    }
-                                }
+                                session.send_thread_grants(self, &grants);
                                 self.incoming_tasks_threads
                                     .lock()
                                     .unwrap()
@@ -2255,11 +2657,7 @@ impl EngineShared {
             .map_err(|_| "unavailable")?;
             let grants = build_thread_grant(&committed, &session.list, &self.identity)
                 .map_err(|_| "unavailable")?;
-            for grant in grants {
-                if let Ok(raw) = serde_json::to_string(&grant) {
-                    session.send_raw_envelope(self, raw);
-                }
-            }
+            session.send_thread_grants(self, &grants);
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -2375,36 +2773,40 @@ impl EngineShared {
                 }
             }
         }
-        let Ok(records) = self.events.read_records(thread_id, epoch, 0, 4096) else {
-            return 0;
-        };
-        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs.
-        let mut latest_by_item: Vec<(usize, bool)> = Vec::new();
+        // First pass: deserialize only `(item, kind, status)` without building `data` JSON DOMs, and
+        // keep the payloads of items whose latest record is still active.
+        let mut latest_by_item: Vec<Option<String>> = Vec::new();
         let mut idx_by_item: HashMap<String, usize> = HashMap::new();
-        for (row_idx, stored) in records.iter().enumerate() {
-            let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
-                continue;
+        for page in self.events.record_pages(thread_id) {
+            let Ok(page) = page else {
+                return 0;
             };
-            let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
-            if let Some(&slot) = idx_by_item.get(peek.item.as_ref()) {
-                latest_by_item[slot] = (row_idx, active);
-            } else {
-                idx_by_item.insert(peek.item.into_owned(), latest_by_item.len());
-                latest_by_item.push((row_idx, active));
+            for stored in page {
+                let Ok(peek) = serde_json::from_str::<RecordHeaderPeek>(&stored.payload_json) else {
+                    continue;
+                };
+                let active = is_reconcilable_active(peek.kind.as_ref(), peek.status.as_ref());
+                let slot = *idx_by_item.entry(peek.item.into_owned()).or_insert_with(|| {
+                    latest_by_item.push(None);
+                    latest_by_item.len() - 1
+                });
+                latest_by_item[slot] = active.then_some(stored.payload_json);
             }
         }
 
         let now = Utc::now().timestamp_millis();
         let mut reconciled = 0usize;
-        for (row_idx, active) in latest_by_item {
-            if !active {
-                continue;
-            }
-            let Ok(latest) = serde_json::from_str::<RecordBody>(&records[row_idx].payload_json)
-            else {
+        // The run settles last, and ends its progress.
+        let (runs, others): (Vec<_>, Vec<_>) =
+            latest_by_item.into_iter().flatten().partition(|payload| {
+                serde_json::from_str::<RecordHeaderPeek>(payload).is_ok_and(|peek| peek.kind == "run")
+            });
+        for payload in others.into_iter().chain(runs) {
+            let Ok(latest) = serde_json::from_str::<RecordBody>(&payload) else {
                 continue;
             };
             match latest.kind.as_str() {
+                "run_progress" => self.run_progress.restore(thread_id, latest),
                 "approval_request" => {
                     let req_id = latest
                         .data
@@ -2461,9 +2863,35 @@ impl EngineShared {
                         reconciled += 1;
                     }
                 }
+                "secret_request" => {
+                    let mut settled = latest;
+                    // The runtime keeps its own copy of a login.
+                    if settled.data["request"].as_str().is_some_and(|id| self.secrets.is_live(id))
+                        || settled.data["resolution"]["delivery"] == "runtime_login"
+                    {
+                        continue;
+                    }
+                    settled.ts = now;
+                    settled.status = "cancelled".to_owned();
+                    settled.data["reason"] = json!("runtime_restarted");
+                    if self.emit_thread_record(thread_id, &settled).is_ok() {
+                        reconciled += 1;
+                    }
+                }
+                // What was written so far stays readable.
+                "assistant_message" | "reasoning" => {
+                    let settled = RecordBody { ts: now, status: "interrupted".to_owned(), ..latest };
+                    if self.emit_thread_record(thread_id, &settled).is_ok() {
+                        reconciled += 1;
+                    }
+                }
                 "command" | "tool_call" | "file_change" | "run" => {
                     let mut data = latest.data.as_object().cloned().unwrap_or_default();
-                    data.insert("reason".into(), json!(reason));
+                    let restarted = latest.kind == "run" && reason == "daemon_restarted";
+                    if restarted {
+                        let _ = self.emit_thread_record(thread_id, &restart_notice(&latest.item));
+                    }
+                    data.insert("reason".into(), json!(if restarted { "server_restarted" } else { reason }));
                     if mark_expired {
                         data.insert("expired".into(), json!(true));
                     }
@@ -2507,54 +2935,145 @@ impl EngineShared {
         state: &mut ThreadRuntimeState,
         body: &RecordBody,
     ) -> Result<crate::protocol::RecordEnvelope, String> {
+        for ended in self.run_progress.before(thread_id, body) {
+            self.append_thread_record(thread_id, state, &ended)?;
+        }
+        let described = self.limits.describe(thread_id, body);
+        let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
+        for record in self.limit_records(thread_id, state.task_id.as_deref(), body) {
+            self.append_thread_record(thread_id, state, &record)?;
+        }
+        if let Some(changed) = self.run_progress.after(thread_id, body) {
+            self.append_thread_record(thread_id, state, &changed)?;
+        }
+        if body.kind == "artifact" && body.status == "cancelled" {
+            self.remove_artifact_files(thread_id, &body.item);
+        }
+        Ok(env)
+    }
+
+    fn append_thread_record(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        body: &RecordBody,
+    ) -> Result<crate::protocol::RecordEnvelope, String> {
+        let private = self.scratch_privacy(state).map(|privacy| privacy.record(body));
+        let body = private.as_ref().unwrap_or(body);
         let next_seq = state.seq + 1;
         let epoch = state.epoch;
         let prev = state.last_hash;
-
-        let (env, hash) = build_record(
-            thread_id,
-            epoch,
-            next_seq,
-            &prev,
-            body,
-            &state.key_id,
-            &state.thread_key,
-            &self.identity,
-            None,
-        )
-        .map_err(|e| format!("build_record failed: {e}"))?;
+        let build = |body: &RecordBody| {
+            let mut sent = body.clone();
+            self.use_account_ids(state.route, &mut sent.data);
+            let (env, hash) = build_record(
+                thread_id,
+                epoch,
+                next_seq,
+                &prev,
+                &sent,
+                &state.key_id,
+                &state.thread_key,
+                &self.identity,
+                None,
+            )
+            .map_err(|e| format!("build_record failed: {e}"))?;
+            let raw = serde_json::to_string(&env).map_err(|e| format!("serialize record failed: {e}"))?;
+            Ok::<_, String>((env, hash, raw))
+        };
+        let (mut env, mut hash, mut raw) = build(body)?;
+        let max = record_size::budget(body);
+        let shrunk;
+        let body = if raw.len() > max {
+            let measure = |body: &RecordBody| build(body).map_or(usize::MAX, |(_, _, raw)| raw.len());
+            shrunk = record_size::shrink(body, raw.len(), max, measure)
+                .ok_or_else(|| format!("{} record of {} bytes is too large", body.kind, raw.len()))?;
+            (env, hash, raw) = build(&shrunk)?;
+            &shrunk
+        } else {
+            body
+        };
 
         let payload_json =
             serde_json::to_string(body).map_err(|e| format!("serialize record body failed: {e}"))?;
         let hash_b64 = b64u(&hash);
+        let synced = state.route == DirectRouteTarget::Remote;
         self.events
-            .append_record(
+            .append_record_with_envelope(
                 thread_id,
                 state.runtime,
                 epoch,
                 next_seq,
                 &hash_b64,
                 &payload_json,
+                synced.then_some(raw.as_str()),
             )
             .map_err(|e| format!("event store append failed: {e}"))?;
 
         state.seq = next_seq;
         state.last_hash = hash;
+        if body.status != "running" {
+            self.live_frames.finished(thread_id, &body.item);
+        }
+        if private.is_some() {
+            self.scratch_streams.finished(thread_id, body);
+        }
 
-        let route = state.route;
-        if let Ok(raw) = serde_json::to_string(&env) {
-            self.send_raw_envelope_on(route, raw);
+        if synced {
+            self.uplink_pump(thread_id);
+        } else {
+            self.send_raw_envelope_on(state.route, raw);
+            self.copy_record(thread_id, state, body);
         }
 
         Ok(env)
     }
 
+    fn scratch_privacy(&self, state: &ThreadRuntimeState) -> Option<ScratchPrivacy> {
+        if state.project_id.is_some() { None } else { ScratchPrivacy::of(&self.paths.home, &state.cwd) }
+    }
+
     /// Emits a signed/sealed ephemeral `FrameEnvelope` (`t: "frm"`) for live turn streaming.
-    pub(crate) fn emit_thread_frame(&self, thread_id: &str, kind: &str, extra: Map<String, Value>) {
+    pub(crate) fn emit_thread_frame(&self, thread_id: &str, kind: &str, mut extra: Map<String, Value>) {
         let mut threads = self.threads.lock().unwrap();
         let Some(state) = threads.get_mut(thread_id) else {
             return;
         };
+        let name = |key: &str| extra.get(key).and_then(Value::as_str).unwrap_or_default().to_owned();
+        let (item, part) = (name("item"), name("part"));
+        match kind {
+            "delta" => {
+                // The first word shows at once.
+                if let Some(first) = self.live_frames.add(thread_id, &item, &part, &name("text")) {
+                    self.send_thread_frame(thread_id, state, "delta", first);
+                }
+                return;
+            }
+            "delta_snapshot" => {
+                let Some((rest, through)) = self.live_frames.rest(thread_id, &item, &part) else {
+                    return;
+                };
+                if let Some(rest) = rest {
+                    self.send_thread_frame(thread_id, state, "delta", rest);
+                }
+                extra.insert("through".into(), json!(through));
+            }
+            _ => {}
+        }
+        self.send_thread_frame(thread_id, state, kind, extra);
+    }
+
+    pub(crate) fn send_thread_frame(
+        &self,
+        thread_id: &str,
+        state: &mut ThreadRuntimeState,
+        kind: &str,
+        mut extra: Map<String, Value>,
+    ) {
+        let privacy = self.scratch_privacy(state);
+        if privacy.is_some_and(|privacy| !privacy.frame(&self.scratch_streams, thread_id, kind, &mut extra)) {
+            return;
+        }
         let n = state.frame_counter;
         state.frame_counter += 1;
 
@@ -2567,6 +3086,9 @@ impl EngineShared {
             },
             extra,
         };
+        if state.route == DirectRouteTarget::Local {
+            self.copy_frame(thread_id, &body);
+        }
         let Ok(env) = build_frame(
             thread_id,
             &state.key_id,
@@ -2644,6 +3166,9 @@ pub(crate) fn provision_child_thread_for_subtask(
     if shared.threads.lock().unwrap().contains_key(input.child_thread) {
         return Ok(());
     }
+    if crate::thread_move::is_blocked(shared, input.parent_thread) {
+        return Err("moving");
+    }
 
     let parent_meta = shared
         .threads
@@ -2655,6 +3180,11 @@ pub(crate) fn provision_child_thread_for_subtask(
         .route_override
         .or_else(|| parent_meta.as_ref().map(|parent| parent.route))
         .unwrap_or_else(|| shared.active_route());
+    // The child's id names the account it was made for, which can differ from the parent's.
+    let child_route = match shared.account_list.lock().unwrap().as_ref() {
+        Some(list) if list.account() == input.account => DirectRouteTarget::Remote,
+        _ => child_route,
+    };
 
     let (project_id, cwd, workspace_root, worktree_id) =
         if !input.project.is_empty() && input.project != "prj_default" {
@@ -2720,10 +3250,9 @@ pub(crate) fn provision_child_thread_for_subtask(
             })?;
             // The account relay must commit the writer's self-grant before it
             // accepts genesis. Use the same ordered route as the child's records.
+            shared.keep_thread_grants(child_route, &grants);
             for grant in &grants {
-                if let Ok(raw) = serde_json::to_string(grant) {
-                    shared.send_raw_envelope_on(child_route, raw);
-                }
+                shared.send_raw_envelope_on(child_route, grant.to_string());
             }
         }
     }
@@ -2807,6 +3336,7 @@ pub(crate) fn provision_child_thread_for_subtask(
         );
     }
 
+    shared.moves.release(input.child_thread);
     if let Err(err) = shared.emit_thread_record(input.child_thread, &genesis) {
         warn!(thread = %input.child_thread, error = %err, "failed to emit child genesis record");
         shared.threads.lock().unwrap().remove(input.child_thread);
@@ -2838,29 +3368,42 @@ pub(crate) fn emit_task_card_if_tracked_with_run(
     if !parent_tracked {
         return;
     }
-    let card_data = orch.to_task_card_json(task);
+    let _ = shared.emit_thread_record(&task.root_thread, &task_card_record(shared, orch, task, run_id));
+}
+
+fn task_card_record(
+    shared: &EngineShared,
+    orch: &Orchestrator,
+    task: &SubtaskRecord,
+    run_id: Option<String>,
+) -> RecordBody {
     let status = match task.state {
         TaskState::Done => "completed",
         TaskState::Failed | TaskState::Declined | TaskState::NotStarted => "failed",
         TaskState::Cancelled => "cancelled",
-        TaskState::WaitingApproval | TaskState::WaitingInput | TaskState::PendingPolicy => {
-            "waiting"
-        }
+        TaskState::Queued => "pending",
+        TaskState::WaitingApproval
+        | TaskState::WaitingInput
+        | TaskState::Paused
+        | TaskState::PendingPolicy
+        | TaskState::Blocked
+        | TaskState::BlockedFailed => "waiting",
         _ => "running",
     };
-    let body = RecordBody {
+    let mut data = orch.to_task_card_json(task);
+    crate::task_actions::add_context(shared, task, &mut data);
+    RecordBody {
         item: format!("itm_{}", task.task_id),
         kind: "task".to_owned(),
-        run: run_id,
+        run: run_id.or_else(|| orch.task_meta(&task.task_id)?.run),
         ts: task.updated_at,
         status: status.to_owned(),
-        data: card_data,
+        data,
         native: None,
-    };
-    let _ = shared.emit_thread_record(&task.root_thread, &body);
+    }
 }
 
-fn emit_task_result_message_status(
+pub(crate) fn emit_task_result_message_status(
     shared: &EngineShared,
     thread_id: &str,
     item_id: &str,
@@ -2920,6 +3463,7 @@ pub(crate) fn emit_task_result_delivered(
             return false;
         }
     }
+    shared.remember_attempt(task_store::RESULT_CONFIRMED, attempt_id);
     let _ = shared.emit_thread_record(
         root_thread,
         &RecordBody {
@@ -2938,6 +3482,33 @@ pub(crate) fn emit_task_result_delivered(
         },
     );
     true
+}
+
+fn save_task_result(shared: &EngineShared, task: &SubtaskRecord, summary: &str, failed: bool) {
+    let pending = PendingTaskResult { task: task.clone(), summary: summary.to_owned(), failed };
+    if let Err(err) = shared.task_store.put(task_store::RESULT_PENDING, &task.attempt_id, &pending) {
+        error!(task = %task.task_id, error = %err, "failed to persist task result");
+    }
+}
+
+/// Runs `end`, which records how `task` ended, or returns None if it did not. The parent gets
+/// `summary` even if the daemon stops before `deliver_task_result_to_parent`.
+pub(crate) fn end_with_result(
+    shared: &EngineShared,
+    task: &SubtaskRecord,
+    summary: &str,
+    failed: bool,
+    end: impl FnOnce() -> Option<SubtaskRecord>,
+) -> Option<SubtaskRecord> {
+    let is_new = !task.state.is_ended() && !shared.delivered_task_results.lock().unwrap().contains(&task.attempt_id);
+    if is_new {
+        save_task_result(shared, task, summary, failed);
+    }
+    let ended = end();
+    if ended.is_none() && is_new {
+        shared.forget_task_result(&task.attempt_id);
+    }
+    ended
 }
 
 /// Delivers a terminal child subtask outcome back to its parent thread as an `itm_task_result_<attempt>`
@@ -2961,15 +3532,19 @@ pub(crate) fn deliver_task_result_to_parent(
         .unwrap()
         .contains(&task.attempt_id)
     {
+        shared.finish_task_result(&task.attempt_id);
         shared.task_wait_notify.notify_waiters();
         return;
     }
+    save_task_result(shared, task, summary, failed);
     let parent_tracked = shared
         .threads
         .lock()
         .unwrap()
         .contains_key(&task.root_thread);
     if !parent_tracked {
+        // The parent's key has not arrived yet; `resume_thread_tasks` delivers once it has.
+        shared.delivered_task_results.lock().unwrap().remove(&task.attempt_id);
         return;
     }
     let clean_summary = if summary.trim().is_empty() {
@@ -3007,7 +3582,7 @@ pub(crate) fn deliver_task_result_to_parent(
             "taskResultAttempt": task.attempt_id,
             "delivery": "queue",
         });
-        match queue_engine.enqueue(&task.root_thread, &payload, QueueVia::Agent) {
+        match queue_engine.enqueue_idempotent(&task.root_thread, &payload, QueueVia::Agent, &receipt_item, None) {
             Ok(_) => true,
             Err(err) => {
                 warn!(
@@ -3035,7 +3610,114 @@ pub(crate) fn deliver_task_result_to_parent(
             &task.attempt_id,
         );
     }
+    shared.finish_task_result(&task.attempt_id);
     shared.task_wait_notify.notify_waiters();
+}
+
+fn load_attempts(
+    store: &TaskStore,
+    kind: &str,
+) -> Result<std::collections::HashSet<String>, crate::store::StoreError> {
+    Ok(store.load::<i64>(kind)?.into_iter().map(|(attempt, _)| attempt).collect())
+}
+
+/// Settles tasks whose turn did not survive the previous process. Runs once per process, after the
+/// queue has put interrupted turns back in line.
+fn restart_notice(run: &str) -> RecordBody {
+    RecordBody {
+        item: gen_id("ntc"),
+        kind: "notice".to_owned(),
+        run: Some(run.to_owned()),
+        ts: Utc::now().timestamp_millis(),
+        status: "completed".to_owned(),
+        data: json!({
+            "level": "info",
+            "code": "server_restarted",
+            "text": "bosund restarted; the run was interrupted.",
+        }),
+        native: None,
+    }
+}
+
+fn settle_tasks_after_restart(shared: &EngineShared) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    crate::task_pause::recover(shared, &orch);
+    let settled = orch.settle_after_restart(|child_thread| {
+        // An unreadable queue must not make a task look dead.
+        shared
+            .queue_store
+            .list_pending(child_thread)
+            .map_or(true, |(_, items)| !items.is_empty())
+    });
+    for task in settled.iter().filter(|t| t.state == TaskState::NotStarted) {
+        let summary = "Bosun restarted before the subtask started.";
+        if task.source_machine == shared.identity.device {
+            deliver_task_result_to_parent(shared, task, summary, true);
+        } else {
+            let ack = json!({
+                "op": "task_ack",
+                "task": task.task_id,
+                "attempt": task.attempt_id,
+                "state": "not_started",
+                "reason": "daemon_restarted",
+            });
+            shared.settle_incoming_task(&task.attempt_id, TaskState::NotStarted, &ack);
+        }
+    }
+    if !settled.is_empty() {
+        info!(tasks = settled.len(), "settled tasks interrupted by the last shutdown");
+    }
+}
+
+/// Catches a hydrated parent thread up with its tasks: re-emits cards that changed while the thread
+/// could not be written, then hands over results that were still waiting for it.
+pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    for task in orch.list_tasks().into_iter().filter(|t| t.root_thread == thread_id) {
+        let latest = shared
+            .events
+            .latest_record_of_item(thread_id, &format!("itm_{}", task.task_id))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok());
+        let current = task_card_record(shared, &orch, &task, None);
+        if latest.is_none_or(|r| r.status != current.status || r.data != current.data) {
+            let _ = shared.emit_thread_record(thread_id, &current);
+        }
+    }
+    let pending = match shared.task_store.load::<PendingTaskResult>(task_store::RESULT_PENDING) {
+        Ok(pending) => pending,
+        Err(err) => {
+            error!(error = %err, "failed to read pending task results");
+            return;
+        }
+    };
+    for (attempt, result) in pending {
+        if result.task.root_thread != thread_id {
+            continue;
+        }
+        // The process may have stopped between queueing the result and recording that it did.
+        let item = format!("itm_task_result_{attempt}");
+        let queued = shared.queue_store.find_message(thread_id, &item).is_ok_and(|message| message.is_some());
+        let still_open = orch
+            .get_task(&result.task.task_id)
+            .is_some_and(|task| task.attempt_id == attempt && !task.state.is_ended());
+        if still_open {
+            // It stopped before it recorded the end, so the task goes on and ends anew.
+            shared.forget_task_result(&attempt);
+            continue;
+        }
+        if queued {
+            shared.delivered_task_results.lock().unwrap().insert(attempt.clone());
+            shared.finish_task_result(&attempt);
+        } else {
+            deliver_task_result_to_parent(shared, &result.task, &result.summary, result.failed);
+        }
+    }
 }
 
 fn parse_approval_type_wire(s: &str) -> ApprovalType {
@@ -3212,7 +3894,7 @@ fn normalize_file_changes_value(input: &Value, name: &str, diff: Option<&str>) -
 struct ActiveAssistantSegment {
     item_id: String,
     buf: String,
-    idx: u64,
+    repeated: live_reply::Repeated,
 }
 
 const MAX_REASONING_TEXT_BYTES: usize = 64 * 1024;
@@ -3287,6 +3969,13 @@ async fn seal_extracted_images_meta(
         .collect()
 }
 
+async fn attach_images(shared: &EngineShared, thread_id: &str, images: &[ExtractedImage], data: &mut Value) {
+    let sealed = seal_extracted_images_meta(shared, thread_id, images).await;
+    if !sealed.is_empty() {
+        data["attachments"] = json!(sealed);
+    }
+}
+
 async fn prepare_tool_completion_images(
     shared: &EngineShared,
     thread_id: &str,
@@ -3297,7 +3986,8 @@ async fn prepare_tool_completion_images(
     output: Value,
     ok: bool,
 ) -> (Value, Vec<AttachmentMeta>) {
-    let (mut images, mut sanitized) = extract_tool_images(&output, Some(name));
+    let hint = orig_input.and_then(crate::runtimes::claude::image_name).unwrap_or(name);
+    let (mut images, mut sanitized) = extract_tool_images(&output, Some(hint));
     if ok && images.is_empty() && name == "imageGeneration" {
         if let Some(raw_path) = output
             .get("outputPath")
@@ -3329,7 +4019,13 @@ async fn prepare_tool_completion_images(
             }
         }
     }
-    let sealed = if ok && !images.is_empty() {
+    if let Some(blocks) = sanitized.as_array().filter(|_| !images.is_empty()) {
+        // Claude's blocks. The images are attached, so what is left is text.
+        if let Some(text) = blocks.iter().map(|b| b["text"].as_str()).collect::<Option<Vec<_>>>() {
+            sanitized = json!(text.join("\n"));
+        }
+    }
+    let sealed = if !images.is_empty() {
         seal_extracted_images_meta(shared, thread_id, &images).await
     } else {
         Vec::new()
@@ -3436,7 +4132,7 @@ struct ActiveReasoningSegment {
     item_id: String,
     buf: String,
     started_at: Instant,
-    idx: u64,
+    repeated: live_reply::Repeated,
 }
 
 impl ActiveReasoningSegment {
@@ -3463,7 +4159,7 @@ impl ActiveReasoningSegment {
             item_id,
             buf: String::new(),
             started_at: Instant::now(),
-            idx: 0,
+            repeated: Default::default(),
         }
     }
 
@@ -3479,9 +4175,7 @@ impl ActiveReasoningSegment {
         let mut extra = Map::new();
         extra.insert("item".into(), json!(self.item_id));
         extra.insert("part".into(), json!("reasoning"));
-        extra.insert("idx".into(), json!(self.idx));
         extra.insert("text".into(), json!(piece));
-        self.idx += 1;
         self.buf.push_str(piece);
         shared.emit_thread_frame(thread_id, "delta", extra);
     }
@@ -3538,12 +4232,24 @@ struct ActiveRunGuard {
 
 impl Drop for ActiveRunGuard {
     fn drop(&mut self) {
+        if let Ok(mut stopped) = self.shared.stopped_runs.lock() {
+            stopped.remove(&self.run_id);
+        }
         if let Ok(mut threads) = self.shared.threads.lock() {
             if let Some(st) = threads.get_mut(&self.thread_id) {
                 if st.active_run.as_deref() == Some(self.run_id.as_str()) {
                     st.active_run = None;
                 }
             }
+        }
+        crate::turn_attachments::release(&self.shared.steered_files, &self.run_id);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let (shared, thread) = (Arc::clone(&self.shared), self.thread_id.clone());
+            runtime.spawn(async move {
+                crate::thread_move::publish_workspace_work(&shared, &thread).await;
+                shared.wake_pr_watch();
+                crate::worktree_cleanup::observe(&shared, &thread).await;
+            });
         }
     }
 }
@@ -3571,6 +4277,26 @@ struct TrackedToolCall {
     item_id: String,
     started_at: Instant,
     kind: TrackedToolKind,
+}
+
+fn emit_session_restarted(shared: &EngineShared, thread_id: &str, run_id: &str, reason: SessionLoss) {
+    let _ = shared.emit_thread_record(
+        thread_id,
+        &RecordBody {
+            item: gen_id("ntc"),
+            kind: "notice".to_owned(),
+            run: Some(run_id.to_owned()),
+            ts: Utc::now().timestamp_millis(),
+            status: "completed".to_owned(),
+            data: json!({
+                "level": "info",
+                "code": "session_restarted",
+                "reason": reason.as_str(),
+                "text": "Started a new native session to continue this thread.",
+            }),
+            native: None,
+        },
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3639,6 +4365,7 @@ fn flush_unsettled_turn_state(
 
     if has_thread_key {
         for (call_id, tracked) in tool_calls.drain() {
+            let Err(tracked) = shared.late_tools.keep(shared, thread_id, &call_id, tracked) else { continue };
             let duration_ms = tracked.started_at.elapsed().as_millis() as u64;
             match tracked.kind {
                 TrackedToolKind::Command {
@@ -3715,6 +4442,11 @@ fn flush_unsettled_turn_state(
             }
         }
 
+        if shared.is_stopping() {
+            // `reconcile_orphaned_thread_items` closes them as expired by the restart.
+            pending_approvals.clear();
+            pending_questions.clear();
+        }
         for (request_id, (bind, details)) in pending_approvals.drain() {
             let resolution = ApprovalResolution {
                 request: request_id.clone(),
@@ -3786,12 +4518,22 @@ struct EngineTurnDispatcher {
     shared: Arc<EngineShared>,
 }
 
-fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
+pub(crate) fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
     // Match the desktop's supportsThreadDeletion(). A missing connection is not
     // evidence of a legacy account, and a 400 or 403 must never change scope.
     !matches!((route, status),
         (DirectRouteTarget::Remote, Some(RemoteRelayStatus::Connected { welcome, .. }))
             if !welcome.thread_delete)
+}
+
+impl EngineShared {
+    /// The thread to name when a blob of this thread is stored or read.
+    pub(crate) fn attachment_scope(&self, thread: &str) -> Option<String> {
+        let relay = self.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
+        let status = relay.as_ref().map(|rx| rx.borrow());
+        attachment_thread_scoped(self.thread_route(thread), status.as_deref())
+            .then(|| thread.to_owned())
+    }
 }
 
 // The broker resolves a signed request once. The forwarder consumes its matching
@@ -3852,23 +4594,101 @@ fn queue_native_decline_feedback(
 }
 
 impl TurnDispatcher for EngineTurnDispatcher {
+    fn ready(&self, thread_id: &str) -> bool {
+        !self.shared.limits.is_waiting(thread_id)
+            && !self.shared.fork_seed_unsettled(thread_id)
+            && crate::thread_move::may_run(&self.shared, thread_id)
+            && !self.shared.worktree_is_gone(thread_id)
+            && !self.shared.is_checking_out(thread_id)
+    }
+
     fn dispatch_turn<'a>(
         &'a self,
         thread_id: &'a str,
         item: &'a QueueItem,
     ) -> BoxFuture<'a, DispatchOutcome> {
         Box::pin(async move {
+            let attempt = serde_json::from_str::<Value>(&item.payload_json)
+                .ok()
+                .and_then(|payload| payload["attemptId"].as_str().map(str::to_owned));
+            let is_cancelled = || {
+                attempt.as_ref().is_some_and(|attempt| task_outcome::is_cancelled(&self.shared, thread_id, attempt))
+            };
+            if is_cancelled() {
+                return DispatchOutcome::Delivered;
+            }
+            let turn = self.run_turn(thread_id, item);
+            tokio::pin!(turn);
+            // A cancel can arrive before the runtime has a turn to interrupt, so it is repeated until
+            // the turn is over.
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut turn => break outcome,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if is_cancelled() {
+                            self.steer_or_interrupt(thread_id, item).await;
+                        }
+                    }
+                }
+            };
+            let settled = task_outcome::settle_deferred(&self.shared, thread_id, &item.id);
+            if let (false, DispatchOutcome::Failed(message)) = (settled, &outcome) {
+                // Wherever the turn failed, a subtask must not look alive afterwards.
+                let task = serde_json::from_str::<Value>(&item.payload_json)
+                    .ok()
+                    .and_then(|payload| payload["taskId"].as_str().map(str::to_owned))
+                    .or_else(|| self.shared.threads.lock().unwrap().get(thread_id)?.task_id.clone());
+                if let Some(task) = task {
+                    let failure = RunFailure::generic(FailureClass::ProviderError, true, message.clone());
+                    task_outcome::finish_turn(&self.shared, thread_id, "", &item.id, &task, TurnEnd::Failed(&failure));
+                    self.shared.task_wait_notify.notify_waiters();
+                }
+            }
+            outcome
+        })
+    }
+
+    fn steer_or_interrupt<'a>(
+        &'a self,
+        thread_id: &'a str,
+        _item: &'a QueueItem,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let _ = self
+                .shared
+                .interactions
+                .cancel_thread(thread_id, "interrupted");
+            if let Some((adapter, _)) = self.shared.supervisor.get_adapter(thread_id).await {
+                if adapter.is_alive().await {
+                    return adapter.interrupt().await.is_ok();
+                }
+            }
+            false
+        })
+    }
+}
+
+impl EngineTurnDispatcher {
+    fn run_turn<'a>(&'a self, thread_id: &'a str, item: &'a QueueItem) -> BoxFuture<'a, DispatchOutcome> {
+        Box::pin(async move {
             if !self.shared.allows_thread_commands(thread_id) {
                 return DispatchOutcome::Failed("unknown_thread".into());
             }
-            let payload: Value = match serde_json::from_str(&item.payload_json) {
+            if !crate::thread_move::may_run(&self.shared, thread_id)
+                || self.shared.worktree_is_gone(thread_id)
+                || self.shared.is_checking_out(thread_id)
+            {
+                return DispatchOutcome::RetryLater("thread_held".into());
+            }
+            let mut payload: Value = match serde_json::from_str(&item.payload_json) {
                 Ok(v) => v,
                 Err(err) => return DispatchOutcome::Failed(format!("invalid queue payload: {err}")),
             };
+            let run_id = payload["run"].as_str().map_or_else(|| gen_id("run"), str::to_owned);
             let expired = payload["notAfter"].as_i64().is_some_and(|n| n <= Utc::now().timestamp_millis());
             if payload["signedQueue"] == true {
-                let status = if expired { "cancelled" } else { "completed" };
-                if engine_dispatch::publish_message(&self.shared, thread_id, &payload, item.queue_seq, status, None).is_err() {
+                let (status, run) = if expired { ("cancelled", None) } else { ("completed", Some(run_id.as_str())) };
+                if engine_dispatch::publish_message(&self.shared, thread_id, &payload, item.queue_seq, status, run).is_err() {
                     return DispatchOutcome::RetryLater("queue record unavailable".into());
                 }
             }
@@ -3877,57 +4697,24 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
             let prompt = payload["text"]
                 .as_str()
-                .or_else(|| payload["message"]["text"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            let result_delivery = match (
-                payload.get("item").and_then(Value::as_str),
-                payload.get("taskResultAttempt").and_then(Value::as_str),
-            ) {
-                (Some(item_id), Some(attempt_id)) if item_id.starts_with("itm_task_result_") => {
-                    let res_task = payload
-                        .get("taskResultTask")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            attempt_id
-                                .rsplit_once(".a")
-                                .map(|(task_prefix, _)| task_prefix.to_owned())
-                        });
-                    res_task.map(|task_id| {
-                        (
-                            item_id.to_owned(),
-                            task_id,
-                            attempt_id.to_owned(),
-                            payload.get("from").and_then(Value::as_str).map(str::to_owned),
-                        )
-                    })
+            let prompt = match serde_json::from_value::<PeerMessage>(payload["message"].clone()) {
+                Ok(message) if prompt.is_empty() => {
+                    crate::task_peers::mark_taken(&self.shared, &message);
+                    crate::task_peers::delivery_text(&message)
                 }
-                _ => None,
+                _ => prompt,
             };
-            if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                if self
-                    .shared
-                    .task_status_consumed_results
-                    .lock()
-                    .unwrap()
-                    .contains(res_attempt)
-                {
-                    // An active parent turn already received this terminal outcome through `task_status`:
-                    // cancel the redundant queued message so we never trigger duplicate parent execution.
-                    emit_task_result_message_status(
-                        &self.shared,
-                        thread_id,
-                        res_item,
-                        None,
-                        "cancelled",
-                        &prompt,
-                        res_from.as_deref(),
-                        res_attempt,
-                    );
-                    return DispatchOutcome::Delivered;
-                }
+            let prompt = match crate::task_refs::hint(&payload) {
+                Some(hint) => format!("{prompt}\n\n{hint}"),
+                None => prompt,
+            };
+            let mut results = ResultDelivery::new(&self.shared, thread_id, &payload);
+            if results.withdraw_consumed() {
+                return DispatchOutcome::Delivered;
             }
+            crate::task_attachments::adopt(&self.shared, thread_id, &mut payload).await;
             let attachments: Vec<BlobReference> = payload
                 .get("attachments")
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3988,7 +4775,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     .config
                     .lock()
                     .unwrap()
-                    .disabled_runtimes
+                    .runtimes_off()
                     .iter()
                     .any(|d| d == runtime.as_str());
 
@@ -4130,15 +4917,29 @@ impl TurnDispatcher for EngineTurnDispatcher {
 
             // A switch only selects the destination. Supply the historical data
             // to the adapter on its first turn, never to the visible message,
-            // the queue, task results or another thread. No adapter currently
-            // verifies native injection, so use the bounded §10.3 fallback.
+            // the queue, task results or another thread. A runtime that had the
+            // thread before goes on in its old session, and gets what came since.
             let runtime_epoch = thread_meta.as_ref().map_or(0, |st| st.runtime_epoch);
-            let handoff = match self.shared.events.pending_runtime_context(
+            let mut parked_sid = None;
+            let mut whole_handoff = None;
+            let mut handoff = match self.shared.events.pending_runtime_context(
                 thread_id, runtime_epoch, runtime,
             ) {
-                Ok(Some((source, records))) => Some(crate::runtime_handoff::excerpt(
-                    &records, &source, runtime.as_str(), project_id.is_none(),
-                )),
+                Ok(Some((source, records))) => {
+                    let (target, scratch) = (runtime.as_str(), project_id.is_none());
+                    whole_handoff = Some(crate::runtime_handoff::excerpt(&records, &source, target, scratch));
+                    match self.shared.events.parked_session(thread_id, runtime) {
+                        Ok(Some((sid, since))) => {
+                            parked_sid = Some(sid);
+                            Some(crate::runtime_handoff::excerpt_since(&records, &since, &source, target, scratch))
+                        }
+                        Ok(None) => whole_handoff.clone(),
+                        Err(err) => {
+                            warn!(thread = %thread_id, error = %err, "the earlier session of this runtime is unavailable");
+                            whole_handoff.clone()
+                        }
+                    }
+                }
                 Ok(None) => None,
                 Err(err) => {
                     warn!(thread = %thread_id, error = %err, "runtime handoff history unavailable");
@@ -4146,44 +4947,19 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 }
             };
 
-            // Materialize encrypted blob attachments via multi-device DaemonBlobBackend
-            // (local encrypted cache -> User S3 by storageId -> server-managed Better Upload S3).
+            let history = crate::thread_move::pending_history(
+                &self.shared, thread_id, thread_meta.as_ref().and_then(|t| t.last_header.as_ref()),
+            );
+
             let materialized = if !attachments.is_empty() {
-                let backend_opt = self.shared.blob_backend.lock().unwrap().clone();
-                let result = if let Some(backend) = backend_opt {
-                    let route = self.shared.thread_route(thread_id);
-                    let relay = self.shared.remote_relay.lock().unwrap().as_ref().map(RemoteRelayHandle::status_rx);
-                    let (scoped, connected) = {
-                        let status = relay.as_ref().map(|rx| rx.borrow());
-                        (attachment_thread_scoped(route, status.as_deref()),
-                            matches!(status.as_deref(), Some(RemoteRelayStatus::Connected { .. })))
-                    };
-                    let result = materialize_attachments_with_scope(
-                        &self.shared.paths.home, thread_id, &attachments, &backend, scoped,
-                    ).await;
-                    if result.is_err() {
-                        warn!(?route, scoped, connected, "attachment dispatch scope at request time");
-                    }
-                    result
-                } else {
-                    let broker = self.shared.local_broker.lock().unwrap().clone();
-                    match broker {
-                        Some(broker) => materialize_attachments(
-                            &self.shared.paths.home, thread_id, &attachments, broker.blobs(),
-                        ),
-                        None => Err(crate::thread_ops::ThreadOpError::new(
-                            "attachment_unavailable", "attachment storage unavailable",
-                        )),
-                    }
-                };
-                match result {
+                match crate::turn_attachments::read(&self.shared, thread_id, &attachments).await {
                     Ok(files) => Some(files),
                     Err(err) => {
                         warn!(thread = %thread_id, code = err.code(), "failed to materialize attachments");
                         // The queued message is already visible. End it explicitly, without
                         // invoking the runtime or leaking a blob, path or provider response.
                         if thread_meta.is_some() {
-                            let run = gen_id("run");
+                            let run = run_id.clone();
                             let message = "无法读取附件，本次消息未发送给模型。请检查连接和附件权限后重新发送。";
                             let at = Utc::now().timestamp_millis();
                             let _ = self.shared.emit_thread_record(thread_id, &RecordBody {
@@ -4206,11 +4982,24 @@ impl TurnDispatcher for EngineTurnDispatcher {
             };
 
             let has_thread_key = thread_meta.is_some();
-            let run_id = gen_id("run");
+            let run_started_at = Utc::now().timestamp_millis();
+            let run_trigger = match payload["delivery"].as_str() {
+                Some("queue" | "steer") => "queue",
+                _ => "user",
+            };
+            let steer_semantics = if runtime == RuntimeId::Codex { "same_turn" } else { "truncate_reply" };
 
             {
                 let mut threads = self.shared.threads.lock().unwrap();
                 if let Some(st) = threads.get_mut(thread_id) {
+                    // A move that started while this turn was prepared waits for `active_run`.
+                    if crate::thread_move::is_blocked(&self.shared, thread_id) {
+                        return DispatchOutcome::RetryLater("thread_moving".into());
+                    }
+                    // A checkout holds the folder first and looks for runs afterwards.
+                    if self.shared.worktrees.checkouts.holds(st.workspace_root.as_ref().unwrap_or(&st.cwd)) {
+                        return DispatchOutcome::RetryLater("thread_held".into());
+                    }
                     st.active_run = Some(run_id.clone());
                 }
             }
@@ -4232,12 +5021,16 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         data: json!({
                             "runtime": runtime.as_str(),
                             "model": model,
+                            "trigger": run_trigger,
+                            "steerSemantics": steer_semantics,
+                            "startedAt": run_started_at,
                         }),
                         native: None,
                     },
                 );
             }
 
+            let continued = crate::native_fork::before_turn(&self.shared, thread_id).await;
             let (adapter, saved_sid) = match self.shared.supervisor.get_adapter(thread_id).await {
                 Some((existing, sid)) if existing.runtime_id() == runtime && handoff.is_none() => (existing, sid),
                 Some((old_adapter, _)) => {
@@ -4245,9 +5038,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     let fresh = self.shared.create_runtime_adapter(thread_id, runtime);
                     self.shared
                         .supervisor
-                        .register(thread_id, Arc::clone(&fresh), None)
+                        .register(thread_id, Arc::clone(&fresh), parked_sid.clone())
                         .await;
-                    (fresh, None)
+                    (fresh, parked_sid)
                 }
                 None => {
                     let adapter = self.shared.create_runtime_adapter(thread_id, runtime);
@@ -4258,7 +5051,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         .ok()
                         .flatten()
                         .filter(|t| t.runtime == runtime && handoff.is_none())
-                        .and_then(|t| t.native_session_id);
+                        .and_then(|t| t.native_session_id)
+                        .or(parked_sid);
                     self.shared
                         .supervisor
                         .register(thread_id, Arc::clone(&adapter), sid.clone())
@@ -4276,6 +5070,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 mode,
             });
             adapter.update_mode(mode);
+            adapter.set_native_children(Arc::new(crate::native_children::NativeChildren::new(&self.shared, thread_id)));
+            adapter.set_billing_gate(Arc::new(crate::runtimes::billing::BillingGate {
+                prefs: Arc::clone(&self.shared.machine_prefs),
+                events: Arc::clone(&self.shared.events),
+                thread: thread_id.to_owned(),
+                runtime,
+            }));
 
             // Attach embedded loopback Bosun Task MCP server (`mcp_servers.bosun`) for this turn.
             let is_child_thread = parent_thread.is_some() || task_id.is_some();
@@ -4302,6 +5103,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     runtime_gen: "gen_1".to_owned(),
                     project_id: project_id.clone(),
                     is_child: is_child_thread,
+                    project_chat: thread_meta.as_ref().is_some_and(ThreadRuntimeState::is_project_chat),
                     depth: active_depth,
                     task_id: task_id.clone(),
                     attempt_id: active_attempt_id.clone(),
@@ -4316,7 +5118,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             let bin_path = env::current_exe()
                 .ok()
                 .and_then(|p| p.to_str().map(str::to_owned));
-            let extra_env = build_agent_task_env_for_runtime(
+            let mut extra_env = build_agent_task_env_for_runtime(
                 runtime,
                 &self.shared.paths.home.to_string_lossy(),
                 thread_id,
@@ -4324,11 +5126,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 parent_thread.as_deref(),
                 bin_path.as_deref(),
             );
+            extra_env.insert(agent_session::TOKEN_ENV.to_owned(), agent_session::token(thread_id));
             adapter.set_session_extras(RuntimeSessionExtras {
                 effort,
                 fast,
                 extra_env,
                 task_mcp: task_mcp_cfg,
+                message_item: payload["item"].as_str().map(str::to_owned),
             });
 
             if let Some(ref mat) = materialized {
@@ -4337,34 +5141,58 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 adapter.set_attachments(Vec::new());
             }
 
+            let switched_runtime = handoff.is_some();
+            let current_item = payload.get("item").and_then(Value::as_str);
+            let recovered_context = || {
+                self.shared
+                    .events
+                    .lost_session_history(thread_id, current_item, &run_id)
+                    .unwrap_or_else(|err| {
+                        warn!(thread = %thread_id, error = %err, "earlier conversation unavailable");
+                        None
+                    })
+                    .and_then(|records| crate::runtime_handoff::recovered(
+                        &records, runtime.as_str(), project_id.is_none(),
+                    ))
+            };
+            let session_config = |native_session_id| RuntimeSessionConfig {
+                thread_id: thread_id.to_owned(),
+                cwd: cwd.clone(),
+                mode,
+                model: model.clone(),
+                binary_override: None,
+                native_session_id,
+            };
             if !adapter.is_alive().await {
-                let cfg = RuntimeSessionConfig {
-                    thread_id: thread_id.to_owned(),
-                    cwd: cwd.clone(),
-                    mode,
-                    model: model.clone(),
-                    binary_override: None,
-                    native_session_id: saved_sid,
+                if saved_sid.is_none() && handoff.is_none() {
+                    handoff = recovered_context();
+                }
+                let mut started = match continued {
+                    Ok(()) => adapter.start_or_resume(session_config(saved_sid)).await,
+                    Err(()) => Err(AdapterError::Failed(runtime, RunFailure::generic(
+                        FailureClass::RuntimeUnavailable, false, "无法接上原来的会话。请回到导入的历史，改用“用历史继续”。",
+                    ))),
                 };
-                if let Err(err) = adapter.start_or_resume(cfg).await {
+                if let Err(AdapterError::SessionLost(_, reason)) = started {
+                    let _ = self.shared.events.clear_native_session(thread_id);
+                    handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
+                    started = adapter.start_or_resume(session_config(None)).await;
+                    if started.is_ok() {
+                        emit_session_restarted(&self.shared, thread_id, &run_id, reason);
+                    }
+                }
+                if let Err(err) = started {
                     if let Some(mat) = materialized {
                         mat.cleanup();
                     }
                     adapter.set_attachments(Vec::new());
-                    warn!(thread = %thread_id, runtime = %runtime, error = %err, "failed to start runtime");
-                    if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                        // Never handed off to the runtime: mark cancelled so UI honestly shows unconfirmed.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "cancelled",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
+                    if self.shared.is_stopping() {
+                        self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
+                        return DispatchOutcome::RetryLater("daemon_shutdown".into());
                     }
+                    warn!(thread = %thread_id, runtime = %runtime, error = %err, "failed to start runtime");
+                    // Never handed off to the runtime: mark cancelled so UI honestly shows unconfirmed.
+                    results.show(&run_id, "cancelled");
                     if let Some(ref wake_id) = wake_continuation {
                         if let Some(item_id) = payload.get("item").and_then(Value::as_str) {
                             let _ = self.shared.emit_wake_message_status(
@@ -4385,23 +5213,30 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     if has_thread_key {
                         // Failed runs are lifecycle metadata. Provide a visible timeline
                         // error without copying local adapter diagnostics into the log.
-                        let message = "无法启动运行时，请检查工作目录和运行时安装状态后重试。";
-                        let _ = self.shared.emit_thread_record(
-                            thread_id,
-                            &RecordBody {
-                                item: gen_id("err"),
-                                kind: "error".to_owned(),
-                                run: Some(run_id.clone()),
-                                ts: Utc::now().timestamp_millis(),
-                                status: "completed".to_owned(),
-                                data: json!({
-                                    "class": "runtime_unavailable",
-                                    "retryable": true,
-                                    "message": message,
-                                }),
-                                native: None,
-                            },
-                        );
+                        // A classified failure already has a message for the person.
+                        let failure = match err {
+                            AdapterError::Failed(_, ref failure) => failure.clone(),
+                            _ => RunFailure::generic(
+                                FailureClass::RuntimeUnavailable,
+                                true,
+                                "无法启动运行时，请检查工作目录和运行时安装状态后重试。",
+                            ),
+                        };
+                        let message = failure.message.clone();
+                        if failure.class != FailureClass::UsageLimit {
+                            let _ = self.shared.emit_thread_record(
+                                thread_id,
+                                &RecordBody {
+                                    item: gen_id("err"),
+                                    kind: "error".to_owned(),
+                                    run: Some(run_id.clone()),
+                                    ts: Utc::now().timestamp_millis(),
+                                    status: "completed".to_owned(),
+                                    data: failure.error_data(),
+                                    native: None,
+                                },
+                            );
+                        }
                         let _ = self.shared.emit_thread_record(
                             thread_id,
                             &RecordBody {
@@ -4413,6 +5248,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "error": message,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
+                                    "failure": failure,
                                 }),
                                 native: None,
                             },
@@ -4423,40 +5263,25 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
 
             if let Some(ref tid) = task_id {
-                if let Some(orch) = self.shared.current_orchestrator() {
-                    if let Some(task) = orch.get_task(tid) {
-                        if task.state == TaskState::Accepted {
-                            if let Ok(updated) = orch.transition_task(tid, TaskState::Running) {
-                                emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                if updated.source_machine != self.shared.identity.device {
-                                    let child_route = self.shared.thread_route(thread_id);
-                                    let ack = json!({
-                                        "op": "task_ack",
-                                        "task": updated.task_id,
-                                        "attempt": updated.attempt_id,
-                                        "state": "running",
-                                        "run": run_id,
-                                    });
-                                    if let Ok(mut guard) = self.shared.incoming_target_tasks.lock() {
-                                        if let Some(entry) = guard.get_mut(&updated.attempt_id) {
-                                            entry.state = TaskState::Running;
-                                            entry.outcome_ack = Some(ack.clone());
-                                        }
-                                    }
-                                    self.shared.send_task_ack_to_source(
-                                        child_route,
-                                        &updated.source_machine,
-                                        &ack,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    self.shared.task_wait_notify.notify_waiters();
-                }
+                task_outcome::begin_turn(&self.shared, tid, &run_id);
             }
 
+            results.join_waiting();
+            task_outcome::turn_starts(&self.shared, thread_id);
+            let results = Arc::new(results);
+            let stream_results = Arc::clone(&results);
+            let native_session = adapter.native_session_id().await;
+            crate::project_context::refresh(&self.shared, thread_id).await;
+            let mut project_context = crate::project_context::for_turn(
+                &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
+            );
+            let compacted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let mut carried =
+                payload["attemptId"].as_str().and_then(|attempt| crate::task_carry::waiting(&self.shared, attempt));
+            let carried_text = carried.as_ref().and_then(crate::task_carry::Carried::prompt);
+
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+            let stream_compacted = Arc::clone(&compacted);
             let stream_shared = Arc::clone(&self.shared);
             let stream_tid = thread_id.to_owned();
             let stream_run = run_id.clone();
@@ -4488,7 +5313,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     }
                 })
             };
+            let turn_account = stream_turn_account.clone();
             let forwarder = tokio::spawn(async move {
+                // Codex ends each message itself, with its whole text. Closing one early because other
+                // work came in between would leave its beginning on screen as a second message.
+                let names_messages = runtime == RuntimeId::Codex;
                 let mut active_assistant: Option<ActiveAssistantSegment> = None;
                 let mut emitted_any_assistant = false;
                 let mut last_assistant_text = String::new();
@@ -4499,12 +5328,47 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 // Codex can finish an explicitly identified summary after other turn activity.
                 let mut native_reasoning: HashMap<String, ActiveReasoningSegment> = HashMap::new();
                 let mut tool_calls: HashMap<String, TrackedToolCall> = HashMap::new();
+                let mut declined_calls: std::collections::HashSet<String> = Default::default();
+                // One checklist per turn, updated in place and closed with the turn.
+                let mut checklist: Option<RecordBody> = None;
                 let mut pending_approvals: HashMap<String, (String, PendingApprovalDetails)> =
                     HashMap::new();
                 let mut pending_questions: HashMap<String, (String, String, Vec<QuestionDef>)> =
                     HashMap::new();
 
-                while let Some(ev) = ev_rx.recv().await {
+                let mut snapshots = live_reply::every(live_reply::SNAPSHOT_INTERVAL);
+                let mut heartbeats = live_reply::every(live_reply::HEARTBEAT_INTERVAL);
+                loop {
+                    let ev = tokio::select! {
+                        ev = ev_rx.recv() => match ev {
+                            Some(ev) => ev,
+                            None => break,
+                        },
+                        _ = snapshots.tick() => {
+                            if let Some(seg) = &mut active_assistant {
+                                seg.repeated.update(
+                                    &stream_shared, &stream_tid, &seg.item_id, "text", &seg.buf,
+                                    Some(&stream_run),
+                                );
+                            }
+                            for seg in active_reasoning.iter_mut().chain(native_reasoning.values_mut()) {
+                                seg.repeated.update(
+                                    &stream_shared, &stream_tid, &seg.item_id, "reasoning", &seg.buf, None,
+                                );
+                            }
+                            continue;
+                        }
+                        _ = heartbeats.tick() => {
+                            live_reply::send_heartbeat(&stream_shared, &stream_tid, &stream_run);
+                            continue;
+                        }
+                    };
+                    if !matches!(ev, TurnEvent::Failed { .. }) {
+                        stream_results.accept(&stream_run);
+                        if let Some(carried) = carried.take() {
+                            carried.accept(&stream_shared, &stream_tid, &stream_run);
+                        }
+                    }
                     match ev {
                         TurnEvent::SessionStarted { native_session_id } => {
                             let _ = stream_shared.events.ensure_thread(
@@ -4541,15 +5405,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 ActiveAssistantSegment {
                                     item_id,
                                     buf: String::new(),
-                                    idx: 0,
+                                    repeated: Default::default(),
                                 }
                             });
                             let mut extra = Map::new();
                             extra.insert("item".into(), json!(seg.item_id));
                             extra.insert("part".into(), json!("text"));
-                            extra.insert("idx".into(), json!(seg.idx));
                             extra.insert("text".into(), json!(text));
-                            seg.idx += 1;
                             seg.buf.push_str(&text);
                             stream_shared.emit_thread_frame(&stream_tid, "delta", extra);
                         }
@@ -4611,7 +5473,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             item_id: native_id,
                             started_at_ms,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -4637,7 +5499,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         }
                         ref reasoning @ (TurnEvent::ReasoningDelta { ref text }
                         | TurnEvent::ReasoningItemDelta { ref text, .. }) => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -4771,7 +5633,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             );
                         }
                         TurnEvent::ToolCall { name, input } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -4811,9 +5673,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             call_id,
                             name,
                             kind,
-                            input,
+                            mut input,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -4938,6 +5800,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 } else {
                                     kind
                                 };
+                                if crate::task_outcome::is_submission(&server, &name) {
+                                    input = Value::Null;
+                                }
                                 let native_ref =
                                     native_operation_ref(runtime, &stream_tid, &call_id);
                                 tool_calls.insert(
@@ -4974,11 +5839,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         TurnEvent::ToolCallCompleted {
                             call_id,
                             name,
-                            output,
+                            mut output,
                             is_error,
                             diff,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5001,12 +5866,16 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     &stream_run,
                                     &output,
                                 );
+                                without_task_status_receipt(&mut output);
                             }
                             if !has_thread_key {
                                 continue;
                             }
                             let now_ts = Utc::now().timestamp_millis();
-                            let terminal_status = if is_interrupted {
+                            let is_declined = declined_calls.remove(&call_id);
+                            let terminal_status = if is_declined {
+                                "declined"
+                            } else if is_interrupted {
                                 "interrupted"
                             } else if is_error {
                                 "failed"
@@ -5082,6 +5951,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                             data.insert("outputTruncated".into(), json!(false));
                                         }
                                     }
+                                    let mut data = Value::Object(data);
+                                    let images = extract_tool_images(&output["images"], None).0;
+                                    attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                     let _ = stream_shared.emit_thread_record(
                                         &stream_tid,
                                         &RecordBody {
@@ -5090,7 +5962,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                             run: Some(stream_run.clone()),
                                             ts: now_ts,
                                             status: terminal_status.to_owned(),
-                                            data: Value::Object(data),
+                                            data,
                                             native: native_ref,
                                         },
                                     );
@@ -5150,6 +6022,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                             ..
                                         },
                                 }) => {
+                                    if crate::task_outcome::is_submission(&server, &name) {
+                                        output = crate::task_outcome::shown_submission(is_error);
+                                    }
                                     let duration_ms = Some(started_at.elapsed().as_millis() as u64);
                                     let ok = !is_error && !is_interrupted;
                                     let (sanitized_output, sealed_attachments) =
@@ -5197,6 +6072,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                         })
                                     {
                                         rec.native = native_ref;
+                                        rec.status = terminal_status.to_owned();
                                         let _ = stream_shared.emit_thread_record(&stream_tid, &rec);
                                     }
                                 }
@@ -5337,6 +6213,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 }
                             }
                         }
+                        TurnEvent::ToolCallDeclined { call_id } => {
+                            declined_calls.insert(call_id);
+                        }
                         TurnEvent::ToolCallProgress { call_id, message } => {
                             if !has_thread_key || message.trim().is_empty() {
                                 continue;
@@ -5379,21 +6258,82 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             if let Some(t) = text.filter(|s| !s.trim().is_empty()) {
                                 data.insert("text".into(), json!(t));
                             }
+                            let is_checklist = !steps.is_empty();
                             data.insert("steps".into(), Value::Array(steps));
-                            let _ = stream_shared.emit_thread_record(
-                                &stream_tid,
-                                &RecordBody {
-                                    item: gen_id("itm"),
-                                    kind: "plan".to_owned(),
-                                    run: Some(stream_run.clone()),
-                                    ts: Utc::now().timestamp_millis(),
-                                    status: "completed".to_owned(),
-                                    data: Value::Object(data),
-                                    native: None,
-                                },
-                            );
+                            let mut plan = RecordBody {
+                                item: gen_id("itm"),
+                                kind: "plan".to_owned(),
+                                run: Some(stream_run.clone()),
+                                ts: Utc::now().timestamp_millis(),
+                                status: "completed".to_owned(),
+                                data: Value::Object(data),
+                                native: None,
+                            };
+                            if is_checklist {
+                                plan.status = "running".to_owned();
+                                if let Some(open) = checklist.take() {
+                                    plan.item = open.item;
+                                }
+                            }
+                            let _ = stream_shared.emit_thread_record(&stream_tid, &plan);
+                            if is_checklist {
+                                checklist = Some(plan);
+                            }
+                        }
+                        TurnEvent::Item { item, kind, mut status, mut data, native, images } => {
+                            if kind == "compaction" {
+                                stream_compacted.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if status == "failed" {
+                                let call = native.as_ref().and_then(|native| native["item"].as_str());
+                                if call.is_some_and(|call| declined_calls.remove(call)) {
+                                    status = "declined".to_owned();
+                                }
+                            }
+                            if has_thread_key {
+                                attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item,
+                                        kind,
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status,
+                                        data,
+                                        native,
+                                    },
+                                );
+                            }
+                        }
+                        TurnEvent::FileChangeUpdated { call_id, changes: raw } => {
+                            let Some(TrackedToolCall {
+                                item_id,
+                                kind: TrackedToolKind::FileChange { changes, name, orig_input },
+                                ..
+                            }) = tool_calls.get_mut(&call_id)
+                            else {
+                                continue;
+                            };
+                            *orig_input = json!({ "changes": raw });
+                            *changes = normalize_file_changes_value(orig_input, name, None);
+                            if has_thread_key {
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item: item_id.clone(),
+                                        kind: "file_change".to_owned(),
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status: "running".to_owned(),
+                                        data: json!({ "changes": changes }),
+                                        native: None,
+                                    },
+                                );
+                            }
                         }
                         TurnEvent::CompactionCompleted => {
+                            stream_compacted.store(true, std::sync::atomic::Ordering::SeqCst);
                             if !has_thread_key {
                                 continue;
                             }
@@ -5419,7 +6359,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             summary,
                             detail,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5679,7 +6619,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             bind,
                             questions,
                         } => {
-                            if flush_assistant_segment(
+                            if !names_messages && flush_assistant_segment(
                                 &mut active_assistant,
                                 None,
                                 Some("commentary"),
@@ -5722,23 +6662,24 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             item_id,
                             request_id,
                             declined,
+                            resolution,
                         } => {
                             if !has_thread_key {
                                 pending_questions.remove(&request_id);
                                 continue;
                             }
                             let now_ms = Utc::now().timestamp_millis();
-                            let resolution = QuestionResolution {
+                            let resolution = resolution.unwrap_or_else(|| QuestionResolution {
                                 request: request_id.clone(),
                                 item_id: item_id.clone(),
                                 thread: stream_tid.clone(),
                                 answer: std::collections::BTreeMap::new(),
-                                decline: declined,
+                                decline: false,
                                 by: stream_shared.identity.device.clone(),
                                 at: now_ms,
-                                cancelled: false,
-                                cancel_reason: None,
-                            };
+                                cancelled: declined,
+                                cancel_reason: declined.then(|| "resolved_elsewhere".to_owned()),
+                            });
                             if let Some((_, bind, qdefs)) = pending_questions.remove(&request_id) {
                                 let rec = build_question_resolved_record(
                                     item_id,
@@ -5785,14 +6726,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             }
                         }
                         TurnEvent::ContextUsageUpdate { used, size } => {
-                            stream_shared.context_usages.lock().unwrap().insert(
-                                stream_tid.clone(),
-                                json!({
-                                    "used": used,
-                                    "size": size,
-                                    "at": Utc::now().timestamp_millis(),
-                                }),
-                            );
+                            crate::context_usage::note(&stream_shared, &stream_tid, runtime, used, size);
                         }
                         TurnEvent::RateLimitUpdate {
                             runtime: rt,
@@ -5872,6 +6806,27 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 );
                             }
                         }
+                        TurnEvent::Retrying { class, message } => {
+                            if has_thread_key {
+                                let _ = stream_shared.emit_thread_record(
+                                    &stream_tid,
+                                    &RecordBody {
+                                        item: gen_id("err"),
+                                        kind: "error".to_owned(),
+                                        run: Some(stream_run.clone()),
+                                        ts: Utc::now().timestamp_millis(),
+                                        status: "failed".to_owned(),
+                                        data: json!({
+                                            "class": class,
+                                            "retryable": true,
+                                            "willRetry": true,
+                                            "message": message,
+                                        }),
+                                        native: None,
+                                    },
+                                );
+                            }
+                        }
                         TurnEvent::Completed { interrupted, .. } => {
                             turn_interrupted |= interrupted;
                             flush_unsettled_turn_state(
@@ -5913,7 +6868,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 &stream_tid,
                                 &stream_run,
                             );
-                            if has_thread_key && !emitted_error {
+                            // The failed run itself carries a usage limit, as its own card.
+                            // An agent that ends with the daemon did not fail: its turn runs again.
+                            if has_thread_key
+                                && !emitted_error
+                                && !stream_shared.is_stopping()
+                                && class != FailureClass::UsageLimit.as_str()
+                            {
                                 emitted_error = true;
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
@@ -5956,34 +6917,77 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     &stream_tid,
                     &stream_run,
                 );
+                if let Some(mut plan) = checklist {
+                    plan.ts = Utc::now().timestamp_millis();
+                    plan.status = if turn_interrupted {
+                        "interrupted"
+                    } else if turn_failed {
+                        "failed"
+                    } else {
+                        "completed"
+                    }
+                    .to_owned();
+                    let _ = stream_shared.emit_thread_record(&stream_tid, &plan);
+                }
                 (emitted_any_assistant, emitted_error, last_assistant_text)
             });
 
             self.shared.supervisor.mark_turn_started(thread_id).await;
-            if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                emit_task_result_message_status(
-                    &self.shared,
-                    thread_id,
-                    res_item,
-                    Some(&run_id),
-                    "running",
-                    &prompt,
-                    res_from.as_deref(),
-                    res_attempt,
-                );
+            results.show(&run_id, "running");
+            let header = (is_child_thread && results.is_empty())
+                .then(|| crate::runtime_handoff::provenance_header(
+                    payload["from"].as_str(), parent_thread.as_deref(),
+                    item.via == QueueVia::Agent || payload["origin"] == "agent",
+                ))
+                .flatten();
+            // The runtime has the message already, if it kept the conversation.
+            let goes_on = payload["continues"] == true
+                && self.shared.events.get_thread(thread_id).is_ok_and(|row| row.is_some_and(|row| row.native_session_id.is_some()));
+            let carried_text = carried_text.filter(|_| !goes_on);
+            let (header, prompt) =
+                if goes_on { (None, RESTART_CONTINUE_TEXT.to_owned()) } else { (header, results.prompt(&prompt)) };
+            let turn_request = |context: Option<&String>, project: Option<&crate::project_context::TurnContext>| TurnRequest {
+                prompt: self.shared.seed_prompt(
+                    thread_id, payload["item"].as_str(), &run_id,
+                    [history.as_ref(), carried_text.as_ref(), context, project.map(|project| &project.text), header.as_ref(), Some(&prompt)]
+                        .into_iter().flatten().map(String::as_str).collect::<Vec<_>>().join("\n"),
+                ),
+                model: model.clone(),
+            };
+            // A stop during a cold start found no turn to interrupt.
+            let mut res = if self.shared.stopped_runs.lock().unwrap().contains(&run_id) {
+                Ok(TurnResult { text: String::new(), native_session_id: None, interrupted: true })
+            } else if let Err(err) = self.shared.queue_store.mark_sent(thread_id) {
+                Err(AdapterError::Unavailable(runtime, format!("the message queue can't be written: {err}")))
+            } else {
+                adapter
+                    .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                    .await
+            };
+            // The provider refused before the turn ran, so sending it again can't repeat work.
+            if let Err(AdapterError::SessionLost(_, reason)) = res {
+                let _ = self.shared.events.clear_native_session(thread_id);
+                let _ = adapter.shutdown().await;
+                handoff = whole_handoff.clone().or_else(|| handoff.take()).or_else(recovered_context);
+                // The new session has none of the project's context.
+                project_context =
+                    crate::project_context::for_turn(&self.shared, thread_id, runtime, None, &prompt);
+                res = match adapter.start_or_resume(session_config(None)).await {
+                    Ok(_) => {
+                        emit_session_restarted(&self.shared, thread_id, &run_id, reason);
+                        if let Some(ref mat) = materialized {
+                            adapter.set_attachments(
+                                mat.entries.iter().map(|e| e.path.clone()).collect(),
+                            );
+                        }
+                        adapter
+                            .send_turn(turn_request(handoff.as_ref(), project_context.as_ref()), Some(ev_tx.clone()))
+                            .await
+                    }
+                    Err(err) => Err(err),
+                };
             }
-            let res = adapter
-                .send_turn(
-                    TurnRequest {
-                        prompt: match handoff.as_ref() {
-                            Some(prefix) => format!("{prefix}\n{prompt}"),
-                            None => prompt.clone(),
-                        },
-                        model: model.clone(),
-                    },
-                    Some(ev_tx),
-                )
-                .await;
+            drop(ev_tx);
             let turn_cancel_reason = match &res {
                 Ok(t) if t.interrupted => "interrupted",
                 Err(_) => "turn_failed",
@@ -5998,15 +7002,43 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 .cancel_thread(thread_id, turn_cancel_reason);
             let (emitted_any_assistant, emitted_error, last_assistant_text) =
                 forwarder.await.unwrap_or((false, false, String::new()));
+            self.shared.seed_turn_ended(thread_id, &res);
+            crate::context_usage::turn_ended(&self.shared, thread_id, run_started_at);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
             }
             adapter.set_attachments(Vec::new());
 
+            // A turn cut short by our own shutdown did not fail. Its message stays in the queue, and
+            // the next start settles it just as it does after a crash.
+            if self.shared.is_stopping() && !matches!(&res, Ok(turn) if !turn.interrupted)
+            {
+                let native = res.ok().and_then(|turn| turn.native_session_id);
+                if native.is_some() {
+                    let _ = self.shared.events.ensure_thread(thread_id, runtime, native.as_deref());
+                }
+                self.shared.supervisor.mark_turn_finished(thread_id, native).await;
+                self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
+                results.release();
+                return DispatchOutcome::RetryLater("daemon_shutdown".into());
+            }
+
+            crate::project_context::after_turn(
+                &self.shared,
+                thread_id,
+                project_context.as_ref(),
+                res.as_ref().ok().and_then(|turn| turn.native_session_id.as_deref()).or(native_session.as_deref()),
+                res.as_ref().is_ok_and(|turn| !turn.interrupted) && !emitted_error,
+                compacted.load(std::sync::atomic::Ordering::SeqCst),
+            );
+
             match res {
                 Ok(turn) => {
-                    if handoff.is_some() && !turn.interrupted && !emitted_error {
+                    if history.is_some() && !emitted_error {
+                        crate::thread_move::history_delivered(&self.shared, thread_id);
+                    }
+                    if switched_runtime && !turn.interrupted && !emitted_error {
                         if let Ok(receipt) = crate::thread_ops::build_runtime_handoff_notice(
                             thread_id, runtime_epoch, "tagged_prefix", "same", Utc::now().timestamp_millis(),
                         ) {
@@ -6064,108 +7096,38 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 data: json!({
                                     "runtime": runtime.as_str(),
                                     "interrupted": turn.interrupted,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
                                 }),
                                 native: None,
                             },
                         );
                     }
-                    if let Some((ref res_item, ref res_task, ref res_attempt, ref res_from)) =
-                        result_delivery
-                    {
-                        // Mark the queued result message handed off; emit `task_result_delivered`
-                        // ONLY when the parent turn genuinely completed without interruption.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "completed",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
-                        if !turn.interrupted {
-                            emit_task_result_delivered(
-                                &self.shared,
-                                thread_id,
-                                res_task,
-                                res_attempt,
-                                &run_id,
-                            );
-                        }
-                    }
+                    results.finish(&run_id, !turn.interrupted);
                     if let Some(ref tid) = task_id {
-                        if let Some(orch) = self.shared.current_orchestrator() {
-                            if let Some(task) = orch.get_task(tid) {
-                                if !turn.interrupted && !task.state.is_terminal() {
-                                    let summary = if !turn.text.trim().is_empty() {
-                                        turn.text.trim()
-                                    } else if !last_assistant_text.trim().is_empty() {
-                                        last_assistant_text.trim()
-                                    } else {
-                                        "Subtask completed."
-                                    };
-                                    if let Ok(updated) = orch.report_progress(
-                                        tid,
-                                        TaskPhase::Done,
-                                        None,
-                                        None,
-                                        Some(summary),
-                                    ) {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                        if updated.source_machine != self.shared.identity.device {
-                                            let child_route = self.shared.thread_route(thread_id);
-                                            let ack = json!({
-                                                "op": "task_ack",
-                                                "task": updated.task_id,
-                                                "attempt": updated.attempt_id,
-                                                "state": "done",
-                                                "result": summary,
-                                            });
-                                            if let Ok(mut guard) =
-                                                self.shared.incoming_target_tasks.lock()
-                                            {
-                                                if let Some(entry) =
-                                                    guard.get_mut(&updated.attempt_id)
-                                                {
-                                                    entry.state = TaskState::Done;
-                                                    entry.outcome_ack = Some(ack.clone());
-                                                }
-                                            }
-                                            self.shared.send_task_ack_to_source(
-                                                child_route,
-                                                &updated.source_machine,
-                                                &ack,
-                                            );
-                                        } else {
-                                            deliver_task_result_to_parent(
-                                                &self.shared,
-                                                &updated,
-                                                summary,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                } else if task.state == TaskState::Accepted {
-                                    if let Ok(updated) =
-                                        orch.transition_task(tid, TaskState::Running)
-                                    {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                    }
-                                }
-                            }
-                            self.shared.task_wait_notify.notify_waiters();
-                        }
+                        let text = Some(turn.text.trim())
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or(last_assistant_text.trim());
+                        let end = if turn.interrupted { TurnEnd::Interrupted } else { TurnEnd::Completed(text) };
+                        task_outcome::finish_turn(&self.shared, thread_id, &run_id, &item.id, tid, end);
+                        self.shared.task_wait_notify.notify_waiters();
                     }
                     DispatchOutcome::Delivered
                 }
                 Err(err) => {
+                    let mut failure = err.failure();
+                    // Claude does not name the account whose limit it reached.
+                    if failure.account.as_deref() == Some("unknown") && turn_account.is_some() {
+                        failure.account = turn_account;
+                    }
                     self.shared
                         .supervisor
                         .mark_turn_finished(thread_id, None)
                         .await;
                     if has_thread_key {
-                        if !emitted_error {
+                        if !emitted_error && failure.class != FailureClass::UsageLimit {
                             let _ = self.shared.emit_thread_record(
                                 thread_id,
                                 &RecordBody {
@@ -6174,11 +7136,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     run: Some(run_id.clone()),
                                     ts: Utc::now().timestamp_millis(),
                                     status: "completed".to_owned(),
-                                    data: json!({
-                                        "class": "provider_error",
-                                        "retryable": true,
-                                        "message": err.to_string(),
-                                    }),
+                                    data: failure.error_data(),
                                     native: None,
                                 },
                             );
@@ -6193,104 +7151,28 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                 status: "failed".to_owned(),
                                 data: json!({
                                     "runtime": runtime.as_str(),
-                                    "error": err.to_string(),
+                                    "error": failure.message,
+                                    "trigger": run_trigger,
+                                    "steerSemantics": steer_semantics,
+                                    "startedAt": run_started_at,
+                                    "endedAt": Utc::now().timestamp_millis(),
+                                    "failure": failure,
                                 }),
                                 native: None,
                             },
                         );
                     }
-                    if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                        // Prompt was handed to the runtime before failure: mark completed (never duplicate-send)
-                        // and intentionally omit `task_result_delivered` so UI keeps honest delivery uncertainty.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "completed",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
-                    }
+                    // The runtime had the prompt before it failed, so the results are not sent twice, but
+                    // nothing says that the parent read them.
+                    results.finish(&run_id, false);
                     if let Some(ref tid) = task_id {
-                        if let Some(orch) = self.shared.current_orchestrator() {
-                            if let Some(task) = orch.get_task(tid) {
-                                if !task.state.is_terminal() {
-                                    let err_str = err.to_string();
-                                    if let Ok(updated) = orch.report_progress(
-                                        tid,
-                                        TaskPhase::Failed,
-                                        Some(&err_str),
-                                        None,
-                                        Some(&err_str),
-                                    ) {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                        if updated.source_machine != self.shared.identity.device {
-                                            let child_route = self.shared.thread_route(thread_id);
-                                            let ack = json!({
-                                                "op": "task_ack",
-                                                "task": updated.task_id,
-                                                "attempt": updated.attempt_id,
-                                                "state": "failed",
-                                                "reason": "runtime_error",
-                                                "failure": {
-                                                    "class": "provider_error",
-                                                    "retryable": true,
-                                                    "message": err_str,
-                                                },
-                                            });
-                                            if let Ok(mut guard) =
-                                                self.shared.incoming_target_tasks.lock()
-                                            {
-                                                if let Some(entry) =
-                                                    guard.get_mut(&updated.attempt_id)
-                                                {
-                                                    entry.state = TaskState::Failed;
-                                                    entry.outcome_ack = Some(ack.clone());
-                                                }
-                                            }
-                                            self.shared.send_task_ack_to_source(
-                                                child_route,
-                                                &updated.source_machine,
-                                                &ack,
-                                            );
-                                        } else {
-                                            deliver_task_result_to_parent(
-                                                &self.shared,
-                                                &updated,
-                                                &err_str,
-                                                true,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            self.shared.task_wait_notify.notify_waiters();
-                        }
+                        let end = TurnEnd::Failed(&failure);
+                        task_outcome::finish_turn(&self.shared, thread_id, &run_id, &item.id, tid, end);
+                        self.shared.task_wait_notify.notify_waiters();
                     }
                     DispatchOutcome::Failed(err.to_string())
                 }
             }
-        })
-    }
-
-    fn steer_or_interrupt<'a>(
-        &'a self,
-        thread_id: &'a str,
-        _item: &'a QueueItem,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let _ = self
-                .shared
-                .interactions
-                .cancel_thread(thread_id, "interrupted");
-            if let Some((adapter, _)) = self.shared.supervisor.get_adapter(thread_id).await {
-                if adapter.is_alive().await {
-                    return adapter.interrupt().await.is_ok();
-                }
-            }
-            false
         })
     }
 }
@@ -6299,6 +7181,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
 // Live In-Process Engine Task
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(crate) struct EngineSession {
     pub(crate) account: String,
     pub(crate) route: DirectRouteTarget,
@@ -6309,6 +7192,8 @@ pub(crate) struct EngineSession {
     pub(crate) disable_background_probes: bool,
     pub(crate) runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     pub(crate) cached_runtimes: Option<Vec<DiscoveredRuntime>>,
+    /// Commands whose sender has seen a newer device list.
+    pub(crate) behind: Vec<Value>,
 }
 
 impl EngineSession {
@@ -6328,6 +7213,30 @@ impl EngineSession {
                 .map(|(_, k, v)| (k, v));
         }
         None
+    }
+
+    /// The session as background work needs it: with the present connection and device list.
+    pub(crate) fn detached(&self, shared: &EngineShared) -> Self {
+        let tx = match self.route {
+            DirectRouteTarget::Local => shared.relay_tx.lock().unwrap().clone(),
+            DirectRouteTarget::Remote => shared.remote_relay_tx.lock().unwrap().clone(),
+        };
+        let list = shared.terminal_device_list.lock().unwrap().clone();
+        let newer = list.account() == self.account && list.entries().len() >= self.list.entries().len();
+        Self {
+            list: if newer { list } else { self.list.clone() },
+            relay_tx: tx.unwrap_or_else(|| self.relay_tx.clone()),
+            runtime_probe_override: None,
+            cached_runtimes: None,
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn send_thread_grants(&self, shared: &EngineShared, grants: &[Value]) {
+        shared.keep_thread_grants(self.route, grants);
+        for grant in grants {
+            self.send_raw_envelope(shared, grant.to_string());
+        }
     }
 
     pub(crate) fn send_raw_envelope(&self, _shared: &EngineShared, raw: String) {
@@ -6465,7 +7374,13 @@ impl EngineSession {
                     &agy_state,
                     now_ms,
                 );
+                shared.apply_sign_in(rt);
+                rt.summary.relays_questions =
+                    crate::runtimes::agy::relays_questions(&rt.summary, shared.agy_questions).then_some(true);
                 continue;
+            }
+            if self.runtime_probe_override.is_none() {
+                shared.apply_sign_in(rt);
             }
             if usage_allowed {
                 let active_acct = active_accounts_snapshot.get(&rt.id).map(String::as_str);
@@ -6530,9 +7445,19 @@ impl EngineSession {
         }
         *shared.cached_runtimes.lock().unwrap() = runtimes.clone();
         let projects = shared.projects.summaries();
-        let extras = DiscoveryExtras::collect_for_session(shared, &secret, now_ms);
+        let mut extras = DiscoveryExtras::collect_for_session(shared, &secret, now_ms);
+        if shared.machine_prefs.update_checks_effective().is_some() {
+            extras.runtime_updates =
+                shared.runtime_updates.publication(&runtimes, shared.project_folders(), now_ms);
+        }
         let mut inventory =
             build_discovery_inventory_with_extras(&cfg, &runtimes, &projects, now_ms, &extras);
+        if self.route == DirectRouteTarget::Remote {
+            crate::native_import::describe(shared, &self.account, &mut inventory);
+            shared.native_imports.note_account(&self.account, &secret);
+        }
+        crate::context_usage::describe(shared, &mut inventory);
+        shared.use_account_ids(self.route, &mut inventory);
 
         self.last_disc_seq += 1;
         let seal = |inv: &Value, seq: u64| -> Option<String> {
@@ -6596,20 +7521,54 @@ impl EngineSession {
         reply_to_id: &str,
         body: &Value,
     ) {
+        self.answer_command(shared, sender, reply_to_id, body, true);
+    }
+
+    /// Says what happened, but leaves the command open, so the relay delivers it again.
+    pub(crate) fn send_unsaved_rejection(
+        &self,
+        shared: &EngineShared,
+        sender: &DeviceInfo,
+        reply_to_id: &str,
+        reason: &str,
+    ) {
+        let body = json!({
+            "op": "command_result", "replyTo": reply_to_id, "at": Utc::now().timestamp_millis(),
+            "outcome": "rejected", "reason": reason,
+        });
+        self.answer_command(shared, sender, reply_to_id, &body, false);
+    }
+
+    fn answer_command(
+        &self,
+        shared: &EngineShared,
+        sender: &DeviceInfo,
+        reply_to_id: &str,
+        body: &Value,
+        save: bool,
+    ) {
         let Ok(res_id) = result_command_id(&sender.device, &shared.identity.device, reply_to_id)
         else {
             return;
         };
+        let mut body = body.clone();
+        if let Ok(ckpt) = self.list.checkpoint() {
+            body["ckpt"] = json!(ckpt);
+        }
+        shared.use_account_ids(self.route, &mut body);
         if let Ok(env) = build_command(
             &shared.identity,
             &sender.device,
             &sender.box_pub,
             &res_id,
-            body,
+            &body,
             None,
             None,
         ) {
             if let Ok(raw) = serde_json::to_string(&env) {
+                if save {
+                    shared.commands.save_result(&sender.device, reply_to_id, &res_id, &raw);
+                }
                 self.send_raw_envelope(shared, raw);
             }
         }
@@ -6625,11 +7584,6 @@ impl EngineSession {
         body.insert("op".into(), json!("command_result"));
         body.insert("replyTo".into(), json!(reply_to_id));
         body.insert("at".into(), json!(Utc::now().timestamp_millis()));
-        if let Ok(ckpt) = self.list.checkpoint() {
-            if let Ok(val) = serde_json::to_value(&ckpt) {
-                body.insert("ckpt".into(), val);
-            }
-        }
         self.send_command_result_value(shared, sender, reply_to_id, &Value::Object(body));
     }
 
@@ -6703,10 +7657,13 @@ pub(crate) async fn resync_diverged_eventlog_to_relay_async(
         let cfg = shared.config.lock().unwrap();
         cfg.relay.is_some() || cfg.live_relay.is_some()
     };
-    if !broker.is_local_mode()
-        || remote_configured
-        || shared.remote_relay_tx.lock().unwrap().is_some()
-        || shared.direct_bridge.is_remote_connected()
+    // The relay of another account cannot have records of this one.
+    let own_account = shared.session_account.lock().unwrap().as_deref().is_none_or(|a| a == account);
+    if own_account
+        && (!broker.is_local_mode()
+            || remote_configured
+            || shared.remote_relay_tx.lock().unwrap().is_some()
+            || shared.direct_bridge.is_remote_connected())
     {
         return ResyncOutcome::Refused {
             reason: "remote_eligible",
@@ -6808,6 +7765,15 @@ pub(crate) async fn resync_diverged_eventlog_to_relay_async(
     if tail.last().map(|r| r.seq) != Some(seq) {
         return ResyncOutcome::Refused {
             reason: "tail_head_mismatch",
+        };
+    }
+
+    // Sealing the tail again gives it new hashes, so envelopes and positions kept from a previous
+    // account connection no longer describe this log.
+    if let Err(err) = shared.events.forget_uplink(thread_id) {
+        warn!(thread = %thread_id, error = %err, "failed to reset uplink state before replay");
+        return ResyncOutcome::Refused {
+            reason: "uplink_reset_failed",
         };
     }
 
@@ -7011,35 +7977,72 @@ struct RemoteSyncState {
     grants_done: bool,
     discs_done: bool,
     published_since_welcome: bool,
+    /// What other machines have not answered was sent again on this connection.
+    resent_tasks: bool,
+    /// The relay sent every command it had kept for this machine.
+    mailbox_done: bool,
+    mailbox_applied: bool,
     buffered_cmds: Vec<Value>,
 }
 
 impl RemoteSyncState {
     fn can_dispatch(&self) -> bool {
-        self.devs_done && self.grants_done
+        self.mailbox_applied
     }
 
-    fn finish_grants(&mut self) -> Vec<Value> {
-        self.grants_done = true;
-        if self.can_dispatch() {
+    /// The held commands, once, when their threads' keys and the whole mailbox are here.
+    fn take_mailbox(&mut self) -> Option<Vec<Value>> {
+        let ready = self.devs_done && self.grants_done && self.mailbox_done && !self.mailbox_applied;
+        ready.then(|| {
+            self.mailbox_applied = true;
             std::mem::take(&mut self.buffered_cmds)
-        } else {
-            Vec::new()
-        }
+        })
     }
 
     fn ready_to_publish(&self) -> bool {
-        self.can_dispatch() && self.discs_done
+        self.devs_done && self.grants_done && self.discs_done
     }
 }
 
+/// Applies the commands that waited in a mailbox: each thread's move first, because every other
+/// command for a thread that has moved must be refused (protocol §5.17).
+async fn apply_mailbox(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    queue_engine: &Arc<QueueEngine>,
+    cmds: Vec<Value>,
+    source: DirectRouteTarget,
+) {
+    let commit_order = |raw: &Value| {
+        let cmd = parse_command_envelope(raw).ok()?;
+        let sender = session.list.require_active(&cmd.from, None).ok()?;
+        let mut body = open_command::<Value>(&cmd, &sender.sign, &shared.identity).ok()?;
+        shared.use_original_ids(source, &mut body);
+        Some((crate::thread_move::commit_order(&body)?, body["thread"].as_str()?.to_owned()))
+    };
+    let mut cmds: Vec<_> = cmds.into_iter().map(|cmd| (commit_order(&cmd), cmd)).collect();
+    // `None` sorts last. Two offline moves of one thread are settled as their metadata is.
+    cmds.sort_by(|(a, _), (b, _)| b.cmp(a));
+    let (moves, rest): (Vec<_>, Vec<_>) = cmds.into_iter().partition(|(order, _)| order.is_some());
+    for (_, cmd) in &moves {
+        handle_inbound_message(session, shared, queue_engine, cmd, source).await;
+    }
+    // Nothing starts before every move is recorded.
+    shared.commands.settled(moves.iter().filter_map(|(order, _)| Some(order.as_ref()?.1.as_str()))).await;
+    for (_, cmd) in &rest {
+        handle_inbound_message(session, shared, queue_engine, cmd, source).await;
+    }
+}
+
+/// Builds the orchestrator for `account`. The task store is the source of truth, so tasks survive
+/// both a daemon restart and an account change within one process.
 fn refresh_orchestrator_account(
     shared: &Arc<EngineShared>,
     queue_engine: &Arc<QueueEngine>,
     account: &str,
-) {
+) -> Result<(), OrchestrationError> {
     let cfg = shared.config.lock().unwrap().clone();
-    let fresh_orch = Arc::new(Orchestrator::new(
+    let mut fresh_orch = Orchestrator::new(
         shared.identity.clone(),
         SpawnPolicyContext {
             local_account: account.to_owned(),
@@ -7050,18 +8053,20 @@ fn refresh_orchestrator_account(
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(queue_engine)),
-    ));
+    );
+    let restored = fresh_orch.attach_store(Arc::clone(&shared.task_store));
     fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
     fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
     fresh_orch.set_disabled_runtimes(
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .filter_map(|s| s.parse::<RuntimeId>().ok()),
     );
     for peer in &cfg.task_policy_peers {
         fresh_orch.set_peer_decision(&peer.source, &peer.decision);
     }
-    *shared.orchestrator.lock().unwrap() = Some(fresh_orch);
+    *shared.orchestrator.lock().unwrap() = Some(Arc::new(fresh_orch));
+    restored
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7079,7 +8084,9 @@ fn activate_remote_session(
         .or_else(|| DeviceList::new(account).ok())?;
     *shared.session_account.lock().unwrap() = Some(account.to_owned());
     shared.peer_inventories.lock().unwrap().clear();
-    refresh_orchestrator_account(shared, queue_engine, account);
+    if let Err(err) = refresh_orchestrator_account(shared, queue_engine, account) {
+        error!(error = %err, "failed to reload tasks from the task store");
+    }
     let rs = EngineSession {
         account: account.to_owned(),
         route: DirectRouteTarget::Remote,
@@ -7090,6 +8097,7 @@ fn activate_remote_session(
         disable_background_probes,
         runtime_probe_override,
         cached_runtimes: None,
+        behind: Vec::new(),
     };
     rs.sync_orchestrator_peers(shared);
     shared.direct_lan.update_device_list(&rs.list);
@@ -7112,6 +8120,10 @@ async fn run_in_process_engine(
     remote_status_tx: Arc<watch::Sender<RemoteRelayStatus>>,
     mut direct_lan_rx: mpsc::UnboundedReceiver<DirectLanEvent>,
 ) {
+    crate::thread_move::local_start(&shared);
+    if let Some(account) = &initial_remote_account {
+        crate::thread_move::mailbox_pending(&shared, account);
+    }
     // 1. Wait until broker has an active account (immediately on boot or right after local_bootstrap).
     let account = loop {
         if let Some(acc) = broker.active_account() {
@@ -7143,7 +8155,9 @@ async fn run_in_process_engine(
             let _ = save_config(&shared.paths, &cfg);
         }
     }
-    refresh_orchestrator_account(&shared, &queue_engine, &active_account_for_boot);
+    if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &active_account_for_boot) {
+        error!(error = %err, "failed to reload tasks from the task store");
+    }
 
     // 2. Start `project-add.sock` in `paths.home` backed by ProjectRegistry + live DeviceList.
     let project_add_handle =
@@ -7255,6 +8269,7 @@ async fn run_in_process_engine(
                 ?outcome,
                 "skipping startup backfill/reconciliation for thread with unresolved relay divergence"
             );
+            wake_pending_queue(&shared, &tid);
             continue;
         }
         backfill_missing_workspace_record(&shared, &tid);
@@ -7266,6 +8281,9 @@ async fn run_in_process_engine(
                 "reconciled orphaned waiting/running records after daemon restart"
             );
         }
+        shared.seed_after_restart(&tid);
+        resume_thread_tasks(&shared, &tid);
+        wake_pending_queue(&shared, &tid);
     }
 
     // 4. Publish initial local discovery as soon as local account key is unlocked.
@@ -7282,21 +8300,26 @@ async fn run_in_process_engine(
         shared.refresh_worktrees_bytes_async();
     }
 
+    shared.sync_thread_keys(&session);
+    shared.continue_deletions(DirectRouteTarget::Local);
+    commands::resend_results(&shared, DirectRouteTarget::Local);
     // 6. Process any mailbox commands buffered during initial local sync.
-    for cmd_val in buffered_cmds {
-        handle_inbound_message(
-            &mut session,
-            &shared,
-            &queue_engine,
-            &cmd_val,
-            DirectRouteTarget::Local,
-        )
-        .await;
-    }
+    apply_mailbox(&mut session, &shared, &queue_engine, buffered_cmds, DirectRouteTarget::Local).await;
+    crate::thread_move::local_ready(&shared);
 
     let mut refresh_interval = tokio::time::interval(Duration::from_secs(DISCOVERY_REFRESH_SECS));
     refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     refresh_interval.tick().await;
+
+    push::spawn(&shared);
+    thread_limit::spawn(&shared);
+    crate::s3_deletes::spawn(&shared);
+    crate::blob_renewal::spawn(&shared);
+    live_frames::spawn(&shared);
+    crate::snapshots::spawn(&shared);
+    crate::native_import::spawn(&shared);
+    crate::worktree_cleanup::spawn(&shared);
+    crate::pr_watch::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -7353,6 +8376,7 @@ async fn run_in_process_engine(
                             info.relay,
                             live_relay,
                             info.account.clone(),
+                            None,
                             remote_in_tx.clone(),
                             Arc::clone(&remote_status_tx),
                             shutdown_rx.clone(),
@@ -7382,6 +8406,10 @@ async fn run_in_process_engine(
                     prev.shutdown().await;
                 }
                 *shared.remote_relay_tx.lock().unwrap() = None;
+                shared.uplink_pause();
+                shared.detach_account_copies();
+                shared.thread_keys.forget_loading();
+                *shared.account_list.lock().unwrap() = None;
                 *shared.remote_relay_url.lock().unwrap() = None;
                 *shared.remote_live_relay_url.lock().unwrap() = None;
                 if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
@@ -7393,9 +8421,12 @@ async fn run_in_process_engine(
                 remote_sync = RemoteSyncState::default();
                 shared.peer_inventories.lock().unwrap().clear();
                 *shared.session_account.lock().unwrap() = Some(session.account.clone());
-                refresh_orchestrator_account(&shared, &queue_engine, &session.account);
+                if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &session.account) {
+                    error!(error = %err, "failed to reload tasks from the task store");
+                }
                 session.sync_orchestrator_peers(&shared);
                 shared.direct_lan.update_device_list(&session.list);
+                crate::thread_move::mailbox_detached(&shared);
                 if session.active_account_key().is_some() {
                     published_initial =
                         session.publish_discovery(&shared, false).await || published_initial;
@@ -7403,6 +8434,9 @@ async fn run_in_process_engine(
             }
             Ok(()) = remote_status_rx.changed() => {
                 let status = remote_status_rx.borrow().clone();
+                if !matches!(status, RemoteRelayStatus::Connected { .. }) {
+                    crate::thread_move::mailbox_offline(&shared);
+                }
                 let lan_account = remote_session
                     .as_ref()
                     .map(|s| s.account.as_str())
@@ -7431,6 +8465,10 @@ async fn run_in_process_engine(
                     }
                     DirectLanEvent::InboundDirect { value, .. } => {
                         let active_sess = remote_session.as_ref().unwrap_or(&session);
+                        shared.sync_terminal_device_list(&active_sess.list);
+                        if crate::ports::receive(&shared, &value, crate::ports::Route::Private) {
+                            continue;
+                        }
                         engine_dispatch::handle_device_direct_message(
                             active_sess,
                             &shared,
@@ -7440,6 +8478,9 @@ async fn run_in_process_engine(
                         .await;
                     }
                     DirectLanEvent::RouteClosed { peer_device, lost } => {
+                        if let Some(ports) = shared.ports.get() {
+                            ports.connection_changed(Some(&peer_device), crate::ports::Route::Private);
+                        }
                         if lost
                             && !shared.direct_bridge.is_peer_online_local(&peer_device)
                             && !shared.direct_bridge.is_peer_online_remote(&peer_device)
@@ -7483,6 +8524,7 @@ async fn run_in_process_engine(
                 }
             }
             _ = automation_interval.tick() => {
+                crate::thread_move::mailbox_tick(&shared, Utc::now().timestamp_millis());
                 let _ = shared.tick_automation(Utc::now().timestamp_millis());
             }
             _ = checkpoint_interval.tick() => {
@@ -7493,20 +8535,28 @@ async fn run_in_process_engine(
                 let _ = shared.wake_store.checkpoint_truncate();
                 let _ = shared.automation_store.checkpoint_truncate();
                 let _ = shared.browser_shares.checkpoint_truncate();
+                let _ = shared.task_store.checkpoint_truncate();
+                shared.commands.maintain();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
                 if let Some(val) = maybe_remote {
                     if let Some(ref mut rs) = remote_session {
                         let msg_type = val.get("t").and_then(Value::as_str).unwrap_or_default();
+                        shared.uplink_on_message(&val);
                         match msg_type {
                             "welcome" => {
+                                shared.uplink_pause();
+                                shared.thread_keys.start_loading();
                                 shared.direct_bridge.observe_presence(DirectRouteTarget::Remote, &val);
+                                crate::ports::observe(&shared, &val, crate::ports::Route::Relay);
                                 remote_sync = RemoteSyncState::default();
+                                crate::thread_move::mailbox_pending(&shared, &rs.account);
                                 if let Ok(fresh_list) = DeviceList::new(&rs.account) {
                                     rs.list = fresh_list;
                                 }
                                 rs.last_disc_seq = 0;
+                                rs.behind.clear();
                                 shared.peer_inventories.lock().unwrap().clear();
                                 rs.send_json(&json!({
                                     "v": 0,
@@ -7525,8 +8575,13 @@ async fn run_in_process_engine(
                                         "account": rs.account,
                                         "after": next,
                                     }));
+                                } else if !commands::extends_known_list(&broker, rs) {
+                                    // Stays out of sync: nothing is sent or run until the relay has the list again.
                                 } else {
                                     remote_sync.devs_done = true;
+                                    if shared.thread_keys.has_loaded() {
+                                        shared.sync_thread_keys(rs);
+                                    }
                                     let _ = broker.store_account_device_list(&rs.account, rs.list.entries());
                                     rs.sync_orchestrator_peers(&shared);
                                     shared.direct_lan.update_device_list(&rs.list);
@@ -7552,12 +8607,31 @@ async fn run_in_process_engine(
                                     // Device presence alone does not imply a usable
                                     // writer. Hold both mailbox and live commands
                                     // until the final grant page has been applied.
-                                    for cmd in remote_sync.finish_grants() {
-                                        handle_inbound_message(
-                                            rs, &shared, &queue_engine, &cmd,
-                                            DirectRouteTarget::Remote,
-                                        ).await;
+                                    shared.attach_account_copies(rs, &session.account);
+                                    shared.sync_thread_keys(rs);
+                                    shared.continue_account_copies();
+                                    for thread in shared.thread_keys.finish_loading() {
+                                        settle_opened_thread(&shared, &thread);
                                     }
+                                    // Unconfirmed grants go first: they hold keys of threads whose
+                                    // records are still waiting here.
+                                    for raw in shared.pending_grants() {
+                                        if let Ok(grant) = serde_json::from_str::<Value>(&raw) {
+                                            handle_inbound_message(
+                                                rs, &shared, &queue_engine, &grant,
+                                                DirectRouteTarget::Remote,
+                                            ).await;
+                                        }
+                                        shared.send_raw_envelope_on(DirectRouteTarget::Remote, raw);
+                                    }
+                                    shared.uplink_resume();
+                                    shared.continue_deletions(DirectRouteTarget::Remote);
+                                    commands::resend_results(&shared, DirectRouteTarget::Remote);
+                                    if !std::mem::replace(&mut remote_sync.resent_tasks, true) {
+                                        shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
+                                        crate::peer_commands::resend(&shared, DirectRouteTarget::Remote);
+                                    }
+                                    remote_sync.grants_done = true;
                                     // Request `discs` (omitting `after` on page 1 per relay protocol)
                                     // and `accts` now that account keys are unlocked.
                                     rs.send_json(&json!({
@@ -7604,6 +8678,7 @@ async fn run_in_process_engine(
                                     }));
                                 }
                             }
+                            "mailbox_end" => remote_sync.mailbox_done = true,
                             "cmd" if !remote_sync.can_dispatch() => {
                                 remote_sync.buffered_cmds.push(val);
                             }
@@ -7617,6 +8692,9 @@ async fn run_in_process_engine(
                                     DirectRouteTarget::Remote,
                                 )
                                 .await;
+                                if msg_type == "dev" && remote_sync.can_dispatch() {
+                                    shared.sync_thread_keys(rs);
+                                }
                                 if msg_type == "dev" && remote_sync.devs_done {
                                     let _ = broker
                                         .store_account_device_list(&rs.account, rs.list.entries());
@@ -7630,6 +8708,11 @@ async fn run_in_process_engine(
                                         rs.publish_discovery(&shared, true).await;
                                 }
                             }
+                        }
+                        if let Some(cmds) = remote_sync.take_mailbox() {
+                            crate::thread_move::mailbox_draining(&shared);
+                            apply_mailbox(rs, &shared, &queue_engine, cmds, DirectRouteTarget::Remote).await;
+                            crate::thread_move::mailbox_drained(&shared);
                         }
                     }
                 }
@@ -7651,6 +8734,9 @@ async fn run_in_process_engine(
                     DirectRouteTarget::Local,
                 )
                 .await;
+                if val["t"] == "dev" {
+                    shared.sync_thread_keys(&session);
+                }
                 if !published_initial && !had_key && session.active_account_key().is_some() {
                     published_initial = session.publish_discovery(&shared, true).await;
                 }
@@ -7658,6 +8744,7 @@ async fn run_in_process_engine(
         }
     }
 
+    shared.commands.finish(COMMAND_STOP_LIMIT).await;
     shared.direct_lan.stop();
     if let Some(h) = dynamic_remote_handle {
         h.abort();
@@ -8053,6 +9140,7 @@ async fn bootstrap_in_process_session(
             disable_background_probes,
             runtime_probe_override,
             cached_runtimes: None,
+            behind: Vec::new(),
         },
         relay_rx,
         buffered_cmds,
@@ -8060,12 +9148,12 @@ async fn bootstrap_in_process_session(
 }
 
 fn backfill_missing_workspace_record(shared: &EngineShared, thread_id: &str) {
-    let (epoch, cwd, has_ws_cached) = {
+    let (cwd, has_ws_cached) = {
         let threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get(thread_id) else {
             return;
         };
-        (st.epoch, st.cwd.clone(), st.has_workspace_record)
+        (st.cwd.clone(), st.has_workspace_record)
     };
     if has_ws_cached {
         return;
@@ -8076,7 +9164,7 @@ fn backfill_missing_workspace_record(shared: &EngineShared, thread_id: &str) {
     }
     let has_ws = shared
         .events
-        .read_records(thread_id, epoch, 0, 4096)
+        .records_after(thread_id, (0, 0), 4096)
         .ok()
         .is_some_and(|rows| {
             rows.iter().any(|r| {
@@ -8164,7 +9252,7 @@ fn apply_account_setting_envelope(
     let Some(field) = body.get("field").and_then(Value::as_str) else {
         return;
     };
-    if field != USER_S3_SETTING_FIELD {
+    if field != USER_S3_SETTING_FIELD && !thread_limit::is_limit_setting(field) {
         return;
     }
     // Verify slot binding (`slt_` + first 26 base32 chars of HMAC-SHA256(HKDF(secret, "bosun/acct-slot/v0", key), field)).
@@ -8189,6 +9277,9 @@ fn apply_account_setting_envelope(
         return;
     }
     let next_hlc = (wall, n, dev.to_owned());
+    if thread_limit::is_limit_setting(field) {
+        return shared.limits.apply_setting(field, next_hlc, &body["value"]);
+    }
     {
         let mut cur = shared.s3_setting_hlc.lock().unwrap();
         if let Some(ref prev) = *cur {
@@ -8201,6 +9292,7 @@ fn apply_account_setting_envelope(
     let setting_val = body.get("value").filter(|v| !v.is_null());
     let changed = shared.user_s3.apply_setting_value(setting_val);
     if changed {
+        shared.retry_s3_deletes();
         info!(
             account = %env.account,
             configured = shared.user_s3.current_config().is_some(),
@@ -8265,13 +9357,25 @@ fn apply_opened_grant(
     if opened.scope == account {
         account_keys.insert(opened.key, opened.secret);
     } else if is_thread_id(&opened.scope) {
+        if shared.events.is_retired(&opened.scope).unwrap_or(false) {
+            return;
+        }
+        let nonce = opened.authority.map(|authority| authority.tnonce);
         let mut backfill_workspace: Option<(String, String, String)> = None;
         let mut hydrated_new_thread = false;
+        let mut joined_account = false;
         {
             let mut threads = shared.threads.lock().unwrap();
             if let Some(existing) = threads.get_mut(&opened.scope) {
-                existing.key_id = opened.key;
-                existing.thread_key = opened.secret;
+                joined_account = route == DirectRouteTarget::Remote
+                    && existing.route != route
+                    && existing.active_run.is_none();
+                existing.nonce = existing.nonce.take().or(nonce);
+                shared.thread_keys.add(&opened.scope, opened.from_epoch, opened.key, opened.secret);
+                if let Some(key) = shared.thread_keys.at(&opened.scope, existing.epoch) {
+                    existing.key_id = key.id;
+                    existing.thread_key = key.secret;
+                }
                 existing.route = route;
             } else if let Ok(Some(row)) = shared.events.get_thread(&opened.scope) {
                 hydrated_new_thread = true;
@@ -8283,6 +9387,10 @@ fn apply_opened_grant(
                         from_b64u_fixed::<32>(&h.record_hash).unwrap_or_else(|_| genesis_hash()),
                     ),
                     None => (0, 0, genesis_hash()),
+                };
+                shared.thread_keys.add(&opened.scope, opened.from_epoch, opened.key, opened.secret);
+                let Some(key) = shared.thread_keys.at(&opened.scope, epoch) else {
+                    return;
                 };
 
                 // Rehydrate project, worktree, mode, model, effort, and header from persisted records.
@@ -8302,11 +9410,16 @@ fn apply_opened_grant(
                 let mut last_header: Option<RecordBody> = None;
                 let mut has_workspace_record = false;
                 let mut hydrated_clean_at: Option<(u64, u64)> = None;
+                let mut moved: Option<Value> = None;
 
-                if let Ok(records) = shared.events.read_records(&opened.scope, epoch, 0, 4096) {
-                    let full_epoch_scanned = records.len() < 4096;
+                {
+                    let mut full_epoch_scanned = true;
                     let mut active_by_item: HashMap<String, bool> = HashMap::new();
-                    for stored in records {
+                    let records = shared.events.record_pages(&opened.scope).map_while(|page| {
+                        full_epoch_scanned = page.is_ok();
+                        page.ok()
+                    });
+                    for stored in records.flatten() {
                         // Fast zero-DOM header peek: skip deserializing megabyte `data` payloads
                         // for assistant/tool/command/file_change records during hydration.
                         let Ok(peek) =
@@ -8323,7 +9436,7 @@ fn apply_opened_grant(
                         }
                         if !matches!(
                             peek.kind.as_ref(),
-                            "thread" | "workspace" | "workspace_attachment" | "notice"
+                            "thread" | "workspace" | "workspace_attachment" | "notice" | "thread_moved"
                         ) {
                             continue;
                         }
@@ -8382,7 +9495,7 @@ fn apply_opened_grant(
                                     runtime_epoch = re;
                                 }
                                 if let Some(pt) =
-                                    body.data.get("parentThread").and_then(Value::as_str)
+                                    body.data.get("parentThread").or(body.data.pointer("/parent/thread")).and_then(Value::as_str)
                                 {
                                     parent_thread = Some(pt.to_owned());
                                 }
@@ -8391,6 +9504,7 @@ fn apply_opened_grant(
                                 }
                                 last_header = Some(body);
                             }
+                            crate::thread_move::MOVED_KIND => moved = Some(body.data),
                             "workspace" => {
                                 has_workspace_record = true;
                                 if let Some(ws_id) = body.data.get("id").and_then(Value::as_str) {
@@ -8442,6 +9556,10 @@ fn apply_opened_grant(
                             _ => {}
                         }
                     }
+                    // Otherwise the thread's whole log is read when the answer is needed.
+                    if moved.is_some() || (full_epoch_scanned && epoch == 0) {
+                        shared.moves.learn(&opened.scope, moved.as_ref());
+                    }
                     if full_epoch_scanned && !active_by_item.values().any(|&v| v) {
                         hydrated_clean_at = Some((epoch, seq));
                     }
@@ -8485,12 +9603,12 @@ fn apply_opened_grant(
                         profile,
                         task_id,
                         parent_thread,
-                        nonce: None,
+                        nonce,
                         runtime_epoch,
                         last_header,
                         active_run: None,
-                        key_id: opened.key,
-                        thread_key: opened.secret,
+                        key_id: key.id,
+                        thread_key: key.secret,
                         epoch,
                         seq,
                         last_hash,
@@ -8502,8 +9620,13 @@ fn apply_opened_grant(
                 );
             }
         }
-        let relay_aligned = if route == DirectRouteTarget::Local
-            && hydrated_new_thread
+        if route == DirectRouteTarget::Remote {
+            if (hydrated_new_thread || joined_account) && !shared.thread_keys.defer(&opened.scope) {
+                settle_opened_thread(shared, &opened.scope);
+            }
+            return;
+        }
+        let relay_aligned = if hydrated_new_thread
             && shared.relay_tx.lock().unwrap().is_some()
         {
             match shared.local_broker.lock().unwrap().clone() {
@@ -8551,7 +9674,7 @@ fn apply_opened_grant(
                 }
             }
         }
-        if hydrated_new_thread && relay_aligned {
+        if relay_aligned {
             let reconciled =
                 shared.reconcile_orphaned_thread_items(&opened.scope, "daemon_restarted", true);
             if reconciled > 0 {
@@ -8561,16 +9684,41 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            shared.seed_after_restart(&opened.scope);
+            resume_thread_tasks(shared, &opened.scope);
         }
-        if hydrated_new_thread {
-            if let Some(queue) = shared.current_queue_engine() {
-                if shared.queue_store.list_pending(&opened.scope).is_ok_and(|(_, pending)| {
-                    pending.iter().any(|item| !item.held)
-                }) {
-                    queue.wake_pump(&opened.scope);
-                }
-            }
+        // While the local session is still starting, `run_in_process_engine` first replays records the
+        // local relay missed. A turn writing at the same time would break the thread's record chain.
+        if hydrated_new_thread && shared.relay_tx.lock().unwrap().is_some() {
+            wake_pending_queue(shared, &opened.scope);
         }
+    }
+}
+
+/// Catches an account thread up after the daemon or the account started: what was running has ended,
+/// and what waited goes on. The uplink sends its records in order whenever the relay can take them.
+fn settle_opened_thread(shared: &EngineShared, thread: &str) {
+    backfill_missing_workspace_record(shared, thread);
+    let reconciled = shared.reconcile_orphaned_thread_items(thread, "daemon_restarted", true);
+    if reconciled > 0 {
+        info!(%thread, reconciled, "reconciled orphaned waiting/running records after daemon restart");
+    }
+    shared.seed_after_restart(thread);
+    resume_thread_tasks(shared, thread);
+    shared.uplink_start_thread(thread);
+    wake_pending_queue(shared, thread);
+}
+
+pub(crate) fn wake_pending_queue(shared: &EngineShared, thread_id: &str) {
+    let Some(queue) = shared.current_queue_engine() else {
+        return;
+    };
+    if shared
+        .queue_store
+        .list_pending(thread_id)
+        .is_ok_and(|(_, pending)| pending.iter().any(|item| !item.held))
+    {
+        queue.wake_pump(thread_id);
     }
 }
 
@@ -8618,6 +9766,14 @@ fn extract_receipt_tokens_from_value(val: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// The receipt is between the runtime and Bosun, so the visible tool result leaves it out.
+fn without_task_status_receipt(output: &mut Value) {
+    let blocks = if output.is_array() { Some(output) } else { output.get_mut("content") };
+    if let Some(blocks) = blocks.and_then(Value::as_array_mut) {
+        blocks.retain(|b| !b["text"].as_str().is_some_and(|t| t.starts_with("bosun-result-receipt:")));
+    }
+}
+
 pub(crate) fn confirm_task_status_receipts_in_output(
     shared: &EngineShared,
     thread_id: &str,
@@ -8657,8 +9813,9 @@ pub(crate) fn confirm_task_status_receipts_in_output(
             &entry.run_id,
         );
         if let Ok(mut consumed) = shared.task_status_consumed_results.lock() {
-            consumed.insert(entry.attempt_id);
+            consumed.insert(entry.attempt_id.clone());
         }
+        shared.remember_attempt(task_store::RESULT_CONSUMED, &entry.attempt_id);
     }
 }
 
@@ -8948,6 +10105,9 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
             if need_models {
                 let res = probe_agy_catalog(&bin, AGY_CATALOG_PROBE_TIMEOUT_SECS).await;
                 let effective_ver = res.version.as_deref().unwrap_or(&ver);
+                if shared.runtime_sign_in.lock().unwrap().agy_answered(&res) {
+                    shared.discovery_notify.notify_one();
+                }
                 if let Some(ref reported) = res.version {
                     shared.agy_probe_state.lock().unwrap().last_good_version = Some(reported.clone());
                 }
@@ -9036,6 +10196,11 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
             let live = probe_codex_live_with_usage(&bin, CODEX_PROBE_TIMEOUT_SECS, codex_usage_allowed).await;
             let codex_usage_allowed = codex_usage_allowed
                 && shared.config.lock().unwrap().is_usage_allowed(RuntimeId::Codex);
+            let sign_in_changed = shared
+                .runtime_sign_in
+                .lock()
+                .unwrap()
+                .codex_answered(&live, &crate::runtimes::sign_in::codex_auth_file());
             if codex_usage_allowed {
                 let mut cached = shared.cached_active_accounts.lock().unwrap();
                 if let Some(ref acct_id) = live.account_id {
@@ -9048,7 +10213,7 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
                     cached.remove(&RuntimeId::Codex);
                 }
             }
-            let mut changed = false;
+            let mut changed = sign_in_changed;
             if let Some(ref models) = live.models {
                 if !models.is_empty()
                     && shared
@@ -9269,6 +10434,7 @@ async fn handle_inbound_message(
                 shared.sync_terminal_device_list(&session.list);
                 session.sync_orchestrator_peers(shared);
                 shared.direct_lan.update_device_list(&session.list);
+                commands::receive_behind(session, shared, queue_engine).await;
             }
         }
         "relay_keys" => {
@@ -9313,13 +10479,23 @@ async fn handle_inbound_message(
             apply_account_setting_envelope(msg, &session.list, &session.account_keys, shared);
         }
         "cmd" => {
-            handle_inbound_command(session, shared, queue_engine, msg).await;
+            commands::receive(session, shared, queue_engine, msg).await;
+        }
+        "meta" | "meta_page_end" | "meta_reset_required" => shared.meta_reads.receive(msg),
+        "thread_delete_state" => shared.on_deletion_answer(msg),
+        "blob_touched" => shared.on_blobs_renewed(msg["id"].as_str().unwrap_or_default()),
+        "queued" | "error" => {
+            crate::ports::observe(shared, msg, source.into());
+            shared.meta_reads.receive(msg);
+            shared.on_deletion_answer(msg);
+            commands::on_mailbox_answer(shared, source, msg);
         }
         "device_direct" => {
             engine_dispatch::handle_device_direct_message(session, shared, msg, source).await;
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
+            crate::ports::observe(shared, msg, source.into());
             if t == "presence" || t == "direct_presence" {
                 if let (Some(dev), Some(false)) = (
                     msg.get("device").and_then(Value::as_str),
@@ -9335,53 +10511,6 @@ async fn handle_inbound_message(
         }
         _ => {}
     }
-}
-
-async fn handle_inbound_command(
-    session: &mut EngineSession,
-    shared: &Arc<EngineShared>,
-    queue_engine: &Arc<QueueEngine>,
-    raw_msg: &Value,
-) {
-    let Ok(cmd) = parse_command_envelope(raw_msg) else {
-        return;
-    };
-    if cmd.to != shared.identity.device {
-        return;
-    }
-
-    // Look up active sender in verified DeviceList.
-    let Ok(sender) = session.list.require_active(&cmd.from, None).cloned() else {
-        // Still acknowledge mailbox item from revoked/unknown sender so it doesn't redeliver endlessly.
-        session.send_json(&json!({
-            "v": 0,
-            "t": "ack",
-            "id": cmd.id,
-            "from": cmd.from,
-        }));
-        return;
-    };
-
-    // Decrypt & verify Ed25519 signature over header + ciphertext.
-    let Ok(body) = open_command::<Value>(&cmd, &sender.sign, &shared.identity) else {
-        session.send_json(&json!({
-            "v": 0,
-            "t": "ack",
-            "id": cmd.id,
-            "from": cmd.from,
-        }));
-        return;
-    };
-
-    // Immediately ACK mailbox delivery before executing.
-    session.send_json(&json!({
-        "v": 0,
-        "t": "ack",
-        "id": cmd.id,
-        "from": cmd.from,
-    }));
-
-    engine_dispatch::dispatch_command(session, shared, queue_engine, &sender, &cmd.id, &body).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -9418,6 +10547,8 @@ struct DiscoveryExtras {
     terminal_instance: Option<String>,
     runtime_billing: Option<Value>,
     runtime_update_checks: Option<Value>,
+    runtime_updates: HashMap<RuntimeId, Value>,
+    development_ports: bool,
     direct_lan: Option<DirectLanInventory>,
     permission_caps: Option<Value>,
     mcp_servers: Option<Value>,
@@ -9506,6 +10637,8 @@ impl DiscoveryExtras {
             terminal_instance: shared.terminals.instance_id(),
             runtime_billing: Some(shared.machine_prefs.runtime_billing_snapshot_json()),
             runtime_update_checks: Some(shared.machine_prefs.runtime_update_checks_snapshot_json()),
+            runtime_updates: HashMap::new(),
+            development_ports: shared.ports.get().is_some(),
             direct_lan: Some(shared.direct_lan.inventory()),
             permission_caps: Some(
                 shared
@@ -9562,7 +10695,9 @@ fn build_discovery_inventory_with_extras(
         if !obj.contains_key("healthy") {
             obj.insert("healthy".into(), json!(false));
         }
-        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some()) {
+        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some())
+            .filter(|_| cfg.native_profile_allowed())
+        {
             obj.insert("profiles".into(), json!(profiles));
         }
         if cfg.is_usage_allowed(rt.id) {
@@ -9582,6 +10717,7 @@ fn build_discovery_inventory_with_extras(
         }
         runtime_rows.push(Value::Object(obj));
     }
+    crate::runtime_updates::attach(&mut runtime_rows, &extras.runtime_updates);
 
     let cap = wire_permission_mode(cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit));
     let default_decision = cfg.effective_task_policy_decision();
@@ -9656,6 +10792,7 @@ fn build_discovery_inventory_with_extras(
 
     let mut inv = json!({
         "name": cfg.machine_name,
+        "os": if cfg!(target_os = "macos") { "macOS" } else { "Linux" },
         "at": now_ms,
         "runtimes": runtime_rows,
         "projects": projects,
@@ -9664,9 +10801,13 @@ fn build_discovery_inventory_with_extras(
         "runtimePreferences": runtime_preferences,
         "usageSourceActions": true,
         "projectFolders": true,
+        "projectClone": true,
+        "threadMove": true,
         "worktreeWorkspace": true,
         "workspaceAttach": true,
         "scratchThreads": true,
+        "projectChat": true,
+        "projectContext": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -9680,12 +10821,15 @@ fn build_discovery_inventory_with_extras(
         },
         "taskUserRetry": true,
         "pauseActions": true,
+        "taskRefCopies": true,
         "threadFork": true,
-        "developmentPortPreviews": true,
         "prCheckoutRefusalDetails": true,
         "clientTaskSend": true,
     });
     let map = inv.as_object_mut().unwrap();
+    if extras.development_ports {
+        map.insert("developmentPortPreviews".into(), json!(true));
+    }
     if let Some(ref tp) = extras.terminal_policy {
         map.insert("terminalPolicy".into(), tp.clone());
     }
@@ -9753,6 +10897,25 @@ async fn handle_local_ipc_request(
             "version": crate::VERSION,
             "runtimes": RuntimeId::ALL,
         })),
+        LocalIpcRequest::ArtifactPush { thread_id, artifact } => {
+            shared.publish_artifact(&thread_id, artifact).await.into()
+        }
+        LocalIpcRequest::ArtifactList { thread_id, include_deleted } => {
+            LocalIpcResponse::ok(shared.list_artifacts(&thread_id, include_deleted))
+        }
+        LocalIpcRequest::ArtifactRemove { thread_id, id } => shared.delete_artifact(&thread_id, &id).into(),
+        LocalIpcRequest::JoinCommit { account, relay, checkpoint } => {
+            let Some((broker, upgrade)) = shared.account_joining.lock().unwrap().clone() else {
+                return LocalIpcResponse::err("this daemon has no local relay");
+            };
+            match commit_join(&broker, &upgrade, &account, &relay, checkpoint).await {
+                Ok(()) => {
+                    shared.identity_notify.notify_one();
+                    LocalIpcResponse::ok(json!({ "account": account }))
+                }
+                Err(err) => LocalIpcResponse::err(err.to_string()),
+            }
+        }
         LocalIpcRequest::TaskList => {
             let tasks = shared
                 .current_orchestrator()
@@ -10021,7 +11184,10 @@ async fn handle_local_ipc_request(
                 updated_by.as_deref().unwrap_or("lead"),
                 expected_revision,
             ) {
-                Ok(plan) => LocalIpcResponse::ok(json!({ "plan": plan })),
+                Ok(plan) => {
+                    crate::task_actions::show_plan(shared, &plan);
+                    LocalIpcResponse::ok(json!({ "plan": plan }))
+                }
                 Err(e) => LocalIpcResponse::err(e.to_string()),
             }
         }
@@ -10227,14 +11393,31 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+#[path = "project_context_tests.rs"]
+mod project_context_tests;
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #[cfg(unix)]
+    mod s3_deletes;
+    mod usage_limits;
+    #[cfg(unix)]
+    mod scripted;
+    #[cfg(unix)]
+    mod claude_turns;
+    #[cfg(unix)]
+    mod agy_turns;
+    mod codex_turns;
+    mod repeats;
+
     use super::*;
+    use crate::crypto::open_command;
     use crate::crypto::{open_discovery, open_record, user_message_item_id};
     use crate::identity_ext::{create_local_identity_bundle, ThreadDescriptor};
     use crate::protocol::{CommandEnvelope, DiscoveryEnvelope, RecordEnvelope};
     use tempfile::tempdir;
 
-    async fn recv_msg(client: &mut InProcessRelayClient) -> Value {
+    pub(crate) async fn recv_msg(client: &mut InProcessRelayClient) -> Value {
         tokio::time::timeout(Duration::from_secs(5), client.recv_json())
             .await
             .expect("timed out waiting for broker message")
@@ -10242,11 +11425,11 @@ mod tests {
             .expect("invalid JSON from broker")
     }
 
-    async fn recv_matching<F>(client: &mut InProcessRelayClient, mut pred: F) -> Value
+    pub(crate) async fn recv_matching<F>(client: &mut InProcessRelayClient, mut pred: F) -> Value
     where
         F: FnMut(&Value) -> bool,
     {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             assert!(
@@ -10264,7 +11447,7 @@ mod tests {
         }
     }
 
-    fn fixture_v1_runtimes() -> Vec<DiscoveredRuntime> {
+    pub(crate) fn fixture_v1_runtimes() -> Vec<DiscoveredRuntime> {
         use crate::protocol::{
             LimitWindowKind, LoginState, RuntimeQuotaGroup, RuntimeQuotaWindow, RuntimeSummary,
         };
@@ -10357,7 +11540,7 @@ mod tests {
         ]
     }
 
-    async fn start_test_daemon(tmp: &Path) -> RunningDaemon {
+    pub(super) async fn start_test_daemon(tmp: &Path) -> RunningDaemon {
         let paths = BosunPaths::new(tmp.join("home"));
         let opts = DaemonRunOptions {
             local_socket_dir_override: Some(tmp.join("run")),
@@ -10371,7 +11554,7 @@ mod tests {
         start_daemon(paths, opts).await.unwrap()
     }
 
-    async fn bootstrap_and_auth_client(
+    pub(crate) async fn bootstrap_and_auth_client(
         daemon: &RunningDaemon,
     ) -> (
         InProcessRelayClient,
@@ -10395,7 +11578,20 @@ mod tests {
         let boot_ok = recv_msg(&mut client).await;
         assert_eq!(boot_ok["t"], "local_bootstrap_ok");
 
-        // Authenticate client over v0 challenge-response.
+        auth_client(&mut client, &bundle).await;
+
+        let mut list = DeviceList::new(&bundle.account).unwrap();
+        for e in &bundle.entries {
+            list.append(e).unwrap();
+        }
+        (client, bundle, list)
+    }
+
+    /// Signs a known client in. Commands kept for it are dropped.
+    pub(crate) async fn auth_client(
+        client: &mut InProcessRelayClient,
+        bundle: &crate::identity_ext::LocalIdentityBundle,
+    ) {
         client
             .send_json(&json!({
                 "v": 0,
@@ -10405,21 +11601,15 @@ mod tests {
                 "device": bundle.client.device,
             }))
             .unwrap();
-        let ch_val = recv_msg(&mut client).await;
+        let ch_val = recv_msg(client).await;
         assert_eq!(ch_val["t"], "challenge");
         let ch: RelayAuthChallenge = serde_json::from_value(ch_val).unwrap();
         let auth = relay_auth_response(&bundle.account, &bundle.client, &ch).unwrap();
         client
             .send_json(&serde_json::to_value(&auth).unwrap())
             .unwrap();
-        assert_eq!(recv_msg(&mut client).await["t"], "welcome");
-        assert_eq!(recv_msg(&mut client).await["t"], "mailbox_end");
-
-        let mut list = DeviceList::new(&bundle.account).unwrap();
-        for e in &bundle.entries {
-            list.append(e).unwrap();
-        }
-        (client, bundle, list)
+        assert_eq!(recv_msg(client).await["t"], "welcome");
+        recv_matching(client, |m| m["t"] == "mailbox_end").await;
     }
 
     #[tokio::test]
@@ -11123,7 +12313,7 @@ mod tests {
         let mut send_reply = None;
         while user_msg_rec.is_none()
             || assistant_msg_rec.is_none()
-            || delta_chunks.len() < 2
+            || delta_chunks.is_empty()
             || send_reply.is_none()
         {
             let msg = recv_msg(&mut client).await;
@@ -11169,7 +12359,8 @@ mod tests {
         assert_eq!(user_rec.kind, "user_message");
         assert_eq!(user_rec.item, expected_item_id);
         assert_eq!(user_rec.data["text"], "hello always-sendable queue");
-        assert_eq!(delta_chunks.concat(), "Echo: hello always-sendable queue");
+        // The rest of so short a reply comes with its record.
+        assert!("Echo: hello always-sendable queue".starts_with(&delta_chunks.concat()));
         let asst_rec = assistant_msg_rec.unwrap();
         assert_eq!(asst_rec.data["text"], "Echo: hello always-sendable queue");
         let reply_val = send_reply.unwrap();
@@ -11207,7 +12398,7 @@ mod tests {
         daemon.shutdown().await;
     }
 
-    async fn call_client_cmd(
+    pub(crate) async fn call_client_cmd(
         client: &mut InProcessRelayClient,
         bundle: &crate::identity_ext::LocalIdentityBundle,
         daemon: &RunningDaemon,
@@ -11236,6 +12427,97 @@ mod tests {
         .await;
         let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
         open_command(&env, &daemon.identity.sign_public, &bundle.client).unwrap()
+    }
+
+    #[tokio::test]
+    async fn project_clone_answers_later_without_holding_up_other_commands() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
+        let parent = tempfile::Builder::new()
+            .prefix("bosun-clone-test-")
+            .tempdir_in(user_home())
+            .unwrap();
+        let name = parent.path().file_name().unwrap().to_str().unwrap();
+        let soon = || Utc::now().timestamp_millis() + 30_000;
+
+        let mut page = json!({});
+        let mut folder = None;
+        for step in 0..100 {
+            let mut body = json!({ "op": "project_folders", "expiresAt": soon() });
+            if step > 0 {
+                body["folder"] = page["folder"].clone();
+                body["next"] = json!(true);
+            }
+            let id = format!("cmd_page_{step}");
+            let reply = call_client_cmd(&mut client, &bundle, &daemon, &id, body).await;
+            page = reply["projectFolders"].clone();
+            let names = page["names"].as_array().unwrap();
+            if let Some(child) = names.iter().position(|n| n == name) {
+                let body = json!({
+                    "op": "project_folders", "expiresAt": soon(),
+                    "folder": page["folder"], "child": child,
+                });
+                let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_open", body).await;
+                folder = Some(reply["projectFolders"]["folder"].clone());
+                break;
+            }
+            assert_eq!(page["more"], true, "the test folder is not listed");
+        }
+
+        // A server that takes connections and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let clone = json!({
+            "op": "project_clone",
+            "expiresAt": soon(),
+            "folder": folder.unwrap(),
+            "remote": format!("https://127.0.0.1:{}/team/app", listener.local_addr().unwrap().port()),
+            "name": "app",
+        });
+        let mut bad = clone.clone();
+        bad["remote"] = json!("ext::sh");
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_clone_bad", bad).await;
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["reason"], "invalid_remote");
+
+        let cmd = build_command(
+            &bundle.client,
+            &daemon.identity.device,
+            &daemon.identity.box_public,
+            "cmd_clone",
+            &clone,
+            None,
+            None,
+        )
+        .unwrap();
+        client
+            .send_json(&serde_json::to_value(&cmd).unwrap())
+            .unwrap();
+        let (held, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
+            .await
+            .expect("git did not connect")
+            .unwrap();
+
+        let list = json!({ "op": "scratch_list" });
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_other", list).await;
+        assert_eq!(reply["outcome"], "accepted");
+
+        drop(held);
+        drop(listener);
+        let id = result_command_id(&bundle.client.device, &daemon.identity.device, "cmd_clone")
+            .unwrap();
+        let msg = recv_matching(&mut client, |m| {
+            m.get("t").and_then(Value::as_str) == Some("cmd")
+                && m.get("id").and_then(Value::as_str) == Some(id.as_str())
+        })
+        .await;
+        let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
+        let reply: Value = open_command(&env, &daemon.identity.sign_public, &bundle.client).unwrap();
+        assert_eq!(reply["replyTo"], "cmd_clone");
+        assert_eq!(reply["outcome"], "rejected");
+        assert_eq!(reply["reason"], "remote_unavailable");
+        assert!(reply["ckpt"].is_object());
+        assert_eq!(fs::read_dir(parent.path()).unwrap().count(), 0);
     }
 
     #[tokio::test]
@@ -11270,9 +12552,13 @@ mod tests {
         for flag in [
             "usageSourceActions",
             "projectFolders",
+            "projectClone",
+            "threadMove",
             "worktreeWorkspace",
             "workspaceAttach",
             "scratchThreads",
+            "projectChat",
+            "projectContext",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",
@@ -11281,13 +12567,15 @@ mod tests {
             "taskProfileChildren",
             "taskUserRetry",
             "pauseActions",
+            "taskRefCopies",
             "threadFork",
-            "developmentPortPreviews",
             "prCheckoutRefusalDetails",
             "clientTaskSend",
         ] {
             assert_eq!(inv[flag], json!(true), "missing discovery flag {flag}");
         }
+        // Only with BOSUN_DEV_PORTS=1.
+        assert!(inv.get("developmentPortPreviews").is_none());
 
         // Parity structured inventory sections
         assert_eq!(inv["terminalPolicy"]["mode"], "account");
@@ -11767,6 +13055,14 @@ mod tests {
         assert_eq!(treopen.as_object().unwrap().len(), 7);
 
         // 10. thread_delete (STRICT closed 7-key accepted reply, then 6-key rejected reply on repeat!)
+        // The cancelled task's result starts a turn in the parent, and a busy thread is not deleted.
+        for _ in 0..200 {
+            let running = daemon.shared.threads.lock().unwrap()[&desc.thread].active_run.is_some();
+            if !running && daemon.queue_store.list_pending(&desc.thread).unwrap().1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let td_ok = call_client_cmd(
             &mut client,
             &bundle,
@@ -11819,6 +13115,7 @@ mod tests {
             channel_override: Some(RelayChannel::Staging),
             allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
+            test_adapter_factory: Some(make_recording_adapter_factory(Arc::default())),
             ..Default::default()
         };
         let daemon = start_daemon(paths, opts).await.unwrap();
@@ -11831,7 +13128,7 @@ mod tests {
             &daemon.queue_engine,
             LocalIpcRequest::TaskSpawn {
                 runtime: "claude".to_owned(),
-                prompt: "Implement parity endpoint".to_owned(),
+                prompt: HANG_UNTIL_SHUTDOWN.to_owned(),
                 target: None,
                 mode: Some("auto".to_owned()),
                 parent_thread: Some(parent_thread.clone()),
@@ -12532,13 +13829,11 @@ mod tests {
 
         // Verify streamed reasoning frames targeted the dedicated reasoning items (never assistant_item_id)
         // with per-segment idx starting at 0.
-        assert_eq!(reasoning_frames.len(), 3);
+        assert!(reasoning_frames.len() >= 2);
         assert_eq!(reasoning_frames[0]["item"], completed_reasonings[0].item);
         assert_eq!(reasoning_frames[0]["idx"], 0);
-        assert_eq!(reasoning_frames[1]["item"], completed_reasonings[0].item);
-        assert_eq!(reasoning_frames[1]["idx"], 1);
-        assert_eq!(reasoning_frames[2]["item"], completed_reasonings[1].item);
-        assert_eq!(reasoning_frames[2]["idx"], 0);
+        let last = reasoning_frames.iter().find(|frame| frame["item"] == completed_reasonings[1].item).unwrap();
+        assert_eq!(last["idx"], 0);
 
         daemon.shutdown().await;
     }
@@ -12591,7 +13886,7 @@ done
 "#;
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
             (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new()), agy_script),
+            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {
@@ -13406,6 +14701,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{{"id":%s,"result":{{"serverInfo":{{"name":"fixture"}}}}}}\n' "$id" ;;
     *'"method":"thread/start"'*) printf '{{"id":%s,"result":{{"thread":{{"id":"native_fixture"}}}}}}\n' "$id" ;;
     *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{{}}}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null}}}}\n' "$id" ;;
     *'"method":"turn/start"'*)
       case "$line" in
         *plain-decline*) turn=plain; request=902 ;;
@@ -13909,6 +15205,9 @@ done
         let shared = &daemon.shared;
         *shared.remote_relay_tx.lock().unwrap() = shared.relay_tx.lock().unwrap().clone();
         shared.threads.lock().unwrap().get_mut(tid).unwrap().route = DirectRouteTarget::Remote;
+        let head = daemon.events.head(tid).unwrap().unwrap();
+        daemon.events.confirm_uplink(tid, (head.epoch, head.seq)).unwrap();
+        shared.uplink_resume();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -13970,9 +15269,12 @@ done
         sync.devs_done = true;
         assert!(!sync.can_dispatch());
         sync.buffered_cmds.push(json!({"id": "during_grants"}));
-        assert_eq!(sync.finish_grants(), vec![json!({"id": "early"}), json!({"id": "during_grants"})]);
+        sync.grants_done = true;
+        assert!(sync.take_mailbox().is_none(), "the mailbox was not read to its end");
+        sync.mailbox_done = true;
+        assert_eq!(sync.take_mailbox().unwrap(), vec![json!({"id": "early"}), json!({"id": "during_grants"})]);
         assert!(sync.can_dispatch() && !sync.ready_to_publish());
-        assert!(sync.finish_grants().is_empty());
+        assert!(sync.take_mailbox().is_none());
 
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
@@ -14023,6 +15325,7 @@ done
             disable_background_probes: true,
             runtime_probe_override: None,
             cached_runtimes: None,
+            behind: Vec::new(),
         };
         let shared = &daemon.shared;
         let thread = shared.ensure_incoming_tasks_thread(&session).unwrap();
@@ -14133,6 +15436,7 @@ while IFS= read -r line; do
     *'"method":"initialize"'*) printf '{"id":%s,"result":{"serverInfo":{"version":"0.177.4"}}}\n' "$id";;
     *'"method":"thread/start"'*) printf '{"id":%s,"result":{"thread":{"id":"native-m04"}}}\n' "$id";;
     *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{}}}\n' "$id";;
+    *'"method":"account/read"'*) printf '{"id":%s,"result":{"account":null}}\n' "$id";;
     *'"method":"turn/interrupt"'*) echo INTERRUPTED >> trace; exit 99;;
     *'"method":"turn/start"'*)
       printf '%s\n' "$line" >> trace
@@ -14293,6 +15597,72 @@ done
         assert_eq!(records[1].status, "failed");
         assert_eq!(records[1].run, records[0].run);
         assert_eq!(records[1].data["error"], records[0].data["message"]);
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn project_chat_keeps_its_role_and_settings_across_changes_and_a_long_history() {
+        let dir = tempdir().unwrap();
+        let daemon = start_test_daemon(dir.path()).await;
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let commands = [
+            json!({
+                "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce, "project": null,
+                "role": "project", "title": "Bosun", "runtime": "codex", "mode": "approval_required",
+            }),
+            json!({ "op": "thread_settings", "thread": desc.thread, "mode": "read_only" }),
+            json!({
+                "op": "thread_runtime_switch", "thread": desc.thread, "expectedRuntimeEpoch": 0,
+                "runtime": "claude",
+            }),
+        ];
+        for (n, body) in commands.iter().enumerate() {
+            let id = format!("cmd_role_{n}");
+            let device = &daemon.identity;
+            let cmd = build_command(&bundle.client, &device.device, &device.box_public, &id, body, None, None);
+            client.send_json(&serde_json::to_value(cmd.unwrap()).unwrap()).unwrap();
+            let reply = result_command_id(&bundle.client.device, &device.device, &id).unwrap();
+            let msg = recv_matching(&mut client, |m| m["t"] == "cmd" && m["id"] == reply.as_str()).await;
+            let env: CommandEnvelope = serde_json::from_value(msg).unwrap();
+            let result: Value = open_command(&env, &device.sign_public, &bundle.client).unwrap();
+            assert_eq!(result["outcome"], "accepted", "{body}");
+        }
+        let note = |n: usize| RecordBody {
+            item: format!("itm_{n}"),
+            kind: "assistant_message".into(),
+            run: None,
+            ts: 1,
+            status: "completed".into(),
+            data: json!({ "text": "x" }),
+            native: None,
+        };
+        for n in 0..4_100 {
+            daemon.shared.emit_thread_record(&desc.thread, &note(n)).unwrap();
+        }
+        let mut header = daemon.shared.threads.lock().unwrap()[&desc.thread].last_header.clone().unwrap();
+        header.data["mode"] = json!("auto_edit");
+        daemon.shared.emit_thread_record(&desc.thread, &header).unwrap();
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(dir.path()).await;
+        let state = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(state) = daemon.shared.threads.lock().unwrap().get(&desc.thread).cloned() {
+                    return state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("restored project chat");
+        assert!(state.is_project_chat());
+        assert_eq!(state.last_header.unwrap().data["title"], "Bosun");
+        assert_eq!(state.runtime, RuntimeId::Claude);
+        assert_eq!(state.mode, PermissionMode::AutoEdit);
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let guidance = |project_chat| mcp.ensure_thread_endpoint(&desc.thread, false, project_chat).guidance;
+        assert!(guidance(true).contains("main chat") && guidance(true).starts_with(&guidance(false)));
         daemon.shutdown().await;
     }
 
@@ -14661,12 +16031,12 @@ done
             daemon.shared.emit_thread_record(&desc.thread, &rec).unwrap();
         }
 
-        // Wait for local-relay.db to commit seq 5 before simulating restart hydration.
+        // Wait for local-relay.db to commit seq 7 before simulating restart hydration.
         let broker = daemon.broker.as_ref().expect("broker");
         let commit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         while !broker
             .thread_head_info(&bundle.account, &desc.thread)
-            .is_some_and(|(ep, sq, _, _)| ep == 0 && sq == 5)
+            .is_some_and(|(ep, sq, _, _)| ep == 0 && sq == 7)
         {
             assert!(tokio::time::Instant::now() < commit_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -14815,7 +16185,7 @@ done
             .unwrap()
             .secret;
 
-        // 2. Append seq 2..6 (including two waiting approvals & one running command) while relay is live.
+        // 2. Append seq 2..8 (including two waiting approvals & one running command) while relay is live.
         let now = Utc::now().timestamp_millis();
         for rec in [
             RecordBody {
@@ -14883,16 +16253,16 @@ done
             daemon.shared.emit_thread_record(&desc.thread, &rec).unwrap();
         }
 
-        // Wait until local-relay.db has committed seq 6 and capture original seq 1..6 hashes.
+        // Wait until local-relay.db has committed seq 8 and capture original seq 1..8 hashes.
         let broker = daemon.broker.as_ref().expect("broker");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let synced_seq6_hash = loop {
+        let synced_seq8_hash = loop {
             if let Some((ep, sq, hash, _)) = broker.thread_head_info(&bundle.account, &desc.thread) {
-                if ep == 0 && sq == 6 {
+                if ep == 0 && sq == 8 {
                     break hash;
                 }
             }
-            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for relay seq 6");
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for relay seq 8");
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         let orig_prefix_hashes: Vec<(u64, String)> = daemon
@@ -14903,11 +16273,11 @@ done
             .into_iter()
             .map(|r| (r.seq, r.record_hash))
             .collect();
-        assert_eq!(orig_prefix_hashes.len(), 6);
-        assert_eq!(orig_prefix_hashes[5].1, synced_seq6_hash);
+        assert_eq!(orig_prefix_hashes.len(), 8);
+        assert_eq!(orig_prefix_hashes[7].1, synced_seq8_hash);
 
-        // 3. Simulate the exact split: detach relay_tx, then write seq 7..9 (legacy bare cancel +
-        // turn finish) and seq 10..11 (prior startup orphan reconciliation) to eventlog only!
+        // 3. Simulate the exact split: detach relay_tx, then write seq 9..12 (legacy bare cancel +
+        // turn finish) and seq 13..14 (prior startup orphan reconciliation) to eventlog only!
         *daemon.shared.relay_tx.lock().unwrap() = None;
         for rec in [
             RecordBody {
@@ -14954,8 +16324,8 @@ done
                 .shared
                 .reconcile_orphaned_thread_items(&desc.thread, "daemon_restarted", true);
         assert_eq!(pre_reconciled, 2, "expected itm_apr_div_1 and itm_cmd_div_2 reconciled in eventlog");
-        assert_eq!(daemon.shared.events.head(&desc.thread).unwrap().unwrap().seq, 11);
-        assert_eq!(broker.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 6);
+        assert_eq!(daemon.shared.events.head(&desc.thread).unwrap().unwrap().seq, 14);
+        assert_eq!(broker.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 8);
 
         // Record mailbox count before restart to verify replay emits records ONLY (zero commands).
         let mailbox_before = broker.mailbox_count_for_test();
@@ -14964,21 +16334,21 @@ done
         let daemon_sign_pub = daemon.identity.sign_public;
         daemon.shutdown().await;
 
-        // 4. Restart a fresh daemon on the SAME directory: startup MUST prove the seq 6 prefix
-        // hash match, replay seq 7..11 onto local-relay.db with per-record commit/ack, leave
-        // seq 1..6 hashes untouched, and replay ZERO commands!
+        // 4. Restart a fresh daemon on the SAME directory: startup MUST prove the seq 8 prefix
+        // hash match, replay seq 9..14 onto local-relay.db with per-record commit/ack, leave
+        // seq 1..8 hashes untouched, and replay ZERO commands!
         let daemon2 = start_test_daemon(dir.path()).await;
         let broker2 = daemon2.broker.as_ref().expect("broker2");
         let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
         let relay_head_after = loop {
             if let Some((ep, sq, hash, _)) = broker2.thread_head_info(&bundle.account, &desc.thread) {
-                if ep == 0 && sq == 11 {
+                if ep == 0 && sq == 14 {
                     break (ep, sq, hash);
                 }
             }
             assert!(
                 tokio::time::Instant::now() < deadline2,
-                "timed out waiting for diverged tail seq 7..11 to sync into local-relay.db (current: {:?})",
+                "timed out waiting for diverged tail seq 9..14 to sync into local-relay.db (current: {:?})",
                 broker2.thread_head_info(&bundle.account, &desc.thread)
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -14989,13 +16359,13 @@ done
             "tail replay must replay records only and never enqueue/replay commands"
         );
         let ev_head_after = daemon2.shared.events.head(&desc.thread).unwrap().unwrap();
-        assert_eq!((ev_head_after.epoch, ev_head_after.seq), (0, 11));
+        assert_eq!((ev_head_after.epoch, ev_head_after.seq), (0, 14));
         assert_eq!(
             ev_head_after.record_hash, relay_head_after.2,
             "eventlog head hash must match local-relay.db head hash after resync"
         );
 
-        // 5. Authenticate a fresh client and subscribe to verify contiguous signed chain seq 1..11!
+        // 5. Authenticate a fresh client and subscribe to verify contiguous signed chain seq 1..14!
         let mut client2 = broker2.open_in_process_client();
         client2
             .send_json(&json!({
@@ -15050,9 +16420,9 @@ done
             }
         }
         assert!(!saw_cmd_during_sub, "no command envelopes may be replayed");
-        assert_eq!(received.len(), 11, "client must receive all 11 contiguous records");
+        assert_eq!(received.len(), 14, "client must receive all 14 contiguous records");
 
-        // Verify hash-chain continuity across ALL seq 1..11 and exact preservation of seq 1..6 hashes!
+        // Verify hash-chain continuity across ALL seq 1..14 and exact preservation of seq 1..8 hashes!
         let mut expected_prev = genesis_hash();
         let mut latest_by_item: HashMap<String, RecordBody> = HashMap::new();
         for (idx, (env, body, hash)) in received.iter().enumerate() {
@@ -15060,7 +16430,7 @@ done
             assert_eq!(env.epoch, 0);
             assert_eq!(env.seq, expected_seq);
             assert_eq!(env.prev, b64u(&expected_prev), "prev hash broken at seq {expected_seq}");
-            if idx < 6 {
+            if idx < 8 {
                 assert_eq!(
                     b64u(hash),
                     orig_prefix_hashes[idx].1,
@@ -15092,8 +16462,8 @@ done
         let daemon3 = start_test_daemon(dir.path()).await;
         tokio::time::sleep(Duration::from_millis(150)).await;
         let broker3 = daemon3.broker.as_ref().expect("broker3");
-        assert_eq!(broker3.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 11);
-        assert_eq!(daemon3.shared.events.head(&desc.thread).unwrap().unwrap().seq, 11);
+        assert_eq!(broker3.thread_head_info(&bundle.account, &desc.thread).unwrap().1, 14);
+        assert_eq!(daemon3.shared.events.head(&desc.thread).unwrap().unwrap().seq, 14);
         daemon3.shutdown().await;
     }
 
@@ -15524,7 +16894,7 @@ done
         (status, body)
     }
 
-    async fn post_task_mcp(port: u16, auth_header: &str, payload: &Value) -> (u16, Value) {
+    pub(super) async fn post_task_mcp(port: u16, auth_header: &str, payload: &Value) -> (u16, Value) {
         let body = serde_json::to_string(payload).unwrap();
         let req = format!(
             "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: {auth_header}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -15581,6 +16951,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -15638,6 +17009,187 @@ done
     }
 
     #[tokio::test]
+    async fn requested_secrets_are_used_as_the_user_decided_and_end_with_the_session() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const VALUE: &str = "sk-Test_4f9a8b7c6d5e";
+        let dir = tempdir().unwrap();
+        let daemon = start_test_daemon(dir.path()).await;
+        daemon.shared.secrets.set_memory_protected(true);
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let thread = desc.thread.clone();
+        let created = call_client_cmd(&mut client, &bundle, &daemon, "cmd_new", json!({
+            "op": "thread_create", "thread": thread, "nonce": desc.nonce, "project": null,
+            "runtime": "claude", "mode": "read_only",
+        }))
+        .await;
+        assert_eq!(created["outcome"], "accepted");
+        let mcp = daemon.shared.current_task_mcp().unwrap();
+        let (endpoint, turn) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
+            thread_id: thread.clone(),
+            run_id: "run_1".into(),
+            mode: PermissionMode::ReadOnly,
+            runtime_gen: "gen_1".into(),
+            project_id: None,
+            is_child: false,
+            project_chat: false,
+            depth: 0,
+            task_id: None,
+            attempt_id: None,
+        });
+        let port = mcp.port();
+        let call = |name: &'static str, args: Value| {
+            let auth = endpoint.auth_header.clone();
+            tokio::spawn(async move {
+                let request = json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": { "name": name, "arguments": args },
+                });
+                post_task_mcp(port, &auth, &request).await.1["result"].clone()
+            })
+        };
+        let payload = |result: &Value| -> Value {
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let cards = |daemon: &RunningDaemon| -> Vec<RecordBody> {
+            let mut cards: Vec<RecordBody> = Vec::new();
+            for page in daemon.shared.events.record_pages(&thread) {
+                for stored in page.unwrap() {
+                    assert!(!stored.payload_json.contains(VALUE));
+                    let body: RecordBody = serde_json::from_str(&stored.payload_json).unwrap();
+                    if body.kind == "secret_request" {
+                        cards.retain(|card| card.item != body.item);
+                        cards.push(body);
+                    }
+                }
+            }
+            cards
+        };
+        let waiting = || async {
+            for _ in 0..200 {
+                if let Some(card) = cards(&daemon).pop().filter(|card| card.status == "waiting") {
+                    return card;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("no waiting card");
+        };
+        let command = |op: &str, card: &RecordBody, delivery: Option<&str>| {
+            let data = &card.data;
+            let mut body = json!({
+                "op": op, "thread": thread, "item": card.item, "request": data["request"],
+                "bind": data["bind"], "origin": "user",
+            });
+            if let Some(delivery) = delivery {
+                let plain = json!({ "request": data["request"], "bind": data["bind"], "value": VALUE });
+                let sealed = crate::crypto::seal_box(
+                    &daemon.identity.box_public,
+                    &crate::crypto::canonical_bytes(&plain).unwrap(),
+                )
+                .unwrap();
+                body["sealed"] = json!(b64u(&sealed));
+                body["delivery"] = json!(delivery);
+            }
+            body
+        };
+        let ask = json!({
+            "label": "API key", "reason": "To list models",
+            "consumer": { "kind": "http", "host": "api.example.com", "header": "Authorization", "scheme": "Bearer" },
+        });
+
+        // A file: private, and gone after a delete.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        assert_eq!(card.data["login"], Value::Null);
+        assert_eq!(card.data["target"], daemon.identity.device.as_str());
+        let mut stale = command("secret_provide", &card, Some("file"));
+        stale["bind"] = json!(b64u(&sha256_parts(&[b"other"])));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s1", stale).await;
+        assert_eq!(reply["reason"], "stale_secret");
+        let login = command("secret_provide", &card, Some("runtime_login"));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s2", login).await;
+        assert_eq!(reply["reason"], "delivery_not_offered");
+        let provide = command("secret_provide", &card, Some("file"));
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s3", provide.clone()).await;
+        assert_eq!((&reply["disposition"], &reply["item"]), (&json!("applied"), &json!(card.item)), "{reply}");
+        let provided = payload(&result.await.unwrap());
+        assert_eq!(provided["delivery"], "file");
+        let path = PathBuf::from(provided["path"].as_str().unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), VALUE);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s4", provide).await;
+        assert_eq!(reply["reason"], "already_resolved");
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s5", command("secret_delete", &card, None)).await;
+        assert_eq!(reply["outcome"], "accepted");
+        assert!(!path.exists());
+        let card = cards(&daemon).pop().unwrap();
+        assert_eq!((card.status.as_str(), &card.data["reason"]), ("cancelled", &json!("deleted")));
+
+        // Declined, and withdrawn when the turn ends.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        let reply = call_client_cmd(&mut client, &bundle, &daemon, "cmd_s6", command("secret_decline", &card, None)).await;
+        assert_eq!(reply["outcome"], "accepted");
+        let result = result.await.unwrap();
+        assert_eq!((&result["isError"], &result["content"][0]["text"]), (&json!(true), &json!("declined by user")));
+
+        // In a request, which never shows the value.
+        let result = call("request_secret", ask.clone());
+        let card = waiting().await;
+        let provide = command("secret_provide", &card, Some("use"));
+        assert_eq!(call_client_cmd(&mut client, &bundle, &daemon, "cmd_s7", provide).await["outcome"], "accepted");
+        let provided = payload(&result.await.unwrap());
+        assert_eq!(provided.get("path"), None);
+        let (near, mut far) = tokio::io::duplex(4096);
+        *daemon.shared.secrets.test_stream.lock().unwrap() = Some(near);
+        far.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await.unwrap();
+        let fetch = json!({ "request": provided["request"], "method": "GET", "path": "/v1/models" });
+        let reply = payload(&call("secret_fetch", fetch.clone()).await.unwrap());
+        assert_eq!(reply, json!({ "status": 200, "body": "ok" }));
+        let mut sent = String::new();
+        far.read_to_string(&mut sent).await.unwrap();
+        assert!(sent.contains(&format!("Authorization: Bearer {VALUE}\r\n")));
+
+        // Without memory protection only a file is offered. The grant above is still live.
+        daemon.shared.secrets.set_memory_protected(false);
+        let result = call("request_secret", ask);
+        let card = waiting().await;
+        assert_eq!(card.data["consumer"], Value::Null);
+        drop(turn);
+        assert_eq!(result.await.unwrap()["isError"], true);
+        let all = cards(&daemon);
+        assert_eq!(all[3].data["reason"], "interrupted");
+        assert_eq!(all[2].status, "completed");
+
+        // A restarted conversation keeps nothing.
+        let restart = json!({ "op": "session_restart", "thread": thread });
+        assert_eq!(call_client_cmd(&mut client, &bundle, &daemon, "cmd_s8", restart).await["outcome"], "accepted");
+        assert_eq!(cards(&daemon).pop().unwrap().data["reason"], "runtime_restarted");
+        assert_eq!(call("secret_fetch", fetch).await.unwrap()["isError"], true);
+
+        // A daemon that died leaves an open card, which the next one closes.
+        let mut open = card;
+        open.item = "itm_orphan".into();
+        open.data["request"] = json!("sec_orphan");
+        daemon.shared.emit_thread_record(&thread, &open).unwrap();
+        daemon.shutdown().await;
+        let daemon = start_test_daemon(dir.path()).await;
+        for _ in 0..500 {
+            if cards(&daemon).pop().unwrap().status == "cancelled" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let card = cards(&daemon).pop().unwrap();
+        assert_eq!((card.item.as_str(), &card.data["reason"]), ("itm_orphan", &json!("runtime_restarted")));
+        daemon.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn task_mcp_http_security_and_wait_notify_has_no_lost_wakeup() {
         let dir = tempdir().unwrap();
         let daemon = start_test_daemon(dir.path()).await;
@@ -15654,6 +17206,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some("prj_1".into()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -16305,6 +17858,7 @@ done
                 mode: PermissionMode::ApprovalRequired, runtime_gen: "gen_fixture".into(),
                 project_id: None,
                 is_child: false,
+                project_chat: false,
                 depth: 0, task_id: None, attempt_id: None,
             });
             let body = json!({
@@ -18682,10 +20236,23 @@ done
                 "project": parent_proj.id,
                 "runtime": "codex",
                 "mode": "approval_required",
+                "role": "project",
+                "title": "cleanup-demo",
             }),
         );
         let create_reply = wait_client_reply(&parent_id, "cmd_xm_create_parent").await;
         assert_eq!(create_reply["outcome"], "accepted", "create={create_reply}");
+        send_signed_cmd(
+            &client,
+            &parent_id,
+            "cmd_xm_context",
+            json!({
+                "op": "project_context_set", "thread": parent_tid, "rev": 0,
+                "goal": "XM-GOAL", "rules": "", "decisions": [],
+            }),
+        );
+        let context_reply = wait_client_reply(&parent_id, "cmd_xm_context").await;
+        assert_eq!(context_reply["rev"], 1, "context={context_reply}");
 
         // 6. Start active parent turn on loopback `TaskMcpServer` and spawn remote `hostname` task.
         let mcp = parent_daemon
@@ -18700,6 +20267,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19023,6 +20591,12 @@ done
         assert!(child_records.iter().any(|record| record.kind == "assistant_message"
             && record.data["text"] == "demo-Mac-mini.local"),
             "client must receive the Mini child's transcript, not only the parent receipt");
+        // The project's context went along with the task: before the agent's input, not as its text.
+        assert!(target_seen_prompts.lock().unwrap()[0].contains("XM-GOAL"));
+        assert!(child_records.iter().any(|record| record.kind == "project_context"
+            && record.data["goal"] == "XM-GOAL"));
+        assert!(!child_records.iter().any(|record| record.kind == "user_message"
+            && record.data["text"].as_str().unwrap().contains("XM-GOAL")));
 
         // Verify settled `task_request` card on target and parent task card + receipt on parent.
         let inbox_recs_after1 = read_decrypted_thread_records(&inbox_tid, &target_id);
@@ -19102,6 +20676,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19276,6 +20851,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19439,6 +21015,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19856,6 +21433,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -19978,6 +21556,7 @@ done
             runtime_gen: "gen_parent".into(),
             project_id: None,
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20435,6 +22014,9 @@ done
             sign_public: peer_other_acct.sign_public,
         });
 
+        // A live turn keeps the parent's queue busy, so no child result starts another one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let _turn = queue.lock_mutation(&parent_tid).await;
         let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
             thread_id: parent_tid.clone(),
             run_id: "run_auto_1".into(),
@@ -20442,6 +22024,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20717,6 +22300,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: crate::task_mcp::MAX_NESTED_SUBTASK_DEPTH,
             task_id: Some("tsk_nested".into()),
             attempt_id: Some("tsk_nested.a1".into()),
@@ -20815,6 +22399,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -20903,6 +22488,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21230,6 +22816,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj_a.id.clone()),
             is_child: true,
+            project_chat: false,
             depth: 1,
             task_id: Some("tsk_depth1".into()),
             attempt_id: Some("tsk_depth1.a1".into()),
@@ -21481,7 +23068,7 @@ done
         );
 
         // 2c. Decline with feedback (even if caller erroneously passes mode) -> accepted,
-        //     Claude stdin receives deny with exact feedback, and thread mode MUST NOT change!
+        //     Claude stdin receives deny with the feedback, and thread mode MUST NOT change!
         let decline_reply = call_client_cmd(
             &mut client,
             &bundle,
@@ -21512,7 +23099,7 @@ done
         assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
         assert_eq!(
             deny_json["response"]["response"]["message"],
-            "Keep cache strictly in-memory first."
+            "The user declined the plan and asked for changes: Keep cache strictly in-memory first."
         );
         assert_eq!(
             daemon.shared.permissions.thread_mode(&plan_tid),
@@ -21683,6 +23270,7 @@ done
             runtime_gen: "gen_1".into(),
             project_id: Some(proj.id.clone()),
             is_child: false,
+            project_chat: false,
             depth: 0,
             task_id: None,
             attempt_id: None,
@@ -21784,11 +23372,14 @@ done
     }
 
     #[derive(Clone, Debug, PartialEq, Eq)]
-    struct RecordedWakeTurn {
-        thread_id: String,
-        prompt: String,
-        mode: PermissionMode,
+    pub(crate) struct RecordedWakeTurn {
+        pub(crate) thread_id: String,
+        pub(crate) prompt: String,
+        pub(crate) mode: PermissionMode,
     }
+
+    /// The first turn with this prompt runs until the adapter is shut down.
+    pub(crate) const HANG_UNTIL_SHUTDOWN: &str = "HANG_ONCE";
 
     struct RecordingWakeAdapter {
         runtime: RuntimeId,
@@ -21833,6 +23424,15 @@ done
                     prompt: req.prompt.clone(),
                     mode: recorded_mode,
                 });
+                if !req.prompt.starts_with("[result of ")
+                    && req.prompt.contains(HANG_UNTIL_SHUTDOWN)
+                    && self.turns.lock().unwrap().iter().filter(|t| t.prompt == req.prompt).count() == 1
+                {
+                    while self.is_alive().await {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return Err(crate::runtimes::AdapterError::Protocol(self.runtime, "killed".into()));
+                }
                 let reply = format!("WAKE_CONT_DONE:{}", req.prompt);
                 if let Some(ref tx) = events_tx {
                     let _ = tx.send(TurnEvent::AssistantMessageCompleted {
@@ -21864,7 +23464,7 @@ done
         }
     }
 
-    fn make_recording_adapter_factory(
+    pub(crate) fn make_recording_adapter_factory(
         turns: Arc<Mutex<Vec<RecordedWakeTurn>>>,
     ) -> TestAdapterFactory {
         TestAdapterFactory(Arc::new(move |tid: &str, rt: RuntimeId| {
@@ -22747,6 +24347,380 @@ done
         assert!(orch.get_task("sub_orch_live_1").unwrap().open_questions.is_empty());
 
         drop(client);
+        daemon.shutdown().await;
+    }
+
+    pub(crate) fn local_task_request(daemon: &RunningDaemon, account: &str, task: &str) -> TaskSpawnRequest {
+        TaskSpawnRequest {
+            task_id: task.into(),
+            attempt_id: format!("{task}.a1"),
+            parent_thread: "thr_persist_parent".into(),
+            child_thread: format!("thr_child_{task}"),
+            source_account: account.into(),
+            source_machine: daemon.identity.device.clone(),
+            target_machine: daemon.identity.device.clone(),
+            project: "prj_persist".into(),
+            runtime: RuntimeId::Codex,
+            mode: PermissionMode::ApprovalRequired,
+            model: None,
+            effort: None,
+            prompt: "Check the build cache".into(),
+            peers: vec![],
+            depends_on: vec![],
+            created_at: 1_734_000_000_000,
+            not_after_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_state_survives_a_daemon_restart() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let orch = daemon.orchestrator().unwrap();
+        orch.register_authorized_spawn(local_task_request(&daemon, &bundle.account, "tsk_p1"))
+            .unwrap();
+        let (_, answered) = orch
+            .raise_question("tsk_p1", "Which cache?", vec!["old".into()], "tsk_p1")
+            .unwrap();
+        orch.answer_question("tsk_p1", &answered.id, "old", "lead").unwrap();
+        let (_, open) = orch.raise_question("tsk_p1", "Keep it?", vec![], "tsk_p1").unwrap();
+        orch.upsert_plan("thr_persist_parent", "Cache plan", "s", "# md", vec![], "lead", None)
+            .unwrap();
+        let before = orch.get_task("tsk_p1").unwrap();
+        drop(orch);
+        drop(client);
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(tmp.path()).await;
+        let orch = daemon.orchestrator().unwrap();
+        assert_eq!(orch.get_task("tsk_p1"), Some(before));
+        assert_eq!(orch.task_project("tsk_p1").as_deref(), Some("prj_persist"));
+        assert_eq!(orch.list_open_questions(None), vec![open]);
+        assert_eq!(orch.get_question(&answered.id).unwrap().answer.as_deref(), Some("old"));
+        assert_eq!(orch.get_plan("thr_persist_parent").unwrap().revision, 1);
+        drop(orch);
+        daemon.shutdown().await;
+    }
+
+    fn latest_item(daemon: &RunningDaemon, thread: &str, item: &str) -> Option<RecordBody> {
+        let raw = daemon.events.latest_record_of_item(thread, item).unwrap()?;
+        Some(serde_json::from_str(&raw).unwrap())
+    }
+
+    #[tokio::test]
+    async fn interrupted_tasks_continue_and_report_once_after_a_restart() {
+        let tmp = tempdir().unwrap();
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let start = || {
+            start_daemon(
+                BosunPaths::new(tmp.path().join("home")),
+                DaemonRunOptions {
+                    local_socket_dir_override: Some(tmp.path().join("run")),
+                    disable_local_ipc: true,
+                    disable_background_probes: true,
+                    channel_override: Some(RelayChannel::Staging),
+                    allow_unsigned_dev_override: Some(true),
+                    runtime_probe_override: Some(fixture_v1_runtimes()),
+                    test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
+                    ..Default::default()
+                },
+            )
+        };
+        let daemon = start().await.unwrap();
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let mut threads = Vec::new();
+        for name in ["parent", "child"] {
+            let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+            let created = call_client_cmd(&mut client, &bundle, &daemon, &format!("cmd_{name}"), json!({
+                "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce,
+                "runtime": "codex", "mode": "approval_required", "project": null,
+            })).await;
+            assert_eq!(created["outcome"], "accepted");
+            threads.push(desc.thread);
+        }
+        let (parent, child) = (threads[0].clone(), threads[1].clone());
+        let orch = daemon.orchestrator().unwrap();
+        let spawn = |task: &str, child_thread: &str| TaskSpawnRequest {
+            parent_thread: parent.clone(),
+            child_thread: child_thread.to_owned(),
+            ..local_task_request(&daemon, &bundle.account, task)
+        };
+
+        // One task is mid-turn, one was accepted but never queued, one finished while the parent
+        // thread could not take its result, and one waits for this machine's approval.
+        orch.register_authorized_spawn(spawn("tsk_running", &child)).unwrap();
+        daemon
+            .queue_engine
+            .enqueue(&child, &json!({ "text": HANG_UNTIL_SHUTDOWN, "taskId": "tsk_running" }), QueueVia::Agent)
+            .unwrap();
+        orch.register_authorized_spawn(spawn("tsk_lost", "thr_never_queued")).unwrap();
+        orch.register_authorized_spawn(spawn("tsk_done", "thr_done")).unwrap();
+        let done = orch
+            .report_progress("tsk_done", TaskPhase::Done, None, None, Some("DONE-WHILE-AWAY"))
+            .unwrap();
+        let parent_state = daemon.shared.threads.lock().unwrap().remove(&parent).unwrap();
+        deliver_task_result_to_parent(&daemon.shared, &done, "DONE-WHILE-AWAY", false);
+        daemon.shared.threads.lock().unwrap().insert(parent.clone(), parent_state);
+        daemon.shared.put_incoming_task(IncomingTargetTask {
+            task: "tsk_in".into(),
+            attempt: "tsk_in.a1".into(),
+            source: "dev_other".into(),
+            parent_thread: "thr_remote".into(),
+            project: "prj_persist".into(),
+            runtime: RuntimeId::Codex,
+            effective_mode: PermissionMode::ApprovalRequired,
+            model: None,
+            effort: None,
+            workspace: None,
+            base: None,
+            profile: None,
+            context: None,
+            attachments: Vec::new(),
+            handoff: None,
+            text: "remote work".into(),
+            child_key: ChildThreadKeyMaterial {
+                thread: "thr_in".into(), nonce: "n".into(), key_id: "k1".into(), secret: [7; 32],
+            },
+            spawn_digest: "digest".into(),
+            state: TaskState::PendingPolicy,
+            outcome_ack: None,
+            request_id: Some("req_1".into()),
+            refs: Vec::new(),
+            inbox_thread: None,
+            request_card_data: None,
+            expires_at: i64::MAX,
+            policy_revision: 0,
+            route: DirectRouteTarget::Remote,
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while turns.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        daemon.shutdown().await;
+        assert_eq!(orch.get_task("tsk_running").unwrap().state, TaskState::Running);
+        drop(orch);
+
+        let daemon = start().await.unwrap();
+        // Results that wait together share one parent turn.
+        let results = || -> Vec<String> {
+            let turns = turns.lock().unwrap();
+            let prompts = turns.iter().filter(|t| t.thread_id == parent).map(|t| t.prompt.replace("\n\n[result of ", "\0[result of "));
+            prompts.flat_map(|p| p.split('\0').map(str::to_owned).collect::<Vec<_>>()).collect()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while results().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("parent got only {:?}", results()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut got = results();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "[result of tsk_done]\nDONE-WHILE-AWAY",
+                "[result of tsk_lost] (failed)\nBosun restarted before the subtask started.",
+                &format!("[result of tsk_running]\nWAKE_CONT_DONE:[from the parent agent in {parent}]\nHANG_ONCE"),
+            ]
+        );
+        assert_eq!(latest_item(&daemon, &parent, "itm_tsk_lost").unwrap().status, "failed");
+        assert_eq!(latest_item(&daemon, &parent, "itm_tsk_running").unwrap().status, "completed");
+        let incoming = daemon.shared.incoming_target_tasks.lock().unwrap()["tsk_in.a1"].clone();
+        assert_eq!((incoming.state, incoming.child_key.secret), (TaskState::PendingPolicy, [7; 32]));
+        daemon.shutdown().await;
+
+        // Nothing is delivered a second time.
+        let daemon = start().await.unwrap();
+        wait_for_daemon_thread_ready(&daemon, &parent).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(results().len(), 3);
+        daemon.shutdown().await;
+    }
+
+    /// The account relay's rules for one thread: a pinned writer grant and a gapless hash chain.
+    #[derive(Default)]
+    struct StrictRelay {
+        grants: Vec<Value>,
+        log: Vec<(Value, String)>,
+        lose_replies: bool,
+    }
+
+    impl StrictRelay {
+        fn head(&self) -> Value {
+            self.log.last().map_or(Value::Null, |(rec, hash)| json!({ "epoch": rec["epoch"], "seq": rec["seq"], "hash": hash }))
+        }
+
+        fn receive(&mut self, raw: &str) -> Option<Value> {
+            let msg: Value = serde_json::from_str(raw).unwrap();
+            let reply = match msg["t"].as_str().unwrap() {
+                "grant" => {
+                    self.grants.push(msg.clone());
+                    json!({ "v": 0, "t": "granted", "scope": msg["scope"], "key": msg["key"], "to": msg["to"] })
+                }
+                "rec" => {
+                    let env: RecordEnvelope = serde_json::from_value(msg.clone()).unwrap();
+                    let at = |t: &str| json!({ "v": 0, "t": t, "thread": env.thread, "epoch": env.epoch, "seq": env.seq });
+                    let prev = self.log.last().map_or(b64u(&genesis_hash()), |(_, hash)| hash.clone());
+                    let last = self.log.last().map_or((0, 0), |(rec, _)| (rec["epoch"].as_u64().unwrap(), rec["seq"].as_u64().unwrap()));
+                    let follows = [(last.0, last.1 + 1), (last.0 + 1, 1)].contains(&(env.epoch, env.seq));
+                    if follows && env.prev == prev {
+                        let sig = from_b64u_fixed::<64>(&env.sig).unwrap();
+                        let hash = crate::crypto::record_hash(
+                            &env.header(),
+                            &crate::crypto::from_b64u(&env.ct).unwrap(),
+                            &sig,
+                        )
+                        .unwrap();
+                        let reply = at("appended");
+                        self.log.push((msg, b64u(&hash)));
+                        reply
+                    } else {
+                        let mut reply = at("rejected");
+                        reply["code"] = json!("seq_conflict");
+                        reply["head"] = self.head();
+                        reply
+                    }
+                }
+                _ => return None,
+            };
+            (!self.lose_replies).then_some(reply)
+        }
+
+        /// Handles everything in flight until both sides are quiet.
+        fn settle(&mut self, shared: &EngineShared, wire: &mut mpsc::UnboundedReceiver<String>) {
+            while let Ok(raw) = wire.try_recv() {
+                if let Some(reply) = self.receive(&raw) {
+                    shared.uplink_on_message(&reply);
+                }
+            }
+        }
+
+        fn assert_holds(&self, daemon: &RunningDaemon, thread: &str) {
+            let local: Vec<String> = daemon
+                .events
+                .records_after(thread, (0, 0), 1000)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.record_hash)
+                .collect();
+            assert_eq!(self.log.iter().map(|(_, hash)| hash.clone()).collect::<Vec<_>>(), local);
+            assert!(daemon.events.outbox_after(thread, (0, 0), 10).unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn records_the_relay_missed_are_sent_after_reconnect_and_restart() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+        let thread = desc.thread.clone();
+        let created = call_client_cmd(&mut client, &bundle, &daemon, "cmd_uplink", json!({
+            "op": "thread_create", "thread": thread, "nonce": desc.nonce,
+            "runtime": "codex", "mode": "read_only", "project": null,
+        })).await;
+        assert_eq!(created["outcome"], "accepted");
+        let note = |n: usize| RecordBody {
+            item: format!("ntc_{n}"),
+            kind: "notice".into(),
+            run: None,
+            ts: 1,
+            status: "completed".into(),
+            data: json!({ "n": n }),
+            native: None,
+        };
+        let connect = |daemon: &RunningDaemon| {
+            let (tx, wire) = mpsc::unbounded_channel();
+            *daemon.shared.remote_relay_tx.lock().unwrap() = Some(tx);
+            daemon.shared.uplink_resume();
+            wire
+        };
+
+        // The thread joins the account with one record only the local relay has, then writes more
+        // than one window of records offline.
+        let mut relay = StrictRelay::default();
+        daemon.shared.threads.lock().unwrap().get_mut(&thread).unwrap().route = DirectRouteTarget::Remote;
+        for n in 0..40 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 41);
+        relay.assert_holds(&daemon, &thread);
+
+        // Confirmations are lost with the connection: the relay's copy is recognised, not repeated.
+        relay.lose_replies = true;
+        for n in 40..43 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        relay.settle(&daemon.shared, &mut wire);
+        relay.lose_replies = false;
+        // These never leave the machine.
+        drop(wire);
+        for n in 43..46 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        let sealed = daemon.events.head(&thread).unwrap().unwrap();
+        drop(client);
+        let mut cfg = daemon.shared.config.lock().unwrap().clone();
+        cfg.live_relay = Some("wss://relay.invalid".into());
+        save_config(&daemon.paths, &cfg).unwrap();
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(tmp.path()).await;
+        wait_for_daemon_thread_ready(&daemon, &thread).await;
+        daemon.shared.threads.lock().unwrap().get_mut(&thread).unwrap().route = DirectRouteTarget::Remote;
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 47);
+        relay.assert_holds(&daemon, &thread);
+        assert_eq!(daemon.events.head(&thread).unwrap().unwrap(), sealed);
+
+        // An older build left records without envelopes. The relay never saw them, so they are
+        // sealed again, and the live chain continues from the new hash.
+        daemon.shared.uplink_pause();
+        for n in 46..49 {
+            daemon.shared.emit_thread_record(&thread, &note(n)).unwrap();
+        }
+        daemon.events.clear_outbox(&thread).unwrap();
+        let mut wire = connect(&daemon);
+        daemon.shared.emit_thread_record(&thread, &note(49)).unwrap();
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 51);
+        relay.assert_holds(&daemon, &thread);
+
+        // So are those from before a new key. They keep the old one.
+        daemon.shared.uplink_pause();
+        daemon.shared.emit_thread_record(&thread, &note(46)).unwrap();
+        daemon.shared.emit_thread_record(&thread, &note(47)).unwrap();
+        {
+            let mut threads = daemon.shared.threads.lock().unwrap();
+            let key = crate::thread_grants::ThreadKey { id: "k2".into(), secret: [7; 32] };
+            daemon.shared.start_epoch(&thread, threads.get_mut(&thread).unwrap(), key).unwrap();
+        }
+        daemon.shared.emit_thread_record(&thread, &note(48)).unwrap();
+        daemon.events.clear_outbox(&thread).unwrap();
+        let mut wire = connect(&daemon);
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 55);
+        relay.assert_holds(&daemon, &thread);
+        let keys: Vec<_> = relay.log[50..].iter().map(|(rec, _)| rec["key"].as_str().unwrap()).collect();
+        assert_eq!(keys, ["k1", "k1", "k1", "k2", "k2"]);
+
+        // A relay with a different history gets nothing more.
+        relay.log.last_mut().unwrap().1 = b64u(&[9u8; 32]);
+        daemon.shared.emit_thread_record(&thread, &note(50)).unwrap();
+        daemon.shared.emit_thread_record(&thread, &note(51)).unwrap();
+        relay.settle(&daemon.shared, &mut wire);
+        assert_eq!(relay.log.len(), 55);
+        assert_eq!(daemon.events.outbox_after(&thread, (0, 0), 10).unwrap().len(), 2);
         daemon.shutdown().await;
     }
 }

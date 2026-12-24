@@ -10,11 +10,9 @@ import {
   Eye,
   GitPullRequest,
   Globe,
-  Inbox,
   Pause,
   Play,
   Plus,
-  RotateCcw,
   ShieldCheck,
   ShieldOff,
   Trash2,
@@ -22,16 +20,12 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  buildGlobalInboxItems,
-  formatRelativeTime,
   formatWakeDateTimeInTimezone,
   formatWakeTimeInTimezone,
   selectThreadWakeSummary,
   type BosunDataSource,
   type BrowserShareScope,
   type BrowserShareSessionRecord,
-  type GlobalInboxCategory,
-  type GlobalInboxItem,
   type MachineId,
   type PlanLifecycleRecord,
   type ThreadId,
@@ -39,7 +33,7 @@ import {
   type WakeJobRecord,
   type WakeKind,
 } from "@bosun/client-core";
-import { EmptyState, SegmentedControl, StatusDot } from "./Primitives.tsx";
+import { SegmentedControl } from "./Primitives.tsx";
 
 const WAKE_RECONCILE_COALESCE_MS = 1_000;
 const WAKE_DUE_GRACE_MS = 500;
@@ -57,7 +51,7 @@ function isDocumentVisible(): boolean {
  * due times (with bounded follow-up backoff), and on a chained visible interval to catch remote cancellations.
  * Never mutates jobs locally, never persists outbox reads, and never invokes unrelated RPCs.
  */
-function useWakeListReconciler(
+export function useWakeListReconciler(
   source: BosunDataSource,
   jobs: readonly WakeJobRecord[],
   enabled = true,
@@ -575,262 +569,6 @@ export function ThreadWakeBar({
           )}
         </div>
       </div>
-    </div>
-  );
-}
-
-// ---------------------------------------------------------------------------
-// P1 (6): Global Task Center & Unified Inbox
-// ---------------------------------------------------------------------------
-
-type InboxFilter = "all" | GlobalInboxCategory;
-
-export function GlobalInboxPanel({
-  source,
-  onOpenThread,
-}: {
-  source: BosunDataSource;
-  onOpenThread: (threadId: ThreadId, itemId?: string) => void;
-}) {
-  const [filter, setFilter] = useState<InboxFilter>("all");
-  const [machineFilter, setMachineFilter] = useState<string>("all");
-  const [showRoutine, setShowRoutine] = useState(false);
-  const [inboxError, setInboxError] = useState<string | null>(null);
-
-  const machines = source.machines();
-  const wakeJobs = source.wakeJobs?.() ?? [];
-  useWakeListReconciler(source, wakeJobs);
-  const allItems = useMemo(
-    () =>
-      buildGlobalInboxItems({
-        threads: source.threads(),
-        attentionItems: source.attentionItems(),
-        subtasks: source.subtasks(),
-        plans: source.planLifecycles?.() ?? [],
-        childDecisions: source.childDecisions?.() ?? [],
-        deliveryWatches: source.deliveryWatches?.() ?? [],
-        wakeJobs,
-      }),
-    [source, source.threads(), source.attentionItems(), source.subtasks(), source.planLifecycles?.(), source.childDecisions?.(), source.deliveryWatches?.(), wakeJobs],
-  );
-
-  const machineScoped = useMemo(
-    () => (machineFilter === "all" ? allItems : allItems.filter(i => i.machineId === machineFilter)),
-    [allItems, machineFilter],
-  );
-
-  const counts = useMemo(() => {
-    const out: Record<InboxFilter, number> = {
-      all: machineScoped.length,
-      needs_user: 0,
-      waiting_external: 0,
-      running: 0,
-      failed: 0,
-      done: 0,
-    };
-    for (const item of machineScoped) out[item.category] += 1;
-    return out;
-  }, [machineScoped]);
-
-  const filtered = useMemo(
-    () => (filter === "all" ? machineScoped : machineScoped.filter(i => i.category === filter)),
-    [machineScoped, filter],
-  );
-
-  const primaryItems = useMemo(
-    () => (filter === "all" ? filtered.filter(i => !i.routine) : filtered),
-    [filtered, filter],
-  );
-  const routineItems = useMemo(
-    () => (filter === "all" ? filtered.filter(i => i.routine) : []),
-    [filtered, filter],
-  );
-
-  const canRetryItem = (item: GlobalInboxItem): boolean =>
-    Boolean(item.canRetry && item.sourceKind === "subtask" && item.actionTargetId && source.retrySubtask);
-
-  const canCancelItem = (item: GlobalInboxItem): boolean => {
-    if (!item.canCancel || !item.actionTargetId) return false;
-    if (item.sourceKind === "subtask") return true;
-    if (item.sourceKind === "wake") return Boolean(source.cancelWake);
-    if (item.sourceKind === "delivery_watch") return Boolean(source.cancelDeliveryWatch);
-    if (item.sourceKind === "plan") return Boolean(source.cancelPlan);
-    return false;
-  };
-
-  const handleRetry = async (item: GlobalInboxItem) => {
-    setInboxError(null);
-    if (!canRetryItem(item) || !item.actionTargetId || !source.retrySubtask) {
-      setInboxError("当前连接暂不支持重试该任务。");
-      return;
-    }
-    try {
-      await source.retrySubtask(item.actionTargetId);
-    } catch (err) {
-      setInboxError(err instanceof Error ? err.message : "重试失败");
-    }
-  };
-
-  const handleCancel = async (item: GlobalInboxItem) => {
-    setInboxError(null);
-    if (!canCancelItem(item) || !item.actionTargetId) {
-      setInboxError("当前连接暂不支持取消该任务。");
-      return;
-    }
-    try {
-      if (item.sourceKind === "subtask") {
-        await source.cancelSubtask(item.actionTargetId);
-      } else if (item.sourceKind === "wake" && source.cancelWake) {
-        await source.cancelWake(item.actionTargetId);
-      } else if (item.sourceKind === "delivery_watch" && source.cancelDeliveryWatch) {
-        await source.cancelDeliveryWatch(item.actionTargetId);
-      } else if (item.sourceKind === "plan" && source.cancelPlan) {
-        await source.cancelPlan(item.actionTargetId);
-      }
-    } catch (err) {
-      setInboxError(err instanceof Error ? err.message : "取消失败");
-    }
-  };
-
-  const renderRow = (item: GlobalInboxItem) => {
-    const badgeTone =
-      item.category === "needs_user"
-        ? "warning"
-        : item.category === "failed"
-          ? "danger"
-          : item.category === "waiting_external"
-            ? "info"
-            : item.category === "done"
-              ? "success"
-              : "neutral";
-
-    return (
-      <div key={item.id} className="bosun-auto-row" data-testid={`inbox-item:${item.id}`}>
-        <div className="bosun-auto-row__main">
-          <div className="bosun-auto-row__top">
-            <span className={`badge badge--${badgeTone}`}>{item.badge}</span>
-            <span className="truncate bosun-auto-row__title">{item.title}</span>
-            <span className="tabular bosun-auto-row__when">{formatRelativeTime(item.updatedAt)}</span>
-          </div>
-          <div className="bosun-auto-row__sub">{item.subtitle}</div>
-          <div className="bosun-auto-row__meta">
-            <span>{item.machineName}</span>
-            <span>·</span>
-            <span>{item.projectName}</span>
-          </div>
-        </div>
-        <div className="bosun-auto-row__actions">
-          <button
-            type="button"
-            className="btn btn--secondary btn--sm"
-            data-testid={`inbox-jump:${item.id}`}
-            onClick={() => onOpenThread(item.threadId, item.itemId)}
-          >
-            定位会话
-          </button>
-          {canRetryItem(item) && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              data-testid={`inbox-retry:${item.id}`}
-              onClick={() => void handleRetry(item)}
-            >
-              <RotateCcw size={13} />
-              <span>重试</span>
-            </button>
-          )}
-          {canCancelItem(item) && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              data-testid={`inbox-cancel:${item.id}`}
-              onClick={() => void handleCancel(item)}
-            >
-              取消
-            </button>
-          )}
-        </div>
-      </div>
-    );
-  };
-
-  return (
-    <div className="bosun-auto-panel" data-testid="global-inbox-panel">
-      {inboxError && (
-        <div className="bosun-auto-error" data-testid="inbox-error">
-          {inboxError}
-        </div>
-      )}
-      <div className="bosun-auto-toolbar">
-        <SegmentedControl
-          size="sm"
-          label="收件箱分类"
-          scrollable
-          testId="inbox-filter-segments"
-          value={filter}
-          onChange={setFilter}
-          items={[
-            { id: "all", label: "全部", count: counts.all },
-            { id: "needs_user", label: "等你决策", count: counts.needs_user },
-            { id: "waiting_external", label: "等待外部", count: counts.waiting_external },
-            { id: "running", label: "运行中", count: counts.running },
-            { id: "failed", label: "失败", count: counts.failed },
-            { id: "done", label: "已完成", count: counts.done },
-          ]}
-        />
-        {machines.length > 0 && (
-          <div className="bosun-auto-machine-pills">
-            <button
-              type="button"
-              className={`bosun-pill-btn${machineFilter === "all" ? " bosun-pill-btn--active" : ""}`}
-              onClick={() => setMachineFilter("all")}
-            >
-              全部机器
-            </button>
-            {machines.map(m => (
-              <button
-                key={m.id}
-                type="button"
-                data-testid={`inbox-machine:${m.id}`}
-                className={`bosun-pill-btn${machineFilter === m.id ? " bosun-pill-btn--active" : ""}`}
-                onClick={() => setMachineFilter(m.id)}
-              >
-                <StatusDot tone={m.online ? "success" : "neutral"} />
-                <span>{m.name}</span>
-              </button>
-            ))}
-          </div>
-        )}
-      </div>
-
-      {primaryItems.length === 0 && routineItems.length === 0 ? (
-        <EmptyState icon={<Inbox size={24} strokeWidth={1.8} />} message="当前筛选下没有待关注事项。" />
-      ) : (
-        <div className="bosun-auto-list">
-          {primaryItems.map(renderRow)}
-
-          {routineItems.length > 0 && (
-            <div className="bosun-auto-collapse-box">
-              <button
-                type="button"
-                className="bosun-auto-collapse-btn"
-                data-testid="inbox-expand-routine"
-                aria-expanded={showRoutine}
-                onClick={() => setShowRoutine(v => !v)}
-              >
-                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                  {showRoutine ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  <span>
-                    {showRoutine ? "收起" : "展开"} {routineItems.length} 项常规运行/已完成事项
-                  </span>
-                </span>
-                <span style={{ fontSize: 11.5, color: "var(--helper)" }}>默认折叠减少干扰</span>
-              </button>
-              {showRoutine && <div className="bosun-auto-list">{routineItems.map(renderRow)}</div>}
-            </div>
-          )}
-        </div>
-      )}
     </div>
   );
 }

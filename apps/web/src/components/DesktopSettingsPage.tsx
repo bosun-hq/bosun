@@ -23,6 +23,7 @@ import {
 import {
   detectWebPushEnvironment,
   PERMISSION_MODE_META,
+  isRuntimeSignedIn,
   runtimeMeta,
   VISIBLE_RUNTIMES,
   visibleMachineRuntimes,
@@ -1008,14 +1009,14 @@ export function DesktopSettingsPage({
                           const meta = runtimeMeta(rt.id);
                           const disabled = activeMachine.disabledRuntimes?.includes(rt.id) ?? false;
                           const blocked = activeMachine.blockedRuntimes?.includes(rt.id) ?? false;
-                          const ready = !disabled && !blocked && rt.login === "logged_in" && rt.healthy !== false;
+                          const ready = !disabled && !blocked && isRuntimeSignedIn(rt) && rt.healthy !== false;
                           const guide = RUNTIME_SETUP_GUIDANCE[rt.id];
-                          const needsLogin = !disabled && !blocked && rt.login !== "logged_in";
+                          const needsLogin = !disabled && !blocked && !isRuntimeSignedIn(rt);
                           const statusLabel = blocked
                             ? "已受限"
                             : disabled
                               ? "已停用"
-                              : rt.login !== "logged_in"
+                              : !isRuntimeSignedIn(rt)
                                 ? "未登录"
                                 : rt.healthy === false
                                   ? "状态异常"

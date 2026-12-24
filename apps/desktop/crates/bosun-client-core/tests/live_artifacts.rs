@@ -531,6 +531,10 @@ impl Harness {
                 permission_mode: PermissionMode::AutoEdit,
                 title: Some("Artifact Thread".into()),
                 initial_prompt: None,
+                effort: None,
+                role: None,
+                home: None,
+                successor: None,
             }))
             .await
             .unwrap();

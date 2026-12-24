@@ -287,6 +287,42 @@ pub fn verify_private_socket_file(path: &Path, check_mode: bool) -> Result<(u64,
     Ok((meta.dev(), meta.ino()))
 }
 
+/// A listening `0600` socket in a `0700` directory.
+pub(crate) struct PrivateSocket {
+    pub(crate) listener: UnixListener,
+    pub(crate) path: PathBuf,
+    pub(crate) inode: (u64, u64),
+}
+
+impl PrivateSocket {
+    /// Stops listening. The file is left alone if another process has replaced it.
+    pub(crate) fn remove(self) {
+        drop(self.listener);
+        if verify_same_socket_inode(&self.path, self.inode).is_ok() {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+pub(crate) fn bind_private_socket(directory: &Path, name: &str) -> Result<PrivateSocket, LocalRelayError> {
+    ensure_private_socket_dir(directory)?;
+    let path = directory.join(name);
+    remove_stale_unix_socket(&path)?;
+    let listener = UnixListener::bind(&path)?;
+    let secured = verify_private_socket_file(&path, false).and_then(|inode| {
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        verify_same_socket_inode(&path, inode)?;
+        Ok(inode)
+    });
+    match secured {
+        Ok(inode) => Ok(PrivateSocket { listener, path, inode }),
+        Err(err) => {
+            let _ = fs::remove_file(&path);
+            Err(err)
+        }
+    }
+}
+
 /// Verifies the socket path still refers to the pinned `(dev, ino)` socket inode.
 pub fn verify_same_socket_inode(path: &Path, pinned: (u64, u64)) -> Result<(), LocalRelayError> {
     let latest = verify_private_socket_file(path, true)?;
@@ -1646,6 +1682,20 @@ impl LocalRelayBroker {
 
     /// Returns the committed `(epoch, seq, hash, writer)` head for `(account, thread)`
     /// in `local_relay_records`, if any records have been appended for that thread.
+    /// Sealed envelope of a committed record, if its hash is the expected one.
+    pub(crate) fn record_envelope(&self, thread: &str, epoch: u64, seq: u64, hash: &str) -> Option<String> {
+        self.db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT envelope FROM local_relay_records
+                 WHERE thread = ?1 AND epoch = ?2 AND seq = ?3 AND hash = ?4 LIMIT 1",
+                params![thread, epoch as i64, seq as i64, hash],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     pub fn thread_head_info(&self, account: &str, thread: &str) -> Option<(u64, u64, String, String)> {
         let db = self.db.lock().unwrap();
         Self::thread_head(&db, account, thread).map(|h| (h.epoch, h.seq, h.hash, h.writer))
@@ -1665,6 +1715,15 @@ impl LocalRelayBroker {
     pub fn attached_account(&self) -> Option<String> {
         let db = self.db.lock().unwrap();
         Self::state_value_db(&db, "local_attached_account").filter(|s| is_account_id(s))
+    }
+
+    /// Works for this account unless the machine already belongs to one.
+    pub(crate) fn use_account(&self, account: &str) -> Result<(), rusqlite::Error> {
+        if self.active_account().is_none() && is_account_id(account) {
+            let set = "INSERT OR IGNORE INTO local_relay_state (k, v) VALUES ('local_attached_account', ?1)";
+            self.db.lock().unwrap().execute(set, params![account])?;
+        }
+        Ok(())
     }
 
     pub fn pair_relay(&self) -> Option<String> {
@@ -1970,29 +2029,10 @@ impl LocalRelayBroker {
         socket_name: &str,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(PathBuf, JoinHandle<()>), LocalRelayError> {
-        ensure_private_socket_dir(socket_dir)?;
-        let socket_path = socket_dir.join(socket_name);
-        remove_stale_unix_socket(&socket_path)?;
-
-        let listener = UnixListener::bind(&socket_path)?;
-        let pinned = match verify_private_socket_file(&socket_path, false) {
-            Ok(id) => id,
-            Err(e) => {
-                let _ = fs::remove_file(&socket_path);
-                return Err(e);
-            }
-        };
-        if let Err(e) = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600)) {
-            let _ = fs::remove_file(&socket_path);
-            return Err(LocalRelayError::Io(e));
-        }
-        if let Err(e) = verify_same_socket_inode(&socket_path, pinned) {
-            let _ = fs::remove_file(&socket_path);
-            return Err(e);
-        }
+        let socket = bind_private_socket(socket_dir, socket_name)?;
+        let socket_path = socket.path.clone();
 
         let broker = Arc::clone(self);
-        let path_for_loop = socket_path.clone();
         let handle = tokio::spawn(async move {
             let mut sweep_interval =
                 tokio::time::interval(Duration::from_secs(BLOB_TICKET_SWEEP_SECS));
@@ -2017,13 +2057,16 @@ impl LocalRelayBroker {
                     _ = checkpoint_interval.tick() => {
                         let _ = broker.checkpoint_truncate();
                     }
-                    accept_res = listener.accept() => {
+                    accept_res = socket.listener.accept() => {
                         match accept_res {
                             Ok((stream, _)) => {
                                 let broker_conn = Arc::clone(&broker);
-                                let path_conn = path_for_loop.clone();
+                                let path_conn = socket.path.clone();
+                                let inode = socket.inode;
                                 tokio::spawn(async move {
-                                    broker_conn.admit_unix_socket(stream, &path_conn, pinned).await;
+                                    if broker_conn.is_trusted_peer(&stream, &path_conn, inode).await {
+                                        broker_conn.wire_unix_stream(stream, true).await;
+                                    }
                                 });
                             }
                             Err(err) => {
@@ -2035,11 +2078,8 @@ impl LocalRelayBroker {
                 }
             }
 
-            drop(listener);
             broker.close_external_connections();
-            if verify_same_socket_inode(&path_for_loop, pinned).is_ok() {
-                let _ = fs::remove_file(&path_for_loop);
-            }
+            socket.remove();
         });
 
         Ok((socket_path, handle))
@@ -2080,25 +2120,20 @@ impl LocalRelayBroker {
         })
     }
 
-    async fn admit_unix_socket(
-        self: Arc<Self>,
-        stream: UnixStream,
-        socket_path: &Path,
-        pinned: (u64, u64),
-    ) {
-        let Ok((uid, pid)) = read_local_peer_credentials(&stream) else {
-            return;
+    /// Whether a peer that connected to the pinned socket may use local-only operations.
+    pub(crate) async fn is_trusted_peer(&self, stream: &UnixStream, socket_path: &Path, inode: (u64, u64)) -> bool {
+        let Ok((uid, pid)) = read_local_peer_credentials(stream) else {
+            return false;
         };
-        if verify_same_socket_inode(socket_path, pinned).is_err() {
-            return;
+        if verify_same_socket_inode(socket_path, inode).is_err() {
+            return false;
         }
         let identity = read_process_identity(pid).await;
         let allowed = (self.verify_peer)(LocalPeerInfo { uid, pid, identity }).await;
         if !allowed {
             warn!("local relay rejected unverified peer pid={pid}");
-            return;
         }
-        self.wire_unix_stream(stream, true).await;
+        allowed
     }
 
     async fn wire_unix_stream(self: Arc<Self>, stream: UnixStream, peer_verified: bool) {
@@ -2408,6 +2443,7 @@ impl LocalRelayBroker {
         let existing = self.active_account();
         let local_mode = self.is_local_mode();
         let paired = self.is_paired.as_ref().is_some_and(|f| f());
+        let attached = self.attached_account();
         let requested_account = msg
             .get("account")
             .and_then(Value::as_str)
@@ -2436,9 +2472,14 @@ impl LocalRelayBroker {
             "build": self.build,
             "commit": self.commit,
             "device": self.daemon.device,
-            "account": existing,
+            "account": existing.or_else(|| attached.clone()),
             "localMode": local_mode,
+            "paired": attached.is_some(),
         });
+        if let Some(attached) = attached {
+            resp["pairedAccount"] = json!(attached);
+            resp["pairedRelay"] = json!(self.pair_relay());
+        }
         if let Some(jr) = daemon_join_req {
             resp.as_object_mut()
                 .unwrap()

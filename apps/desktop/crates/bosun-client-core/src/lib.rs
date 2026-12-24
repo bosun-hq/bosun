@@ -44,8 +44,9 @@ pub use editor::{
     probe_local_daemon, start_bundled_bosun_daemon, start_local_daemon_service,
 };
 pub use engine::{
-    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, EngineError, LiveEngineConfig,
-    LocalMachineReconcileOutcome, ScheduleWakeInput,
+    ActionOutcome, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction, EngineError,
+    SuccessorRequest, ThreadMovePhase,
+    LiveEngineConfig, LocalMachineReconcileOutcome, ScheduleWakeInput,
 };
 pub use formatting::{
     MAX_COMMAND_TEXT_UNITS, PASTE_TEXT_LIMIT, PasteClassification, classify_paste,
@@ -71,12 +72,12 @@ pub use relay::{
     provision_staged_first_device_ws, recover_joined_device_ws, verify_device_on_relay_ws,
 };
 pub use state::{
-    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState,
+    AppState, ApprovalDecision, ApprovalStatus, AttentionItem, AttentionKind, AuthState, IncomingTaskView,
     ConnectionState, FileChangeEntryView, MachineView, ModelOptionView, NoticeTone,
     PendingAttachment, PendingDeviceJoinView, PlanDecision, PlanDecisionForkView,
     PlanReviewStatus, ProjectView, QuestionAnswer, QuestionOption, QuestionReply, QueuedMessageView, QuotaBarView,
     RuntimeStatusView, SearchHit, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView,
-    ThemeMode, ThreadBadge, ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage,
+    ThemeMode, ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage,
     UsageChartStyle, UsageDayPoint, UsageRuntimeBreakdown, UsageSnapshotView, WaitingKind,
     WakeJobView, WakeRunView, visible_runtimes,
 };

@@ -205,7 +205,38 @@ pub fn normalize_codex_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
     finalize_catalog(out, false)
 }
 
-fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
+/// Makes the model of the user's `config.toml` the default. A model of the user's own provider is
+/// missing from Codex's list, so it is added.
+fn prefer_configured_model(models: &mut Option<Vec<RuntimeModel>>, config: &Value) {
+    let Some(id) = config["model"].as_str().filter(|id| is_valid_model_id(id)) else {
+        return;
+    };
+    let mut list = models.take().unwrap_or_default();
+    let mut model = match list.iter().position(|model| model.id == id) {
+        Some(at) => list.remove(at),
+        None => RuntimeModel {
+            id: id.to_owned(),
+            label: id.to_owned(),
+            description: None,
+            default: None,
+            efforts: None,
+            default_effort: None,
+            fast: None,
+        },
+    };
+    let effort = config["model_reasoning_effort"].as_str().and_then(parse_effort);
+    if let Some(effort) = effort.filter(|effort| model.efforts.as_ref().is_some_and(|all| all.contains(effort))) {
+        model.default_effort = Some(effort);
+    }
+    for other in &mut list {
+        other.default = None;
+    }
+    model.default = Some(true);
+    list.insert(0, model);
+    *models = finalize_catalog(list, false);
+}
+
+pub(super) fn parse_codex_reset_ms(val: Option<&Value>) -> Option<i64> {
     let n = val?.as_f64().filter(|x| x.is_finite() && *x > 0.0)?;
     // Codex reports `resetsAt` in Unix seconds; guard if already ms.
     let ms = if n < 1_000_000_000_000.0 {
@@ -438,9 +469,21 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
         )
         .await?;
         let acc_res = read_rpc_response(&mut lines, 2).await?;
-        let account_obj = acc_res.get("account").and_then(Value::as_object);
+        // A provider from `config.toml` may need no account.
+        let needs_account = acc_res["requiresOpenaiAuth"] != false;
+        let no_account = serde_json::Map::new();
+        let account_obj =
+            acc_res.get("account").and_then(Value::as_object).or((!needs_account).then_some(&no_account));
         let Some(account) = account_obj else {
-            probe.login = Some(LoginState::LoggedOut);
+            // Codex also names no account while the system keychain is locked or refuses it.
+            write_json_line(
+                &mut stdin,
+                &json!({ "id": 3, "method": "config/read", "params": { "includeLayers": false } }),
+            )
+            .await?;
+            let config = read_rpc_response(&mut lines, 3).await?;
+            let store = config["config"]["cli_auth_credentials_store"].as_str().unwrap_or("file");
+            probe.login = (store == "file").then_some(LoginState::LoggedOut);
             return Ok::<_, String>(probe);
         };
         let acc_type = account.get("type").and_then(Value::as_str).unwrap_or("");
@@ -511,7 +554,22 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
             probe.models = normalize_codex_models(&raw_models);
         }
 
-        // 4. account/rateLimits/read (subscription accounts with verified identity only)
+        // 4. config/read: the model that the user chose for Codex itself
+        let config_id = next_id;
+        next_id += 1;
+        let request = json!({
+            "id": config_id,
+            "method": "config/read",
+            "params": { "includeLayers": false }
+        });
+        if write_json_line(&mut stdin, &request).await.is_ok() {
+            let answer = read_rpc_response(&mut lines, config_id);
+            if let Ok(Ok(config)) = tokio::time::timeout(Duration::from_secs(3), answer).await {
+                prefer_configured_model(&mut probe.models, &config["config"]);
+            }
+        }
+
+        // 5. account/rateLimits/read (subscription accounts with verified identity only)
         if read_usage && !probe.api_key_auth && probe.account_id.is_some() {
             let rl_id = next_id;
             if write_json_line(
@@ -525,7 +583,19 @@ async fn probe_codex_live_inner(binary: &Path, read_usage: bool) -> CodexLivePro
             .await
             .is_ok()
             {
-                if let Ok(rl) = read_rpc_response(&mut lines, rl_id).await {
+                // The answer names the workspace at most, never the user, who can have changed since.
+                let same_user = |after: &Value| {
+                    after["userId"] == acc_res["userId"] && after["workspaceRouting"] == acc_res["workspaceRouting"]
+                };
+                let limits = read_rpc_response(&mut lines, rl_id).await;
+                let ask = json!({ "id": rl_id + 1, "method": "account/read", "params": { "refreshToken": false } });
+                let after = match write_json_line(&mut stdin, &ask).await {
+                    Ok(()) => read_rpc_response(&mut lines, rl_id + 1).await.unwrap_or(Value::Null),
+                    Err(_) => Value::Null,
+                };
+                if !same_user(&after) {
+                    probe.account_id = None;
+                } else if let Ok(rl) = limits {
                     let now_ms = Utc::now().timestamp_millis();
                     probe.limits = parse_bound_codex_rate_limits(
                         &rl,
@@ -679,8 +749,12 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
     let mut lines = BufReader::new(stdout).lines();
     let mut total_bytes = 0usize;
     let mut raw_models: Option<Vec<Value>> = None;
+    let mut settings: Option<Value> = None;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        // The models are of use without the settings, which an older CLI may not answer.
+        let wait = Duration::from_secs(if raw_models.is_some() { 3 } else { CLAUDE_PROBE_TIMEOUT_SECS });
+        let Ok(Ok(Some(line))) = tokio::time::timeout(wait, lines.next_line()).await else { break };
         total_bytes += line.len() + 1;
         if total_bytes > 512 * 1024 {
             break;
@@ -708,8 +782,18 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
                     raw_models = Some(arr.clone());
                 }
             }
+            if raw_models.is_none() {
+                break;
+            }
+        } else if reply.get("request_id").and_then(Value::as_str) == Some("bosun_effort_settings") {
+            settings = Some(reply.get("response").cloned().unwrap_or(Value::Null));
+        }
+        if raw_models.is_some() && settings.is_some() {
             break;
         }
+    }
+    if let (Some(models), Some(settings)) = (raw_models.as_mut(), &settings) {
+        super::effort_caps::apply(models, settings);
     }
 
     let _ = child.kill().await;
@@ -859,6 +943,8 @@ pub fn normalize_agy_acp_models(session_new_result: &Value) -> Option<Vec<Runtim
 pub struct AgyCatalogProbe {
     pub version: Option<String>,
     pub logged_in: bool,
+    /// The CLI itself answered that it needs a sign-in.
+    pub signed_out: bool,
     pub models: Option<Vec<RuntimeModel>>,
 }
 
@@ -954,7 +1040,13 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let new_res = read_rpc_response(&mut lines, 2).await?;
+        let new_res = match read_rpc_response(&mut lines, 2).await {
+            Err(error) if error.contains("\"code\":-32000") => {
+                probe.signed_out = true;
+                return Ok(probe);
+            }
+            other => other?,
+        };
         let session_id = new_res
             .get("sessionId")
             .and_then(Value::as_str)
@@ -1066,6 +1158,63 @@ mod tests {
         assert_eq!(models[1].id, "gpt-5.3-codex");
         assert_eq!(models[1].default, None);
         assert_eq!(models[1].fast, Some(true));
+    }
+
+    #[test]
+    fn the_model_of_the_users_config_is_the_default() {
+        let listed = || {
+            normalize_codex_models(&[
+                json!({ "model": "gpt-a", "displayName": "A", "isDefault": true }),
+                json!({
+                    "model": "gpt-b", "displayName": "B", "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": ["medium", "high"],
+                }),
+            ])
+        };
+        let defaults = |models: &Option<Vec<RuntimeModel>>| -> Vec<(String, Option<ModelEffort>)> {
+            let models = models.as_ref().unwrap().iter();
+            models.filter(|model| model.default == Some(true)).map(|m| (m.id.clone(), m.default_effort)).collect()
+        };
+
+        let mut models = listed();
+        prefer_configured_model(&mut models, &json!({ "model": null }));
+        assert_eq!(models, listed());
+        prefer_configured_model(&mut models, &json!({ "model": "gpt-b", "model_reasoning_effort": "high" }));
+        assert_eq!(defaults(&models), [("gpt-b".to_owned(), Some(ModelEffort::High))]);
+        assert_eq!(models.unwrap().len(), 2);
+
+        for mut models in [listed(), None] {
+            let known = models.as_ref().map_or(0, Vec::len);
+            prefer_configured_model(&mut models, &json!({ "model": "my/own", "model_reasoning_effort": "high" }));
+            assert_eq!(defaults(&models), [("my/own".to_owned(), None)]);
+            assert_eq!(models.unwrap().len(), known + 1);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_provider_without_an_account_is_usable_with_its_own_model() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{"id":%s,"result":{}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{"id":%s,"result":{"account":null,"requiresOpenaiAuth":false}}\n' "$id" ;;
+    *'"method":"model/list"'*) printf '{"id":%s,"result":{"data":[{"model":"gpt-a","displayName":"A","isDefault":true}]}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{"id":%s,"result":{"config":{"model":"own"}}}\n' "$id" ;;
+  esac
+done
+"#;
+        std::fs::write(&binary, script).unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let probe = probe_codex_live(&binary, 10).await;
+        assert_eq!(probe.login, Some(LoginState::LoggedIn));
+        let models = probe.models.unwrap();
+        assert_eq!((models[0].id.as_str(), models[0].default), ("own", Some(true)));
+        assert_eq!((models[1].id.as_str(), models[1].default), ("gpt-a", None));
     }
 
     #[test]
@@ -1255,5 +1404,59 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_model_catalog
             )
             .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_account_means_signed_out_only_with_the_sign_in_in_a_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (config, login) in [
+            (r#"{}"#, Some(LoginState::LoggedOut)),
+            (r#"{"cli_auth_credentials_store":"file"}"#, Some(LoginState::LoggedOut)),
+            // The keychain can be locked, so the person may well be signed in.
+            (r#"{"cli_auth_credentials_store":"keyring"}"#, None),
+            (r#"{"cli_auth_credentials_store":"auto"}"#, None),
+        ] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":null,"requiresOpenaiAuth":true}}}}\n' "$id" ;;
+    *'"method":"config/read"'*) printf '{{"id":%s,"result":{{"config":{config}}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(probe_codex_live(&binary, 10).await.login, login, "{config}");
+        }
+    }
+
+    #[tokio::test]
+    async fn limits_that_cross_a_change_of_account_are_dropped() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("codex");
+        for (second_user, kept) in [("user_a", 1), ("user_b", 0)] {
+            std::fs::write(&binary, format!(r#"#!/bin/sh
+user=user_a
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+    *'"method":"account/read"'*) printf '{{"id":%s,"result":{{"account":{{"type":"chatgpt"}},"userId":"%s","workspaceRouting":{{"chatgptAccountId":"ws"}}}}}}\n' "$id" "$user" ;;
+    *'"method":"account/rateLimits/read"'*) user={second_user}; printf '{{"id":%s,"result":{{"rateLimits":{{"primary":{{"usedPercent":5,"windowDurationMins":300,"resetsAt":4000000000}}}}}}}}\n' "$id" ;;
+    *'"id":'*) printf '{{"id":%s,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#)).unwrap();
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let probe = probe_codex_live_with_usage(&binary, 10, true).await;
+            assert_eq!((probe.limits.len(), probe.account_id.is_some()), (kept, kept == 1), "{second_user}");
+        }
     }
 }

@@ -109,6 +109,8 @@ describe("task request profile", () => {
 
   test("is read only by a reader that asks for it, and must match the runtime", () => {
     expect(() => parseTaskRequest(record({}))).not.toThrow();
+    expect(parseTaskRequest(record({ text: "Run everything" })).data.text).toBe("Run everything");
+    for (const text of ["Walk", 1, null]) expect(() => parseTaskRequest(record({ text }))).toThrow();
     expect(() => parseTaskRequest(record({ profile: "dsh_native_default" }))).toThrow();
     expect(parseTaskRequest(record({ profile: "dsh_native_default" }), { profiles: true }).data.profile).toBe("dsh_native_default");
     expect(parseTaskRequest(record({ runtime: "agy", profile: "agy_native_default" }), { profiles: true }).data.profile).toBe("agy_native_default");

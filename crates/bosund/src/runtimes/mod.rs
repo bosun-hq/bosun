@@ -1,11 +1,17 @@
 //! Runtime adapter abstraction, strictly-V1 registry (`claude`, `codex`, `agy`),
 //! and 5-minute idle subprocess supervisor (`IdleSupervisor`).
 
+mod agent_group;
+pub(crate) mod approval_display;
 pub mod agy;
+pub(crate) mod billing;
+mod protected_paths;
 pub mod catalog;
 pub mod claude;
 pub mod codex;
 pub mod discovery;
+mod effort_caps;
+pub(crate) mod sign_in;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +30,8 @@ use crate::approvals::{ApprovalResolution, InteractionBroker, PermissionPolicySt
 use crate::config::DEFAULT_IDLE_RELEASE_SECS;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::protocol::{LimitWindowKind, ModelEffort, PermissionMode, RuntimeId};
+use crate::thread_ops::{FailureClass, RunFailure};
+use crate::tool_images::ExtractedImage;
 
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -39,6 +47,60 @@ pub enum AdapterError {
     Io(RuntimeId, #[source] std::io::Error),
     #[error("runtime {0} rejected request: {1}")]
     Rejected(RuntimeId, String),
+    /// A JSON-RPC error, with what an adapter needs to classify it.
+    #[error("runtime {runtime} rejected request: {message}")]
+    Rpc {
+        runtime: RuntimeId,
+        code: Option<i64>,
+        message: String,
+        data: Value,
+    },
+    /// A failure already classified for the client. Its message is fit to show.
+    #[error("{}", .1.message)]
+    Failed(RuntimeId, RunFailure),
+    /// The provider can't continue the native session. The thread needs a new one.
+    #[error("runtime {0} cannot continue the native session")]
+    SessionLost(RuntimeId, SessionLoss),
+}
+
+/// Why a native session cannot continue (`SessionFailure` in `adapters/types.ts`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionLoss {
+    ResumeFailed,
+    SessionSize,
+    ModelChanged,
+}
+
+impl SessionLoss {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            SessionLoss::ResumeFailed => "resume_failed",
+            SessionLoss::SessionSize => "session_size",
+            SessionLoss::ModelChanged => "model_changed",
+        }
+    }
+}
+
+impl AdapterError {
+    /// The failure to publish in the thread's `run` and `error` records.
+    pub fn failure(&self) -> RunFailure {
+        let generic = |class, message: &str| RunFailure::generic(class, true, message);
+        match self {
+            AdapterError::Failed(_, failure) => failure.clone(),
+            AdapterError::Rejected(_, message) | AdapterError::Rpc { message, .. } => {
+                generic(FailureClass::ProviderError, message)
+            }
+            AdapterError::Unavailable(..) => {
+                generic(FailureClass::RuntimeUnavailable, &self.to_string())
+            }
+            AdapterError::SessionLost(..) => {
+                generic(FailureClass::ProviderError, &self.to_string())
+            }
+            AdapterError::Protocol(..) | AdapterError::Timeout(..) | AdapterError::Io(..) => {
+                generic(FailureClass::TransportError, &self.to_string())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,11 +172,32 @@ pub enum TurnEvent {
         call_id: String,
         message: String,
     },
+    /// Bosun or the person refused this call. Its completion follows.
+    ToolCallDeclined {
+        call_id: String,
+    },
     PlanUpdated {
         text: Option<String>,
         steps: Vec<Value>,
     },
+    /// The files of a running change, once Codex knows more of them.
+    FileChangeUpdated {
+        call_id: String,
+        changes: Value,
+    },
     CompactionCompleted,
+    /// A record the adapter builds whole. The same `item` updates it.
+    Item {
+        item: String,
+        #[serde(rename = "item_kind")]
+        kind: String,
+        status: String,
+        data: Value,
+        native: Option<Value>,
+        /// The engine seals them and adds them to `data` as attachments.
+        #[serde(skip)]
+        images: Vec<ExtractedImage>,
+    },
     ApprovalRequested {
         item_id: String,
         request_id: String,
@@ -142,6 +225,8 @@ pub enum TurnEvent {
         item_id: String,
         request_id: String,
         declined: bool,
+        /// What the person answered. `None` when the runtime withdrew the question.
+        resolution: Option<crate::approvals::QuestionResolution>,
     },
     ContextUsageUpdate {
         used: u64,
@@ -181,6 +266,11 @@ pub enum TurnEvent {
     Failed {
         class: String,
         retryable: bool,
+        message: String,
+    },
+    /// The provider failed and the runtime is trying again. The turn goes on.
+    Retrying {
+        class: String,
         message: String,
     },
 }
@@ -223,6 +313,8 @@ pub struct RuntimeSessionExtras {
     pub fast: Option<bool>,
     pub extra_env: HashMap<String, String>,
     pub task_mcp: Option<TaskMcpEndpointConfig>,
+    /// The user message of the next turn, so a runtime that keeps IDs can name it in its log.
+    pub message_item: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +334,12 @@ pub trait RuntimeAdapter: Send + Sync {
 
     /// Attaches an interactive approval/question broker and permission policy store.
     fn set_interaction_ctx(&self, _ctx: RuntimeInteractionCtx) {}
+
+    /// Where the adapter shows what native subagents do in threads of their own.
+    fn set_native_children(&self, _children: Arc<crate::native_children::NativeChildren>) {}
+
+    /// Decides before each message whether the account that would pay for it is the right one.
+    fn set_billing_gate(&self, _gate: Arc<billing::BillingGate>) {}
 
     /// Configures per-session effort, fast tier, and extra subprocess environment variables.
     fn set_session_extras(&self, _extras: RuntimeSessionExtras) {}
@@ -265,14 +363,19 @@ pub trait RuntimeAdapter: Send + Sync {
         events_tx: Option<mpsc::UnboundedSender<TurnEvent>>,
     ) -> AdapterFuture<'a, Result<TurnResult, AdapterError>>;
 
-    /// Some runtimes can inject text into the current turn without interrupting it.
-    /// None retains the existing interrupt-and-dispatch behavior of other runtimes.
-    fn steer_text<'a>(
+    /// Whether a message can join the running turn. The others end the turn and start a new one.
+    fn can_steer(&self) -> bool {
+        false
+    }
+
+    /// Adds a message to the running turn, if [`Self::can_steer`].
+    fn steer<'a>(
         &'a self,
         _item: &'a str,
-        _text: &'a str,
-    ) -> Option<AdapterFuture<'a, Result<(), AdapterError>>> {
-        None
+        _text: String,
+        _attachments: Vec<PathBuf>,
+    ) -> AdapterFuture<'a, Result<(), AdapterError>> {
+        Box::pin(async { Err(AdapterError::Rejected(self.runtime_id(), "cannot steer".into())) })
     }
 
     /// Interrupts or steers an active turn.
@@ -294,11 +397,12 @@ impl RuntimeRegistry {
         id.parse::<RuntimeId>().is_ok()
     }
 
-    pub fn create_adapter(runtime: RuntimeId) -> Arc<dyn RuntimeAdapter> {
+    /// `agy_questions`: whether the operator lets questions of Antigravity become cards.
+    pub fn create_adapter(runtime: RuntimeId, agy_questions: bool) -> Arc<dyn RuntimeAdapter> {
         match runtime {
             RuntimeId::Claude => Arc::new(claude::ClaudeAdapter::new()),
             RuntimeId::Codex => Arc::new(codex::CodexAdapter::new()),
-            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new()),
+            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new(agy_questions)),
         }
     }
 }
@@ -321,29 +425,55 @@ fn is_isolated_transport_env_key(key: &str) -> bool {
 /// so child CLI runtimes (`claude`, `codex`, `agy`) launch cleanly and remain
 /// strictly isolated from Bosun's private LAN / Tailscale direct transport.
 pub fn scrubbed_base_env() -> HashMap<String, String> {
-    scrub_env_iter(std::env::vars())
+    // `vars()` panics on a value that isn't UTF-8.
+    scrub_env_iter(
+        std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+    )
 }
 
 fn scrub_env_iter<I: IntoIterator<Item = (String, String)>>(vars: I) -> HashMap<String, String> {
-    const STRIP_EXACT: &[&str] = &[
+    const PARENT_SESSION: &[&str] = &[
         "CLAUDECODE",
         "CLAUDE_AGENT_SDK_VERSION",
+        "CLAUDE_EFFORT",
         "CLAUDE_PID",
+        "CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS",
         "CODEX_CI",
+        "CODEX_INTERNAL_ORIGINATOR_OVERRIDE",
+        "CODEX_MANAGED_BY_T3CODE",
         "CODEX_SANDBOX",
         "CODEX_SANDBOX_NETWORK_DISABLED",
         "CODEX_SESSION_ID",
         "CODEX_THREAD_ID",
         "CODEX_TOOL_CALL_ID",
         "CODEX_TURN_ID",
-        "CODEX_MANAGED_BY_T3CODE",
-        "T3CODE_THREAD_ID",
+        "CODEX_VERSION",
         "ELECTRON_RUN_AS_NODE",
         "NODE_OPTIONS",
+        "T3CODE_THREAD_ID",
+    ];
+    // A thread uses the account its CLI is signed in to, never a key left in the daemon's shell.
+    const ACCOUNT_OVERRIDES: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "ANTHROPIC_CUSTOM_HEADERS",
+        "ANTHROPIC_CUSTOM_HEADERS_B64",
+        "ANTHROPIC_FOUNDRY_BASE_URL",
+        "ANTHROPIC_UNIX_SOCKET",
+        "ANTHROPIC_VERTEX_BASE_URL",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+        "CODEX_ACCESS_TOKEN",
+        "CODEX_API_KEY",
+        "OPENAI_API_KEY",
     ];
     vars.into_iter()
         .filter(|(k, _)| {
-            !STRIP_EXACT.contains(&k.as_str())
+            !PARENT_SESSION.contains(&k.as_str())
+                && !ACCOUNT_OVERRIDES.contains(&k.as_str())
                 && !k.starts_with("CLAUDE_CODE_")
                 && !k.starts_with("BOSUN_")
                 && !is_isolated_transport_env_key(k)
@@ -962,9 +1092,15 @@ impl IdleSupervisor {
             let map = self.sessions.lock().await;
             map.values().map(|s| Arc::clone(&s.adapter)).collect()
         };
+        let mut stopping = tokio::task::JoinSet::new();
         for adapter in adapters {
-            let _ = adapter.shutdown().await;
+            stopping.spawn(async move {
+                if let Err(err) = adapter.shutdown().await {
+                    warn!(runtime = %adapter.runtime_id(), error = %err, "runtime shutdown error");
+                }
+            });
         }
+        while stopping.join_next().await.is_some() {}
     }
 }
 

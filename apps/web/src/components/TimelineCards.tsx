@@ -313,12 +313,14 @@ export function ApprovalCard({
     item.type === "file_change" ? <FileCode2 size={16} strokeWidth={1.8} /> :
     item.type === "network" ? <Globe size={16} strokeWidth={1.8} /> :
     item.type === "tool" ? <Wrench size={16} strokeWidth={1.8} /> :
+    item.type === "permissions" ? <ShieldCheck size={16} strokeWidth={1.8} /> :
     <Terminal size={16} strokeWidth={1.8} />;
 
   const typeLabel =
     item.type === "file_change" ? "文件编辑审批" :
     item.type === "network" ? "网络访问审批" :
     item.type === "tool" ? "MCP 工具审批" :
+    item.type === "permissions" ? "权限审批" :
     "命令执行审批";
 
   const submit = async (decision: ApprovalDecision, note?: string) => {
@@ -355,6 +357,8 @@ export function ApprovalCard({
             <span className="badge badge--warning">待审批</span>
           ) : item.state === "approved" ? (
             <span className="badge badge--success">已批准</span>
+          ) : item.state === "cancelled" ? (
+            <span className="badge badge--neutral">已取消</span>
           ) : (
             <span className="badge badge--danger">已拒绝</span>
           )
@@ -381,6 +385,17 @@ export function ApprovalCard({
         {item.cwd && (
           <div className="mono truncate" style={{ fontSize: 11.5, color: "var(--description)" }}>
             目录：{item.cwd}
+          </div>
+        )}
+
+        {item.grants && (
+          <div style={{ fontSize: 13, color: "var(--title)" }}>
+            批准后还会允许：
+            <ul className="mono" style={{ margin: "4px 0 0", paddingLeft: 20, fontSize: 12.5, wordBreak: "break-all" }}>
+              {item.grants.map(line => (
+                <li key={line}>{line}</li>
+              ))}
+            </ul>
           </div>
         )}
 
@@ -559,14 +574,16 @@ export function ApprovalCard({
               color: "var(--description)",
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              title={item.receipt.signaturePreview ? `签名 ${item.receipt.signaturePreview}` : undefined}
+            >
               <ShieldCheck size={14} strokeWidth={1.8} style={{ color: item.state === "approved" ? "var(--success-fg)" : "var(--danger)" }} />
               <span>
                 {item.receipt.by} · {formatClock(item.receipt.at)}
                 {item.receipt.feedback ? ` · 「${item.receipt.feedback}」` : ""}
               </span>
             </span>
-            <span className="mono tabular">sig:{item.receipt.signaturePreview}</span>
           </div>
         )}
       </div>
@@ -666,6 +683,9 @@ export function QuestionCard({
   };
 
   const waiting = item.state === "waiting";
+  // The agent does not wait for a follow-up, and one click can be the whole reply.
+  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
+  const written = Object.values(others).some(text => text.trim());
 
   return (
     <section
@@ -692,7 +712,7 @@ export function QuestionCard({
           return (
             <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
-                {q.header}：{q.prompt}
+                {q.header ? `${q.header}：${q.prompt}` : q.prompt}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {q.options.map(opt => {
@@ -701,8 +721,12 @@ export function QuestionCard({
                     <button
                       key={opt.label}
                       type="button"
-                      disabled={!waiting}
-                      onClick={() => toggle(q.id, opt.label, q.multiSelect)}
+                      disabled={!waiting || (oneClick && busy)}
+                      onClick={() =>
+                        oneClick
+                          ? void send({ [q.id]: { selected: [opt.label], other: null } })
+                          : toggle(q.id, opt.label, q.multiSelect)
+                      }
                       style={{
                         display: "flex",
                         alignItems: "flex-start",
@@ -734,11 +758,12 @@ export function QuestionCard({
                   );
                 })}
               </div>
-              {q.allowOther && waiting && (
+              {(q.allowOther || item.followUp) && waiting && (
                 <input
                   type="text"
                   className="field"
-                  placeholder="其他自定义回答（可选）"
+                  aria-label={`${q.prompt} 自己写回答`}
+                  placeholder={q.options.length > 0 ? "其他自定义回答（可选）" : "写下你的回答"}
                   value={others[q.id] ?? ""}
                   onChange={e => setOthers(prev => ({ ...prev, [q.id]: e.target.value }))}
                 />
@@ -759,20 +784,22 @@ export function QuestionCard({
           <button
             type="button"
             className="btn btn--primary btn--sm"
-            disabled={busy}
+            disabled={busy || (oneClick && !written)}
             data-testid={`question-submit:${item.id}`}
             onClick={() => void submit()}
           >
             提交回答
           </button>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            disabled={busy}
-            onClick={() => void send(null)}
-          >
-            跳过
-          </button>
+          {!item.followUp && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={busy}
+              onClick={() => void send(null)}
+            >
+              跳过
+            </button>
+          )}
         </div>
       )}
     </section>
@@ -1291,7 +1318,9 @@ export function SecretCard({
                 ? "已加密送达"
                 : item.state === "deleted"
                   ? "已删除"
-                  : "已拒绝"}
+                  : item.state === "cancelled"
+                    ? "已取消"
+                    : "已拒绝"}
           </span>
         }
       />
@@ -1425,511 +1454,6 @@ function formatScopeReason(reason: string): string {
   if (reason === "previously_declined_retry") return "曾被拒绝的重试需重新确认";
   if (reason === "caller_mode_requires_approval") return "父会话为严格审批模式";
   return reason;
-}
-
-export function isSubtaskAttention(item: SubtaskItem): boolean {
-  return (
-    item.state === "waiting_approval" ||
-    item.state === "waiting_input" ||
-    item.state === "failed" ||
-    item.state === "paused" ||
-    item.machineOnline === false
-  );
-}
-
-const SUBTASK_PHASE_LABELS: Record<NonNullable<SubtaskItem["phase"]>, string> = {
-  planning: "规划中",
-  building: "实施中",
-  testing: "验证中",
-  reviewing: "复核中",
-  blocked: "已阻塞",
-  done: "已完成",
-  failed: "失败",
-  cancelled: "已取消",
-};
-
-export function SubtaskCard({
-  item,
-  compact = false,
-  activeInRightPane = false,
-  onOpenParent,
-  onOpenThread,
-  onOpenSubtask,
-  onReply,
-  onApprove,
-  onCancel,
-  onRetry,
-}: {
-  item: SubtaskItem;
-  compact?: boolean;
-  activeInRightPane?: boolean;
-  onOpenParent?: (threadId: string) => void;
-  onOpenThread?: (threadId: string) => void;
-  onOpenSubtask?: (parentThreadId: string, subtask: SubtaskItem) => void;
-  onReply?: (subtaskId: string, text: string) => Promise<void>;
-  onApprove?: (subtaskId: string, decision: "approve_once" | "decline") => Promise<void>;
-  onCancel?: (subtaskId: string) => Promise<void>;
-  onRetry?: (subtaskId: string) => Promise<void>;
-}) {
-  const attention = isSubtaskAttention(item);
-  const [replyText, setReplyText] = useState("");
-  const [detailsOpen, setDetailsOpen] = useState(attention && !compact);
-  const [busy, setBusy] = useState(false);
-
-  const tone =
-    item.state === "running" ? "info" :
-    item.state === "waiting_approval" || item.state === "waiting_input" || item.state === "paused" ? "warning" :
-    item.state === "done" ? "success" :
-    item.state === "failed" ? "danger" : "neutral";
-
-  const stateLabel =
-    item.state === "running" ? "执行中" :
-    item.state === "waiting_approval" ? "待审批" :
-    item.state === "waiting_input" ? "待回复" :
-    item.state === "queued" ? "排队中" :
-    item.state === "done" ? "已完成" :
-    item.state === "failed" ? "失败" :
-    item.state === "paused" ? "额度暂停" : "已取消";
-
-  const badgeClass =
-    item.state === "failed" ? "badge--danger" :
-    item.state === "waiting_approval" || item.state === "waiting_input" || item.state === "paused" ? "badge--warning" :
-    item.state === "done" ? "badge--success" :
-    item.state === "running" ? "badge--info" : "badge--neutral";
-
-  const progressPct = item.progress && item.progress.total > 0
-    ? Math.min(100, Math.round((item.progress.completed / item.progress.total) * 100))
-    : null;
-
-  const targetThreadId = item.childThreadId ?? item.parentThreadId;
-  const canRetry = Boolean(onRetry && (item.canRetry || item.state === "failed" || item.state === "cancelled"));
-
-  return (
-    <div
-      className="surface-card subtask-card"
-      data-testid={`subtask-card:${item.id}`}
-      style={{
-        padding: "12px 14px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 8,
-        borderColor:
-          item.state === "failed"
-            ? "var(--danger-border)"
-            : attention
-              ? "var(--warning-border)"
-              : "var(--hairline)",
-      }}
-    >
-      <div className="subtask-card__head" data-testid={`subtask-card-head:${item.id}`}>
-        <div className="subtask-card__title-group">
-          <span className="subtask-card__dot">
-            <StatusDot tone={tone} pulse={item.state === "running"} />
-          </span>
-          <div className={`subtask-card__title${detailsOpen ? " subtask-card__title--expanded" : ""}`}>
-            {item.title}
-          </div>
-        </div>
-        <div className="subtask-card__status">
-          {item.progress && item.progress.total > 0 && (
-            <span className="tabular mono" style={{ fontSize: 12, color: "var(--description)" }}>
-              {item.progress.completed}/{item.progress.total}
-            </span>
-          )}
-          <span className={`badge ${badgeClass}`}>{stateLabel}</span>
-        </div>
-      </div>
-
-      {/* Machine online status + runtime + permission mode + phase */}
-      <div className="subtask-card__meta" data-testid={`subtask-card-meta:${item.id}`}>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-          <StatusDot tone={item.machineOnline === false ? "danger" : "success"} />
-          <span style={{ color: item.machineOnline === false ? "var(--danger)" : "var(--subtitle)", fontWeight: 500 }}>
-            {item.machine}
-          </span>
-          {item.machineOnline === false && <span className="badge badge--danger" style={{ height: 20 }}>离线</span>}
-        </span>
-        <span>·</span>
-        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-          <RuntimeDot runtime={item.runtime} size={6} />
-          <span>{item.runtime}</span>
-        </span>
-        {item.permissionMode && (
-          <>
-            <span>·</span>
-            <span>{PERMISSION_MODE_META[item.permissionMode].shortLabel}</span>
-          </>
-        )}
-        {item.phase && (
-          <>
-            <span>·</span>
-            <span>{SUBTASK_PHASE_LABELS[item.phase]}</span>
-          </>
-        )}
-        {item.attempt && item.attempt > 1 && (
-          <span className="tabular mono">· 第 {item.attempt} 次</span>
-        )}
-      </div>
-
-      {/* Progress bar */}
-      {progressPct !== null && (
-        <div
-          style={{
-            height: 4,
-            width: "100%",
-            borderRadius: 999,
-            background: "var(--fill-weak)",
-            overflow: "hidden",
-          }}
-        >
-          <div
-            style={{
-              height: "100%",
-              width: `${progressPct}%`,
-              borderRadius: 999,
-              background:
-                item.state === "failed"
-                  ? "var(--danger)"
-                  : item.state === "done"
-                    ? "var(--success)"
-                    : "var(--primary)",
-              transition: "width 180ms var(--ease-out)",
-            }}
-          />
-        </div>
-      )}
-
-      {/* Current action / summary */}
-      <div style={{ fontSize: 13, color: "var(--subtitle)", wordBreak: "break-word" }}>
-        {item.currentAction || item.summary}
-      </div>
-
-      {/* Dependencies */}
-      {item.dependsOn && item.dependsOn.length > 0 && (
-        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6, fontSize: 11.5, color: "var(--description)" }}>
-          <GitBranch size={12} strokeWidth={1.8} style={{ flexShrink: 0 }} />
-          <span>依赖：</span>
-          {item.dependsOn.map(dep => (
-            <span key={dep} className="badge badge--neutral" style={{ maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}>
-              {dep}
-            </span>
-          ))}
-        </div>
-      )}
-
-      {/* Blocking reason / failure detail */}
-      {(item.blockingReason || item.errorDetail) && (
-        <div
-          style={{
-            padding: "8px 10px",
-            borderRadius: 10,
-            background: item.state === "failed" ? "var(--danger-bg)" : "var(--warning-bg)",
-            border: `1px solid ${item.state === "failed" ? "var(--danger-border)" : "var(--warning-border)"}`,
-            color: item.state === "failed" ? "var(--danger)" : "var(--warning-fg)",
-            fontSize: 12.5,
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-            wordBreak: "break-word",
-          }}
-        >
-          {item.blockingReason && <div style={{ fontWeight: 500 }}>阻塞：{item.blockingReason}</div>}
-          {item.errorDetail && <div className="mono" style={{ fontSize: 12 }}>{item.errorDetail}</div>}
-        </div>
-      )}
-
-      {/* Expandable details */}
-      {detailsOpen && (
-        <div
-          data-testid={`subtask-details:${item.id}`}
-          style={{
-            padding: "8px 10px",
-            borderRadius: 10,
-            background: "var(--bg)",
-            border: "1px solid var(--hairline)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 4,
-            fontSize: 12,
-            color: "var(--description)",
-            wordBreak: "break-word",
-          }}
-        >
-          <div>
-            <strong style={{ color: "var(--subtitle)" }}>摘要：</strong>
-            {item.summary}
-          </div>
-          {item.resultSummary && (
-            <div>
-              <strong style={{ color: "var(--success-fg)" }}>结果：</strong>
-              {item.resultSummary}
-            </div>
-          )}
-          <div className="tabular mono">
-            父会话：{item.parentThreadTitle} · 最近更新 {formatClock(item.updatedAt)}
-          </div>
-        </div>
-      )}
-
-      {/* Interactive controls */}
-      {item.state === "waiting_approval" && onApprove && (
-        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
-          <button type="button" className="btn btn--primary btn--sm" onClick={() => void onApprove(item.id, "approve_once")}>
-            批准子任务
-          </button>
-          <button type="button" className="btn btn--ghost btn--sm" onClick={() => void onApprove(item.id, "decline")}>
-            拒绝
-          </button>
-        </div>
-      )}
-
-      {item.state === "waiting_input" && onReply && (
-        <form
-          style={{ display: "flex", gap: 8, paddingTop: 2 }}
-          onSubmit={async e => {
-            e.preventDefault();
-            if (!replyText.trim() || busy) return;
-            setBusy(true);
-            try {
-              await onReply(item.id, replyText.trim());
-              setReplyText("");
-            } finally {
-              setBusy(false);
-            }
-          }}
-        >
-          <input
-            type="text"
-            className="field"
-            style={{ minHeight: 40 }}
-            placeholder={item.pendingPrompt || "回复此子任务…"}
-            value={replyText}
-            onChange={e => setReplyText(e.target.value)}
-          />
-          <button type="submit" className="btn btn--primary btn--sm" disabled={!replyText.trim() || busy}>
-            回复
-          </button>
-        </form>
-      )}
-
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", paddingTop: 2 }}>
-        <button
-          type="button"
-          className="btn btn--ghost btn--sm"
-          style={{ minHeight: 34, padding: "0 8px", fontSize: 12 }}
-          data-testid={`subtask-details-toggle:${item.id}`}
-          aria-expanded={detailsOpen}
-          onClick={() => setDetailsOpen(v => !v)}
-        >
-          {detailsOpen ? <ChevronDown size={13} strokeWidth={1.8} /> : <ChevronRight size={13} strokeWidth={1.8} />}
-          <span>{detailsOpen ? "收起详情" : "展开详情"}</span>
-        </button>
-
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-          {canRetry && (
-            <button
-              type="button"
-              className="btn btn--secondary btn--sm"
-              style={{ minHeight: 34 }}
-              data-testid={`subtask-retry:${item.id}`}
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await onRetry?.(item.id);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              <RotateCcw size={13} strokeWidth={1.8} />
-              <span>重试</span>
-            </button>
-          )}
-          {(item.state === "running" || item.state === "queued") && onCancel && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              style={{ minHeight: 34 }}
-              data-testid={`subtask-cancel:${item.id}`}
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true);
-                try {
-                  await onCancel(item.id);
-                } finally {
-                  setBusy(false);
-                }
-              }}
-            >
-              取消
-            </button>
-          )}
-          {(onOpenSubtask || onOpenThread || onOpenParent) && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              style={{
-                minHeight: 34,
-                color: activeInRightPane ? "var(--title)" : "var(--info-fg)",
-                background: activeInRightPane ? "var(--fill-weak)" : undefined,
-              }}
-              aria-current={activeInRightPane ? "true" : undefined}
-              data-testid={`subtask-locate:${item.id}`}
-              data-subtask-link={item.childThreadId ? "linked" : "unlinked"}
-              onClick={() => {
-                if (onOpenSubtask) onOpenSubtask(item.parentThreadId, item);
-                else (onOpenThread ?? onOpenParent)?.(targetThreadId);
-              }}
-            >
-              {activeInRightPane ? "正在右侧显示" : onOpenSubtask ? "打开子会话" : "定位线程"}
-            </button>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-export function SubtaskOrchestrationGroup({
-  title,
-  subtasks,
-  testId = "thread-subtasks-panel",
-  activeRightChildId,
-  onOpenParent,
-  onOpenThread,
-  onOpenSubtask,
-  onReply,
-  onApprove,
-  onCancel,
-  onRetry,
-}: {
-  title: string;
-  subtasks: SubtaskItem[];
-  testId?: string;
-  activeRightChildId?: string | null;
-  onOpenParent?: (threadId: string) => void;
-  onOpenThread?: (threadId: string) => void;
-  onOpenSubtask?: (parentThreadId: string, subtask: SubtaskItem) => void;
-  onReply?: (subtaskId: string, text: string) => Promise<void>;
-  onApprove?: (subtaskId: string, decision: "approve_once" | "decline") => Promise<void>;
-  onCancel?: (subtaskId: string) => Promise<void>;
-  onRetry?: (subtaskId: string) => Promise<void>;
-}) {
-  const [showRoutine, setShowRoutine] = useState(false);
-
-  const attentionItems = subtasks.filter(isSubtaskAttention);
-  const routineItems = subtasks.filter(t => !isSubtaskAttention(t));
-  const runningCount = routineItems.filter(t => t.state === "running" || t.state === "queued").length;
-  const doneCount = routineItems.filter(t => t.state === "done").length;
-
-  return (
-    <section
-      className="surface-card subtask-group"
-      data-testid={testId}
-      style={{
-        overflow: "hidden",
-        borderColor: attentionItems.length > 0 ? "var(--warning-border)" : "var(--hairline)",
-      }}
-    >
-      <div className="subtask-group__head">
-        <div className="subtask-group__title-group">
-          <span className="subtask-group__title">{title}</span>
-          <span className="tabular" style={{ fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
-            共 {subtasks.length} 项
-          </span>
-        </div>
-        <div className="subtask-group__badges">
-          {attentionItems.length > 0 && (
-            <span className="badge badge--warning tabular">{attentionItems.length} 需处理</span>
-          )}
-          {runningCount > 0 && (
-            <span className="badge badge--info tabular">{runningCount} 执行中</span>
-          )}
-          {doneCount > 0 && (
-            <span className="badge badge--success tabular">{doneCount} 完成</span>
-          )}
-          {onOpenParent && subtasks[0] && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              style={{ minHeight: 32, padding: "0 8px", fontSize: 12, color: "var(--info-fg)" }}
-              onClick={() => onOpenParent(subtasks[0]!.parentThreadId)}
-            >
-              定位父会话
-            </button>
-          )}
-        </div>
-      </div>
-
-      <div style={{ padding: "10px 12px", display: "flex", flexDirection: "column", gap: 10 }}>
-        {attentionItems.map(task => (
-          <SubtaskCard
-            key={task.id}
-            item={task}
-            activeInRightPane={Boolean(activeRightChildId && task.childThreadId === activeRightChildId)}
-            {...(onOpenThread ? { onOpenThread } : {})}
-            {...(onOpenSubtask ? { onOpenSubtask } : {})}
-            {...(onReply ? { onReply } : {})}
-            {...(onApprove ? { onApprove } : {})}
-            {...(onCancel ? { onCancel } : {})}
-            {...(onRetry ? { onRetry } : {})}
-          />
-        ))}
-
-        {routineItems.length > 0 && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            <button
-              type="button"
-              data-testid={`${testId}:toggle-routine`}
-              aria-expanded={showRoutine}
-              onClick={() => setShowRoutine(v => !v)}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                gap: 8,
-                width: "100%",
-                minHeight: 40,
-                padding: "6px 10px",
-                borderRadius: 10,
-                background: "var(--fill-weak)",
-                color: "var(--subtitle)",
-                fontSize: 12.5,
-                fontWeight: 500,
-              }}
-            >
-              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                {showRoutine ? <ChevronDown size={14} strokeWidth={1.8} /> : <ChevronRight size={14} strokeWidth={1.8} />}
-                <span>
-                  {showRoutine ? "收起" : "展开"} {routineItems.length} 项常规/已完成子任务
-                </span>
-              </span>
-              <span className="tabular" style={{ fontSize: 11.5, color: "var(--description)" }}>
-                {[runningCount > 0 ? `${runningCount} 运行` : null, doneCount > 0 ? `${doneCount} 完成` : null].filter(Boolean).join(" · ")}
-              </span>
-            </button>
-
-            {showRoutine &&
-              routineItems.map(task => (
-                <SubtaskCard
-                  key={task.id}
-                  item={task}
-                  compact
-                  activeInRightPane={Boolean(activeRightChildId && task.childThreadId === activeRightChildId)}
-                  {...(onOpenThread ? { onOpenThread } : {})}
-                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
-                  {...(onReply ? { onReply } : {})}
-                  {...(onApprove ? { onApprove } : {})}
-                  {...(onCancel ? { onCancel } : {})}
-                  {...(onRetry ? { onRetry } : {})}
-                />
-              ))}
-          </div>
-        )}
-      </div>
-    </section>
-  );
 }
 
 export function ArtifactCard({

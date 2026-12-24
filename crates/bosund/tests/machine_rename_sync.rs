@@ -433,6 +433,7 @@ async fn machine_rename_immediately_propagates_across_local_and_remote_relays() 
             "name": "Lab Mini",
             "ifRevision": 1,
             "expiresAt": expires_at,
+            "ckpt": cloud_list.checkpoint().unwrap(),
         }),
         None,
         None,

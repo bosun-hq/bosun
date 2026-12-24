@@ -1,0 +1,128 @@
+import type { BosunDataSource, Machine, ThreadId, ThreadLocation, ThreadSummary } from "../types.ts";
+import { buildProjectIndex, type LogicalProject, type ProjectIndex } from "./project-index.ts";
+
+/** A project as a place to work: its directories, and the main chat where the user asks for things. */
+export interface ProjectHome {
+  key: string;
+  name: string;
+  /** Absent until the first message starts it. */
+  chat?: ThreadSummary;
+  pinned: boolean;
+  /** Registered directories. Empty for a project that was created without one. */
+  members: LogicalProject["members"];
+}
+
+export interface ProjectHomes {
+  /** Pinned first, then the most recently active. */
+  list: readonly ProjectHome[];
+  byKey: ReadonlyMap<string, ProjectHome>;
+  /** The project whose main chat this session is. */
+  ofChat(threadId: ThreadId): ProjectHome | undefined;
+  /** The project a session or subtask session belongs to. Undefined for sessions without a project. */
+  ofThread(threadId: ThreadId): ProjectHome | undefined;
+  /** The project a directory belongs to. */
+  ofLocation(location: ThreadLocation): ProjectHome | undefined;
+}
+
+/** Orders two main chats of one project the same way on every device. A chat of unknown age counts as the newest. */
+function olderChatFirst(a: ThreadSummary, b: ThreadSummary): number {
+  // A chat that moved to another machine keeps the age it started with.
+  const [p, q] = [a.earlier?.[0] ?? a, b.earlier?.[0] ?? b];
+  const [x, y] = [p.createdAt ?? Infinity, q.createdAt ?? Infinity];
+  if (x !== y) return x < y ? -1 : 1;
+  return p.id < q.id ? -1 : p.id > q.id ? 1 : 0;
+}
+
+/** Moving to another machine keeps the project, also when its directory there is a different one. */
+function chatProjectKey(chat: ThreadSummary, projects: ProjectIndex): string {
+  const places = [...(chat.earlier ?? []), chat].map(t => projects.resolve(t.location));
+  return places.find(p => !p.scratch)?.key ?? `chat:${(chat.earlier?.[0] ?? chat).id}`;
+}
+
+/**
+ * Finds every project and its main chat. `threads` holds the last thread of each chain, as `BosunDataSource.threads`
+ * returns them.
+ *
+ * Two devices can start a main chat for the same project at once. The one created first is used, and the other shows
+ * as a normal session. An archived chat is never used, so archiving it lets the user start over.
+ */
+export function buildProjectHomes(machines: readonly Machine[], threads: readonly ThreadSummary[]): ProjectHomes {
+  const projects = buildProjectIndex(machines);
+  const byKey = new Map<string, ProjectHome>();
+  for (const project of projects.registered) {
+    byKey.set(project.key, { key: project.key, name: project.name, pinned: false, members: project.members });
+  }
+  for (const chat of threads.filter(t => t.role === "project" && !t.archived).sort(olderChatFirst)) {
+    const key = chatProjectKey(chat, projects);
+    const existing = byKey.get(key);
+    if (existing?.chat) continue;
+    byKey.set(key, {
+      key,
+      name: chat.title,
+      chat,
+      pinned: Boolean(chat.pinned),
+      members: existing?.members ?? projects.resolve(chat.location).members,
+    });
+  }
+
+  const byChat = new Map([...byKey.values()].flatMap(home => (home.chat
+    ? [home.chat, ...(home.chat.earlier ?? [])].map(t => [t.id, home] as const)
+    : [])));
+  // Links to a thread that moved lead to the one that carries on.
+  const threadById = new Map(threads.flatMap(t => [t, ...(t.earlier ?? [])].map(e => [e.id, t] as const)));
+  const activeAt = new Map<string, number>();
+
+  const ofThread = (threadId: ThreadId): ProjectHome | undefined => {
+    // Work belongs to the project whose main chat started it, even when it runs in another directory.
+    const seen = new Set<ThreadId>();
+    for (let t = threadById.get(threadId); t && !seen.has(t.id); t = threadById.get(t.parentThreadId ?? t.homeThreadId ?? "")) {
+      seen.add(t.id);
+      const home = byChat.get(t.id);
+      if (home) return home;
+    }
+    const thread = threadById.get(threadId);
+    return thread && byKey.get(projects.resolve(thread.location).key);
+  };
+
+  for (const thread of threads) {
+    const home = ofThread(thread.id);
+    if (home) activeAt.set(home.key, Math.max(activeAt.get(home.key) ?? 0, thread.updatedAt));
+  }
+  const list = [...byKey.values()].sort(
+    (a, b) =>
+      Number(b.pinned) - Number(a.pinned) ||
+      (activeAt.get(b.key) ?? 0) - (activeAt.get(a.key) ?? 0) ||
+      a.name.localeCompare(b.name),
+  );
+  return { list, byKey, ofChat: id => byChat.get(id), ofThread, ofLocation: location => byKey.get(projects.resolve(location).key) };
+}
+
+/** The same data source, showing only one project. A null key shows what belongs to no project. */
+export function projectSource(source: BosunDataSource, homes: ProjectHomes, projectKey: string | null): BosunDataSource {
+  const threads = source.threads().filter(t => (homes.ofThread(t.id)?.key ?? null) === projectKey);
+  const ids = new Set(threads.flatMap(t => [t.id, ...(t.earlier ?? []).map(e => e.id)]));
+  const incomingTasks = () => source.incomingTasks!().filter(t => (homes.ofLocation(t.location)?.key ?? null) === projectKey);
+  const has = (threadId: ThreadId) => ids.has(threadId);
+  const own: Partial<BosunDataSource> = {
+    threads: () => threads,
+    subtasks: () => source.subtasks().filter(s => has(s.parentThreadId)),
+    attentionItems: () => {
+      const incoming = new Set(source.incomingTasks ? incomingTasks().map(t => t.id) : []);
+      return source.attentionItems().filter(i => (i.kind === "task_request" ? incoming.has(i.id) : has(i.threadId)));
+    },
+    ...(source.incomingTasks ? { incomingTasks } : {}),
+    ...(source.planLifecycles ? { planLifecycles: () => source.planLifecycles!().filter(p => has(p.threadId)) } : {}),
+    ...(source.childDecisions ? { childDecisions: () => source.childDecisions!().filter(d => has(d.parentThreadId)) } : {}),
+    ...(source.deliveryWatches ? { deliveryWatches: () => source.deliveryWatches!().filter(w => has(w.threadId)) } : {}),
+    ...(source.wakeJobs ? { wakeJobs: () => source.wakeJobs!().filter(j => has(j.threadId)) } : {}),
+    ...(source.webhookBindings ? { webhookBindings: () => source.webhookBindings!().filter(b => has(b.threadId)) } : {}),
+    ...(source.browserShares ? { browserShares: () => source.browserShares!().filter(s => has(s.threadId)) } : {}),
+  };
+  return new Proxy(source, {
+    get(target, name) {
+      if (Object.hasOwn(own, name)) return own[name as keyof BosunDataSource];
+      const value: unknown = Reflect.get(target, name, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}

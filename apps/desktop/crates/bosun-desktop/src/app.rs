@@ -758,6 +758,10 @@ impl BosunApp {
                 permission_mode: effective_permission_mode,
                 title: None,
                 initial_prompt: Some(text),
+                effort: None,
+                role: None,
+                home: None,
+                successor: None,
             };
             let rx = self
                 .bridge
@@ -791,7 +795,11 @@ impl BosunApp {
         if detail.is_running {
             if self.steer_while_running && attachments.is_empty() {
                 self.bridge
-                    .dispatch(ClientAction::SteerMessage { thread_id, text });
+                    .dispatch(ClientAction::SteerMessage {
+                        thread_id,
+                        text,
+                        attachments: vec![],
+                    });
             } else {
                 self.bridge.dispatch(ClientAction::QueueMessage {
                     thread_id,

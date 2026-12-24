@@ -274,7 +274,7 @@ impl BosunApp {
                 let mid_toggle = mid.clone();
                 let next_enabled = !rt.enabled;
 
-                let (dot_color, status_text) = if rt.logged_in {
+                let (dot_color, status_text) = if rt.is_signed_in() {
                     (theme.success, "已登录")
                 } else {
                     (theme.helper, "未登录")
@@ -342,7 +342,7 @@ impl BosunApp {
                                     .flex()
                                     .items_center()
                                     .gap(px(10.))
-                                    .when(!rt.logged_in, |d| {
+                                    .when(!rt.is_signed_in(), |d| {
                                         let hk = help_key.clone();
                                         d.child(secondary_button(
                                             ElementId::Name(

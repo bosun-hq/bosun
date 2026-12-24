@@ -647,6 +647,18 @@ fn run_git_raw(dir: &Path, args: &[&str], timeout: Duration, stdout_cap: usize) 
     Some(first)
 }
 
+/// The exit code and the whole output, or nothing when Git took too long or said too much.
+pub(crate) fn git(dir: &Path, args: &[&str], timeout: Duration) -> Option<(i32, Vec<u8>)> {
+    let out = run_git_raw(dir, args, timeout, 64 * 1024 * 1024)?;
+    (!out.timed_out && !out.truncated).then_some((out.exit_code?, out.stdout))
+}
+
+/// Git's status omits changes that an assume-unchanged or skip-worktree flag masks.
+pub(crate) fn index_is_visible(dir: &Path) -> bool {
+    let Some((0, out)) = git(dir, &["ls-files", "-v", "-z"], GIT_READ_TIMEOUT) else { return false };
+    !out.split(|byte| *byte == 0).any(|entry| entry.first().is_some_and(|tag| *tag == b'S' || tag.is_ascii_lowercase()))
+}
+
 fn run_git_text(dir: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     let out = run_git_raw(dir, args, timeout, GIT_PORCELAIN_CAP_BYTES)?;
     if out.timed_out || out.exit_code != Some(0) || out.truncated {
@@ -1057,6 +1069,41 @@ impl ProjectFolderBrowser {
             .add_path(&validated, Some("picked"))
             .map_err(|_| "not_readable")?;
         Ok((entry.id, duplicate))
+    }
+
+    /// Resolves a page handle to the directory in which `project_clone` makes a new folder.
+    /// Unlike a registered project, that can be the home itself or a parent of the state directory.
+    pub(crate) fn open_folder(
+        &self,
+        map: &Map<String, Value>,
+        home: &Path,
+        bosun_home: &Path,
+    ) -> Result<PathBuf, &'static str> {
+        let now = now_ms();
+        validate_optional_expires_at(map, now, FOLDER_EXPIRES_MAX_AHEAD_MS, true)?;
+        let token = map.get("folder").and_then(Value::as_str).ok_or("invalid")?;
+        if !is_folder_token(token) {
+            return Err("invalid");
+        }
+        let page = {
+            let guard = self.pages.lock().map_err(|_| "unavailable")?;
+            guard.get(token).cloned().ok_or("unknown_candidate")?
+        };
+        if page.expires_at <= now || symlink_dir_identity(&page.path) != Some(page.identity) {
+            return Err("unknown_candidate");
+        }
+        let real_home = fs::canonicalize(home).map_err(|_| "not_readable")?;
+        let real = fs::canonicalize(&page.path).map_err(|_| "not_readable")?;
+        if symlink_dir_identity(&real) != Some(page.identity) {
+            return Err("unknown_candidate");
+        }
+        if !path_within(&real, &real_home)
+            || path_within(&real, &canonical_with_missing_suffix(bosun_home))
+            || denied_candidate_path(&real)
+        {
+            return Err("not_readable");
+        }
+        Ok(real)
     }
 }
 
@@ -1674,14 +1721,14 @@ pub struct ProjectWorkspaces {
 }
 
 #[derive(Debug, Clone)]
-struct ParsedGitWorktree {
-    path: PathBuf,
-    head: String,
-    branch: Option<String>,
-    locked: bool,
+pub(crate) struct ParsedGitWorktree {
+    pub(crate) path: PathBuf,
+    pub(crate) head: String,
+    pub(crate) branch: Option<String>,
+    pub(crate) locked: bool,
 }
 
-fn parse_git_worktrees_porcelain(dir: &Path) -> Result<Vec<ParsedGitWorktree>, &'static str> {
+pub(crate) fn parse_git_worktrees_porcelain(dir: &Path) -> Result<Vec<ParsedGitWorktree>, &'static str> {
     let out = run_git_raw(
         dir,
         &["worktree", "list", "--porcelain", "-z"],
@@ -1735,7 +1782,7 @@ fn parse_git_worktrees_porcelain(dir: &Path) -> Result<Vec<ParsedGitWorktree>, &
     Ok(entries)
 }
 
-fn probe_worktree_dirty(dir: &Path) -> Option<bool> {
+pub(crate) fn probe_worktree_dirty(dir: &Path) -> Option<bool> {
     let out = run_git_raw(
         dir,
         &["status", "--porcelain=v2", "--untracked-files=normal"],
@@ -2266,9 +2313,34 @@ fn validate_git_ref_arg(raw: &str) -> Result<&str, &'static str> {
     Ok(raw)
 }
 
+static MAKING_WORKTREES: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Marks a repository while a worktree of it is made.
+struct MakesWorktree(PathBuf);
+
+impl MakesWorktree {
+    fn new(root: &Path) -> Self {
+        MAKING_WORKTREES.lock().unwrap().push(root.to_path_buf());
+        Self(root.to_path_buf())
+    }
+}
+
+impl Drop for MakesWorktree {
+    fn drop(&mut self) {
+        let mut making = MAKING_WORKTREES.lock().unwrap();
+        if let Some(at) = making.iter().position(|root| *root == self.0) {
+            making.swap_remove(at);
+        }
+    }
+}
+
+pub(crate) fn makes_worktree(root: &Path) -> bool {
+    MAKING_WORKTREES.lock().unwrap().iter().any(|other| other == root)
+}
+
 /// Applies `workspace_action` (and `workspace_cleanup_settings`) commands:
-/// - Protocol wire actions (`parseWorkspaceCommand`): `pin`, `unpin`, `clean_now`, `discard`,
-///   `clean_completed`, plus `workspace_cleanup_settings`.
+/// - Protocol wire actions (`parseWorkspaceCommand`): `pin`, `unpin`, plus `workspace_cleanup_settings`.
+///   `worktree_cleanup` applies the ones that remove a worktree.
 /// - Worktree lifecycle actions: `create`, `remove`, `prune`, `attach`.
 pub fn apply_workspace_action(
     body: &Value,
@@ -2292,7 +2364,7 @@ pub fn apply_workspace_action(
 
     let action = map.get("action").and_then(Value::as_str).ok_or("invalid")?;
     match action {
-        "pin" | "unpin" | "clean_now" | "discard" | "clean_completed" => {
+        "pin" | "unpin" => {
             let cmd = parse_workspace_command(body)?;
             let mut cfg = WorkspaceCleanupConfig::load(&bosun_home);
             match cmd {
@@ -2304,55 +2376,7 @@ pub fn apply_workspace_action(
                     cfg.pinned.remove(&workspace);
                     cfg.save(&bosun_home)?;
                 }
-                WorkspaceCommand::CleanNow { workspace } => {
-                    if cfg.pinned.contains(&workspace) {
-                        return Err("busy");
-                    }
-                    let wt_dir = bosun_home.join("worktrees").join(&workspace);
-                    if wt_dir.exists() {
-                        if let Some(proj) = find_project_for_worktree(&wt_dir, projects) {
-                            let dirty = probe_worktree_dirty(&wt_dir).unwrap_or(true);
-                            if dirty {
-                                return Err("workspace_ineligible");
-                            }
-                            remove_managed_worktree(&proj, &wt_dir, &workspace, false)?;
-                        } else {
-                            return Err("not_found");
-                        }
-                    } else {
-                        return Err("not_found");
-                    }
-                }
-                WorkspaceCommand::Discard { workspace, .. } => {
-                    cfg.pinned.remove(&workspace);
-                    let wt_dir = bosun_home.join("worktrees").join(&workspace);
-                    if let Some(proj) = find_project_for_worktree(&wt_dir, projects) {
-                        remove_managed_worktree(&proj, &wt_dir, &workspace, true)?;
-                        cfg.save(&bosun_home)?;
-                    } else {
-                        return Err("not_found");
-                    }
-                }
-                WorkspaceCommand::CleanCompleted => {
-                    let wt_root = bosun_home.join("worktrees");
-                    if let Ok(entries) = fs::read_dir(&wt_root) {
-                        for entry in entries.flatten() {
-                            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                                continue;
-                            };
-                            if cfg.pinned.contains(&name) || !is_worktree_id(&name) {
-                                continue;
-                            }
-                            let wt_path = entry.path();
-                            if probe_worktree_dirty(&wt_path) == Some(false) {
-                                if let Some(proj) = find_project_for_worktree(&wt_path, projects) {
-                                    let _ = remove_managed_worktree(&proj, &wt_path, &name, false);
-                                }
-                            }
-                        }
-                    }
-                }
-                WorkspaceCommand::CleanupSettings { .. } => unreachable!(),
+                _ => return Err("invalid"),
             }
             Ok(json!({
                 "outcome": "accepted",
@@ -2378,19 +2402,9 @@ pub fn apply_workspace_action(
                 None => format!("thr_{}", &base32_encode(&random_bytes::<16>())[..26]),
             };
 
-            let base_ref = match map.get("base").and_then(Value::as_str) {
-                Some(raw) => validate_git_ref_arg(raw)?,
-                None => "HEAD",
-            };
-            let base_spec = format!("{base_ref}^{{commit}}");
-            let base_commit = run_git_text(
-                &project_root,
-                &["rev-parse", "--verify", "--end-of-options", &base_spec],
-                GIT_READ_TIMEOUT,
-            )
-            .map(|s| s.trim().to_owned())
-            .filter(|s| is_workspace_commit(s))
-            .ok_or("invalid_base")?;
+            let _making = MakesWorktree::new(&project_root);
+            let base = map.get("base").and_then(Value::as_str);
+            let (base_commit, base_ref) = crate::worktree_cleanup::resolve_base(&project_root, base)?;
 
             let wt_root = bosun_home.join("worktrees");
             create_private_dir(&wt_root).map_err(|_| "unavailable")?;
@@ -2420,6 +2434,7 @@ pub fn apply_workspace_action(
             if out.timed_out || out.exit_code != Some(0) {
                 return Err("unavailable");
             }
+            crate::worktree_cleanup::record_base(&bosun_home, &ws_id, base_ref)?;
             Ok(json!({
                 "outcome": "accepted",
                 "disposition": "applied",
@@ -2533,23 +2548,22 @@ pub fn probe_git_branch_and_head(dir: &Path) -> (Option<String>, Option<String>)
     (branch, head)
 }
 
-fn find_project_for_worktree(wt_path: &Path, projects: &ProjectRegistry) -> Option<PathBuf> {
-    let canonical_wt = fs::canonicalize(wt_path).ok()?;
-    for entry in projects.list() {
-        let Ok(root) = fs::canonicalize(&entry.path) else {
-            continue;
-        };
-        if let Ok(trees) = parse_git_worktrees_porcelain(&root) {
-            if trees
-                .iter()
-                .skip(1)
-                .any(|t| fs::canonicalize(&t.path).ok().as_ref() == Some(&canonical_wt))
-            {
-                return Some(root);
-            }
-        }
+/// The number of commits `git rev-list` selects.
+pub(crate) fn count_commits(dir: &Path, revisions: &[&str]) -> Option<u64> {
+    let args = [&["rev-list", "--count"], revisions].concat();
+    run_git_text(dir, &args, GIT_STATUS_TIMEOUT)?.trim().parse().ok()
+}
+
+/// Removes a worktree that belongs to no thread, with its branch, whatever state it is in.
+pub(crate) fn discard_worktree(project_root: &Path, wt_path: &Path, branch: &str) {
+    let Some(path) = wt_path.to_str() else { return };
+    for args in [
+        &["worktree", "remove", "--force", "--force", "--", path][..],
+        &["worktree", "prune"],
+        &["branch", "-D", "--", branch],
+    ] {
+        let _ = run_git_raw(project_root, args, GIT_READ_TIMEOUT, 4096);
     }
-    None
 }
 
 fn remove_managed_worktree(
@@ -2707,6 +2721,23 @@ pub fn list_scratch_directories_with_state(
     serde_json::to_value(rows).unwrap_or_else(|_| Value::Array(Vec::new()))
 }
 
+const REMOVING: &str = ".removing";
+
+/// Deletes scratch folders whose removal has begun. What cannot be deleted now is tried again at the next start.
+pub(crate) fn purge_removed_scratch(bosun_home: &Path) {
+    let scratch_root = bosun_home.join("scratch");
+    if !fs::symlink_metadata(&scratch_root).is_ok_and(|meta| meta.is_dir()) {
+        return;
+    }
+    for entry in fs::read_dir(&scratch_root).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str().filter(|name| name.strip_suffix(REMOVING).is_some_and(is_thread_id)) else { continue };
+        if let Err(error) = remove_dir_no_follow(&scratch_root, name) {
+            tracing::warn!(%error, "could not delete a removed scratch folder");
+        }
+    }
+}
+
 /// Safely removes `<bosun_home>/scratch/<thread_id>` without following any symlinks at the root
 /// or inside the scratch tree, returning `{ outcome: "accepted", disposition: "applied", thread }`.
 pub fn remove_scratch_directory(
@@ -2734,7 +2765,10 @@ pub fn remove_scratch_directory(
         return Err("unavailable");
     }
 
-    remove_dir_no_follow(&scratch_root, thread_id)?;
+    // Under another name first: a crash or an error half way must not leave half of the files to the thread.
+    purge_removed_scratch(bosun_home);
+    fs::rename(&target, scratch_root.join(format!("{thread_id}{REMOVING}"))).map_err(|_| "unavailable")?;
+    purge_removed_scratch(bosun_home);
     Ok(json!({
         "outcome": "accepted",
         "disposition": "applied",
@@ -3085,7 +3119,10 @@ fn resolve_contained_parts(
     if !root.is_absolute() || root.to_string_lossy().contains('\0') {
         return Err("denied");
     }
-    let canonical_root = fs::canonicalize(root).map_err(|_| "unavailable")?;
+    let canonical_root = fs::canonicalize(root).map_err(|e| match e.kind() {
+        ErrorKind::NotFound => "not_found",
+        _ => "unavailable",
+    })?;
     if !canonical_root.is_dir() {
         return Err("unavailable");
     }
@@ -4249,7 +4286,7 @@ pub fn parse_read_ref(body: &Value) -> Result<ReadRefRequest, &'static str> {
 }
 
 /// Lookup result returned by the caller's thread/ref store to [`handle_read_ref`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct StoredRefEntry {
     pub thread: String,
     pub record: Value,
@@ -5158,6 +5195,13 @@ mod tests {
             remove_scratch_directory(&bosun_home, &thread_id),
             Err("unknown_thread")
         );
+
+        // A removal that a crash ended is finished later, and clients do not see it.
+        let left = scratch_root.join(format!("{thread_id}.removing"));
+        fs::create_dir_all(left.join("nested")).unwrap();
+        assert_eq!(list_scratch_directories(&bosun_home), json!([]));
+        purge_removed_scratch(&bosun_home);
+        assert!(!left.exists() && scratch_root.join("not-a-thread").exists());
     }
 
     #[test]

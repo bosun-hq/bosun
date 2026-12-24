@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use crate::account_store::ForkSeed;
 use crate::approvals::{
     build_answer_reply, build_approve_reply, build_mcp_reply, build_permission_reply,
     is_mcp_client_op, is_permission_client_op, parse_answer_command, parse_approve_command,
@@ -28,7 +29,7 @@ use crate::crypto::{
     DeviceRole,
 };
 use crate::engine::{
-    deliver_task_result_to_parent, emit_task_card_if_tracked, gen_id, parse_permission_mode_strict,
+    deliver_task_result_to_parent, emit_task_card_if_tracked, end_with_result, gen_id, parse_permission_mode_strict,
     provision_child_thread_for_subtask, spawn_background_runtime_probes, thread_exists,
     ChildThreadKeyMaterial, ChildThreadProvisionInput, EngineSession, EngineShared,
     IncomingTargetTask, ThreadRuntimeState,
@@ -38,7 +39,7 @@ use crate::files::{
 };
 use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_key_id, is_project_id, is_thread_id, DeviceInfo,
-    ListCheckpoint, ThreadDeletionHead,
+    ListCheckpoint,
 };
 use crate::orchestration::{OrchestrationError, PeerDispatch};
 use crate::protocol::{
@@ -56,20 +57,24 @@ use crate::terminal::{
     verify_terminal_cwd, TerminalBinding, TerminalCwdResolution, TerminalCwdResolver,
     TerminalErrorCode, TERMINAL_POLICY_SET,
 };
+use crate::repeats;
+use crate::thread_fork;
+use crate::thread_settings::RunSettings;
 use crate::thread_ops::{
-    self, build_handoff_preview_accepted_reply, build_handoff_preview_rejected_reply,
+    build_handoff_preview_accepted_reply, build_handoff_preview_rejected_reply,
     build_runtime_switch_record, build_task_command_accepted_reply,
     build_task_command_rejected_reply, build_thread_delete_accepted_reply,
     build_thread_delete_rejected_reply, build_thread_genesis_record, is_client_task_cancellation,
     model_effort_wire_str, parse_model_effort, permission_mode_wire_str, profile_for_runtime,
-    ForkedFrom, HandoffBoundary, HandoffEntry, HandoffEntryKind, HandoffPreview,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
-    ParsedTaskRetry, ParsedThreadCreate, ParsedThreadDelete, ParsedThreadFork,
+    ParsedTaskRetry, ParsedThreadCreate, ParsedThreadDelete, ParsedThreadFork, PROJECT_CHAT_ROLE,
     ParsedThreadForkSeedSettle, ParsedThreadRuntimeSwitch, QueueEditAction,
     RuntimeSwitchRecordInput, SendDelivery, ThreadGenesisInput, WorkspaceSelection,
 };
+use crate::secrets::is_secret_op;
+use crate::thread_move;
 use crate::upgrade::DirectRouteTarget;
 use crate::usage_history::{
     parse_machine_usage_source_action, parse_machine_usage_source_add,
@@ -107,11 +112,20 @@ pub(crate) async fn dispatch_command(
             | "task_peer_send"
             | "peer_message"
             | "task_ack"
+            | "read_ref"
+            | "project_threads"
+            | "project_context"
+            | "project_decision"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
-        send_non_client_rejection(session, shared, sender, cmd_id, op);
+        send_op_rejection(session, shared, sender, cmd_id, op, "not_client");
         return;
+    }
+
+    // It has its own answers for a thread that is not here.
+    if op == "pr.checkout" {
+        return crate::pr_checkout::handle_pr_checkout(session, shared, sender, cmd_id, body).await;
     }
 
     // A verified inbox grant lets clients read task cards. Decisions use
@@ -125,9 +139,27 @@ pub(crate) async fn dispatch_command(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
+    if let Some(reason) = crate::native_children::refusal(shared, op, body) {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
+    if let Some((reason, to)) = thread_move::refusal(shared, op, body) {
+        return thread_move::reject(session, shared, sender, cmd_id, reason, to);
+    }
+    if let Some(reason) = crate::native_import::refusal(shared, op, body) {
+        return send_op_rejection(session, shared, sender, cmd_id, op, reason);
+    }
+    if crate::worktree_cleanup::starts_work(op)
+        && body["thread"].as_str().is_some_and(|thread| shared.worktree_is_gone(thread))
+    {
+        shared.settle_missing_worktree(body["thread"].as_str().unwrap_or_default());
+        return session.send_rejected(shared, sender, cmd_id, "closed");
+    }
     match op {
         // --- Thread & Interactive Ops ---
         "thread_create" => handle_thread_create(session, shared, sender, cmd_id, body).await,
+        "thread_move" => {
+            thread_move::handle_thread_move(session, shared, queue_engine, sender, cmd_id, body).await
+        }
         "send" => handle_send(session, shared, queue_engine, sender, cmd_id, body).await,
         "queue_edit" => {
             handle_queue_edit(session, shared, queue_engine, sender, cmd_id, body).await
@@ -135,20 +167,40 @@ pub(crate) async fn dispatch_command(
         "approve" => handle_approve(session, shared, sender, cmd_id, body).await,
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
+        "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
         }
         "thread_fork" => handle_thread_fork(session, shared, sender, cmd_id, body).await,
+        "thread_continue_import" => {
+            crate::native_import::handle_continue(session, shared, sender, cmd_id, body).await
+        }
         "thread_fork_seed_settle" => {
-            handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body)
+            handle_thread_fork_seed_settle(session, shared, sender, cmd_id, body).await
         }
         "thread_delete" => {
             handle_thread_delete(session, shared, queue_engine, sender, cmd_id, body).await
         }
+        op if is_secret_op(op) => match shared.apply_secret_command(body, &sender.device).await {
+            Ok(()) => {
+                let mut extra = Map::new();
+                extra.insert("item".into(), body["item"].clone());
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        },
+        "thread_recall_grant" => match shared.grant_recall(body, &sender.device) {
+            Ok(()) => {
+                let mut extra = Map::new();
+                extra.insert("thread".into(), body["thread"].clone());
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        },
         "session_restart" => handle_session_restart(session, shared, sender, cmd_id, body).await,
         "limit_resume" => {
-            handle_limit_resume(session, shared, queue_engine, sender, cmd_id, body)
+            handle_limit_resume(session, shared, sender, cmd_id, body).await
         }
         "artifact_reply" => {
             handle_artifact_reply(session, shared, queue_engine, sender, cmd_id, body).await
@@ -159,6 +211,9 @@ pub(crate) async fn dispatch_command(
         "project_folders" => handle_project_folders(session, shared, sender, cmd_id, body),
         "project_folder_add" => {
             handle_project_folder_add(session, shared, sender, cmd_id, body).await
+        }
+        "project_clone" => {
+            crate::project_clone::handle_project_clone(session, shared, sender, cmd_id, body)
         }
         "project_add" => handle_project_add(session, shared, sender, cmd_id, body).await,
         "project_remove" => handle_project_remove(session, shared, sender, cmd_id, body).await,
@@ -173,6 +228,12 @@ pub(crate) async fn dispatch_command(
         "scratch_remove" => handle_scratch_remove(session, shared, sender, cmd_id, body),
         op if is_file_op(op) => handle_file_command(session, shared, sender, cmd_id, body),
         "read_ref" => handle_read_ref(session, shared, sender, cmd_id, body),
+        "project_threads" | "project_context" | "project_decision" => {
+            match crate::project_context::answer_machine(shared, sender, body) {
+                Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+                Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+            }
+        }
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -247,11 +308,11 @@ pub(crate) async fn dispatch_command(
         }
         "task_cancel" => handle_task_cancel(session, shared, sender, cmd_id, body).await,
         "task_reopen" => handle_task_reopen(session, shared, sender, cmd_id, body),
-        "task_retry" => handle_task_retry(session, shared, sender, cmd_id, body),
+        "task_retry" => handle_task_retry(session, shared, sender, cmd_id, body).await,
         "task_handoff_preview" => {
-            handle_task_handoff_preview(session, shared, sender, cmd_id, body)
+            handle_task_handoff_preview(session, shared, sender, cmd_id, body).await
         }
-        "task_reassign" => handle_task_reassign(session, shared, sender, cmd_id, body),
+        "task_reassign" => handle_task_reassign(session, shared, sender, cmd_id, body).await,
         "task_abandon" => handle_task_abandon(session, shared, sender, cmd_id, body).await,
         "task_ack" => handle_task_ack(session, shared, sender, cmd_id, body),
 
@@ -266,18 +327,20 @@ pub(crate) async fn dispatch_command(
     }
 }
 
-fn send_non_client_rejection(
+/// Rejects a command before its handler ran, in the reply form of its operation.
+pub(crate) fn send_op_rejection(
     session: &EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
     cmd_id: &str,
     op: &str,
+    reason: &str,
 ) {
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = current_list_ckpt(session);
     match op {
         "thread_delete" => {
-            if let Ok(val) = build_thread_delete_rejected_reply(cmd_id, "not_client", now_ms, ckpt.as_ref()) {
+            if let Ok(val) = build_thread_delete_rejected_reply(cmd_id, reason, now_ms, ckpt.as_ref()) {
                 session.send_command_result_value(shared, sender, cmd_id, &val);
                 return;
             }
@@ -285,7 +348,7 @@ fn send_non_client_rejection(
         "task_cancel" | "task_reopen" | "task_retry" | "task_reassign" | "task_abandon" => {
             if let Ok(val) = build_task_command_rejected_reply(
                 cmd_id,
-                "not_client",
+                reason,
                 op == "task_retry",
                 now_ms,
                 ckpt.as_ref(),
@@ -296,7 +359,7 @@ fn send_non_client_rejection(
         }
         "task_handoff_preview" => {
             if let Ok(val) =
-                build_handoff_preview_rejected_reply(cmd_id, "not_client", now_ms, ckpt.as_ref())
+                build_handoff_preview_rejected_reply(cmd_id, reason, now_ms, ckpt.as_ref())
             {
                 session.send_command_result_value(shared, sender, cmd_id, &val);
                 return;
@@ -304,7 +367,7 @@ fn send_non_client_rejection(
         }
         _ => {}
     }
-    session.send_rejected(shared, sender, cmd_id, "not_client");
+    session.send_rejected(shared, sender, cmd_id, reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -317,12 +380,13 @@ struct EngineTerminalCwdResolver {
 
 impl TerminalCwdResolver for EngineTerminalCwdResolver {
     fn resolve(&self, binding: &TerminalBinding, _verify_header: bool) -> TerminalCwdResolution {
-        if !self.shared.allows_thread_commands(&binding.thread) {
+        let thread = self.shared.original_thread(&binding.thread);
+        if !self.shared.allows_thread_commands(&thread) {
             return TerminalCwdResolution::Error(TerminalErrorCode::UnknownProject);
         }
         let candidate = {
             let threads = self.shared.threads.lock().unwrap();
-            threads.get(&binding.thread).and_then(|st| {
+            threads.get(&thread).and_then(|st| {
                 if st.project_id.as_deref() == Some(binding.project.as_str()) {
                     Some(st.workspace_root.clone().unwrap_or_else(|| st.cwd.clone()))
                 } else {
@@ -371,6 +435,9 @@ pub(crate) async fn handle_device_direct_message(
 
     // Keep TerminalManager's DeviceList view synced with the latest verified list.
     shared.sync_terminal_device_list(&session.list);
+    if crate::ports::receive(shared, msg, source.into()) {
+        return;
+    }
     let resolver = EngineTerminalCwdResolver {
         shared: Arc::clone(shared),
     };
@@ -384,39 +451,66 @@ pub(crate) async fn handle_device_direct_message(
 // ---------------------------------------------------------------------------
 
 async fn handle_thread_create(
-    session: &mut EngineSession,
-    shared: &EngineShared,
+    session: &EngineSession,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedThreadCreate::parse(body) {
+    let mut parsed = match ParsedThreadCreate::parse(body) {
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
+    if !admit_thread_create(session, shared, sender, cmd_id, &parsed) {
+        return;
+    }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
+    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+        Ok(settings) => (parsed.model, parsed.effort) = (settings.model, settings.effort),
+        Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+    }
+    if parsed.continues.as_ref().is_some_and(|c| c.package.is_some()) {
+        thread_move::create_from_package(session, shared, sender, cmd_id, parsed);
+    } else {
+        finish_thread_create(session, shared, sender, cmd_id, parsed, None).await;
+    }
+}
 
+/// Checks a creation before it changes anything. Answers and returns `false` when it can't go on
+/// or when the thread exists already.
+pub(crate) fn admit_thread_create(
+    session: &EngineSession,
+    shared: &EngineShared,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    parsed: &ParsedThreadCreate,
+) -> bool {
+    let reject = |reason: &str| {
+        session.send_rejected(shared, sender, cmd_id, reason);
+        false
+    };
     match thread_id_of(&session.account, &shared.identity.device, &parsed.nonce) {
         Ok(expected) if expected == parsed.thread => {}
-        _ => return session.send_rejected(shared, sender, cmd_id, "bad_thread_id"),
+        _ => return reject("bad_thread_id"),
     }
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
     if disabled {
-        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+        return reject("runtime_unavailable");
     }
 
     // Enforce profile validity when specified.
     if let Some(ref prof) = parsed.profile {
         match profile_for_runtime(parsed.runtime) {
-            None => return session.send_rejected(shared, sender, cmd_id, "invalid"),
-            Some(expected) if prof != expected => {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            }
+            None => return reject("invalid"),
+            Some(expected) if prof != expected => return reject("unsupported_setting"),
             Some(_) => {}
         }
     }
@@ -428,16 +522,76 @@ async fn handle_thread_create(
             if st.runtime == parsed.runtime
                 && st.project_id == parsed.project
                 && st.mode == parsed.mode
+                && st.is_project_chat() == parsed.project_chat
+                && st.last_header.as_ref().and_then(|h| h.data["continues"].as_str())
+                    == parsed.continues.as_ref().map(|c| c.thread.as_str())
+                && crate::project_context::home_of(st) == parsed.home.as_deref()
             {
                 let mut extra = Map::new();
                 extra.insert("item".into(), json!("itm_thread"));
                 extra.insert("thread".into(), json!(parsed.thread));
-                return session.send_accepted(shared, sender, cmd_id, "applied", extra);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+                return false;
             }
-            return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+            return reject("thread_exists");
         }
     }
+    if parsed.continues.is_some() {
+        if !matches!(shared.events.get_thread(&parsed.thread), Ok(None)) {
+            return reject("unavailable");
+        }
+        if parsed.expired() {
+            return reject("expired");
+        }
+    }
+    true
+}
 
+/// Creates an admitted thread and answers. A thread that takes over another one leaves nothing
+/// behind when this fails.
+pub(crate) async fn finish_thread_create(
+    session: &EngineSession,
+    shared: &EngineShared,
+    sender: &DeviceInfo,
+    cmd_id: &str,
+    parsed: ParsedThreadCreate,
+    carried: Option<thread_move::Carried>,
+) {
+    let continues = parsed.continues.is_some();
+    if carried.is_none() {
+        if let Err(reason) = thread_move::note_history(shared, &sender.device, &parsed) {
+            return session.send_rejected(shared, sender, cmd_id, reason);
+        }
+    }
+    let thread = parsed.thread.clone();
+    // Restoring the workspace can take longer than the person's device waits.
+    let created =
+        if parsed.expired() { Err("expired") } else { create_thread(session, shared, parsed, carried) };
+    match created {
+        Ok(()) => {
+            if continues {
+                thread_move::start_queue(shared, &thread).await;
+            }
+            let mut extra = Map::new();
+            extra.insert("item".into(), json!("itm_thread"));
+            extra.insert("thread".into(), json!(thread));
+            session.send_accepted(shared, sender, cmd_id, "applied", extra);
+        }
+        Err(reason) => {
+            if continues {
+                thread_move::undo_arrival(shared, &thread).await;
+            }
+            session.send_rejected(shared, sender, cmd_id, reason);
+        }
+    }
+}
+
+fn create_thread(
+    session: &EngineSession,
+    shared: &EngineShared,
+    parsed: ParsedThreadCreate,
+    carried: Option<thread_move::Carried>,
+) -> Result<(), &'static str> {
     enum CreatedWorkspaceMeta {
         None,
         OwnedWorktree {
@@ -452,12 +606,18 @@ async fn handle_thread_create(
         },
     }
 
+    let restored = carried.and_then(|c| c.snapshot.map(|snapshot| (snapshot, c.dest)));
+    // Until the thread is known, nothing else shows that it needs the worktree.
+    let _attaching = match &parsed.workspace {
+        WorkspaceSelection::Attach { worktree } => Some(shared.attach_worktree(worktree)?),
+        _ => None,
+    };
     let (project_id, project_name, cwd, workspace_root, worktree_id, ws_meta) =
         match &parsed.project {
             None => {
                 let scratch = shared.paths.home.join("scratch").join(&parsed.thread);
                 if service::create_private_dir(&scratch).is_err() {
-                    return session.send_rejected(shared, sender, cmd_id, "unavailable");
+                    return Err("unavailable");
                 }
                 (
                     None,
@@ -470,11 +630,26 @@ async fn handle_thread_create(
             }
             Some(pid) => {
                 let Some(proj) = shared.projects.resolve(pid) else {
-                    return session.send_rejected(shared, sender, cmd_id, "unknown_project");
+                    return Err("unknown_project");
                 };
                 let proj_path = PathBuf::from(&proj.path);
                 let proj_name = Some(proj.name.clone());
                 match &parsed.workspace {
+                    WorkspaceSelection::Worktree { .. } if restored.is_some() => {
+                        let (snapshot, path) = restored.clone().ok_or("invalid")?;
+                        shared.refresh_worktrees_bytes_async();
+                        (
+                            Some(proj.id),
+                            proj_name,
+                            path.clone(),
+                            Some(path),
+                            Some(parsed.thread.clone()),
+                            CreatedWorkspaceMeta::OwnedWorktree {
+                                branch: format!("bosun/{}", parsed.thread),
+                                base_commit: snapshot.head.unwrap_or_default(),
+                            },
+                        )
+                    }
                     WorkspaceSelection::Shared => (
                         Some(proj.id),
                         proj_name,
@@ -527,7 +702,7 @@ async fn handle_thread_create(
                                     },
                                 )
                             }
-                            Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+                            Err(code) => return Err(code),
                         }
                     }
                     WorkspaceSelection::Attach { worktree } => {
@@ -581,7 +756,7 @@ async fn handle_thread_create(
                                     },
                                 )
                             }
-                            Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+                            Err(code) => return Err(code),
                         }
                     }
                 }
@@ -600,17 +775,13 @@ async fn handle_thread_create(
         &shared.identity,
     ) {
         Ok(c) => c,
-        Err(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
+        Err(_) => return Err("invalid"),
     };
     let grants = match build_thread_grant(&committed, &session.list, &shared.identity) {
         Ok(g) => g,
-        Err(e) => return session.send_rejected(shared, sender, cmd_id, e.code()),
+        Err(e) => return Err(e.code()),
     };
-    for grant in &grants {
-        if let Ok(raw) = serde_json::to_string(grant) {
-            session.send_raw_envelope(shared, raw);
-        }
-    }
+    session.send_thread_grants(shared, &grants);
 
     let effective_mode = shared
         .permissions
@@ -647,6 +818,15 @@ async fn handle_thread_create(
     data.insert("mode".into(), json!(permission_mode_wire_str(effective_mode)));
     if let Some(ref t) = parsed.title {
         data.insert("title".into(), json!(t));
+    }
+    if parsed.project_chat {
+        data.insert("role".into(), json!(PROJECT_CHAT_ROLE));
+    }
+    if let Some(ref continues) = parsed.continues {
+        data.insert("continues".into(), json!(continues.thread));
+    }
+    if let Some(ref home) = parsed.home {
+        data.insert("home".into(), json!(home));
     }
     if let Some(ref m) = parsed.model {
         data.insert("model".into(), json!(m));
@@ -715,7 +895,10 @@ async fn handle_thread_create(
     if let Err(err) = shared.emit_thread_record(&parsed.thread, &genesis) {
         warn!(thread = %parsed.thread, error = %err, "failed to emit genesis record");
         shared.threads.lock().unwrap().remove(&parsed.thread);
-        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+        return Err("unavailable");
+    }
+    if let Some(ref context) = parsed.context {
+        crate::project_context::save_snapshot(shared, &parsed.thread, context);
     }
 
     match ws_meta {
@@ -723,7 +906,8 @@ async fn handle_thread_create(
             branch,
             base_commit,
         } if !base_commit.is_empty() => {
-            let ws_rec = RecordBody {
+            let work = thread_move::workspace_work(&cwd, &parsed.thread);
+            let mut ws_rec = RecordBody {
                 item: "itm_workspace".to_owned(),
                 kind: "workspace".to_owned(),
                 run: None,
@@ -740,6 +924,10 @@ async fn handle_thread_create(
                 }),
                 native: None,
             };
+            if let Some((dirty, unpushed)) = work {
+                ws_rec.data["dirty"] = json!(dirty);
+                ws_rec.data["unpushed"] = json!(unpushed);
+            }
             if let Err(err) = shared.emit_thread_record(&parsed.thread, &ws_rec) {
                 warn!(thread = %parsed.thread, error = %err, "failed to emit workspace record");
             }
@@ -777,10 +965,7 @@ async fn handle_thread_create(
         _ => {}
     }
 
-    let mut extra = Map::new();
-    extra.insert("item".into(), json!("itm_thread"));
-    extra.insert("thread".into(), json!(parsed.thread));
-    session.send_accepted(shared, sender, cmd_id, "applied", extra);
+    Ok(())
 }
 
 async fn handle_send(
@@ -827,7 +1012,7 @@ async fn handle_send(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == runtime.as_str())
     };
@@ -844,9 +1029,15 @@ async fn handle_send(
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
     }
-    let queued = parsed.delivery == SendDelivery::Queue
+    let limited = shared.limits.is_waiting(thread);
+    if limited && parsed.delivery == SendDelivery::Steer {
+        return session.send_rejected(shared, sender, cmd_id, "limited");
+    }
+    let queued = limited
+        || shared.fork_seed_unsettled(thread)
+        || parsed.delivery == SendDelivery::Queue
         || queue_engine.depth(thread).unwrap_or(0) > 0;
-    let payload = json!({
+    let mut payload = json!({
         "text": parsed.text, "item": item_id, "from": sender.device,
         "delivery": parsed.delivery.as_str(), "runtime": runtime.as_str(),
         "model": body.get("model").and_then(Value::as_str),
@@ -867,13 +1058,21 @@ async fn handle_send(
         }
     }
 
+    if !queued {
+        let run = gen_id("run");
+        extra.insert("run".into(), json!(run));
+        payload["run"] = json!(run);
+    }
     // Do not wake the FIFO until the signed record and durable item agree. A pump
     // already running on this thread waits for the same lock before its next claim.
-    let Ok(ack) = queue_engine.store().enqueue(thread, &payload.to_string(), QueueVia::User) else {
+    let stored = queue_engine
+        .store()
+        .enqueue_idempotent(thread, &payload.to_string(), QueueVia::User, &item_id, None);
+    let Ok((ack, true)) = stored else {
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     };
-    let status = if queued { "pending" } else { "completed" };
-    if publish_message(shared, thread, &payload, ack.queue_seq, status, None).is_err() {
+    let (status, run) = if queued { ("pending", None) } else { ("completed", payload["run"].as_str()) };
+    if publish_message(shared, thread, &payload, ack.queue_seq, status, run).is_err() {
         let _ = queue_engine.remove(thread, &ack.id);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
@@ -894,17 +1093,78 @@ fn reject_queue(
     }
 }
 
+/// The title a client gives a thread it creates: the start of the first message.
+fn title_of(text: &str) -> Option<String> {
+    let mut units = 0;
+    let title: String = text
+        .trim()
+        .chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= 48
+        })
+        .collect();
+    (!title.is_empty()).then_some(title)
+}
+
+/// Puts a title in the header of a thread that has none. Only the client that created the thread knows
+/// one otherwise; the others would show its id.
+pub(crate) fn name_thread(shared: &EngineShared, thread: &str, title: String) {
+    {
+        let mut threads = shared.threads.lock().unwrap();
+        let Some(header) = threads.get_mut(thread).and_then(|state| state.last_header.as_mut()) else {
+            return;
+        };
+        let named = header.data["title"].as_str().is_some_and(|title| !title.trim().is_empty());
+        if named || header.data["purpose"] == "incoming_tasks" || !header.data.is_object() {
+            return;
+        }
+        header.data["title"] = json!(title);
+    }
+    emit_thread_header_update(shared, thread);
+}
+
+/// Names a thread from before titles were part of the header.
+pub(crate) fn name_from_history(shared: &EngineShared, thread: &str) {
+    let untitled = shared.threads.lock().unwrap().get(thread).is_some_and(|state| {
+        state.last_header.as_ref().is_some_and(|header| header.data["title"].as_str().is_none())
+    });
+    if !untitled {
+        return;
+    }
+    let records = shared.events.read_records(thread, 0, 0, 64).unwrap_or_default();
+    let first = records.iter().find_map(|record| {
+        let body: RecordBody = serde_json::from_str(&record.payload_json).ok()?;
+        (body.kind == "user_message").then(|| title_of(body.data["text"].as_str()?)).flatten()
+    });
+    if let Some(title) = first {
+        name_thread(shared, thread, title);
+    }
+}
+
 /// Queue row IDs are private to SQLite. All revisions on the wire share the
 /// deterministic message item ID, including after cold replay on another client.
 pub(crate) fn publish_message(
     shared: &EngineShared, thread: &str, payload: &Value, position: u64,
-    status: &str, steer_run: Option<&str>,
+    status: &str, run: Option<&str>,
 ) -> Result<(), &'static str> {
     let Some(item) = payload["item"].as_str() else { return Ok(()) };
+    if let Some(title) = title_of(payload["text"].as_str().unwrap_or_default()) {
+        name_thread(shared, thread, title);
+    }
     let mut data = json!({
-        "text": payload["text"], "from": payload["from"], "origin": "user",
-        "delivery": if steer_run.is_some() { "steer" } else { payload["delivery"].as_str().unwrap_or("queue") },
+        "text": payload["text"], "from": payload["from"],
+        "origin": payload["origin"].as_str().unwrap_or("user"),
+        "delivery": payload["delivery"].as_str().unwrap_or("queue"),
     });
+    // A message of the agent's own that came with a moved thread (protocol §5.17).
+    if payload["origin"] == "agent" {
+        data["origin"] = json!("agent");
+        // Another thread wrote it, or nobody: never the device that moved the queue.
+        if !payload["from"].as_str().is_some_and(|from| from.starts_with("thr_")) {
+            data.as_object_mut().map(|data| data.remove("from"));
+        }
+    }
     for field in ["attachments", "refs"] {
         if payload[field].as_array().is_some_and(|a| !a.is_empty()) {
             data[field] = payload[field].clone();
@@ -918,15 +1178,15 @@ pub(crate) fn publish_message(
         data["queue"] = json!({ "position": position });
     }
     if status == "waiting" {
-        data["dispatch"] = json!({ "state": "unknown", "run": steer_run, "at": ts });
+        data["dispatch"] = json!({ "state": "unknown", "run": run, "at": ts });
     }
     shared.emit_thread_record(thread, &RecordBody {
         item: item.to_owned(), kind: "user_message".to_owned(), status: status.to_owned(),
-        run: steer_run.map(str::to_owned), data, ts, native: None,
+        run: run.map(str::to_owned), data, ts, native: None,
     }).map(|_| ()).map_err(|_| "unavailable")
 }
 
-async fn steer_message(
+pub(crate) async fn steer_message(
     shared: &EngineShared, queue: &Arc<QueueEngine>, thread: &str, payload: &Value,
     expected: &str, promote: Option<&crate::protocol::QueueItem>,
 ) -> Result<(), &'static str> {
@@ -938,38 +1198,71 @@ async fn steer_message(
     }
     let item = payload["item"].as_str().ok_or("unknown_item")?;
     let text = payload["text"].as_str().ok_or("invalid")?;
-    let Some(steer) = adapter.steer_text(item, text) else {
+    let header = {
+        let threads = shared.threads.lock().unwrap();
+        threads.get(thread).filter(|t| t.parent_thread.is_some())
+            .and_then(|t| crate::runtime_handoff::provenance_header(
+                payload["from"].as_str(), t.parent_thread.as_deref(), payload["origin"] == "agent",
+            ))
+    };
+    let hint = crate::task_refs::hint(payload);
+    let told = [header.as_deref(), Some(text), hint.as_deref()].into_iter().flatten().collect::<Vec<_>>().join("\n");
+    if !adapter.can_steer() {
         // Preserve interrupted-turn delivery for runtimes without native steering.
         let (row, _) = queue.steer(thread, promote.map(|r| r.id.as_str()), Some(payload), QueueVia::User)
             .await.map_err(|_| "unavailable")?;
         return publish_message(shared, thread, payload, row.queue_seq, "pending", None);
-    };
-    // Never strip an attachment/reference to force a text-only native steer.
-    if ["attachments", "refs"].iter().any(|k| payload[*k].as_array().is_some_and(|v| !v.is_empty())) {
-        return Err("unsupported_content");
     }
+    let attachments: Vec<crate::thread_ops::BlobReference> = match &payload["attachments"] {
+        Value::Null => Vec::new(),
+        list => serde_json::from_value(list.clone()).map_err(|_| "attachment_unavailable")?,
+    };
+    let mut paths = Vec::new();
+    if !attachments.is_empty() {
+        let files = crate::turn_attachments::read(shared, thread, &attachments).await
+            .map_err(|_| "attachment_unavailable")?;
+        paths = files.entries.iter().map(|file| file.path.clone()).collect();
+        crate::turn_attachments::keep(shared, thread, expected, files);
+        // Reading them can outlast the turn or the message.
+        let current = shared.threads.lock().unwrap().get(thread).and_then(|s| s.active_run.clone());
+        if current.as_deref() != Some(expected) {
+            return Err("stale_run");
+        }
+        if payload["notAfter"].as_i64().is_some_and(|at| at <= Utc::now().timestamp_millis()) {
+            return Err("expired");
+        }
+    }
+    let mut payload = payload.clone();
+    payload["delivery"] = json!("steer");
+    let payload = &payload;
     // A native injection must never be automatically replayed as a fresh prompt,
     // even if the process exits between persisting the intent and calling Codex.
     let (id, seq) = if let Some(row) = promote {
         queue.store().set_held(thread, &row.id, true).map_err(|_| "unavailable")?;
         (row.id.clone(), row.queue_seq)
     } else {
-        let ack = queue.store().enqueue_with_hold(thread, &payload.to_string(), QueueVia::User, true)
+        let ack = queue.store().enqueue_with_hold(thread, &payload.to_string(), QueueVia::User, true, Some(item))
             .map_err(|_| "unavailable")?;
         (ack.id, ack.queue_seq)
     };
-    match steer.await {
+    match adapter.steer(item, told, paths).await {
         Ok(()) => {
             queue.store().mark_delivered(thread, &id).map_err(|_| "delivery_unknown")?;
             publish_message(shared, thread, payload, seq, "completed", Some(expected)).map_err(|_| "delivery_unknown")
         }
-        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..))) => {
+        Err(e @ (AdapterError::Unavailable(..) | AdapterError::Rejected(..)
+            | AdapterError::Rpc { .. } | AdapterError::Failed(..) | AdapterError::SessionLost(..))) => {
             if promote.is_some() {
                 queue.store().set_held(thread, &id, false).map_err(|_| "unavailable")?;
             } else {
                 queue.remove(thread, &id).map_err(|_| "unavailable")?;
             }
-            Err(if matches!(e, AdapterError::Unavailable(..)) { "stale_run" } else { "runtime_error" })
+            Err(match e {
+                AdapterError::Unavailable(..) => "stale_run",
+                // The account that would pay changed since the turn began.
+                AdapterError::Failed(..) | AdapterError::SessionLost(..) => "runtime_unavailable",
+                _ => "runtime_error",
+            })
         }
         Err(_) => {
             let _ = publish_message(shared, thread, payload, seq, "waiting", Some(expected));
@@ -1056,6 +1349,8 @@ async fn handle_queue_edit(
         }
         if all { Ok(()) } else { Err("unknown_item") }
     }.await;
+    // A subtask may have waited for a message that is gone now.
+    crate::task_outcome::settle_deferred(shared, thread, "");
     match result {
         Ok(()) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
         Err(reason) => reject_queue(session, shared, sender, cmd_id, reason, extra),
@@ -1155,8 +1450,8 @@ async fn handle_interrupt(
     cmd_id: &str,
     body: &Value,
 ) {
-    let (thread, force) = match ParsedInterrupt::parse(body) {
-        Ok(p) => (p.thread, p.force),
+    let (thread, named, force) = match ParsedInterrupt::parse(body) {
+        Ok(p) => (p.thread, Some(p.run), p.force),
         Err(_) => {
             let Some(tid) = body
                 .get("thread")
@@ -1166,13 +1461,28 @@ async fn handle_interrupt(
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
             let f = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-            (tid.to_owned(), f)
+            (tid.to_owned(), None, f)
         }
     };
     if !is_thread_id(&thread) {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
 
+    let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    if let Some(run) = active {
+        // A stop meant for a run that has ended must not stop the next one.
+        if named.is_some_and(|named| named != run) {
+            return session.send_rejected(shared, sender, cmd_id, "stale_run");
+        }
+        if shared.stopped_runs.lock().unwrap().insert(run.clone()) {
+            let _ = shared.emit_thread_record(&thread, &RecordBody {
+                item: gen_id("ntc"), kind: "notice".to_owned(), run: Some(run),
+                ts: Utc::now().timestamp_millis(), status: "completed".to_owned(),
+                data: json!({ "level": "info", "code": "interrupt_requested", "text": "Interrupt requested" }),
+                native: None,
+            });
+        }
+    }
     let _ = shared.interactions.cancel_thread(&thread, "interrupted");
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {
@@ -1297,20 +1607,7 @@ async fn handle_thread_settings(
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
 
-    // Pre-validate effort and mode before mutating thread state.
-    let parsed_effort: Option<Option<String>> = match body.get("effort") {
-        None => None,
-        Some(e) if e.is_null() => Some(None),
-        Some(e) => {
-            let Some(es) = e.as_str() else {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            };
-            if parse_model_effort(es).is_err() {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            }
-            Some(Some(es.to_owned()))
-        }
-    };
+    // Pre-validate the mode before mutating thread state.
     let parsed_mode: Option<PermissionMode> = match body.get("mode").and_then(Value::as_str) {
         None => None,
         Some(m_str) => match parse_permission_mode_strict(m_str) {
@@ -1320,29 +1617,31 @@ async fn handle_thread_settings(
     };
 
     let mut updated_mode: Option<PermissionMode> = None;
-    let (model_snap, effort_snap, fast_snap, active_run_snap) = {
+    let (settings, changed, active_run) = {
         let mut threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get_mut(thread) else {
             return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
         };
         if let Some(exp_rt) = body.get("expectedRuntime").and_then(Value::as_str) {
             if exp_rt != st.runtime.as_str() {
-                return session.send_rejected(shared, sender, cmd_id, "stale");
+                return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
         if let Some(exp_epoch) = body.get("expectedRuntimeEpoch").and_then(Value::as_u64) {
             if exp_epoch != st.runtime_epoch {
-                return session.send_rejected(shared, sender, cmd_id, "stale");
+                return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
-        if let Some(m) = body.get("model") {
-            st.model = m.as_str().map(str::to_owned);
-        }
-        if let Some(eff) = parsed_effort {
-            st.effort = eff;
-        }
-        if let Some(f) = body.get("fast") {
-            st.fast = f.as_bool();
+        let before = RunSettings::of(st);
+        let settings = match before.patched(body, &shared.models_of(st.runtime)) {
+            Ok(settings) => settings,
+            Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+        };
+        let changed = settings != before;
+        if changed {
+            st.model = settings.model.clone();
+            st.effort = settings.effort_str();
+            st.fast = Some(settings.fast);
         }
         if let Some(p) = body.get("profile") {
             st.profile = p.as_str().map(str::to_owned);
@@ -1352,12 +1651,7 @@ async fn handle_thread_settings(
             st.mode = effective;
             updated_mode = Some(effective);
         }
-        (
-            st.model.clone(),
-            st.effort.clone(),
-            st.fast,
-            st.active_run.clone(),
-        )
+        (settings, changed, st.active_run.clone())
     };
 
     if let Some(mode) = updated_mode {
@@ -1371,34 +1665,28 @@ async fn handle_thread_settings(
         }
     }
 
-    emit_thread_header_update(shared, thread);
-
-    let mut notice_data = Map::new();
-    notice_data.insert("code".into(), json!("settings_changed"));
-    notice_data.insert(
-        "model".into(),
-        model_snap.map_or(Value::Null, Value::String),
-    );
-    notice_data.insert(
-        "effort".into(),
-        effort_snap.map_or(Value::Null, Value::String),
-    );
-    notice_data.insert("fast".into(), json!(fast_snap.unwrap_or(false)));
-    if let Some(ref run_id) = active_run_snap {
-        notice_data.insert("after".into(), json!(run_id));
+    if changed || parsed_mode.is_some() || body.get("profile").is_some() {
+        emit_thread_header_update(shared, thread);
     }
-    let _ = shared.emit_thread_record(
-        thread,
-        &RecordBody {
-            item: gen_id("ntc"),
-            kind: "notice".to_owned(),
-            run: None,
-            ts: Utc::now().timestamp_millis(),
-            status: "completed".to_owned(),
-            data: Value::Object(notice_data),
-            native: None,
-        },
-    );
+
+    if changed {
+        let after = active_run.or_else(|| shared.events.latest_run(thread).ok().flatten());
+        let _ = shared.emit_thread_record(
+            thread,
+            &RecordBody {
+                item: gen_id("ntc"),
+                kind: "notice".to_owned(),
+                run: None,
+                ts: Utc::now().timestamp_millis(),
+                status: "completed".to_owned(),
+                data: json!({
+                    "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(),
+                    "fast": settings.fast, "after": after,
+                }),
+                native: None,
+            },
+        );
+    }
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(thread));
@@ -1412,14 +1700,14 @@ async fn handle_thread_runtime_switch(
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedThreadRuntimeSwitch::parse(body) {
+    let mut parsed = match ParsedThreadRuntimeSwitch::parse(body) {
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
@@ -1451,13 +1739,33 @@ async fn handle_thread_runtime_switch(
     };
 
     if parsed.expected_runtime_epoch != current_epoch {
-        return session.send_rejected(shared, sender, cmd_id, "stale");
+        return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
     }
     if parsed.runtime == current_runtime {
         return session.send_rejected(shared, sender, cmd_id, "same_runtime");
     }
+    if shared.fork_seed_unsettled(&parsed.thread) {
+        return session.send_rejected(shared, sender, cmd_id, "busy");
+    }
+    // Only a switch that names the pause gives up the paused run.
+    let paused = match &parsed.pause_id {
+        Some(pause) => shared.waits_at(&parsed.thread, pause),
+        None if shared.limits.is_waiting(&parsed.thread) => Err("busy"),
+        None => Ok(()),
+    };
+    if let Err(reason) = paused {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
     if let Err(err) = parsed.validate_profile_and_effort(current_mode) {
         return session.send_rejected(shared, sender, cmd_id, err.code());
+    }
+    if shared.cannot_run(parsed.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
+
+    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+        Ok(settings) => (parsed.effort, parsed.model) = (settings.effort_str(), settings.model),
+        Err(_) => return session.send_rejected(shared, sender, cmd_id, "unsupported_target"),
     }
 
     let new_epoch = current_epoch + 1;
@@ -1496,9 +1804,10 @@ async fn handle_thread_runtime_switch(
             return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
         };
         if st.runtime_epoch != current_epoch || st.mode != current_mode {
-            return session.send_rejected(shared, sender, cmd_id, "stale");
+            return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
         }
-        if st.active_run.is_some() || shared.current_queue_engine()
+        // Messages that waited for the limit go to the new runtime.
+        if st.active_run.is_some() || parsed.pause_id.is_none() && shared.current_queue_engine()
             .is_some_and(|queue| !matches!(queue.depth(&parsed.thread), Ok(0)))
         {
             return session.send_rejected(shared, sender, cmd_id, "busy");
@@ -1520,9 +1829,16 @@ async fn handle_thread_runtime_switch(
         *st = next;
     }
 
+    if parsed.pause_id.is_some() {
+        let runtime = parsed.runtime.as_str();
+        let text = format!("Switched to {runtime}. This run will not be continued.");
+        shared.end_pause(&parsed.thread, "runtime_switched", &text, Some(runtime));
+    }
+
     // A selection is not delivery. The first successful turn records its own
     // runtime_handoff receipt only after the adapter has consumed the prefix.
     let _ = shared.interactions.cancel_thread(&parsed.thread, "runtime_switch");
+    shared.end_secret_session(&parsed.thread, "runtime_switched");
     shared.permissions.expire_session(&parsed.thread);
     shared.mcp.expire_session(&parsed.thread, None);
     if let Some((adapter, _)) = previous_adapter {
@@ -1553,27 +1869,57 @@ async fn handle_thread_fork(
         _ => return session.send_rejected(shared, sender, cmd_id, "bad_thread_id"),
     }
 
-    let source = {
-        let threads = shared.threads.lock().unwrap();
-        if threads.contains_key(&parsed.thread) {
-            return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+    let intent = thread_fork::intent(body);
+    let mut extra = Map::new();
+    extra.insert("item".into(), json!("itm_thread"));
+    extra.insert("thread".into(), json!(parsed.thread));
+    if thread_exists(shared, &parsed.thread) {
+        if shared.events.fork_intent(&parsed.thread).ok().flatten() == Some(intent) {
+            return session.send_accepted(shared, sender, cmd_id, "applied", extra);
         }
-        match threads.get(&parsed.source_thread).cloned() {
-            Some(st) => st,
-            None => return session.send_rejected(shared, sender, cmd_id, "unknown_thread"),
-        }
-    };
-    if source.runtime_epoch != parsed.expected_runtime_epoch {
-        return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
+    }
+    if shared.events.is_retired(&parsed.thread).unwrap_or(true) {
+        return session.send_rejected(shared, sender, cmd_id, "thread_exists");
     }
 
+    let Some(source) = shared.threads.lock().unwrap().get(&parsed.source_thread).cloned() else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    };
+    if let Err(reason) = thread_fork::admit(shared, &parsed, &source) {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
+    if shared.cannot_run(source.runtime).await {
+        return session.send_rejected(shared, sender, cmd_id, "runtime_unavailable");
+    }
+    let Some(project) = source.project_id.as_deref().and_then(|id| shared.projects.resolve(id)) else {
+        return session.send_rejected(shared, sender, cmd_id, "unknown_project");
+    };
+    let checkout = PathBuf::from(&project.path);
+    let source_directory = source.workspace_root.clone().unwrap_or_else(|| source.cwd.clone());
+    let workspace = match &parsed.workspace {
+        WorkspaceSelection::Worktree { .. } => thread_fork::ForkWorkspace::Worktree,
+        _ if checkout == source_directory => thread_fork::ForkWorkspace::Same,
+        _ => thread_fork::ForkWorkspace::Checkout,
+    };
+    // Its clients know a local thread by the id of its copy in the account.
+    let source_id = match session.route {
+        DirectRouteTarget::Remote => shared.account_copy_of(&parsed.source_thread),
+        DirectRouteTarget::Local => None,
+    };
+    let source_id = source_id.unwrap_or_else(|| parsed.source_thread.clone());
+    let fork = match thread_fork::prepare(&shared.events, &parsed, source_id, workspace, &source_directory) {
+        Ok(fork) => fork,
+        Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+    };
+
     let (cwd, workspace_root, worktree_id, fork_ws_meta) =
-        match (&source.project_id, &parsed.workspace) {
-            (Some(pid), WorkspaceSelection::Worktree { base }) => {
+        match &parsed.workspace {
+            WorkspaceSelection::Worktree { base } => {
                 let mut req = json!({
                     "op": "workspace_action",
                     "action": "create",
-                    "project": pid,
+                    "project": project.id,
                     "thread": parsed.thread,
                 });
                 if let Some(b) = base {
@@ -1611,12 +1957,7 @@ async fn handle_thread_fork(
                     Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
                 }
             }
-            _ => (
-                source.cwd.clone(),
-                source.workspace_root.clone(),
-                source.worktree_id.clone(),
-                None,
-            ),
+            _ => (checkout, None, None, None),
         };
 
     let k1 = random_bytes::<32>();
@@ -1636,22 +1977,19 @@ async fn handle_thread_fork(
         Ok(g) => g,
         Err(e) => return session.send_rejected(shared, sender, cmd_id, e.code()),
     };
-    for grant in &grants {
-        if let Ok(raw) = serde_json::to_string(grant) {
-            session.send_raw_envelope(shared, raw);
-        }
-    }
+    session.send_thread_grants(shared, &grants);
 
     let now_ms = Utc::now().timestamp_millis();
-    let method_str = match parsed.method {
-        thread_ops::ForkMethod::Context => "context",
-        thread_ops::ForkMethod::Native => "native",
+    let mode = shared.permissions.set_thread_mode(&parsed.thread, parsed.mode);
+    let branch = match &fork_ws_meta {
+        Some((branch, _)) => Some(branch.clone()),
+        None => files::probe_git_branch_and_head(&cwd).0,
     };
-    let genesis = build_thread_genesis_record(&ThreadGenesisInput {
+    let mut genesis = build_thread_genesis_record(&ThreadGenesisInput {
         writer: shared.identity.device.clone(),
         machine: shared.identity.device.clone(),
         runtime: source.runtime,
-        mode: parsed.mode,
+        mode,
         project: source
             .project_id
             .clone()
@@ -1665,16 +2003,22 @@ async fn handle_thread_fork(
         fast: source.fast,
         workspace: Some(parsed.workspace.clone()),
         title: None,
-        forked_from: Some(ForkedFrom {
-            source_thread: parsed.source_thread.clone(),
-            anchor: parsed.item.clone(),
-            through: None,
-            method: method_str.to_owned(),
-            seed: "pending".to_owned(),
-        }),
+        forked_from: Some(fork.lineage.clone()),
         parent: None,
         created_at: now_ms,
     });
+    if let Some(home) = crate::project_context::fork_home(shared, &parsed.source_thread) {
+        genesis.data["home"] = json!(home);
+    }
+    if let Some(branch) = branch {
+        genesis.data["branch"] = json!(branch);
+    }
+
+    let seed = ForkSeed { text: fork.seed.clone(), attempt: None };
+    if let Err(err) = shared.events.put_fork(&parsed.thread, &intent, &seed) {
+        warn!(thread = %parsed.thread, error = %err, "failed to save the excerpt of a fork");
+        return session.send_rejected(shared, sender, cmd_id, "unavailable");
+    }
 
     {
         let mut threads = shared.threads.lock().unwrap();
@@ -1686,7 +2030,7 @@ async fn handle_thread_fork(
                 workspace_root,
                 worktree_id,
                 runtime: source.runtime,
-                mode: parsed.mode,
+                mode,
                 model: source.model.clone(),
                 effort: source.effort.clone(),
                 fast: source.fast,
@@ -1715,6 +2059,9 @@ async fn handle_thread_fork(
         shared.threads.lock().unwrap().remove(&parsed.thread);
         return session.send_rejected(shared, sender, cmd_id, "unavailable");
     }
+    shared.announce_fork(&parsed.thread, &fork);
+
+    crate::project_context::copy_snapshot(shared, &parsed.source_thread, &parsed.thread);
 
     if let Some((branch, base_commit)) = fork_ws_meta {
         if !base_commit.is_empty() {
@@ -1741,13 +2088,10 @@ async fn handle_thread_fork(
         }
     }
 
-    let mut extra = Map::new();
-    extra.insert("item".into(), json!("itm_thread"));
-    extra.insert("thread".into(), json!(parsed.thread));
     session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
-fn handle_thread_fork_seed_settle(
+async fn handle_thread_fork_seed_settle(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -1760,6 +2104,9 @@ fn handle_thread_fork_seed_settle(
     };
     if !thread_exists(shared, &parsed.thread) {
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    }
+    if let Err(reason) = shared.choose_seed(&parsed).await {
+        return session.send_rejected(shared, sender, cmd_id, reason);
     }
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(parsed.thread));
@@ -1792,62 +2139,62 @@ async fn handle_thread_delete(
     if let Err(err) = parsed.check_deadline(now_ms) {
         return send_del_rejected(session, err.code());
     }
-    if shared.terminals.has_thread(&parsed.thread) {
+    let mut reply = build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref());
+    if !shared.threads.lock().unwrap().contains_key(&parsed.thread) {
+        // A repeat joins the deletion that is under way or done.
+        return match reply {
+            Ok(reply) if shared.events.was_deleted(&parsed.thread).unwrap_or(false) => {
+                session.send_command_result_value(shared, sender, cmd_id, &reply)
+            }
+            _ => send_del_rejected(session, "unknown_thread"),
+        };
+    }
+    if session.route == DirectRouteTarget::Remote && !shared.account_deletes_threads() {
+        return send_del_rejected(session, "unavailable");
+    }
+    let orch = shared.current_orchestrator();
+    let family = match orch {
+        Some(ref orch) => crate::thread_removal::family(shared, orch, &parsed.thread),
+        None => shared.threads_to_delete(&parsed.thread),
+    };
+    let threads = match family {
+        Ok(threads) => threads,
+        Err(reason) => return send_del_rejected(session, reason),
+    };
+    let has_terminal = |thread: &String| {
+        shared.terminals.has_thread(thread)
+            || shared.account_copy_of(thread).is_some_and(|copy| shared.terminals.has_thread(&copy))
+    };
+    if threads.iter().any(|thread| has_terminal(thread) || shared.has_port(thread)) {
         return send_del_rejected(session, "busy");
     }
-
-    let state_opt = shared.threads.lock().unwrap().get(&parsed.thread).cloned();
-    let head_opt = shared.events.head(&parsed.thread).ok().flatten();
-    if state_opt.is_none() && head_opt.is_none() {
-        return send_del_rejected(session, "unknown_thread");
+    if let Err(reason) = crate::thread_removal::check_children_elsewhere(shared, &threads).await {
+        return send_del_rejected(session, reason);
     }
 
-    // Stop runtime adapter, cancel interactions, clear pending queue, cancel active wakes, expire session rules.
-    let _ = shared
-        .interactions
-        .cancel_thread(&parsed.thread, "thread_deleted");
-    let _ = shared
-        .wake_store
-        .cancel_jobs_for_thread(&parsed.thread, now_ms);
-    if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
-        let _ = adapter.shutdown().await;
+    if let Ok(reply) = &mut reply {
+        // Afterwards the thread has no copy to name.
+        shared.use_account_ids(session.route, reply);
     }
-    let _ = queue_engine.clear(&parsed.thread);
-    shared.permissions.expire_session(&parsed.thread);
-    shared.mcp.expire_session(&parsed.thread, None);
-    shared.context_usages.lock().unwrap().remove(&parsed.thread);
-    let removed_state = shared.threads.lock().unwrap().remove(&parsed.thread);
-
-    // Emit signed `thread_deleted` relay marker whenever we have tnonce + head.
-    let tnonce = removed_state.as_ref().and_then(|s| s.nonce.clone());
-    let head = removed_state
-        .as_ref()
-        .filter(|s| s.seq >= 1)
-        .map(|s| ThreadDeletionHead {
-            epoch: s.epoch,
-            seq: s.seq,
-            hash: b64u(&s.last_hash),
-        })
-        .or_else(|| {
-            head_opt.filter(|h| h.seq >= 1).map(|h| ThreadDeletionHead {
-                epoch: h.epoch,
-                seq: h.seq,
-                hash: h.record_hash,
-            })
-        });
-    if let (Some(tnonce), Some(head)) = (tnonce, head) {
-        if let Ok(marker) =
-            parsed.build_signed_marker(&session.list, &shared.identity, &tnonce, head)
-        {
-            if let Ok(raw) = serde_json::to_string(&marker) {
-                session.send_raw_envelope(shared, raw);
-            }
+    for thread in &threads {
+        let _ = shared.interactions.cancel_thread(thread, "thread_deleted");
+        shared.end_secret_session(thread, "thread_deleted");
+        if let Some((adapter, _)) = shared.supervisor.get_adapter(thread).await {
+            let _ = adapter.shutdown().await;
         }
     }
+    let retired = match shared.retire_threads(&threads) {
+        Ok(retired) => retired,
+        Err(reason) => return send_del_rejected(session, reason),
+    };
+    for thread in &threads {
+        crate::thread_removal::clean(shared, orch.as_deref(), queue_engine, thread);
+    }
+    for thread in &retired {
+        shared.continue_deletion(thread);
+    }
 
-    if let Ok(reply) =
-        build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
-    {
+    if let Ok(reply) = reply {
         session.send_command_result_value(shared, sender, cmd_id, &reply);
     }
 }
@@ -1867,9 +2214,15 @@ async fn handle_session_restart(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
+    let running = shared.threads.lock().unwrap().get(&parsed.thread).is_some_and(|state| state.active_run.is_some());
+    if running || shared.limits.is_waiting(&parsed.thread) || shared.fork_seed_unsettled(&parsed.thread) {
+        return session.send_rejected(shared, sender, cmd_id, "busy");
+    }
+
     let _ = shared
         .interactions
         .cancel_thread(&parsed.thread, "session_restart");
+    shared.end_secret_session(&parsed.thread, "runtime_restarted");
     shared.permissions.expire_session(&parsed.thread);
     shared.mcp.expire_session(&parsed.thread, None);
 
@@ -1884,39 +2237,47 @@ async fn handle_session_restart(
         .map(|s| s.runtime)
         .unwrap_or(RuntimeId::Claude);
     // Replace supervisor slot with a fresh clean adapter and cleared native_session_id.
-    let fresh = crate::runtimes::RuntimeRegistry::create_adapter(runtime);
+    let fresh = shared.create_runtime_adapter(&parsed.thread, runtime);
     shared
         .supervisor
         .register(&parsed.thread, fresh, None)
         .await;
-    let _ = shared.events.ensure_thread(&parsed.thread, runtime, None);
+    let _ = shared.events.clear_native_session(&parsed.thread);
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(parsed.thread));
     session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
-fn handle_limit_resume(
+async fn handle_limit_resume(
     session: &mut EngineSession,
-    shared: &EngineShared,
-    queue_engine: &Arc<QueueEngine>,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedLimitResume::parse(body) {
-        Ok(p) => p,
-        Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    let parsed = ParsedLimitResume::parse(body).map_err(|err| err.code()).and_then(|parsed| {
+        if thread_exists(shared, &parsed.thread) { Ok(parsed) } else { Err("unknown_thread") }
+    });
+    let result = match parsed {
+        Ok(parsed) => {
+            let mut result = shared.resume_limited(&parsed);
+            // The queue may be looking at the paused thread right now, which takes a moment.
+            for _ in 0..10 {
+                if result.as_ref().err() != Some(&"busy") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                result = shared.resume_limited(&parsed);
+            }
+            result
+        }
+        Err(reason) => Err(reason),
     };
-    if !thread_exists(shared, &parsed.thread) {
-        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    match result {
+        Ok((disposition, extra)) => session.send_accepted(shared, sender, cmd_id, disposition, extra),
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
     }
-    if parsed.enabled || parsed.end {
-        queue_engine.wake_pump(&parsed.thread);
-    }
-    let mut extra = Map::new();
-    extra.insert("thread".into(), json!(parsed.thread));
-    session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
 async fn handle_artifact_reply(
@@ -2143,7 +2504,7 @@ async fn handle_project_remove(
     else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    if shared.terminals.project_busy(project) {
+    if shared.project_busy(project) {
         return session.send_rejected(shared, sender, cmd_id, "busy");
     }
 
@@ -2196,88 +2557,13 @@ fn handle_project_workspaces(
 
 async fn handle_workspace_action(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    match files::apply_workspace_action(body, &shared.projects) {
-        Ok(_) => {
-            let cfg = files::WorkspaceCleanupConfig::load(&shared.paths.home);
-            let action = body.get("action").and_then(Value::as_str).unwrap_or("");
-            if let Some(ws_id) = body
-                .get("workspace")
-                .and_then(Value::as_str)
-                .filter(|id| is_thread_id(id))
-            {
-                let tracked_cwd = {
-                    let threads = shared.threads.lock().unwrap();
-                    threads.get(ws_id).map(|st| st.cwd.clone())
-                };
-                if let Some(wt_cwd) = tracked_cwd {
-                    let pinned = cfg.pinned.contains(ws_id);
-                    let cleaned = matches!(action, "clean_now" | "discard") && !wt_cwd.exists();
-                    let base_commit = if wt_cwd.exists() {
-                        files::probe_git_branch_and_head(&wt_cwd).1
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        let epoch = shared
-                            .threads
-                            .lock()
-                            .unwrap()
-                            .get(ws_id)
-                            .map(|st| st.epoch)
-                            .unwrap_or(0);
-                        shared
-                            .events
-                            .read_records(ws_id, epoch, 0, 2048)
-                            .ok()
-                            .and_then(|rows| {
-                                rows.into_iter().rev().find_map(|r| {
-                                    serde_json::from_str::<RecordBody>(&r.payload_json)
-                                        .ok()
-                                        .filter(|b| b.kind == "workspace")
-                                        .and_then(|b| {
-                                            b.data
-                                                .get("baseCommit")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned)
-                                        })
-                                })
-                            })
-                    });
-                    if let Some(base_commit) = base_commit {
-                        let mut data = json!({
-                            "id": ws_id,
-                            "owner": shared.identity.device,
-                            "branch": format!("bosun/{ws_id}"),
-                            "baseCommit": base_commit,
-                            "pinned": if cleaned { false } else { pinned },
-                            "state": if cleaned { "cleaned" } else { "active" },
-                            "cleanAt": Value::Null,
-                        });
-                        if cleaned {
-                            data["bytes"] = json!(0u64);
-                        }
-                        let _ = shared.emit_thread_record(
-                            ws_id,
-                            &RecordBody {
-                                item: "itm_workspace".to_owned(),
-                                kind: "workspace".to_owned(),
-                                run: None,
-                                ts: Utc::now().timestamp_millis(),
-                                status: "completed".to_owned(),
-                                data,
-                                native: None,
-                            },
-                        );
-                    }
-                }
-            }
-            *shared.workspace_cleanup.lock().unwrap() = cfg;
-            shared.refresh_worktrees_bytes_async();
+    match shared.apply_worktree_command(body).await {
+        Ok(()) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }
@@ -2287,7 +2573,7 @@ async fn handle_workspace_action(
 
 async fn handle_workspace_cleanup_settings(
     session: &mut EngineSession,
-    shared: &EngineShared,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
@@ -2298,6 +2584,7 @@ async fn handle_workspace_cleanup_settings(
     };
     match res {
         Ok(_) => {
+            crate::worktree_cleanup::settings_changed(shared);
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
         }
@@ -2312,7 +2599,7 @@ fn handle_scratch_list(
     cmd_id: &str,
 ) {
     let dirs = files::list_scratch_directories_with_state(&shared.paths.home, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid)
     });
     let mut extra = Map::new();
     extra.insert("scratchDirectories".into(), dirs);
@@ -2328,7 +2615,7 @@ fn handle_scratch_remove(
 ) {
     let now_ms = Utc::now().timestamp_millis();
     match files::handle_scratch_remove(body, &shared.paths.home, now_ms, |tid| {
-        shared.interactions.has_pending(tid) || shared.terminals.has_thread(tid)
+        shared.scratch_busy(tid) || thread_move::keeps_worktree(shared, tid, true).is_some()
     }) {
         Ok(val) => {
             let mut extra = Map::new();
@@ -2407,6 +2694,7 @@ fn handle_file_command(
         }
         for mut frame in prepared.frames {
             frame.body["ckpt"] = json!(ckpt);
+            shared.use_account_ids(session.route, &mut frame.body);
             let Ok(env) = build_command(
                 &shared.identity,
                 &sender.device,
@@ -2464,9 +2752,7 @@ fn handle_read_ref(
     cmd_id: &str,
     body: &Value,
 ) {
-    let res = files::handle_read_ref(body, &shared.identity.device, |ref_id| {
-        shared.stored_refs.lock().unwrap().get(ref_id).cloned()
-    });
+    let res = crate::task_refs::answer(shared, sender, body);
     match res {
         Ok(reference) => {
             let mut extra = Map::new();
@@ -2506,14 +2792,15 @@ fn handle_capture_ref(
                 .unwrap()
                 .get(&captured.thread)
                 .map(|s| s.workspace_root.clone().unwrap_or_else(|| s.cwd.clone()));
-            shared.stored_refs.lock().unwrap().insert(
-                captured.ref_id.clone(),
-                StoredRefEntry {
-                    thread: captured.thread.clone(),
-                    record: captured.record.clone(),
-                    root,
-                },
-            );
+            let entry = StoredRefEntry {
+                thread: captured.thread.clone(),
+                record: captured.record.clone(),
+                root,
+            };
+            if let Err(err) = shared.events.put_reference(&captured.ref_id, &entry) {
+                tracing::error!(error = %err, "failed to store a reference");
+                return session.send_rejected(shared, sender, cmd_id, "internal");
+            }
             if let Ok(rec_body) = serde_json::from_value::<RecordBody>(captured.record.clone()) {
                 let _ = shared.emit_thread_record(&captured.thread, &rec_body);
             }
@@ -2549,6 +2836,15 @@ async fn handle_permission_command(
         |tid| thread_exists(shared, tid),
         |_tid| false,
     );
+
+    // The list also shows the rules of MCP servers, which are kept apart.
+    let res = match (res, body["rule"].as_str()) {
+        (Err("unknown_rule"), Some(rule)) if body["op"] == "permission_rule_revoke" => shared
+            .mcp
+            .revoke_rule(rule, body["ifRevision"].as_u64())
+            .map(|revoked| PermissionCommandResponse::Permission(PermissionResult::Revoked { revoked })),
+        (res, _) => res,
+    };
 
     let mut changed_discovery = false;
     if let Ok(ref resp) = res {
@@ -2641,13 +2937,36 @@ async fn handle_pr_or_github_command(
         Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
     };
 
+    if prs::is_github_preview_op(op) {
+        let thread = thread_opt.unwrap_or_default();
+        let read = shared.github_previews.read(&sender.device, &thread, &cwd, body).await;
+        // The thread may have gone elsewhere meanwhile.
+        let read = read.and_then(|preview| match resolve_target_root(shared, body) {
+            Ok((root, _)) if root == cwd => Ok(preview),
+            _ => Err("not_found".into()),
+        });
+        return match read {
+            Ok(preview) => {
+                let extra = Map::from_iter([("thread".into(), json!(thread)), ("githubPreview".into(), preview)]);
+                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+            }
+            Err(failure) => {
+                let mut map = Map::from_iter([("outcome".into(), json!("rejected")), ("reason".into(), json!(failure.code))]);
+                map.extend(failure.retry_at.map(|at| ("retryAt".to_owned(), json!(at))));
+                session.send_command_result(shared, sender, cmd_id, map);
+            }
+        };
+    }
+
     let res = match op {
         "pr.read" | "pr.detail" => prs::handle_pr_read(body, &cwd).await,
         "pr.checks" => prs::handle_pr_checks(body, &cwd).await,
         "pr.diff" => prs::handle_pr_diff(body, &cwd).await,
-        "pr.merge" => prs::handle_pr_merge(body, &cwd).await,
-        "pr.checkout" => prs::handle_pr_checkout(body, &cwd).await,
-        "github.preview" | "github.previewPage" => prs::handle_github_preview(body, &cwd).await,
+        "pr.mergeTarget" | "pr.merge" => match thread_opt.as_deref() {
+            None => Err("invalid"),
+            Some(thread) if op == "pr.merge" => shared.merge_pr(thread, body).await,
+            Some(thread) => shared.pr_merge_target(thread).await.map(|target| json!({ "pr": target })),
+        },
         _ => Err("unsupported_op"),
     };
 
@@ -2664,17 +2983,13 @@ async fn handle_pr_or_github_command(
             }
             session.send_accepted(shared, sender, cmd_id, "applied", extra);
         }
-        Err(reason) => {
-            if prs::is_github_preview_op(op) && reason == "rate_limited" {
-                let mut map = Map::new();
-                map.insert("outcome".into(), json!("rejected"));
-                map.insert("reason".into(), json!(reason));
-                map.insert("retryAt".into(), json!(Utc::now().timestamp_millis() + 60_000));
-                session.send_command_result(shared, sender, cmd_id, map);
-            } else {
-                session.send_rejected(shared, sender, cmd_id, reason);
-            }
+        Err("indeterminate") => {
+            let mut map = Map::new();
+            map.insert("outcome".into(), json!("indeterminate"));
+            map.insert("reason".into(), json!("delivery_unknown"));
+            session.send_command_result(shared, sender, cmd_id, map);
         }
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
     }
 }
 
@@ -2686,7 +3001,11 @@ async fn handle_runtime_billing_set(
     body: &Value,
 ) {
     let now_ms = Utc::now().timestamp_millis();
-    match shared.machine_prefs.handle_runtime_billing_set(body, now_ms) {
+    let busy = |runtime: &str| {
+        let threads = shared.threads.lock().unwrap();
+        threads.values().any(|thread| thread.active_run.is_some() && thread.runtime.as_str() == runtime)
+    };
+    match shared.machine_prefs.set_runtime_billing(body, now_ms, busy) {
         Ok(_) => {
             let _ = session.publish_discovery(shared, false).await;
             session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
@@ -3212,7 +3531,7 @@ async fn handle_machine_task_policy_set(
 // Subtask Orchestration Client & Peer Ops
 // ---------------------------------------------------------------------------
 
-const TASK_SPAWN_MAX_TEXT_BYTES: usize = 64 * 1024;
+const TASK_SPAWN_MAX_TEXT_BYTES: usize = 256 * 1024;
 const TASK_REQUEST_PREVIEW_MAX_BYTES: usize = 1024;
 const TASK_REQUEST_MAX_TTL_MS: i64 = 24 * 60 * 60 * 1000;
 
@@ -3336,6 +3655,16 @@ fn launch_admitted_incoming_task(
     orch: &crate::orchestration::Orchestrator,
     entry: &mut IncomingTargetTask,
 ) -> Result<(), &'static str> {
+    let worktree = match entry.workspace.as_deref() {
+        Some("worktree") => Some(
+            crate::task_queue::create_worktree(shared, &entry.project, &entry.child_key.thread, entry.base.as_deref())
+                .map_err(|(code, message)| {
+                    warn!(task = %entry.task, %message, "incoming task has no worktree");
+                    code
+                })?,
+        ),
+        _ => None,
+    };
     provision_child_thread_for_subtask(
         shared,
         &ChildThreadProvisionInput {
@@ -3357,37 +3686,23 @@ fn launch_admitted_incoming_task(
             route_override: Some(entry.route),
         },
     )?;
+    if let Some(ref context) = entry.context {
+        crate::project_context::save_snapshot(shared, &entry.child_key.thread, context);
+    }
+    if let Some(handoff) = entry.handoff.take() {
+        crate::task_carry::put(shared, &entry.attempt, &handoff);
+    }
 
-    if entry.workspace.as_deref() == Some("worktree") {
-        let mut ws_req = json!({
-            "op": "workspace_action",
-            "action": "create",
-            "project": entry.project,
-            "thread": entry.child_key.thread,
-        });
-        if let Some(ref base) = entry.base {
-            ws_req["base"] = json!(base);
-        }
-        if let Ok(ws_res) = crate::files::apply_workspace_action(&ws_req, &shared.projects) {
-            if let Some(path_str) = ws_res.get("path").and_then(Value::as_str) {
-                let wt_path = PathBuf::from(path_str);
-                if wt_path.is_dir() {
-                    let mut threads = shared.threads.lock().unwrap();
-                    if let Some(st) = threads.get_mut(&entry.child_key.thread) {
-                        st.cwd = wt_path.clone();
-                        st.workspace_root = Some(wt_path);
-                        st.worktree_id = Some(entry.child_key.thread.clone());
-                    }
-                }
-            }
-        }
+    if let Some(path) = worktree {
+        crate::task_queue::use_worktree(shared, &entry.child_key.thread, path);
     }
 
     let now_ms = Utc::now().timestamp_millis();
+    let item = format!("itm_first_{}", entry.attempt);
     let _ = shared.emit_thread_record(
         &entry.child_key.thread,
         &RecordBody {
-            item: gen_id("itm"),
+            item: item.clone(),
             kind: "user_message".to_owned(),
             run: None,
             ts: now_ms,
@@ -3396,6 +3711,8 @@ fn launch_admitted_incoming_task(
                 "text": entry.text,
                 "origin": "agent",
                 "from": entry.parent_thread,
+                "refs": crate::task_refs::to_json(&entry.refs),
+                "attachments": entry.attachments,
             }),
             native: None,
         },
@@ -3423,6 +3740,10 @@ fn launch_admitted_incoming_task(
     let record = orch
         .register_authorized_spawn(spawn_req)
         .map_err(|_| "unavailable")?;
+    // An earlier process stopped between accepting the task and queueing it.
+    if record.state.is_ended() {
+        return Err("daemon_restarted");
+    }
     emit_task_card_if_tracked(shared, orch, &record);
 
     let ack = json!({
@@ -3433,6 +3754,8 @@ fn launch_admitted_incoming_task(
     });
     entry.state = TaskState::Accepted;
     entry.outcome_ack = Some(ack.clone());
+    // Before the child can start, so a repeated spawn finds it.
+    shared.put_incoming_task(entry.clone());
     shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
 
     let mut payload = json!({
@@ -3440,7 +3763,9 @@ fn launch_admitted_incoming_task(
         "taskId": entry.task,
         "attemptId": entry.attempt,
         "runtime": entry.runtime.as_str(),
+        "refs": crate::task_refs::to_json(&entry.refs),
     });
+    crate::task_attachments::attach(&mut payload, &item, &entry.attachments, None);
     if let Some(ref m) = entry.model {
         payload["model"] = json!(m);
     }
@@ -3542,21 +3867,17 @@ fn handle_canonical_task_spawn(
             return session.send_rejected(shared, sender, cmd_id, "invalid");
         }
     }
+    let refs = match crate::task_refs::from_wire(&obj["refs"], parent_thread, &sender.device) {
+        Ok(refs) => refs,
+        Err(code) => return session.send_rejected(shared, sender, cmd_id, code),
+    };
     let Some(atts_val) = obj.get("attachments").and_then(Value::as_array) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    for a in atts_val {
-        let Some(ao) = a.as_object() else {
-            return session.send_rejected(shared, sender, cmd_id, "invalid");
-        };
-        if ao.get("id").and_then(Value::as_str).is_none_or(|s| !is_wire_task_id(s))
-            || !ao.get("name").is_some_and(Value::is_string)
-            || !ao.get("mime").is_some_and(Value::is_string)
-            || !ao.get("size").and_then(Value::as_i64).is_some_and(|n| n >= 0)
-        {
-            return session.send_rejected(shared, sender, cmd_id, "invalid");
-        }
-    }
+    let attachments = match crate::thread_ops::parse_attachment_metas(atts_val) {
+        Ok(attachments) => attachments,
+        Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    };
 
     let workspace = match obj.get("workspace") {
         None => None,
@@ -3641,6 +3962,12 @@ fn handle_canonical_task_spawn(
         Some(_) => return session.send_rejected(shared, sender, cmd_id, "invalid"),
     };
 
+    let context = match obj.get("context").map(crate::project_context::ProjectContext::parse_snapshot) {
+        None => None,
+        Some(Ok(context)) => Some(context),
+        Some(Err(err)) => return session.send_rejected(shared, sender, cmd_id, err.code()),
+    };
+
     let wire_without_ckpt = strip_ckpt_from_body(body);
     let Ok(spawn_digest) = command_digest(&wire_without_ckpt) else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
@@ -3693,34 +4020,35 @@ fn handle_canonical_task_spawn(
             "state": "not_started",
             "reason": reason,
         });
-        shared.incoming_target_tasks.lock().unwrap().insert(
-            attempt.to_owned(),
-            IncomingTargetTask {
-                task: task.to_owned(),
-                attempt: attempt.to_owned(),
-                source: sender.device.clone(),
-                parent_thread: parent_thread.to_owned(),
-                project: project.to_owned(),
-                runtime: runtime_fallback,
-                effective_mode: requested_mode,
-                model: model.clone(),
-                effort: effort.clone(),
-                workspace: workspace.clone(),
-                base: base.clone(),
-                profile: profile.clone(),
-                text: text.to_owned(),
-                child_key: child_key.clone(),
-                spawn_digest: spawn_digest.clone(),
-                state: TaskState::NotStarted,
-                outcome_ack: Some(ack.clone()),
-                request_id: None,
-                inbox_thread: None,
-                request_card_data: None,
-                expires_at: not_after,
-                policy_revision: 0,
-                route: session.route,
-            },
-        );
+        shared.put_incoming_task(IncomingTargetTask {
+            task: task.to_owned(),
+            attempt: attempt.to_owned(),
+            source: sender.device.clone(),
+            parent_thread: parent_thread.to_owned(),
+            project: project.to_owned(),
+            runtime: runtime_fallback,
+            effective_mode: requested_mode,
+            model: model.clone(),
+            effort: effort.clone(),
+            workspace: workspace.clone(),
+            base: base.clone(),
+            profile: profile.clone(),
+            context: context.clone(),
+            attachments: Vec::new(),
+            handoff: None,
+            text: text.to_owned(),
+            child_key: child_key.clone(),
+            spawn_digest: spawn_digest.clone(),
+            state: TaskState::NotStarted,
+            outcome_ack: Some(ack.clone()),
+            request_id: None,
+            inbox_thread: None,
+            refs: Vec::new(),
+            request_card_data: None,
+            expires_at: not_after,
+            policy_revision: 0,
+            route: session.route,
+        });
         shared.send_task_ack_to_source(session.route, &sender.device, &ack);
         session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     };
@@ -3734,6 +4062,18 @@ fn handle_canonical_task_spawn(
             return record_refusal_and_ack("invalid_schema", RuntimeId::Codex);
         }
     }
+
+    if let Some(schema) = obj.get("returns") {
+        if profile.is_some() || crate::task_schema::ResultSchema::new(schema).is_err() {
+            return record_refusal_and_ack("invalid_schema", RuntimeId::Codex);
+        }
+    }
+
+    let handoff = match obj.get("handoff").map(|value| crate::task_carry::from_wire(value, task, attempt)) {
+        None => None,
+        Some(Ok(handoff)) => Some(handoff),
+        Some(Err(reason)) => return record_refusal_and_ack(reason, RuntimeId::Codex),
+    };
 
     if not_after <= now_ms {
         return record_refusal_and_ack("expired", RuntimeId::Codex);
@@ -3757,7 +4097,7 @@ fn handle_canonical_task_spawn(
             return record_refusal_and_ack("project_not_allowed", runtime);
         }
     }
-    if cfg.disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+    if cfg.runtimes_off().iter().any(|d| d == runtime.as_str()) {
         return record_refusal_and_ack("runtime_not_allowed", runtime);
     }
     let cached_runtimes = shared.cached_runtimes.lock().unwrap().clone();
@@ -3792,6 +4132,11 @@ fn handle_canonical_task_spawn(
     // Profile spawns always ask unless explicitly consented; non-profile spawns follow policy.
     let must_ask = policy_decision == "ask" || profile.is_some();
 
+    crate::task_refs::share(shared, &child_key.thread, refs.iter().cloned());
+    if let Some(schema) = obj.get("returns") {
+        let contract = crate::task_outcome::Contract::new(schema.clone());
+        crate::task_outcome::put_contract(shared, attempt, &contract);
+    }
     let mut entry = IncomingTargetTask {
         task: task.to_owned(),
         attempt: attempt.to_owned(),
@@ -3805,6 +4150,9 @@ fn handle_canonical_task_spawn(
         workspace: workspace.clone(),
         base: base.clone(),
         profile: profile.clone(),
+        context: context.clone(),
+        attachments,
+        handoff,
         text: text.to_owned(),
         child_key: child_key.clone(),
         spawn_digest: spawn_digest.clone(),
@@ -3812,6 +4160,7 @@ fn handle_canonical_task_spawn(
         outcome_ack: None,
         request_id: None,
         inbox_thread: None,
+        refs: refs.iter().map(|(id, _)| id.clone()).collect(),
         request_card_data: None,
         expires_at: not_after.min(now_ms + TASK_REQUEST_MAX_TTL_MS),
         policy_revision: cfg.task_policy_revision,
@@ -3836,6 +4185,11 @@ fn handle_canonical_task_spawn(
             "textPreview".into(),
             json!(cut_utf8_bytes(text, TASK_REQUEST_PREVIEW_MAX_BYTES)),
         );
+        // The person decides on the task as this machine received it, so a preview that may be cut comes
+        // with all of it. A cut inside a character leaves up to three bytes unused.
+        if text.len() + 3 >= TASK_REQUEST_PREVIEW_MAX_BYTES {
+            card_data.insert("text".into(), json!(text));
+        }
         card_data.insert("expiresAt".into(), json!(entry.expires_at));
         card_data.insert("policyRevision".into(), json!(cfg.task_policy_revision));
         if let Some(ref prof) = profile {
@@ -3861,22 +4215,13 @@ fn handle_canonical_task_spawn(
         entry.inbox_thread = Some(inbox_thread);
         entry.request_card_data = Some(card_data_val);
         entry.outcome_ack = Some(ack.clone());
-        shared
-            .incoming_target_tasks
-            .lock()
-            .unwrap()
-            .insert(attempt.to_owned(), entry);
+        shared.put_incoming_task(entry);
         shared.send_task_ack_to_source(session.route, &sender.device, &ack);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
 
     match launch_admitted_incoming_task(session, shared, queue_engine, orch, &mut entry) {
         Ok(()) => {
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
             session.send_accepted(shared, sender, cmd_id, "queued", Map::new());
         }
         Err(reason) => {
@@ -3950,7 +4295,7 @@ fn handle_task_spawn(
         .get("taskId")
         .and_then(Value::as_str)
         .map(str::to_owned)
-        .unwrap_or_else(|| gen_id("tsk"));
+        .unwrap_or_else(|| repeats::task_id(&sender.device, cmd_id));
     let attempt_id = body
         .get("attemptId")
         .and_then(Value::as_str)
@@ -4065,7 +4410,7 @@ fn handle_task_spawn(
         return session.send_rejected(shared, sender, cmd_id, &reason);
     }
 
-    let disabled = shared.config.lock().unwrap().disabled_runtimes.clone();
+    let disabled = shared.config.lock().unwrap().runtimes_off();
     let current = orch.get_task(&task_id);
     let already_exists = current.is_some();
     let admission = {
@@ -4237,11 +4582,7 @@ async fn handle_task_decide(
             entry.state = TaskState::NotStarted;
             entry.outcome_ack = Some(ack.clone());
             shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
+            shared.put_incoming_task(entry);
         }
         return session.send_rejected(shared, sender, cmd_id, "expired");
     }
@@ -4323,11 +4664,7 @@ async fn handle_task_decide(
             entry.state = TaskState::NotStarted;
             entry.outcome_ack = Some(ack.clone());
             shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
+            shared.put_incoming_task(entry);
             return session.send_rejected(shared, sender, cmd_id, reason);
         }
         "accepted"
@@ -4342,14 +4679,9 @@ async fn handle_task_decide(
         entry.state = TaskState::Declined;
         entry.outcome_ack = Some(ack.clone());
         shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
+        shared.put_incoming_task(entry);
         "declined"
     };
-
-    shared
-        .incoming_target_tasks
-        .lock()
-        .unwrap()
-        .insert(attempt.to_owned(), entry);
 
     let mut extra = Map::new();
     extra.insert("revision".into(), json!(revision));
@@ -4508,7 +4840,7 @@ async fn handle_policy_set(
     session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
-/// Processes a peer machine's `command_result` reply for an outbound remote `task_spawn`.
+/// Processes a peer machine's `command_result` reply to one of this machine's commands.
 /// Never emits a `command_result` reply back (prevents reply loops).
 fn handle_inbound_command_result(
     session: &EngineSession,
@@ -4523,10 +4855,6 @@ fn handle_inbound_command_result(
     let Some(reply_to) = body.get("replyTo").and_then(Value::as_str) else {
         return;
     };
-    let outcome = body.get("outcome").and_then(Value::as_str).unwrap_or("");
-    if outcome != "rejected" {
-        return;
-    }
     // Verify derived §5.5 result command ID matches `(self -> target, replyTo)`.
     if result_command_id(&shared.identity.device, &sender.device, reply_to)
         .ok()
@@ -4535,19 +4863,16 @@ fn handle_inbound_command_result(
     {
         return;
     }
+    crate::peer_commands::settle(shared, &sender.device, reply_to, body);
+    if body.get("outcome").and_then(Value::as_str) != Some("rejected") {
+        return;
+    }
 
-    let pending = {
-        let mut map = shared.remote_spawn_commands.lock().unwrap();
-        let key = (sender.device.clone(), reply_to.to_owned());
-        if map
-            .get(&key)
-            .is_some_and(|p| p.target == sender.device && p.route == session.route)
-        {
-            map.remove(&key)
-        } else {
-            None
-        }
-    };
+    let pending = shared
+        .take_remote_spawns(|id, p| {
+            id == reply_to && p.target == sender.device && p.route == session.route
+        })
+        .pop();
     let Some(pending) = pending else {
         return;
     };
@@ -4560,17 +4885,25 @@ fn handle_inbound_command_result(
     let summary = format!("Target machine {} rejected task spawn ({reason}).", sender.device);
 
     if let Some(orch) = shared.current_orchestrator() {
-        if let Ok((updated, changed)) = orch.apply_remote_ack(
-            &pending.task,
-            &pending.attempt,
-            &sender.device,
-            TaskState::NotStarted,
-            Some(reason),
-            Some(&summary),
-        ) {
+        let refuse = || {
+            let (updated, changed) = orch
+                .apply_remote_ack(
+                    &pending.task,
+                    &pending.attempt,
+                    &sender.device,
+                    TaskState::NotStarted,
+                    Some(reason),
+                    Some(&summary),
+                )
+                .ok()?;
             if changed {
                 emit_task_card_if_tracked(shared, &orch, &updated);
             }
+            Some(updated)
+        };
+        let task = orch.get_task(&pending.task).filter(|task| task.attempt_id == pending.attempt);
+        let refused = task.and_then(|task| end_with_result(shared, &task, &summary, true, refuse));
+        if let Some(updated) = refused {
             deliver_task_result_to_parent(shared, &updated, &summary, true);
         }
     }
@@ -4585,61 +4918,17 @@ async fn handle_task_send(
     cmd_id: &str,
     body: &Value,
 ) {
-    let Some(text) = body
-        .get("text")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-    else {
-        return session.send_rejected(shared, sender, cmd_id, "invalid");
-    };
-    let thread_id = if let Some(tid) = body.get("thread").and_then(Value::as_str) {
-        if sender.role != DeviceRole::Client {
-            return session.send_rejected(shared, sender, cmd_id, "not_client");
-        }
-        tid.to_owned()
-    } else if let Some(task_id) = body
-        .get("taskId")
-        .or_else(|| body.get("task"))
-        .and_then(Value::as_str)
-    {
-        match shared.current_orchestrator().and_then(|o| o.get_task(task_id)) {
-            Some(task) => {
-                if sender.role == DeviceRole::Machine && task.source_machine != sender.device {
-                    return session.send_rejected(shared, sender, cmd_id, "denied");
-                }
-                if let Some(att) = body.get("attempt").and_then(Value::as_str) {
-                    if task.attempt_id != att {
-                        return session.send_rejected(shared, sender, cmd_id, "stale_attempt");
-                    }
-                }
-                task.child_thread
-            }
-            None => return session.send_rejected(shared, sender, cmd_id, "unknown_task"),
-        }
-    } else {
-        return session.send_rejected(shared, sender, cmd_id, "invalid");
-    };
-
-    let steer = body.get("steer").and_then(Value::as_bool).unwrap_or(false);
-    let payload = json!({ "text": text, "from": sender.device });
-    let res = if steer {
-        queue_engine
-            .steer(&thread_id, None, Some(&payload), QueueVia::User)
-            .await
-            .map(|_| ())
-    } else {
-        queue_engine
-            .enqueue(&thread_id, &payload, QueueVia::User)
-            .map(|_| ())
-    };
-    match res {
-        Ok(()) => {
+    match crate::task_followup::receive(shared, queue_engine, &sender.device, sender.role, cmd_id, body).await {
+        Ok((thread, disposition, run)) => {
             shared.task_wait_notify.notify_waiters();
             let mut extra = Map::new();
-            extra.insert("thread".into(), json!(thread_id));
-            session.send_accepted(shared, sender, cmd_id, "dispatched", extra);
+            extra.insert("thread".into(), json!(thread));
+            if let Some(run) = run {
+                extra.insert("run".into(), json!(run));
+            }
+            session.send_accepted(shared, sender, cmd_id, disposition, extra);
         }
-        Err(_) => session.send_rejected(shared, sender, cmd_id, "unavailable"),
+        Err(reason) => reject_queue(session, shared, sender, cmd_id, reason, Map::new()),
     }
 }
 
@@ -4658,14 +4947,20 @@ fn handle_task_peer_send(
         ) else {
             return session.send_rejected(shared, sender, cmd_id, "invalid");
         };
-        if queue_engine
-            .enqueue(
-                &peer_msg.to_thread,
-                &json!({ "type": "peer_message", "message": peer_msg }),
-                QueueVia::Agent,
-            )
-            .is_err()
-        {
+        let is_child_thread = shared
+            .current_orchestrator()
+            .and_then(|orch| orch.get_task(&peer_msg.to_task))
+            .is_some_and(|task| task.child_thread == peer_msg.to_thread);
+        if sender.role != DeviceRole::Machine || !is_child_thread {
+            return session.send_rejected(shared, sender, cmd_id, "denied");
+        }
+        let queued = repeats::message_item(shared, &sender.device, cmd_id).and_then(|key| {
+            let payload = json!({ "type": "peer_message", "message": peer_msg });
+            queue_engine
+                .enqueue_idempotent(&peer_msg.to_thread, &payload, QueueVia::Agent, &key, None)
+                .map_err(|_| "unavailable")
+        });
+        if queued.is_err() {
             return session.send_rejected(shared, sender, cmd_id, "unavailable");
         }
         if let Some(orch) = shared.current_orchestrator() {
@@ -4677,6 +4972,25 @@ fn handle_task_peer_send(
         }
         shared.task_wait_notify.notify_waiters();
         return session.send_accepted(shared, sender, cmd_id, "dispatched", Map::new());
+    }
+
+    if sender.role == DeviceRole::Machine {
+        return match crate::task_peers::receive(shared, &sender.device, cmd_id, body) {
+            Ok(message) => {
+                let mut extra = Map::new();
+                extra.insert("item".into(), json!(message.message_id));
+                extra.insert("run".into(), json!(message.to_attempt));
+                session.send_accepted(shared, sender, cmd_id, "queued", extra);
+            }
+            Err("peer_denied") => {
+                let mut extra = Map::new();
+                extra.insert("outcome".into(), json!("rejected"));
+                extra.insert("reason".into(), json!("denied"));
+                extra.insert("item".into(), json!("peer_denied"));
+                session.send_command_result(shared, sender, cmd_id, extra);
+            }
+            Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
+        };
     }
 
     // Orchestrated sibling dispatch (`task_peer_send`).
@@ -4814,11 +5128,7 @@ async fn handle_task_cancel(
                 entry.state = TaskState::Cancelled;
                 entry.outcome_ack = Some(ack.clone());
                 shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-                shared
-                    .incoming_target_tasks
-                    .lock()
-                    .unwrap()
-                    .insert(parsed.attempt.clone(), entry);
+                shared.put_incoming_task(entry);
                 shared.task_wait_notify.notify_waiters();
                 return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
             }
@@ -4840,66 +5150,33 @@ async fn handle_task_cancel(
         return send_cancel_rejected(session, "closed");
     }
 
-    match orch.cancel_task(&parsed.task, parsed.reason.as_deref()) {
-        Ok(record) => {
-            if record.target_machine == shared.identity.device {
-                if let Some((adapter, _)) = shared.supervisor.get_adapter(&record.child_thread).await
-                {
-                    if adapter.is_alive().await {
-                        let _ = adapter.interrupt().await;
-                    }
-                }
-                if record.source_machine != shared.identity.device {
-                    let child_route = shared.thread_route(&record.child_thread);
-                    let ack = json!({
-                        "op": "task_ack",
-                        "task": record.task_id,
-                        "attempt": record.attempt_id,
-                        "state": "cancelled",
-                    });
-                    if let Ok(mut guard) = shared.incoming_target_tasks.lock() {
-                        if let Some(entry) = guard.get_mut(&record.attempt_id) {
-                            entry.state = TaskState::Cancelled;
-                            entry.outcome_ack = Some(ack.clone());
-                        }
-                    }
-                    shared.send_task_ack_to_source(child_route, &record.source_machine, &ack);
-                }
-            } else {
-                // Parent cancelling a remote task: forward canonical `task_cancel` to target.
-                let route = shared.thread_route(&record.root_thread);
-                let cancel_body = json!({
-                    "op": "task_cancel",
-                    "task": record.task_id,
-                    "attempt": record.attempt_id,
-                    "reason": parsed.reason.as_deref().unwrap_or("cancelled"),
-                });
-                let cancel_cmd_id = format!("cmd_task_cancel_{}", gen_id("cnl"));
-                let _ = shared.send_peer_command_on(
-                    route,
-                    &record.target_machine,
-                    &cancel_cmd_id,
-                    &cancel_body,
-                    current_proto_ckpt(session),
-                );
-            }
-            emit_task_card_if_tracked(shared, &orch, &record);
-            shared.task_wait_notify.notify_waiters();
-            if client_form {
-                let parent = parsed
-                    .thread
-                    .as_deref()
-                    .unwrap_or(&record.root_thread);
-                if let Ok(reply) =
-                    build_task_command_accepted_reply(cmd_id, parent, now_ms, ckpt.as_ref())
-                {
-                    session.send_command_result_value(shared, sender, cmd_id, &reply);
-                }
-            } else {
-                session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
-            }
+    let reason = parsed.reason.as_deref().unwrap_or("cancelled");
+    let stopped = if existing.source_machine == shared.identity.device {
+        crate::task_actions::cancel(shared, &orch, &parsed.task, reason).await
+    } else {
+        crate::task_mcp::stop_attempt(shared, &orch, &parsed.task, reason).await.map_err(|(code, _)| code)
+    };
+    let record = match stopped {
+        Ok(record) => record,
+        Err(code) => return send_cancel_rejected(session, code),
+    };
+    if record.source_machine != shared.identity.device {
+        let ack = json!({
+            "op": "task_ack",
+            "task": record.task_id,
+            "attempt": record.attempt_id,
+            "state": "cancelled",
+        });
+        shared.settle_incoming_task(&record.attempt_id, TaskState::Cancelled, &ack);
+        shared.send_task_ack_to_source(shared.thread_route(&record.child_thread), &record.source_machine, &ack);
+    }
+    if client_form {
+        let parent = parsed.thread.as_deref().unwrap_or(&record.root_thread);
+        if let Ok(reply) = build_task_command_accepted_reply(cmd_id, parent, now_ms, ckpt.as_ref()) {
+            session.send_command_result_value(shared, sender, cmd_id, &reply);
         }
-        Err(err) => send_cancel_rejected(session, map_orch_error_to_task_reason(&err, false)),
+    } else {
+        session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
 }
 
@@ -4935,7 +5212,12 @@ fn handle_task_reopen(
         return send_reopen_rejected(session, "stale_attempt");
     }
 
-    match orch.reopen_task(&parsed.task, None) {
+    let reopened = match crate::task_queue::delegation(shared, &parsed.task) {
+        Some(delegation) => crate::task_watch::reopen(shared, &orch, &existing, delegation, &parsed.chain)
+            .map(|()| orch.get_task(&parsed.task).unwrap_or(existing)),
+        None => orch.reopen_task(&parsed.task, None).map_err(|err| map_orch_error_to_task_reason(&err, false)),
+    };
+    match reopened {
         Ok(record) => {
             emit_task_card_if_tracked(shared, &orch, &record);
             shared.task_wait_notify.notify_waiters();
@@ -4945,15 +5227,11 @@ fn handle_task_reopen(
                 session.send_command_result_value(shared, sender, cmd_id, &reply);
             }
         }
-        Err(err) => send_reopen_rejected(session, map_orch_error_to_task_reason(&err, false)),
+        Err(reason) => send_reopen_rejected(session, reason),
     }
 }
 
-fn next_attempt_id(task_id: &str, current_attempt: &str) -> String {
-    crate::task_mcp::next_attempt_id(task_id, current_attempt)
-}
-
-fn handle_task_retry(
+async fn handle_task_retry(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -4985,23 +5263,19 @@ fn handle_task_retry(
         return send_retry_rejected(session, "stale_attempt");
     }
 
-    let next_att = next_attempt_id(&parsed.task, &existing.attempt_id);
-    let target_machine = parsed.to.as_ref().map(|d| d.target.clone());
-    match orch.retry_task(&parsed.task, &next_att, target_machine, Some(parsed.mode)) {
-        Ok(record) => {
-            emit_task_card_if_tracked(shared, &orch, &record);
-            shared.task_wait_notify.notify_waiters();
+    match crate::task_actions::retry(shared, &orch, &existing, &parsed).await {
+        Ok(_) => {
             if let Ok(reply) =
                 build_task_command_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
             {
                 session.send_command_result_value(shared, sender, cmd_id, &reply);
             }
         }
-        Err(err) => send_retry_rejected(session, map_orch_error_to_task_reason(&err, true)),
+        Err(reason) => send_retry_rejected(session, reason),
     }
 }
 
-fn handle_task_handoff_preview(
+async fn handle_task_handoff_preview(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -5033,50 +5307,9 @@ fn handle_task_handoff_preview(
         return send_hp_rejected(session, "stale_attempt");
     }
 
-    let head = shared.events.head(&task.child_thread).ok().flatten();
-    let (epoch, seq, hash) = match head {
-        Some(h) => (h.epoch, h.seq, h.record_hash),
-        None => (0, 0, b64u(&genesis_hash())),
-    };
-    let mut entries = Vec::new();
-    if let Ok(records) = shared.events.read_records(&task.child_thread, epoch, 0, 32) {
-        for rec in records {
-            if let Ok(rb) = serde_json::from_str::<RecordBody>(&rec.payload_json) {
-                let kind = match rb.kind.as_str() {
-                    "user_message" => Some(HandoffEntryKind::User),
-                    "assistant_message" => Some(HandoffEntryKind::Assistant),
-                    _ => None,
-                };
-                if let (Some(k), Some(text)) = (kind, rb.data.get("text").and_then(Value::as_str)) {
-                    if !text.trim().is_empty() {
-                        entries.push(HandoffEntry {
-                            kind: k,
-                            content: text.to_owned(),
-                        });
-                    }
-                }
-            }
-        }
-    }
-    if entries.is_empty() {
-        entries.push(HandoffEntry {
-            kind: HandoffEntryKind::Assistant,
-            content: task
-                .now
-                .clone()
-                .unwrap_or_else(|| format!("Task {} ({})", task.task_id, task.phase)),
-        });
-    }
-
-    let pause_id = format!("pau_{}", &base32_encode(&random_bytes::<10>())[..16]);
-    let preview = match HandoffPreview::build(
-        &task.attempt_id,
-        pause_id,
-        HandoffBoundary { epoch, seq, hash },
-        &entries,
-    ) {
+    let preview = match crate::task_carry::preview(shared, &orch, &task).await {
         Ok(p) => p,
-        Err(err) => return send_hp_rejected(session, err.code()),
+        Err(reason) => return send_hp_rejected(session, reason),
     };
 
     if let Ok(reply) =
@@ -5086,7 +5319,7 @@ fn handle_task_handoff_preview(
     }
 }
 
-fn handle_task_reassign(
+async fn handle_task_reassign(
     session: &mut EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
@@ -5118,23 +5351,24 @@ fn handle_task_reassign(
         return send_err(session, "stale_attempt");
     }
 
-    let next_att = next_attempt_id(&parsed.task, &existing.attempt_id);
-    match orch.retry_task(
-        &parsed.task,
-        &next_att,
-        Some(parsed.to.target.clone()),
-        Some(parsed.mode),
-    ) {
-        Ok(record) => {
-            emit_task_card_if_tracked(shared, &orch, &record);
-            shared.task_wait_notify.notify_waiters();
+    let retry = ParsedTaskRetry {
+        thread: parsed.thread.clone(),
+        task: parsed.task,
+        attempt: parsed.attempt,
+        action: parsed.action,
+        mode: parsed.mode,
+        to: Some(parsed.to),
+        carry: parsed.carry,
+    };
+    match crate::task_actions::retry(shared, &orch, &existing, &retry).await {
+        Ok(_) => {
             if let Ok(reply) =
                 build_task_command_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
             {
                 session.send_command_result_value(shared, sender, cmd_id, &reply);
             }
         }
-        Err(err) => send_err(session, map_orch_error_to_task_reason(&err, true)),
+        Err(reason) => send_err(session, reason),
     }
 }
 
@@ -5173,22 +5407,15 @@ async fn handle_task_abandon(
         return send_err(session, "closed");
     }
 
-    match orch.cancel_task(&parsed.task, Some("abandoned")) {
-        Ok(record) => {
-            if let Some((adapter, _)) = shared.supervisor.get_adapter(&record.child_thread).await {
-                if adapter.is_alive().await {
-                    let _ = adapter.interrupt().await;
-                }
-            }
-            emit_task_card_if_tracked(shared, &orch, &record);
-            shared.task_wait_notify.notify_waiters();
+    match crate::task_actions::cancel(shared, &orch, &parsed.task, "abandoned").await {
+        Ok(_) => {
             if let Ok(reply) =
                 build_task_command_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref())
             {
                 session.send_command_result_value(shared, sender, cmd_id, &reply);
             }
         }
-        Err(err) => send_err(session, map_orch_error_to_task_reason(&err, false)),
+        Err(reason) => send_err(session, reason),
     }
 }
 
@@ -5202,7 +5429,11 @@ fn handle_task_ack(
     if sender.role != DeviceRole::Machine {
         return session.send_rejected(shared, sender, cmd_id, "denied");
     }
-    let parsed = match ParsedTaskAck::parse(body, true, false) {
+    let structured = body["task"]
+        .as_str()
+        .and_then(|task| crate::task_queue::delegation(shared, task))
+        .is_some_and(|delegation| delegation.entry.returns.is_some());
+    let parsed = match ParsedTaskAck::parse(body, true, structured) {
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
@@ -5240,12 +5471,10 @@ fn handle_task_ack(
     };
 
     let summary_text = match target_state {
-        TaskState::Done => parsed.result_text.clone().or_else(|| {
-            parsed
-                .result_json
-                .as_ref()
-                .and_then(|v| serde_json::to_string(v).ok())
-        }),
+        TaskState::Done => parsed
+            .result_text
+            .clone()
+            .or_else(|| crate::task_outcome::acked_result(&orch, &parsed.task, body)),
         TaskState::Failed => parsed
             .failure
             .as_ref()
@@ -5268,36 +5497,60 @@ fn handle_task_ack(
         _ => None,
     };
 
-    if let Ok((record, changed)) = orch.apply_remote_ack(
-        &parsed.task,
-        &parsed.attempt,
-        &sender.device,
-        target_state,
-        parsed.reason.as_deref(),
-        summary_text.as_deref(),
-    ) {
+    if parsed.start_failure.is_some() && !existing.state.is_ended() {
+        crate::task_watch::failed_start(shared, &orch, &existing);
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
+    if let Some(ref run) = parsed.run {
+        orch.set_child_run(&parsed.task, run);
+    }
+    if target_state == TaskState::Paused {
+        let limit = parsed.limit.filter(|limit| limit.attempt.as_ref() == Some(&parsed.attempt));
+        let Some(limit) = limit.filter(|_| parsed.reason.as_deref() == Some("usage_limit")) else {
+            return session.send_rejected(shared, sender, cmd_id, "invalid");
+        };
+        if let Some(record) = orch.pause(&parsed.task, &json!(limit)) {
+            emit_task_card_if_tracked(shared, &orch, &record);
+        }
+        shared.task_wait_notify.notify_waiters();
+        return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
+    }
+    let apply = || {
+        let applied = orch.apply_remote_ack(
+            &parsed.task,
+            &parsed.attempt,
+            &sender.device,
+            target_state,
+            parsed.reason.as_deref(),
+            summary_text.as_deref(),
+        );
+        let (record, changed) = applied.ok()?;
         if changed {
             emit_task_card_if_tracked(shared, &orch, &record);
         }
-        if changed && record.state.is_ended() {
-            // Clear any pending outbound spawn command binding for this attempt.
-            shared
-                .remote_spawn_commands
-                .lock()
-                .unwrap()
-                .retain(|_, v| !(v.task == record.task_id && v.attempt == record.attempt_id));
-            let failed = record.state != TaskState::Done;
-            let receipt_summary = summary_text
-                .as_deref()
-                .or(record.result_summary.as_deref())
-                .unwrap_or(if failed {
-                    "Subtask did not complete."
-                } else {
-                    "Subtask completed."
-                });
-            deliver_task_result_to_parent(shared, &record, receipt_summary, failed);
-        }
         shared.task_wait_notify.notify_waiters();
+        Some(record).filter(|record| changed && record.state.is_ended())
+    };
+    if target_state.is_ended() {
+        let failed = target_state != TaskState::Done;
+        let receipt_summary = summary_text
+            .as_deref()
+            .or(existing.result_summary.as_deref())
+            .unwrap_or(if failed {
+                "Subtask did not complete."
+            } else {
+                "Subtask completed."
+            });
+        if let Some(record) = end_with_result(shared, &existing, receipt_summary, failed, apply) {
+            // Clear any pending outbound spawn command binding for this attempt.
+            shared.take_remote_spawns(|_, v| {
+                v.task == record.task_id && v.attempt == record.attempt_id
+            });
+            deliver_task_result_to_parent(shared, &record, receipt_summary, failed);
+            shared.task_wait_notify.notify_waiters();
+        }
+    } else {
+        apply();
     }
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }

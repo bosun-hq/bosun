@@ -653,6 +653,10 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
             permission_mode: PermissionMode::AutoEdit,
             title: None,
             initial_prompt: None,
+            effort: None,
+            role: None,
+            home: None,
+            successor: None,
         }))
         .await
         .expect("the local daemon accepts the thread id");

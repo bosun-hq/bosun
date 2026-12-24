@@ -97,6 +97,8 @@ export interface WebLocalStore extends CachedStoreBridge, IdentitySettingsStore,
   }>;
   /** Highest frame number recorded per `thread:author:boot`. */
   frameMarks(): Promise<Map<string, number>>;
+  /** Erases everything stored for these threads. */
+  removeThreads(threadIds: readonly string[]): Promise<void>;
   clearAll(): Promise<void>;
 }
 
@@ -123,7 +125,8 @@ function compareTimelinePos(a: TimelinePosition, b: TimelinePosition): number {
 /** Two tabs write to one store, and a replay repeats old records, so an older version never replaces a newer one. */
 function mergeTimelineRow(prev: StoredTimelineRow | undefined, row: StoredTimelineRow): StoredTimelineRow {
   const incoming = { epoch: row.firstEpoch ?? row.epoch, seq: row.firstSeq ?? row.seq };
-  if (!prev) return { ...row, firstEpoch: incoming.epoch, firstSeq: incoming.seq };
+  // The places in a snapshot count within that snapshot only, so they replace the ones from an earlier start.
+  if (!prev || (row.seed && comparePosition(row, prev) >= 0)) return { ...row, firstEpoch: incoming.epoch, firstSeq: incoming.seq };
   const known = { epoch: prev.firstEpoch ?? prev.epoch, seq: prev.firstSeq ?? prev.seq };
   const first = comparePosition(incoming, known) < 0 ? incoming : known;
   return { ...(comparePosition(row, prev) < 0 ? prev : row), firstEpoch: first.epoch, firstSeq: first.seq };
@@ -351,6 +354,17 @@ export class MemoryLocalStore implements WebLocalStore {
 
   async frameMarks(): Promise<Map<string, number>> {
     return frameMarksOf(this.frames.values());
+  }
+
+  async removeThreads(threadIds: readonly string[]): Promise<void> {
+    for (const id of threadIds) {
+      this.threads.delete(id);
+      this.cursors.delete(id);
+    }
+    for (const rows of [this.records, this.outbox]) {
+      for (const [key, row] of rows) if (row.threadId !== undefined && threadIds.includes(row.threadId)) rows.delete(key);
+    }
+    for (const [key, track] of this.frames) if (threadIds.includes(track.thread)) this.frames.delete(key);
   }
 
   async clearAll(): Promise<void> {
@@ -668,6 +682,32 @@ export class IndexedDbLocalStore implements WebLocalStore {
   async frameMarks(): Promise<Map<string, number>> {
     if (this.fallback) return this.fallback.frameMarks();
     return frameMarksOf(await txGetAll<FrameBootTrack>(await this.db(), STORES.frames));
+  }
+
+  async removeThreads(threadIds: readonly string[]): Promise<void> {
+    if (this.fallback) return this.fallback.removeThreads(threadIds);
+    const db = await this.db();
+    const ids = new Set(threadIds);
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction([STORES.threads, STORES.cursors, STORES.records, STORES.outbox, STORES.frames], "readwrite");
+      for (const id of ids) {
+        tx.objectStore(STORES.threads).delete(id);
+        tx.objectStore(STORES.cursors).delete(id);
+      }
+      for (const store of [STORES.records, STORES.outbox, STORES.frames]) {
+        const req = tx.objectStore(store).openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          const row = cursor.value as { threadId?: string; thread?: string };
+          if (ids.has(row.threadId ?? row.thread ?? "")) cursor.delete();
+          cursor.continue();
+        };
+      }
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error ?? new Error("IndexedDB delete failed"));
+      tx.onabort = () => reject(tx.error ?? new Error("IndexedDB delete aborted"));
+    });
   }
 
   async clearAll(): Promise<void> {
