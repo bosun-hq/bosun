@@ -7,11 +7,11 @@
 //! account. The relay only accepts a gapless chain; one lost record would block its thread for good.
 
 use serde_json::{json, Value};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::crypto::{b64u, build_record, from_b64u_fixed, genesis_hash};
+use crate::crypto::{b64u, build_record, from_b64u_fixed, genesis_hash, random_bytes};
 use crate::engine::EngineShared;
 use crate::protocol::{RecordBody, MAX_ENVELOPE_BYTES};
 use crate::store::{OutboxRecord, StoreError};
@@ -45,9 +45,6 @@ struct Session {
     /// The relay has this machine's keys and grants, so it can accept records.
     ready: bool,
     threads: HashMap<String, Sending>,
-    /// Threads whose relay head is unknown. They are asked for one at a time.
-    probes: VecDeque<String>,
-    probing: Option<String>,
 }
 
 #[derive(Default)]
@@ -117,55 +114,45 @@ impl EngineShared {
         }
         match self.events.uplink_cursor(thread) {
             Ok(Some(cursor)) => self.uplink_continue_from(thread, cursor),
-            Ok(None) => {
-                self.uplink.session.lock().unwrap().probes.push_back(thread.to_owned());
-                self.uplink_probe_next();
-            }
+            Ok(None) => self.uplink_probe(thread),
             Err(err) => error!(%thread, error = %err, "failed to read uplink position"),
         }
     }
 
-    /// Records from before the outbox existed have no known relay position. Ask for the thread's
-    /// head with a subscription from our own head, which is dropped again after the answer.
-    fn uplink_probe_next(&self) {
-        let thread = {
-            let mut session = self.uplink.session.lock().unwrap();
-            if session.probing.is_some() {
-                return;
-            }
-            let Some(thread) = session.probes.pop_front() else {
-                return;
-            };
-            session.probing = Some(thread.clone());
-            thread
+    /// Records from before the outbox existed have no known relay position. A record that skips one
+    /// position can never be appended, and its rejection names the relay's head.
+    fn uplink_probe(&self, thread: &str) {
+        let threads = self.threads.lock().unwrap();
+        let Some(state) = threads.get(thread).filter(|state| state.seq > 0) else {
+            return;
         };
-        let (epoch, seq) = match self.events.head(&thread) {
-            Ok(head) => head.map_or((0, 0), |h| (h.epoch, h.seq)),
-            Err(err) => {
-                error!(%thread, error = %err, "failed to read thread head");
-                (0, 0)
-            }
+        let body = RecordBody {
+            item: "itm_probe".into(),
+            kind: "probe".into(),
+            run: None,
+            ts: 0,
+            status: "completed".into(),
+            data: json!({}),
+            native: None,
         };
-        self.send_raw_envelope_on(
-            DirectRouteTarget::Remote,
-            json!({ "v": 0, "t": "sub", "thread": thread, "epoch": epoch, "after": seq }).to_string(),
-        );
-    }
-
-    fn uplink_finish_probe(&self, thread: &str) -> bool {
-        {
-            let mut session = self.uplink.session.lock().unwrap();
-            if session.probing.as_deref() != Some(thread) {
-                return false;
+        match build_record(
+            thread,
+            state.epoch,
+            state.seq + 2,
+            &random_bytes::<32>(),
+            &body,
+            &state.key_id,
+            &state.thread_key,
+            &self.identity,
+            None,
+        ) {
+            Ok((probe, _)) => {
+                if let Ok(raw) = serde_json::to_string(&probe) {
+                    self.send_raw_envelope_on(DirectRouteTarget::Remote, raw);
+                }
             }
-            session.probing = None;
+            Err(err) => error!(%thread, error = %err, "failed to ask for the relay's position"),
         }
-        self.send_raw_envelope_on(
-            DirectRouteTarget::Remote,
-            json!({ "v": 0, "t": "unsub", "thread": thread }).to_string(),
-        );
-        self.uplink_probe_next();
-        true
     }
 
     /// Sends the next unconfirmed records of `thread`, up to the window.
@@ -175,7 +162,7 @@ impl EngineShared {
             return;
         }
         if !session.threads.contains_key(thread) {
-            // Records without a confirmed position wait for the probe.
+            // Records without a confirmed position wait for the probe's answer.
             let Ok(Some(cursor)) = self.events.uplink_cursor(thread) else {
                 return;
             };
@@ -208,7 +195,7 @@ impl EngineShared {
         }
     }
 
-    /// Handles relay answers to records, grants and head probes.
+    /// Handles relay answers to records and grants.
     pub(crate) fn uplink_on_message(&self, msg: &Value) {
         let text = |key: &str| msg.get(key).and_then(Value::as_str);
         let position = |v: &Value| Some((v.get("epoch")?.as_u64()?, v.get("seq")?.as_u64()?));
@@ -227,14 +214,6 @@ impl EngineShared {
                 };
                 self.uplink_settle_one(thread);
                 self.uplink_on_rejected(thread, at, text("code").unwrap_or("unknown"), msg.get("head"));
-            }
-            (Some("page_end"), Some(thread)) if self.uplink_finish_probe(thread) => {
-                if let Some(head) = self.uplink_verify_head(thread, msg.get("head")) {
-                    self.uplink_continue_from(thread, head);
-                }
-            }
-            (Some("error"), Some(thread)) => {
-                self.uplink_finish_probe(thread);
             }
             (Some(kind @ ("granted" | "rejected")), None) => {
                 if let (Some(scope), Some(key), Some(to)) = (text("scope"), text("key"), text("to")) {

@@ -23226,7 +23226,6 @@ done
         fn receive(&mut self, raw: &str) -> Option<Value> {
             let msg: Value = serde_json::from_str(raw).unwrap();
             let reply = match msg["t"].as_str().unwrap() {
-                "sub" => json!({ "v": 0, "t": "page_end", "thread": msg["thread"], "head": self.head() }),
                 "grant" => {
                     self.grants.push(msg.clone());
                     json!({ "v": 0, "t": "granted", "scope": msg["scope"], "key": msg["key"], "to": msg["to"] })
