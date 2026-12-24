@@ -865,7 +865,7 @@ fn create_thread(
             branch,
             base_commit,
         } if !base_commit.is_empty() => {
-            let work = thread_move::workspace_work(&cwd, Some(&base_commit));
+            let work = thread_move::workspace_work(&cwd, &parsed.thread);
             let mut ws_rec = RecordBody {
                 item: "itm_workspace".to_owned(),
                 kind: "workspace".to_owned(),
@@ -1116,7 +1116,10 @@ pub(crate) fn publish_message(
     // A message of the agent's own that came with a moved thread (protocol §5.17).
     if payload["origin"] == "agent" {
         data["origin"] = json!("agent");
-        data.as_object_mut().map(|data| data.remove("from"));
+        // Another thread wrote it, or nobody: never the device that moved the queue.
+        if !payload["from"].as_str().is_some_and(|from| from.starts_with("thr_")) {
+            data.as_object_mut().map(|data| data.remove("from"));
+        }
     }
     for field in ["attachments", "refs"] {
         if payload[field].as_array().is_some_and(|a| !a.is_empty()) {
@@ -2505,7 +2508,7 @@ async fn handle_workspace_action(
                         });
                         if cleaned {
                             data["bytes"] = json!(0u64);
-                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd, Some(&base_commit)) {
+                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd, ws_id) {
                             data["dirty"] = json!(dirty);
                             data["unpushed"] = json!(unpushed);
                         }

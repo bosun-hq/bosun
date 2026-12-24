@@ -1152,10 +1152,10 @@ fn only_a_threads_own_commits_count_as_its_work() {
     put(dir, "file", "one\n");
     git(dir, &["add", "-A"]);
     git(dir, &["commit", "-qm", "first"]);
-    let base = git(dir, &["rev-parse", "HEAD"]);
-    assert_eq!(workspace_work(dir, Some(&base)), Some((false, 0)));
+    git(dir, &["checkout", "-qb", "bosun/thr_a"]);
+    assert_eq!(workspace_work(dir, "thr_a"), Some((false, 0)));
     put(dir, "file", "two\n");
-    assert_eq!(workspace_work(dir, Some(&base)), Some((true, 0)));
+    assert_eq!(workspace_work(dir, "thr_a"), Some((true, 0)));
     git(dir, &["commit", "-qam", "second"]);
-    assert_eq!(workspace_work(dir, Some(&base)), Some((false, 1)));
+    assert_eq!(workspace_work(dir, "thr_a"), Some((false, 1)));
 }
