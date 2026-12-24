@@ -37,6 +37,9 @@ pub(crate) const RESULT_CONFIRMED: &str = "result_confirmed";
 /// Attempt whose result the parent already read through `task_status`.
 pub(crate) const RESULT_CONSUMED: &str = "result_consumed";
 
+/// How a child's last turn ended while a message for it still waited, keyed by child thread.
+pub(crate) const DEFERRED_END: &str = "deferred_end";
+
 pub struct TaskStore {
     conn: Mutex<Connection>,
 }

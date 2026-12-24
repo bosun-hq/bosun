@@ -176,6 +176,37 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       expect(results(source)).toEqual([]);
     }, 60_000);
 
+    test("a child that reads its own child's result still ends", async () => {
+      await start();
+      const child = run(
+        { call: "spawn_task", args: job(run({ sleep: 300 }, { say: "inner" })), as: "inner" },
+        { call: "task_status", args: { tasks: ["${inner.task}"], wait: { until: "all", timeoutSec: 20 } } },
+        { say: "outer" },
+      );
+      await source.send(parent, run({ call: "spawn_task", args: job(child) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "done");
+      await until(() => results(source).length > 0, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nouter`]);
+    }, 60_000);
+
+    test("a message to the child that expires in the queue does not change its result", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "child" }, { say: "worked" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      const child = card(parent, task).data.childThread as string;
+      await source.follow(child);
+      const sent = await source.client.call({ op: "send", thread: child, text: "too late", delivery: "queue", notAfter: Date.now() + 1500 });
+      expect(sent.outcome).toBe("accepted");
+      await Bun.sleep(1700);
+      source.release("child");
+      await settled(parent, task, "done");
+      expect(source.prompts().some(p => p.includes("too late"))).toBe(false);
+      await until(() => results(source).length > 0, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nworked`]);
+    }, 60_000);
+
     test("follow-ups are queued or steered into the child's turn", async () => {
       await start();
       await source.send(parent, run(

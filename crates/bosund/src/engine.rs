@@ -4475,7 +4475,8 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     }
                 }
             };
-            if let DispatchOutcome::Failed(ref message) = outcome {
+            let settled = task_outcome::settle_deferred(&self.shared, thread_id, &item.id);
+            if let (false, DispatchOutcome::Failed(message)) = (settled, &outcome) {
                 // Wherever the turn failed, a subtask must not look alive afterwards.
                 let task = serde_json::from_str::<Value>(&item.payload_json)
                     .ok()
@@ -5142,6 +5143,7 @@ impl EngineTurnDispatcher {
             }
 
             results.join_waiting();
+            task_outcome::turn_starts(&self.shared, thread_id);
             let results = Arc::new(results);
             let stream_results = Arc::clone(&results);
             let native_session = adapter.native_session_id().await;
@@ -7823,6 +7825,8 @@ struct RemoteSyncState {
     grants_done: bool,
     discs_done: bool,
     published_since_welcome: bool,
+    /// What other machines have not answered was sent again on this connection.
+    resent_tasks: bool,
     /// The relay sent every command it had kept for this machine.
     mailbox_done: bool,
     mailbox_applied: bool,
@@ -8176,7 +8180,6 @@ async fn run_in_process_engine(
     let _ = shared.tick_automation(Utc::now().timestamp_millis());
 
     let mut dynamic_remote_handle: Option<JoinHandle<()>> = None;
-    let mut resent_task_outcomes = false;
 
     // 7. Main engine event loop.
     loop {
@@ -8449,7 +8452,7 @@ async fn run_in_process_engine(
                                     shared.uplink_resume();
                                     shared.continue_deletions(DirectRouteTarget::Remote);
                                     commands::resend_results(&shared, DirectRouteTarget::Remote);
-                                    if !std::mem::replace(&mut resent_task_outcomes, true) {
+                                    if !std::mem::replace(&mut remote_sync.resent_tasks, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
                                         crate::peer_commands::resend(&shared, DirectRouteTarget::Remote);
                                     }

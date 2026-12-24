@@ -1284,6 +1284,8 @@ async fn handle_queue_edit(
         }
         if all { Ok(()) } else { Err("unknown_item") }
     }.await;
+    // A subtask may have waited for a message that is gone now.
+    crate::task_outcome::settle_deferred(shared, thread, "");
     match result {
         Ok(()) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
         Err(reason) => reject_queue(session, shared, sender, cmd_id, reason, extra),

@@ -221,6 +221,41 @@ pub(crate) fn is_cancelled(shared: &EngineShared, thread: &str, attempt: &str) -
     })
 }
 
+/// The end of a turn that did not settle its task, because another message waited.
+#[derive(Serialize, Deserialize)]
+struct DeferredEnd {
+    task: String,
+    attempt: String,
+    run: String,
+    /// `None` is an interrupted turn.
+    text: Option<String>,
+}
+
+/// The next message takes over: its turn settles the task.
+pub(crate) fn turn_starts(shared: &EngineShared, thread: &str) {
+    if let Err(err) = shared.task_store.remove(task_store::DEFERRED_END, thread) {
+        error!(%thread, error = %err, "failed to clear the end of an earlier turn");
+    }
+}
+
+/// Settles the task after all when the message it waited for, `item`, never became a turn. Returns
+/// whether an earlier turn's end stands.
+pub(crate) fn settle_deferred(shared: &EngineShared, thread: &str, item: &str) -> bool {
+    let end = shared.task_store.get::<DeferredEnd>(task_store::DEFERRED_END, thread).unwrap_or_else(|err| {
+        error!(%thread, error = %err, "failed to read the end of an earlier turn");
+        None
+    });
+    let Some(DeferredEnd { task, attempt, run, text }) = end else {
+        return false;
+    };
+    let current = shared.current_orchestrator().and_then(|orch| orch.get_task(&task));
+    if current.is_some_and(|current| current.attempt_id == attempt) {
+        finish_turn(shared, thread, &run, item, &task, text.as_deref().map_or(TurnEnd::Interrupted, TurnEnd::Completed));
+        shared.task_wait_notify.notify_waiters();
+    }
+    true
+}
+
 /// Settles the task of `thread` after a turn, on this machine and with the machine that asked.
 pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: &str, task_id: &str, end: TurnEnd<'_>) {
     let Some(orch) = shared.current_orchestrator() else {
@@ -230,9 +265,19 @@ pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: 
     let Some(task) = current else {
         return;
     };
-    if !matches!(end, TurnEnd::Failed(_)) && has_follow_up(shared, thread, item) {
+    let text = match end {
+        TurnEnd::Completed(text) => Some(Some(text.to_owned())),
+        TurnEnd::Interrupted => Some(None),
+        TurnEnd::Failed(_) => None,
+    };
+    if let Some(text) = text.filter(|_| has_follow_up(shared, thread, item)) {
+        let end = DeferredEnd { task: task.task_id, attempt: task.attempt_id, run: run.to_owned(), text };
+        if let Err(err) = shared.task_store.put(task_store::DEFERRED_END, thread, &end) {
+            error!(%thread, error = %err, "failed to save the end of a turn");
+        }
         return;
     }
+    turn_starts(shared, thread);
     if matches!(end, TurnEnd::Failed(_)) && task.state == TaskState::Accepted {
         if task.source_machine == shared.identity.device {
             return task_watch::failed_start(shared, &orch, &task);
