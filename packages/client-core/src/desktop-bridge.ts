@@ -1316,6 +1316,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } else if (kind === "secret_request") {
         const requestId = String(raw.request_id ?? raw.requestId ?? id);
         const stRaw = String(raw.status ?? "pending");
+        // `use` and `runtime_login` are only offered when the request itself carries a consumer
+        // or a login; never invent one, or the card would offer a delivery the machine rejects.
+        const consumerHost = raw.consumer_host ?? raw.consumerHost;
+        const loginRuntime = raw.login_runtime ?? raw.loginRuntime;
+        const ttlSecs = raw.ttl_secs ?? raw.ttlSecs;
+        const url = raw.url;
+        const deliveredMode = raw.delivered_mode ?? raw.deliveredMode;
         const sItem: SecretItem = {
           kind: "secret",
           id: requestId,
@@ -1323,10 +1330,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           runtime: summary.location.runtime,
           label: String(raw.env_name ?? raw.envName ?? "SECRET"),
           reason: String(raw.description ?? ""),
-          consumer: { kind: "http", host: summary.location.machineName },
-          login: null,
-          ttlHours: 2,
-          state: stRaw === "submitted" ? "saved" : stRaw === "cancelled" ? "declined" : "waiting",
+          ...(typeof url === "string" && url ? { url } : {}),
+          consumer: typeof consumerHost === "string" ? { kind: "http", host: consumerHost } : null,
+          login: typeof loginRuntime === "string" ? { runtime: loginRuntime } : null,
+          // Whole hours where possible, two decimals otherwise; never shown as zero.
+          ttlHours:
+            typeof ttlSecs === "number" && ttlSecs > 0 ? Math.max(0.01, Math.round(ttlSecs / 36) / 100) : 2,
+          state:
+            stRaw === "submitted"
+              ? "saved"
+              : stRaw === "cancelled"
+                ? "declined"
+                : stRaw === "deleted"
+                  ? "deleted"
+                  : "waiting",
+          ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
+            ? { deliveredMode }
+            : {}),
           ts,
         };
         items.push(sItem);
@@ -1828,17 +1848,22 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
   }
 
-  async provideSecret(threadId: ThreadId, itemId: string, value: string, _delivery: SecretDelivery): Promise<void> {
+  async provideSecret(threadId: ThreadId, itemId: string, value: string, delivery: SecretDelivery): Promise<void> {
     await this.dispatchAction({
       kind: "provideSecret",
       threadId,
       requestId: itemId,
       value,
+      delivery,
     });
   }
 
-  async declineSecret(_threadId: ThreadId, _itemId: string): Promise<void> {
-    // Decline handled locally if unsupported by remote engine.
+  async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.dispatchAction({
+      kind: "declineSecret",
+      threadId,
+      requestId: itemId,
+    });
   }
 
   private findSubtaskThreadId(subtaskId: string): string {
