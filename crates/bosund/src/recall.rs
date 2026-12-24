@@ -539,6 +539,34 @@ impl<'a> Remote<'a> {
     }
 }
 
+/// Whether the account still has one of these threads, which other machines write.
+pub(crate) async fn any_exists(shared: &EngineShared, threads: &[String]) -> Result<bool, Denial> {
+    let ask = async {
+        let mut remote = Remote::connect(shared).await?.ok_or("unavailable")?;
+        for thread in threads {
+            remote.ask(&json!({ "v": 0, "t": "sub", "thread": thread, "epoch": 0, "after": 0 })).await?;
+            loop {
+                let message = remote.socket.receive().await.map_err(|_| "unavailable")?;
+                match (message["t"].as_str(), message["code"].as_str()) {
+                    // `wrong_account`: it never got there, because its subtask did not start.
+                    (Some("error"), Some("thread_deleted" | "wrong_account")) => break,
+                    (Some("error"), _) => return Err("unavailable"),
+                    (Some("rec"), _) if message["thread"] == thread.as_str() => return Ok(true),
+                    (Some("page_end"), _) if message["thread"] == thread.as_str() => {
+                        if !message["head"].is_null() {
+                            return Ok(true);
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(false)
+    };
+    tokio::time::timeout(REMOTE_TIMEOUT, ask).await.map_err(|_| "unavailable")?
+}
+
 /// All records of a thread that `writer` writes on another machine, opened with the key this machine has.
 pub(crate) async fn read_remote_records(
     shared: &EngineShared,

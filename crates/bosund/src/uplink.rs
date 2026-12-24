@@ -287,6 +287,7 @@ impl EngineShared {
         if at <= head {
             // The relay already had it: its confirmation was lost with the previous session.
             self.uplink_pump(thread);
+            self.continue_deletion(thread);
             return;
         }
         let repeated = self

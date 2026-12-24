@@ -741,6 +741,7 @@ pub async fn start_daemon(
         }
     }
     refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
+    crate::thread_removal::resume(&shared, &queue_engine);
     // A person decides whether to go on with an interrupted turn. A subtask has nobody to ask.
     let subtasks: std::collections::HashSet<String> = shared
         .current_orchestrator()
@@ -12794,6 +12795,14 @@ pub(crate) mod tests {
         assert_eq!(treopen.as_object().unwrap().len(), 7);
 
         // 10. thread_delete (STRICT closed 7-key accepted reply, then 6-key rejected reply on repeat!)
+        // The cancelled task's result starts a turn in the parent, and a busy thread is not deleted.
+        for _ in 0..200 {
+            let running = daemon.shared.threads.lock().unwrap()[&desc.thread].active_run.is_some();
+            if !running && daemon.queue_store.list_pending(&desc.thread).unwrap().1.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
         let td_ok = call_client_cmd(
             &mut client,
             &bundle,

@@ -2034,8 +2034,15 @@ async fn handle_thread_delete(
     if let Err(err) = parsed.check_deadline(now_ms) {
         return send_del_rejected(session, err.code());
     }
+    let mut reply = build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref());
     if !shared.threads.lock().unwrap().contains_key(&parsed.thread) {
-        return send_del_rejected(session, "unknown_thread");
+        // A repeat joins the deletion that is under way or done.
+        return match reply {
+            Ok(reply) if shared.events.was_deleted(&parsed.thread).unwrap_or(false) => {
+                session.send_command_result_value(shared, sender, cmd_id, &reply)
+            }
+            _ => send_del_rejected(session, "unknown_thread"),
+        };
     }
     if session.route == DirectRouteTarget::Remote && !shared.account_deletes_threads() {
         return send_del_rejected(session, "unavailable");
@@ -2056,8 +2063,10 @@ async fn handle_thread_delete(
     if threads.iter().any(has_terminal) {
         return send_del_rejected(session, "busy");
     }
+    if let Err(reason) = crate::thread_removal::check_children_elsewhere(shared, &threads).await {
+        return send_del_rejected(session, reason);
+    }
 
-    let mut reply = build_thread_delete_accepted_reply(cmd_id, &parsed.thread, now_ms, ckpt.as_ref());
     if let Ok(reply) = &mut reply {
         // Afterwards the thread has no copy to name.
         shared.use_account_ids(session.route, reply);
@@ -2065,21 +2074,19 @@ async fn handle_thread_delete(
     for thread in &threads {
         let _ = shared.interactions.cancel_thread(thread, "thread_deleted");
         shared.end_secret_session(thread, "thread_deleted");
-        let _ = shared.wake_store.cancel_jobs_for_thread(thread, now_ms);
         if let Some((adapter, _)) = shared.supervisor.get_adapter(thread).await {
             let _ = adapter.shutdown().await;
         }
-        let _ = queue_engine.clear(thread);
-        shared.permissions.expire_session(thread);
-        shared.mcp.expire_session(thread, None);
-        shared.context_usages.lock().unwrap().remove(thread);
-        if let Err(reason) = shared.retire_thread(thread) {
-            return send_del_rejected(session, reason);
-        }
-        thread_move::forget(shared, thread);
-        if let Some(ref orch) = orch {
-            crate::thread_removal::forget_tasks(shared, orch, thread);
-        }
+    }
+    let retired = match shared.retire_threads(&threads) {
+        Ok(retired) => retired,
+        Err(reason) => return send_del_rejected(session, reason),
+    };
+    for thread in &threads {
+        crate::thread_removal::clean(shared, orch.as_deref(), queue_engine, thread);
+    }
+    for thread in &retired {
+        shared.continue_deletion(thread);
     }
 
     if let Ok(reply) = reply {

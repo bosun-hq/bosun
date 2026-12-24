@@ -85,6 +85,11 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     return captured.item as string;
   };
 
+  const remove = (machine: typeof t.source, thread: string) =>
+    machine.client.call({ op: "thread_delete", thread, expiresAt: Date.now() + 60_000 }, { resultTimeoutMs: 15_000 });
+  /** Whether the account has the deletion of a thread. */
+  const deleted = (thread: string) => t.fx.relay.store.deletions.lookup(t.fx.account, thread) !== undefined;
+
   describe("on one machine", () => {
     let source: typeof t.source, parent: string, target: string, project: string;
     const start = async (config: Record<string, unknown> = {}) => {
@@ -391,15 +396,41 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "child" })) }, { say: "spawned" }));
       const { task } = await spawned(source);
       const child = (await settled(parent, task, "running")).data.childThread as string;
-      const remove = (thread: string) => source.client.call({ op: "thread_delete", thread, expiresAt: Date.now() + 60_000 });
-      expect(await remove(parent)).toMatchObject({ outcome: "rejected", reason: "busy" });
-      expect(await remove(child)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      expect(await remove(source, parent)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      expect(await remove(source, child)).toMatchObject({ outcome: "rejected", reason: "busy" });
       source.release("go");
       await settled(parent, task, "done");
       await until(() => results(source).length === 1, 10_000, "result");
-      expect(await remove(parent)).toMatchObject({ outcome: "accepted" });
-      for (const thread of [parent, child]) expect(await remove(thread)).toMatchObject({ outcome: "rejected", reason: "unknown_thread" });
+      await until(() => !source.client.items(parent).some(r => r.kind === "run" && r.status === "running"), 10_000, "answer to the result");
+      expect(await remove(source, parent)).toMatchObject({ outcome: "accepted" });
+      for (const thread of [parent, child]) {
+        expect(await source.client.call({ op: "send", thread, text: "gone", delivery: "new" })).toMatchObject({ outcome: "rejected", reason: "unknown_thread" });
+        await until(() => deleted(thread), 5000, "deletion in the account");
+        // A repeat joins the deletion.
+        expect(await remove(source, thread)).toMatchObject({ outcome: "accepted" });
+      }
       expect(source.stored()).not.toContain(task);
+    }, 60_000);
+
+    test("a deletion that a crash cut off is finished after the restart", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job("child") }, { say: "spawned" }));
+      const { task, childThread } = await spawned(source);
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      await source.stop("SIGKILL");
+      // What is on disk when the daemon dies right after it has saved the decision.
+      const db = new Database(join(source.dir, "bosun/eventlog.sqlite"));
+      for (const thread of [childThread, parent]) {
+        const { tnonce } = JSON.parse(t.fx.relay.store.genesisGrant(t.fx.account, thread)!);
+        db.query("INSERT INTO thread_deletions (thread_id, account, remote, nonce) VALUES (?, ?, 1, ?)").run(thread, t.fx.account, tnonce);
+      }
+      db.close();
+      expect(source.stored()).toContain(task);
+      source.start();
+      for (const thread of [childThread, parent]) await until(() => deleted(thread), 15_000, "deletion in the account");
+      expect(source.stored()).not.toContain(task);
+      expect(await remove(source, parent)).toMatchObject({ outcome: "accepted" });
     }, 60_000);
 
     test("an agent recalls its project's other threads, and more only with the user's grant", async () => {
@@ -882,6 +913,34 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
       for (const [machine, text] of [[target, "far"], [source, "near"]] as const) {
         expect(machine.events().find(e => e.event === "turn" && e.prompt!.startsWith(text))!.files).toEqual(["the notes"]);
       }
+    }, 90_000);
+
+    test("a thread is not deleted while a subtask's thread is left on another machine", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "never" })) }, { say: "spawned" }));
+      const { task, attempt, childThread } = await spawned(source);
+      await settled(parent, task, "running");
+      await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" });
+      await settled(parent, task, "cancelled");
+      await source.send(parent, run({ call: "retry_task", args: { task } }, { say: "again" }));
+      const second = (await settled(parent, task, "running")).data as any;
+      expect(second.childThread).not.toBe(childThread);
+      await source.client.call({ op: "task_cancel", thread: parent, task, attempt: second.attempt, origin: "user" });
+      await settled(parent, task, "cancelled");
+      await until(() => results(source).length > 0, 10_000, "result");
+      const quiet = (machine: typeof t.source, thread: string) =>
+        until(() => !machine.client.items(thread).some(r => r.kind === "run" && r.status === "running"), 10_000, "end of the turn");
+      await quiet(source, parent);
+      // Each attempt left a thread there.
+      expect(await remove(source, parent)).toMatchObject({ outcome: "rejected", reason: "unavailable" });
+      expect(await remove(target, childThread)).toMatchObject({ outcome: "accepted" });
+      await until(() => deleted(childThread), 5000, "first deletion");
+      expect(await remove(source, parent)).toMatchObject({ outcome: "rejected", reason: "unavailable" });
+      expect(deleted(parent)).toBe(false);
+      expect(await remove(target, second.childThread)).toMatchObject({ outcome: "accepted" });
+      await until(() => deleted(second.childThread), 5000, "second deletion");
+      expect(await remove(source, parent)).toMatchObject({ outcome: "accepted" });
+      await until(() => deleted(parent), 5000, "deletion of the parent");
     }, 90_000);
 
     test("a child on another machine reads what its parent shows it", async () => {
