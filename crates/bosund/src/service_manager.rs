@@ -12,11 +12,12 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::home_check::check_home;
 use crate::config::{read_config, BosunPaths};
+use crate::home_check::check_home;
 use crate::service::{
     current_uid, is_valid_staging_relay, managed_footer, parse_launchctl_disabled, parse_launchctl_print,
-    render_managed_launchd_plist, render_managed_systemd_unit, try_private_file_lock, uuid_v4,
+    render_launchd_plist, render_managed_launchd_plist, render_managed_systemd_unit, service_path,
+    try_private_file_lock, uuid_v4,
     LaunchdPlistSpec, ServicePlatform, ServiceStatus, SystemdUnitSpec, DEFAULT_STAGING_RELAY_URL,
     LAUNCHD_LABEL, STAGING_LAUNCHD_LABEL, STAGING_SYSTEMD_UNIT, SYSTEMD_UNIT,
 };
@@ -259,7 +260,7 @@ pub fn render_unit(ctx: &ServiceContext) -> Result<String> {
         extra_env.push(("BOSUN_DEV_PORTS".to_owned(), "1".to_owned()));
     }
     let mut values = vec![display(&ctx.user_home), display(&ctx.paths.home), display(&unit_path)];
-    values.push(crate::service::service_path(&ctx.user_home));
+    values.push(service_path(&ctx.user_home));
     values.extend(ctx.program.iter().cloned());
     values.extend(extra_env.iter().map(|(_, value)| value.clone()));
     if values.iter().any(|value| value.bytes().any(|b| b < 0x20 || b == 0x7f)) {
@@ -433,6 +434,78 @@ fn assert_unchanged(ctx: &ServiceContext, file: &Path, expected: Option<&UnitSna
     Ok(())
 }
 
+fn xml_unescape(text: &str) -> String {
+    [("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&apos;", "'"), ("&amp;", "&")]
+        .iter()
+        .fold(text.to_owned(), |text, (from, to)| text.replace(from, to))
+}
+
+/// The first releases wrote the unit without an ownership footer and with other quoting. Such a unit
+/// is Bosun's own when it is exactly what they wrote for this program and these directories. Its
+/// PATH may be of another release, but not hold a directory that no release put there.
+fn is_legacy_unit(ctx: &ServiceContext, text: &str) -> bool {
+    let quote = |word: &str| {
+        if !word.is_empty() && word.bytes().all(|b| b.is_ascii_alphanumeric() || b"_@%+=:,./-".contains(&b)) {
+            return word.to_owned();
+        }
+        let escaped = word.replace('\\', "\\\\").replace('"', "\\\"").replace('%', "%%").replace('$', "$$");
+        format!("\"{escaped}\"")
+    };
+    let launchd = ctx.platform == ServicePlatform::Launchd;
+    let path = if launchd {
+        text.split_once("    <key>PATH</key>\n    <string>")
+            .and_then(|(_, rest)| rest.split_once("</string>"))
+            .map(|(path, _)| xml_unescape(path))
+    } else {
+        text.lines()
+            .find_map(|line| line.trim_start_matches("Environment=").trim_matches('"').strip_prefix("PATH="))
+            .map(|path| path.replace("$$", "$").replace("%%", "%"))
+    };
+    let Some(path) = path else { return false };
+    let mise = ctx.env("MISE_DATA_DIR").or_else(|| ctx.env("XDG_DATA_HOME").map(|data| format!("{data}/mise")));
+    let known = service_path(&ctx.user_home);
+    let known = |dir: &str| {
+        known.split(':').any(|own| own == dir) || mise.as_ref().is_some_and(|mise| dir == format!("{mise}/shims"))
+    };
+    if !path.split(':').all(known) {
+        return false;
+    }
+    let host = ctx.env("BOSUN_SSH_HOST");
+    if launchd {
+        let mut spec = LaunchdPlistSpec::new(
+            ctx.label(),
+            ctx.program.clone(),
+            &ctx.user_home,
+            &ctx.paths.home,
+            &ctx.paths.daemon_log,
+        );
+        spec.path_env = Some(path);
+        spec.extra_env = host.map(|host| ("BOSUN_SSH_HOST".to_owned(), host)).into_iter().collect();
+        if ctx.staging {
+            spec.extra_env.push(("BOSUN_STAGING_LOCAL".to_owned(), "1".to_owned()));
+        }
+        return text == render_launchd_plist(&spec);
+    }
+    if ctx.staging {
+        return false; // Staging on Linux came after the footer.
+    }
+    let log = display(&ctx.paths.daemon_log);
+    let mut env = vec![
+        format!("PATH={path}"),
+        format!("HOME={}", display(&ctx.user_home)),
+        format!("BOSUN_HOME={}", display(&ctx.paths.home)),
+        "DSH_TELEMETRY_DISABLED=1".to_owned(),
+    ];
+    env.extend(host.map(|host| format!("BOSUN_SSH_HOST={host}")));
+    let env: String = env.iter().map(|line| format!("Environment={}\n", quote(line))).collect();
+    let command = ctx.program.iter().map(|word| quote(word)).collect::<Vec<_>>().join(" ");
+    text == format!(
+        "[Unit]\nDescription=Bosun machine daemon\nAfter=network-online.target\nWants=network-online.target\n\n\
+         [Service]\nType=simple\nExecStart={command}\n{env}Restart=always\nRestartSec=10\n\
+         StandardOutput=append:{log}\nStandardError=append:{log}\n\n[Install]\nWantedBy=default.target\n"
+    )
+}
+
 fn owned_unit(ctx: &ServiceContext, file: &Path) -> Result<Option<UnitSnapshot>> {
     let Some(snapshot) = unit_snapshot(ctx, file)? else {
         return Ok(None);
@@ -441,7 +514,8 @@ fn owned_unit(ctx: &ServiceContext, file: &Path) -> Result<Option<UnitSnapshot>>
     let body_end = text.strip_suffix('\n').and_then(|t| t.rfind('\n')).map_or(0, |at| at + 1);
     let (body, footer) = text.split_at(body_end);
     let wrong_user = ctx.system_units.is_some() && !body.lines().any(|line| line == format!("User={}", ctx.uid));
-    if footer != managed_footer(ctx.platform, body) || wrong_user {
+    let footed = footer == managed_footer(ctx.platform, body);
+    if wrong_user || !(footed || ctx.system_units.is_none() && is_legacy_unit(ctx, text)) {
         return Err(unmanaged(file));
     }
     if ctx.platform == ServicePlatform::Launchd
@@ -454,12 +528,15 @@ fn owned_unit(ctx: &ServiceContext, file: &Path) -> Result<Option<UnitSnapshot>>
 }
 
 fn uses_state_home(ctx: &ServiceContext, unit: &str) -> bool {
+    if is_legacy_unit(ctx, unit) {
+        return true;
+    }
     let mut spec = SystemdUnitSpec::new(Vec::new(), "/", &ctx.paths.home, "/");
     spec.path_env = Some(String::new());
     let rendered = if ctx.platform == ServicePlatform::Launchd {
         let mut plist = LaunchdPlistSpec::new("", Vec::new(), "/", &ctx.paths.home, "/");
         plist.path_env = Some(String::new());
-        crate::service::render_launchd_plist(&plist)
+        render_launchd_plist(&plist)
     } else {
         crate::service::render_systemd_unit(&spec)
     };
@@ -1290,6 +1367,62 @@ mod tests {
         std::os::unix::fs::symlink(&target, &file).unwrap();
         assert!(install_service(&c).unwrap_err().contains("unmanaged or edited"));
         assert!(f.take().is_empty());
+    }
+
+    /// Text of `renderSystemdUnit(ctx, true)` and `renderLaunchdPlist(ctx, true)` of `service.ts`.
+    #[test]
+    fn a_unit_from_before_the_footer_is_taken_over() {
+        for platform in [ServicePlatform::Systemd, ServicePlatform::Launchd] {
+            let f = Fixture::new();
+            let mut c = f.ctx(platform);
+            let home = display(&c.user_home);
+            // The TypeScript PATH: another order than this daemon's, without ~/.cargo/bin.
+            let path = format!("{home}/.local/bin:/opt/homebrew/bin:/usr/local/bin:/data/mise/shims:{home}/.bun/bin:{home}/.npm-global/bin:/usr/bin:/bin:/snap/bin:/usr/sbin:/sbin");
+            c.env.insert("MISE_DATA_DIR".into(), "/data/mise".into());
+            c.program[0] = "/opt/100% bosun/$x/bosun".into();
+            let state = display(&c.paths.home);
+            let old = if platform == ServicePlatform::Systemd {
+                format!(
+                    "[Unit]\nDescription=Bosun machine daemon\nAfter=network-online.target\nWants=network-online.target\n\n\
+                     [Service]\nType=simple\nExecStart=\"/opt/100%% bosun/$$x/bosun\" daemon\n\
+                     Environment=PATH={path}\nEnvironment=HOME={home}\nEnvironment=\"BOSUN_HOME={state}\"\n\
+                     Environment=DSH_TELEMETRY_DISABLED=1\nRestart=always\nRestartSec=10\n\
+                     StandardOutput=append:{state}/logs/bosund.log\nStandardError=append:{state}/logs/bosund.log\n\n\
+                     [Install]\nWantedBy=default.target\n"
+                )
+            } else {
+                let mut spec = LaunchdPlistSpec::new(
+                    LAUNCHD_LABEL,
+                    c.program.clone(),
+                    &c.user_home,
+                    &c.paths.home,
+                    &c.paths.daemon_log,
+                );
+                spec.path_env = Some(path.clone());
+                render_launchd_plist(&spec)
+            };
+            let file = c.unit_path();
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            for edited in [
+                old.replace("/usr/bin:", "/usr/bin:/opt/mine:"),
+                old.replace("10", "11"),
+                old.replace("/bosun home", "/other"),
+            ] {
+                fs::write(&file, &edited).unwrap();
+                assert!(install_service(&c).unwrap_err().contains("unmanaged or edited"), "{edited}");
+                assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+            }
+            fs::write(&file, &old).unwrap();
+            // An option the first releases did not have can come with the same step.
+            c.env.insert("BOSUN_DEV_PORTS".into(), "1".into());
+            install_service(&c).unwrap();
+            let new = fs::read_to_string(&file).unwrap();
+            assert_eq!(new, render_unit(&c).unwrap());
+            assert!(new.contains("BOSUN_DEV_PORTS"));
+            fs::write(&file, &old).unwrap();
+            assert!(uninstall_service(&c).unwrap().1);
+            assert!(!file.exists());
+        }
     }
 
     #[test]

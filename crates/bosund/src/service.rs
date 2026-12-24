@@ -1222,12 +1222,13 @@ pub fn parse_launchctl_print(stdout: &str) -> (String, Option<u32>) {
     for line in stdout.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("state = ") {
-            if let Some(tok) = rest.split_whitespace().next() {
+            // The job's own state comes first, before those of its endpoints.
+            if let Some(tok) = rest.split_whitespace().next().filter(|_| state.is_empty()) {
                 state = tok.to_owned();
             }
         } else if let Some(rest) = trimmed.strip_prefix("pid = ") {
             if let Ok(parsed) = rest.trim().parse::<u32>() {
-                if parsed > 0 {
+                if parsed > 0 && pid.is_none() {
                     pid = Some(parsed);
                 }
             }
@@ -1677,6 +1678,9 @@ gui/501/dev.bosun.bosund.staging = {
     path = /Users/me/Library/LaunchAgents/dev.bosun.bosund.staging.plist
     state = running
     pid = 4242
+    endpoints = {
+        state = active
+    }
 }
 "#;
         let (state, pid) = parse_launchctl_print(print_sample);
