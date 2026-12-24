@@ -658,7 +658,7 @@ fn denied_image_component(component: &str) -> bool {
     )
 }
 
-fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Option<Vec<u8>> {
+pub(crate) fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Option<Vec<u8>> {
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
         return None;
@@ -690,7 +690,7 @@ fn read_bounded_regular_file(mut file: File, max_bytes: usize) -> Option<Vec<u8>
 
 /// Descends component-by-component below `base_real` using `openat(..., O_NOFOLLOW | O_CLOEXEC)`
 /// to eliminate symlink TOCTOU escapes.
-fn open_confined_regular_file(base_real: &Path, components: &[&str]) -> Option<File> {
+pub(crate) fn open_confined_regular_file(base_real: &Path, components: &[&str]) -> Option<File> {
     if components.is_empty() {
         return None;
     }

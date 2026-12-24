@@ -24,6 +24,7 @@ use bosund::local_state;
 use bosund::login_path;
 use bosund::projects::ProjectRegistry;
 use bosund::protocol::{QueueVia, RuntimeId};
+use bosund::artifacts::PublishRequest;
 use bosund::relay::{send_local_ipc, LocalIpcRequest};
 use bosund::runtimes::agy::{fetch_agy_quota, AgyQuotaOutcome};
 use bosund::runtimes::discovery::{
@@ -164,8 +165,58 @@ enum Commands {
         #[command(subcommand)]
         action: TaskCommand,
     },
+    /// Publish, list or delete a thread's artifacts.
+    Artifact {
+        #[command(subcommand)]
+        action: ArtifactCommand,
+    },
     /// Print version string (`bosun <VERSION>`).
     Version,
+}
+
+#[derive(Subcommand, Debug)]
+enum ArtifactCommand {
+    /// Publish or update an internal E2E artifact in a thread.
+    Push {
+        /// A file or folder of the thread, or `-` for standard input.
+        source: String,
+        #[arg(long)]
+        title: Option<String>,
+        /// html, markdown, text or site.
+        #[arg(long = "type")]
+        kind: Option<String>,
+        /// Artifact to update.
+        #[arg(long)]
+        id: Option<String>,
+        /// Defaults to $BOSUN_THREAD_ID.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List artifacts published in a thread.
+    List {
+        /// Include deleted artifacts.
+        #[arg(long)]
+        all: bool,
+        /// Defaults to $BOSUN_THREAD_ID.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark a thread artifact as deleted.
+    Rm {
+        id: String,
+        /// Defaults to $BOSUN_THREAD_ID.
+        #[arg(long)]
+        thread: Option<String>,
+        /// Emit machine-readable JSON output.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -548,6 +599,7 @@ fn main() -> ExitCode {
                 json,
             } => cmd_quota(paths, &runtime, manual, json).await.map(done),
             Commands::Task { action } => cmd_task(paths, action).await.map(done),
+            Commands::Artifact { action } => cmd_artifact(paths, action).await.map(done),
             Commands::Version => {
                 println!("bosun {}", bosund::VERSION);
                 Ok(ExitCode::SUCCESS)
@@ -1359,6 +1411,95 @@ async fn cmd_quota(
             println!("{}", serde_json::to_string_pretty(&cached)?);
         } else {
             println!("{rt}: cached={}", cached.is_some());
+        }
+    }
+    Ok(())
+}
+
+async fn cmd_artifact(paths: BosunPaths, action: ArtifactCommand) -> Result<(), Box<dyn std::error::Error>> {
+    let thread_or_env = |thread: Option<String>| {
+        thread
+            .or_else(|| env::var("BOSUN_THREAD_ID").ok())
+            .filter(|thread| !thread.is_empty())
+            .ok_or("invalid: BOSUN_THREAD_ID or --thread is required.")
+    };
+    let call = |request: LocalIpcRequest| async move {
+        let reply = send_local_ipc(&paths.local_socket, &request)
+            .await
+            .map_err(|err| format!("cannot reach bosund ({err}). Is it running?"))?;
+        if !reply.ok {
+            return Err(reply.error.unwrap_or_else(|| "Artifact operation failed.".into()));
+        }
+        Ok(reply.data.unwrap_or_default())
+    };
+    match action {
+        ArtifactCommand::Push { source, title, kind, id, thread, json } => {
+            let kind = match kind {
+                None => None,
+                Some(kind) => Some(
+                    serde_json::from_value(kind.into())
+                        .map_err(|_| usage("--type must be one of html, markdown, text, site"))?,
+                ),
+            };
+            if id.as_deref().is_some_and(|id| !bosund::thread_ops::is_artifact_id(id)) {
+                return Err(usage("--id must be a valid artifact id (art_...)"));
+            }
+            let mut artifact = PublishRequest { title, kind, id, ..Default::default() };
+            if source == "-" {
+                let limit = bosund::thread_ops::MAX_ARTIFACT_FILE_BYTES;
+                let mut content = String::new();
+                io::stdin().lock().take(limit + 1).read_to_string(&mut content)?;
+                if content.len() as u64 > limit {
+                    return Err(format!("too_large: stdin exceeds the {limit} byte single-file artifact limit.").into());
+                }
+                artifact.content = Some(content);
+            } else {
+                let path = env::current_dir()?.join(source);
+                artifact.path = Some(path.into_os_string().into_string().map_err(|_| "invalid: Artifact path is invalid.")?);
+            }
+            let thread_id = thread_or_env(thread)?;
+            let published = call(LocalIpcRequest::ArtifactPush { thread_id, artifact }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&published)?);
+            } else {
+                println!("{}", published["artifact"].as_str().unwrap_or_default());
+            }
+        }
+        ArtifactCommand::List { all, thread, json } => {
+            let thread_id = thread_or_env(thread)?;
+            let artifacts = call(LocalIpcRequest::ArtifactList { thread_id, include_deleted: all }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&artifacts)?);
+                return Ok(());
+            }
+            let artifacts = artifacts.as_array().cloned().unwrap_or_default();
+            if artifacts.is_empty() {
+                println!("No artifacts.");
+            }
+            for artifact in artifacts {
+                let text = |key: &str| artifact[key].as_str().unwrap_or_default().to_owned();
+                println!(
+                    "{}\tv{}\t{}\t{}\t{}\t{}",
+                    text("artifact"),
+                    artifact["version"],
+                    text("kind"),
+                    text("state"),
+                    artifact["bytes"].as_u64().map_or("-".to_owned(), |bytes| format!("{bytes}B")),
+                    text("title"),
+                );
+            }
+        }
+        ArtifactCommand::Rm { id, thread, json } => {
+            if !bosund::thread_ops::is_artifact_id(&id) {
+                return Err(usage("usage: bosun artifact rm <art_id> [--thread ID] [--json]"));
+            }
+            let thread_id = thread_or_env(thread)?;
+            let deleted = call(LocalIpcRequest::ArtifactRemove { thread_id, id }).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&deleted)?);
+            } else {
+                println!("{} deleted", deleted["artifact"].as_str().unwrap_or_default());
+            }
         }
     }
     Ok(())

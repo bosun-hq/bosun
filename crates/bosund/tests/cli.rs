@@ -242,3 +242,22 @@ fn a_running_daemon_shows_in_status_and_sign_out_stops_it_and_erases_the_enrollm
     assert!(!home.state().join("eventlog.sqlite").exists());
     assert!(home.run(&["status"]).out.contains("daemon    not running\n"));
 }
+
+#[test]
+fn artifact_commands_ask_the_running_daemon() {
+    let home = Home::new();
+    let thread = "thr_aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    assert_eq!(home.run(&["artifact", "push", "a.md", "--type", "pdf"]).code, Some(2));
+    assert_eq!(home.run(&["artifact", "rm", "report"]).code, Some(2));
+    let unnamed = home.run(&["artifact", "list"]);
+    assert_eq!((unnamed.code, unnamed.err.as_str()), (Some(1), "bosun: invalid: BOSUN_THREAD_ID or --thread is required.\n"));
+    let stopped = home.run(&["artifact", "list", "--thread", thread]);
+    assert_eq!(stopped.code, Some(1));
+    assert!(stopped.err.contains("Is it running?"), "{}", stopped.err);
+
+    let _daemon = home.daemon();
+    let list = home.command(&["artifact", "list"]).env("BOSUN_THREAD_ID", thread).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&list.stdout), "No artifacts.\n");
+    let push = home.run(&["artifact", "push", "a.md", "--thread", thread]);
+    assert_eq!((push.code, push.err.as_str()), (Some(1), "bosun: not_found: Thread is not available on this machine.\n"));
+}

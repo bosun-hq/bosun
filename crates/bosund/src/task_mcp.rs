@@ -45,6 +45,7 @@ use crate::thread_ops::{
     normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime,
 };
+use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
 use crate::secrets::{secret_tool_catalog, SECRET_TOOLS};
 
 pub const TASK_MCP_NAME: &str = "bosun";
@@ -86,6 +87,9 @@ pub const BOSUN_TASK_TOOLS: &[&str] = &[
     "read_ref",
     "request_secret",
     "secret_fetch",
+    "publish_artifact",
+    "list_artifacts",
+    "delete_artifact",
 ];
 
 pub fn is_bosun_task_tool(name: &str) -> bool {
@@ -95,7 +99,7 @@ pub fn is_bosun_task_tool(name: &str) -> bool {
 pub fn is_bosun_readonly_tool(name: &str) -> bool {
     matches!(
         name,
-        "list_targets" | "task_status" | "read_ref" | "read_peer_inbox"
+        "list_targets" | "task_status" | "read_ref" | "read_peer_inbox" | "list_artifacts"
         // The user decides about each credential on its own card.
         | "request_secret" | "secret_fetch"
     )
@@ -817,7 +821,7 @@ async fn handle_mcp_rpc(
     }
 }
 
-fn mcp_ok(payload: Value) -> Value {
+pub(crate) fn mcp_ok(payload: Value) -> Value {
     json!({
         "content": [{
             "type": "text",
@@ -826,7 +830,7 @@ fn mcp_ok(payload: Value) -> Value {
     })
 }
 
-fn mcp_err(code: &str, message: Option<&str>) -> Value {
+pub(crate) fn mcp_err(code: &str, message: Option<&str>) -> Value {
     let body = match message {
         Some(msg) => json!({ "error": code, "message": msg }),
         None => json!({ "error": code }),
@@ -995,6 +999,7 @@ fn build_tool_catalog() -> Value {
     ]);
     if let Value::Array(ref mut tools) = catalog {
         tools.extend(secret_tool_catalog());
+        tools.extend(artifact_tool_catalog());
     }
     catalog
 }
@@ -1070,6 +1075,16 @@ async fn execute_bosun_tool(
             let reply = tokio::select! {
                 reply = call => reply,
                 _ = ended.wait_for(Option::is_some) => mcp_err("cancelled", None),
+            };
+            (reply, None)
+        }
+        _ if ARTIFACT_TOOLS.contains(&tool_name) => {
+            let mut ended = turn.ended.subscribe();
+            let reply = tokio::select! {
+                reply = server.shared.call_artifact_tool(thread_id, tool_name, &args) => reply,
+                _ = ended.wait_for(Option::is_some) => {
+                    mcp_err("stale_session", Some("Artifact session is no longer active."))
+                }
             };
             (reply, None)
         }

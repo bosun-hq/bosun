@@ -322,6 +322,18 @@ pub enum LocalIpcRequest {
     PeerEnvelope {
         envelope: CommandEnvelope,
     },
+    ArtifactPush {
+        thread_id: String,
+        artifact: crate::artifacts::PublishRequest,
+    },
+    ArtifactList {
+        thread_id: String,
+        include_deleted: bool,
+    },
+    ArtifactRemove {
+        thread_id: String,
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

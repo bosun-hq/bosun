@@ -6,6 +6,7 @@ pub const VERSION: &str = env!("BOSUN_VERSION");
 pub const BUILD_COMMIT: Option<&str> = option_env!("BOSUN_BUILD_COMMIT");
 
 pub mod approvals;
+pub mod artifacts;
 mod automation_dispatch;
 pub mod browser_share;
 pub mod config;

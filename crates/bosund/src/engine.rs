@@ -214,7 +214,7 @@ pub struct RunningDaemon {
     pub usage_sources: Arc<UsageSourceStore>,
     pub turn_usage: Arc<TurnUsageLedger>,
     pub direct_bridge: Arc<DeviceDirectBridge>,
-    shared: Arc<EngineShared>,
+    pub(crate) shared: Arc<EngineShared>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     reaper_handle: JoinHandle<()>,
@@ -4034,7 +4034,7 @@ struct EngineTurnDispatcher {
     shared: Arc<EngineShared>,
 }
 
-fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
+pub(crate) fn attachment_thread_scoped(route: DirectRouteTarget, status: Option<&RemoteRelayStatus>) -> bool {
     // Match the desktop's supportsThreadDeletion(). A missing connection is not
     // evidence of a legacy account, and a 400 or 403 must never change scope.
     !matches!((route, status),
@@ -10080,6 +10080,13 @@ async fn handle_local_ipc_request(
             "version": crate::VERSION,
             "runtimes": RuntimeId::ALL,
         })),
+        LocalIpcRequest::ArtifactPush { thread_id, artifact } => {
+            shared.publish_artifact(&thread_id, artifact).await.into()
+        }
+        LocalIpcRequest::ArtifactList { thread_id, include_deleted } => {
+            LocalIpcResponse::ok(shared.list_artifacts(&thread_id, include_deleted))
+        }
+        LocalIpcRequest::ArtifactRemove { thread_id, id } => shared.delete_artifact(&thread_id, &id).into(),
         LocalIpcRequest::TaskList => {
             let tasks = shared
                 .current_orchestrator()
