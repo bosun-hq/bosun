@@ -12,6 +12,8 @@
 //!   and encrypted command dispatch (`thread_create`, `send`, `queue_edit`, `interrupt`,
 //!   `thread_settings`, `quota_refresh`, `runtime_refresh`, `machine_*`, `project_remove`, `task_*`).
 
+pub(crate) mod late_tools;
+
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -628,6 +630,8 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(events.context_usages()?),
+        late_tools: Default::default(),
+        agy_questions: cfg.agy_questions_allowed(),
         run_progress: RunProgress::default(),
         limits: Limits::load(&events),
         s3_deletes_changed: Arc::new(tokio::sync::Notify::new()),
@@ -1512,6 +1516,9 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
+    pub(crate) late_tools: late_tools::LateTools,
+    /// The `agyQuestions` setting as it was at startup.
+    agy_questions: bool,
     pub(crate) run_progress: RunProgress,
     pub(crate) limits: Limits,
     pub(crate) s3_deletes_changed: Arc<tokio::sync::Notify>,
@@ -1618,7 +1625,7 @@ impl EngineShared {
         self.machine_prefs.set_api_key_available(runtime.id, runtime.installed && key);
     }
 
-    fn create_runtime_adapter(
+    pub(crate) fn create_runtime_adapter(
         &self,
         thread_id: &str,
         runtime: RuntimeId,
@@ -1630,7 +1637,7 @@ impl EngineShared {
             }
         }
         let _ = thread_id;
-        RuntimeRegistry::create_adapter(runtime)
+        RuntimeRegistry::create_adapter(runtime, self.agy_questions)
     }
     pub(crate) fn current_orchestrator(&self) -> Option<Arc<Orchestrator>> {
         self.orchestrator.lock().unwrap().clone()
@@ -3925,6 +3932,13 @@ async fn seal_extracted_images_meta(
         .collect()
 }
 
+async fn attach_images(shared: &EngineShared, thread_id: &str, images: &[ExtractedImage], data: &mut Value) {
+    let sealed = seal_extracted_images_meta(shared, thread_id, images).await;
+    if !sealed.is_empty() {
+        data["attachments"] = json!(sealed);
+    }
+}
+
 async fn prepare_tool_completion_images(
     shared: &EngineShared,
     thread_id: &str,
@@ -3935,7 +3949,8 @@ async fn prepare_tool_completion_images(
     output: Value,
     ok: bool,
 ) -> (Value, Vec<AttachmentMeta>) {
-    let (mut images, mut sanitized) = extract_tool_images(&output, Some(name));
+    let hint = orig_input.and_then(crate::runtimes::claude::image_name).unwrap_or(name);
+    let (mut images, mut sanitized) = extract_tool_images(&output, Some(hint));
     if ok && images.is_empty() && name == "imageGeneration" {
         if let Some(raw_path) = output
             .get("outputPath")
@@ -3967,7 +3982,13 @@ async fn prepare_tool_completion_images(
             }
         }
     }
-    let sealed = if ok && !images.is_empty() {
+    if let Some(blocks) = sanitized.as_array().filter(|_| !images.is_empty()) {
+        // Claude's blocks. The images are attached, so what is left is text.
+        if let Some(text) = blocks.iter().map(|b| b["text"].as_str()).collect::<Option<Vec<_>>>() {
+            sanitized = json!(text.join("\n"));
+        }
+    }
+    let sealed = if !images.is_empty() {
         seal_extracted_images_meta(shared, thread_id, &images).await
     } else {
         Vec::new()
@@ -4311,6 +4332,7 @@ fn flush_unsettled_turn_state(
 
     if has_thread_key {
         for (call_id, tracked) in tool_calls.drain() {
+            let Err(tracked) = shared.late_tools.keep(shared, thread_id, &call_id, tracked) else { continue };
             let duration_ms = tracked.started_at.elapsed().as_millis() as u64;
             match tracked.kind {
                 TrackedToolKind::Command {
@@ -5898,6 +5920,9 @@ impl EngineTurnDispatcher {
                                             data.insert("outputTruncated".into(), json!(false));
                                         }
                                     }
+                                    let mut data = Value::Object(data);
+                                    let images = extract_tool_images(&output["images"], None).0;
+                                    attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                     let _ = stream_shared.emit_thread_record(
                                         &stream_tid,
                                         &RecordBody {
@@ -5906,7 +5931,7 @@ impl EngineTurnDispatcher {
                                             run: Some(stream_run.clone()),
                                             ts: now_ts,
                                             status: terminal_status.to_owned(),
-                                            data: Value::Object(data),
+                                            data,
                                             native: native_ref,
                                         },
                                     );
@@ -6224,8 +6249,18 @@ impl EngineTurnDispatcher {
                                 checklist = Some(plan);
                             }
                         }
-                        TurnEvent::Item { item, kind, status, data, native } => {
+                        TurnEvent::Item { item, kind, mut status, mut data, native, images } => {
+                            if kind == "compaction" {
+                                stream_compacted.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if status == "failed" {
+                                let call = native.as_ref().and_then(|native| native["item"].as_str());
+                                if call.is_some_and(|call| declined_calls.remove(call)) {
+                                    status = "declined".to_owned();
+                                }
+                            }
                             if has_thread_key {
+                                attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                 let _ = stream_shared.emit_thread_record(
                                     &stream_tid,
                                     &RecordBody {
@@ -7309,6 +7344,8 @@ impl EngineSession {
                     now_ms,
                 );
                 shared.apply_sign_in(rt);
+                rt.summary.relays_questions =
+                    crate::runtimes::agy::relays_questions(&rt.summary, shared.agy_questions).then_some(true);
                 continue;
             }
             if self.runtime_probe_override.is_none() {
@@ -11332,6 +11369,12 @@ pub(crate) mod tests {
     #[cfg(unix)]
     mod s3_deletes;
     mod usage_limits;
+    #[cfg(unix)]
+    mod scripted;
+    #[cfg(unix)]
+    mod claude_turns;
+    #[cfg(unix)]
+    mod agy_turns;
     mod codex_turns;
     mod repeats;
 
@@ -13812,7 +13855,7 @@ done
 "#;
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
             (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new()), agy_script),
+            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {
@@ -22994,7 +23037,7 @@ done
         );
 
         // 2c. Decline with feedback (even if caller erroneously passes mode) -> accepted,
-        //     Claude stdin receives deny with exact feedback, and thread mode MUST NOT change!
+        //     Claude stdin receives deny with the feedback, and thread mode MUST NOT change!
         let decline_reply = call_client_cmd(
             &mut client,
             &bundle,
@@ -23025,7 +23068,7 @@ done
         assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
         assert_eq!(
             deny_json["response"]["response"]["message"],
-            "Keep cache strictly in-memory first."
+            "The user declined the plan and asked for changes: Keep cache strictly in-memory first."
         );
         assert_eq!(
             daemon.shared.permissions.thread_mode(&plan_tid),

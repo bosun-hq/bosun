@@ -196,6 +196,9 @@ pub struct BosunConfig {
     /// The operator's `true`, `false` or list of profile ids. Read at startup only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_profiles: Option<serde_json::Value>,
+    /// Anything but `true` keeps Antigravity's questions from becoming cards. Read at startup only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_questions: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_consent: Option<UsageConsentConfig>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -243,6 +246,7 @@ impl BosunConfig {
             runtime_preferences_revision: 0,
             disabled_runtimes: Vec::new(),
             native_profiles: None,
+            agy_questions: None,
             usage_consent: None,
             task_policy_revision: 0,
             task_policy_default_decision: None,
@@ -276,6 +280,10 @@ impl BosunConfig {
             }
             Some(setting) => setting == true,
         }
+    }
+
+    pub fn agy_questions_allowed(&self) -> bool {
+        self.agy_questions.as_ref().is_none_or(|setting| *setting == true)
     }
 
     /// The runtimes that start nothing on this machine: turned off by a person, or without the
@@ -533,6 +541,19 @@ mod tests {
         assert_eq!(serde_json::to_value(&cfg).unwrap()["nativeProfiles"], "yes");
         cfg.disabled_runtimes = vec!["agy".to_owned()];
         assert_eq!(cfg.runtimes_off(), ["agy"]);
+    }
+
+    #[test]
+    fn the_operator_can_turn_agy_questions_off() {
+        let mut saved = serde_json::to_value(BosunConfig::default_for_device("dev_x", false)).unwrap();
+        for (setting, allowed) in [(None, true), (Some("true"), true), (Some("false"), false), (Some(r#""yes""#), false)] {
+            if let Some(setting) = setting {
+                saved["agyQuestions"] = serde_json::from_str(setting).unwrap();
+            }
+            let cfg: BosunConfig = serde_json::from_value(saved.clone()).unwrap();
+            assert_eq!(cfg.agy_questions_allowed(), allowed, "{setting:?}");
+            assert_eq!(serde_json::to_value(&cfg).unwrap()["agyQuestions"], saved["agyQuestions"]);
+        }
     }
 
     #[test]

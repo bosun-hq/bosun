@@ -2236,7 +2236,7 @@ async fn handle_session_restart(
         .map(|s| s.runtime)
         .unwrap_or(RuntimeId::Claude);
     // Replace supervisor slot with a fresh clean adapter and cleared native_session_id.
-    let fresh = crate::runtimes::RuntimeRegistry::create_adapter(runtime);
+    let fresh = shared.create_runtime_adapter(&parsed.thread, runtime);
     shared
         .supervisor
         .register(&parsed.thread, fresh, None)

@@ -39,7 +39,7 @@ impl Fixture {
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));
-        let adapter = Arc::new(AgyAcpAdapter::new());
+        let adapter = Arc::new(AgyAcpAdapter::new(true));
         adapter.set_interaction_ctx(RuntimeInteractionCtx {
             broker: Arc::clone(&broker),
             permissions: Arc::clone(&permissions),
@@ -288,4 +288,127 @@ async fn a_rule_the_cli_cannot_enforce_keeps_it_from_running() {
         )
         .unwrap();
     assert_eq!(failure(f.run().await.0).message, outcome::RULES);
+}
+
+/// `question` reports a call of the question tool, and `form` asks with it.
+const QUESTIONS: &str = r#"
+question() { update "{\"sessionUpdate\":\"tool_call_update\",\"toolCallId\":\"$1\",\"name\":\"ask_question\",\"kind\":\"other\",\"status\":\"$2\",\"rawInput\":{\"questions\":[{\"question\":\"$3\",\"options\":[\"EU\"],\"is_multi_select\":false}]}}"; }
+form() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"elicitation/create\",\"params\":{\"sessionId\":\"s1\",\"toolCallId\":\"$2\",\"mode\":\"form\",\"message\":\"$3\",\"requestedSchema\":{\"type\":\"object\",\"properties\":{\"q1\":{\"type\":\"string\",\"title\":\"$3\",\"oneOf\":[{\"const\":\"eu\",\"title\":\"EU\"}]},\"q1_other\":{\"type\":\"string\"}}}}}"; }
+"#;
+
+async fn asking(turn: &str, versions: &'static [&'static str]) -> Fixture {
+    let mut f = Fixture::new(&format!(
+        "*'\"method\":\"session/new\"'*) log \"$opening\"; reply '{{\"sessionId\":\"s1\"}}' ;;\n\
+         *'\"method\":\"session/prompt\"'*)\n{QUESTIONS}\n{turn}\n;;"
+    ));
+    let stub = f.config.binary_override.clone().unwrap();
+    let script = std::fs::read_to_string(&stub).unwrap()
+        .replace("*'\"method\":\"initialize\"'*) ", "*'\"method\":\"initialize\"'*) opening=$line; ");
+    std::fs::write(&stub, script).unwrap();
+    let ctx = f.adapter.hooks.lock().unwrap().interaction_ctx.clone().unwrap();
+    f.adapter = Arc::new(AgyAcpAdapter::relaying(versions));
+    f.adapter.set_interaction_ctx(ctx);
+    f.adapter.start_or_resume(f.config.clone()).await.unwrap();
+    f
+}
+
+fn rows(events: &[TurnEvent]) -> Vec<String> {
+    events.iter().filter_map(|e| match e {
+        TurnEvent::Item { kind, status, data, .. } if kind == "tool_call" => Some(format!("{} {status} {}", data["name"], data["input"])),
+        TurnEvent::Notice { code, .. } => Some(code.clone()),
+        TurnEvent::ToolCallStarted { name, .. } => Some(format!("started {name}")),
+        _ => None,
+    }).collect()
+}
+
+const WITHHELD: &str = r#"{"withheld":"question not shown"}"#;
+
+#[tokio::test]
+async fn questions_of_a_version_that_is_not_listed_are_rejected() {
+    for versions in [&[] as &[&str], &["1.5.24"]] {
+        let f = asking(r#"question t1 in_progress Where
+form 90 t1 Where; IFS= read -r a; log "$a"
+question t1 completed Where
+reply '{"stopReason":"end_turn"}'"#, versions).await;
+        let (result, events) = f.run().await;
+        result.unwrap();
+        let log = f.log();
+        let lines: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+        assert_eq!(lines[0]["params"]["clientCapabilities"], json!({}));
+        assert_eq!(lines[1]["error"]["code"], -32601);
+        assert_eq!(rows(&events), ["agy_question_unavailable".to_owned(), format!("\"ask_question\" completed {WITHHELD}")]);
+    }
+}
+
+#[tokio::test]
+async fn a_question_of_a_listed_version_is_a_card_and_nothing_else() {
+    let f = asking(r#"question t1 in_progress Where
+form 90 t1 Where; IFS= read -r a; log "$a"
+form 91 t1 Where; IFS= read -r a; log "$a"
+question t2 in_progress "Your password"
+form 92 t2 "Your password"; IFS= read -r a; log "$a"
+form 93 t3 Where; IFS= read -r a; log "$a"
+question t1 completed Where
+reply '{"stopReason":"end_turn"}'"#, &["1.5.25"]).await;
+    let (turn, mut rx) = f.start();
+    let mut seen = Vec::new();
+    let (item, request, bind) = loop {
+        match rx.recv().await.unwrap() {
+            TurnEvent::QuestionRequested { item_id, request_id, bind, .. } => break (item_id, request_id, bind),
+            event => seen.push(event),
+        }
+    };
+    let answer = QuestionAnswerEntry { selected: vec!["EU".into()], other: None, note: None };
+    f.broker.resolve_question("thr", &item, &request, &bind, "user", BTreeMap::from([("q1".into(), answer)]), false, "phone").unwrap();
+    let (result, events) = finish(turn, rx).await;
+    result.unwrap();
+    seen.extend(events);
+    let log = f.log();
+    let lines: Vec<Value> = log.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert_eq!(lines[0]["params"]["clientCapabilities"], json!({ "elicitation": { "form": {} } }));
+    let answers: Vec<&Value> = lines[1..].iter().map(|line| &line["result"]).collect();
+    let cancel = json!({ "action": "cancel" });
+    assert_eq!(answers, [&json!({ "action": "accept", "content": { "q1": "eu" } }), &cancel, &cancel, &cancel]);
+    // The second form for the same call, the secret, and the form without a call.
+    assert_eq!(rows(&seen), ["agy_question_unavailable", "agy_secret_unsupported", "agy_question_unavailable"]);
+}
+
+#[tokio::test]
+async fn a_question_the_cli_takes_back_closes_its_card() {
+    let f = asking(r#"question t1 in_progress Where
+form 90 t1 Where; sleep 0.2
+say '{"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":90}}'; IFS= read -r a; log "$a"
+reply '{"stopReason":"end_turn"}'"#, &["1.5.25"]).await;
+    let (result, events) = f.run().await;
+    result.unwrap();
+    let answer: Value = serde_json::from_str(f.log().lines().nth(1).unwrap()).unwrap();
+    assert_eq!(answer["error"]["code"], -32800);
+    assert!(events.iter().any(|e| matches!(e, TurnEvent::QuestionResolved { .. })));
+}
+
+#[tokio::test]
+async fn every_request_gets_a_card_that_can_be_reviewed() {
+    let f = Fixture::open(r#"read_request() { say "{\"jsonrpc\":\"2.0\",\"id\":$1,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"s1\",\"toolCall\":{\"toolCallId\":\"$2\",\"name\":\"read_file\",\"kind\":\"read\"$3},\"options\":[{\"kind\":\"allow_once\",\"optionId\":\"yes\"},{\"kind\":\"reject_once\",\"optionId\":\"no\"}]}}"; }
+read_request 90 t1 ',"rawInput":{"Path":"a.txt"}'; IFS= read -r a; log "$a"
+read_request 91 t2 ''; IFS= read -r a; log "$a"
+reply '{"stopReason":"end_turn"}'"#).await;
+    let (turn, mut rx) = f.start();
+    f.decide(&mut rx, ApprovalChoice::ApproveOnce).await;
+    let (result, events) = finish(turn, rx).await;
+    result.unwrap();
+    assert!(f.log().lines().nth(1).unwrap().contains("cancelled"));
+    assert!(has_notice(&events, "agy_permission_unavailable"));
+}
+
+#[tokio::test]
+async fn a_version_another_thread_stopped_stops_here_too() {
+    let f = Fixture::open(r#"text begun; while [ ! -e "$(dirname "$0")/go" ]; do sleep 0.05; done
+run t1 in_progress ls; IFS= read -r a; reply '{"stopReason":"cancelled"}'"#).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    quarantine::stop(f.dir.path(), "1.5.25", &integrity::Breach { name: "x".into(), kind: "execute".into() });
+    std::fs::write(f.dir.path().join("go"), "").unwrap();
+    let (result, events) = finish(turn, rx).await;
+    assert_eq!(failure(result).message, outcome::QUARANTINED);
+    assert!(has_notice(&events, "agy_quarantined"));
 }

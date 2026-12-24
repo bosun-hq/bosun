@@ -1,7 +1,10 @@
 //! One `agy acp` process: its requests, its reports, and the answers Bosun gives it.
 
 use super::integrity::{Breach, GrantIntegrity};
+use super::questions::{self, Questions};
 use super::*;
+use crate::engine::late_tools::Finish;
+use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
 use crate::runtimes::codex::{codex_approval_outcome as approval_outcome, read_json_line};
 use std::collections::HashSet;
@@ -22,6 +25,7 @@ pub(super) struct AgyHooks {
     pub extras: RuntimeSessionExtras,
     pub mode_override: Option<PermissionMode>,
     pub attachments: Vec<PathBuf>,
+    pub children: Option<Arc<NativeChildren>>,
 }
 
 /// What the CLI last said about its own settings.
@@ -59,6 +63,8 @@ pub(super) enum Halt {
     Rules,
     Drift,
     Breach,
+    /// Another thread found a breach of this version.
+    Quarantine,
 }
 
 impl Halt {
@@ -74,6 +80,11 @@ impl Halt {
                 "agy_mode_changed",
                 "Antigravity left its approval mode; Bosun stopped the turn and granted nothing further",
             ),
+            Halt::Quarantine => (
+                "quarantined",
+                "agy_quarantined",
+                "This Antigravity version was stopped on this writer because it reported an action that did not match Bosun's answer to its request.",
+            ),
             Halt::Breach => (
                 "quarantined",
                 "agy_unmediated_action",
@@ -85,13 +96,13 @@ impl Halt {
 
 enum Card {
     Approval(String),
-    Question(String),
+    /// With the ID of the CLI's own request.
+    Question(String, Value),
 }
 
 pub(super) struct Link {
     thread_id: String,
     cwd: PathBuf,
-    fallback_mode: PermissionMode,
     runtime_gen: String,
     hooks: Arc<StdMutex<AgyHooks>>,
     /// Wakes the running turn after a stop.
@@ -108,8 +119,18 @@ pub(super) struct Link {
     events: StdMutex<Option<mpsc::UnboundedSender<TurnEvent>>>,
     tools: StdMutex<HashMap<String, Value>>,
     started: StdMutex<HashSet<String>>,
-    /// Calls of earlier turns. What they still report belongs to no running turn.
+    /// Calls that were still running when their turn ended, as last reported.
+    late: StdMutex<HashMap<String, Value>>,
+    /// Calls that ended, or that nothing is shown of any more.
     closed: StdMutex<HashSet<String>>,
+    refused: StdMutex<HashSet<String>>,
+    /// Files an edit names that did not exist when it was first reported.
+    absent: StdMutex<HashMap<String, HashSet<PathBuf>>>,
+    /// Whether this version's questions become cards. Otherwise they are rejected.
+    relaying: bool,
+    questions: StdMutex<Questions>,
+    /// Question cards whose request the CLI took back.
+    withdrawn: StdMutex<HashSet<String>>,
     tool_changed: Notify,
     integrity: StdMutex<GrantIntegrity>,
     pub native: StdMutex<Native>,
@@ -253,6 +274,15 @@ impl Link {
         hooks.interaction_ctx.as_ref().is_some_and(|ctx| ctx.permissions.has_restrictive_rule(&self.policy_scope(ctx)))
     }
 
+    /// Why the CLI may not go on, although it did nothing wrong here.
+    pub(super) fn fence(&self) -> Option<Halt> {
+        let version = guard(&self.version).clone();
+        if self.data_dir().zip(version).is_some_and(|(dir, version)| quarantine::stopped(&dir, &version)) {
+            return Some(Halt::Quarantine);
+        }
+        self.rules_apply().then_some(Halt::Rules)
+    }
+
     fn policy_scope(&self, ctx: &RuntimeInteractionCtx) -> PolicyEvalContext {
         PolicyEvalContext {
             project: ctx.project_id.clone(),
@@ -284,9 +314,17 @@ impl Link {
         if let Some(breach) = breach {
             self.breached(&breach).await;
         }
-        guard(&self.tools).clear();
-        let started = std::mem::take(&mut *guard(&self.started));
-        guard(&self.closed).extend(started);
+        let mut tools = std::mem::take(&mut *guard(&self.tools));
+        for event in guard(&self.questions).present(&self.thread_id, &tools) {
+            self.emit(event);
+        }
+        let children = self.children().filter(|_| self.is_alive());
+        for call in std::mem::take(&mut *guard(&self.started)) {
+            match tools.remove(&call).filter(|_| children.as_ref().is_some_and(|c| c.expect_tool(&call))) {
+                Some(state) => drop(guard(&self.late).insert(call, state)),
+                None => drop(guard(&self.closed).insert(call)),
+            }
+        }
         *guard(&self.events) = None;
     }
 
@@ -297,7 +335,7 @@ impl Link {
         for card in std::mem::take(&mut *guard(&self.cards)) {
             match card {
                 Card::Approval(id) => ctx.broker.cancel_approval(&self.thread_id, &id, reason),
-                Card::Question(id) => ctx.broker.cancel_question(&self.thread_id, &id),
+                Card::Question(id, _) => ctx.broker.cancel_question(&self.thread_id, &id),
             }
         }
     }
@@ -339,8 +377,16 @@ impl Link {
         }
     }
 
+    fn children(&self) -> Option<Arc<NativeChildren>> {
+        guard(&self.hooks).children.clone()
+    }
+
     fn warn(&self, code: &str, text: &str) {
-        self.emit(TurnEvent::Notice { level: "warning".into(), code: code.into(), text: text.into() });
+        if guard(&self.events).is_some() {
+            self.emit(TurnEvent::Notice { level: "warning".into(), code: code.into(), text: text.into() });
+        } else if let Some(children) = self.children() {
+            children.warn(code, text);
+        }
     }
 
     // ── what the CLI writes ─────────────────────────────────────────────────
@@ -359,21 +405,25 @@ impl Link {
         match (method, id) {
             ("session/update", _) if !foreign => self.update(params).await,
             ("session/request_permission", Some(id)) => self.permission(id, params, foreign).await,
-            ("elicitation/create", Some(id)) if !foreign => {
-                let (link, params) = (Arc::clone(self), params.clone());
-                let answer = tokio::spawn(async move { link.answer_question(id, params).await });
-                guard(&self.answers).push(answer);
+            ("elicitation/create", Some(id)) if self.relaying => self.question(id, params).await,
+            ("$/cancel_request", None) => self.withdraw_question(&params["requestId"]),
+            (method, Some(id)) if method.to_ascii_lowercase().contains("elicit") => {
+                let running = self.accepting.load(Ordering::SeqCst) && guard(&self.session).as_deref() == params["sessionId"].as_str();
+                if running && method == "elicitation/create" {
+                    guard(&self.questions).noticed(params["toolCallId"].as_str(), questions::UNAVAILABLE);
+                    self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
+                } else if running {
+                    self.warn("native_secret_unsupported", "Antigravity requested unsupported input through ACP");
+                }
+                self.reject(&id, -32601, "Elicitation is unsupported").await;
             }
-            (_, Some(id)) => {
-                self.write(&json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32601, "message": "Unsupported ACP request" }
-                }))
-                .await;
-            }
+            (_, Some(id)) => self.reject(&id, -32601, "Unsupported ACP request").await,
             _ => {}
         }
+    }
+
+    async fn reject(&self, id: &Value, code: i64, message: &str) {
+        self.write(&json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })).await;
     }
 
     fn response(&self, mut frame: Value) {
@@ -439,17 +489,45 @@ impl Link {
             return;
         };
         let breach = guard(&self.integrity).observe(&call_id, update);
-        if guard(&self.events).is_none() || guard(&self.closed).contains(&call_id) {
-            return;
+        let late = guard(&self.late).remove(&call_id);
+        if let Some(before) = late {
+            self.late_update(&call_id, merge_acp_tool_call(Some(&before), update));
+        } else if !guard(&self.closed).contains(&call_id) {
+            if guard(&self.events).is_some() {
+                let merged = self.merge(&call_id, update);
+                self.tool_changed.notify_waiters();
+                if !guard(&self.questions).track(&call_id, &merged, true) {
+                    self.show(&call_id, update, &merged);
+                }
+            } else {
+                guard(&self.questions).track(&call_id, update, false);
+            }
         }
-        let merged = self.merge(&call_id, update);
-        self.tool_changed.notify_waiters();
-        self.show(&call_id, update, &merged);
         if let Some(breach) = breach {
             self.breached(&breach).await;
-        } else if self.accepting.load(Ordering::SeqCst) && self.rules_apply() {
-            self.stop(Halt::Rules).await;
+        } else if let Some(halt) = self.fence().filter(|_| self.accepting.load(Ordering::SeqCst)) {
+            self.stop(halt).await;
         }
+    }
+
+    /// Finishes the row in the run the call started in.
+    fn late_update(&self, call_id: &str, merged: Value) {
+        let Some(ok) = ended(&merged) else {
+            guard(&self.late).insert(call_id.to_owned(), merged);
+            return;
+        };
+        guard(&self.closed).insert(call_id.to_owned());
+        let Some(children) = self.children() else { return };
+        let status = if ok { "completed" } else if guard(&self.refused).contains(call_id) { "declined" } else { "failed" };
+        let row = (merged["kind"] == "edit").then(|| {
+            let absent = guard(&self.absent).remove(call_id).unwrap_or_default();
+            let (changes, input) = edit_row(&merged, &absent, ok, &self.cwd);
+            match changes {
+                Some(changes) => ("file_change", json!({ "changes": changes })),
+                None => ("tool_call", json!({ "server": "agy", "name": UNKNOWN_EDIT, "input": input, "output": null })),
+            }
+        });
+        children.finish_tool(call_id, Finish { status, output: extract_acp_tool_output(&merged), row });
     }
 
     fn merge(&self, call_id: &str, update: &Value) -> Value {
@@ -461,18 +539,32 @@ impl Link {
 
     fn show(&self, call_id: &str, update: &Value, merged: &Value) {
         let call_id = call_id.to_owned();
-        let status = merged["status"].as_str();
-        let terminal = matches!(status, Some("completed" | "failed"));
+        let done = ended(merged);
         let name = merged["name"].as_str().or_else(|| merged["title"].as_str()).unwrap_or("tool").to_owned();
-        if guard(&self.started).insert(call_id.clone()) {
-            let input = merged.get("rawInput").or_else(|| merged.get("args")).cloned().unwrap_or(Value::Null);
+        let first = guard(&self.started).insert(call_id.clone());
+        if merged["kind"] == "edit" {
+            if first {
+                let missing = edit_paths(merged).filter(|path| path.symlink_metadata().is_err()).collect();
+                guard(&self.absent).insert(call_id.clone(), missing);
+            }
+            // What an edit did is known when it ends, so it has no row before that.
+            if let Some(ok) = done {
+                self.show_edit(call_id, &name, merged, ok);
+            }
+            return;
+        }
+        if first {
+            let mut input = merged.get("rawInput").or_else(|| merged.get("args")).cloned().unwrap_or(Value::Null);
+            if merged["kind"] == "execute" && !input["CommandLine"].is_string() && !input["command"].is_string() {
+                input = json!({ "command": merged["title"].as_str().unwrap_or("") });
+            }
             self.emit(TurnEvent::ToolCallStarted {
                 call_id: call_id.clone(),
                 name: name.clone(),
                 kind: map_acp_tool_kind(merged["kind"].as_str()).to_owned(),
                 input,
             });
-        } else if !terminal {
+        } else if done.is_none() {
             let progress = ["message", "progress", "statusText", "title"]
                 .iter()
                 .find_map(|key| update[*key].as_str())
@@ -482,18 +574,41 @@ impl Link {
                 self.emit(TurnEvent::ToolCallProgress { call_id: call_id.clone(), message: message.to_owned() });
             }
         }
-        if terminal {
+        if let Some(ok) = done {
             self.emit(TurnEvent::ToolCallCompleted {
                 call_id: call_id.clone(),
                 name,
                 output: extract_acp_tool_output(merged),
-                is_error: status == Some("failed"),
+                is_error: !ok,
                 diff: extract_acp_tool_diff(merged.get("content"), &self.cwd),
             });
-            guard(&self.tools).remove(&call_id);
-            guard(&self.started).remove(&call_id);
-            guard(&self.closed).insert(call_id);
+            self.close_call(call_id);
         }
+    }
+
+    fn show_edit(&self, call_id: String, name: &str, merged: &Value, ok: bool) {
+        let absent = guard(&self.absent).remove(&call_id).unwrap_or_default();
+        let (changes, input) = edit_row(merged, &absent, ok, &self.cwd);
+        let (kind, name, input, output, diff) = match changes {
+            Some(changes) => {
+                let changes = json!({ "changes": changes });
+                ("file_change", name, changes.clone(), changes, extract_acp_tool_diff(merged.get("content"), &self.cwd))
+            }
+            None => ("agy", UNKNOWN_EDIT, input, Value::Null, None),
+        };
+        self.emit(TurnEvent::ToolCallStarted {
+            call_id: call_id.clone(), name: name.to_owned(), kind: kind.to_owned(), input,
+        });
+        self.emit(TurnEvent::ToolCallCompleted {
+            call_id: call_id.clone(), name: name.to_owned(), output, is_error: !ok, diff,
+        });
+        self.close_call(call_id);
+    }
+
+    fn close_call(&self, call_id: String) {
+        guard(&self.tools).remove(&call_id);
+        guard(&self.started).remove(&call_id);
+        guard(&self.closed).insert(call_id);
     }
 
     // ── permissions ─────────────────────────────────────────────────────────
@@ -503,8 +618,7 @@ impl Link {
     async fn permission(self: &Arc<Self>, id: Value, params: &Value, foreign: bool) {
         let tool_call = &params["toolCall"];
         let tool = tool_call["toolCallId"].as_str().filter(|t| !t.is_empty() && !foreign).map(str::to_owned);
-        let allow_once = find_allow_once_option_id(params);
-        let (Some(tool), Some(allow_once)) = (tool, allow_once) else {
+        let (Some(tool), Some((allow_once, reject_once))) = (tool, one_time_options(params)) else {
             if !foreign {
                 self.warn(
                     "agy_permission_unavailable",
@@ -524,15 +638,19 @@ impl Link {
             self.write(&acp_cancelled_permission_reply(&id)).await;
             return;
         }
+        // It asks again, so from now on it belongs to this turn.
         guard(&self.closed).remove(&tool);
-        let question = merged["name"] == AGY_QUESTION_TOOL;
+        if guard(&self.late).remove(&tool).is_some() {
+            if let Some(children) = self.children() {
+                children.close_tools(Some(&tool));
+            }
+        }
+        let question = merged["name"] == questions::TOOL;
         let hidden = question || acp_permission_has_meta(params);
         if hidden || !self.accepting.load(Ordering::SeqCst) {
-            if question {
-                self.warn(
-                    "agy_question_unavailable",
-                    "A question from Antigravity could not be shown; Bosun did not answer it for you",
-                );
+            if question && guard(&self.events).is_some() {
+                guard(&self.questions).noticed(Some(&tool), questions::UNAVAILABLE);
+                self.warn(questions::UNAVAILABLE.0, questions::UNAVAILABLE.1);
             } else if hidden {
                 self.warn(
                     "agy_permission_unavailable",
@@ -542,14 +660,19 @@ impl Link {
             self.answer(&tool, &id, &merged, None).await;
             return;
         }
-        if self.rules_apply() {
-            self.stop(Halt::Rules).await;
+        if let Some(halt) = self.fence() {
+            self.stop(halt).await;
+            self.answer(&tool, &id, &merged, None).await;
+            return;
+        }
+        if (known.is_none() && tool_call["rawInput"].is_null()) || bound_action(&merged).to_string().len() > CARD_ACTION_BYTES {
+            self.warn("agy_permission_unavailable", "Antigravity did not provide a reviewable one-time permission request");
             self.answer(&tool, &id, &merged, None).await;
             return;
         }
         self.merge(&tool, tool_call);
-        let (link, params) = (Arc::clone(self), params.clone());
-        let answer = tokio::spawn(async move { link.answer_permission(id, tool, allow_once, params).await });
+        let link = Arc::clone(self);
+        let answer = tokio::spawn(async move { link.answer_permission(id, tool, allow_once, reject_once).await });
         guard(&self.answers).push(answer);
     }
 
@@ -559,7 +682,10 @@ impl Link {
         // The grant is known before the CLI can act on it.
         let allowed = option.is_some_and(|(allow, _)| allow);
         guard(&self.integrity).answered(tool, id, allowed, merged);
-        if !allowed {
+        if allowed {
+            guard(&self.refused).remove(tool);
+        } else {
+            guard(&self.refused).insert(tool.to_owned());
             self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
         }
         let reply = option.map_or_else(
@@ -569,41 +695,20 @@ impl Link {
         self.write(&reply).await;
     }
 
-    async fn answer_permission(&self, id: Value, tool: String, allow_once: String, params: Value) {
-        let reject = option_id(&params, "reject_once");
-        let declined = reject.as_deref().map(|option| (false, option));
+    async fn answer_permission(&self, id: Value, tool: String, allow_once: String, reject_once: String) {
+        let declined = Some((false, reject_once.as_str()));
         loop {
             let merged = guard(&self.tools).get(&tool).cloned().unwrap_or(Value::Null);
             guard(&self.integrity).published(&tool, &id, &merged);
-            let (ctx, mode) = {
-                let hooks = guard(&self.hooks);
-                (hooks.interaction_ctx.clone(), hooks.mode_override)
-            };
-            let Some(ctx) = ctx else {
-                let reply = build_acp_permission_reply(&id, &params, mode.unwrap_or(self.fallback_mode));
-                let allowed = reply["result"]["outcome"]["outcome"] == "selected";
-                self.answer(&tool, &id, &merged, allowed.then_some((true, &allow_once))).await;
+            let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else {
+                self.answer(&tool, &id, &merged, None).await;
                 return;
             };
             let root = ctx.project_root.clone().unwrap_or_else(|| self.cwd.clone());
             let bound = bound_action(&merged);
-            let (mut policy, kind, label, action, summary, mut detail, exact_key) =
+            // Every request gets a card: rules that allow are not applied to what the CLI asks (§10.5).
+            let (policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
-            if kind == ApprovalType::FileChange {
-                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, None).await;
-            }
-            let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
-            match ctx.permissions.evaluate(mode, &policy, &self.policy_scope(&ctx)) {
-                RuleEffect::Allow => {
-                    self.answer(&tool, &id, &merged, Some((true, &allow_once))).await;
-                    return;
-                }
-                RuleEffect::Deny => {
-                    self.answer(&tool, &id, &merged, declined).await;
-                    return;
-                }
-                RuleEffect::Ask => {}
-            }
 
             let request_id = new_interaction_id("apr");
             let item_id = new_interaction_id("itm");
@@ -692,27 +797,49 @@ impl Link {
 
     // ── questions ───────────────────────────────────────────────────────────
 
-    async fn answer_question(&self, id: Value, params: Value) {
-        let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
-        let ctx = guard(&self.hooks).interaction_ctx.clone();
-        let Some(form) = parse_acp_elicitation_form(&params).filter(|_| self.accepting.load(Ordering::SeqCst)) else {
-            self.warn(
-                "agy_question_unavailable",
-                "A question from Antigravity could not be shown; Bosun did not answer it for you",
-            );
-            self.write(&reply(json!({ "action": "cancel" }))).await;
-            return;
+    async fn question(self: &Arc<Self>, id: Value, params: &Value) {
+        let own = guard(&self.session).as_deref() == params["sessionId"].as_str();
+        let tool = params["toolCallId"].as_str().unwrap_or("");
+        let call = guard(&self.tools).get(tool).cloned();
+        let accepting = self.accepting.load(Ordering::SeqCst);
+        let open = guard(&self.cards).iter().filter(|card| matches!(card, Card::Question(..))).count();
+        let form = if own && guard(&self.events).is_some() {
+            guard(&self.questions).form(tool, call.as_ref(), params, accepting, open < questions::OPEN_CARDS)
+        } else {
+            Err(None)
         };
-        if form_contains_secret_cue(&params, &form) {
-            self.warn(
-                "agy_secret_unsupported",
-                "A question from Antigravity reads as asking for a credential, so Bosun did not show or answer it",
-            );
-            self.write(&reply(json!({ "action": "decline" }))).await;
-            return;
+        match form {
+            Ok(form) => {
+                let link = Arc::clone(self);
+                let answer = tokio::spawn(async move { link.answer_question(id, form).await });
+                guard(&self.answers).push(answer);
+            }
+            Err(notice) => {
+                if let Some((code, text)) = notice {
+                    self.warn(code, text);
+                }
+                self.write(&json!({ "jsonrpc": "2.0", "id": id, "result": { "action": "cancel" } })).await;
+            }
         }
-        let Some(ctx) = ctx else {
-            self.write(&reply(json!({ "action": "decline" }))).await;
+    }
+
+    /// The CLI takes one of its questions back.
+    fn withdraw_question(&self, request: &Value) {
+        let mut cards = guard(&self.cards);
+        let found = cards.iter().position(|card| matches!(card, Card::Question(_, id) if id == request));
+        let Some(Card::Question(card, _)) = found.map(|at| cards.remove(at)) else { return };
+        drop(cards);
+        let ctx = guard(&self.hooks).interaction_ctx.clone();
+        if let Some(ctx) = ctx {
+            guard(&self.withdrawn).insert(card.clone());
+            ctx.broker.cancel_question(&self.thread_id, &card);
+        }
+    }
+
+    async fn answer_question(&self, id: Value, form: questions::Form) {
+        let reply = |result: Value| json!({ "jsonrpc": "2.0", "id": id, "result": result });
+        let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else {
+            self.write(&reply(json!({ "action": "cancel" }))).await;
             return;
         };
         let questions = form.to_question_defs();
@@ -735,18 +862,23 @@ impl Link {
             bind,
             questions: shown,
         });
-        self.open_card(Card::Question(request_id.clone()));
+        self.open_card(Card::Question(request_id.clone(), id.clone()));
         let resolution = answered.await.ok();
+        guard(&self.cards).retain(|card| !matches!(card, Card::Question(open, _) if *open == request_id));
         let (declined, result) = match &resolution {
             Some(answer) if answer.decline => (true, json!({ "action": "decline" })),
             Some(answer) if !answer.cancelled => {
-                let content = Value::Object(form.build_accept_content(&answer.answer));
+                let content = Value::Object(form.content(&answer.answer));
                 (false, json!({ "action": "accept", "content": content }))
             }
             _ => (true, json!({ "action": "cancel" })),
         };
+        if guard(&self.withdrawn).remove(&request_id) {
+            self.reject(&id, -32800, "Request cancelled").await;
+        } else {
+            self.write(&reply(result)).await;
+        }
         self.emit(TurnEvent::QuestionResolved { item_id, request_id, declined, resolution });
-        self.write(&reply(result)).await;
     }
 }
 
@@ -760,11 +892,68 @@ fn bound_action(merged: &Value) -> Value {
     action
 }
 
-/// The one option of `kind`. Two of a kind don't say which one Bosun would select.
-pub(super) fn option_id(params: &Value, kind: &str) -> Option<String> {
-    let mut found = params["options"].as_array()?.iter().filter(|o| o["kind"] == kind);
-    let option = found.next().filter(|_| found.next().is_none())?;
-    option["optionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+/// The one option that allows and the one that refuses, both only this time. Options that leave open
+/// which one Bosun would select can't be answered.
+pub(super) fn one_time_options(params: &Value) -> Option<(String, String)> {
+    let options = params["options"].as_array()?;
+    let ids: HashSet<&str> = options.iter().filter_map(|o| o["optionId"].as_str()).filter(|id| !id.is_empty()).collect();
+    let one = |kind: &str| {
+        let mut found = options.iter().filter(|o| o["kind"] == kind);
+        let option = found.next().filter(|_| found.next().is_none())?;
+        option["optionId"].as_str().map(str::to_owned)
+    };
+    if ids.len() != options.len() {
+        return None;
+    }
+    Some((one("allow_once")?, one("reject_once")?))
+}
+
+/// Whether the call ended, and then whether it succeeded.
+fn ended(call: &Value) -> Option<bool> {
+    match call["status"].as_str() {
+        Some("completed") => Some(true),
+        Some("failed") => Some(false),
+        _ => None,
+    }
+}
+
+const UNKNOWN_EDIT: &str = "edit (prior content unknown)";
+/// The largest action a card carries.
+const CARD_ACTION_BYTES: usize = 391_680;
+
+fn edit_paths(call: &Value) -> impl Iterator<Item = PathBuf> + '_ {
+    let blocks = call["content"].as_array().into_iter().flatten();
+    blocks.filter(|b| b["type"] == "diff").filter_map(|b| b["path"].as_str().map(PathBuf::from))
+}
+
+/// The changes of an edit that ended. Without the text before, or evidence that the file is new, what it
+/// replaced is unknown: then only the second value, what was written, can be shown.
+fn edit_row(call: &Value, absent: &HashSet<PathBuf>, ok: bool, cwd: &Path) -> (Option<Value>, Value) {
+    let blocks: Vec<&Value> = call["content"].as_array().into_iter().flatten().collect();
+    let shown = |block: &Value| {
+        let path = block["path"].as_str().unwrap_or("");
+        Path::new(path).strip_prefix(cwd).ok().and_then(Path::to_str).unwrap_or(path).to_owned()
+    };
+    let known = |block: &&Value| {
+        let path = Path::new(block["path"].as_str().unwrap_or(""));
+        block["oldText"].is_string() || (ok && absent.contains(path) && path.symlink_metadata().is_ok())
+    };
+    let diffs = blocks.iter().all(|b| b["type"] == "diff" && b["path"].is_string() && b["newText"].is_string());
+    if !blocks.is_empty() && diffs && blocks.iter().all(known) {
+        let changes = blocks.iter().map(|block| {
+            let (path, before) = (shown(block), block["oldText"].as_str());
+            let kind = if before.is_some() { "update" } else { "add" };
+            json!({ "path": path, "kind": kind,
+                "diff": unified_diff_hunk(before.unwrap_or(""), block["newText"].as_str().unwrap_or("")) })
+        });
+        return (Some(changes.collect()), Value::Null);
+    }
+    let changes: Vec<Value> = if diffs {
+        blocks.iter().map(|block| json!({ "path": shown(block), "newText": block["newText"] })).collect()
+    } else {
+        Vec::new()
+    };
+    (None, json!({ "tool": call["name"].as_str().unwrap_or("tool"), "changes": changes }))
 }
 
 pub(super) struct AcpProcess {
@@ -778,10 +967,10 @@ impl AcpProcess {
         binary: &Path,
         cwd: &Path,
         thread_id: String,
-        fallback_mode: PermissionMode,
         hooks: Arc<StdMutex<AgyHooks>>,
         signal: Arc<Notify>,
         group: &AgentGroup,
+        relaying: bool,
     ) -> Result<Self, AdapterError> {
         let env = agy_launch_env_with_extra(&guard(&hooks).extras.extra_env);
         // Only ever `acp`: `--dangerously-skip-permissions`, `--sandbox` and the like take the
@@ -804,7 +993,6 @@ impl AcpProcess {
         let link = Arc::new(Link {
             thread_id,
             cwd: cwd.to_path_buf(),
-            fallback_mode,
             runtime_gen: new_interaction_id("gen"),
             hooks,
             signal,
@@ -820,6 +1008,12 @@ impl AcpProcess {
             tools: Default::default(),
             started: Default::default(),
             closed: Default::default(),
+            late: Default::default(),
+            refused: Default::default(),
+            absent: Default::default(),
+            relaying,
+            questions: Default::default(),
+            withdrawn: Default::default(),
             tool_changed: Notify::new(),
             integrity: Default::default(),
             native: Default::default(),
@@ -843,6 +1037,9 @@ impl AcpProcess {
             reader.alive.store(false, Ordering::SeqCst);
             // Dropping the senders tells every waiting request that the process is gone.
             guard(&reader.pending).clear();
+            if let Some(children) = reader.children() {
+                children.close_tools(None);
+            }
         });
         Ok(Self { group, child: Mutex::new(child), link })
     }

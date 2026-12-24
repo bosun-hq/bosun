@@ -28,7 +28,7 @@ use crate::approvals::{
     classify_approval_path, compute_bind_digest, compute_exact_action_key, compute_question_bind,
     denied_project_component, sha256_b64u, ActionKind, ApprovalChoice, ApprovalPolicyAction,
     ApprovalScope, ApprovalType, PendingApprovalDetails, PolicyEvalContext, QuestionAnswerEntry,
-    QuestionDef, QuestionOptionDef, RuleEffect,
+    QuestionDef, QuestionOptionDef,
 };
 use crate::config::user_home;
 use crate::protocol::{
@@ -37,7 +37,7 @@ use crate::protocol::{
 use crate::runtimes::agent_group::AgentGroup;
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::runtimes::{
-    build_unified_diff, format_attachment_prompt_suffix, is_native_secret_prompt,
+    build_unified_diff, unified_diff_hunk, format_attachment_prompt_suffix, is_native_secret_prompt,
     is_secret_text_heuristic, merge_extra_env, model_effort_str, new_interaction_id,
     parse_shell_command_segments, scrubbed_base_env, AdapterError, AdapterFuture, RuntimeAdapter,
     RuntimeInteractionCtx, RuntimeSessionConfig, RuntimeSessionExtras, TurnEvent, TurnRequest,
@@ -51,8 +51,9 @@ mod lifecycle_tests;
 mod link;
 mod outcome;
 mod quarantine;
+pub(crate) mod questions;
 
-use link::{option_id, AcpProcess, AgyHooks, Halt};
+use link::{AcpProcess, AgyHooks, Halt};
 
 pub const AGY_DISABLE_AUTO_UPDATE_ENV: &str = "AGY_CLI_DISABLE_AUTO_UPDATE";
 pub const AGY_MINIMUM_VERSION: &str = "1.5.25";
@@ -113,6 +114,14 @@ pub const TOKEN_COUNTERS: [&str; 5] = [
 /// Whether this machine stopped `version` after a breach.
 pub(crate) fn quarantined(data_dir: &Path, version: &str) -> Option<crate::protocol::AgyBuildState> {
     quarantine::state(data_dir, version)
+}
+
+/// Whether questions of the installed CLI become cards, as clients tell the person before the first use.
+pub(crate) fn relays_questions(agy: &crate::protocol::RuntimeSummary, allowed: bool) -> bool {
+    allowed
+        && agy.build_state.is_none()
+        && agy.login != crate::protocol::LoginState::LoggedOut
+        && agy.version.as_deref().is_some_and(|version| questions::RELAYED_VERSIONS.contains(&version))
 }
 
 /// Scrubbed launch environment for every `agy` subprocess, ALWAYS setting
@@ -595,282 +604,6 @@ pub fn apply_agy_usage_reading(
 // `agy acp` JSON-RPC 2.0 Adapter Driver (Interactive Permissions, Forms, Tools)
 // ---------------------------------------------------------------------------
 
-const AGY_QUESTION_TOOL: &str = "ask_question";
-const ACP_FORM_MAX_QUESTIONS: usize = 4;
-const ACP_FORM_MAX_OPTIONS: usize = 16;
-
-#[derive(Debug, Clone)]
-pub struct ParsedAcpFormQuestion {
-    pub id: String,
-    pub other_id: Option<String>,
-    pub prompt: String,
-    pub multi_select: bool,
-    pub allow_other: bool,
-    /// `(const_value, display_label)`
-    pub options: Vec<(String, String)>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ParsedAcpForm {
-    pub questions: Vec<ParsedAcpFormQuestion>,
-}
-
-impl ParsedAcpForm {
-    pub fn to_question_defs(&self) -> Vec<QuestionDef> {
-        self.questions
-            .iter()
-            .map(|q| QuestionDef {
-                id: q.id.clone(),
-                header: None,
-                prompt: q.prompt.clone(),
-                multi_select: q.multi_select,
-                allow_other: q.allow_other,
-                options: q
-                    .options
-                    .iter()
-                    .map(|(_, label)| QuestionOptionDef {
-                        label: label.clone(),
-                        description: None,
-                        recommended: false,
-                        preview: None,
-                    })
-                    .collect(),
-            })
-            .collect()
-    }
-
-    /// Formats resolved Bosun answers into ACP `elicitation/create` `accept` `content`,
-    /// mapping displayed option labels back to their schema `const` values (matching
-    /// `formContent` in `apps/bosund/src/adapters/acp/elicitation.ts`).
-    pub fn build_accept_content(
-        &self,
-        answer: &BTreeMap<String, QuestionAnswerEntry>,
-    ) -> Map<String, Value> {
-        let mut content = Map::new();
-        for q in &self.questions {
-            let Some(entry) = answer.get(&q.id) else {
-                continue;
-            };
-            if !entry.selected.is_empty() {
-                let const_vals: Vec<String> = q
-                    .options
-                    .iter()
-                    .filter(|(_, label)| entry.selected.contains(label))
-                    .map(|(const_val, _)| const_val.clone())
-                    .collect();
-                if !const_vals.is_empty() {
-                    if q.multi_select {
-                        content.insert(q.id.clone(), json!(const_vals));
-                    } else {
-                        content.insert(q.id.clone(), json!(const_vals[0]));
-                    }
-                }
-            }
-            if let Some(ref other) = entry.other {
-                if !other.trim().is_empty() {
-                    let target_key = q.other_id.as_ref().unwrap_or(&q.id);
-                    content.insert(target_key.clone(), json!(other));
-                }
-            }
-        }
-        content
-    }
-}
-
-fn parse_agy_form_key(name: &str) -> Option<(usize, bool)> {
-    let rest = name.strip_prefix('q')?;
-    let (digits, other) = if let Some(prefix) = rest.strip_suffix("_other") {
-        (prefix, true)
-    } else {
-        (rest, false)
-    };
-    if digits.is_empty() || digits.starts_with('0') || !digits.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let idx = digits.parse::<usize>().ok()?;
-    (idx >= 1).then_some((idx, other))
-}
-
-fn parse_acp_choice_options(raw: Option<&Value>) -> Option<Vec<(String, String)>> {
-    let arr = raw?.as_array()?;
-    if arr.is_empty() || arr.len() > ACP_FORM_MAX_OPTIONS {
-        return None;
-    }
-    let mut out = Vec::with_capacity(arr.len());
-    for entry in arr {
-        let obj = entry.as_object()?;
-        let const_val = obj
-            .get("const")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())?;
-        let title = obj
-            .get("title")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())?;
-        if out.iter().any(|(c, l)| c == const_val || l == title) {
-            return None;
-        }
-        out.push((const_val.to_owned(), title.to_owned()));
-    }
-    Some(out)
-}
-
-fn form_contains_secret_cue(params: &Value, form: &ParsedAcpForm) -> bool {
-    if is_native_secret_prompt(params) {
-        return true;
-    }
-    if let Some(msg) = params.get("message").and_then(Value::as_str) {
-        if is_secret_text_heuristic(msg) {
-            return true;
-        }
-    }
-    for q in &form.questions {
-        if is_secret_text_heuristic(&q.prompt) {
-            return true;
-        }
-        if q.options.iter().any(|(_, l)| is_secret_text_heuristic(l)) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Parses ACP `elicitation/create` params (`mode == "form"`) into a structured `ParsedAcpForm`.
-/// Supports Agy's `q<N>` / `q<N>_other` grammar (`oneOf` / `items.anyOf` with `{ const, title }`)
-/// as well as simple flat string/enum schema properties.
-pub fn parse_acp_elicitation_form(params: &Value) -> Option<ParsedAcpForm> {
-    if params.get("mode").and_then(Value::as_str) != Some("form") {
-        return None;
-    }
-    let schema = params.get("requestedSchema")?.as_object()?;
-    if schema.get("type").and_then(Value::as_str) != Some("object") {
-        return None;
-    }
-    let props = schema.get("properties")?.as_object()?;
-    if props.is_empty() {
-        return None;
-    }
-
-    let message = params
-        .get("message")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .trim();
-
-    // First try Agy's canonical indexed `q<N>` + `q<N>_other` grammar.
-    let mut pairs: BTreeMap<usize, (Option<(String, &Value)>, Option<(String, &Value)>)> =
-        BTreeMap::new();
-    let mut all_agy_keys = true;
-    for (name, field) in props {
-        if let Some((idx, is_other)) = parse_agy_form_key(name) {
-            let slot = pairs.entry(idx).or_insert((None, None));
-            if is_other {
-                if slot.1.is_some() {
-                    all_agy_keys = false;
-                    break;
-                }
-                slot.1 = Some((name.clone(), field));
-            } else {
-                if slot.0.is_some() {
-                    all_agy_keys = false;
-                    break;
-                }
-                slot.0 = Some((name.clone(), field));
-            }
-        } else {
-            all_agy_keys = false;
-            break;
-        }
-    }
-
-    let mut questions = Vec::new();
-    let mut titles = Vec::new();
-
-    if all_agy_keys && !pairs.is_empty() {
-        for idx in 1..=pairs.len() {
-            let (choice_opt, other_opt) = pairs.get(&idx)?;
-            let (choice_name, choice_val) = choice_opt.as_ref()?;
-            let field_obj = choice_val.as_object()?;
-            let title = field_obj
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())?
-                .to_owned();
-            let field_type = field_obj.get("type").and_then(Value::as_str)?;
-            let (multi_select, options) = if field_type == "array" {
-                let any_of = field_obj.get("items").and_then(|i| i.get("anyOf"));
-                (true, parse_acp_choice_options(any_of)?)
-            } else if field_type == "string" {
-                if let Some(one_of) = field_obj.get("oneOf") {
-                    (false, parse_acp_choice_options(Some(one_of))?)
-                } else {
-                    (false, Vec::new())
-                }
-            } else {
-                return None;
-            };
-            let other_id = other_opt.as_ref().map(|(n, _)| n.clone());
-            titles.push(title.clone());
-            questions.push(ParsedAcpFormQuestion {
-                id: choice_name.clone(),
-                other_id,
-                prompt: title,
-                multi_select,
-                allow_other: true,
-                options,
-            });
-        }
-    } else {
-        // Fallback for flat JSON-schema properties (string / enum / oneOf / array).
-        for (name, field_val) in props {
-            let field_obj = field_val.as_object()?;
-            let title = field_obj
-                .get("title")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or(name)
-                .to_owned();
-            let field_type = field_obj.get("type").and_then(Value::as_str).unwrap_or("string");
-            let (multi_select, options) = if field_type == "array" {
-                let opts = parse_acp_choice_options(
-                    field_obj.get("items").and_then(|i| i.get("anyOf")),
-                )
-                .unwrap_or_default();
-                (true, opts)
-            } else if let Some(opts) = parse_acp_choice_options(field_obj.get("oneOf")) {
-                (false, opts)
-            } else if let Some(enum_arr) = field_obj.get("enum").and_then(Value::as_array) {
-                let opts = enum_arr
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(|s| (s.to_owned(), s.to_owned()))
-                    .collect();
-                (false, opts)
-            } else {
-                (false, Vec::new())
-            };
-            titles.push(title.clone());
-            questions.push(ParsedAcpFormQuestion {
-                id: name.clone(),
-                other_id: None,
-                prompt: title,
-                multi_select,
-                allow_other: true,
-                options,
-            });
-        }
-    }
-
-    if questions.is_empty() || questions.len() > ACP_FORM_MAX_QUESTIONS {
-        return None;
-    }
-    if !message.is_empty() && !titles.iter().any(|t| t == message) {
-        questions[0].prompt = format!("{message}\n\n{}", questions[0].prompt);
-    }
-
-    Some(ParsedAcpForm { questions })
-}
-
 fn extract_acp_tool_diff(content: Option<&Value>, cwd: &Path) -> Option<String> {
     let arr = content?.as_array()?;
     let mut diffs = Vec::new();
@@ -901,7 +634,7 @@ fn map_acp_tool_kind(raw_kind: Option<&str>) -> &'static str {
     match raw_kind {
         Some("execute") => "command",
         Some("edit") => "file_change",
-        _ => "tool",
+        _ => "agy",
     }
 }
 
@@ -960,11 +693,6 @@ fn merge_acp_tool_call(existing: Option<&Value>, update: &Value) -> Value {
         }
     }
     Value::Object(merged)
-}
-
-fn find_allow_once_option_id(params: &Value) -> Option<String> {
-    // Compliance: ONLY ever select `allow_once`. Never `allow_always` or `reject_always`.
-    option_id(params, "allow_once")
 }
 
 fn acp_permission_has_meta(params: &Value) -> bool {
@@ -1411,17 +1139,23 @@ pub fn parse_acp_prompt_usage(
     })
 }
 
-/// Replies to ACP `session/request_permission` using only one-time options (`allow_once` or `cancelled`),
-/// never `allow_always` / `reject_always`.
-fn build_acp_permission_reply(id: &Value, params: &Value, mode: PermissionMode) -> Value {
-    let allow_once_id = find_allow_once_option_id(params);
-
-    match (mode, allow_once_id) {
-        (PermissionMode::Auto | PermissionMode::AutoEdit | PermissionMode::FullAccess, Some(opt_id)) => {
-            acp_allow_once_permission_reply(id, &opt_id)
-        }
-        _ => acp_cancelled_permission_reply(id),
+/// What the turn used, as its thread shows it. Thinking is counted apart, and is part of the output.
+fn usage_row(result: Option<&Value>, model: Option<&str>, context: Option<(u64, u64)>) -> Option<Value> {
+    let usage = result.map_or(&Value::Null, |result| &result["usage"]);
+    let count = |key: &str| usage[key].as_u64();
+    let mut data = json!({ "model": model });
+    if let (Some(input), Some(output)) = (count("inputTokens"), count("outputTokens")) {
+        data["input"] = json!(input);
+        data["cachedInput"] = json!(count("cachedReadTokens").unwrap_or(0));
+        data["output"] = json!(output);
+        data["reasoning"] = json!(count("thoughtTokens").unwrap_or(0));
+    } else if context.is_none() {
+        return None;
     }
+    if let Some((used, size)) = context {
+        data["context"] = json!({ "used": used, "size": size });
+    }
+    Some(data)
 }
 
 /// Time a stopped turn gets to end by itself before its process is ended.
@@ -1439,7 +1173,6 @@ struct AgyAdapterState {
 /// Official `agy acp` JSON-RPC 2.0 adapter implementing `RuntimeAdapter` with idle release + resume,
 /// interactive one-time approvals (`allow_once` / `cancelled`), `elicitation/create` form questions,
 /// tool call/diff events, and `model` / `thought_level` config options.
-#[derive(Default)]
 pub struct AgyAcpAdapter {
     group: AgentGroup,
     state: Mutex<AgyAdapterState>,
@@ -1447,11 +1180,26 @@ pub struct AgyAcpAdapter {
     interrupted: AtomicBool,
     closing: AtomicBool,
     signal: Arc<Notify>,
+    /// The versions whose questions become cards.
+    question_versions: &'static [&'static str],
 }
 
 impl AgyAcpAdapter {
-    pub fn new() -> Self {
-        Self::default()
+    /// `questions` is the operator's `agyQuestions` setting.
+    pub fn new(questions: bool) -> Self {
+        Self::relaying(if questions { questions::RELAYED_VERSIONS } else { &[] })
+    }
+
+    fn relaying(question_versions: &'static [&'static str]) -> Self {
+        Self {
+            group: AgentGroup::default(),
+            state: Mutex::default(),
+            hooks: Arc::default(),
+            interrupted: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
+            signal: Arc::default(),
+            question_versions,
+        }
     }
 
     fn resolve_binary(cfg: &RuntimeSessionConfig) -> Result<PathBuf, AdapterError> {
@@ -1463,9 +1211,8 @@ impl AgyAcpAdapter {
         })
     }
 
-    fn snapshot_extras_and_mode(&self) -> (RuntimeSessionExtras, Option<PermissionMode>) {
-        let g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
-        (g.extras.clone(), g.mode_override)
+    fn effort(&self) -> Option<ModelEffort> {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).extras.effort
     }
 
     /// Waits for the prompt's result. There is no limit on a turn that has begun: it may be waiting
@@ -1560,6 +1307,10 @@ impl RuntimeAdapter for AgyAcpAdapter {
         }
     }
 
+    fn set_native_children(&self, children: Arc<crate::native_children::NativeChildren>) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).children = Some(children);
+    }
+
     fn set_attachments(&self, paths: Vec<PathBuf>) {
         let mut g = self.hooks.lock().unwrap_or_else(|e| e.into_inner());
         g.attachments = paths;
@@ -1571,22 +1322,27 @@ impl RuntimeAdapter for AgyAcpAdapter {
     ) -> AdapterFuture<'a, Result<String, AdapterError>> {
         Box::pin(async move {
             let binary = Self::resolve_binary(&config)?;
-            let (extras, mode_override) = self.snapshot_extras_and_mode();
-            let proc = Arc::new(AcpProcess::spawn(
-                &binary,
-                &config.cwd,
-                config.thread_id.clone(),
-                mode_override.unwrap_or(config.mode),
-                Arc::clone(&self.hooks),
-                Arc::clone(&self.signal),
-                &self.group,
-            )?);
-            let session_id = match open_session(&proc, &config, extras.effort).await {
-                Ok(session_id) => session_id,
-                Err(error) => {
-                    proc.shutdown().await;
-                    return Err(error);
+            let effort = self.effort();
+            let mut relaying = !self.question_versions.is_empty();
+            let (proc, session_id) = loop {
+                let proc = Arc::new(AcpProcess::spawn(
+                    &binary,
+                    &config.cwd,
+                    config.thread_id.clone(),
+                    Arc::clone(&self.hooks),
+                    Arc::clone(&self.signal),
+                    &self.group,
+                    relaying,
+                )?);
+                match open_session(&proc, &config, effort, relaying.then_some(self.question_versions)).await {
+                    Ok(Some(session_id)) => break (proc, session_id),
+                    Ok(None) => relaying = false,
+                    Err(error) => {
+                        proc.shutdown().await;
+                        return Err(error);
+                    }
                 }
+                proc.shutdown().await;
             };
             let mut st = self.state.lock().await;
             st.process = Some(proc);
@@ -1612,7 +1368,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 (st.process.clone(), config)
             };
             // A process that left its approval mode may only come back with a new check.
-            if let Some(stopped) = proc.take_if(|p| p.link.halted().is_some_and(|h| h != Halt::Rules)) {
+            if let Some(stopped) = proc.take_if(|p| {
+                p.link.halted().or_else(|| p.link.fence()).is_some_and(|h| h != Halt::Rules)
+            }) {
                 stopped.shutdown().await;
             }
             let model = req.model.clone().or_else(|| config.model.clone());
@@ -1632,12 +1390,11 @@ impl RuntimeAdapter for AgyAcpAdapter {
             }
 
             // Apply updated model / thought_level before running the turn.
-            let (extras, _) = self.snapshot_extras_and_mode();
             let native = link.native.lock().unwrap_or_else(|e| e.into_inner()).clone();
             if let Some(model) = model.filter(|m| native.model.as_ref() != Some(m)) {
                 link.configure("model", &model, "model").await?;
             }
-            if let Some(effort) = extras.effort.map(model_effort_str) {
+            if let Some(effort) = self.effort().map(model_effort_str) {
                 if native.effort.as_deref() != Some(effort) {
                     link.configure("thought_level", effort, "thought level").await?;
                 }
@@ -1662,7 +1419,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 }
             }
             let prompt_text = match format_attachment_prompt_suffix(&non_image_files) {
-                Some(suffix) if !req.prompt.is_empty() => format!("{}\n{suffix}", req.prompt),
+                Some(suffix) if !req.prompt.is_empty() => format!("{}\n\n{suffix}", req.prompt),
                 Some(suffix) => suffix,
                 None => req.prompt,
             };
@@ -1679,6 +1436,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             let forwarder = tokio::spawn(async move {
                 let mut accumulated = String::new();
                 let mut saw_usage_event = false;
+                let mut context = None;
                 let mut thought_seq: u64 = 0;
                 let mut active_thought: Option<(String, std::time::Instant, String)> = None;
                 let flush_thought = |slot: &mut Option<(String, std::time::Instant, String)>,
@@ -1731,6 +1489,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
                                 *native_session_id = Some(forward_sid.clone());
                             }
                         }
+                        TurnEvent::ContextUsageUpdate { used, size } => context = Some((used, size)),
                         TurnEvent::ToolCallStarted { .. }
                         | TurnEvent::ToolCallCompleted { .. }
                         | TurnEvent::PlanUpdated { .. }
@@ -1744,7 +1503,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
                     }
                 }
                 flush_thought(&mut active_thought, &forward_outer);
-                (accumulated, saw_usage_event)
+                (accumulated, saw_usage_event, context)
             });
 
             let prompt = json!({ "sessionId": sid, "prompt": prompt_blocks });
@@ -1761,9 +1520,19 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 _ => "run_ended",
             };
             link.turn_ends(reason, res.is_ok() && !stopped).await;
-            let (accumulated, saw_usage_event) =
-                forwarder.await.unwrap_or_else(|_| (String::new(), false));
+            let (accumulated, saw_usage_event, context) =
+                forwarder.await.unwrap_or_else(|_| (String::new(), false, None));
 
+            if let (Some(tx), Some(data)) = (&events_tx, usage_row(res.as_ref().ok(), active_model.as_deref(), context)) {
+                let _ = tx.send(TurnEvent::Item {
+                    item: new_interaction_id("use"),
+                    kind: "usage".to_owned(),
+                    status: "completed".to_owned(),
+                    data,
+                    native: Some(json!({ "provider": "agy", "thread": sid })),
+                    images: Vec::new(),
+                });
+            }
             if let Some(usage) = res.as_ref().ok().filter(|_| !saw_usage_event).and_then(|value| {
                 parse_acp_prompt_usage(value, active_model, Some(sid.clone()))
             }) {
@@ -1773,6 +1542,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             }
             match link.halted() {
                 Some(Halt::Drift) => return Err(outcome::permission(outcome::DRIFT)),
+                Some(Halt::Quarantine) => return Err(outcome::permission(outcome::QUARANTINED)),
                 Some(Halt::Breach) => return Err(outcome::permission(outcome::UNMEDIATED)),
                 Some(Halt::Rules) | None => {}
             }
@@ -1832,19 +1602,21 @@ impl RuntimeAdapter for AgyAcpAdapter {
     }
 }
 
-/// Opens or resumes the session and brings it into the state a turn needs.
+/// Opens or resumes the session and brings it into the state a turn needs. `None` when the CLI was told
+/// that its questions are shown, and its version is not one of `relayed`.
 async fn open_session(
     proc: &AcpProcess,
     config: &RuntimeSessionConfig,
     effort: Option<ModelEffort>,
-) -> Result<String, AdapterError> {
+    relayed: Option<&[&str]>,
+) -> Result<Option<String>, AdapterError> {
     let link = &proc.link;
     let init = link
         .request(
             "initialize",
             json!({
                 "protocolVersion": 1,
-                "clientCapabilities": { "elicitation": { "form": {} } },
+                "clientCapabilities": if relayed.is_some() { json!({ "elicitation": { "form": {} } }) } else { json!({}) },
                 "clientInfo": { "name": "bosund", "version": env!("CARGO_PKG_VERSION") }
             }),
         )
@@ -1853,6 +1625,9 @@ async fn open_session(
     let version = init["agentInfo"]["version"].as_str().map(str::to_owned);
     if let Some(failure) = quarantine::gate(link.data_dir().as_deref(), version.as_deref()) {
         return Err(AdapterError::Failed(RuntimeId::Agy, failure));
+    }
+    if relayed.is_some_and(|versions| !version.as_deref().is_some_and(|v| versions.contains(&v))) {
+        return Ok(None);
     }
     *link.version.lock().unwrap_or_else(|e| e.into_inner()) = version;
 
@@ -1882,7 +1657,7 @@ async fn open_session(
     if let Some(effort) = effort {
         link.configure("thought_level", model_effort_str(effort), "thought level").await?;
     }
-    Ok(session.to_owned())
+    Ok(Some(session.to_owned()))
 }
 
 #[cfg(test)]
@@ -2243,7 +2018,7 @@ exit 1
         }
 
         // 2. Live `agy acp` JSON-RPC 2.0 start -> turn -> idle shutdown -> transparent session/resume!
-        let adapter = AgyAcpAdapter::new();
+        let adapter = AgyAcpAdapter::new(true);
         let sid = adapter
             .start_or_resume(RuntimeSessionConfig {
                 thread_id: "thr_agy".into(),
@@ -2306,30 +2081,20 @@ exit 1
     }
 
     #[test]
-    fn agy_never_selects_allow_always_and_refuses_secret_forms() {
-        let only_always = json!({
-            "options": [
-                { "kind": "allow_always", "optionId": "always_1" },
-                { "kind": "reject_always", "optionId": "reject_1" }
-            ]
-        });
-        assert_eq!(find_allow_once_option_id(&only_always), None);
-        let reply = build_acp_permission_reply(&json!(9), &only_always, PermissionMode::FullAccess);
-        assert_eq!(reply["result"]["outcome"]["outcome"], "cancelled");
-
-        let secret_params = json!({
-            "mode": "form",
-            "message": "Enter your API key",
-            "requestedSchema": {
-                "type": "object",
-                "properties": {
-                    "q1": { "type": "string", "title": "Choose key type", "oneOf": [{ "const": "a", "title": "Personal" }] },
-                    "q1_other": { "type": "string" }
-                }
-            }
-        });
-        let form = parse_acp_elicitation_form(&secret_params).unwrap();
-        assert!(form_contains_secret_cue(&secret_params, &form));
+    fn agy_never_selects_a_lasting_or_ambiguous_option() {
+        let option = |kind: &str, id: &str| json!({ "kind": kind, "optionId": id });
+        let (allow, reject) = (option("allow_once", "yes"), option("reject_once", "no"));
+        let chosen = |options: &[Value]| link::one_time_options(&json!({ "options": options }));
+        assert_eq!(chosen(&[option("allow_always", "always"), allow.clone(), reject.clone()]), Some(("yes".into(), "no".into())));
+        for options in [
+            vec![option("allow_always", "always"), option("reject_always", "never")],
+            vec![allow.clone()],
+            vec![allow.clone(), option("allow_once", "also"), reject.clone()],
+            vec![allow.clone(), option("reject_once", "yes")],
+            vec![allow, reject, option("allow_always", "")],
+        ] {
+            assert_eq!(chosen(&options), None, "{options:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -2404,6 +2169,7 @@ while IFS= read -r line; do
         *) echo "expected cancelled when only allow_always offered, got: $perm2" >&2; exit 97 ;;
       esac
       # 4. Elicitation form question
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"update":{{"sessionUpdate":"tool_call","toolCallId":"tc_q","name":"ask_question","kind":"other","status":"in_progress"}}}}}}\n'
       printf '{{"jsonrpc":"2.0","id":703,"method":"elicitation/create","params":{{"sessionId":"agy_int_1","toolCallId":"tc_q","mode":"form","message":"Deployment choice","requestedSchema":{{"type":"object","properties":{{"q1":{{"type":"string","title":"Select region","oneOf":[{{"const":"us_east","title":"US East"}},{{"const":"eu_west","title":"EU West"}}]}},"q1_other":{{"type":"string"}}}}}}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
@@ -2430,7 +2196,7 @@ done
         );
         let broker = Arc::new(InteractionBroker::new("dev_host", Some(Arc::clone(&store))));
 
-        let adapter = AgyAcpAdapter::new();
+        let adapter = AgyAcpAdapter::relaying(&["1.5.25"]);
         adapter.set_interaction_ctx(RuntimeInteractionCtx {
             broker: Arc::clone(&broker),
             permissions: Arc::clone(&store),
@@ -2578,12 +2344,13 @@ while IFS= read -r line; do
       printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"agy_decl_1"}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","optionId":"once_1"}]}}\n'
+      printf '{"jsonrpc":"2.0","id":801,"method":"session/request_permission","params":{"sessionId":"agy_decl_1","toolCall":{"toolCallId":"tc_d1","name":"run_command","kind":"execute","rawInput":{"CommandLine":"rm -rf build"}},"options":[{"kind":"allow_once","optionId":"once_1"},{"kind":"reject_once","optionId":"no_1"}]}}\n'
       IFS= read -r p_reply
       case "$p_reply" in
-        *'"id":801'*'"outcome":"cancelled"'*) ;;
-        *) echo "expected cancelled, got: $p_reply" >&2; exit 91 ;;
+        *'"id":801'*'"optionId":"no_1"'*) ;;
+        *) echo "expected no_1, got: $p_reply" >&2; exit 91 ;;
       esac
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"tool_call","toolCallId":"tc_d2","name":"ask_question","kind":"other","status":"in_progress"}}}\n'
       printf '{"jsonrpc":"2.0","id":802,"method":"elicitation/create","params":{"sessionId":"agy_decl_1","toolCallId":"tc_d2","mode":"form","message":"Optional","requestedSchema":{"type":"object","properties":{"q1":{"type":"string","title":"Proceed?","oneOf":[{"const":"yes","title":"Yes"}]},"q1_other":{"type":"string"}}}}}\n'
       IFS= read -r q_reply
       case "$q_reply" in
@@ -2605,7 +2372,7 @@ done
         );
         let broker = Arc::new(InteractionBroker::new("dev_host", Some(Arc::clone(&store))));
 
-        let adapter = AgyAcpAdapter::new();
+        let adapter = AgyAcpAdapter::relaying(&["1.5.25"]);
         adapter.set_interaction_ctx(RuntimeInteractionCtx {
             broker: Arc::clone(&broker),
             permissions: Arc::clone(&store),
@@ -2727,7 +2494,7 @@ done
             std::fs::set_permissions(&stub, perms).unwrap();
         }
 
-        let adapter = AgyAcpAdapter::new();
+        let adapter = AgyAcpAdapter::new(true);
         let sid = adapter
             .start_or_resume(RuntimeSessionConfig {
                 thread_id: "thr_agy_usage".into(),
@@ -2775,6 +2542,14 @@ done
                 input_includes_cached: true,
             } if m == "gemini-4-neon" && nsid == "agy_usage_sess_1"
         )));
+        let row = events.iter().find_map(|e| match e {
+            TurnEvent::Item { kind, data, .. } if kind == "usage" => Some(data),
+            _ => None,
+        });
+        assert_eq!(row, Some(&json!({
+            "model": "gemini-4-neon", "input": 12_780, "cachedInput": 10_000, "output": 23, "reasoning": 21,
+            "context": { "used": 12_000, "size": 1_000_000 },
+        })));
         assert!(events.iter().any(|e| matches!(
             e,
             TurnEvent::ContextUsageUpdate {

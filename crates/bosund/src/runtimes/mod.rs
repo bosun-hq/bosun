@@ -31,6 +31,7 @@ use crate::config::DEFAULT_IDLE_RELEASE_SECS;
 use crate::crypto::{base32_encode, random_bytes};
 use crate::protocol::{LimitWindowKind, ModelEffort, PermissionMode, RuntimeId};
 use crate::thread_ops::{FailureClass, RunFailure};
+use crate::tool_images::ExtractedImage;
 
 pub type AdapterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -193,6 +194,9 @@ pub enum TurnEvent {
         status: String,
         data: Value,
         native: Option<Value>,
+        /// The engine seals them and adds them to `data` as attachments.
+        #[serde(skip)]
+        images: Vec<ExtractedImage>,
     },
     ApprovalRequested {
         item_id: String,
@@ -393,11 +397,12 @@ impl RuntimeRegistry {
         id.parse::<RuntimeId>().is_ok()
     }
 
-    pub fn create_adapter(runtime: RuntimeId) -> Arc<dyn RuntimeAdapter> {
+    /// `agy_questions`: whether the operator lets questions of Antigravity become cards.
+    pub fn create_adapter(runtime: RuntimeId, agy_questions: bool) -> Arc<dyn RuntimeAdapter> {
         match runtime {
             RuntimeId::Claude => Arc::new(claude::ClaudeAdapter::new()),
             RuntimeId::Codex => Arc::new(codex::CodexAdapter::new()),
-            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new()),
+            RuntimeId::Agy => Arc::new(agy::AgyAcpAdapter::new(agy_questions)),
         }
     }
 }
