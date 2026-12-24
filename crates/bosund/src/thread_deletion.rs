@@ -143,6 +143,7 @@ impl EngineShared {
             error!(%thread, error = %err, "failed to erase a deleted thread");
         }
         self.run_progress.forget(thread);
+        self.limits.forget(thread);
         self.push_changed();
     }
 

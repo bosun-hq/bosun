@@ -46,6 +46,7 @@ pub mod task_store;
 pub mod terminal;
 mod thread_deletion;
 mod thread_grants;
+mod thread_limit;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

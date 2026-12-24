@@ -157,7 +157,7 @@ pub(crate) async fn dispatch_command(
         },
         "session_restart" => handle_session_restart(session, shared, sender, cmd_id, body).await,
         "limit_resume" => {
-            handle_limit_resume(session, shared, queue_engine, sender, cmd_id, body)
+            handle_limit_resume(session, shared, sender, cmd_id, body)
         }
         "artifact_reply" => {
             handle_artifact_reply(session, shared, queue_engine, sender, cmd_id, body).await
@@ -856,7 +856,12 @@ async fn handle_send(
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
     }
-    let queued = parsed.delivery == SendDelivery::Queue
+    let limited = shared.limits.is_waiting(thread);
+    if limited && parsed.delivery == SendDelivery::Steer {
+        return session.send_rejected(shared, sender, cmd_id, "limited");
+    }
+    let queued = limited
+        || parsed.delivery == SendDelivery::Queue
         || queue_engine.depth(thread).unwrap_or(0) > 0;
     let payload = json!({
         "text": parsed.text, "item": item_id, "from": sender.device,
@@ -1520,6 +1525,15 @@ async fn handle_thread_runtime_switch(
     if parsed.runtime == current_runtime {
         return session.send_rejected(shared, sender, cmd_id, "same_runtime");
     }
+    // Only a switch that names the pause gives up the paused run.
+    let paused = match &parsed.pause_id {
+        Some(pause) => shared.waits_at(&parsed.thread, pause),
+        None if shared.limits.is_waiting(&parsed.thread) => Err("busy"),
+        None => Ok(()),
+    };
+    if let Err(reason) = paused {
+        return session.send_rejected(shared, sender, cmd_id, reason);
+    }
     if let Err(err) = parsed.validate_profile_and_effort(current_mode) {
         return session.send_rejected(shared, sender, cmd_id, err.code());
     }
@@ -1562,7 +1576,8 @@ async fn handle_thread_runtime_switch(
         if st.runtime_epoch != current_epoch || st.mode != current_mode {
             return session.send_rejected(shared, sender, cmd_id, "stale");
         }
-        if st.active_run.is_some() || shared.current_queue_engine()
+        // Messages that waited for the limit go to the new runtime.
+        if st.active_run.is_some() || parsed.pause_id.is_none() && shared.current_queue_engine()
             .is_some_and(|queue| !matches!(queue.depth(&parsed.thread), Ok(0)))
         {
             return session.send_rejected(shared, sender, cmd_id, "busy");
@@ -1582,6 +1597,12 @@ async fn handle_thread_runtime_switch(
         next.last_header = Some(switch_rec);
         next.mode = shared.permissions.set_thread_mode(&parsed.thread, narrowed_mode);
         *st = next;
+    }
+
+    if parsed.pause_id.is_some() {
+        let runtime = parsed.runtime.as_str();
+        let text = format!("Switched to {runtime}. This run will not be continued.");
+        shared.end_pause(&parsed.thread, "runtime_switched", &text, Some(runtime));
     }
 
     // A selection is not delivery. The first successful turn records its own
@@ -1944,25 +1965,23 @@ async fn handle_session_restart(
 
 fn handle_limit_resume(
     session: &mut EngineSession,
-    shared: &EngineShared,
-    queue_engine: &Arc<QueueEngine>,
+    shared: &Arc<EngineShared>,
     sender: &DeviceInfo,
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedLimitResume::parse(body) {
-        Ok(p) => p,
-        Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
-    };
-    if !thread_exists(shared, &parsed.thread) {
-        return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
+    let result = ParsedLimitResume::parse(body)
+        .map_err(|err| err.code())
+        .and_then(|parsed| {
+            if !thread_exists(shared, &parsed.thread) {
+                return Err("unknown_thread");
+            }
+            shared.resume_limited(&parsed)
+        });
+    match result {
+        Ok((disposition, extra)) => session.send_accepted(shared, sender, cmd_id, disposition, extra),
+        Err(reason) => session.send_rejected(shared, sender, cmd_id, reason),
     }
-    if parsed.enabled || parsed.end {
-        queue_engine.wake_pump(&parsed.thread);
-    }
-    let mut extra = Map::new();
-    extra.insert("thread".into(), json!(parsed.thread));
-    session.send_accepted(shared, sender, cmd_id, "applied", extra);
 }
 
 async fn handle_artifact_reply(

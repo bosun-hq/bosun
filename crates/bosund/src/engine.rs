@@ -107,6 +107,7 @@ use crate::task_store::{self, TaskStore};
 use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
+use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
     materialize_attachments, materialize_attachments_with_scope, parse_model_effort,
@@ -592,6 +593,7 @@ pub async fn start_daemon(
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(HashMap::new()),
         run_progress: RunProgress::default(),
+        limits: Limits::load(&events),
         push: push::Push::default(),
         local_broker: Mutex::new(None),
         user_s3: Arc::clone(&user_s3),
@@ -1358,6 +1360,7 @@ pub(crate) struct EngineShared {
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
     pub(crate) run_progress: RunProgress,
+    pub(crate) limits: Limits,
     pub(crate) push: push::Push,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     pub(crate) user_s3: Arc<DaemonUserS3Storage>,
@@ -2683,7 +2686,11 @@ impl EngineShared {
         if let Some(ended) = self.run_progress.before(thread_id, body) {
             self.append_thread_record(thread_id, state, &ended)?;
         }
-        let env = self.append_thread_record(thread_id, state, body)?;
+        let described = self.limits.describe(thread_id, body);
+        let env = self.append_thread_record(thread_id, state, described.as_ref().unwrap_or(body))?;
+        for record in self.limit_records(thread_id, state.parent_thread.is_some(), body) {
+            self.append_thread_record(thread_id, state, &record)?;
+        }
         if let Some(changed) = self.run_progress.after(thread_id, body) {
             self.append_thread_record(thread_id, state, &changed)?;
         }
@@ -4172,6 +4179,10 @@ fn queue_native_decline_feedback(
 }
 
 impl TurnDispatcher for EngineTurnDispatcher {
+    fn is_held(&self, thread_id: &str) -> bool {
+        self.shared.limits.is_waiting(thread_id)
+    }
+
     fn dispatch_turn<'a>(
         &'a self,
         thread_id: &'a str,
@@ -4530,7 +4541,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             };
 
             let has_thread_key = thread_meta.is_some();
-            let run_id = gen_id("run");
+            let run_id = payload["run"].as_str().map_or_else(|| gen_id("run"), str::to_owned);
 
             {
                 let mut threads = self.shared.threads.lock().unwrap();
@@ -7693,6 +7704,7 @@ async fn run_in_process_engine(
     refresh_interval.tick().await;
 
     push::spawn(&shared);
+    thread_limit::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -8600,7 +8612,7 @@ fn apply_account_setting_envelope(
     let Some(field) = body.get("field").and_then(Value::as_str) else {
         return;
     };
-    if field != USER_S3_SETTING_FIELD {
+    if field != USER_S3_SETTING_FIELD && !thread_limit::is_limit_setting(field) {
         return;
     }
     // Verify slot binding (`slt_` + first 26 base32 chars of HMAC-SHA256(HKDF(secret, "bosun/acct-slot/v0", key), field)).
@@ -8625,6 +8637,9 @@ fn apply_account_setting_envelope(
         return;
     }
     let next_hlc = (wall, n, dev.to_owned());
+    if thread_limit::is_limit_setting(field) {
+        return shared.limits.apply_setting(next_hlc, &body["value"]);
+    }
     {
         let mut cur = shared.s3_setting_hlc.lock().unwrap();
         if let Some(ref prev) = *cur {
@@ -10661,6 +10676,9 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    mod usage_limits;
+
     use super::*;
     use crate::crypto::open_command;
     use crate::crypto::{open_discovery, open_record, user_message_item_id};

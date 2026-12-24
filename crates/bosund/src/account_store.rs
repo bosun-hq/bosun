@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::files::StoredRefEntry;
 use crate::store::{EventStore, StoreError, StoredRecord};
+use crate::thread_ops::LimitState;
 use crate::upgrade::DirectRouteTarget;
 
 pub(crate) const SCHEMA: &str = "
@@ -31,6 +32,11 @@ CREATE TABLE IF NOT EXISTS thread_deletions (
   nonce     TEXT NOT NULL,
   marker    TEXT,
   done      INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS thread_pauses (
+  thread_id TEXT PRIMARY KEY,
+  run       TEXT NOT NULL,
+  state     TEXT NOT NULL
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS thread_refs (
   ref_id    TEXT PRIMARY KEY,
@@ -105,6 +111,24 @@ impl EventStore {
 
     pub(crate) fn remove_unsent_blob(&self, thread: &str, blob: &str) -> Result<(), StoreError> {
         self.change("DELETE FROM unsent_blobs WHERE thread_id = ?1 AND blob = ?2", params![thread, blob])
+    }
+
+    /// Threads that wait for a usage limit, with the paused run and the state as JSON.
+    pub(crate) fn pauses(&self) -> Result<Vec<(String, String, String)>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT thread_id, run, state FROM thread_pauses")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn put_pause(&self, thread: &str, pause: Option<(&str, &LimitState)>) -> Result<(), StoreError> {
+        match pause {
+            None => self.change("DELETE FROM thread_pauses WHERE thread_id = ?1", params![thread]),
+            Some((run, state)) => self.change(
+                "INSERT OR REPLACE INTO thread_pauses VALUES (?1, ?2, ?3)",
+                params![thread, run, serde_json::to_string(state)?],
+            ),
+        }
     }
 
     pub(crate) fn put_reference(&self, id: &str, entry: &StoredRefEntry) -> Result<(), StoreError> {
@@ -273,6 +297,7 @@ impl EventStore {
             "DELETE FROM granted_keys WHERE scope = ?1",
             "DELETE FROM unsent_blobs WHERE thread_id = ?1",
             "DELETE FROM thread_refs WHERE thread_id = ?1",
+            "DELETE FROM thread_pauses WHERE thread_id = ?1",
             "DELETE FROM records WHERE thread_id = ?1",
             "DELETE FROM threads WHERE thread_id = ?1",
             "UPDATE thread_deletions SET done = 1 WHERE thread_id = ?1",
