@@ -323,6 +323,8 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
   };
+  removedMachineIds?: string[];
+  deletedThreadIds?: string[];
   pendingDeviceJoins?: {
     id: string;
     device: string;
@@ -946,8 +948,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private mapThreadSummary(t: RustThreadSummary, detail?: RustThreadDetail): ThreadSummary {
     const rtId = normalizeRuntimeId(t.runtime);
     const rtInfo = runtimeMeta(rtId);
+    const machineRemoved = this.snapshot?.state.removedMachineIds?.includes(t.machineId) ?? false;
     const waiting = new Set<WaitingKind>();
-    if (detail) {
+    if (detail && !machineRemoved) {
       for (const raw of detail.timeline) {
         const k = raw.kind;
         if (k === "approval_request" && raw.status === "pending") waiting.add("approval");
@@ -1001,6 +1004,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(t.effort ? { effort: t.effort } : {}),
         ...(t.fast ? { fast: true } : {}),
         permissionMode: normalizePermissionMode(t.permissionMode),
+        ...(machineRemoved ? { machineRemoved: true } : {}),
       },
       ...(typeof t.runtimeEpoch === "number" ? { runtimeEpoch: t.runtimeEpoch } : {}),
       updatedAt: t.updatedAtMs,
@@ -1068,6 +1072,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
+  }
+
+  isThreadDeleted(threadId: ThreadId): boolean {
+    return this.snapshot?.state.deletedThreadIds?.includes(threadId) ?? false;
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {

@@ -4,10 +4,11 @@ use std::time::Duration;
 
 use bosun_client_core::bosun_crypto::{b64u, genesis_hash, random_bytes, thread_id_of};
 use bosun_client_core::bosun_protocol::{
-    CommandEnvelope, CommittedKey, DeviceIdentity, DeviceList, DeviceRole, FrameBody, FrameCounter,
-    Hlc, MetaUpdate, RecordBody, WorkspaceMode, build_add_entry, build_frame, build_meta,
-    build_record, build_thread_grant, commit_thread_key, create_device,
-    create_local_identity_bundle, join_request,
+    CommandEnvelope, CommittedKey, CutoffItem, CutoffKey, DeviceIdentity, DeviceList, DeviceRole,
+    FrameBody, FrameCounter, Hlc, MetaUpdate, RecordBody, ThreadDeletionHead, WorkspaceMode,
+    build_add_entry, build_frame, build_meta, build_record, build_revoke_entry, build_thread_grant,
+    commit_thread_key, create_device, create_local_identity_bundle, join_request,
+    sign_thread_deleted,
 };
 use bosun_client_core::{
     ClientAction, ClientEngine, ConnectionState, LiveEngineConfig, MemoryCredentialStore,
@@ -55,6 +56,7 @@ struct RelayState {
     drop_commands: usize,
     /// The relay refuses every command with this code.
     refuse_commands: Option<&'static str>,
+    deletions: Vec<Value>,
 }
 
 /// One account with this desktop, a laptop and a writer machine, behind a relay that replays its log on `sub`.
@@ -308,6 +310,62 @@ impl Harness {
         engine
     }
 
+    /// The machine deletes the thread for good and the relay drops its log.
+    fn delete_thread(&self) -> Value {
+        let nonce = self.keys[0].authority.as_ref().unwrap().tnonce.clone();
+        let head = ThreadDeletionHead {
+            epoch: self.epoch,
+            seq: self.seq,
+            hash: b64u(&self.prev),
+        };
+        let marker =
+            sign_thread_deleted(&self.list, &self.machine, &self.thread, &nonce, head).unwrap();
+        let mut relay = self.relay.lock().unwrap();
+        relay.deletions.push(marker.clone());
+        relay.records.clear();
+        relay.grants.truncate(1);
+        marker
+    }
+
+    /// The laptop removes the machine and signs how far this thread's history is genuine.
+    fn remove_machine(&mut self, with_cutoff: bool) -> Value {
+        let cutoff = CutoffItem {
+            thread: self.thread.clone(),
+            epoch: self.epoch,
+            seq: self.seq,
+            hash: b64u(&self.prev),
+            keys: self.keys[..=self.epoch as usize]
+                .iter()
+                .map(|key| CutoffKey {
+                    key: key.key.clone(),
+                    commit: key.commit.clone(),
+                    from_epoch: key.from_epoch,
+                })
+                .collect(),
+        };
+        let entry = build_revoke_entry(
+            &self.list,
+            &self.laptop.device,
+            &self.laptop.sign_seed,
+            &self.machine.device,
+            1_765_300_000_020,
+            if with_cutoff { vec![cutoff] } else { vec![] },
+        )
+        .unwrap();
+        self.list.append(&entry).unwrap();
+        self.relay.lock().unwrap().devs.push(entry.clone());
+        entry
+    }
+
+    async fn dial(&self, engine: &ClientEngine) {
+        engine
+            .dispatch(ClientAction::ConnectLiveRelay {
+                relay_url: self.url.clone(),
+            })
+            .await
+            .unwrap();
+    }
+
     fn title(&self, engine: &ClientEngine) -> String {
         let state = engine.state();
         let thread = state.threads.iter().find(|t| t.id == self.thread);
@@ -355,7 +413,7 @@ async fn serve(
             let challenge = json!({ "v": 0, "t": "challenge", "nonce": b64u(&random_bytes::<32>()), "relay": "relay.local.test", "at": now_ms() });
             let _ = ws.send(Message::Text(challenge.to_string().into())).await;
             let _ = ws.next().await; // auth
-            let welcome = json!({ "v": 0, "t": "welcome", "device": desktop.device, "online": [machine.device] });
+            let welcome = json!({ "v": 0, "t": "welcome", "device": desktop.device, "online": [machine.device], "threadDelete": true });
             let _ = ws.send(Message::Text(welcome.to_string().into())).await;
             loop {
                 let text = tokio::select! {
@@ -393,6 +451,11 @@ async fn serve(
                             out.extend(relay.records.iter().filter(|r| (r["epoch"].as_u64().unwrap(), r["seq"].as_u64().unwrap()) > from).map(Value::to_string));
                             out.push(json!({ "v": 0, "t": "page_end", "thread": msg["thread"], "epoch": 0, "more": false }).to_string());
                             out.extend(relay.metas.iter().cloned());
+                        }
+                        Some("thread_deletions") => {
+                            let entries: Vec<Value> = relay.deletions.iter().skip(after as usize).cloned().collect();
+                            let head = relay.deletions.len();
+                            out.push(json!({ "v": 0, "t": "thread_deletions_page", "id": msg["id"], "after": after, "next": head, "head": head, "entries": entries }).to_string());
                         }
                         Some("cmd") => {
                             relay.commands.push(msg.clone());
@@ -620,4 +683,169 @@ async fn an_unnamed_thread_shows_its_first_message_and_real_workspace() {
     })
     .await;
     assert_eq!(h.title(&engine), "你好");
+}
+
+fn say(h: &mut Harness, item: &str, text: &str) {
+    h.publish(
+        item,
+        "assistant_message",
+        "completed",
+        json!({ "markdown": text }),
+    );
+}
+
+#[tokio::test]
+async fn a_thread_deleted_on_another_device_disappears_and_stays_gone() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    let engine = h.connect().await;
+    wait_until(|| !h.items(&engine).is_empty()).await;
+
+    let marker = h.delete_thread();
+    let mut forged = marker.clone();
+    forged["sig"] = json!(b64u(&random_bytes::<64>()));
+    h.send(&forged);
+    settle().await;
+    assert_eq!(engine.state().threads.len(), 1);
+
+    h.send(&marker);
+    wait_until(|| engine.state().threads.is_empty()).await;
+    assert_eq!(engine.state().deleted_thread_ids, [h.thread.clone()]);
+    assert!(engine.all_thread_details().is_empty());
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+
+    // An old grant that arrives again must not bring it back.
+    let grant = h.grant(0);
+    h.relay.lock().unwrap().grants.push(grant);
+    let engine = h.open();
+    assert!(engine.state().threads.is_empty());
+    h.dial(&engine).await;
+    settle().await;
+    assert!(engine.state().threads.is_empty());
+}
+
+#[tokio::test]
+async fn a_deletion_missed_while_offline_applies_on_the_next_connection() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    let engine = h.connect().await;
+    wait_until(|| !h.items(&engine).is_empty()).await;
+    let _ = h.push.send(Push::Drop);
+    h.delete_thread();
+    // The machine can be removed later. The journal still proves the deletion.
+    h.remove_machine(false);
+    wait_until(|| engine.state().threads.is_empty()).await;
+}
+
+#[tokio::test]
+async fn a_new_device_reads_a_removed_machine_up_to_the_signed_cutoff() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "真实内容");
+    h.append(
+        "ap1",
+        "approval_request",
+        "pending",
+        json!({ "requestId": "ap1", "title": "运行命令" }),
+    );
+    h.remove_machine(true);
+    // Signed with the removed machine's key after the cutoff.
+    h.append(
+        "a2",
+        "assistant_message",
+        "completed",
+        json!({ "markdown": "伪造" }),
+    );
+    let engine = h.connect().await;
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    settle().await;
+    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("真实内容"));
+    assert_eq!(h.markdown(&engine, "a2"), None);
+    let state = engine.state();
+    assert_eq!(state.removed_machine_ids, [h.machine.device.clone()]);
+    assert_eq!(state.threads[0].machine_name, "已移除的机器");
+    assert!(state.attention.is_empty());
+    engine.disconnect_relay();
+    drop(engine);
+    settle().await;
+
+    let engine = h.open();
+    assert_eq!(h.markdown(&engine, "a1").as_deref(), Some("真实内容"));
+    assert_eq!(
+        engine.state().removed_machine_ids,
+        [h.machine.device.clone()]
+    );
+}
+
+#[tokio::test]
+async fn a_history_that_does_not_reach_the_cutoff_stays_hidden() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "内容");
+    h.remove_machine(true);
+    h.relay.lock().unwrap().records.pop();
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| !engine.state().removed_machine_ids.is_empty()).await;
+    settle().await;
+    assert!(engine.state().threads.is_empty());
+}
+
+#[tokio::test]
+async fn removing_a_machine_live_fetches_what_this_device_missed() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    // The relay stored this record, but the push never arrived.
+    h.append(
+        "a1",
+        "assistant_message",
+        "completed",
+        json!({ "markdown": "错过的内容" }),
+    );
+    let entry = h.remove_machine(true);
+    h.send(&entry);
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    say(&mut h, "a2", "移除之后");
+    settle().await;
+    assert_eq!(h.markdown(&engine, "a2"), None);
+}
+
+#[tokio::test]
+async fn a_key_that_arrives_late_fills_in_the_start_of_a_removed_machines_history() {
+    let mut h = Harness::new().await;
+    say(&mut h, "a1", "第一段");
+    h.rotate();
+    say(&mut h, "a2", "第二段");
+    let (old, new) = (h.grant(0), h.grant(1));
+    h.relay.lock().unwrap().grants.truncate(1);
+    h.relay.lock().unwrap().grants.push(new);
+    h.remove_machine(true);
+    let engine = h.open();
+    h.dial(&engine).await;
+    wait_until(|| h.markdown(&engine, "a2").is_some()).await;
+    assert_eq!(h.markdown(&engine, "a1"), None);
+    h.send(&old);
+    wait_until(|| h.markdown(&engine, "a1").is_some()).await;
+    assert_eq!(h.items(&engine), ["a1", "a2"]);
+}
+
+#[tokio::test]
+async fn a_sent_message_shows_once() {
+    let mut h = Harness::new().await;
+    let engine = h.connect().await;
+    settle().await;
+    engine
+        .send_message(h.thread.clone(), "ship it", vec![])
+        .await
+        .unwrap();
+    // The machine writes the message under an id of its own.
+    h.publish(
+        "itm_from_machine",
+        "user_message",
+        "completed",
+        json!({ "text": "ship it" }),
+    );
+    wait_until(|| !h.items(&engine).is_empty()).await;
+    settle().await;
+    assert_eq!(h.items(&engine), ["itm_from_machine"]);
 }

@@ -2351,6 +2351,11 @@ impl Keyring {
             .collect()
     }
 
+    /// Drops every key of a thread that was deleted for good.
+    pub fn forget_thread(&mut self, thread: &str) {
+        self.scopes.remove(thread);
+    }
+
     pub fn clear(&mut self) {
         self.scopes.clear();
     }
@@ -2660,6 +2665,23 @@ pub fn verify_thread_deleted_envelope(
     list: &DeviceList,
     raw: &Value,
 ) -> Result<(ThreadDeletedEnvelope, String), IdentityError> {
+    verify_thread_deletion(list, raw, false)
+}
+
+/// Verifies a marker that the configured account service replayed from its deletion journal. The service admitted it
+/// before the writer was revoked, which a marker from anywhere else cannot prove.
+pub fn verify_journaled_thread_deletion(
+    list: &DeviceList,
+    raw: &Value,
+) -> Result<(ThreadDeletedEnvelope, String), IdentityError> {
+    verify_thread_deletion(list, raw, true)
+}
+
+fn verify_thread_deletion(
+    list: &DeviceList,
+    raw: &Value,
+    journaled: bool,
+) -> Result<(ThreadDeletedEnvelope, String), IdentityError> {
     list.require_open()?;
     let marker = parse_thread_deleted(raw)?;
     if marker.account != list.account() || marker.ckpt.account != marker.account {
@@ -2680,7 +2702,10 @@ pub fn verify_thread_deleted_envelope(
             "Writer was not active at the deletion checkpoint",
         ));
     }
-    if author.revoked_seq.is_some() {
+    if author
+        .revoked_seq
+        .is_some_and(|revoked| !journaled || revoked <= marker.ckpt.seq)
+    {
         return Err(IdentityError::new("revoked_device", "Writer was revoked"));
     }
     let header = without_keys(raw, &["sig"])?;

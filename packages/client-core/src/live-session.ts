@@ -3521,7 +3521,9 @@ export class WebLiveSession implements BosunDataSource {
     if (read) {
       const last = (read.raws.at(-1) ?? read.from) as { epoch: number; seq: number };
       const follows = epoch === last.epoch ? seq === last.seq + 1 : epoch === last.epoch + 1 && seq === 1;
-      if (follows) read.raws.push(raw);
+      // Whatever the removed machine still wrote after the cutoff must not spoil the genuine part.
+      const cutoff = this.list.cutoff(keyring.writer!, threadId);
+      if (follows && cutoff && compareReadPosition({ epoch, seq }, cutoff) <= 0) read.raws.push(raw);
     }
     if (this.isWriterRemoved(threadId)) return;
     const head = this.headOf(threadId);

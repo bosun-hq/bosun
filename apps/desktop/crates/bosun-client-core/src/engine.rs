@@ -13,7 +13,7 @@ use bosun_crypto::{
 use bosun_protocol::{
     CommandEnvelope, DeviceIdentity, DeviceList, DeviceRole, FrameAcceptStatus, FrameBody,
     FrameReplayWindow, Hlc, HlcClock, Keyring, MetaState, MetaStreamCursor, MetaUpdate,
-    PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
+    OpenedRecord, PermissionMode, ReadPosition, RecordBody, RelayAuthMode, RuntimeId, StoredDevice, WorkStatus,
     WorkspaceMode, build_genesis_entry, build_grant, build_key_entry, build_meta,
     committed_account_key, compare_read_position, create_device, device_from_secrets,
     empty_meta_cursor, entry_hash, equal_meta_cursor, export_device, extend_meta_cursor,
@@ -73,6 +73,8 @@ use crate::state::{
     ThreadProjectView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
     WakeJobView, visible_runtimes,
 };
+
+mod ended_threads;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -1016,6 +1018,9 @@ enum CommandFailure {
 }
 
 enum OutboundSyncAction {
+    SendRaw {
+        raw: Value,
+    },
     ResendCommand {
         envelope: Value,
     },
@@ -1267,6 +1272,7 @@ struct EngineData {
     pending_blob_exchanges: HashMap<String, oneshot::Sender<Value>>,
     /// The relay's `welcome` said this account binds stored blobs to their thread.
     relay_thread_delete: bool,
+    ended: ended_threads::EndedThreads,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
     /// The single in-progress browser OAuth sign-in, if any.
@@ -1388,6 +1394,7 @@ impl ClientEngine {
             record_titles: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
+                ended: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
                 active_pairing_join: None,
@@ -1699,6 +1706,8 @@ impl ClientEngine {
                 default_permission_mode: PermissionMode::AutoEdit,
             },
             pending_device_joins: vec![],
+            removed_machine_ids: Vec::new(),
+            deleted_thread_ids: Vec::new(),
             toasts: vec![],
         };
 
@@ -1752,6 +1761,7 @@ impl ClientEngine {
             record_titles: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
+            ended: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
             active_pairing_join: None,
@@ -5061,6 +5071,9 @@ impl ClientEngine {
                 d.devs_synced = false;
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
+                d.ended = Default::default();
+                d.state.removed_machine_ids.clear();
+                d.state.deleted_thread_ids.clear();
                 d.last_grants_after = None;
                 d.last_discs_after = None;
                 d.verified_grant_envelopes.clear();
@@ -5153,6 +5166,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -5726,6 +5742,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -5798,6 +5817,9 @@ impl ClientEngine {
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
+            d.ended = Default::default();
+            d.state.removed_machine_ids.clear();
+            d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
             d.last_discs_after = None;
             d.verified_grant_envelopes.clear();
@@ -7103,6 +7125,7 @@ impl ClientEngine {
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -7147,6 +7170,7 @@ impl ClientEngine {
                     d.last_devs_after = None;
                     d.last_grants_after = None;
                     d.last_discs_after = None;
+                    d.ended.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -7180,6 +7204,9 @@ impl ClientEngine {
                             drain_verified_records(d, &self.inner.store);
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
+                            if d.devs_synced {
+                                ended_threads::follow_removed_writers(d, &mut outbound);
+                            }
                         }
                     }
                     RelayWireMessage::DevsEnd {
@@ -7217,6 +7244,7 @@ impl ClientEngine {
                             }
                         } else {
                             d.devs_synced = true;
+                            ended_threads::request_deletions(d, &self.inner.store, &mut outbound);
                             let unlocked = drain_verified_grants(d, &self.inner.store);
                             drain_verified_discoveries(d, &self.inner.store);
                             drain_verified_records(d, &self.inner.store);
@@ -7370,7 +7398,9 @@ impl ClientEngine {
                     RelayWireMessage::Record {
                         thread, envelope, ..
                     } => {
-                        if d.pending_records.len() < 4096 {
+                        if !ended_threads::collect_record(d, &thread, &envelope)
+                            && d.pending_records.len() < 4096
+                        {
                             d.pending_records.push((thread, envelope));
                         }
                         drain_verified_records(d, &self.inner.store);
@@ -7380,6 +7410,9 @@ impl ClientEngine {
                         // `sub` (re-subbing on `more: true` would cancel its ongoing catch-up).
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
+                        if !more {
+                            ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
+                        }
                         if !more && !d.relay_supports_meta_resume {
                             flush_pending_meta_for_thread(
                                 d,
@@ -7618,6 +7651,11 @@ impl ClientEngine {
                             let _ = store.acknowledge_command(&id);
                         }
                     }
+                    RelayWireMessage::Unknown(raw)
+                        if raw["t"] == "thread_deleted" || raw["t"] == "thread_deletions_page" =>
+                    {
+                        ended_threads::handle_deletion(d, &self.inner.store, &raw, &mut outbound);
+                    }
                     RelayWireMessage::BlobReply(reply) => {
                         if let Some(waiter) = reply
                             .get("id")
@@ -7664,6 +7702,9 @@ impl ClientEngine {
                 match action {
                     OutboundSyncAction::ResendCommand { envelope } => {
                         let _ = rh.submit_command_raw(envelope).await;
+                    }
+                    OutboundSyncAction::SendRaw { raw } => {
+                        let _ = rh.submit_command_raw(raw).await;
                     }
                     OutboundSyncAction::RequestDevs { account, after } => {
                         let _ = rh.request_devs(account, after).await;
@@ -7772,6 +7813,10 @@ fn queue_thread_subscriptions(
         return;
     };
     for thread_id in threads {
+        if ended_threads::is_writer_removed(d, &thread_id) {
+            ended_threads::follow_removed_writer(d, &thread_id, out);
+            continue;
+        }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
             let (epoch, seq) = d
                 .thread_record_heads
@@ -7921,6 +7966,7 @@ fn apply_verified_dev_entries(
             persist_account_setting(store_mutex, &acc, SETTING_SYNC_DEVS, raw_entries);
         }
     }
+    ended_threads::mark_removed_machines(d);
 }
 
 /// Strictly verifies & decrypts buffered `grant` envelopes via `bosun_protocol::open_grant`
@@ -7953,6 +7999,9 @@ fn drain_verified_grants(
     let mut persisted_changed = false;
     let batch = std::mem::take(&mut d.pending_grants);
     for raw in batch {
+        if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+            continue;
+        }
         match open_grant(&raw, list, &d.identity) {
             Ok(opened) => {
                 if keyring.add_opened_grant(&opened).is_ok() {
@@ -8502,26 +8551,15 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                 continue;
             };
 
+            // `ended_threads` checks the records of a removed machine against the signed cutoff.
+            if author.revoked_seq.is_some() {
+                continue;
+            }
+
             // Verify Ed25519 signature + XChaCha20-Poly1305 AEAD & AAD.
             let Ok((body, hash)) = open_record::<RecordBody>(&env, &author.sign, thread_key) else {
                 continue;
             };
-
-            // Enforce revocation cutoff if the machine was revoked.
-            if author.revoked_seq.is_some() {
-                let Some(cutoff) = list.cutoff(&env.author, &env.thread) else {
-                    continue;
-                };
-                if (env.epoch, env.seq) > (cutoff.epoch, cutoff.seq) {
-                    continue;
-                }
-                if env.epoch == cutoff.epoch
-                    && env.seq == cutoff.seq
-                    && b64u(&hash) != cutoff.hash
-                {
-                    continue;
-                }
-            }
 
             // Hash-chain continuity & reconnect deduplication (0 duplicate cards on replay!).
             if let Some((last_epoch, last_seq, last_hash, _)) =
@@ -8563,71 +8601,9 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                 }
             }
 
-            d.thread_record_heads.insert(
-                env.thread.clone(),
-                (env.epoch, env.seq, hash, env.key.clone()),
-            );
             progressed = true;
-
-            let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
-            if is_incoming_unread_record(&body_val) {
-                let pos = ReadPosition {
-                    epoch: env.epoch,
-                    seq: env.seq,
-                };
-                d.thread_latest_incoming_pos
-                    .entry(env.thread.clone())
-                    .and_modify(|cur| {
-                        if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
-                            *cur = pos;
-                        }
-                    })
-                    .or_insert(pos);
-            }
-            apply_verified_record_body(d, &env.thread, &env.author, &body_val);
-            recompute_thread_unread_from_meta(d, &env.thread);
-
-            // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
-            if let Ok(mut store_guard) = store_mutex.lock()
-                && let Some(store) = store_guard.as_mut()
-            {
-                let mut proj = ProjectionBatch::default();
-                if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
-                    proj.threads.push(stored_thread_from_summary(summary));
-                }
-                proj.cursors.push(StoredCursor {
-                    thread_id: env.thread.clone(),
-                    head_hash: Some(b64u(&hash)),
-                    frame_key: Some(env.key.clone()),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                });
-                let searchable = body
-                    .data
-                    .get("text")
-                    .or_else(|| body.data.get("markdown"))
-                    .or_else(|| body.data.get("title"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                proj.records.push(StoredRecord {
-                    thread_id: env.thread.clone(),
-                    position: LogPosition {
-                        epoch: env.epoch as i64,
-                        seq: env.seq as i64,
-                    },
-                    first_epoch: None,
-                    first_seq: None,
-                    item_id: body.item.clone(),
-                    item: body_val,
-                    searchable,
-                    seed: false,
-                    seed_order: None,
-                });
-                let _ = store.apply_projection(proj);
-            }
+            let record = OpenedRecord { envelope: env, body, hash };
+            apply_opened_record(d, store_mutex, record);
         }
 
         d.pending_records = remaining;
@@ -8638,6 +8614,78 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
     }
     if applied_any {
         sync_keep_awake(d);
+    }
+}
+
+/// Applies one verified record in memory and in the store.
+fn apply_opened_record(
+    d: &mut EngineData,
+    store_mutex: &Mutex<Option<LocalStore>>,
+    record: OpenedRecord,
+) {
+    let OpenedRecord { envelope: env, body, hash } = record;
+    d.thread_record_heads.insert(
+        env.thread.clone(),
+        (env.epoch, env.seq, hash, env.key.clone()),
+    );
+    let body_val = serde_json::to_value(&body).unwrap_or_else(|_| json!({}));
+    if is_incoming_unread_record(&body_val) {
+        let pos = ReadPosition {
+            epoch: env.epoch,
+            seq: env.seq,
+        };
+        d.thread_latest_incoming_pos
+            .entry(env.thread.clone())
+            .and_modify(|cur| {
+                if compare_read_position(pos, *cur) == std::cmp::Ordering::Greater {
+                    *cur = pos;
+                }
+            })
+            .or_insert(pos);
+    }
+    apply_verified_record_body(d, &env.thread, &env.author, &body_val);
+    recompute_thread_unread_from_meta(d, &env.thread);
+
+    // Persist verified record + cursor + rich thread header into SQLCipher LocalStore.
+    if let Ok(mut store_guard) = store_mutex.lock()
+        && let Some(store) = store_guard.as_mut()
+    {
+        let mut proj = ProjectionBatch::default();
+        if let Some(summary) = d.state.threads.iter().find(|t| t.id == env.thread) {
+            proj.threads.push(stored_thread_from_summary(summary));
+        }
+        proj.cursors.push(StoredCursor {
+            thread_id: env.thread.clone(),
+            head_hash: Some(b64u(&hash)),
+            frame_key: Some(env.key.clone()),
+            position: LogPosition {
+                epoch: env.epoch as i64,
+                seq: env.seq as i64,
+            },
+        });
+        let searchable = body
+            .data
+            .get("text")
+            .or_else(|| body.data.get("markdown"))
+            .or_else(|| body.data.get("title"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        proj.records.push(StoredRecord {
+            thread_id: env.thread.clone(),
+            position: LogPosition {
+                epoch: env.epoch as i64,
+                seq: env.seq as i64,
+            },
+            first_epoch: None,
+            first_seq: None,
+            item_id: body.item.clone(),
+            item: body_val,
+            searchable,
+            seed: false,
+            seed_order: None,
+        });
+        let _ = store.apply_projection(proj);
     }
 }
 
@@ -9462,6 +9510,8 @@ fn restore_verified_state_from_store(
     account_id: &str,
     warnings: &mut Vec<(String, String)>,
 ) -> Result<(), EngineError> {
+    d.ended.load(store, account_id);
+
     // 1. Re-verify persisted DeviceList entries (`sync.devs.v0`).
     let mut devs_ok = false;
     if let Some(Value::Array(raw_devs)) = store.get_setting(Some(account_id), SETTING_SYNC_DEVS)?
@@ -9517,6 +9567,9 @@ fn restore_verified_state_from_store(
             store.get_setting(Some(account_id), SETTING_SYNC_GRANTS)?
         {
             for raw in raw_grants {
+                if raw["scope"].as_str().is_some_and(|s| d.ended.is_deleted(s)) {
+                    continue;
+                }
                 match open_grant(&raw, list, &d.identity) {
                     Ok(opened) => {
                         if keyring.add_opened_grant(&opened).is_ok() {
@@ -9867,6 +9920,7 @@ fn restore_verified_state_from_store(
         .map(|t| t.id.clone());
     recompute_attention(&mut d.state, &d.thread_details);
     sync_active_thread(d, initial_sel);
+    ended_threads::mark_removed_machines(d);
     Ok(())
 }
 

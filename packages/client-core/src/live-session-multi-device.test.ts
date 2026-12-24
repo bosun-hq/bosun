@@ -19,6 +19,7 @@ import {
 } from "@bosun/identity";
 import {
   b64u,
+  fromB64u,
   buildFrame,
   buildMeta,
   buildRecord,
@@ -64,7 +65,6 @@ async function createAccountHarness() {
   const received: { from: string; msg: Wire }[] = [];
   const mailbox = new Map<string, Wire>();
   const deletions: Wire[] = [];
-  let forged: Wire | null = null;
   let onCommand: ((envelope: Wire, socket: RelaySocket) => void) | null = null;
 
   const grantFor = (material: typeof k1, to: DeviceIdentity) => {
@@ -119,7 +119,7 @@ async function createAccountHarness() {
         case "sub": {
           const from = { epoch: (msg.epoch as number) ?? 0, seq: (msg.after as number) ?? 0 };
           const page = records.filter(r => r.epoch > from.epoch || (r.epoch === from.epoch && r.seq > from.seq));
-          for (const record of page) this.push(record === page.at(-1) && forged ? forged : record.raw);
+          for (const record of page) this.push(record.raw);
           this.push({ v: 0, t: "page_end", thread: thr.thread, more: false });
           for (const meta of metas) this.push(meta);
           return;
@@ -238,8 +238,12 @@ async function createAccountHarness() {
       list.append(entry);
       return entry as unknown as Wire;
     },
-    /** The relay serves this in place of the thread's last record. */
-    forge: (raw: Wire) => void (forged = raw),
+    /** Signs another record in place of the last one, with the machine's own key. */
+    rewriteLast(body: Partial<RecordBody> & { item: string; kind: string }) {
+      prev = fromB64u(String(records.pop()!.raw.prev));
+      seq -= 1;
+      h.append(body);
+    },
     /** Adds a device and grants it nothing. The entry is returned, not delivered. */
     addDevice(device: DeviceIdentity) {
       const entry = addEntry(list, deviceSigner(phone), joinRequest(device, keys.account), Date.now());
@@ -772,6 +776,7 @@ describe("threads that ended on another device", () => {
     h.rotate();
     h.append(h.text("a2", "two"));
     h.removeMachine();
+    h.append(h.text("a3", "written after the removal"));
     const session = await h.connect(h.phone);
     await until(() => h.items(session).length === 2);
     expect(h.items(session)).toEqual(["a1", "a2"]);
@@ -801,8 +806,7 @@ describe("threads that ended on another device", () => {
     forged.append(forged.text("a1", "one"));
     forged.append(forged.text("a2", "genuine"));
     forged.removeMachine();
-    // Signed with the removed machine's own key, after the fact.
-    forged.forge(forged.append(forged.text("a2", "rewritten")));
+    forged.rewriteLast(forged.text("a2", "rewritten"));
     const session = await forged.connect(forged.phone);
     await settle();
     expect(session.thread(forged.thread)).toBeUndefined();

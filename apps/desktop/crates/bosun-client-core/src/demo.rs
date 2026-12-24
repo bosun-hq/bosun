@@ -871,6 +871,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         },
         toasts: vec![],
         pending_device_joins: vec![],
+        removed_machine_ids: Vec::new(),
+        deleted_thread_ids: Vec::new(),
     };
 
     recompute_attention(&mut state, &thread_details);
@@ -898,6 +900,16 @@ pub(crate) fn recompute_attention(
 ) {
     let mut attention = Vec::new();
     for summary in &mut state.threads {
+        if state.removed_machine_ids.contains(&summary.machine_id) {
+            summary.pending_attention_count = 0;
+            summary.work_status = WorkStatus::Done;
+            summary.badge = if summary.unread_count > 0 {
+                ThreadBadge::Unread
+            } else {
+                ThreadBadge::Done
+            };
+            continue;
+        }
         let Some(detail) = thread_details.get(&summary.id) else {
             continue;
         };
@@ -1021,7 +1033,10 @@ pub(crate) fn recompute_attention(
             .child_thread_id
             .as_ref()
             .is_some_and(|child| attention.iter().any(|item| &item.thread_id == child));
-        if sub.status == SubtaskStatus::WaitingInput && !asks_in_child {
+        if sub.status == SubtaskStatus::WaitingInput
+            && !asks_in_child
+            && !state.removed_machine_ids.contains(&sub.machine_id)
+        {
             attention.push(AttentionItem {
                 id: format!("att_sub_{}", sub.id),
                 request_id: sub.id.clone(),
