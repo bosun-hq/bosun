@@ -125,7 +125,8 @@ function compareTimelinePos(a: TimelinePosition, b: TimelinePosition): number {
 /** Two tabs write to one store, and a replay repeats old records, so an older version never replaces a newer one. */
 function mergeTimelineRow(prev: StoredTimelineRow | undefined, row: StoredTimelineRow): StoredTimelineRow {
   const incoming = { epoch: row.firstEpoch ?? row.epoch, seq: row.firstSeq ?? row.seq };
-  if (!prev) return { ...row, firstEpoch: incoming.epoch, firstSeq: incoming.seq };
+  // The places in a snapshot count within that snapshot only, so they replace the ones from an earlier start.
+  if (!prev || (row.seed && comparePosition(row, prev) >= 0)) return { ...row, firstEpoch: incoming.epoch, firstSeq: incoming.seq };
   const known = { epoch: prev.firstEpoch ?? prev.epoch, seq: prev.firstSeq ?? prev.seq };
   const first = comparePosition(incoming, known) < 0 ? incoming : known;
   return { ...(comparePosition(row, prev) < 0 ? prev : row), firstEpoch: first.epoch, firstSeq: first.seq };

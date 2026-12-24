@@ -84,6 +84,7 @@ use crate::state::{
 
 mod ended_threads;
 mod follow_ups;
+mod snapshots;
 
 #[derive(Debug, Error)]
 pub enum EngineError {
@@ -1737,6 +1738,7 @@ struct EngineData {
     /// The relay's `welcome` said this account binds stored blobs to their thread.
     relay_thread_delete: bool,
     ended: ended_threads::EndedThreads,
+    snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
     /// The single in-progress browser OAuth sign-in, if any.
@@ -1898,6 +1900,7 @@ impl ClientEngine {
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
                 ended: Default::default(),
+                snapshots: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
                 active_pairing_join: None,
@@ -2271,6 +2274,7 @@ impl ClientEngine {
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
             ended: Default::default(),
+            snapshots: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
             active_pairing_join: None,
@@ -5924,6 +5928,7 @@ impl ClientEngine {
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
                 d.ended = Default::default();
+                d.snapshots = Default::default();
                 d.state.removed_machine_ids.clear();
                 d.state.deleted_thread_ids.clear();
                 d.last_grants_after = None;
@@ -6019,6 +6024,7 @@ impl ClientEngine {
             d.last_devs_after = None;
             d.grant_cursor = 0;
             d.ended = Default::default();
+            d.snapshots = Default::default();
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -6595,6 +6601,7 @@ impl ClientEngine {
             d.last_devs_after = None;
             d.grant_cursor = 0;
             d.ended = Default::default();
+            d.snapshots = Default::default();
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -6670,6 +6677,7 @@ impl ClientEngine {
             d.last_devs_after = None;
             d.grant_cursor = 0;
             d.ended = Default::default();
+            d.snapshots = Default::default();
             d.state.removed_machine_ids.clear();
             d.state.deleted_thread_ids.clear();
             d.last_grants_after = None;
@@ -7857,13 +7865,6 @@ impl ClientEngine {
         thread_id: &str,
         meta: &ActiveArtifact,
     ) -> Result<Vec<u8>, EngineError> {
-        // The user's own object storage needs credentials this client does not hold.
-        if meta.storage_id.is_some() {
-            return Err(artifact_error(
-                "unsupported",
-                "the artifact is kept in the account's own object storage, which this client cannot read",
-            ));
-        }
         let limit = if meta.kind == ArtifactKind::Site {
             MAX_ARTIFACT_SITE_ARCHIVE_BYTES
         } else {
@@ -7874,19 +7875,49 @@ impl ClientEngine {
             .ok()
             .filter(|_| meta.bytes <= limit)
             .ok_or_else(too_large)?;
-        let ciphertext_len = blob_ciphertext_bytes(size).map_err(|_| too_large())?;
+        let reference = BlobReference {
+            blob: meta.blob.clone(),
+            file_key: meta.file_key.clone(),
+            size,
+            storage_id: meta.storage_id.clone(),
+        };
+        let plaintext = self.download_blob(thread_id, &reference).await?;
+        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
+            return Err(artifact_error(
+                "integrity",
+                "the content does not match the signed record",
+            ));
+        }
+        Ok(plaintext)
+    }
+
+    /// Fetches one object from the account relay's object storage and opens it.
+    async fn download_blob(
+        &self,
+        thread_id: &str,
+        reference: &BlobReference,
+    ) -> Result<Vec<u8>, EngineError> {
+        // The user's own object storage needs credentials this client does not hold.
+        if reference.storage_id.is_some() {
+            return Err(artifact_error(
+                "unsupported",
+                "the object is kept in the account's own object storage, which this client cannot read",
+            ));
+        }
+        let ciphertext_len = blob_ciphertext_bytes(reference.size)
+            .map_err(|_| artifact_error("too_large", "the object exceeds the size limit"))?;
 
         let reply = self
             .blob_exchange(
                 "blob_get",
                 thread_id,
-                json!({ "blob": meta.blob }),
+                json!({ "blob": reference.blob }),
                 &["blob_get_url"],
                 BLOB_EXCHANGE_TIMEOUT,
             )
             .await
             .map_err(BlobExchangeError::into_artifact_error)?;
-        if reply.get("blob").and_then(Value::as_str) != Some(meta.blob.as_str()) {
+        if reply.get("blob").and_then(Value::as_str) != Some(reference.blob.as_str()) {
             return Err(artifact_error("transfer", "the relay answered for another object"));
         }
         let expires_at = reply.get("expiresAt").and_then(Value::as_u64).unwrap_or(0);
@@ -7920,22 +7951,9 @@ impl ClientEngine {
                 }
                 BlobDownloadError::Transfer => artifact_error("transfer", "the download failed"),
             })?;
-        let reference = BlobReference {
-            blob: meta.blob.clone(),
-            file_key: meta.file_key.clone(),
-            size,
-            storage_id: None,
-        };
-        let plaintext = open_blob(&reference, &ciphertext, false).map_err(|_| {
+        open_blob(reference, &ciphertext, false).map_err(|_| {
             artifact_error("integrity", "the stored object failed authentication")
-        })?;
-        if plaintext.len() != size || b64u(&sha256(&plaintext)) != meta.sha256 {
-            return Err(artifact_error(
-                "integrity",
-                "the content does not match the signed record",
-            ));
-        }
-        Ok(plaintext)
+        })
     }
 
     /// Serves the current verified version of a Live artifact from a loopback session: `html`
@@ -8402,6 +8420,7 @@ impl ClientEngine {
                     d.last_grants_after = None;
                     d.last_discs_after = None;
                     d.ended.disconnected();
+                    d.snapshots.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -8447,6 +8466,7 @@ impl ClientEngine {
                     d.last_grants_after = None;
                     d.last_discs_after = None;
                     d.ended.disconnected();
+                    d.snapshots.disconnected();
                     for pending in &mut d.pending_outbound_meta {
                         pending.in_flight_digest = None;
                     }
@@ -8675,13 +8695,14 @@ impl ClientEngine {
                         thread, envelope, ..
                     } => {
                         if !ended_threads::collect_record(d, &thread, &envelope)
+                            && !snapshots::take_record(self, d, &thread, &envelope, &mut outbound)
                             && d.pending_records.len() < 4096
                         {
                             d.pending_records.push((thread, envelope));
                         }
                         drain_verified_records(d, &self.inner.store);
                     }
-                    RelayWireMessage::PageEnd { thread, more, .. } => {
+                    RelayWireMessage::PageEnd { thread, epoch, more } => {
                         // Note: `apps/account` sends all catch-up pages automatically on a single
                         // `sub` (re-subbing on `more: true` would cancel its ongoing catch-up).
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
@@ -8689,6 +8710,7 @@ impl ClientEngine {
                         if !more {
                             ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
                         }
+                        snapshots::page_end(d, &thread, epoch, more, &mut outbound);
                         if !more && !d.relay_supports_meta_resume {
                             flush_pending_meta_for_thread(
                                 d,
@@ -8953,6 +8975,8 @@ impl ClientEngine {
                             }));
                         }
                     }
+                    RelayWireMessage::Error { code, id: None, .. }
+                        if code == "invalid" && snapshots::refused(d, &mut outbound) => {}
                     // The relay refused one command and stored nothing.
                     RelayWireMessage::Error { code, id: Some(id), .. } => {
                         if let Ok(store_guard) = self.inner.store.lock()
@@ -8974,47 +8998,7 @@ impl ClientEngine {
         });
 
         // One task for the batch, so requests reach the relay in the order they were queued.
-        tokio::spawn(async move {
-            for (rh, action) in outbound {
-                match action {
-                    OutboundSyncAction::ResendCommand { envelope } => {
-                        let _ = rh.submit_command_raw(envelope).await;
-                    }
-                    OutboundSyncAction::SendRaw { raw } => {
-                        let _ = rh.submit_command_raw(raw).await;
-                    }
-                    OutboundSyncAction::RequestDevs { account, after } => {
-                        let _ = rh.request_devs(account, after).await;
-                    }
-                    OutboundSyncAction::RequestGrants { after } => {
-                        let _ = rh.request_grants(after).await;
-                    }
-                    OutboundSyncAction::RequestDiscs { account, after } => {
-                        let _ = rh.subscribe_discovery_after(account, after).await;
-                    }
-                    OutboundSyncAction::SubscribeThread {
-                        thread_id,
-                        epoch,
-                        after,
-                        meta_resume,
-                    } => {
-                        let _ = rh
-                            .subscribe_thread_with_meta(thread_id, epoch, after, meta_resume)
-                            .await;
-                    }
-                    OutboundSyncAction::AckMetaPage {
-                        thread_id,
-                        id,
-                        next,
-                    } => {
-                        let _ = rh.acknowledge_meta_page(thread_id, id, next).await;
-                    }
-                    OutboundSyncAction::PublishMetaRaw { raw_json } => {
-                        let _ = rh.submit_meta_raw(raw_json).await;
-                    }
-                }
-            }
-        });
+        tokio::spawn(send_outbound(outbound));
         if let Some(target_machine) = hydrate_local_wakes {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -9028,6 +9012,48 @@ impl ClientEngine {
             });
         }
         self.stop_retired_artifact_sessions();
+    }
+}
+
+async fn send_outbound(outbound: Vec<(RelayHandle, OutboundSyncAction)>) {
+    for (rh, action) in outbound {
+        match action {
+            OutboundSyncAction::ResendCommand { envelope } => {
+                let _ = rh.submit_command_raw(envelope).await;
+            }
+            OutboundSyncAction::SendRaw { raw } => {
+                let _ = rh.submit_command_raw(raw).await;
+            }
+            OutboundSyncAction::RequestDevs { account, after } => {
+                let _ = rh.request_devs(account, after).await;
+            }
+            OutboundSyncAction::RequestGrants { after } => {
+                let _ = rh.request_grants(after).await;
+            }
+            OutboundSyncAction::RequestDiscs { account, after } => {
+                let _ = rh.subscribe_discovery_after(account, after).await;
+            }
+            OutboundSyncAction::SubscribeThread {
+                thread_id,
+                epoch,
+                after,
+                meta_resume,
+            } => {
+                let _ = rh
+                    .subscribe_thread_with_meta(thread_id, epoch, after, meta_resume)
+                    .await;
+            }
+            OutboundSyncAction::AckMetaPage {
+                thread_id,
+                id,
+                next,
+            } => {
+                let _ = rh.acknowledge_meta_page(thread_id, id, next).await;
+            }
+            OutboundSyncAction::PublishMetaRaw { raw_json } => {
+                let _ = rh.submit_meta_raw(raw_json).await;
+            }
+        }
     }
 }
 
@@ -9096,6 +9122,10 @@ fn queue_thread_subscriptions(
             continue;
         }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            if let Some(request) = snapshots::first_request(d, &thread_id) {
+                out.push((rh.clone(), request));
+                continue;
+            }
             let (epoch, seq) = d
                 .thread_record_heads
                 .get(&thread_id)
@@ -9876,11 +9906,12 @@ fn drain_verified_records(d: &mut EngineData, store_mutex: &Mutex<Option<LocalSt
                     continue;
                 }
             } else {
-                if env.seq > 1 {
+                // Only the first record of all starts a thread here. `snapshots` starts it at a later epoch.
+                if (env.epoch, env.seq) != (0, 1) {
                     remaining.push((outer_thread, raw));
                     continue;
                 }
-                if env.epoch == 0 && env.prev != b64u(&genesis_hash()) {
+                if env.prev != b64u(&genesis_hash()) {
                     continue;
                 }
             }
@@ -9950,14 +9981,6 @@ fn apply_opened_record(
                 seq: env.seq as i64,
             },
         });
-        let searchable = body
-            .data
-            .get("text")
-            .or_else(|| body.data.get("markdown"))
-            .or_else(|| body.data.get("title"))
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
         // The chain position always advances. A refused artifact record is not stored.
         if !refused_artifact {
             proj.records.push(StoredRecord {
@@ -9970,13 +9993,22 @@ fn apply_opened_record(
                 first_seq: None,
                 item_id: body.item.clone(),
                 item: body_val,
-                searchable,
+                searchable: searchable_text(&body.data),
                 seed: false,
                 seed_order: None,
             });
         }
         let _ = store.apply_projection(proj);
     }
+}
+
+fn searchable_text(data: &Value) -> String {
+    data.get("text")
+        .or_else(|| data.get("markdown"))
+        .or_else(|| data.get("title"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Holds the system keep-awake assertion only while some thread has an active run (and the
@@ -10775,12 +10807,14 @@ fn flush_pending_meta_for_thread(
 /// Where each stored item belongs in the timeline. Rows hold an item's latest version, but live the item stays
 /// where it first appeared, so a restart must not move it. A user message is the exception: one that waited in
 /// the queue belongs where it was sent to the agent.
-fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64)> {
+fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<String, (i64, i64, i64)> {
     let position = |row: &crate::local_store::TimelineRow| {
-        if row.item.get("kind").and_then(Value::as_str) == Some("user_message") {
-            (row.epoch, row.seq)
+        if row.item.get("kind").and_then(Value::as_str) == Some("user_message")
+            && !snapshots::is_from_snapshot(row)
+        {
+            (row.epoch, row.seq, 0)
         } else {
-            (row.first_epoch, row.first_seq)
+            (row.first_epoch, row.first_seq, row.seed_order.unwrap_or(0))
         }
     };
     // Every attempt of a subtask shares one card.
@@ -10790,7 +10824,7 @@ fn timeline_item_order(rows: &[crate::local_store::TimelineRow]) -> HashMap<Stri
             .flatten()
             .map(str::to_owned)
     };
-    let mut tasks: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut tasks: HashMap<String, (i64, i64, i64)> = HashMap::new();
     for row in rows {
         if let Some(task) = task_of(row) {
             let first = tasks.entry(task).or_insert_with(|| position(row));
@@ -11107,13 +11141,19 @@ fn restore_verified_state_from_store(
                 break;
             }
         }
-        rows.sort_by_key(|r| (r.epoch, r.seq));
+        // The items of a snapshot share its position. Their time tells which one changed last.
+        rows.sort_by_key(|r| (r.epoch, r.seq, r.item["ts"].as_i64(), r.seed_order));
         let order = timeline_item_order(&rows);
         for row in rows {
             if is_incoming_unread_record(&row.item) {
+                let closed = snap.cursors.iter().find(|c| {
+                    snapshots::is_from_snapshot(&row) && c.position.epoch == row.epoch - 1
+                });
+                let (epoch, seq) =
+                    closed.map_or((row.epoch, row.seq), |c| (c.position.epoch, c.position.seq));
                 let pos = ReadPosition {
-                    epoch: row.epoch.max(0) as u64,
-                    seq: row.seq.max(0) as u64,
+                    epoch: epoch.max(0) as u64,
+                    seq: seq.max(0) as u64,
                 };
                 d.thread_latest_incoming_pos
                     .entry(tid.clone())
@@ -11129,7 +11169,7 @@ fn restore_verified_state_from_store(
         if let Some(detail) = d.thread_details.get_mut(&tid) {
             detail.timeline.sort_by_key(|it| {
                 let item = it.id().split("::fc::").next().unwrap_or_default();
-                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX))
+                order.get(item).copied().unwrap_or((i64::MAX, i64::MAX, i64::MAX))
             });
         }
 
