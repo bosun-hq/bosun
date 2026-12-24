@@ -465,7 +465,7 @@ pub(crate) fn admit_thread_create(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
@@ -963,7 +963,7 @@ async fn handle_send(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == runtime.as_str())
     };
@@ -1645,7 +1645,7 @@ async fn handle_thread_runtime_switch(
 
     let disabled = {
         let cfg = shared.config.lock().unwrap();
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .any(|d| d == parsed.runtime.as_str())
     };
@@ -4056,7 +4056,7 @@ fn handle_canonical_task_spawn(
             return record_refusal_and_ack("project_not_allowed", runtime);
         }
     }
-    if cfg.disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+    if cfg.runtimes_off().iter().any(|d| d == runtime.as_str()) {
         return record_refusal_and_ack("runtime_not_allowed", runtime);
     }
     let cached_runtimes = shared.cached_runtimes.lock().unwrap().clone();
@@ -4363,7 +4363,7 @@ fn handle_task_spawn(
         return session.send_rejected(shared, sender, cmd_id, &reason);
     }
 
-    let disabled = shared.config.lock().unwrap().disabled_runtimes.clone();
+    let disabled = shared.config.lock().unwrap().runtimes_off();
     let current = orch.get_task(&task_id);
     let already_exists = current.is_some();
     let admission = {

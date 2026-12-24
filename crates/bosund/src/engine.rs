@@ -2081,7 +2081,7 @@ impl EngineShared {
                         .config
                         .lock()
                         .unwrap()
-                        .disabled_runtimes
+                        .runtimes_off()
                         .iter()
                         .any(|d| d == st.runtime.as_str());
                     if runtime_disabled {
@@ -4613,7 +4613,7 @@ impl EngineTurnDispatcher {
                     .config
                     .lock()
                     .unwrap()
-                    .disabled_runtimes
+                    .runtimes_off()
                     .iter()
                     .any(|d| d == runtime.as_str());
 
@@ -7865,7 +7865,7 @@ fn refresh_orchestrator_account(
     fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
     fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
     fresh_orch.set_disabled_runtimes(
-        cfg.disabled_runtimes
+        cfg.runtimes_off()
             .iter()
             .filter_map(|s| s.parse::<RuntimeId>().ok()),
     );
@@ -10461,7 +10461,9 @@ fn build_discovery_inventory_with_extras(
         if !obj.contains_key("healthy") {
             obj.insert("healthy".into(), json!(false));
         }
-        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some()) {
+        if let Some(profiles) = runtime_profiles(rt.id, rt.summary.build_state.is_some())
+            .filter(|_| cfg.native_profile_allowed())
+        {
             obj.insert("profiles".into(), json!(profiles));
         }
         if cfg.is_usage_allowed(rt.id) {

@@ -1220,7 +1220,7 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
         };
         (
             name,
-            cfg.disabled_runtimes.clone(),
+            cfg.runtimes_off(),
             cfg.trusted_auto_accept,
         )
     };
@@ -1882,7 +1882,7 @@ impl<'a> TargetChecks<'a> {
                 if self.local_reject {
                     return Err(("policy_rejected", "Local machine policy rejects subtask spawns"));
                 }
-                if self.config.disabled_runtimes.iter().any(|d| d == runtime.as_str()) {
+                if self.config.runtimes_off().iter().any(|d| d == runtime.as_str()) {
                     return Err(("runtime_unavailable", "target runtime is disabled"));
                 }
                 let Some(pid) = resolve_local_project_id(shared, project_raw) else {

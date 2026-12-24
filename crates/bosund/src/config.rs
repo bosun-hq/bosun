@@ -174,6 +174,9 @@ pub struct BosunConfig {
     pub runtime_preferences_revision: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_runtimes: Vec<String>,
+    /// The operator's `true`, `false` or list of profile ids. Read at startup only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_profiles: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_consent: Option<UsageConsentConfig>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
@@ -212,6 +215,7 @@ impl BosunConfig {
             label_revision: 0,
             runtime_preferences_revision: 0,
             disabled_runtimes: Vec::new(),
+            native_profiles: None,
             usage_consent: None,
             task_policy_revision: 0,
             task_policy_default_decision: None,
@@ -228,6 +232,29 @@ impl BosunConfig {
                 allowed_runtimes: Vec::new(),
                 revision: 0,
             })
+    }
+
+    /// Whether the operator allows native execution profiles, which only Antigravity needs. A setting
+    /// that cannot be read turns them off.
+    pub fn native_profile_allowed(&self) -> bool {
+        match &self.native_profiles {
+            None => true,
+            Some(serde_json::Value::Array(ids)) => {
+                ids.iter().all(serde_json::Value::is_string)
+                    && ids.iter().any(|id| id == crate::thread_ops::AGY_NATIVE_PROFILE_ID)
+            }
+            Some(setting) => setting == true,
+        }
+    }
+
+    /// The runtimes that start nothing on this machine: turned off by a person, or without the
+    /// execution profile they need.
+    pub fn runtimes_off(&self) -> Vec<String> {
+        let mut off = self.disabled_runtimes.clone();
+        if !self.native_profile_allowed() && !off.iter().any(|name| name == RuntimeId::Agy.as_str()) {
+            off.push(RuntimeId::Agy.as_str().to_owned());
+        }
+        off
     }
 
     pub fn is_usage_allowed(&self, rt: RuntimeId) -> bool {
@@ -453,6 +480,21 @@ fn write_private_file(path: &Path, data: &[u8]) -> Result<(), ConfigError> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn the_operator_can_turn_native_profiles_off() {
+        let mut cfg = BosunConfig::default_for_device("dev_x", false);
+        for (setting, off) in [
+            ("null", false), ("true", false), (r#"["agy_native_default"]"#, false),
+            ("false", true), ("[]", true), (r#"["agy_native_default", 1]"#, true), (r#""yes""#, true),
+        ] {
+            cfg.native_profiles = Some(serde_json::from_str(setting).unwrap()).filter(|v: &serde_json::Value| !v.is_null());
+            assert_eq!(cfg.runtimes_off(), if off { vec!["agy"] } else { vec![] }, "{setting}");
+        }
+        assert_eq!(serde_json::to_value(&cfg).unwrap()["nativeProfiles"], "yes");
+        cfg.disabled_runtimes = vec!["agy".to_owned()];
+        assert_eq!(cfg.runtimes_off(), ["agy"]);
+    }
 
     #[test]
     fn config_and_identity_roundtrip_with_trusted_auto_accept() {
