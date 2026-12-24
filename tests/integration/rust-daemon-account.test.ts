@@ -146,6 +146,32 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("settings a model lacks are refused, and the same settings again change nothing", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    const change = (patch: object) => client.call({ op: "thread_settings", thread, ...patch }, { resultTimeoutMs: 15_000 });
+    // The models are known once the daemon has asked the runtime.
+    while ((await change({ model: "no-such-model" })).outcome === "accepted") await Bun.sleep(100);
+    expect(await change({ effort: "max" })).toMatchObject({ outcome: "rejected", reason: "unsupported_setting" });
+    expect(await change({ model: "gpt-test", effort: "high" })).toMatchObject({ outcome: "accepted" });
+    const seen = client.bodies(thread).length;
+    expect(await change({ effort: "high" })).toMatchObject({ outcome: "accepted" });
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    expect(client.bodies(thread).slice(seen).filter(body => body.data.code === "settings_changed")).toEqual([]);
+    const next = await daemon.createThread(client);
+    expect((await client.waitFor(next, body => body.kind === "thread", "header", 5000)).data).toMatchObject({ model: "gpt-test", effort: "low" });
+
+    // A running turn is stopped by an interrupt, never by a new session.
+    const { run } = await daemon.send(client, thread, "WAIT");
+    await until(() => daemon.prompts().length === 2, 10_000, "running turn");
+    expect(await client.call({ op: "session_restart", thread })).toMatchObject({ outcome: "rejected", reason: "busy" });
+    expect(await client.call({ op: "interrupt", thread, run })).toMatchObject({ outcome: "accepted" });
+    expect(client.alerts).toEqual([]);
+  }, 60_000);
+
   test("a reference to a message is still there after a restart", async () => {
     daemon = await Daemon.create();
     const { client } = daemon.fx;

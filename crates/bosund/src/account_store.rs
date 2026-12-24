@@ -190,6 +190,15 @@ impl EventStore {
         )?)
     }
 
+    pub(crate) fn latest_run(&self, thread: &str) -> Result<Option<String>, StoreError> {
+        Ok(self.conn.lock().unwrap().query_row(
+            "SELECT json_extract(payload_json, '$.item') FROM records
+             WHERE thread_id = ?1 AND json_extract(payload_json, '$.kind') = 'run' ORDER BY epoch DESC, seq DESC LIMIT 1",
+            params![thread],
+            |r| r.get(0),
+        ).optional()?)
+    }
+
     pub(crate) fn forget_native_session(&self, thread: &str) -> Result<(), StoreError> {
         self.change("UPDATE threads SET native_session_id = NULL WHERE thread_id = ?1", params![thread])
     }

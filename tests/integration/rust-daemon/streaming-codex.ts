@@ -68,7 +68,8 @@ for await (const line of createInterface({ input: process.stdin })) {
       reply({ rateLimits: { limitId: "codex", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: Math.floor(Date.now() / 1000) + 3600 } } });
       break;
     case "config/read": reply({ config: {} }); break;
-    case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "Test", isDefault: true }] }); break;
+    case "model/list": reply({ data: [{ id: "gpt-test", model: "gpt-test", displayName: "Test", isDefault: true,
+      defaultReasoningEffort: "low", supportedReasoningEfforts: ["low", "high"].map(reasoningEffort => ({ reasoningEffort, description: "" })) }] }); break;
     case "account/read": reply({ account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" },
       userId: "fixture", workspaceRouting: { chatgptAccountId: "fixture" } }); break;
     default: if (id !== undefined) reply({ data: [] });

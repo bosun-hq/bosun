@@ -58,6 +58,7 @@ use crate::terminal::{
     TerminalErrorCode, TERMINAL_POLICY_SET,
 };
 use crate::thread_fork;
+use crate::thread_settings::RunSettings;
 use crate::thread_ops::{
     build_handoff_preview_accepted_reply, build_handoff_preview_rejected_reply,
     build_runtime_switch_record, build_task_command_accepted_reply,
@@ -404,7 +405,7 @@ async fn handle_thread_create(
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedThreadCreate::parse(body) {
+    let mut parsed = match ParsedThreadCreate::parse(body) {
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
@@ -451,6 +452,11 @@ async fn handle_thread_create(
             }
             return session.send_rejected(shared, sender, cmd_id, "thread_exists");
         }
+    }
+
+    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+        Ok(settings) => (parsed.model, parsed.effort) = (settings.model, settings.effort),
+        Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
     }
 
     enum CreatedWorkspaceMeta {
@@ -1377,20 +1383,7 @@ async fn handle_thread_settings(
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
 
-    // Pre-validate effort and mode before mutating thread state.
-    let parsed_effort: Option<Option<String>> = match body.get("effort") {
-        None => None,
-        Some(e) if e.is_null() => Some(None),
-        Some(e) => {
-            let Some(es) = e.as_str() else {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            };
-            if parse_model_effort(es).is_err() {
-                return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
-            }
-            Some(Some(es.to_owned()))
-        }
-    };
+    // Pre-validate the mode before mutating thread state.
     let parsed_mode: Option<PermissionMode> = match body.get("mode").and_then(Value::as_str) {
         None => None,
         Some(m_str) => match parse_permission_mode_strict(m_str) {
@@ -1400,29 +1393,31 @@ async fn handle_thread_settings(
     };
 
     let mut updated_mode: Option<PermissionMode> = None;
-    let (model_snap, effort_snap, fast_snap, active_run_snap) = {
+    let (settings, changed, active_run) = {
         let mut threads = shared.threads.lock().unwrap();
         let Some(st) = threads.get_mut(thread) else {
             return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
         };
         if let Some(exp_rt) = body.get("expectedRuntime").and_then(Value::as_str) {
             if exp_rt != st.runtime.as_str() {
-                return session.send_rejected(shared, sender, cmd_id, "stale");
+                return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
         if let Some(exp_epoch) = body.get("expectedRuntimeEpoch").and_then(Value::as_u64) {
             if exp_epoch != st.runtime_epoch {
-                return session.send_rejected(shared, sender, cmd_id, "stale");
+                return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
-        if let Some(m) = body.get("model") {
-            st.model = m.as_str().map(str::to_owned);
-        }
-        if let Some(eff) = parsed_effort {
-            st.effort = eff;
-        }
-        if let Some(f) = body.get("fast") {
-            st.fast = f.as_bool();
+        let before = RunSettings::of(st);
+        let settings = match before.patched(body, &shared.models_of(st.runtime)) {
+            Ok(settings) => settings,
+            Err(reason) => return session.send_rejected(shared, sender, cmd_id, reason),
+        };
+        let changed = settings != before;
+        if changed {
+            st.model = settings.model.clone();
+            st.effort = settings.effort_str();
+            st.fast = Some(settings.fast);
         }
         if let Some(p) = body.get("profile") {
             st.profile = p.as_str().map(str::to_owned);
@@ -1432,12 +1427,7 @@ async fn handle_thread_settings(
             st.mode = effective;
             updated_mode = Some(effective);
         }
-        (
-            st.model.clone(),
-            st.effort.clone(),
-            st.fast,
-            st.active_run.clone(),
-        )
+        (settings, changed, st.active_run.clone())
     };
 
     if let Some(mode) = updated_mode {
@@ -1451,34 +1441,28 @@ async fn handle_thread_settings(
         }
     }
 
-    emit_thread_header_update(shared, thread);
-
-    let mut notice_data = Map::new();
-    notice_data.insert("code".into(), json!("settings_changed"));
-    notice_data.insert(
-        "model".into(),
-        model_snap.map_or(Value::Null, Value::String),
-    );
-    notice_data.insert(
-        "effort".into(),
-        effort_snap.map_or(Value::Null, Value::String),
-    );
-    notice_data.insert("fast".into(), json!(fast_snap.unwrap_or(false)));
-    if let Some(ref run_id) = active_run_snap {
-        notice_data.insert("after".into(), json!(run_id));
+    if changed || parsed_mode.is_some() || body.get("profile").is_some() {
+        emit_thread_header_update(shared, thread);
     }
-    let _ = shared.emit_thread_record(
-        thread,
-        &RecordBody {
-            item: gen_id("ntc"),
-            kind: "notice".to_owned(),
-            run: None,
-            ts: Utc::now().timestamp_millis(),
-            status: "completed".to_owned(),
-            data: Value::Object(notice_data),
-            native: None,
-        },
-    );
+
+    if changed {
+        let after = active_run.or_else(|| shared.events.latest_run(thread).ok().flatten());
+        let _ = shared.emit_thread_record(
+            thread,
+            &RecordBody {
+                item: gen_id("ntc"),
+                kind: "notice".to_owned(),
+                run: None,
+                ts: Utc::now().timestamp_millis(),
+                status: "completed".to_owned(),
+                data: json!({
+                    "code": "settings_changed", "model": settings.model, "effort": settings.effort_str(),
+                    "fast": settings.fast, "after": after,
+                }),
+                native: None,
+            },
+        );
+    }
 
     let mut extra = Map::new();
     extra.insert("thread".into(), json!(thread));
@@ -1492,7 +1476,7 @@ async fn handle_thread_runtime_switch(
     cmd_id: &str,
     body: &Value,
 ) {
-    let parsed = match ParsedThreadRuntimeSwitch::parse(body) {
+    let mut parsed = match ParsedThreadRuntimeSwitch::parse(body) {
         Ok(p) => p,
         Err(err) => return session.send_rejected(shared, sender, cmd_id, err.code()),
     };
@@ -1531,7 +1515,7 @@ async fn handle_thread_runtime_switch(
     };
 
     if parsed.expected_runtime_epoch != current_epoch {
-        return session.send_rejected(shared, sender, cmd_id, "stale");
+        return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
     }
     if parsed.runtime == current_runtime {
         return session.send_rejected(shared, sender, cmd_id, "same_runtime");
@@ -1550,6 +1534,11 @@ async fn handle_thread_runtime_switch(
     }
     if let Err(err) = parsed.validate_profile_and_effort(current_mode) {
         return session.send_rejected(shared, sender, cmd_id, err.code());
+    }
+
+    match RunSettings::default().patched(body, &shared.models_of(parsed.runtime)) {
+        Ok(settings) => (parsed.effort, parsed.model) = (settings.effort_str(), settings.model),
+        Err(_) => return session.send_rejected(shared, sender, cmd_id, "unsupported_target"),
     }
 
     let new_epoch = current_epoch + 1;
@@ -1588,7 +1577,7 @@ async fn handle_thread_runtime_switch(
             return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
         };
         if st.runtime_epoch != current_epoch || st.mode != current_mode {
-            return session.send_rejected(shared, sender, cmd_id, "stale");
+            return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
         }
         // Messages that waited for the limit go to the new runtime.
         if st.active_run.is_some() || parsed.pause_id.is_none() && shared.current_queue_engine()
@@ -1974,7 +1963,8 @@ async fn handle_session_restart(
         return session.send_rejected(shared, sender, cmd_id, "unknown_thread");
     }
 
-    if shared.fork_seed_unsettled(&parsed.thread) {
+    let running = shared.threads.lock().unwrap().get(&parsed.thread).is_some_and(|state| state.active_run.is_some());
+    if running || shared.limits.is_waiting(&parsed.thread) || shared.fork_seed_unsettled(&parsed.thread) {
         return session.send_rejected(shared, sender, cmd_id, "busy");
     }
 
