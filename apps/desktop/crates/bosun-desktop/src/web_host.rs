@@ -21,7 +21,7 @@ use std::time::Duration;
 use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode};
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest,
-    PendingAttachment, PlanDecision, ScheduleWakeInput, ThemeMode,
+    PendingAttachment, PlanDecision, ScheduleWakeInput, SecretDelivery, ThemeMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -761,7 +761,17 @@ enum DesktopBridgeAction {
         thread_id: String,
         #[serde(rename = "requestId")]
         request_id: String,
-        value: String,
+        value: BridgeSecret,
+        /// `use` | `runtime_login` | `file`. Absent lets the engine pick the least exposing
+        /// delivery the request offers; an unknown string is refused, never replaced.
+        #[serde(default)]
+        delivery: Option<String>,
+    },
+    DeclineSecret {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        #[serde(rename = "requestId")]
+        request_id: String,
     },
     ReplySubtask {
         #[serde(rename = "threadId")]
@@ -945,6 +955,35 @@ enum DesktopBridgeAction {
     },
     ReconcileLocalMachine,
     SignOut,
+}
+
+/// A secret value as it arrives on the bridge. It is never printed: `Debug` is redacted, and a
+/// value of the wrong JSON type is refused without being echoed into the error body.
+struct BridgeSecret(Zeroizing<String>);
+
+impl std::fmt::Debug for BridgeSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl<'de> Deserialize<'de> for BridgeSecret {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)
+            .map(|value| Self(Zeroizing::new(value)))
+            .map_err(|_| serde::de::Error::custom("secret value must be a string"))
+    }
+}
+
+/// Reads the `delivery` of a `provideSecret` action. Fail closed: an unknown delivery is an error
+/// (HTTP 400), never coerced into another way of handing the secret to the runtime.
+fn parse_secret_delivery(raw: Option<&str>) -> Result<Option<SecretDelivery>, String> {
+    match raw {
+        None => Ok(None),
+        Some(raw) => SecretDelivery::from_wire(raw)
+            .map(Some)
+            .ok_or_else(|| "unsupported secret delivery (expected use, runtime_login or file)".to_owned()),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1179,10 +1218,32 @@ async fn handle_bridge_action(
             thread_id,
             request_id,
             value,
-        } => ClientAction::SubmitSecret {
+            delivery,
+        } => match parse_secret_delivery(delivery.as_deref()) {
+            Ok(delivery) => ClientAction::SubmitSecret {
+                thread_id,
+                request_id,
+                value: value.0,
+                delivery,
+            },
+            Err(reason) => {
+                // `value` is dropped (and zeroized) here; the body names only the delivery rule.
+                write_json_response(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({ "ok": false, "error": reason }),
+                )
+                .await?;
+                return Ok(());
+            }
+        },
+        DesktopBridgeAction::DeclineSecret {
             thread_id,
             request_id,
-            value: Zeroizing::new(value),
+        } => ClientAction::DeclineSecret {
+            thread_id,
+            request_id,
         },
         DesktopBridgeAction::ReplySubtask {
             thread_id,
@@ -2736,6 +2797,196 @@ mod tests {
             assert!(bridge_bodies.iter().all(|body| !body.contains(&secrets[0])));
         });
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bridge_secret_actions_parse_strictly_and_never_echo_the_value() {
+        // Pure parsing: the delivery is optional, and only the three wire names are accepted.
+        assert_eq!(parse_secret_delivery(None), Ok(None));
+        assert_eq!(parse_secret_delivery(Some("use")), Ok(Some(SecretDelivery::Use)));
+        assert_eq!(
+            parse_secret_delivery(Some("runtime_login")),
+            Ok(Some(SecretDelivery::RuntimeLogin))
+        );
+        assert_eq!(parse_secret_delivery(Some("file")), Ok(Some(SecretDelivery::File)));
+        for unknown in ["", "File", "runtimeLogin", "env", "clipboard"] {
+            assert!(parse_secret_delivery(Some(unknown)).is_err(), "{unknown:?}");
+        }
+
+        let provide: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1",
+            "value": "PLAINTEXT-bridge-value", "delivery": "runtime_login",
+        }))
+        .unwrap();
+        assert!(
+            !format!("{provide:?}").contains("PLAINTEXT-bridge-value"),
+            "a bridge action must be printable without its secret"
+        );
+        let DesktopBridgeAction::ProvideSecret { thread_id, request_id, value, delivery } = provide
+        else {
+            panic!("expected provideSecret");
+        };
+        assert_eq!((thread_id.as_str(), request_id.as_str()), ("thr_1", "sec_1"));
+        assert_eq!(value.0.as_str(), "PLAINTEXT-bridge-value");
+        assert_eq!(delivery.as_deref(), Some("runtime_login"));
+
+        let without_delivery: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1", "value": "v",
+        }))
+        .unwrap();
+        assert!(matches!(
+            without_delivery,
+            DesktopBridgeAction::ProvideSecret { delivery: None, .. }
+        ));
+
+        let decline: DesktopBridgeAction = serde_json::from_value(json!({
+            "kind": "declineSecret", "threadId": "thr_1", "requestId": "sec_1",
+        }))
+        .unwrap();
+        assert!(matches!(
+            decline,
+            DesktopBridgeAction::DeclineSecret { thread_id, request_id }
+                if thread_id == "thr_1" && request_id == "sec_1"
+        ));
+
+        // A value of the wrong JSON type is refused without repeating it.
+        let err = serde_json::from_value::<DesktopBridgeAction>(json!({
+            "kind": "provideSecret", "threadId": "thr_1", "requestId": "sec_1", "value": 4815162342u64,
+        }))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("secret value must be a string"), "{err}");
+        assert!(!err.contains("4815162342"), "{err}");
+    }
+
+    #[test]
+    fn desktop_web_host_rejects_unknown_secret_delivery_and_bridges_decline() {
+        const SECRET: &str = "PLAINTEXT-bridge-secret-42";
+        let tmp = std::env::temp_dir().join(format!(
+            "bosun_web_host_secret_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+        std::fs::write(
+            tmp.join("index.html"),
+            "<!doctype html><html><head></head><body>ok</body></html>",
+        )
+        .expect("write index");
+        let engine = ClientEngine::new_demo();
+        let bridge = RuntimeBridge::new(engine.clone()).unwrap();
+        let host = DesktopWebHost::start(&bridge, tmp.clone()).unwrap();
+        let addr = host.addr();
+        let host_hdr = format!("127.0.0.1:{}", addr.port());
+        let token = host.token_for_test().to_owned();
+
+        let pending = engine
+            .state()
+            .attention
+            .iter()
+            .find(|a| a.kind == bosun_client_core::AttentionKind::Secret)
+            .expect("demo world has a pending secret request")
+            .clone();
+        let secret_status = |engine: &ClientEngine| {
+            engine.all_thread_details()[&pending.thread_id]
+                .timeline
+                .iter()
+                .find_map(|it| match it {
+                    bosun_client_core::TimelineItemView::SecretRequest {
+                        request_id,
+                        status,
+                        ..
+                    } if request_id == &pending.request_id => Some(*status),
+                    _ => None,
+                })
+                .expect("secret card")
+        };
+
+        bridge.block_on(async {
+            let post = |body: Value| {
+                let body = body.to_string();
+                format!(
+                    "POST /api/desktop/action HTTP/1.1\r\nHost: {host_hdr}\r\nX-Bosun-Desktop-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+
+            // An unknown delivery is a 400: it must NOT fall back to another delivery.
+            for delivery in ["clipboard", "USE", ""] {
+                let (st, _, resp) = raw_http(
+                    addr,
+                    &post(json!({
+                        "kind": "provideSecret",
+                        "threadId": pending.thread_id,
+                        "requestId": pending.request_id,
+                        "value": SECRET,
+                        "delivery": delivery,
+                    })),
+                )
+                .await;
+                assert_eq!(st, 400, "{delivery:?}: {resp}");
+                assert!(resp.contains("unsupported secret delivery"), "{resp}");
+                assert!(!resp.contains(SECRET), "an error body must never echo the secret");
+            }
+            // So is a delivery or a value of the wrong JSON type, and an empty value.
+            for body in [
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": SECRET, "delivery": 1 }),
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": 4815162342u64 }),
+                json!({ "kind": "provideSecret", "threadId": pending.thread_id,
+                        "requestId": pending.request_id, "value": "  ", "delivery": "file" }),
+            ] {
+                let (st, _, resp) = raw_http(addr, &post(body)).await;
+                assert_eq!(st, 400, "{resp}");
+                assert!(!resp.contains(SECRET) && !resp.contains("4815162342"), "{resp}");
+            }
+            assert_eq!(
+                secret_status(&engine),
+                bosun_client_core::SecretRequestStatus::Pending,
+                "a refused action must leave the request pending"
+            );
+
+            // An unknown request is an error, not a silent success.
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": "sec_does_not_exist",
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": pending.request_id,
+                })),
+            )
+            .await;
+            assert_eq!(st, 200, "{resp}");
+            assert_eq!(
+                secret_status(&engine),
+                bosun_client_core::SecretRequestStatus::Cancelled
+            );
+
+            // Declined is final: a second decline is an error, not another success.
+            let (st, _, resp) = raw_http(
+                addr,
+                &post(json!({
+                    "kind": "declineSecret",
+                    "threadId": pending.thread_id,
+                    "requestId": pending.request_id,
+                })),
+            )
+            .await;
+            assert_eq!(st, 400, "{resp}");
+            assert!(resp.contains("already_resolved"), "{resp}");
+        });
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

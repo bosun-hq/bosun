@@ -46,6 +46,7 @@ use crate::credentials::{
 };
 use crate::demo::{build_demo_world, recompute_attention};
 use crate::editor::{self, EditorError};
+use crate::live_records::parse_secret_request;
 use crate::local_store::{
     FrameAcceptStatus as StoreFrameAcceptStatus, LocalStore, LocalStoreError, LogPosition,
     ProjectionBatch, SearchArchiveFlag, StoredCursor, StoredHlc, StoredMeta, StoredRecord,
@@ -63,14 +64,15 @@ use crate::relay::{
     open_signed_command, provision_staged_first_device_ws, recover_joined_device_ws,
     verify_device_on_relay_ws,
 };
+use crate::secret_answer::seal_secret_answer;
 use crate::state::{
     AppState, ApprovalDecision, ApprovalStatus, AuthState, ConnectionState, FileChangeEntryView,
     MachineView, ModelOptionView, NoticeTone, PendingAttachment, PendingDeviceJoinView,
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
-    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretRequestStatus,
-    SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge, ThreadDetailView,
-    ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView,
-    WakeJobView, visible_runtimes,
+    QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit, SecretDelivery,
+    SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode, ThreadBadge,
+    ThreadDetailView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 #[derive(Debug, Error)]
@@ -250,6 +252,14 @@ pub enum ClientAction {
         thread_id: String,
         request_id: String,
         value: Zeroizing<String>,
+        /// How the machine should hand the value to the runtime. `None` picks the least exposing
+        /// delivery the request offers (`use`, then `runtime_login`, then `file`).
+        delivery: Option<SecretDelivery>,
+    },
+    /// Tells the machine the user will not provide the requested secret.
+    DeclineSecret {
+        thread_id: String,
+        request_id: String,
     },
     ReplySubtask {
         thread_id: String,
@@ -371,12 +381,22 @@ impl std::fmt::Debug for ClientAction {
             Self::SubmitSecret {
                 thread_id,
                 request_id,
+                delivery,
                 ..
             } => f
                 .debug_struct("SubmitSecret")
                 .field("thread_id", thread_id)
                 .field("request_id", request_id)
                 .field("value", &"<redacted>")
+                .field("delivery", delivery)
+                .finish(),
+            Self::DeclineSecret {
+                thread_id,
+                request_id,
+            } => f
+                .debug_struct("DeclineSecret")
+                .field("thread_id", thread_id)
+                .field("request_id", request_id)
                 .finish(),
             Self::SelectThread { thread_id } => f
                 .debug_struct("SelectThread")
@@ -1115,6 +1135,8 @@ struct EngineData {
     verified_thread_headers: HashMap<String, VerifiedThreadHeader>,
     /// Wire identifiers of verified `question` records keyed by `(thread_id, request_id)`.
     question_wire: HashMap<(String, String), QuestionWire>,
+    /// Wire identifiers of verified `secret_request` records keyed by `(thread_id, request_id)`.
+    secret_wire: HashMap<(String, String), SecretWire>,
     /// Pending live daemon `command_result` acknowledgments keyed by command ID.
     pending_cmd_acks: HashMap<String, oneshot::Sender<Result<Value, String>>>,
     /// Open `blob_put` / `blob_commit` exchanges on the account relay, keyed by exchange id.
@@ -1170,6 +1192,40 @@ struct QuestionWire {
     question_ids: Vec<String>,
     /// `(projected option id, wire label)` of the first question.
     options: Vec<(String, String)>,
+}
+
+/// Wire identifiers of a verified `secret_request` record: an answer must repeat the daemon's
+/// request id and binding, and may only name a delivery the request offered.
+#[derive(Debug, Clone)]
+struct SecretWire {
+    item_id: String,
+    bind: String,
+    /// The request declares a consumer, so `use` delivery is offered.
+    offers_use: bool,
+    /// The request declares a runtime login, so `runtime_login` delivery is offered.
+    offers_login: bool,
+}
+
+impl SecretWire {
+    fn offers(&self, delivery: SecretDelivery) -> bool {
+        match delivery {
+            SecretDelivery::Use => self.offers_use,
+            SecretDelivery::RuntimeLogin => self.offers_login,
+            SecretDelivery::File => true,
+        }
+    }
+
+    /// The least exposing delivery this request offers: `use` keeps the value inside the daemon,
+    /// `runtime_login` hands it to the runtime once, `file` leaves it readable on disk.
+    fn least_exposing_delivery(&self) -> SecretDelivery {
+        if self.offers_use {
+            SecretDelivery::Use
+        } else if self.offers_login {
+            SecretDelivery::RuntimeLogin
+        } else {
+            SecretDelivery::File
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1249,6 +1305,7 @@ impl ClientEngine {
                 machine_box_pks: HashMap::new(),
                 verified_thread_headers: HashMap::new(),
                 question_wire: HashMap::new(),
+                secret_wire: HashMap::new(),
                 pending_cmd_acks: HashMap::new(),
                 pending_blob_exchanges: HashMap::new(),
                 relay_thread_delete: false,
@@ -1612,6 +1669,7 @@ impl ClientEngine {
             machine_box_pks: HashMap::new(),
             verified_thread_headers: HashMap::new(),
             question_wire: HashMap::new(),
+            secret_wire: HashMap::new(),
             pending_cmd_acks: HashMap::new(),
             pending_blob_exchanges: HashMap::new(),
             relay_thread_delete: false,
@@ -3724,14 +3782,102 @@ impl ClientEngine {
                 thread_id,
                 request_id,
                 mut value,
+                delivery,
             } => {
                 if value.trim().is_empty() {
                     return Err(EngineError::InvalidInput(
                         "Secret value cannot be empty".into(),
                     ));
                 }
-                // Seal secret payload immediately (in live mode, sealed box to target machine;
-                // in demo mode, compute transient sealed digest only), then zeroize plaintext!
+                // Live: the value goes only to the machine that asked, sealed to its box key
+                // (wire shape: `apps/bosund/src/secrets` `applyAuthorized` / `secretValue`).
+                let live_target = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode == EngineMode::Live {
+                        let detail = d
+                            .thread_details
+                            .get(&thread_id)
+                            .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                        let wire = d
+                            .secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned()
+                            .ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                        let machine_id = detail.summary.machine_id.clone();
+                        let box_pk = active_machine_box_key(&d, &machine_id)?;
+                        Some((machine_id, box_pk, wire))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((machine_id, box_pk, wire)) = live_target {
+                    let delivery = match delivery {
+                        // Refused here, with nothing sent: the machine would reject it anyway
+                        // (`delivery_not_offered`), and the choice is never replaced silently.
+                        Some(chosen) if !wire.offers(chosen) => {
+                            return Err(EngineError::InvalidInput(format!(
+                                "delivery_not_offered: this secret request does not offer '{}' delivery",
+                                chosen.as_wire()
+                            )));
+                        }
+                        Some(chosen) => chosen,
+                        None => wire.least_exposing_delivery(),
+                    };
+                    let sealed =
+                        seal_secret_answer(&box_pk, &request_id, &wire.bind, value.as_str());
+                    // The plaintext is gone before anything is awaited; only the sealed box
+                    // leaves this scope.
+                    value.zeroize();
+                    drop(value);
+                    let sealed = sealed.map_err(|_| {
+                        EngineError::Relay(RelayError::Crypto(
+                            "could not seal the secret to the target machine's box key".into(),
+                        ))
+                    })?;
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("secret_provide"));
+                    body.insert("thread".into(), json!(thread_id));
+                    body.insert("item".into(), json!(wire.item_id));
+                    body.insert("request".into(), json!(request_id));
+                    body.insert("bind".into(), json!(wire.bind));
+                    body.insert("sealed".into(), json!(sealed));
+                    body.insert("delivery".into(), json!(delivery.as_wire()));
+                    body.insert("origin".into(), json!("user"));
+                    // Never written to the local outbox: a sealed secret must not sit on disk
+                    // waiting to be replayed.
+                    self.send_live_command_and_await_ack_opts(
+                        &machine_id,
+                        &Value::Object(body),
+                        false,
+                    )
+                    .await?;
+                    // The machine accepted. Its own `completed` record follows and replaces the
+                    // card; until then show what it confirmed. A rejection or timeout returned
+                    // above and left the card pending.
+                    return self.mutate(|d| {
+                        if let Some(detail) = d.thread_details.get_mut(&thread_id) {
+                            for item in &mut detail.timeline {
+                                if let TimelineItemView::SecretRequest {
+                                    request_id: rid,
+                                    status,
+                                    delivered_mode,
+                                    ..
+                                } = item
+                                    && rid == &request_id
+                                    && *status == SecretRequestStatus::Pending
+                                {
+                                    *status = SecretRequestStatus::Submitted;
+                                    *delivered_mode = Some(delivery);
+                                    break;
+                                }
+                            }
+                        }
+                        recompute_attention(&mut d.state, &d.thread_details);
+                        sync_selected_if_matches(d, &thread_id);
+                        Ok(ActionOutcome::Ok)
+                    });
+                }
+                // Demo: nothing is sent anywhere; seal to a throwaway key and zeroize.
                 let secret_byte_len = value.len();
                 let ephemeral_pk =
                     bosun_crypto::x25519_public_key(&bosun_crypto::random_bytes::<32>());
@@ -3774,6 +3920,75 @@ impl ClientEngine {
                         ),
                         ts_ms: now_ms(),
                     });
+                    recompute_attention(&mut d.state, &d.thread_details);
+                    sync_selected_if_matches(d, &thread_id);
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::DeclineSecret {
+                thread_id,
+                request_id,
+            } => {
+                let (engine_mode, machine_id, wire) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    (
+                        d.mode,
+                        detail.summary.machine_id.clone(),
+                        d.secret_wire
+                            .get(&(thread_id.clone(), request_id.clone()))
+                            .cloned(),
+                    )
+                };
+                if engine_mode == EngineMode::Live {
+                    // The agent keeps waiting until the machine hears the refusal, so the card
+                    // only changes once the machine accepted it.
+                    let wire =
+                        wire.ok_or_else(|| EngineError::RequestNotFound(request_id.clone()))?;
+                    let mut body = Map::new();
+                    body.insert("op".into(), json!("secret_decline"));
+                    body.insert("thread".into(), json!(thread_id));
+                    body.insert("item".into(), json!(wire.item_id));
+                    body.insert("request".into(), json!(request_id));
+                    body.insert("bind".into(), json!(wire.bind));
+                    body.insert("origin".into(), json!("user"));
+                    self.send_live_command_and_await_ack(&machine_id, &Value::Object(body))
+                        .await?;
+                }
+                self.mutate(|d| {
+                    let detail = d
+                        .thread_details
+                        .get_mut(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let mut found = false;
+                    for item in &mut detail.timeline {
+                        if let TimelineItemView::SecretRequest {
+                            request_id: rid,
+                            status,
+                            ..
+                        } = item
+                            && rid == &request_id
+                        {
+                            found = true;
+                            // In Live mode the machine's own record may already have replaced
+                            // the card; never overwrite a status it published.
+                            if *status == SecretRequestStatus::Pending {
+                                *status = SecretRequestStatus::Cancelled;
+                            } else if engine_mode == EngineMode::Demo {
+                                return Err(EngineError::CommandRejected(
+                                    "already_resolved".into(),
+                                ));
+                            }
+                            break;
+                        }
+                    }
+                    if !found && engine_mode == EngineMode::Demo {
+                        return Err(EngineError::RequestNotFound(request_id));
+                    }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
@@ -5406,6 +5621,7 @@ impl ClientEngine {
             d.machine_box_pks.clear();
             d.verified_thread_headers.clear();
             d.question_wire.clear();
+            d.secret_wire.clear();
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
@@ -6138,6 +6354,7 @@ impl ClientEngine {
         Ok(())
     }
 
+    /// Provides a requested secret with the least exposing delivery the request offers.
     pub async fn submit_secret(
         &self,
         thread_id: impl Into<String>,
@@ -6148,6 +6365,20 @@ impl ClientEngine {
             thread_id: thread_id.into(),
             request_id: request_id.into(),
             value,
+            delivery: None,
+        })
+        .await?;
+        Ok(())
+    }
+
+    pub async fn decline_secret(
+        &self,
+        thread_id: impl Into<String>,
+        request_id: impl Into<String>,
+    ) -> Result<(), EngineError> {
+        self.dispatch(ClientAction::DeclineSecret {
+            thread_id: thread_id.into(),
+            request_id: request_id.into(),
         })
         .await?;
         Ok(())
@@ -6494,14 +6725,7 @@ impl ClientEngine {
                 .relay_handle
                 .clone()
                 .ok_or(EngineError::Relay(RelayError::Closed))?;
-            let box_pk = match guard.device_list.as_ref().filter(|l| l.head().is_some()) {
-                Some(list) => list
-                    .require_active(target_machine_id, Some(DeviceRole::Machine))
-                    .ok()
-                    .map(|info| info.box_pub),
-                None => guard.machine_box_pks.get(target_machine_id).copied(),
-            }
-            .ok_or_else(|| EngineError::MachineNotFound(target_machine_id.to_owned()))?;
+            let box_pk = active_machine_box_key(&guard, target_machine_id)?;
             let checkpoint = guard
                 .device_list
                 .as_ref()
@@ -9227,6 +9451,20 @@ fn restore_verified_state_from_store(
     Ok(())
 }
 
+/// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
+/// must be an active device with the machine role) or, before a list exists, from the verified
+/// local-direct key map. Commands and secrets for a machine are only ever sealed to this key.
+fn active_machine_box_key(d: &EngineData, machine_id: &str) -> Result<[u8; 32], EngineError> {
+    match d.device_list.as_ref().filter(|l| l.head().is_some()) {
+        Some(list) => list
+            .require_active(machine_id, Some(DeviceRole::Machine))
+            .ok()
+            .map(|info| info.box_pub),
+        None => d.machine_box_pks.get(machine_id).copied(),
+    }
+    .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))
+}
+
 fn apply_verified_record_body(
     d: &mut EngineData,
     thread_id: &str,
@@ -10102,6 +10340,52 @@ fn apply_verified_record_body(
                     *slot = view;
                 } else {
                     detail.timeline.push(view);
+                }
+            }
+        }
+        "secret_request" => {
+            // A record without the request id or binding an answer needs gets no card: it could
+            // only ever be shown, never answered.
+            if let Some(rec) = parse_secret_request(body) {
+                d.secret_wire.insert(
+                    (thread_id.to_owned(), rec.request.clone()),
+                    SecretWire {
+                        item_id: rec.item.clone(),
+                        bind: rec.bind.clone(),
+                        offers_use: rec.consumer_host.is_some(),
+                        offers_login: rec.login_runtime.is_some(),
+                    },
+                );
+                if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                    let slot = detail.timeline.iter_mut().find(|it| {
+                        it.id() == rec.item
+                            || matches!(it, TimelineItemView::SecretRequest { request_id: rid, .. } if rid == &rec.request)
+                    });
+                    // A cancelled record replaces `reason` with its cancellation code, so the
+                    // card keeps the description it already showed.
+                    let description = rec.reason.unwrap_or_else(|| match slot.as_deref() {
+                        Some(TimelineItemView::SecretRequest { description, .. }) => {
+                            description.clone()
+                        }
+                        _ => String::new(),
+                    });
+                    let view = TimelineItemView::SecretRequest {
+                        id: rec.item,
+                        request_id: rec.request,
+                        env_name: rec.label,
+                        description,
+                        status: rec.status,
+                        url: rec.url,
+                        consumer_host: rec.consumer_host,
+                        login_runtime: rec.login_runtime,
+                        ttl_secs: rec.ttl_secs,
+                        delivered_mode: rec.delivered_mode,
+                        ts_ms: ts,
+                    };
+                    match slot {
+                        Some(slot) => *slot = view,
+                        None => detail.timeline.push(view),
+                    }
                 }
             }
         }

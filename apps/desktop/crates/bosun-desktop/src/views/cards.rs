@@ -1289,6 +1289,8 @@ impl BosunApp {
         let is_pending = status == SecretRequestStatus::Pending;
         let tid = thread_id.to_owned();
         let req = request_id.to_owned();
+        let tid_decline = thread_id.to_owned();
+        let req_decline = request_id.to_owned();
 
         let badge = match status {
             SecretRequestStatus::Pending => {
@@ -1359,7 +1361,7 @@ impl BosunApp {
                         div()
                             .text_size(px(11.5))
                             .text_color(theme.description)
-                            .child("默认采用 use 一次性投递：仅注入当前目标机器进程环境变量，提交后立即从客户端内存清零，不写入本地缓存与日志。"),
+                            .child("密钥加密后只发送给目标机器，并按该请求提供的最小暴露方式投递（use 优先，其次运行时登录，最后文件）；本客户端不保存明文，也不写入本地缓存与日志。"),
                     )
                     .when(is_pending, |el| {
                         el.child(
@@ -1373,6 +1375,19 @@ impl BosunApp {
                                         .flex_1()
                                         .child(Input::new(&self.secret_input).mask_toggle()),
                                 )
+                                .child(secondary_button(
+                                    ElementId::Name(format!("secret-decline-{request_id}").into()),
+                                    "拒绝",
+                                    theme,
+                                    cx.listener(move |this, _, window, cx| {
+                                        this.decline_secret_for_request(
+                                            tid_decline.clone(),
+                                            req_decline.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                                ))
                                 .child(primary_button(
                                     ElementId::Name(format!("secret-submit-{request_id}").into()),
                                     "加密提交",

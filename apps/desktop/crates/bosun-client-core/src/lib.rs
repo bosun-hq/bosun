@@ -15,6 +15,7 @@ pub mod pairing;
 pub mod power;
 pub mod private_ws;
 pub mod relay;
+mod secret_answer;
 pub mod state;
 
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
