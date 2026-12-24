@@ -1,0 +1,639 @@
+// The orchestration and cross-device scenarios, run against real Rust daemons. Build one first with
+// `cargo build` in crates/bosund, or name it in BOSUND_RUST_BIN.
+import { afterEach, describe, expect, test } from "bun:test";
+import { commandDigest, parseAnyRetryAction, retryActionDigest, type RecordBody } from "@bosun/protocol";
+import { buildGrant } from "@bosun/identity";
+import { run } from "./rust-daemon/scripted-codex.ts";
+import { hasRustDaemon, twoMachines, until } from "./rust-daemon/harness.ts";
+
+let t: Awaited<ReturnType<typeof twoMachines>>;
+afterEach(async () => { await t?.cleanup(); });
+
+describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
+  test("a stop during a turn is quick, answers nothing and leaves no agent behind", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const busy = await source.createThread();
+    const asking = await source.createThread("approval_required");
+    const claude = [];
+    for (const text of ["ASK touch file", "HOLD"]) {
+      const thread = await source.createThread("approval_required", { runtime: "claude" });
+      await source.send(thread, text);
+      claude.push(thread);
+    }
+    await source.send(busy, run({ background: true }, { hold: "go" }, { say: "finished" }));
+    await source.send(asking, run({ approve: "touch file" }, { say: "decided ${decision}" }));
+    const waiting = (r: RecordBody) => r.kind === "approval_request" && r.status === "waiting";
+    const before = await source.waitFor(asking, waiting, "Codex approval");
+    await source.waitFor(claude[0]!, waiting, "Claude approval");
+    await until(() => source.events().some(e => e.event === "background") && source.prompts().includes("HOLD"), 5000, "running turns");
+
+    const took = await source.stop();
+    console.log(`stopped in ${Math.round(took)} ms`);
+    expect(source.decisions()).toEqual([]);
+    expect(source.liveAgents()).toEqual([]);
+    expect(took).toBeLessThan(3000);
+
+    // The same work is asked again, and an answer given now is the one the agent gets.
+    source.release("go");
+    source.start();
+    const again = await source.waitFor(asking, r => waiting(r) && r.item !== before.item, "approval after the restart");
+    expect(await source.decide(asking, again)).toMatchObject({ outcome: "accepted" });
+    await source.waitFor(asking, r => r.kind === "assistant_message" && r.data.text === "decided accept", "answer reaches Codex");
+    await source.waitFor(busy, r => r.kind === "assistant_message" && r.data.text === "finished", "the running turn is taken up again");
+    expect(source.decisions()).toEqual(["accept"]);
+    const opened = source.events().filter(e => e.event.startsWith("thread/"));
+    expect(opened.map(e => e.event).sort()).toEqual(["thread/resume", "thread/resume", "thread/start", "thread/start"]);
+    expect(new Set(opened.map(e => e.thread)).size).toBe(2);
+    expect(source.client.latest(asking, r => r.item === before.item)?.status).toBe("cancelled");
+    for (const thread of [busy, asking]) {
+      await until(() => source.client.items(thread).filter(r => r.kind === "run").every(r => r.status !== "running"), 5000, "runs settled");
+      expect(source.client.items(thread).filter(r => r.kind === "error")).toEqual([]);
+    }
+  }, 90_000);
+
+  /** Tool answers of the parent's or a child's scripted Codex, in order. */
+  const answers = (machine: typeof t.source, name: string) => machine.tools(name).map(e => e.result);
+  const results = (machine: typeof t.source) =>
+    machine.prompts().flatMap(p => p.split(/\n\n(?=\[result of )/)).filter(p => p.startsWith("[result of "));
+  const card = (thread: string, task: string) => t.source.client.latest(thread, r => r.kind === "task" && r.data.task === task)!;
+  const settled = (thread: string, task: string, state: string, ms = 20_000) =>
+    t.source.waitFor(thread, r => r.kind === "task" && r.data.task === task && r.data.state === state, `${task} ${state}`, ms);
+  const spawned = async (machine: typeof t.source, name = "spawn_task", count = 1) => {
+    await until(() => machine.tools(name).length >= count, 15_000, name);
+    return answers(machine, name).at(-1);
+  };
+
+  /** The user captures "alpha" in the parent's thread. */
+  const capture = async (source: typeof t.source, parent: string) => {
+    await source.send(parent, "alpha beta");
+    await source.waitFor(parent, r => r.kind === "assistant_message", "answer");
+    const { seq, body } = source.client.records.get(parent)!.findLast(r => r.body.kind === "assistant_message" && r.body.status === "completed")!;
+    const captured = await source.client.call({ op: "capture_ref", thread: parent, epoch: 0, item: body.item, sourceEpoch: 0, sourceSeq: seq,
+      type: "message_text", selection: [4, 9] }) as any;
+    expect(captured).toMatchObject({ outcome: "accepted", thread: parent });
+    return captured.item as string;
+  };
+
+  describe("on one machine", () => {
+    let source: typeof t.source, parent: string, target: string, project: string;
+    const start = async (config: Record<string, unknown> = {}) => {
+      t = await twoMachines({ source: config });
+      source = t.source;
+      source.start();
+      parent = await source.createThread();
+      target = source.device.device;
+      project = await source.projectId();
+    };
+    const job = (text: string, extra: Record<string, unknown> = {}) => ({ target, project, runtime: "codex", text, ...extra });
+
+    test("a result reaches the parent once, as a task result", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job("child work") }, { say: "spawned" }));
+      const { task, attempt } = await spawned(source);
+      const shown = await source.waitFor(parent, r => r.item === `itm_task_result_${attempt}` && r.status === "completed", "task result");
+      expect(shown.data).toMatchObject({ origin: "agent", text: `[result of ${task}]\nok: child work` });
+      expect((await settled(parent, task, "done")).data).toMatchObject({
+        result: { summary: "ok: child work" }, target: { machine: target, project, runtime: "codex" }, contextSent: { text: "child work" },
+      });
+      await source.stop();
+      source.start();
+      await Bun.sleep(1500);
+      expect(results(source)).toEqual([`[result of ${task}]\nok: child work`]);
+    }, 60_000);
+
+    test("the shared plan of a parent thread is shown in it", async () => {
+      await start();
+      source.cli("task", "plan", "set", "--thread", parent, "--title", "Release", "--summary", "Ship it", "--step", "Build", "--step", "Publish");
+      const plan = await source.waitFor(parent, r => r.item === "itm_shared_plan", "plan");
+      expect(plan).toMatchObject({ kind: "plan", data: { title: "Release", steps: [
+        { text: "Build", status: "pending" }, { text: "Publish", status: "pending" }] } });
+    }, 60_000);
+
+    test("a batch runs in the order of its dependencies and passes results on", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [
+        job(run({ hold: "first" }, { say: "one" }), { clientKey: "first" }),
+        job("second", { clientKey: "second", dependsOn: ["first"] }),
+        job(run({ hold: "never" }), { clientKey: "broken" }),
+        job("after broken", { dependsOn: ["broken"] }),
+      ] } }, { say: "spawned" }));
+      const { tasks } = await spawned(source, "spawn_tasks");
+      const [first, second, broken, after] = tasks.map((x: any) => x.task);
+      await settled(parent, second, "blocked");
+      expect(card(parent, second).data.blockedBy).toEqual([first]);
+      source.release("first");
+      await settled(parent, second, "done");
+      expect(source.prompts()).toContain(`second\n\n[result of ${first} from ${target} · codex]\none`);
+      const stopped = await source.client.call({ op: "task_cancel", thread: parent, task: broken, attempt: `${broken}.a1`, origin: "user" });
+      expect(stopped.outcome).toBe("accepted");
+      await settled(parent, after, "blocked_failed");
+      expect(source.prompts().some(p => p.startsWith("after broken"))).toBe(false);
+      await until(() => results(source).length >= 3, 10_000, "results");
+      expect(results(source).filter(r => r.includes(broken))).toEqual([`[result of ${broken}] (failed)\ncancelled`]);
+    }, 60_000);
+
+    test("children beyond the limit wait in line, also over a restart", async () => {
+      await start({ maxActiveChildren: 1 });
+      await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [
+        job(run({ hold: "one" }, { say: "1" })), job(run({ hold: "two" }, { say: "2" })), job(run({ say: "3" })),
+      ] } }, { say: "spawned" }));
+      const { tasks } = await spawned(source, "spawn_tasks");
+      const ids = tasks.map((x: any) => x.task);
+      await settled(parent, ids[2], "queued");
+      expect(card(parent, ids[1]).data.queue).toEqual({ reason: "fan_out", position: 1, limit: 1 });
+      expect(card(parent, ids[2]).data.queue).toEqual({ reason: "fan_out", position: 2, limit: 1 });
+      await until(() => source.prompts().filter(p => p.startsWith("RUN [{\"hold")).length === 1, 5000, "first child");
+      await source.stop("SIGKILL");
+      source.release("one");
+      source.release("two");
+      source.start();
+      for (const id of ids) await settled(parent, id, "done");
+      await until(() => results(source).length >= 3, 10_000, "results");
+      await Bun.sleep(500);
+      expect(results(source).sort()).toEqual(ids.map((id: string, i: number) => `[result of ${id}]\n${i + 1}`).sort());
+    }, 60_000);
+
+    test("a status wait takes the result, so no second message brings it", async () => {
+      await start();
+      await source.send(parent, run(
+        { call: "spawn_task", args: job(run({ sleep: 300 }, { say: "quick" })), as: "child" },
+        { call: "task_status", args: { tasks: ["${child.task}"], wait: { until: "all", timeoutSec: 20 } } },
+        { call: "task_status", args: { tasks: ["tsk_unknown"] } },
+        { say: "read it" },
+      ));
+      await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "read it", "answer");
+      expect(answers(source, "task_status")[0].tasks[0]).toMatchObject({ state: "done", result: { summary: "quick" } });
+      expect(answers(source, "task_status")[1].error.error).toBe("unknown_task");
+      await Bun.sleep(1000);
+      expect(results(source)).toEqual([]);
+    }, 60_000);
+
+    test("follow-ups are queued or steered into the child's turn", async () => {
+      await start();
+      await source.send(parent, run(
+        { call: "spawn_task", args: job(run({ steer: true }, { say: "steered with ${steer}" })), as: "child" },
+        { sleep: 800 },
+        { call: "task_status", args: { tasks: ["${child.task}"] }, as: "now" },
+        { call: "send_to_task", args: { task: "${child.task}", text: "later", delivery: "queue" } },
+        { call: "send_to_task", args: { task: "${child.task}", text: "wrong run", delivery: "steer", expectedRun: "run_other" } },
+        { call: "send_to_task", args: { task: "${child.task}", text: "now", delivery: "steer", expectedRun: "${now.tasks.0.run}" } },
+        { say: "sent" },
+      ));
+      const { task } = await spawned(source);
+      await until(() => answers(source, "send_to_task").length === 3, 15_000, "follow-ups");
+      await settled(parent, task, "done");
+      expect(answers(source, "send_to_task").map(r => r.outcome)).toEqual(["queued", "stale_run", "applied"]);
+      expect(source.events().filter(e => e.event === "steer").map(e => e.text)).toEqual(["now"]);
+      await until(() => results(source).length > 0, 10_000, "result");
+      await Bun.sleep(500);
+      // The queued message belongs to the same task, so the parent hears once, after it.
+      expect(results(source)).toEqual([`[result of ${task}]\nok: later`]);
+      const child = card(parent, task).data.childThread as string;
+      await source.follow(child);
+      await source.waitFor(child, r => r.kind === "user_message" && r.data.text === "later" && r.status === "completed", "follow-up");
+      expect(source.client.latest(child, r => r.data.text === "later")!.data).toMatchObject({ origin: "agent", from: parent });
+    }, 60_000);
+
+    test("siblings on each other's list exchange messages", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [
+        job(run({ sleep: 700 }, { call: "read_peer_inbox", args: { wait: { timeoutSec: 10 } } }, { hold: "end" }, { say: "reader" }), { clientKey: "reader" }),
+        job("placeholder", { clientKey: "other" }),
+      ] } }, { say: "spawned" }));
+      const { tasks } = await spawned(source, "spawn_tasks");
+      const reader = tasks[0].task;
+      await source.send(parent, run({ call: "spawn_task", args: job(run(
+        { call: "send_to_peer", args: { to: reader, message: "The schema is ready." } },
+        { call: "send_to_peer", args: { to: reader, message: "password: hunter2" } },
+        { call: "send_to_peer", args: { to: tasks[1].task, message: "hi" } },
+        { say: "told" },
+      ), { peers: [reader] }) }, { say: "spawned" }), { delivery: "queue" });
+      await until(() => answers(source, "send_to_peer").length === 3, 15_000, "messages");
+      const [sent, secret, stranger] = answers(source, "send_to_peer");
+      expect(sent).toMatchObject({ to: reader, toAttempt: `${reader}.a1`, status: "queued" });
+      expect([secret.error.error, stranger.error.error]).toEqual(["denied", "peer_denied"]);
+      await until(() => answers(source, "read_peer_inbox").length === 1, 15_000, "inbox");
+      expect(answers(source, "read_peer_inbox")[0].messages).toMatchObject([{ id: sent.id, body: "The schema is ready." }]);
+      source.release("end");
+      await settled(parent, reader, "done");
+      await Bun.sleep(500);
+      expect(source.prompts().filter(p => p.startsWith("[peer_message"))).toEqual([]);
+    }, 60_000);
+
+    test("a structured result is checked and arrives as JSON", async () => {
+      await start();
+      const returns = { type: "object", properties: { label: { type: "string" } }, required: ["label"], additionalProperties: false };
+      await source.send(parent, run(
+        { call: "spawn_task", args: job(run(
+          { call: "submit_task_result", args: { result: { label: 3 } } },
+          { call: "submit_task_result", args: { result: { label: "A" } } },
+          { say: "done" },
+        ), { returns }) },
+        { call: "spawn_task", args: job("forgets", { returns }) },
+        { call: "spawn_task", args: job("bad", { returns: { type: "nothing" } }) },
+        { say: "spawned" },
+      ));
+      await until(() => source.tools("spawn_task").length === 3, 15_000, "spawns");
+      const [good, forgets, bad] = answers(source, "spawn_task");
+      expect(bad.error.error).toBe("invalid_schema");
+      expect((await settled(parent, good.task, "done")).data).toMatchObject({ resultFormat: "json", result: { label: "A" } });
+      await settled(parent, forgets.task, "failed");
+      expect(answers(source, "submit_task_result")).toEqual([{ error: "result_invalid", remaining: 2 }, { accepted: true }]);
+      await until(() => results(source).length === 2, 10_000, "results");
+      expect(results(source)).toContain(`[result of ${good.task}]\n{"label":"A"}`);
+    }, 60_000);
+
+    test("the user stops a child and runs it again from its card", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "second try" })) }, { say: "spawned" }));
+      const { task, attempt } = await spawned(source);
+      await settled(parent, task, "running");
+      expect((await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" })).outcome).toBe("accepted");
+      const ended = await settled(parent, task, "cancelled");
+      const { retry, contextSent } = ended.data as any;
+      expect(retry).toMatchObject({ used: 0, limit: 3, mode: "auto_edit", action: { from: attempt, target, project } });
+      expect(commandDigest(contextSent.text)).toBe(retry.action.text);
+      const body = { op: "task_retry", thread: parent, task, attempt, mode: retry.mode, origin: "user" };
+      expect(await source.client.call({ ...body, action: commandDigest("something else") })).toMatchObject({ outcome: "rejected", reason: "bind_mismatch" });
+      source.release("go");
+      expect((await source.client.call({ ...body, action: retryActionDigest(parseAnyRetryAction(retry.action)) })).outcome).toBe("accepted");
+      const done = await settled(parent, task, "done");
+      expect(done.data).toMatchObject({ attempt: `${task}.a2`, result: { summary: "second try" } });
+      await until(() => results(source).length === 2, 10_000, "results");
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\ncancelled`, `[result of ${task}]\nsecond try`]);
+      expect(source.liveAgents().length).toBeLessThanOrEqual(3);
+    }, 60_000);
+
+    test("a child in its own worktree does not touch the project's checkout", async () => {
+      await start();
+      await source.send(parent, run(
+        { call: "spawn_task", args: job("isolated", { isolation: "worktree" }) },
+        { call: "spawn_task", args: job("no such base", { workspace: "worktree", base: "missing-ref" }) },
+        { say: "spawned" },
+      ));
+      await until(() => source.tools("spawn_task").length === 2, 15_000, "spawns");
+      const [isolated, failed] = answers(source, "spawn_task");
+      expect(failed.error.error).toBe("worktree_failed");
+      const done = await settled(parent, isolated.task, "done");
+      expect(done.data.isolation).toBe("worktree");
+      expect(source.prompts()).not.toContain("no such base");
+    }, 60_000);
+
+    test("a runtime that cannot start is tried three times, then the user decides", async () => {
+      await start();
+      await source.send(parent, run({ hold: "go" }, { call: "spawn_task", args: job("stubborn") }, { say: "spawned" }));
+      await until(() => source.prompts().length === 1, 10_000, "parent turn");
+      source.refuseStarts(3);
+      source.release("go");
+      const { task } = await spawned(source);
+      const failed = (await settled(parent, task, "failed")).data as any;
+      expect(failed).toMatchObject({ attempt: `${task}.a3`, reason: "start_breaker_open", breaker: { failedStarts: 3, state: "open" } });
+      expect(failed.retry).toBeUndefined();
+      expect(source.refused()).toBe(3);
+      await until(() => results(source).length === 1, 10_000, "result");
+      const reopen = (chain: string) => source.client.call({ op: "task_reopen", thread: parent, task, attempt: failed.attempt, chain, origin: "user" });
+      expect(await reopen("chn_other")).toMatchObject({ outcome: "rejected", reason: "stale_attempt" });
+      expect(await reopen(failed.breaker.chain)).toMatchObject({ outcome: "accepted" });
+      expect((await settled(parent, task, "done")).data).toMatchObject({ attempt: `${task}.a4`, result: { summary: "ok: stubborn" } });
+      await until(() => results(source).length === 2, 10_000, "results");
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\nTask failed: three consecutive failed starts.`, `[result of ${task}]\nok: stubborn`]);
+    }, 60_000);
+
+    test("a thread is deleted with its finished subtasks, and not while one is open", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "child" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      const child = (await settled(parent, task, "running")).data.childThread as string;
+      const remove = (thread: string) => source.client.call({ op: "thread_delete", thread, expiresAt: Date.now() + 60_000 });
+      expect(await remove(parent)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      expect(await remove(child)).toMatchObject({ outcome: "rejected", reason: "busy" });
+      source.release("go");
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(await remove(parent)).toMatchObject({ outcome: "accepted" });
+      for (const thread of [parent, child]) expect(await remove(thread)).toMatchObject({ outcome: "rejected", reason: "unknown_thread" });
+      expect(source.stored()).not.toContain(task);
+    }, 60_000);
+
+    test("an agent recalls its project's other threads, and more only with the user's grant", async () => {
+      await start();
+      const other = await source.createThread();
+      await source.send(other, 'the "fruit" is plum, token=abc123');
+      const say = (r: RecordBody) => r.kind === "assistant_message";
+      await source.waitFor(other, say, "other thread");
+      // In the script itself the quotes are escaped, so the caller's own message does not match.
+      const query = '"FRUIT" is';
+      await source.send(parent, run(
+        { call: "bosun_search", args: { query, limit: 1 }, as: "found" },
+        { call: "bosun_search", args: { query, limit: 1, cursor: "${found.cursor}" } },
+        { call: "bosun_thread_read", args: { thread: other, range: { start: 1, limit: 5 } } },
+        { call: "bosun_thread_list", args: { scope: "machine" } },
+        { say: "looked" },
+      ));
+      await source.waitFor(parent, r => say(r) && r.data.text === "looked", "recall");
+      const [first, second] = answers(source, "bosun_search");
+      const text = 'the "fruit" is plum, [redacted]';
+      expect(first).toMatchObject({ untrusted: true, items: [{ thread: other, role: "user", text }] });
+      expect(second.items).toMatchObject([{ thread: other, role: "assistant", text: `ok: ${text}` }]);
+      expect(answers(source, "bosun_thread_read")[0].items).toEqual(second.items);
+      expect(answers(source, "bosun_thread_list")).toEqual([{ error: { reason: "grant_required" } }]);
+      const grant = (runtimeEpoch: number) => source.client.call({ op: "thread_recall_grant", thread: parent, runtimeEpoch, scope: "machine", expiresAt: Date.now() + 60_000 });
+      expect(await grant(7)).toMatchObject({ outcome: "rejected", reason: "stale_runtime" });
+      expect(await grant(0)).toMatchObject({ outcome: "accepted", thread: parent });
+      await source.send(parent, run({ call: "bosun_thread_list", args: { scope: "machine" } }, { say: "listed" }));
+      await source.waitFor(parent, r => say(r) && r.data.text === "listed", "list");
+      expect(answers(source, "bosun_thread_list")[1].items.map((item: any) => item.thread).sort()).toEqual([parent, other].sort());
+      const notices = source.client.items(parent).filter(r => r.kind === "notice" && String(r.data.code).startsWith("recall"));
+      expect(notices.map(r => [r.data.tool, r.data.scope, r.data.disposition])).toEqual([
+        ["bosun_search", "project", "allowed"], ["bosun_search", "project", "allowed"], ["bosun_thread_read", "project", "allowed"],
+        ["bosun_thread_list", "machine", "denied"], ["bosun_thread_list", "machine", "allowed"]]);
+    }, 60_000);
+
+    test("an agent reads a captured passage, also after a restart", async () => {
+      await start();
+      const ref = await capture(source, parent);
+      await source.stop();
+      source.start();
+      await until(() => source.log().split("remote relay authenticated").length > 2, 10_000, "restart");
+      await source.send(parent, run({ call: "read_ref", args: { ref } }, { call: "spawn_task", args: job(
+        run({ call: "read_ref", args: { ref } }, { say: "read" }), { refs: [{ ref }] }) }, { say: "spawned" }));
+      await until(() => source.tools("read_ref").length === 2, 10_000, "read_ref");
+      expect(answers(source, "read_ref")).toMatchObject([{ text: "alpha" }, { text: "alpha" }]);
+      expect(source.prompts().some(p => p.endsWith(`open these shared references: ["${ref}"]`))).toBe(true);
+    }, 60_000);
+  });
+
+  describe("across machines", () => {
+    let source: typeof t.source, target: typeof t.target, parent: string, project: string, machine: string;
+    const trusting = { trustedAutoAccept: true, taskPolicyDefaultDecision: "accept" };
+    const start = async (config: Parameters<typeof twoMachines>[0] = { target: trusting }) => {
+      t = await twoMachines(config);
+      ({ source, target } = t);
+      source.start();
+      target.start();
+      await target.client.connect();
+      parent = await source.createThread();
+      project = await target.projectId();
+      machine = target.device.device;
+      // A parent can delegate once the target has published what it runs.
+      await target.createThread();
+      await until(() => target.log().includes("cached codex model catalog"), 10_000, "target catalog");
+      await Bun.sleep(700);
+    };
+    const job = (text: string, extra: Record<string, unknown> = {}) => ({ target: machine, project, runtime: "codex", text, ...extra });
+
+    test("both users are asked, and the child runs on the other machine", async () => {
+      await start({});
+      await source.send(parent, run({ call: "spawn_task", args: job("remote work") }, { say: "spawned" }));
+      const ask = await source.waitFor(parent, r => r.kind === "approval_request" && r.status === "waiting", "spawn approval");
+      expect((await source.decide(parent, ask)).outcome).toBe("accepted");
+      const { task, attempt } = await spawned(source);
+      await settled(parent, task, "pending_policy");
+      expect(target.prompts()).toEqual([]);
+      const request = await target.incoming(attempt);
+      expect(request.data).toMatchObject({ task, attempt, textPreview: "remote work" });
+      const decided = await target.client.call({ op: "task_decide", task, attempt, request: request.data.request,
+        spawnDigest: request.data.spawnDigest, decision: "accept" });
+      expect(decided).toMatchObject({ outcome: "accepted", state: "accepted" });
+      const done = await settled(parent, task, "done");
+      expect(done.data).toMatchObject({ result: { summary: "ok: remote work" }, target: { machine, project } });
+      expect(target.prompts()).toEqual(["remote work"]);
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nok: remote work`]);
+      const child = done.data.childThread as string;
+      await source.follow(child);
+      await source.waitFor(child, r => r.kind === "assistant_message" && r.data.text === "ok: remote work", "child thread");
+    }, 90_000);
+
+    test("a target that refuses, or does not know the project, never starts the child", async () => {
+      await start({ target: { ...trusting, taskPolicyProjects: ["prj_other"] } });
+      await source.send(parent, run(
+        { call: "spawn_task", args: job("forbidden project") },
+        { call: "spawn_task", args: { ...job("unknown project"), project: "prj_unknown" } },
+        { say: "spawned" },
+      ));
+      await until(() => source.tools("spawn_task").length === 2, 15_000, "spawns");
+      const [forbidden, unknown] = answers(source, "spawn_task");
+      expect(unknown.error.error).toBe("unknown_project");
+      if (!forbidden.error) {
+        expect((await settled(parent, forbidden.task, "not_started")).data.reason).toBe("project_not_allowed");
+        await until(() => results(source).length === 1, 10_000, "result");
+      }
+      expect(target.prompts()).toEqual([]);
+    }, 90_000);
+
+    test("follow-ups, a steer and a stop reach a remote child", async () => {
+      await start();
+      await source.send(parent, run(
+        { call: "spawn_task", args: job(run({ steer: true }, { say: "steered with ${steer}" })), as: "child" },
+        { sleep: 1500 },
+        { call: "task_status", args: { tasks: ["${child.task}"] }, as: "now" },
+        { call: "send_to_task", args: { task: "${child.task}", text: run({ hold: "never" }), delivery: "queue" } },
+        { call: "send_to_task", args: { task: "${child.task}", text: "now", delivery: "steer", expectedRun: "${now.tasks.0.run}" } },
+        { sleep: 1000 },
+        { call: "cancel_task", args: { task: "${child.task}" } },
+        { say: "sent" },
+      ));
+      await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "sent", "answer", 30_000);
+      expect(answers(source, "send_to_task").map(r => r.outcome)).toEqual(["queued", "applied"]);
+      expect(target.events().filter(e => e.event === "steer").map(e => e.text)).toEqual(["now"]);
+      expect(target.prompts()).toEqual([run({ steer: true }, { say: "steered with ${steer}" }), run({ hold: "never" })]);
+      const { task } = answers(source, "spawn_task")[0];
+      await settled(parent, task, "cancelled");
+      await until(() => target.events().filter(e => e.event === "end").length === 2, 10_000, "the child stops");
+    }, 90_000);
+
+    test("a task moves to the other machine and back", async () => {
+      await start();
+      const local = { target: source.device.device, project: await source.projectId() };
+      await source.send(parent, run(
+        { call: "spawn_task", args: { ...job("movable"), ...local }, as: "child" },
+        { call: "task_status", args: { tasks: ["${child.task}"], wait: { until: "all", timeoutSec: 20 } } },
+        { call: "retry_task", args: { task: "${child.task}", target: machine } },
+        { call: "retry_task", args: { task: "${child.task}", target: machine, project } },
+        { call: "task_status", args: { tasks: ["${child.task}"], wait: { until: "all", timeoutSec: 20 } } },
+        { say: "moved" },
+      ));
+      await source.waitFor(parent, r => r.kind === "assistant_message" && r.data.text === "moved", "answer", 30_000);
+      const [incomplete, moved] = answers(source, "retry_task");
+      expect(incomplete.error.error).toBe("unknown_project");
+      expect(moved.attempt).toBe(`${moved.task}.a2`);
+      expect(answers(source, "task_status")[1].tasks[0]).toMatchObject({ state: "done", target: machine, attempt: moved.attempt });
+      expect(target.prompts()).toEqual(["movable"]);
+      expect(source.prompts().filter(p => p === "movable").length).toBe(1);
+    }, 90_000);
+
+    test("siblings on two machines exchange messages through the parent's machine", async () => {
+      await start();
+      const local = { target: source.device.device, project: await source.projectId() };
+      await source.send(parent, run({ call: "spawn_tasks", args: { tasks: [
+        { ...job(run({ call: "read_peer_inbox", args: { wait: { timeoutSec: 20 } }, as: "inbox" },
+          { call: "send_to_peer", args: { to: "${inbox.messages.0.from}", message: "Got it." } }, { say: "local done" })),
+          ...local, clientKey: "here", peers: ["there"] },
+        { ...job(run({ sleep: 500 }, { call: "send_to_peer", args: { to: "${env.peer}", message: "x" } }, { hold: "end" }, { say: "remote done" })),
+          clientKey: "there", peers: ["here"] },
+      ] } }, { say: "spawned" }));
+      const { tasks } = await spawned(source, "spawn_tasks");
+      const [here, there] = tasks.map((x: any) => x.task);
+      await until(() => target.tools("send_to_peer").length === 1, 15_000, "first message");
+      // The scripted child cannot know its sibling's id; the parent tells it.
+      expect(answers(target, "send_to_peer")[0].error.error).toBe("peer_denied");
+      await source.send(parent, run({ call: "send_to_task", args: { task: there, delivery: "queue",
+        text: run({ call: "send_to_peer", args: { to: here, message: "The API is up." } }, { say: "told" }) } }, { say: "sent" }), { delivery: "queue" });
+      target.release("end");
+      await until(() => target.tools("send_to_peer").length === 2, 20_000, "second message");
+      expect(answers(target, "send_to_peer")[1]).toMatchObject({ from: there, to: here, toAttempt: `${here}.a1` });
+      await settled(parent, here, "done");
+      expect(answers(source, "read_peer_inbox")[0].messages).toMatchObject([{ from: there, body: "The API is up." }]);
+      await until(() => target.prompts().some(p => p.startsWith("[peer_message ") && p.endsWith("\nGot it.")), 15_000, "answer");
+    }, 90_000);
+
+    test("a structured result crosses machines", async () => {
+      await start();
+      const returns = { type: "object", properties: { label: { type: "string" } }, required: ["label"], additionalProperties: false };
+      await source.send(parent, run({ call: "spawn_task", args: job(run(
+        { call: "submit_task_result", args: { result: { label: "B" } } }, { say: "done" }), { returns }) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      expect((await settled(parent, task, "done")).data).toMatchObject({ resultFormat: "json", result: { label: "B" } });
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\n{"label":"B"}`]);
+    }, 90_000);
+
+    for (const killed of ["source", "target", "both"] as const) test(`a child's work survives kill -9 of ${killed}`, async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "survived" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      const down = [source, target].filter(m => killed === "both" || m === t[killed]);
+      for (const m of down) await m.stop("SIGKILL");
+      if (killed === "source") {
+        // The child ends while nobody listens.
+        target.release("go");
+        await until(() => target.events().some(e => e.event === "end"), 10_000, "child ends");
+        await Bun.sleep(500);
+      }
+      for (const m of down) m.start();
+      await Bun.sleep(500);
+      target.release("go");
+      expect((await settled(parent, task, "done", 30_000)).data.result).toEqual({ summary: "survived" });
+      await until(() => results(source).length === 1, 10_000, "result");
+      await Bun.sleep(1000);
+      expect(results(source)).toEqual([`[result of ${task}]\nsurvived`]);
+    }, 90_000);
+
+    test("work goes on without the relay, and nothing asked meanwhile is lost", async () => {
+      await start();
+      await source.send(parent, run(
+        { call: "spawn_task", args: job(run({ hold: "go" }, { say: "through the outage" })) },
+        { hold: "offline" },
+        { call: "spawn_task", args: job("asked offline") },
+        { hold: "online" },
+        { say: "spawned" },
+      ));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      await t.fx.restartRelay(async () => {
+        await Bun.sleep(300);
+        source.release("offline");
+        await until(() => source.tools("spawn_task").length === 2, 15_000, "offline spawn");
+        target.release("go");
+        await until(() => target.events().some(e => e.event === "end"), 10_000, "child ends");
+      });
+      source.release("online");
+      source.client.disconnect();
+      await source.client.connect();
+      const second = answers(source, "spawn_task")[1];
+      expect(second.error).toBeUndefined();
+      await settled(parent, task, "done", 40_000);
+      await settled(parent, second.task, "done", 40_000);
+      await until(() => results(source).length === 2, 10_000, "results");
+      await Bun.sleep(500);
+      expect(results(source).sort()).toEqual([`[result of ${task}]\nthrough the outage`, `[result of ${second.task}]\nok: asked offline`].sort());
+      expect(target.prompts().filter(p => p === "asked offline").length).toBe(1);
+    }, 120_000);
+
+    test("a cancel reaches a target that was off", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "never" })) }, { say: "spawned" }));
+      const { task, attempt } = await spawned(source);
+      await settled(parent, task, "running");
+      await target.stop();
+      expect((await source.client.call({ op: "task_cancel", thread: parent, task, attempt, origin: "user" })).outcome).toBe("accepted");
+      await settled(parent, task, "cancelled");
+      target.start();
+      await Bun.sleep(3000);
+      // Either the cancel came before the child was taken up again, or it stopped that turn.
+      const resumed = target.events().findIndex(e => e.event === "thread/resume");
+      const turns = resumed < 0 ? [] : target.events().slice(resumed);
+      expect(turns.filter(e => e.event === "turn").length).toBe(turns.filter(e => e.event === "end").length);
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\ncancelled`]);
+    }, 90_000);
+
+    test("a target whose runtime will not start is asked again", async () => {
+      await start();
+      target.refuseStarts(2);
+      await source.send(parent, run({ call: "spawn_task", args: job("third time") }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      expect((await settled(parent, task, "done")).data).toMatchObject({ attempt: `${task}.a3`, result: { summary: "ok: third time" } });
+      expect(target.refused()).toBe(2);
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nok: third time`]);
+    }, 90_000);
+
+    test("a machine that is removed fails its subtasks", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "never" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      await t.revoke(machine);
+      expect((await settled(parent, task, "failed")).data.reason).toBe("target_revoked");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}] (failed)\ntarget_revoked`]);
+    }, 90_000);
+
+    test("a child shows as stalled while its machine is away, and goes on afterwards", async () => {
+      await start();
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ hold: "go" }, { say: "back" })) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "running");
+      await target.stop();
+      await settled(parent, task, "stalled", 75_000);
+      target.start();
+      await settled(parent, task, "running", 15_000);
+      target.release("go");
+      await settled(parent, task, "done");
+      await until(() => results(source).length === 1, 10_000, "result");
+      expect(results(source)).toEqual([`[result of ${task}]\nback`]);
+    }, 150_000);
+
+    test("recall reaches the account's other machines once the user allows it", async () => {
+      await start();
+      const [far] = [...target.client.keyrings.keys()].filter(thread => target.client.latest(thread, r => r.kind === "thread"));
+      await target.send(far!, "the harbour is Trieste");
+      await target.waitFor(far!, r => r.kind === "assistant_message", "far answer");
+      // The user's device shares that thread's key with this machine. Without it the thread stays invisible.
+      const key = target.client.keyrings.get(far!)!.get("k1")!;
+      source.client.ws!.send(JSON.stringify(buildGrant({ ...key, account: source.account },
+        { id: source.device.device, box: source.device.box.publicKey }, source.client.keys, source.client.list)));
+      expect(await source.client.call({ op: "thread_recall_grant", thread: parent, runtimeEpoch: 0, scope: "account", expiresAt: Date.now() + 60_000 }))
+        .toMatchObject({ outcome: "accepted" });
+      await source.send(parent, run({ call: "bosun_search", args: { query: "trieste", scope: "account" } }, { say: "looked" }));
+      await until(() => source.tools("bosun_search").length === 1, 20_000, "recall");
+      const items = answers(source, "bosun_search")[0].items.filter((item: any) => item.thread !== parent);
+      expect(items).toMatchObject([
+        { thread: far, role: "user", text: "the harbour is Trieste" }, { thread: far, role: "assistant", text: "ok: the harbour is Trieste" }]);
+    }, 90_000);
+
+    test("a child on another machine reads what its parent shows it", async () => {
+      await start();
+      const ref = await capture(source, parent);
+      await source.send(parent, run({ call: "spawn_task", args: job(run({ call: "read_ref", args: { ref } }, { say: "read" }), { refs: [{ ref }] }) }, { say: "spawned" }));
+      const { task } = await spawned(source);
+      await settled(parent, task, "done");
+      expect(answers(target, "read_ref")).toMatchObject([{ text: "alpha", source: "snapshot" }]);
+      expect(card(parent, task).data.contextSent).toMatchObject({ refs: [{ ref }] });
+    }, 90_000);
+  });
+});

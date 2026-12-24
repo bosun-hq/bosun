@@ -70,7 +70,7 @@ use crate::project_add::{
 };
 use crate::projects::{ProjectRegistry, ProjectSummary};
 use crate::protocol::{
-    Checkpoint, DiscoveryEnvelope, FrameBody, FrameCounter, LoginState, PermissionMode, QueueItem,
+    Checkpoint, DiscoveryEnvelope, FrameBody, FrameCounter, LoginState, PeerMessage, PermissionMode, QueueItem,
     QueueVia, RecordBody, RuntimeId, RuntimeLimitSummary, RuntimeModel, TaskSpawnRequest,
     TaskState, MAX_ENVELOPE_BYTES,
 };
@@ -97,6 +97,8 @@ use crate::runtimes::{
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
 use crate::store::{CachedQuota, DaemonStores, EventStore, QueueStore, UsageStore};
+use crate::task_delivery::ResultDelivery;
+use crate::task_outcome::{self, TurnEnd};
 use crate::task_store::{self, TaskStore};
 use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
@@ -129,7 +131,10 @@ const WAL_CHECKPOINT_SECS: u64 = 300; // 5 minutes
 const IDLE_REAPER_SECS: u64 = 30;
 const AUTOMATION_TICK_SECS: u64 = 2;
 const MAX_WAKE_JOBS_PER_TICK: usize = 8;
-const SHUTDOWN_DRAIN_SECS: u64 = 5;
+const SHUTDOWN_DRAIN_SECS: u64 = 2;
+const TURN_STOP_SECS: u64 = 3;
+/// The process ends by then whatever still blocks it.
+const SHUTDOWN_LIMIT_SECS: u64 = 10;
 
 /// Result summary of one bounded daemon automation scheduler tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -246,13 +251,25 @@ impl RunningDaemon {
     /// Gracefully stops every subsystem, closes all PTYs, cancels pending interactions,
     /// removes own PID file, checkpoints all SQLite WAL stores, and releases `.daemon.lock`.
     pub async fn shutdown(mut self) {
-        // Cancel active interactions and stop runtime turns BEFORE tearing down the
-        // in-process relay channel so any final cancellation records flush cleanly into
-        // `local-relay.db` instead of leaving `eventlog.sqlite` ahead of the relay head.
-        let _ = self.interactions.cancel_all("daemon_shutdown");
-        self.shared.end_all_secret_sessions();
+        // Stop runtime turns BEFORE tearing down the relay channels, so that their final records
+        // still go out. The agents end first: a waiting approval dropped while its agent still
+        // runs would reach it as a refusal.
         self.queue_engine.shutdown();
-        self.supervisor.shutdown_all().await;
+        let stop_turns = async {
+            loop {
+                self.supervisor.shutdown_all().await;
+                let _ = self.interactions.cancel_all("daemon_shutdown");
+                self.shared.end_all_secret_sessions();
+                // A turn that was just starting may bring up another agent.
+                if self.queue_engine.is_idle() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(TURN_STOP_SECS), stop_turns).await.is_err() {
+            warn!("some turns did not stop in time");
+        }
         tokio::time::sleep(Duration::from_millis(50)).await;
 
         let _ = self.shutdown_tx.send(true);
@@ -267,21 +284,20 @@ impl RunningDaemon {
         *self.shared.remote_relay_tx.lock().unwrap() = None;
         self.reaper_handle.abort();
 
-        let timeout = Duration::from_secs(SHUTDOWN_DRAIN_SECS);
-        if let Some(h) = self.direct_router_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.engine_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.local_relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.ipc_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
-        }
-        if let Some(h) = self.relay_handle.take() {
-            let _ = tokio::time::timeout(timeout, h).await;
+        let handles = [
+            self.direct_router_handle.take(),
+            self.engine_handle.take(),
+            self.local_relay_handle.take(),
+            self.ipc_handle.take(),
+            self.relay_handle.take(),
+        ];
+        let drain = async {
+            for handle in handles.into_iter().flatten() {
+                let _ = handle.await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(SHUTDOWN_DRAIN_SECS), drain).await.is_err() {
+            warn!("some daemon tasks did not stop in time");
         }
         if let Some(ref broker) = self.broker {
             broker.stop();
@@ -340,6 +356,10 @@ pub async fn run_daemon(
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
     let rx = running.shutdown_rx.clone();
     wait_for_shutdown_signal(rx).await;
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(SHUTDOWN_LIMIT_SECS));
+        std::process::exit(1);
+    });
     running.shutdown().await;
     Ok(())
 }
@@ -557,8 +577,11 @@ pub async fn start_daemon(
         automation_store: Arc::clone(&automation_store),
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
+        task_queue: Mutex::new(()),
+        peer_answers: Mutex::new(HashMap::new()),
         uplink: Default::default(),
         secrets: crate::secrets::Secrets::open(&paths.home)?,
+        recall: Default::default(),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -580,7 +603,6 @@ pub async fn start_daemon(
         usage_sources: Arc::clone(&usage_sources),
         machine_prefs: Arc::clone(&machine_prefs),
         context_usages: Mutex::new(HashMap::new()),
-        stored_refs: Mutex::new(HashMap::new()),
         local_broker: Mutex::new(None),
         account_joining: Mutex::new(None),
         identity_notify: Arc::new(Notify::new()),
@@ -697,6 +719,34 @@ pub async fn start_daemon(
         Arc::clone(&shared.discovery_notify),
         shutdown_rx.clone(),
     );
+    crate::peer_commands::forget_old_answers(&shared);
+    {
+        let shared = Arc::clone(&shared);
+        let mut shutdown = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let mut away = HashMap::new();
+            loop {
+                let orch = shared.current_orchestrator();
+                let changed = async {
+                    match orch {
+                        Some(ref orch) => orch.changed.notified().await,
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    _ = changed => {}
+                    // An account change replaces the orchestrator.
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                }
+                crate::task_queue::advance(&shared, &Default::default());
+                if let Some(orch) = shared.current_orchestrator().filter(|_| !shared.is_stopping()) {
+                    crate::task_peers::deliver_waiting(&shared, &orch);
+                    crate::task_watch::check_targets(&shared, &orch, &mut away);
+                }
+            }
+        });
+    }
     {
         let shared = Arc::clone(&shared);
         let mut shutdown = shutdown_rx.clone();
@@ -1173,6 +1223,9 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) expires_at: i64,
     pub(crate) policy_revision: u64,
     pub(crate) route: DirectRouteTarget,
+    /// Passages of the parent's thread that the child may read.
+    #[serde(default)]
+    pub(crate) refs: Vec<String>,
 }
 
 /// A finished subtask whose result has not reached the parent thread's queue yet.
@@ -1331,8 +1384,13 @@ pub(crate) struct EngineShared {
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
     pub(crate) task_store: Arc<TaskStore>,
+    /// Held while tasks move from waiting to sent.
+    pub(crate) task_queue: Mutex<()>,
+    /// Callers waiting for another machine's answer, by command id.
+    pub(crate) peer_answers: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Value>>>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
+    pub(crate) recall: crate::recall::Recall,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -1352,7 +1410,6 @@ pub(crate) struct EngineShared {
     pub(crate) usage_sources: Arc<UsageSourceStore>,
     pub(crate) machine_prefs: Arc<MachinePreferencesStore>,
     pub(crate) context_usages: Mutex<HashMap<String, Value>>,
-    pub(crate) stored_refs: Mutex<HashMap<String, StoredRefEntry>>,
     pub(crate) local_broker: Mutex<Option<Arc<LocalRelayBroker>>>,
     /// What `bosund join` needs to add this machine to an account.
     account_joining: Mutex<Option<(Arc<LocalRelayBroker>, Arc<UpgradeContext>)>>,
@@ -1434,6 +1491,10 @@ impl EngineShared {
 
     pub(crate) fn current_queue_engine(&self) -> Option<Arc<QueueEngine>> {
         self.queue_engine.lock().unwrap().clone()
+    }
+
+    pub(crate) fn is_stopping(&self) -> bool {
+        self.current_queue_engine().is_some_and(|q| q.is_shutting_down())
     }
 
     pub(crate) fn current_task_mcp(&self) -> Option<Arc<crate::task_mcp::TaskMcpServer>> {
@@ -2202,8 +2263,19 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        self.send_raw_envelope_on(route, raw);
+        if body["op"] == "task_ack" {
+            // The incoming task keeps its last report and repeats it.
+            self.send_raw_envelope_on(route, raw);
+        } else {
+            crate::peer_commands::send(self, route, target_machine, cmd_id, raw);
+        }
         Ok(())
+    }
+
+    /// The device list position that commands to other machines refer to.
+    pub(crate) fn checkpoint(&self) -> Option<Checkpoint> {
+        let head = self.terminal_device_list.lock().unwrap().head();
+        head.map(|(seq, hash)| Checkpoint { seq, hash: b64u(&hash) })
     }
 
     /// Records a subtask another machine asked this one to run.
@@ -2213,6 +2285,14 @@ impl EngineShared {
             error!(task = %entry.task, error = %err, "failed to persist incoming task");
         }
         map.insert(entry.attempt.clone(), entry);
+    }
+
+    /// A passage the user captured in one of this machine's threads.
+    pub(crate) fn stored_ref(&self, id: &str) -> Option<StoredRefEntry> {
+        self.task_store.get(task_store::REFERENCE, id).unwrap_or_else(|err| {
+            error!(id, error = %err, "failed to read a captured reference");
+            None
+        })
     }
 
     /// Records the state last reported to the source machine for an incoming attempt.
@@ -2992,31 +3072,41 @@ pub(crate) fn emit_task_card_if_tracked_with_run(
     if !parent_tracked {
         return;
     }
-    let _ = shared.emit_thread_record(&task.root_thread, &task_card_record(orch, task, run_id));
+    let _ = shared.emit_thread_record(&task.root_thread, &task_card_record(shared, orch, task, run_id));
 }
 
-fn task_card_record(orch: &Orchestrator, task: &SubtaskRecord, run_id: Option<String>) -> RecordBody {
+fn task_card_record(
+    shared: &EngineShared,
+    orch: &Orchestrator,
+    task: &SubtaskRecord,
+    run_id: Option<String>,
+) -> RecordBody {
     let status = match task.state {
         TaskState::Done => "completed",
         TaskState::Failed | TaskState::Declined | TaskState::NotStarted => "failed",
         TaskState::Cancelled => "cancelled",
-        TaskState::WaitingApproval | TaskState::WaitingInput | TaskState::PendingPolicy => {
-            "waiting"
-        }
+        TaskState::Queued => "pending",
+        TaskState::WaitingApproval
+        | TaskState::WaitingInput
+        | TaskState::PendingPolicy
+        | TaskState::Blocked
+        | TaskState::BlockedFailed => "waiting",
         _ => "running",
     };
+    let mut data = orch.to_task_card_json(task);
+    crate::task_actions::add_context(shared, task, &mut data);
     RecordBody {
         item: format!("itm_{}", task.task_id),
         kind: "task".to_owned(),
-        run: run_id,
+        run: run_id.or_else(|| orch.task_meta(&task.task_id)?.run),
         ts: task.updated_at,
         status: status.to_owned(),
-        data: orch.to_task_card_json(task),
+        data,
         native: None,
     }
 }
 
-fn emit_task_result_message_status(
+pub(crate) fn emit_task_result_message_status(
     shared: &EngineShared,
     thread_id: &str,
     item_id: &str,
@@ -3260,7 +3350,7 @@ pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
             .ok()
             .flatten()
             .and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok());
-        let current = task_card_record(&orch, &task, None);
+        let current = task_card_record(shared, &orch, &task, None);
         if latest.is_none_or(|r| r.status != current.status || r.data != current.data) {
             let _ = shared.emit_thread_record(thread_id, &current);
         }
@@ -3969,6 +4059,11 @@ fn flush_unsettled_turn_state(
             }
         }
 
+        if shared.is_stopping() {
+            // `reconcile_orphaned_thread_items` closes them as expired by the restart.
+            pending_approvals.clear();
+            pending_questions.clear();
+        }
         for (request_id, (bind, details)) in pending_approvals.drain() {
             let resolution = ApprovalResolution {
                 request: request_id.clone(),
@@ -4112,6 +4207,67 @@ impl TurnDispatcher for EngineTurnDispatcher {
         item: &'a QueueItem,
     ) -> BoxFuture<'a, DispatchOutcome> {
         Box::pin(async move {
+            let attempt = serde_json::from_str::<Value>(&item.payload_json)
+                .ok()
+                .and_then(|payload| payload["attemptId"].as_str().map(str::to_owned));
+            let is_cancelled = || {
+                attempt.as_ref().is_some_and(|attempt| task_outcome::is_cancelled(&self.shared, thread_id, attempt))
+            };
+            if is_cancelled() {
+                return DispatchOutcome::Delivered;
+            }
+            let turn = self.run_turn(thread_id, item);
+            tokio::pin!(turn);
+            // A cancel can arrive before the runtime has a turn to interrupt, so it is repeated until
+            // the turn is over.
+            let outcome = loop {
+                tokio::select! {
+                    outcome = &mut turn => break outcome,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        if is_cancelled() {
+                            self.steer_or_interrupt(thread_id, item).await;
+                        }
+                    }
+                }
+            };
+            if let DispatchOutcome::Failed(ref message) = outcome {
+                // Wherever the turn failed, a subtask must not look alive afterwards.
+                let task = serde_json::from_str::<Value>(&item.payload_json)
+                    .ok()
+                    .and_then(|payload| payload["taskId"].as_str().map(str::to_owned))
+                    .or_else(|| self.shared.threads.lock().unwrap().get(thread_id)?.task_id.clone());
+                if let Some(task) = task {
+                    task_outcome::finish_turn(&self.shared, thread_id, "", &item.id, &task, TurnEnd::Failed(message));
+                    self.shared.task_wait_notify.notify_waiters();
+                }
+            }
+            outcome
+        })
+    }
+
+    fn steer_or_interrupt<'a>(
+        &'a self,
+        thread_id: &'a str,
+        _item: &'a QueueItem,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let _ = self
+                .shared
+                .interactions
+                .cancel_thread(thread_id, "interrupted");
+            if let Some((adapter, _)) = self.shared.supervisor.get_adapter(thread_id).await {
+                if adapter.is_alive().await {
+                    return adapter.interrupt().await.is_ok();
+                }
+            }
+            false
+        })
+    }
+}
+
+impl EngineTurnDispatcher {
+    fn run_turn<'a>(&'a self, thread_id: &'a str, item: &'a QueueItem) -> BoxFuture<'a, DispatchOutcome> {
+        Box::pin(async move {
             if !self.shared.allows_thread_commands(thread_id) {
                 return DispatchOutcome::Failed("unknown_thread".into());
             }
@@ -4131,56 +4287,22 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
             let prompt = payload["text"]
                 .as_str()
-                .or_else(|| payload["message"]["text"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            let result_delivery = match (
-                payload.get("item").and_then(Value::as_str),
-                payload.get("taskResultAttempt").and_then(Value::as_str),
-            ) {
-                (Some(item_id), Some(attempt_id)) if item_id.starts_with("itm_task_result_") => {
-                    let res_task = payload
-                        .get("taskResultTask")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            attempt_id
-                                .rsplit_once(".a")
-                                .map(|(task_prefix, _)| task_prefix.to_owned())
-                        });
-                    res_task.map(|task_id| {
-                        (
-                            item_id.to_owned(),
-                            task_id,
-                            attempt_id.to_owned(),
-                            payload.get("from").and_then(Value::as_str).map(str::to_owned),
-                        )
-                    })
+            let prompt = match serde_json::from_value::<PeerMessage>(payload["message"].clone()) {
+                Ok(message) if prompt.is_empty() => {
+                    crate::task_peers::mark_taken(&self.shared, &message);
+                    crate::task_peers::delivery_text(&message)
                 }
-                _ => None,
+                _ => prompt,
             };
-            if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                if self
-                    .shared
-                    .task_status_consumed_results
-                    .lock()
-                    .unwrap()
-                    .contains(res_attempt)
-                {
-                    // An active parent turn already received this terminal outcome through `task_status`:
-                    // cancel the redundant queued message so we never trigger duplicate parent execution.
-                    emit_task_result_message_status(
-                        &self.shared,
-                        thread_id,
-                        res_item,
-                        None,
-                        "cancelled",
-                        &prompt,
-                        res_from.as_deref(),
-                        res_attempt,
-                    );
-                    return DispatchOutcome::Delivered;
-                }
+            let prompt = match crate::task_refs::hint(&payload) {
+                Some(hint) => format!("{prompt}\n\n{hint}"),
+                None => prompt,
+            };
+            let mut results = ResultDelivery::new(&self.shared, thread_id, &payload);
+            if results.withdraw_consumed() {
+                return DispatchOutcome::Delivered;
             }
             let attachments: Vec<BlobReference> = payload
                 .get("attachments")
@@ -4606,20 +4728,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
                         mat.cleanup();
                     }
                     adapter.set_attachments(Vec::new());
-                    warn!(thread = %thread_id, runtime = %runtime, error = %err, "failed to start runtime");
-                    if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                        // Never handed off to the runtime: mark cancelled so UI honestly shows unconfirmed.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "cancelled",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
+                    if self.shared.is_stopping() {
+                        self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
+                        return DispatchOutcome::RetryLater("daemon_shutdown".into());
                     }
+                    warn!(thread = %thread_id, runtime = %runtime, error = %err, "failed to start runtime");
+                    // Never handed off to the runtime: mark cancelled so UI honestly shows unconfirmed.
+                    results.show(&run_id, "cancelled");
                     if let Some(ref wake_id) = wake_continuation {
                         if let Some(item_id) = payload.get("item").and_then(Value::as_str) {
                             let _ = self.shared.emit_wake_message_status(
@@ -4680,6 +4795,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
             if let Some(ref tid) = task_id {
                 if let Some(orch) = self.shared.current_orchestrator() {
                     if let Some(task) = orch.get_task(tid) {
+                        orch.set_child_run(tid, &run_id);
                         if task.state == TaskState::Accepted {
                             if let Ok(updated) = orch.transition_task(tid, TaskState::Running) {
                                 emit_task_card_if_tracked(&self.shared, &orch, &updated);
@@ -4710,6 +4826,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 }
             }
 
+            results.join_waiting();
+            let results = Arc::new(results);
+            let stream_results = Arc::clone(&results);
             let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
             let stream_shared = Arc::clone(&self.shared);
             let stream_tid = thread_id.to_owned();
@@ -4759,6 +4878,9 @@ impl TurnDispatcher for EngineTurnDispatcher {
                     HashMap::new();
 
                 while let Some(ev) = ev_rx.recv().await {
+                    if !matches!(ev, TurnEvent::Failed { .. }) {
+                        stream_results.accept(&stream_run);
+                    }
                     match ev {
                         TurnEvent::SessionStarted { native_session_id } => {
                             let _ = stream_shared.events.ensure_thread(
@@ -6214,24 +6336,13 @@ impl TurnDispatcher for EngineTurnDispatcher {
             });
 
             self.shared.supervisor.mark_turn_started(thread_id).await;
-            if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                emit_task_result_message_status(
-                    &self.shared,
-                    thread_id,
-                    res_item,
-                    Some(&run_id),
-                    "running",
-                    &prompt,
-                    res_from.as_deref(),
-                    res_attempt,
-                );
-            }
+            results.show(&run_id, "running");
             let res = adapter
                 .send_turn(
                     TurnRequest {
                         prompt: match handoff.as_ref() {
-                            Some(prefix) => format!("{prefix}\n{prompt}"),
-                            None => prompt.clone(),
+                            Some(prefix) => format!("{prefix}\n{}", results.prompt(&prompt)),
+                            None => results.prompt(&prompt),
                         },
                         model: model.clone(),
                     },
@@ -6258,17 +6369,17 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
             adapter.set_attachments(Vec::new());
 
-            // A subtask turn cut short by our own shutdown is not the subtask's failure. Keep it in
-            // the queue, so it runs again after the restart just as it does after a crash.
-            if task_id.is_some()
-                && self.shared.current_queue_engine().is_some_and(|q| q.is_shutting_down())
-                && !matches!(&res, Ok(turn) if !turn.interrupted)
+            // A turn cut short by our own shutdown did not fail. Keep it in the queue, so it runs
+            // again after the restart just as it does after a crash.
+            if self.shared.is_stopping() && !matches!(&res, Ok(turn) if !turn.interrupted)
             {
                 let native = res.ok().and_then(|turn| turn.native_session_id);
                 if native.is_some() {
                     let _ = self.shared.events.ensure_thread(thread_id, runtime, native.as_deref());
                 }
                 self.shared.supervisor.mark_turn_finished(thread_id, native).await;
+                self.shared.reconcile_orphaned_thread_items(thread_id, "daemon_restarted", true);
+                results.release();
                 return DispatchOutcome::RetryLater("daemon_shutdown".into());
             }
 
@@ -6337,88 +6448,14 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             },
                         );
                     }
-                    if let Some((ref res_item, ref res_task, ref res_attempt, ref res_from)) =
-                        result_delivery
-                    {
-                        // Mark the queued result message handed off; emit `task_result_delivered`
-                        // ONLY when the parent turn genuinely completed without interruption.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "completed",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
-                        if !turn.interrupted {
-                            emit_task_result_delivered(
-                                &self.shared,
-                                thread_id,
-                                res_task,
-                                res_attempt,
-                                &run_id,
-                            );
-                        }
-                    }
+                    results.finish(&run_id, !turn.interrupted);
                     if let Some(ref tid) = task_id {
-                        if let Some(orch) = self.shared.current_orchestrator() {
-                            if let Some(task) = orch.get_task(tid) {
-                                if !turn.interrupted && !task.state.is_terminal() {
-                                    let summary = if !turn.text.trim().is_empty() {
-                                        turn.text.trim()
-                                    } else if !last_assistant_text.trim().is_empty() {
-                                        last_assistant_text.trim()
-                                    } else {
-                                        "Subtask completed."
-                                    };
-                                    if let Ok(updated) = orch.report_progress(
-                                        tid,
-                                        TaskPhase::Done,
-                                        None,
-                                        None,
-                                        Some(summary),
-                                    ) {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                        if updated.source_machine != self.shared.identity.device {
-                                            let child_route = self.shared.thread_route(thread_id);
-                                            let ack = json!({
-                                                "op": "task_ack",
-                                                "task": updated.task_id,
-                                                "attempt": updated.attempt_id,
-                                                "state": "done",
-                                                "result": summary,
-                                            });
-                                            self.shared.settle_incoming_task(
-                                                &updated.attempt_id,
-                                                TaskState::Done,
-                                                &ack,
-                                            );
-                                            self.shared.send_task_ack_to_source(
-                                                child_route,
-                                                &updated.source_machine,
-                                                &ack,
-                                            );
-                                        } else {
-                                            deliver_task_result_to_parent(
-                                                &self.shared,
-                                                &updated,
-                                                summary,
-                                                false,
-                                            );
-                                        }
-                                    }
-                                } else if task.state == TaskState::Accepted {
-                                    if let Ok(updated) =
-                                        orch.transition_task(tid, TaskState::Running)
-                                    {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                    }
-                                }
-                            }
-                            self.shared.task_wait_notify.notify_waiters();
-                        }
+                        let text = Some(turn.text.trim())
+                            .filter(|text| !text.is_empty())
+                            .unwrap_or(last_assistant_text.trim());
+                        let end = if turn.interrupted { TurnEnd::Interrupted } else { TurnEnd::Completed(text) };
+                        task_outcome::finish_turn(&self.shared, thread_id, &run_id, &item.id, tid, end);
+                        self.shared.task_wait_notify.notify_waiters();
                     }
                     DispatchOutcome::Delivered
                 }
@@ -6462,93 +6499,12 @@ impl TurnDispatcher for EngineTurnDispatcher {
                             },
                         );
                     }
-                    if let Some((ref res_item, _, ref res_attempt, ref res_from)) = result_delivery {
-                        // Prompt was handed to the runtime before failure: mark completed (never duplicate-send)
-                        // and intentionally omit `task_result_delivered` so UI keeps honest delivery uncertainty.
-                        emit_task_result_message_status(
-                            &self.shared,
-                            thread_id,
-                            res_item,
-                            Some(&run_id),
-                            "completed",
-                            &prompt,
-                            res_from.as_deref(),
-                            res_attempt,
-                        );
-                    }
-                    if let Some(ref tid) = task_id {
-                        if let Some(orch) = self.shared.current_orchestrator() {
-                            if let Some(task) = orch.get_task(tid) {
-                                if !task.state.is_terminal() {
-                                    let err_str = err.to_string();
-                                    if let Ok(updated) = orch.report_progress(
-                                        tid,
-                                        TaskPhase::Failed,
-                                        Some(&err_str),
-                                        None,
-                                        Some(&err_str),
-                                    ) {
-                                        emit_task_card_if_tracked(&self.shared, &orch, &updated);
-                                        if updated.source_machine != self.shared.identity.device {
-                                            let child_route = self.shared.thread_route(thread_id);
-                                            let ack = json!({
-                                                "op": "task_ack",
-                                                "task": updated.task_id,
-                                                "attempt": updated.attempt_id,
-                                                "state": "failed",
-                                                "reason": "runtime_error",
-                                                "failure": {
-                                                    "class": "provider_error",
-                                                    "retryable": true,
-                                                    "message": err_str,
-                                                },
-                                            });
-                                            self.shared.settle_incoming_task(
-                                                &updated.attempt_id,
-                                                TaskState::Failed,
-                                                &ack,
-                                            );
-                                            self.shared.send_task_ack_to_source(
-                                                child_route,
-                                                &updated.source_machine,
-                                                &ack,
-                                            );
-                                        } else {
-                                            deliver_task_result_to_parent(
-                                                &self.shared,
-                                                &updated,
-                                                &err_str,
-                                                true,
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                            self.shared.task_wait_notify.notify_waiters();
-                        }
-                    }
+                    // The runtime had the prompt before it failed, so the results are not sent twice, but
+                    // nothing says that the parent read them.
+                    results.finish(&run_id, false);
                     DispatchOutcome::Failed(err.to_string())
                 }
             }
-        })
-    }
-
-    fn steer_or_interrupt<'a>(
-        &'a self,
-        thread_id: &'a str,
-        _item: &'a QueueItem,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let _ = self
-                .shared
-                .interactions
-                .cancel_thread(thread_id, "interrupted");
-            if let Some((adapter, _)) = self.shared.supervisor.get_adapter(thread_id).await {
-                if adapter.is_alive().await {
-                    return adapter.interrupt().await.is_ok();
-                }
-            }
-            false
         })
     }
 }
@@ -6865,6 +6821,9 @@ impl EngineSession {
         else {
             return;
         };
+        if sender.role == DeviceRole::Machine {
+            crate::peer_commands::remember_answer(shared, &sender.device, reply_to_id, body);
+        }
         if let Ok(env) = build_command(
             &shared.identity,
             &sender.device,
@@ -7858,6 +7817,7 @@ async fn run_in_process_engine(
                                     shared.uplink_resume();
                                     if !std::mem::replace(&mut resent_task_outcomes, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
+                                        crate::peer_commands::resend(&shared, DirectRouteTarget::Remote);
                                     }
                                     for cmd in remote_sync.finish_grants() {
                                         handle_inbound_message(
@@ -9705,15 +9665,31 @@ async fn handle_inbound_command(
         return;
     };
 
-    // Immediately ACK mailbox delivery before executing.
-    session.send_json(&json!({
+    // The sender repeats a command until it sees the answer.
+    if sender.role == DeviceRole::Machine {
+        if let Some(answer) = crate::peer_commands::answer(shared, &sender.device, &cmd.id) {
+            session.send_json(&json!({ "v": 0, "t": "ack", "id": cmd.id, "from": cmd.from }));
+            session.send_command_result_value(shared, &sender, &cmd.id, &answer);
+            return;
+        }
+    }
+
+    // Another machine's command stays with the relay until it is carried out: repeating one is safe,
+    // and nobody would notice a lost one.
+    let ack = json!({
         "v": 0,
         "t": "ack",
         "id": cmd.id,
         "from": cmd.from,
-    }));
-
+    });
+    let is_machine = sender.role == DeviceRole::Machine;
+    if !is_machine {
+        session.send_json(&ack);
+    }
     engine_dispatch::dispatch_command(session, shared, queue_engine, &sender, &cmd.id, &body).await;
+    if is_machine {
+        session.send_json(&ack);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -10373,7 +10349,10 @@ async fn handle_local_ipc_request(
                 updated_by.as_deref().unwrap_or("lead"),
                 expected_revision,
             ) {
-                Ok(plan) => LocalIpcResponse::ok(json!({ "plan": plan })),
+                Ok(plan) => {
+                    crate::task_actions::show_plan(shared, &plan);
+                    LocalIpcResponse::ok(json!({ "plan": plan }))
+                }
                 Err(e) => LocalIpcResponse::err(e.to_string()),
             }
         }
@@ -21047,6 +21026,9 @@ done
             sign_public: peer_other_acct.sign_public,
         });
 
+        // A live turn keeps the parent's queue busy, so no child result starts another one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let _turn = queue.lock_mutation(&parent_tid).await;
         let (endpoint, _guard) = mcp.begin_turn(crate::task_mcp::ActiveTurnBinding {
             thread_id: parent_tid.clone(),
             run_id: "run_auto_1".into(),
@@ -23512,6 +23494,7 @@ done
             state: TaskState::PendingPolicy,
             outcome_ack: None,
             request_id: Some("req_1".into()),
+            refs: Vec::new(),
             inbox_thread: None,
             request_card_data: None,
             expires_at: i64::MAX,
@@ -23531,8 +23514,11 @@ done
         drop(orch);
 
         let daemon = start().await.unwrap();
+        // Results that wait together share one parent turn.
         let results = || -> Vec<String> {
-            turns.lock().unwrap().iter().filter(|t| t.thread_id == parent).map(|t| t.prompt.clone()).collect()
+            let turns = turns.lock().unwrap();
+            let prompts = turns.iter().filter(|t| t.thread_id == parent).map(|t| t.prompt.replace("\n\n[result of ", "\0[result of "));
+            prompts.flat_map(|p| p.split('\0').map(str::to_owned).collect::<Vec<_>>()).collect()
         };
         tokio::time::timeout(Duration::from_secs(10), async {
             while results().len() < 3 {

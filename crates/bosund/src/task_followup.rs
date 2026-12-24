@@ -1,0 +1,245 @@
+//! Messages from a parent thread to its running or finished subtask, on this and other machines.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use crate::crypto::{user_message_item_id, DeviceRole};
+use crate::engine::EngineShared;
+use crate::engine_dispatch::{publish_message, steer_message};
+use crate::orchestration::SubtaskRecord;
+use crate::protocol::{PermissionMode, QueueVia, TaskState};
+use crate::queue::QueueEngine;
+use crate::task_mcp::{ActiveTurnBinding, MAX_SPAWN_TEXT_BYTES};
+use crate::upgrade::DirectRouteTarget;
+
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+
+type Refusal = &'static str;
+
+pub(crate) fn takes_follow_ups(state: TaskState) -> bool {
+    matches!(
+        state,
+        TaskState::Running
+            | TaskState::WaitingInput
+            | TaskState::WaitingApproval
+            | TaskState::Stalled
+            | TaskState::Paused
+            | TaskState::Done
+    )
+}
+
+/// Sends a command to another machine and waits for its answer.
+pub(crate) async fn ask(
+    shared: &EngineShared,
+    route: DirectRouteTarget,
+    machine: &str,
+    command: &str,
+    body: &Value,
+) -> Result<Value, Refusal> {
+    let answer = crate::peer_commands::expect_answer(shared, command);
+    shared.send_peer_command_on(route, machine, command, body, shared.checkpoint())?;
+    match tokio::time::timeout(ANSWER_TIMEOUT, answer).await {
+        Ok(Ok(result)) => Ok(result),
+        _ => Err("delivery_unknown"),
+    }
+}
+
+struct FollowUp<'a> {
+    text: &'a str,
+    item: String,
+    from: &'a str,
+    origin: &'a str,
+    /// Run to steer. A queued message has none.
+    steer: Option<&'a str>,
+}
+
+/// Puts a follow-up into the child's thread on this machine.
+async fn deliver(
+    shared: &EngineShared,
+    queue: &Arc<QueueEngine>,
+    task: &SubtaskRecord,
+    message: FollowUp<'_>,
+) -> Result<&'static str, Refusal> {
+    let thread = &task.child_thread;
+    let _guard = queue.lock_mutation(thread).await;
+    let mut payload = json!({
+        "text": message.text,
+        "item": message.item,
+        "from": message.from,
+        "origin": message.origin,
+        "delivery": if message.steer.is_some() { "steer" } else { "queue" },
+        "taskId": task.task_id,
+        "attemptId": task.attempt_id,
+        "signedQueue": true,
+    });
+    if let Some(run) = message.steer {
+        steer_message(shared, queue, thread, &payload, run, None).await?;
+        return Ok("applied");
+    }
+    let running = shared.threads.lock().unwrap().get(thread).is_some_and(|st| st.active_run.is_some());
+    let waits = running || queue.depth(thread).unwrap_or(0) > 0;
+    payload["signedQueue"] = json!(waits);
+    let ack = queue
+        .store()
+        .enqueue(thread, &payload.to_string(), QueueVia::Agent)
+        .map_err(|_| "unavailable")?;
+    let status = if waits { "pending" } else { "completed" };
+    if publish_message(shared, thread, &payload, ack.queue_seq, status, None).is_err() {
+        let _ = queue.remove(thread, &ack.id);
+        return Err("unavailable");
+    }
+    queue.wake_pump(thread);
+    Ok(if waits { "queued" } else { "dispatched" })
+}
+
+/// The agent's `send_to_task`.
+pub(crate) async fn send_tool(
+    shared: &EngineShared,
+    caller: &ActiveTurnBinding,
+    mode: PermissionMode,
+    args: &Value,
+) -> Result<Value, (Refusal, &'static str)> {
+    if mode == PermissionMode::ReadOnly {
+        return Err(("read_only", "Cannot message subtasks in read_only mode"));
+    }
+    let orch = shared.current_orchestrator().ok_or(("unavailable", "Orchestrator unavailable"))?;
+    let task = args["task"].as_str().ok_or(("invalid", "task is required"))?;
+    let text = args["text"]
+        .as_str()
+        .filter(|text| !text.trim().is_empty() && text.len() <= MAX_SPAWN_TEXT_BYTES)
+        .ok_or(("invalid", "non-empty text is required"))?;
+    if args.get("refs").and_then(Value::as_array).is_some_and(|refs| !refs.is_empty()) {
+        return Err(("unsupported", "Context references cannot be sent to a subtask"));
+    }
+    let steer = match args["delivery"].as_str() {
+        Some("steer") => true,
+        Some("queue") => false,
+        Some(_) => return Err(("invalid", "delivery must be queue or steer")),
+        None => args["steer"].as_bool().unwrap_or(false),
+    };
+    let task = orch
+        .get_task(task)
+        .filter(|task| task.root_thread == caller.thread_id)
+        .ok_or(("unknown_task", "The task does not belong to this thread"))?;
+    let run = orch.task_meta(&task.task_id).and_then(|meta| meta.child_run);
+    let reply = |outcome: &str, run: Option<&str>| {
+        let mut reply = json!({
+            "task": task.task_id,
+            "attempt": task.attempt_id,
+            "childThread": task.child_thread,
+            "outcome": outcome,
+        });
+        if let Some(run) = run {
+            reply["run"] = json!(run);
+        }
+        reply
+    };
+    let expected = args["expectedRun"].as_str().map(str::to_owned).or_else(|| run.clone());
+    if steer && (!matches!(task.state, TaskState::Running | TaskState::Stalled) || run.is_none() || expected != run) {
+        return Ok(reply("stale_run", None));
+    }
+    // A child that has not started yet still reads its queue after the first message.
+    let queued_here = task.state == TaskState::Accepted && task.target_machine == shared.identity.device;
+    if !takes_follow_ups(task.state) && !queued_here {
+        return Ok(reply("closed", None));
+    }
+    let steer = expected.as_deref().filter(|_| steer);
+    if task.target_machine == shared.identity.device {
+        let queue = shared.current_queue_engine().ok_or(("unavailable", "Queue engine unavailable"))?;
+        let message = FollowUp {
+            text,
+            item: crate::runtimes::new_interaction_id("itm"),
+            from: &caller.thread_id,
+            origin: "agent",
+            steer,
+        };
+        return match deliver(shared, &queue, &task, message).await {
+            Ok(outcome) => Ok(reply(outcome, steer)),
+            Err(outcome) => Ok(reply(outcome, None)),
+        };
+    }
+    let mut body = json!({
+        "op": "task_send",
+        "task": task.task_id,
+        "attempt": task.attempt_id,
+        "text": text,
+        "refs": [],
+        "delivery": if steer.is_some() { "steer" } else { "queue" },
+        "origin": "agent",
+    });
+    if let Some(run) = steer {
+        body["expectedRun"] = json!(run);
+    }
+    let command = format!("cmd_task_send_{}", crate::service::uuid_v4());
+    let route = shared.thread_route(&caller.thread_id);
+    match ask(shared, route, &task.target_machine, &command, &body).await {
+        Ok(result) if result["outcome"] == "accepted" => Ok(reply(
+            result["disposition"].as_str().unwrap_or("queued"),
+            result["run"].as_str(),
+        )),
+        Ok(result) => Ok(reply(result["reason"].as_str().unwrap_or("rejected"), None)),
+        Err(outcome) => Ok(reply(outcome, None)),
+    }
+}
+
+/// Handles `task_send` for a child on this machine, from its parent's machine or from a client.
+pub(crate) async fn receive(
+    shared: &EngineShared,
+    queue: &Arc<QueueEngine>,
+    sender: &str,
+    role: DeviceRole,
+    command: &str,
+    body: &Value,
+) -> Result<(String, &'static str, Option<String>), Refusal> {
+    let text = body["text"].as_str().filter(|text| !text.trim().is_empty()).ok_or("invalid")?;
+    if body.get("refs").and_then(Value::as_array).is_some_and(|refs| !refs.is_empty()) {
+        return Err("unsupported_content");
+    }
+    let id = body["task"].as_str().or_else(|| body["taskId"].as_str()).ok_or("invalid")?;
+    let orch = shared.current_orchestrator().ok_or("unavailable")?;
+    let task = orch.get_task(id).ok_or("unknown_task")?;
+    let is_client = role == DeviceRole::Client;
+    if !is_client && task.source_machine != sender {
+        return Err("denied");
+    }
+    if body["attempt"].as_str().is_some_and(|attempt| attempt != task.attempt_id)
+        || body["thread"].as_str().is_some_and(|thread| thread != task.child_thread && thread != task.root_thread)
+        || body["parentThread"].as_str().is_some_and(|thread| thread != task.root_thread)
+    {
+        return Err("stale_attempt");
+    }
+    if task.target_machine != shared.identity.device {
+        return Err("invalid");
+    }
+    if task.state == TaskState::Cancelled {
+        return Err("cancelled");
+    }
+    let steer = body["delivery"] == "steer" || body["steer"] == true;
+    if !takes_follow_ups(task.state) && task.state != TaskState::Accepted {
+        return Err("closed");
+    }
+    if shared.config.lock().unwrap().disabled_runtimes.iter().any(|rt| rt == task.runtime.as_str()) {
+        return Err("runtime_unavailable");
+    }
+    let active = shared.threads.lock().unwrap().get(&task.child_thread).and_then(|st| st.active_run.clone());
+    let run = match (steer, body["expectedRun"].as_str()) {
+        (false, _) => None,
+        (true, None) => active,
+        (true, Some(expected)) if active.as_deref() == Some(expected) => active,
+        (true, Some(_)) => return Err("stale_run"),
+    };
+    if steer && run.is_none() {
+        return Err("stale_run");
+    }
+    let message = FollowUp {
+        text,
+        item: user_message_item_id(sender, &shared.identity.device, command).map_err(|_| "invalid")?,
+        from: if is_client { sender } else { &task.root_thread },
+        origin: if is_client { "user" } else { "agent" },
+        steer: run.as_deref(),
+    };
+    let disposition = deliver(shared, queue, &task, message).await?;
+    Ok((task.child_thread, disposition, run))
+}

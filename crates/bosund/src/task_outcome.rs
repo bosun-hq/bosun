@@ -1,0 +1,358 @@
+//! How a subtask ends: the text or structured result its last turn leaves for the parent.
+
+use std::collections::{BTreeMap, HashSet};
+
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tracing::error;
+
+use crate::approvals::sha256_b64u;
+use crate::crypto::canonicalize_value;
+use crate::engine::{deliver_task_result_to_parent, emit_task_card_if_tracked, EngineShared};
+use crate::orchestration::{Orchestrator, SubtaskRecord, TaskPhase};
+use crate::protocol::{QueueStatus, RecordBody, TaskState};
+use crate::task_schema::{result_depth_ok, ResultSchema};
+use crate::task_store;
+use crate::task_watch;
+
+/// Longest result that travels inside a task's own records and messages.
+pub(crate) const MAX_RESULT_BYTES: usize = 16 * 1024;
+const MAX_STRUCTURED_BYTES: usize = 256 * 1024;
+const MAX_SUBMISSIONS: usize = 3;
+const OUTPUT_ITEM: &str = "itm_task_output";
+
+/// The structured result a parent asked for, and what the child has submitted so far.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Contract {
+    pub(crate) schema: Value,
+    /// Answers already given, by request, so a repeated request gets the same one.
+    #[serde(default)]
+    replies: BTreeMap<String, (String, Value)>,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+impl Contract {
+    pub(crate) fn new(schema: Value) -> Self {
+        Self { schema, replies: BTreeMap::new(), result: None }
+    }
+}
+
+/// A structured result as cards and acknowledgements carry it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum JsonResult {
+    Result(Value),
+    /// Too large to travel: a `task_output` record of the child thread holds it.
+    ResultOverflow { item: String, bytes: usize, digest: String },
+}
+
+impl JsonResult {
+    pub(crate) fn insert_into(&self, data: &mut Value) {
+        data["resultFormat"] = json!("json");
+        match self {
+            Self::Result(value) => data["result"] = value.clone(),
+            Self::ResultOverflow { item, bytes, digest } => {
+                data["resultOverflow"] = json!({ "item": item, "bytes": bytes, "digest": digest });
+            }
+        }
+    }
+
+    pub(crate) fn text(&self, child_thread: &str) -> String {
+        match self {
+            Self::Result(value) => canonicalize_value(value).unwrap_or_default(),
+            Self::ResultOverflow { item, .. } => {
+                format!("Full JSON result in child thread {child_thread}, item {item}.")
+            }
+        }
+    }
+}
+
+pub(crate) fn contract(shared: &EngineShared, attempt: &str) -> Option<Contract> {
+    shared.task_store.get(task_store::CONTRACT, attempt).unwrap_or_else(|err| {
+        error!(attempt, error = %err, "failed to read a task's result schema");
+        None
+    })
+}
+
+pub(crate) fn put_contract(shared: &EngineShared, attempt: &str, contract: &Contract) {
+    if let Err(err) = shared.task_store.put(task_store::CONTRACT, attempt, contract) {
+        error!(attempt, error = %err, "failed to save a task's result schema");
+    }
+}
+
+/// Answers the child's `submit_task_result`. `request` identifies the call within its run.
+pub(crate) fn submit(shared: &EngineShared, attempt: &str, request: &str, value: &Value) -> Value {
+    // One submission at a time, so two parallel calls cannot both be accepted.
+    let _turn = shared.task_queue.lock().unwrap();
+    let Some(mut contract) = contract(shared, attempt) else {
+        return json!({ "error": "invalid" });
+    };
+    let encoded = if result_depth_ok(value) { canonicalize_value(value).ok() } else { None };
+    let digest = sha256_b64u(encoded.as_deref().unwrap_or("invalid"));
+    if let Some((saved, reply)) = contract.replies.get(request) {
+        return if *saved == digest { reply.clone() } else { json!({ "error": "invalid" }) };
+    }
+    if contract.result.is_some() {
+        return json!({ "error": "result_already_submitted" });
+    }
+    let used = contract.replies.len();
+    if used >= MAX_SUBMISSIONS {
+        return json!({ "error": "result_attempts_exhausted" });
+    }
+    let remaining = MAX_SUBMISSIONS - 1 - used;
+    let reply = match encoded {
+        Some(text) if text.len() > MAX_STRUCTURED_BYTES => json!({ "error": "too_large", "remaining": remaining }),
+        Some(_) if ResultSchema::new(&contract.schema).is_ok_and(|schema| schema.accepts(value)) => {
+            contract.result = Some(value.clone());
+            json!({ "accepted": true })
+        }
+        _ => json!({ "error": "result_invalid", "remaining": remaining }),
+    };
+    contract.replies.insert(request.to_owned(), (digest, reply.clone()));
+    put_contract(shared, attempt, &contract);
+    reply
+}
+
+pub(crate) enum TurnEnd<'a> {
+    Completed(&'a str),
+    Interrupted,
+    Failed(&'a str),
+}
+
+pub(crate) fn cut_utf8(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn diff_lines(diff: &str) -> (u64, u64) {
+    let (mut added, mut removed, mut in_hunk) = (0, 0, false);
+    for line in diff.split('\n') {
+        if line.starts_with("@@") {
+            in_hunk = true;
+        } else if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if in_hunk && line.starts_with('+') {
+            added += 1;
+        } else if in_hunk && line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
+/// Adds how much the child edited, without paths or patch contents.
+fn with_edits(text: &str, records: &[Value]) -> String {
+    let mut paths = HashSet::new();
+    let (mut added, mut removed, mut complete) = (0, 0, true);
+    for data in records {
+        for change in data["changes"].as_array().into_iter().flatten() {
+            let Some(path) = change["path"].as_str() else {
+                continue;
+            };
+            paths.insert(path.to_owned());
+            if let (Some(a), Some(d)) = (change["additions"].as_u64(), change["deletions"].as_u64()) {
+                added += a;
+                removed += d;
+            } else if let Some(diff) = change["diff"].as_str().filter(|_| {
+                change["diffTruncated"] != json!(true) && data["truncated"] != json!(true)
+            }) {
+                let (a, d) = diff_lines(diff);
+                added += a;
+                removed += d;
+            } else {
+                complete = false;
+            }
+        }
+    }
+    if paths.is_empty() {
+        return cut_utf8(text, MAX_RESULT_BYTES).to_owned();
+    }
+    let files = if paths.len() == 1 { "file" } else { "files" };
+    let lines = if complete { format!(" (+{added} / −{removed})") } else { String::new() };
+    let summary = format!("Recorded edits: {} {files}{lines}.", paths.len());
+    if text.is_empty() {
+        return summary;
+    }
+    let tail = format!("\n\n{summary}");
+    format!("{}{tail}", cut_utf8(text, MAX_RESULT_BYTES - tail.len()))
+}
+
+/// The latest completed version of every file change in the child thread.
+fn file_changes(shared: &EngineShared, thread: &str) -> Vec<Value> {
+    let epoch = shared.events.head(thread).ok().flatten().map_or(0, |head| head.epoch);
+    let mut items: BTreeMap<String, Value> = BTreeMap::new();
+    for page in shared.events.record_pages(thread, epoch).map_while(Result::ok) {
+        for record in page {
+            if !record.payload_json.contains("\"file_change\"") {
+                continue;
+            }
+            if let Ok(body) = serde_json::from_str::<RecordBody>(&record.payload_json) {
+                if body.kind == "file_change" && body.status == "completed" {
+                    items.insert(body.item, body.data);
+                }
+            }
+        }
+    }
+    items.into_values().collect()
+}
+
+/// Another message is waiting for the child, so its work goes on with the next turn.
+fn has_follow_up(shared: &EngineShared, thread: &str, item: &str) -> bool {
+    shared.queue_store.list_pending(thread).is_ok_and(|(_, items)| {
+        items.iter().any(|i| i.id != item && !i.held && i.status == QueueStatus::Queued)
+    })
+}
+
+/// Whether `attempt`, which runs in `thread`, was called off.
+pub(crate) fn is_cancelled(shared: &EngineShared, thread: &str, attempt: &str) -> bool {
+    shared.current_orchestrator().is_some_and(|orch| {
+        orch.list_tasks().iter().any(|task| {
+            task.child_thread == thread && task.attempt_id == attempt && task.state == TaskState::Cancelled
+        })
+    })
+}
+
+/// Settles the task of `thread` after a turn, on this machine and with the machine that asked.
+pub(crate) fn finish_turn(shared: &EngineShared, thread: &str, run: &str, item: &str, task_id: &str, end: TurnEnd<'_>) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    let current = orch.get_task(task_id).filter(|task| task.child_thread == thread && !task.state.is_ended());
+    let Some(task) = current else {
+        return;
+    };
+    if !matches!(end, TurnEnd::Failed(_)) && has_follow_up(shared, thread, item) {
+        return;
+    }
+    if matches!(end, TurnEnd::Failed(_)) && task.state == TaskState::Accepted {
+        if task.source_machine == shared.identity.device {
+            return task_watch::failed_start(shared, &orch, &task);
+        }
+        if let Some(ended) = orch.fail(task_id, TaskState::NotStarted, "runtime_unavailable") {
+            report_to_source(shared, thread, &ended, &task_watch::not_started_ack(shared, &ended));
+        }
+        return;
+    }
+    let (phase, state, reason, text, json) = match end {
+        TurnEnd::Completed(text) => match contract(shared, &task.attempt_id) {
+            None => (TaskPhase::Done, "done", None, with_edits(text, &file_changes(shared, thread)), None),
+            Some(contract) => match structured_result(shared, &task, run, contract) {
+                Ok(json) => (TaskPhase::Done, "done", None, json.text(thread), Some(json)),
+                Err(message) => (TaskPhase::Failed, "failed", Some("validation_error"), message.to_owned(), None),
+            },
+        },
+        TurnEnd::Interrupted => (TaskPhase::Cancelled, "cancelled", None, "cancelled".to_owned(), None),
+        TurnEnd::Failed(message) => {
+            (TaskPhase::Failed, "failed", Some("provider_error"), cut_utf8(message, MAX_RESULT_BYTES).to_owned(), None)
+        }
+    };
+    if let Some(ref json) = json {
+        orch.set_json_result(task_id, json.clone());
+    }
+    let now = (phase == TaskPhase::Failed).then_some(text.as_str());
+    let Ok(updated) = orch.report_progress(task_id, phase, now, None, Some(&text)) else {
+        return;
+    };
+    emit_task_card_if_tracked(shared, &orch, &updated);
+    if updated.source_machine == shared.identity.device {
+        deliver_task_result_to_parent(shared, &updated, &text, phase != TaskPhase::Done);
+        return;
+    }
+    let mut ack = json!({
+        "op": "task_ack",
+        "task": updated.task_id,
+        "attempt": updated.attempt_id,
+        "state": state,
+    });
+    match (json, reason) {
+        (Some(json), _) => json.insert_into(&mut ack),
+        (None, Some(class)) => {
+            ack["failure"] = json!({ "class": class, "retryable": class == "provider_error", "message": text });
+        }
+        (None, None) if state == "done" => ack["result"] = json!(text),
+        _ => {}
+    }
+    report_to_source(shared, thread, &updated, &ack);
+}
+
+fn report_to_source(shared: &EngineShared, thread: &str, task: &SubtaskRecord, ack: &Value) {
+    shared.settle_incoming_task(&task.attempt_id, task.state, ack);
+    shared.send_task_ack_to_source(shared.thread_route(thread), &task.source_machine, ack);
+}
+
+fn structured_result(
+    shared: &EngineShared,
+    task: &SubtaskRecord,
+    run: &str,
+    contract: Contract,
+) -> Result<JsonResult, &'static str> {
+    let value = contract.result.ok_or("The child ended without a valid structured result.")?;
+    let encoded = canonicalize_value(&value).map_err(|_| "The structured output is not valid JSON.")?;
+    if encoded.len() <= MAX_RESULT_BYTES {
+        return Ok(JsonResult::Result(value));
+    }
+    let digest = sha256_b64u(&encoded);
+    let record = RecordBody {
+        item: OUTPUT_ITEM.to_owned(),
+        kind: "task_output".to_owned(),
+        run: Some(run.to_owned()),
+        ts: Utc::now().timestamp_millis(),
+        status: "completed".to_owned(),
+        data: json!({
+            "task": task.task_id,
+            "attempt": task.attempt_id,
+            "result": value,
+            "bytes": encoded.len(),
+            "digest": digest,
+        }),
+        native: None,
+    };
+    shared
+        .emit_thread_record(&task.child_thread, &record)
+        .map_err(|_| "The structured output exceeds its record bound.")?;
+    Ok(JsonResult::ResultOverflow { item: OUTPUT_ITEM.to_owned(), bytes: encoded.len(), digest })
+}
+
+/// Reads the structured result of a `task_ack` whose attempt asked for one.
+pub(crate) fn acked_result(orch: &Orchestrator, task: &str, body: &Value) -> Option<String> {
+    if body["state"] != "done" || body["resultFormat"] != "json" {
+        return None;
+    }
+    let json = match body.get("resultOverflow") {
+        Some(overflow) => JsonResult::ResultOverflow {
+            item: overflow["item"].as_str()?.to_owned(),
+            bytes: usize::try_from(overflow["bytes"].as_u64()?).ok()?,
+            digest: overflow["digest"].as_str()?.to_owned(),
+        },
+        None => JsonResult::Result(body.get("result")?.clone()),
+    };
+    let text = json.text(&orch.get_task(task)?.child_thread);
+    orch.set_json_result(task, json);
+    Some(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_result_names_the_recorded_edits_within_its_size_limit() {
+        let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-a\n+b\n+c";
+        let one = json!({ "changes": [{ "path": "x", "diff": diff }] });
+        assert_eq!(with_edits("ok", &[one.clone()]), "ok\n\nRecorded edits: 1 file (+2 / −1).");
+        let counted = json!({ "changes": [{ "path": "y", "additions": 3, "deletions": 0 }] });
+        assert_eq!(with_edits("", &[one.clone(), counted]), "Recorded edits: 2 files (+5 / −1).");
+        assert_eq!(with_edits("ok", &[json!({ "changes": [{ "path": "z" }] })]), "ok\n\nRecorded edits: 1 file.");
+        assert_eq!(with_edits("ok", &[]), "ok");
+        let long = with_edits(&"é".repeat(MAX_RESULT_BYTES), &[one]);
+        assert!(long.len() <= MAX_RESULT_BYTES && long.ends_with("(+2 / −1)."));
+    }
+}

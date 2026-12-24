@@ -217,6 +217,18 @@ impl EventStore {
         Ok(row)
     }
 
+    /// Removes everything stored about a deleted thread.
+    pub fn purge_thread(&self, thread_id: &str) -> Result<(), StoreError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM uplink_grants WHERE scope = ?1", params![thread_id])?;
+        for table in ["records", "uplink_outbox", "uplink_cursor", "threads"] {
+            tx.execute(&format!("DELETE FROM {table} WHERE thread_id = ?1"), params![thread_id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn list_threads(&self) -> Result<Vec<ThreadRow>, StoreError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
@@ -1219,6 +1231,16 @@ impl QueueStore {
         let item = Self::get_row_tx(&tx, thread_id, &id)?;
         tx.commit()?;
         Ok(item)
+    }
+
+    /// Takes one queued item for delivery. False when it is held or no longer waiting.
+    pub(crate) fn claim(&self, thread_id: &str, item_id: &str) -> Result<bool, StoreError> {
+        let changed = self.conn.lock().unwrap().execute(
+            "UPDATE message_queue SET status = 'delivering', updated_at = ?1
+             WHERE id = ?2 AND thread_id = ?3 AND status = 'queued' AND held = 0",
+            params![now_ms(), item_id, thread_id],
+        )?;
+        Ok(changed == 1)
     }
 
     pub fn mark_delivered(&self, thread_id: &str, item_id: &str) -> Result<(), StoreError> {

@@ -455,7 +455,7 @@ fn static_protocol_code(code: &str) -> &'static str {
 // Authenticated One-Shot Remote Upgrade Socket (`withPairDevice` equivalent)
 // ---------------------------------------------------------------------------
 
-struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
+pub(crate) struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
     parsed: ParsedRelayUrl,
     stream: WebSocketStream<S>,
     timeout: Duration,
@@ -463,7 +463,7 @@ struct RemoteUpgradeSocket<S = MaybeTlsStream<TcpStream>> {
 }
 
 impl RemoteUpgradeSocket<MaybeTlsStream<TcpStream>> {
-    async fn connect(
+    pub(crate) async fn connect(
         relay_url: &str,
         account: &str,
         device: &DeviceIdentity,
@@ -636,7 +636,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RemoteUpgradeSocket<S> {
         }
     }
 
-    async fn send_json(&mut self, value: &Value) -> Result<(), IdentityError> {
+    pub(crate) async fn receive(&mut self) -> Result<Value, IdentityError> {
+        Self::recv_json_on(&mut self.stream, self.timeout).await
+    }
+
+    pub(crate) async fn send_json(&mut self, value: &Value) -> Result<(), IdentityError> {
         let text = serde_json::to_string(value)?;
         Self::send_raw_on(&mut self.stream, self.timeout, text).await
     }

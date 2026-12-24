@@ -1,6 +1,7 @@
 //! Runtime adapter abstraction, strictly-V1 registry (`claude`, `codex`, `agy`),
 //! and 5-minute idle subprocess supervisor (`IdleSupervisor`).
 
+mod agent_group;
 pub mod agy;
 pub mod catalog;
 pub mod claude;
@@ -962,9 +963,15 @@ impl IdleSupervisor {
             let map = self.sessions.lock().await;
             map.values().map(|s| Arc::clone(&s.adapter)).collect()
         };
+        let mut stopping = tokio::task::JoinSet::new();
         for adapter in adapters {
-            let _ = adapter.shutdown().await;
+            stopping.spawn(async move {
+                if let Err(err) = adapter.shutdown().await {
+                    warn!(runtime = %adapter.runtime_id(), error = %err, "runtime shutdown error");
+                }
+            });
         }
+        while stopping.join_next().await.is_some() {}
     }
 }
 
