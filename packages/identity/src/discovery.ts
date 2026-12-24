@@ -41,6 +41,8 @@ export interface Inventory {
   projectFolders?: true;
   /** The machine can clone a repository into a folder it listed (`project_clone`). */
   projectClone?: true;
+  /** The machine can hand a thread over to another machine and take one over (`thread_move`, §5.17). */
+  threadMove?: true;
   prCheckoutRefusalDetails?: true;
   sendNotAfter?: true;
   threadDeletion?: true;
@@ -194,6 +196,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
   }
   if (author.role !== "machine" || inventory.projectFolders !== true) delete inventory.projectFolders;
   if (author.role !== "machine" || inventory.projectClone !== true) delete inventory.projectClone;
+  if (author.role !== "machine" || inventory.threadMove !== true) delete inventory.threadMove;
   if (author.role !== "machine" || inventory.projectRemoval !== true) delete inventory.projectRemoval;
   if (author.role !== "machine" || inventory.prCheckoutRefusalDetails !== true) delete inventory.prCheckoutRefusalDetails;
   if (author.role !== "machine" || inventory.sendNotAfter !== true) delete inventory.sendNotAfter;

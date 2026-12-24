@@ -423,8 +423,8 @@ pub fn snapshot(
                     return Err("git_operation");
                 }
             }
-            match fs::copy(git_path("index")?, &index) {
-                Ok(_) => {}
+            match copy_index(&git_path("index")?, &index) {
+                Ok(()) => {}
                 Err(err) if err.kind() == ErrorKind::NotFound => {}
                 Err(_) => return Err("not_readable"),
             }
@@ -968,6 +968,14 @@ pub fn restore(
         }
         (Err(reason), _, _) => Err(reason),
     }
+}
+
+/// Git looks again at files that changed in the same second as the index, which it only knows from
+/// the time of the index file. Without that time, such a change would be missing from the snapshot.
+fn copy_index(from: &Path, to: &Path) -> std::io::Result<()> {
+    let changed = fs::metadata(from)?.modified()?;
+    fs::copy(from, to)?;
+    fs::OpenOptions::new().write(true).open(to)?.set_modified(changed)
 }
 
 /// Unpacks the bundle into the private store. Git computes every object ID from the content it

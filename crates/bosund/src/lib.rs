@@ -37,6 +37,7 @@ pub mod takeover;
 pub mod task_mcp;
 pub mod task_store;
 pub mod terminal;
+mod thread_move;
 pub mod thread_ops;
 pub mod tool_images;
 pub mod upgrade;

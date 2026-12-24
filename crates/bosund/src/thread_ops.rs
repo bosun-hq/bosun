@@ -777,6 +777,45 @@ pub struct ParsedThreadCreate {
     pub title: Option<String>,
     /// `role: "project"`: the project's main chat.
     pub project_chat: bool,
+    /// The thread on another machine that this one takes over.
+    pub continues: Option<Continues>,
+}
+
+/// The longest `continues.history`, in bytes.
+pub const MAX_CONTINUES_HISTORY_BYTES: usize = 32 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Continues {
+    pub thread: String,
+    /// A summary of the earlier conversation, written by the client.
+    pub history: String,
+    /// The `package` the other machine returned from `thread_move`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package: Option<BlobReference>,
+}
+
+fn parse_continues(value: &Value, thread: &str) -> Result<Continues, ThreadOpError> {
+    let map = as_obj(value)?;
+    ensure_allowed_keys(map, &["thread", "history", "package"])?;
+    let from = read_id(map, "thread")?;
+    if !is_thread_id(&from) || from == thread {
+        return Err(ThreadOpError::invalid("continues.thread must be another thread"));
+    }
+    let history = map
+        .get("history")
+        .and_then(Value::as_str)
+        .filter(|text| text.len() <= MAX_CONTINUES_HISTORY_BYTES)
+        .ok_or_else(|| ThreadOpError::invalid("continues.history must be a short text"))?;
+    let package = match map.get("package") {
+        None => None,
+        Some(package) => {
+            ensure_allowed_keys(as_obj(package)?, &["blob", "fileKey", "size", "storageId"])?;
+            let package: BlobReference = serde_json::from_value(package.clone())
+                .map_err(|_| ThreadOpError::invalid("continues.package must be a blob"))?;
+            Some(package)
+        }
+    };
+    Ok(Continues { thread: from, history: history.to_owned(), package })
 }
 
 impl ParsedThreadCreate {
@@ -806,7 +845,7 @@ impl ParsedThreadCreate {
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
-                "ckpt", "profile", "role",
+                "ckpt", "profile", "role", "continues",
             ];
             if project_chat {
                 allowed.push("title");
@@ -879,6 +918,11 @@ impl ParsedThreadCreate {
             .filter(|s| !s.is_empty() && utf16_len(s) <= MAX_COMMAND_TEXT_UNITS)
             .map(str::to_owned);
 
+        let continues = match map.get("continues") {
+            None => None,
+            Some(value) => Some(parse_continues(value, &thread)?),
+        };
+
         Ok(Self {
             thread,
             nonce,
@@ -892,6 +936,7 @@ impl ParsedThreadCreate {
             workspace,
             title,
             project_chat,
+            continues,
         })
     }
 

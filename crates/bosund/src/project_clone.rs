@@ -193,7 +193,7 @@ async fn clone_with(
         .kill_on_drop(true)
         .spawn()
         .map_err(|_| "unavailable")?;
-    let group = Group(child.id().and_then(|id| i32::try_from(id).ok()));
+    let group = Group::of(&child);
     let status = tokio::time::timeout(timeout, child.wait()).await;
     drop(group);
     match status {
@@ -280,7 +280,13 @@ impl Drop for Partial {
 }
 
 /// Ends Git's helpers, such as `ssh`, also when the daemon stops while it waits.
-struct Group(Option<i32>);
+pub(crate) struct Group(Option<i32>);
+
+impl Group {
+    pub(crate) fn of(child: &tokio::process::Child) -> Self {
+        Self(child.id().and_then(|id| i32::try_from(id).ok()))
+    }
+}
 
 impl Drop for Group {
     fn drop(&mut self) {

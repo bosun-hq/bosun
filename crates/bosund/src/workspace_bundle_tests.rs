@@ -478,6 +478,26 @@ fn follows_a_file_that_became_a_directory_and_the_reverse() {
 }
 
 #[test]
+fn notices_a_change_in_the_same_second_as_the_index() {
+    let w = World::new();
+    let s = &w.source;
+    git(s, &["config", "core.trustctime", "false"]);
+    let then = std::time::SystemTime::now() - Duration::from_secs(60);
+    let touch = |path: &str| {
+        let file = fs::OpenOptions::new().write(true).open(s.join(path)).unwrap();
+        file.set_modified(then).unwrap();
+    };
+    put(s, "keep", "1\n");
+    touch("keep");
+    commit_all(s, "one");
+    fs::write(s.join("keep"), "2\n").unwrap();
+    touch("keep");
+    touch(".git/index");
+    let (_, dest) = w.carry();
+    assert_eq!(text(&dest, "keep"), "2\n");
+}
+
+#[test]
 fn carries_sha256_repositories() {
     let w = World::new();
     let s = w.path("wide");
