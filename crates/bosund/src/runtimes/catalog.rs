@@ -749,8 +749,12 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
     let mut lines = BufReader::new(stdout).lines();
     let mut total_bytes = 0usize;
     let mut raw_models: Option<Vec<Value>> = None;
+    let mut settings: Option<Value> = None;
 
-    while let Ok(Some(line)) = lines.next_line().await {
+    loop {
+        // The models are of use without the settings, which an older CLI may not answer.
+        let wait = Duration::from_secs(if raw_models.is_some() { 3 } else { CLAUDE_PROBE_TIMEOUT_SECS });
+        let Ok(Ok(Some(line))) = tokio::time::timeout(wait, lines.next_line()).await else { break };
         total_bytes += line.len() + 1;
         if total_bytes > 512 * 1024 {
             break;
@@ -778,8 +782,18 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
                     raw_models = Some(arr.clone());
                 }
             }
+            if raw_models.is_none() {
+                break;
+            }
+        } else if reply.get("request_id").and_then(Value::as_str) == Some("bosun_effort_settings") {
+            settings = Some(reply.get("response").cloned().unwrap_or(Value::Null));
+        }
+        if raw_models.is_some() && settings.is_some() {
             break;
         }
+    }
+    if let (Some(models), Some(settings)) = (raw_models.as_mut(), &settings) {
+        super::effort_caps::apply(models, settings);
     }
 
     let _ = child.kill().await;
