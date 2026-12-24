@@ -3693,34 +3693,31 @@ fn handle_canonical_task_spawn(
             "state": "not_started",
             "reason": reason,
         });
-        shared.incoming_target_tasks.lock().unwrap().insert(
-            attempt.to_owned(),
-            IncomingTargetTask {
-                task: task.to_owned(),
-                attempt: attempt.to_owned(),
-                source: sender.device.clone(),
-                parent_thread: parent_thread.to_owned(),
-                project: project.to_owned(),
-                runtime: runtime_fallback,
-                effective_mode: requested_mode,
-                model: model.clone(),
-                effort: effort.clone(),
-                workspace: workspace.clone(),
-                base: base.clone(),
-                profile: profile.clone(),
-                text: text.to_owned(),
-                child_key: child_key.clone(),
-                spawn_digest: spawn_digest.clone(),
-                state: TaskState::NotStarted,
-                outcome_ack: Some(ack.clone()),
-                request_id: None,
-                inbox_thread: None,
-                request_card_data: None,
-                expires_at: not_after,
-                policy_revision: 0,
-                route: session.route,
-            },
-        );
+        shared.put_incoming_task(IncomingTargetTask {
+            task: task.to_owned(),
+            attempt: attempt.to_owned(),
+            source: sender.device.clone(),
+            parent_thread: parent_thread.to_owned(),
+            project: project.to_owned(),
+            runtime: runtime_fallback,
+            effective_mode: requested_mode,
+            model: model.clone(),
+            effort: effort.clone(),
+            workspace: workspace.clone(),
+            base: base.clone(),
+            profile: profile.clone(),
+            text: text.to_owned(),
+            child_key: child_key.clone(),
+            spawn_digest: spawn_digest.clone(),
+            state: TaskState::NotStarted,
+            outcome_ack: Some(ack.clone()),
+            request_id: None,
+            inbox_thread: None,
+            request_card_data: None,
+            expires_at: not_after,
+            policy_revision: 0,
+            route: session.route,
+        });
         shared.send_task_ack_to_source(session.route, &sender.device, &ack);
         session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     };
@@ -3861,22 +3858,14 @@ fn handle_canonical_task_spawn(
         entry.inbox_thread = Some(inbox_thread);
         entry.request_card_data = Some(card_data_val);
         entry.outcome_ack = Some(ack.clone());
-        shared
-            .incoming_target_tasks
-            .lock()
-            .unwrap()
-            .insert(attempt.to_owned(), entry);
+        shared.put_incoming_task(entry);
         shared.send_task_ack_to_source(session.route, &sender.device, &ack);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
 
     match launch_admitted_incoming_task(session, shared, queue_engine, orch, &mut entry) {
         Ok(()) => {
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
+            shared.put_incoming_task(entry);
             session.send_accepted(shared, sender, cmd_id, "queued", Map::new());
         }
         Err(reason) => {
@@ -4237,11 +4226,7 @@ async fn handle_task_decide(
             entry.state = TaskState::NotStarted;
             entry.outcome_ack = Some(ack.clone());
             shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
+            shared.put_incoming_task(entry);
         }
         return session.send_rejected(shared, sender, cmd_id, "expired");
     }
@@ -4323,11 +4308,7 @@ async fn handle_task_decide(
             entry.state = TaskState::NotStarted;
             entry.outcome_ack = Some(ack.clone());
             shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-            shared
-                .incoming_target_tasks
-                .lock()
-                .unwrap()
-                .insert(attempt.to_owned(), entry);
+            shared.put_incoming_task(entry);
             return session.send_rejected(shared, sender, cmd_id, reason);
         }
         "accepted"
@@ -4345,11 +4326,7 @@ async fn handle_task_decide(
         "declined"
     };
 
-    shared
-        .incoming_target_tasks
-        .lock()
-        .unwrap()
-        .insert(attempt.to_owned(), entry);
+    shared.put_incoming_task(entry);
 
     let mut extra = Map::new();
     extra.insert("revision".into(), json!(revision));
@@ -4536,18 +4513,11 @@ fn handle_inbound_command_result(
         return;
     }
 
-    let pending = {
-        let mut map = shared.remote_spawn_commands.lock().unwrap();
-        let key = (sender.device.clone(), reply_to.to_owned());
-        if map
-            .get(&key)
-            .is_some_and(|p| p.target == sender.device && p.route == session.route)
-        {
-            map.remove(&key)
-        } else {
-            None
-        }
-    };
+    let pending = shared
+        .take_remote_spawns(|id, p| {
+            id == reply_to && p.target == sender.device && p.route == session.route
+        })
+        .pop();
     let Some(pending) = pending else {
         return;
     };
@@ -4814,11 +4784,7 @@ async fn handle_task_cancel(
                 entry.state = TaskState::Cancelled;
                 entry.outcome_ack = Some(ack.clone());
                 shared.send_task_ack_to_source(entry.route, &entry.source, &ack);
-                shared
-                    .incoming_target_tasks
-                    .lock()
-                    .unwrap()
-                    .insert(parsed.attempt.clone(), entry);
+                shared.put_incoming_task(entry);
                 shared.task_wait_notify.notify_waiters();
                 return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
             }
@@ -4857,12 +4823,7 @@ async fn handle_task_cancel(
                         "attempt": record.attempt_id,
                         "state": "cancelled",
                     });
-                    if let Ok(mut guard) = shared.incoming_target_tasks.lock() {
-                        if let Some(entry) = guard.get_mut(&record.attempt_id) {
-                            entry.state = TaskState::Cancelled;
-                            entry.outcome_ack = Some(ack.clone());
-                        }
-                    }
+                    shared.settle_incoming_task(&record.attempt_id, TaskState::Cancelled, &ack);
                     shared.send_task_ack_to_source(child_route, &record.source_machine, &ack);
                 }
             } else {
@@ -5281,11 +5242,9 @@ fn handle_task_ack(
         }
         if changed && record.state.is_ended() {
             // Clear any pending outbound spawn command binding for this attempt.
-            shared
-                .remote_spawn_commands
-                .lock()
-                .unwrap()
-                .retain(|_, v| !(v.task == record.task_id && v.attempt == record.attempt_id));
+            shared.take_remote_spawns(|_, v| {
+                v.task == record.task_id && v.attempt == record.attempt_id
+            });
             let failed = record.state != TaskState::Done;
             let receipt_summary = summary_text
                 .as_deref()

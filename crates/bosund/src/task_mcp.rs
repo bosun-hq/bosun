@@ -2384,8 +2384,8 @@ async fn handle_spawn_batch(
                 Err(err) => return mcp_err("unavailable", Some(&err.to_string())),
             };
 
-            shared.remote_spawn_commands.lock().unwrap().insert(
-                (entry.target.clone(), spawn_cmd_id.clone()),
+            shared.put_remote_spawn(
+                spawn_cmd_id.clone(),
                 PendingRemoteSpawn {
                     task: entry.task_id.clone(),
                     attempt: entry.attempt_id.clone(),
@@ -2401,11 +2401,7 @@ async fn handle_spawn_batch(
                 &Value::Object(wire),
                 ckpt_opt.clone(),
             ) {
-                shared
-                    .remote_spawn_commands
-                    .lock()
-                    .unwrap()
-                    .remove(&(entry.target.clone(), spawn_cmd_id));
+                shared.take_remote_spawns(|id, _| id == spawn_cmd_id);
                 let fail_msg = format!("Failed to send task to target machine ({code}).");
                 if let Ok((failed_rec, _)) = orch.apply_remote_ack(
                     &entry.task_id,

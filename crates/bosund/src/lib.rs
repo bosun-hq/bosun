@@ -31,6 +31,7 @@ pub mod service;
 pub mod store;
 pub mod takeover;
 pub mod task_mcp;
+pub mod task_store;
 pub mod terminal;
 pub mod thread_ops;
 pub mod tool_images;

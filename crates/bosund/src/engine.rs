@@ -13,6 +13,7 @@
 //!   `thread_settings`, `quota_refresh`, `runtime_refresh`, `machine_*`, `project_remove`, `task_*`).
 
 use chrono::Utc;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::env;
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch, Notify};
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
@@ -58,6 +59,7 @@ use crate::local_relay::{
     RelayChannel, LOCAL_RELAY_SOCKET,
 };
 use crate::orchestration::{
+    OrchestrationError,
     build_agent_task_env_for_runtime, Orchestrator, PeerDispatch, PlanStep, SpawnPolicyContext,
     SpawnPolicyDecision, SubtaskRecord, TaskPhase, TrustedPeerMachine,
 };
@@ -94,6 +96,7 @@ use crate::runtimes::{
 use crate::s3_storage::{BetterUploadConfig, DaemonBlobBackend, DaemonUserS3Storage};
 use crate::service::{self, FileLockGuard};
 use crate::store::{CachedQuota, DaemonStores, EventStore, QueueStore, UsageStore};
+use crate::task_store::{self, TaskStore};
 use crate::terminal::{
     TerminalFrameSink, TerminalManager, TerminalManagerConfig, TerminalPolicyState,
 };
@@ -290,6 +293,7 @@ impl RunningDaemon {
         let _ = self.wake_store.checkpoint_truncate();
         let _ = self.automation_store.checkpoint_truncate();
         let _ = self.browser_shares.checkpoint_truncate();
+        let _ = self.shared.task_store.checkpoint_truncate();
         drop(self._daemon_lock.take());
         info!("bosund shutdown complete");
     }
@@ -385,6 +389,7 @@ pub async fn start_daemon(
     let wake_store = Arc::new(WakeSchedulerStore::open(&paths.automation_db)?);
     let automation_store = Arc::new(AutomationStore::open(&paths.automation_db)?);
     let browser_shares = Arc::new(BrowserShareStore::open(&paths.automation_db)?);
+    let task_store = Arc::new(TaskStore::open(&paths.tasks_db)?);
     let boot_now_ms = Utc::now().timestamp_millis();
     let _ = wake_store.recover_after_restart(boot_now_ms);
     let _ = wake_store.on_machine_online(&identity.device, boot_now_ms);
@@ -548,6 +553,7 @@ pub async fn start_daemon(
         wake_store: Arc::clone(&wake_store),
         automation_store: Arc::clone(&automation_store),
         browser_shares: Arc::clone(&browser_shares),
+        task_store: Arc::clone(&task_store),
         projects: Arc::clone(&projects),
         supervisor: Arc::clone(&supervisor),
         orchestrator: Mutex::new(None),
@@ -600,13 +606,27 @@ pub async fn start_daemon(
         cached_runtimes: Mutex::new(Vec::new()),
         peer_inventories: Mutex::new(HashMap::new()),
         session_account: Mutex::new(Some(initial_account.clone())),
-        delivered_task_results: Mutex::new(std::collections::HashSet::new()),
-        confirmed_task_result_deliveries: Mutex::new(std::collections::HashSet::new()),
-        task_status_consumed_results: Mutex::new(std::collections::HashSet::new()),
+        delivered_task_results: Mutex::new(load_attempts(&task_store, task_store::RESULT_DELIVERED)?),
+        confirmed_task_result_deliveries: Mutex::new(load_attempts(
+            &task_store,
+            task_store::RESULT_CONFIRMED,
+        )?),
+        task_status_consumed_results: Mutex::new(load_attempts(
+            &task_store,
+            task_store::RESULT_CONSUMED,
+        )?),
         pending_task_status_receipts: Mutex::new(HashMap::new()),
         incoming_tasks_threads: Mutex::new(HashMap::new()),
-        incoming_target_tasks: Mutex::new(HashMap::new()),
-        remote_spawn_commands: Mutex::new(HashMap::new()),
+        incoming_target_tasks: Mutex::new(
+            task_store.load::<IncomingTargetTask>(task_store::INCOMING)?.into_iter().collect(),
+        ),
+        remote_spawn_commands: Mutex::new(
+            task_store
+                .load::<PendingRemoteSpawn>(task_store::REMOTE_SPAWN)?
+                .into_iter()
+                .map(|(cmd_id, spawn)| ((spawn.target.clone(), cmd_id), spawn))
+                .collect(),
+        ),
         #[cfg(test)]
         test_adapter_factory: Mutex::new(opts.test_adapter_factory.clone().map(|f| f.0)),
     });
@@ -662,29 +682,8 @@ pub async fn start_daemon(
         "queue startup recovery complete"
     );
 
-    let orchestrator = Arc::new(Orchestrator::new(
-        identity.clone(),
-        SpawnPolicyContext {
-            local_account: initial_account.clone(),
-            local_machine: identity.device.clone(),
-            trusted_auto_accept: cfg.trusted_auto_accept,
-            task_approval_cap: cfg.task_approval_cap.unwrap_or(PermissionMode::AutoEdit),
-            allow_child_spawn: cfg.allow_child_spawn.unwrap_or(true),
-            known_machines: HashMap::new(),
-        },
-        Some(Arc::clone(&queue_engine)),
-    ));
-    orchestrator.set_default_decision(cfg.task_policy_default_decision.clone());
-    orchestrator.set_allowed_projects(cfg.task_policy_projects.clone());
-    orchestrator.set_disabled_runtimes(
-        cfg.disabled_runtimes
-            .iter()
-            .filter_map(|s| s.parse::<RuntimeId>().ok()),
-    );
-    for peer in &cfg.task_policy_peers {
-        orchestrator.set_peer_decision(&peer.source, &peer.decision);
-    }
-    *shared.orchestrator.lock().unwrap() = Some(Arc::clone(&orchestrator));
+    refresh_orchestrator_account(&shared, &queue_engine, &initial_account)?;
+    settle_tasks_after_restart(&shared);
 
     // Start LocalRelayBroker unless disabled.
     let identity_notify = Arc::new(Notify::new());
@@ -1089,7 +1088,7 @@ pub(crate) struct PeerDiscoveryInventory {
     pub(crate) inventory: Value,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct ChildThreadKeyMaterial {
     pub(crate) thread: String,
     pub(crate) nonce: String,
@@ -1097,7 +1096,7 @@ pub(crate) struct ChildThreadKeyMaterial {
     pub(crate) secret: [u8; 32],
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct IncomingTargetTask {
     pub(crate) task: String,
     pub(crate) attempt: String,
@@ -1124,6 +1123,14 @@ pub(crate) struct IncomingTargetTask {
     pub(crate) route: DirectRouteTarget,
 }
 
+/// A finished subtask whose result has not reached the parent thread's queue yet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PendingTaskResult {
+    pub(crate) task: SubtaskRecord,
+    pub(crate) summary: String,
+    pub(crate) failed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct PendingTaskStatusReceipt {
     pub(crate) parent_thread: String,
@@ -1132,7 +1139,7 @@ pub(crate) struct PendingTaskStatusReceipt {
     pub(crate) run_id: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PendingRemoteSpawn {
     pub(crate) task: String,
     pub(crate) attempt: String,
@@ -1140,6 +1147,8 @@ pub(crate) struct PendingRemoteSpawn {
     pub(crate) route: DirectRouteTarget,
 }
 
+/// How long after its deadline an incoming task's last state is still repeated to its source.
+const INCOMING_OUTCOME_RESEND_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const AGY_QUOTA_STALE_MS: i64 = 30 * 60 * 1000;
 
 /// Tracks official Antigravity (`agy`) CLI probe outcomes so concurrent refreshes never contend,
@@ -1269,6 +1278,7 @@ pub(crate) struct EngineShared {
     pub(crate) browser_shares: Arc<BrowserShareStore>,
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
+    pub(crate) task_store: Arc<TaskStore>,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
     pub(crate) threads: Mutex<HashMap<String, ThreadRuntimeState>>,
     pub(crate) relay_tx: Mutex<Option<mpsc::UnboundedSender<String>>>,
@@ -2139,6 +2149,85 @@ impl EngineShared {
         Ok(())
     }
 
+    /// Records a subtask another machine asked this one to run.
+    pub(crate) fn put_incoming_task(&self, entry: IncomingTargetTask) {
+        let mut map = self.incoming_target_tasks.lock().unwrap();
+        if let Err(err) = self.task_store.put(task_store::INCOMING, &entry.attempt, &entry) {
+            error!(task = %entry.task, error = %err, "failed to persist incoming task");
+        }
+        map.insert(entry.attempt.clone(), entry);
+    }
+
+    /// Records the state last reported to the source machine for an incoming attempt.
+    pub(crate) fn settle_incoming_task(&self, attempt: &str, state: TaskState, ack: &Value) {
+        let entry = self.incoming_target_tasks.lock().unwrap().get(attempt).cloned();
+        if let Some(mut entry) = entry {
+            entry.state = state;
+            entry.outcome_ack = Some(ack.clone());
+            self.put_incoming_task(entry);
+        }
+    }
+
+    /// Repeats the last reported state of incoming tasks. The source ignores one it already has, and
+    /// a report sent right before this process last stopped may never have left the machine.
+    fn resend_incoming_task_outcomes(&self, route: DirectRouteTarget) {
+        let oldest = Utc::now().timestamp_millis() - INCOMING_OUTCOME_RESEND_MS;
+        let entries: Vec<IncomingTargetTask> = self
+            .incoming_target_tasks
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.route == route && entry.expires_at >= oldest)
+            .cloned()
+            .collect();
+        for entry in entries {
+            if let Some(ref ack) = entry.outcome_ack {
+                self.send_task_ack_to_source(route, &entry.source, ack);
+            }
+        }
+    }
+
+    pub(crate) fn put_remote_spawn(&self, cmd_id: String, spawn: PendingRemoteSpawn) {
+        let mut map = self.remote_spawn_commands.lock().unwrap();
+        if let Err(err) = self.task_store.put(task_store::REMOTE_SPAWN, &cmd_id, &spawn) {
+            error!(task = %spawn.task, error = %err, "failed to persist outbound task spawn");
+        }
+        map.insert((spawn.target.clone(), cmd_id), spawn);
+    }
+
+    /// Drops the outbound spawns that `done` selects and returns them.
+    pub(crate) fn take_remote_spawns(
+        &self,
+        done: impl Fn(&str, &PendingRemoteSpawn) -> bool,
+    ) -> Vec<PendingRemoteSpawn> {
+        let mut taken = Vec::new();
+        self.remote_spawn_commands.lock().unwrap().retain(|(_, cmd_id), spawn| {
+            if !done(cmd_id, spawn) {
+                return true;
+            }
+            if let Err(err) = self.task_store.remove(task_store::REMOTE_SPAWN, cmd_id) {
+                error!(task = %spawn.task, error = %err, "failed to forget outbound task spawn");
+            }
+            taken.push(spawn.clone());
+            false
+        });
+        taken
+    }
+
+    fn remember_attempt(&self, kind: &str, attempt: &str) {
+        if let Err(err) = self.task_store.put(kind, attempt, &Utc::now().timestamp_millis()) {
+            error!(kind, attempt, error = %err, "failed to persist task result state");
+        }
+    }
+
+    /// The result no longer needs delivery: it was queued, already read, or shown as cancelled.
+    fn finish_task_result(&self, attempt: &str) {
+        self.remember_attempt(task_store::RESULT_DELIVERED, attempt);
+        if let Err(err) = self.task_store.remove(task_store::RESULT_PENDING, attempt) {
+            error!(attempt, error = %err, "failed to forget delivered task result");
+        }
+    }
+
     /// Seals and sends a canonical `op: "task_ack"` command to the originating parent machine.
     pub(crate) fn send_task_ack_to_source(
         &self,
@@ -2838,7 +2927,10 @@ pub(crate) fn emit_task_card_if_tracked_with_run(
     if !parent_tracked {
         return;
     }
-    let card_data = orch.to_task_card_json(task);
+    let _ = shared.emit_thread_record(&task.root_thread, &task_card_record(orch, task, run_id));
+}
+
+fn task_card_record(orch: &Orchestrator, task: &SubtaskRecord, run_id: Option<String>) -> RecordBody {
     let status = match task.state {
         TaskState::Done => "completed",
         TaskState::Failed | TaskState::Declined | TaskState::NotStarted => "failed",
@@ -2848,16 +2940,15 @@ pub(crate) fn emit_task_card_if_tracked_with_run(
         }
         _ => "running",
     };
-    let body = RecordBody {
+    RecordBody {
         item: format!("itm_{}", task.task_id),
         kind: "task".to_owned(),
         run: run_id,
         ts: task.updated_at,
         status: status.to_owned(),
-        data: card_data,
+        data: orch.to_task_card_json(task),
         native: None,
-    };
-    let _ = shared.emit_thread_record(&task.root_thread, &body);
+    }
 }
 
 fn emit_task_result_message_status(
@@ -2920,6 +3011,7 @@ pub(crate) fn emit_task_result_delivered(
             return false;
         }
     }
+    shared.remember_attempt(task_store::RESULT_CONFIRMED, attempt_id);
     let _ = shared.emit_thread_record(
         root_thread,
         &RecordBody {
@@ -2961,8 +3053,17 @@ pub(crate) fn deliver_task_result_to_parent(
         .unwrap()
         .contains(&task.attempt_id)
     {
+        shared.finish_task_result(&task.attempt_id);
         shared.task_wait_notify.notify_waiters();
         return;
+    }
+    let pending = PendingTaskResult {
+        task: task.clone(),
+        summary: summary.to_owned(),
+        failed,
+    };
+    if let Err(err) = shared.task_store.put(task_store::RESULT_PENDING, &task.attempt_id, &pending) {
+        error!(task = %task.task_id, error = %err, "failed to persist task result");
     }
     let parent_tracked = shared
         .threads
@@ -2970,6 +3071,8 @@ pub(crate) fn deliver_task_result_to_parent(
         .unwrap()
         .contains_key(&task.root_thread);
     if !parent_tracked {
+        // The parent's key has not arrived yet; `resume_thread_tasks` delivers once it has.
+        shared.delivered_task_results.lock().unwrap().remove(&task.attempt_id);
         return;
     }
     let clean_summary = if summary.trim().is_empty() {
@@ -3035,7 +3138,93 @@ pub(crate) fn deliver_task_result_to_parent(
             &task.attempt_id,
         );
     }
+    shared.finish_task_result(&task.attempt_id);
     shared.task_wait_notify.notify_waiters();
+}
+
+fn load_attempts(
+    store: &TaskStore,
+    kind: &str,
+) -> Result<std::collections::HashSet<String>, crate::store::StoreError> {
+    Ok(store.load::<i64>(kind)?.into_iter().map(|(attempt, _)| attempt).collect())
+}
+
+/// Settles tasks whose turn did not survive the previous process. Runs once per process, after the
+/// queue has put interrupted turns back in line.
+fn settle_tasks_after_restart(shared: &EngineShared) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    let settled = orch.settle_after_restart(|child_thread| {
+        // An unreadable queue must not make a task look dead.
+        shared
+            .queue_store
+            .list_pending(child_thread)
+            .map_or(true, |(_, items)| !items.is_empty())
+    });
+    for task in settled.iter().filter(|t| t.state == TaskState::NotStarted) {
+        let summary = "Bosun restarted before the subtask started.";
+        if task.source_machine == shared.identity.device {
+            deliver_task_result_to_parent(shared, task, summary, true);
+        } else {
+            let ack = json!({
+                "op": "task_ack",
+                "task": task.task_id,
+                "attempt": task.attempt_id,
+                "state": "not_started",
+                "reason": "daemon_restarted",
+            });
+            shared.settle_incoming_task(&task.attempt_id, TaskState::NotStarted, &ack);
+        }
+    }
+    if !settled.is_empty() {
+        info!(tasks = settled.len(), "settled tasks interrupted by the last shutdown");
+    }
+}
+
+/// Catches a hydrated parent thread up with its tasks: re-emits cards that changed while the thread
+/// could not be written, then hands over results that were still waiting for it.
+pub(crate) fn resume_thread_tasks(shared: &EngineShared, thread_id: &str) {
+    let Some(orch) = shared.current_orchestrator() else {
+        return;
+    };
+    for task in orch.list_tasks().into_iter().filter(|t| t.root_thread == thread_id) {
+        let latest = shared
+            .events
+            .latest_record_of_item(thread_id, &format!("itm_{}", task.task_id))
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok());
+        let current = task_card_record(&orch, &task, None);
+        if latest.is_none_or(|r| r.status != current.status || r.data != current.data) {
+            let _ = shared.emit_thread_record(thread_id, &current);
+        }
+    }
+    let pending = match shared.task_store.load::<PendingTaskResult>(task_store::RESULT_PENDING) {
+        Ok(pending) => pending,
+        Err(err) => {
+            error!(error = %err, "failed to read pending task results");
+            return;
+        }
+    };
+    for (attempt, result) in pending {
+        if result.task.root_thread != thread_id {
+            continue;
+        }
+        // The process may have stopped between queueing the result and recording that it did.
+        let queued = shared.queue_store.list_pending(thread_id).is_ok_and(|(_, items)| {
+            items.iter().any(|item| {
+                serde_json::from_str::<Value>(&item.payload_json)
+                    .is_ok_and(|p| p["taskResultAttempt"] == attempt.as_str())
+            })
+        });
+        if queued {
+            shared.delivered_task_results.lock().unwrap().insert(attempt.clone());
+            shared.finish_task_result(&attempt);
+        } else {
+            deliver_task_result_to_parent(shared, &result.task, &result.summary, result.failed);
+        }
+    }
 }
 
 fn parse_approval_type_wire(s: &str) -> ApprovalType {
@@ -4437,12 +4626,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                         "state": "running",
                                         "run": run_id,
                                     });
-                                    if let Ok(mut guard) = self.shared.incoming_target_tasks.lock() {
-                                        if let Some(entry) = guard.get_mut(&updated.attempt_id) {
-                                            entry.state = TaskState::Running;
-                                            entry.outcome_ack = Some(ack.clone());
-                                        }
-                                    }
+                                    self.shared.settle_incoming_task(
+                                        &updated.attempt_id,
+                                        TaskState::Running,
+                                        &ack,
+                                    );
                                     self.shared.send_task_ack_to_source(
                                         child_route,
                                         &updated.source_machine,
@@ -6004,6 +6192,20 @@ impl TurnDispatcher for EngineTurnDispatcher {
             }
             adapter.set_attachments(Vec::new());
 
+            // A subtask turn cut short by our own shutdown is not the subtask's failure. Keep it in
+            // the queue, so it runs again after the restart just as it does after a crash.
+            if task_id.is_some()
+                && self.shared.current_queue_engine().is_some_and(|q| q.is_shutting_down())
+                && !matches!(&res, Ok(turn) if !turn.interrupted)
+            {
+                let native = res.ok().and_then(|turn| turn.native_session_id);
+                if native.is_some() {
+                    let _ = self.shared.events.ensure_thread(thread_id, runtime, native.as_deref());
+                }
+                self.shared.supervisor.mark_turn_finished(thread_id, native).await;
+                return DispatchOutcome::RetryLater("daemon_shutdown".into());
+            }
+
             match res {
                 Ok(turn) => {
                     if handoff.is_some() && !turn.interrupted && !emitted_error {
@@ -6122,16 +6324,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                                 "state": "done",
                                                 "result": summary,
                                             });
-                                            if let Ok(mut guard) =
-                                                self.shared.incoming_target_tasks.lock()
-                                            {
-                                                if let Some(entry) =
-                                                    guard.get_mut(&updated.attempt_id)
-                                                {
-                                                    entry.state = TaskState::Done;
-                                                    entry.outcome_ack = Some(ack.clone());
-                                                }
-                                            }
+                                            self.shared.settle_incoming_task(
+                                                &updated.attempt_id,
+                                                TaskState::Done,
+                                                &ack,
+                                            );
                                             self.shared.send_task_ack_to_source(
                                                 child_route,
                                                 &updated.source_machine,
@@ -6240,16 +6437,11 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                                     "message": err_str,
                                                 },
                                             });
-                                            if let Ok(mut guard) =
-                                                self.shared.incoming_target_tasks.lock()
-                                            {
-                                                if let Some(entry) =
-                                                    guard.get_mut(&updated.attempt_id)
-                                                {
-                                                    entry.state = TaskState::Failed;
-                                                    entry.outcome_ack = Some(ack.clone());
-                                                }
-                                            }
+                                            self.shared.settle_incoming_task(
+                                                &updated.attempt_id,
+                                                TaskState::Failed,
+                                                &ack,
+                                            );
                                             self.shared.send_task_ack_to_source(
                                                 child_route,
                                                 &updated.source_machine,
@@ -7033,13 +7225,15 @@ impl RemoteSyncState {
     }
 }
 
+/// Builds the orchestrator for `account`. The task store is the source of truth, so tasks survive
+/// both a daemon restart and an account change within one process.
 fn refresh_orchestrator_account(
     shared: &Arc<EngineShared>,
     queue_engine: &Arc<QueueEngine>,
     account: &str,
-) {
+) -> Result<(), OrchestrationError> {
     let cfg = shared.config.lock().unwrap().clone();
-    let fresh_orch = Arc::new(Orchestrator::new(
+    let mut fresh_orch = Orchestrator::new(
         shared.identity.clone(),
         SpawnPolicyContext {
             local_account: account.to_owned(),
@@ -7050,7 +7244,8 @@ fn refresh_orchestrator_account(
             known_machines: HashMap::new(),
         },
         Some(Arc::clone(queue_engine)),
-    ));
+    );
+    let restored = fresh_orch.attach_store(Arc::clone(&shared.task_store));
     fresh_orch.set_default_decision(cfg.task_policy_default_decision.clone());
     fresh_orch.set_allowed_projects(cfg.task_policy_projects.clone());
     fresh_orch.set_disabled_runtimes(
@@ -7061,7 +7256,8 @@ fn refresh_orchestrator_account(
     for peer in &cfg.task_policy_peers {
         fresh_orch.set_peer_decision(&peer.source, &peer.decision);
     }
-    *shared.orchestrator.lock().unwrap() = Some(fresh_orch);
+    *shared.orchestrator.lock().unwrap() = Some(Arc::new(fresh_orch));
+    restored
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7079,7 +7275,9 @@ fn activate_remote_session(
         .or_else(|| DeviceList::new(account).ok())?;
     *shared.session_account.lock().unwrap() = Some(account.to_owned());
     shared.peer_inventories.lock().unwrap().clear();
-    refresh_orchestrator_account(shared, queue_engine, account);
+    if let Err(err) = refresh_orchestrator_account(shared, queue_engine, account) {
+        error!(error = %err, "failed to reload tasks from the task store");
+    }
     let rs = EngineSession {
         account: account.to_owned(),
         route: DirectRouteTarget::Remote,
@@ -7143,7 +7341,9 @@ async fn run_in_process_engine(
             let _ = save_config(&shared.paths, &cfg);
         }
     }
-    refresh_orchestrator_account(&shared, &queue_engine, &active_account_for_boot);
+    if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &active_account_for_boot) {
+        error!(error = %err, "failed to reload tasks from the task store");
+    }
 
     // 2. Start `project-add.sock` in `paths.home` backed by ProjectRegistry + live DeviceList.
     let project_add_handle =
@@ -7266,6 +7466,7 @@ async fn run_in_process_engine(
                 "reconciled orphaned waiting/running records after daemon restart"
             );
         }
+        resume_thread_tasks(&shared, &tid);
     }
 
     // 4. Publish initial local discovery as soon as local account key is unlocked.
@@ -7314,6 +7515,7 @@ async fn run_in_process_engine(
     let _ = shared.tick_automation(Utc::now().timestamp_millis());
 
     let mut dynamic_remote_handle: Option<JoinHandle<()>> = None;
+    let mut resent_task_outcomes = false;
 
     // 7. Main engine event loop.
     loop {
@@ -7393,7 +7595,9 @@ async fn run_in_process_engine(
                 remote_sync = RemoteSyncState::default();
                 shared.peer_inventories.lock().unwrap().clear();
                 *shared.session_account.lock().unwrap() = Some(session.account.clone());
-                refresh_orchestrator_account(&shared, &queue_engine, &session.account);
+                if let Err(err) = refresh_orchestrator_account(&shared, &queue_engine, &session.account) {
+                    error!(error = %err, "failed to reload tasks from the task store");
+                }
                 session.sync_orchestrator_peers(&shared);
                 shared.direct_lan.update_device_list(&session.list);
                 if session.active_account_key().is_some() {
@@ -7493,6 +7697,7 @@ async fn run_in_process_engine(
                 let _ = shared.wake_store.checkpoint_truncate();
                 let _ = shared.automation_store.checkpoint_truncate();
                 let _ = shared.browser_shares.checkpoint_truncate();
+                let _ = shared.task_store.checkpoint_truncate();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
@@ -7552,6 +7757,9 @@ async fn run_in_process_engine(
                                     // Device presence alone does not imply a usable
                                     // writer. Hold both mailbox and live commands
                                     // until the final grant page has been applied.
+                                    if !std::mem::replace(&mut resent_task_outcomes, true) {
+                                        shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
+                                    }
                                     for cmd in remote_sync.finish_grants() {
                                         handle_inbound_message(
                                             rs, &shared, &queue_engine, &cmd,
@@ -8561,6 +8769,7 @@ fn apply_opened_grant(
                     "reconciled orphaned waiting/running records after daemon restart"
                 );
             }
+            resume_thread_tasks(shared, &opened.scope);
         }
         if hydrated_new_thread {
             if let Some(queue) = shared.current_queue_engine() {
@@ -8657,8 +8866,9 @@ pub(crate) fn confirm_task_status_receipts_in_output(
             &entry.run_id,
         );
         if let Ok(mut consumed) = shared.task_status_consumed_results.lock() {
-            consumed.insert(entry.attempt_id);
+            consumed.insert(entry.attempt_id.clone());
         }
+        shared.remember_attempt(task_store::RESULT_CONSUMED, &entry.attempt_id);
     }
 }
 
@@ -21790,6 +22000,9 @@ done
         mode: PermissionMode,
     }
 
+    /// The first turn with this prompt runs until the adapter is shut down.
+    const HANG_UNTIL_SHUTDOWN: &str = "HANG_ONCE";
+
     struct RecordingWakeAdapter {
         runtime: RuntimeId,
         thread_id: String,
@@ -21833,6 +22046,14 @@ done
                     prompt: req.prompt.clone(),
                     mode: recorded_mode,
                 });
+                if req.prompt.starts_with(HANG_UNTIL_SHUTDOWN)
+                    && self.turns.lock().unwrap().iter().filter(|t| t.prompt == req.prompt).count() == 1
+                {
+                    while self.is_alive().await {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    return Err(crate::runtimes::AdapterError::Protocol(self.runtime, "killed".into()));
+                }
                 let reply = format!("WAKE_CONT_DONE:{}", req.prompt);
                 if let Some(ref tx) = events_tx {
                     let _ = tx.send(TurnEvent::AssistantMessageCompleted {
@@ -22747,6 +22968,193 @@ done
         assert!(orch.get_task("sub_orch_live_1").unwrap().open_questions.is_empty());
 
         drop(client);
+        daemon.shutdown().await;
+    }
+
+    fn local_task_request(daemon: &RunningDaemon, account: &str, task: &str) -> TaskSpawnRequest {
+        TaskSpawnRequest {
+            task_id: task.into(),
+            attempt_id: format!("{task}.a1"),
+            parent_thread: "thr_persist_parent".into(),
+            child_thread: format!("thr_child_{task}"),
+            source_account: account.into(),
+            source_machine: daemon.identity.device.clone(),
+            target_machine: daemon.identity.device.clone(),
+            project: "prj_persist".into(),
+            runtime: RuntimeId::Codex,
+            mode: PermissionMode::ApprovalRequired,
+            model: None,
+            effort: None,
+            prompt: "Check the build cache".into(),
+            peers: vec![],
+            depends_on: vec![],
+            created_at: 1_734_000_000_000,
+            not_after_ms: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn orchestrator_state_survives_a_daemon_restart() {
+        let tmp = tempdir().unwrap();
+        let daemon = start_test_daemon(tmp.path()).await;
+        let (client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let orch = daemon.orchestrator().unwrap();
+        orch.register_authorized_spawn(local_task_request(&daemon, &bundle.account, "tsk_p1"))
+            .unwrap();
+        let (_, answered) = orch
+            .raise_question("tsk_p1", "Which cache?", vec!["old".into()], "tsk_p1")
+            .unwrap();
+        orch.answer_question("tsk_p1", &answered.id, "old", "lead").unwrap();
+        let (_, open) = orch.raise_question("tsk_p1", "Keep it?", vec![], "tsk_p1").unwrap();
+        orch.upsert_plan("thr_persist_parent", "Cache plan", "s", "# md", vec![], "lead", None)
+            .unwrap();
+        let before = orch.get_task("tsk_p1").unwrap();
+        drop(orch);
+        drop(client);
+        daemon.shutdown().await;
+
+        let daemon = start_test_daemon(tmp.path()).await;
+        let orch = daemon.orchestrator().unwrap();
+        assert_eq!(orch.get_task("tsk_p1"), Some(before));
+        assert_eq!(orch.task_project("tsk_p1").as_deref(), Some("prj_persist"));
+        assert_eq!(orch.list_open_questions(None), vec![open]);
+        assert_eq!(orch.get_question(&answered.id).unwrap().answer.as_deref(), Some("old"));
+        assert_eq!(orch.get_plan("thr_persist_parent").unwrap().revision, 1);
+        drop(orch);
+        daemon.shutdown().await;
+    }
+
+    fn latest_item(daemon: &RunningDaemon, thread: &str, item: &str) -> Option<RecordBody> {
+        let raw = daemon.events.latest_record_of_item(thread, item).unwrap()?;
+        Some(serde_json::from_str(&raw).unwrap())
+    }
+
+    #[tokio::test]
+    async fn interrupted_tasks_continue_and_report_once_after_a_restart() {
+        let tmp = tempdir().unwrap();
+        let turns = Arc::new(Mutex::new(Vec::new()));
+        let start = || {
+            start_daemon(
+                BosunPaths::new(tmp.path().join("home")),
+                DaemonRunOptions {
+                    local_socket_dir_override: Some(tmp.path().join("run")),
+                    disable_local_ipc: true,
+                    disable_background_probes: true,
+                    channel_override: Some(RelayChannel::Staging),
+                    allow_unsigned_dev_override: Some(true),
+                    runtime_probe_override: Some(fixture_v1_runtimes()),
+                    test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
+                    ..Default::default()
+                },
+            )
+        };
+        let daemon = start().await.unwrap();
+        let (mut client, bundle, _) = bootstrap_and_auth_client(&daemon).await;
+        let mut threads = Vec::new();
+        for name in ["parent", "child"] {
+            let desc = ThreadDescriptor::new(&bundle.account, &daemon.identity.device).unwrap();
+            let created = call_client_cmd(&mut client, &bundle, &daemon, &format!("cmd_{name}"), json!({
+                "op": "thread_create", "thread": desc.thread, "nonce": desc.nonce,
+                "runtime": "codex", "mode": "approval_required", "project": null,
+            })).await;
+            assert_eq!(created["outcome"], "accepted");
+            threads.push(desc.thread);
+        }
+        let (parent, child) = (threads[0].clone(), threads[1].clone());
+        let orch = daemon.orchestrator().unwrap();
+        let spawn = |task: &str, child_thread: &str| TaskSpawnRequest {
+            parent_thread: parent.clone(),
+            child_thread: child_thread.to_owned(),
+            ..local_task_request(&daemon, &bundle.account, task)
+        };
+
+        // One task is mid-turn, one was accepted but never queued, one finished while the parent
+        // thread could not take its result, and one waits for this machine's approval.
+        orch.register_authorized_spawn(spawn("tsk_running", &child)).unwrap();
+        daemon
+            .queue_engine
+            .enqueue(&child, &json!({ "text": HANG_UNTIL_SHUTDOWN, "taskId": "tsk_running" }), QueueVia::Agent)
+            .unwrap();
+        orch.register_authorized_spawn(spawn("tsk_lost", "thr_never_queued")).unwrap();
+        orch.register_authorized_spawn(spawn("tsk_done", "thr_done")).unwrap();
+        let done = orch
+            .report_progress("tsk_done", TaskPhase::Done, None, None, Some("DONE-WHILE-AWAY"))
+            .unwrap();
+        let parent_state = daemon.shared.threads.lock().unwrap().remove(&parent).unwrap();
+        deliver_task_result_to_parent(&daemon.shared, &done, "DONE-WHILE-AWAY", false);
+        daemon.shared.threads.lock().unwrap().insert(parent.clone(), parent_state);
+        daemon.shared.put_incoming_task(IncomingTargetTask {
+            task: "tsk_in".into(),
+            attempt: "tsk_in.a1".into(),
+            source: "dev_other".into(),
+            parent_thread: "thr_remote".into(),
+            project: "prj_persist".into(),
+            runtime: RuntimeId::Codex,
+            effective_mode: PermissionMode::ApprovalRequired,
+            model: None,
+            effort: None,
+            workspace: None,
+            base: None,
+            profile: None,
+            text: "remote work".into(),
+            child_key: ChildThreadKeyMaterial {
+                thread: "thr_in".into(), nonce: "n".into(), key_id: "k1".into(), secret: [7; 32],
+            },
+            spawn_digest: "digest".into(),
+            state: TaskState::PendingPolicy,
+            outcome_ack: None,
+            request_id: Some("req_1".into()),
+            inbox_thread: None,
+            request_card_data: None,
+            expires_at: i64::MAX,
+            policy_revision: 0,
+            route: DirectRouteTarget::Remote,
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while turns.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        drop(client);
+        daemon.shutdown().await;
+        assert_eq!(orch.get_task("tsk_running").unwrap().state, TaskState::Running);
+        drop(orch);
+
+        let daemon = start().await.unwrap();
+        let results = || -> Vec<String> {
+            turns.lock().unwrap().iter().filter(|t| t.thread_id == parent).map(|t| t.prompt.clone()).collect()
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while results().len() < 3 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("parent got only {:?}", results()));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut got = results();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "[result of tsk_done]\nDONE-WHILE-AWAY",
+                "[result of tsk_lost] (failed)\nBosun restarted before the subtask started.",
+                "[result of tsk_running]\nWAKE_CONT_DONE:HANG_ONCE",
+            ]
+        );
+        assert_eq!(latest_item(&daemon, &parent, "itm_tsk_lost").unwrap().status, "failed");
+        assert_eq!(latest_item(&daemon, &parent, "itm_tsk_running").unwrap().status, "completed");
+        let incoming = daemon.shared.incoming_target_tasks.lock().unwrap()["tsk_in.a1"].clone();
+        assert_eq!((incoming.state, incoming.child_key.secret), (TaskState::PendingPolicy, [7; 32]));
+        daemon.shutdown().await;
+
+        // Nothing is delivered a second time.
+        let daemon = start().await.unwrap();
+        wait_for_daemon_thread_ready(&daemon, &parent).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(results().len(), 3);
         daemon.shutdown().await;
     }
 }

@@ -44,7 +44,7 @@ pub enum StoreError {
     QueueItemBusy(String),
 }
 
-fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+pub(crate) fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     conn.execute_batch(&format!(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -57,7 +57,7 @@ fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn checkpoint_truncate_conn(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
+pub(crate) fn checkpoint_truncate_conn(conn: &Connection) -> Result<(i64, i64, i64), StoreError> {
     let row = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
     })?;
@@ -445,6 +445,28 @@ impl EventStore {
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    /// Returns the newest stored body of `item`, across epochs.
+    pub fn latest_record_of_item(
+        &self,
+        thread_id: &str,
+        item: &str,
+    ) -> Result<Option<String>, StoreError> {
+        // `instr` skips parsing large bodies that cannot match.
+        Ok(self
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT payload_json FROM records
+                 WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0
+                   AND json_extract(payload_json, '$.item') = ?2
+                 ORDER BY epoch DESC, seq DESC LIMIT 1",
+                params![thread_id, item],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
 
     /// Returns the stored `record_hash` for a specific `(thread_id, epoch, seq)` row.
