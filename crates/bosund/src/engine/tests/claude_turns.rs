@@ -75,3 +75,57 @@ result u2 second "$(id "$steered")""#).await;
     assert_eq!(replies, ["partial", "second"]);
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_compaction_says_how_much_it_saved() {
+    let mut f = Fixture::claude("full_access", r#"begin
+say '{"type":"system","subtype":"compact_boundary","session_id":"s1","compact_metadata":{"trigger":"auto","pre_tokens":9000,"post_tokens":700}}'
+text done
+result u1 done "$(id "$prompt")""#).await;
+    f.send("go").await;
+    f.ended(1).await;
+    assert_eq!(f.of_kind("compaction")[0].data, json!({ "beforeTokens": 9000, "afterTokens": 700, "trigger": "auto" }));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_declined_plan_keeps_the_reason_in_the_thread() {
+    let mut f = Fixture::claude("approval_required", r##"begin
+say '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","tool_use_id":"tu_p","input":{"plan":"# Plan"}}}'
+IFS= read -r answer; say "$answer" > "$dir/answer"
+text done
+result u1 done "$(id "$prompt")""##).await;
+    f.send("go").await;
+    let card = f.wait(|f| f.of_kind("plan_review").pop()).await;
+    let thread = f.thread.clone();
+    let reply = f.command(json!({ "op": "approve", "thread": thread, "request": card.data["request"], "bind": card.data["bind"],
+        "planHash": card.data["planHash"], "decision": "decline", "scope": "once", "feedback": "Add tests" })).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(1).await;
+    let answer = std::fs::read_to_string(f.tmp.path().join("answer")).unwrap();
+    assert!(answer.contains("The user declined the plan and asked for changes: Add tests"), "{answer}");
+    let said = f.of_kind("user_message").pop().unwrap();
+    assert_eq!((&said.data["text"], &said.data["delivery"]), (&json!("Add tests"), &json!("steer")));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_subagent_is_declined_and_not_failed() {
+    let mut f = Fixture::claude("approval_required", r#"begin
+use null tu_a Agent '{"description":"look","prompt":"x"}'
+use '"tu_a"' tu_i WebFetch '{"url":"https://example.com"}'
+say '{"type":"control_request","request_id":"r1","request":{"subtype":"can_use_tool","tool_name":"WebFetch","tool_use_id":"tu_i","input":{"url":"https://example.com"}}}'
+IFS= read -r _answer
+image '"tu_a"' tu_i true
+text done
+result u1 done "$(id "$prompt")""#).await;
+    f.send("go").await;
+    let card = f.wait(|f| f.of_kind("approval_request").pop()).await;
+    let thread = f.thread.clone();
+    let reply = f.command(json!({ "op": "approve", "thread": thread, "request": card.data["request"], "bind": card.data["bind"],
+        "decision": "decline", "scope": "once" })).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(1).await;
+    assert_eq!(f.of_kind("tool_call").pop().unwrap().status, "declined");
+    f.daemon.shutdown().await;
+}

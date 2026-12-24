@@ -1368,7 +1368,9 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 (st.process.clone(), config)
             };
             // A process that left its approval mode may only come back with a new check.
-            if let Some(stopped) = proc.take_if(|p| p.link.halted().is_some_and(|h| h != Halt::Rules)) {
+            if let Some(stopped) = proc.take_if(|p| {
+                p.link.halted().or_else(|| p.link.fence()).is_some_and(|h| h != Halt::Rules)
+            }) {
                 stopped.shutdown().await;
             }
             let model = req.model.clone().or_else(|| config.model.clone());
@@ -1540,6 +1542,7 @@ impl RuntimeAdapter for AgyAcpAdapter {
             }
             match link.halted() {
                 Some(Halt::Drift) => return Err(outcome::permission(outcome::DRIFT)),
+                Some(Halt::Quarantine) => return Err(outcome::permission(outcome::QUARANTINED)),
                 Some(Halt::Breach) => return Err(outcome::permission(outcome::UNMEDIATED)),
                 Some(Halt::Rules) | None => {}
             }

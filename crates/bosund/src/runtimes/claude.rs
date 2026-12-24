@@ -1564,13 +1564,23 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                         decision: decision_str.to_owned(),
                     });
                 }
-                let msg = res
-                    .feedback
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("The user declined the plan and requested changes.");
-                build_claude_control_deny(&request_id, msg, cancelled, tool_use_id.as_deref())
+                let msg = match res.feedback.as_deref().filter(|s| !cancelled && !s.trim().is_empty()) {
+                    Some(feedback) => {
+                        if let Some(ref tx) = events_tx {
+                            let _ = tx.send(TurnEvent::Item {
+                                item: new_interaction_id("itm"),
+                                kind: "user_message".to_owned(),
+                                status: "completed".to_owned(),
+                                data: json!({ "text": feedback, "origin": "user", "from": res.by, "delivery": "steer" }),
+                                native: None,
+                                images: Vec::new(),
+                            });
+                        }
+                        format!("The user declined the plan and asked for changes: {feedback}")
+                    }
+                    None => "The user declined the plan. Keep planning.".to_owned(),
+                };
+                build_claude_control_deny(&request_id, &msg, cancelled, tool_use_id.as_deref())
             }
             Err(_) => {
                 if let Some(ref tx) = events_tx {

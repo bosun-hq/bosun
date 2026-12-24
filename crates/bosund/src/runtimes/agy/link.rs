@@ -63,6 +63,8 @@ pub(super) enum Halt {
     Rules,
     Drift,
     Breach,
+    /// Another thread found a breach of this version.
+    Quarantine,
 }
 
 impl Halt {
@@ -77,6 +79,11 @@ impl Halt {
                 "mode_changed",
                 "agy_mode_changed",
                 "Antigravity left its approval mode; Bosun stopped the turn and granted nothing further",
+            ),
+            Halt::Quarantine => (
+                "quarantined",
+                "agy_quarantined",
+                "This Antigravity version was stopped on this writer because it reported an action that did not match Bosun's answer to its request.",
             ),
             Halt::Breach => (
                 "quarantined",
@@ -265,6 +272,15 @@ impl Link {
     pub(super) fn rules_apply(&self) -> bool {
         let hooks = guard(&self.hooks);
         hooks.interaction_ctx.as_ref().is_some_and(|ctx| ctx.permissions.has_restrictive_rule(&self.policy_scope(ctx)))
+    }
+
+    /// Why the CLI may not go on, although it did nothing wrong here.
+    pub(super) fn fence(&self) -> Option<Halt> {
+        let version = guard(&self.version).clone();
+        if self.data_dir().zip(version).is_some_and(|(dir, version)| quarantine::stopped(&dir, &version)) {
+            return Some(Halt::Quarantine);
+        }
+        self.rules_apply().then_some(Halt::Rules)
     }
 
     fn policy_scope(&self, ctx: &RuntimeInteractionCtx) -> PolicyEvalContext {
@@ -489,8 +505,8 @@ impl Link {
         }
         if let Some(breach) = breach {
             self.breached(&breach).await;
-        } else if self.accepting.load(Ordering::SeqCst) && self.rules_apply() {
-            self.stop(Halt::Rules).await;
+        } else if let Some(halt) = self.fence().filter(|_| self.accepting.load(Ordering::SeqCst)) {
+            self.stop(halt).await;
         }
     }
 
@@ -644,8 +660,8 @@ impl Link {
             self.answer(&tool, &id, &merged, None).await;
             return;
         }
-        if self.rules_apply() {
-            self.stop(Halt::Rules).await;
+        if let Some(halt) = self.fence() {
+            self.stop(halt).await;
             self.answer(&tool, &id, &merged, None).await;
             return;
         }

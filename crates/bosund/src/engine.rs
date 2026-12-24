@@ -6162,7 +6162,16 @@ impl EngineTurnDispatcher {
                                 checklist = Some(plan);
                             }
                         }
-                        TurnEvent::Item { item, kind, status, mut data, native, images } => {
+                        TurnEvent::Item { item, kind, mut status, mut data, native, images } => {
+                            if kind == "compaction" {
+                                stream_compacted.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            if status == "failed" {
+                                let call = native.as_ref().and_then(|native| native["item"].as_str());
+                                if call.is_some_and(|call| declined_calls.remove(call)) {
+                                    status = "declined".to_owned();
+                                }
+                            }
                             if has_thread_key {
                                 attach_images(&stream_shared, &stream_tid, &images, &mut data).await;
                                 let _ = stream_shared.emit_thread_record(
@@ -22920,7 +22929,7 @@ done
         );
 
         // 2c. Decline with feedback (even if caller erroneously passes mode) -> accepted,
-        //     Claude stdin receives deny with exact feedback, and thread mode MUST NOT change!
+        //     Claude stdin receives deny with the feedback, and thread mode MUST NOT change!
         let decline_reply = call_client_cmd(
             &mut client,
             &bundle,
@@ -22951,7 +22960,7 @@ done
         assert_eq!(deny_json["response"]["response"]["behavior"], "deny");
         assert_eq!(
             deny_json["response"]["response"]["message"],
-            "Keep cache strictly in-memory first."
+            "The user declined the plan and asked for changes: Keep cache strictly in-memory first."
         );
         assert_eq!(
             daemon.shared.permissions.thread_mode(&plan_tid),

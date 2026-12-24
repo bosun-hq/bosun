@@ -399,3 +399,16 @@ reply '{"stopReason":"end_turn"}'"#).await;
     assert!(f.log().lines().nth(1).unwrap().contains("cancelled"));
     assert!(has_notice(&events, "agy_permission_unavailable"));
 }
+
+#[tokio::test]
+async fn a_version_another_thread_stopped_stops_here_too() {
+    let f = Fixture::open(r#"text begun; while [ ! -e "$(dirname "$0")/go" ]; do sleep 0.05; done
+run t1 in_progress ls; IFS= read -r a; reply '{"stopReason":"cancelled"}'"#).await;
+    let (turn, mut rx) = f.start();
+    while !matches!(rx.recv().await.unwrap(), TurnEvent::TextDelta { .. }) {}
+    quarantine::stop(f.dir.path(), "1.5.25", &integrity::Breach { name: "x".into(), kind: "execute".into() });
+    std::fs::write(f.dir.path().join("go"), "").unwrap();
+    let (result, events) = finish(turn, rx).await;
+    assert_eq!(failure(result).message, outcome::QUARANTINED);
+    assert!(has_notice(&events, "agy_quarantined"));
+}
