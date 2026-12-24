@@ -5031,8 +5031,8 @@ machine that continues it, and the old writer closes the old one. Only machines 
 
 #### 5.17.1 The three phases
 
-`{ op: "thread_move", thread, phase: "prepare", to, expiresAt }`, and without `expiresAt` for
-`phase: "commit"` and `phase: "cancel"`. The body is closed. `to` is the id of the new thread, which
+`{ op: "thread_move", thread, to, phase: "prepare", expiresAt }`,
+`{ …, phase: "commit", hlc: { wall, n, dev } }` or `{ …, phase: "cancel" }`. The bodies are closed. `to` is the id of the new thread, which
 the client derives before it exists. Every phase can be repeated with the same effect.
 
 1. `prepare` freezes the thread. The writer durably appends `itm_moved` with `moving`, then stops the
@@ -5044,6 +5044,11 @@ the client derives before it exists. Every phase can be repeated with the same e
    still wait, cancels its schedules and pauses its webhooks. It needs no `prepare` before it,
    because a machine that was offline only finds the `commit` in its mailbox. The first `commit`
    decides. A later one is accepted and returns the `to` of the first.
+
+Before the `commit`, the client writes the thread's metadata field `movedTo` (§6), unless another
+device already did. The `commit` carries the current value of `movedTo` as `to` and its clock as
+`hlc`, also when another device sends it again. So a machine that finds several in its mailbox
+chooses the same thread as every client.
 
 `cancel` takes a freeze back: the writer appends `cancelled` and the thread continues with its
 queue. A thread that isn't moving is left as it is. A client cancels only when the new thread

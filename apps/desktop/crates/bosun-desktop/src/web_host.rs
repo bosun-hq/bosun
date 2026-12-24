@@ -22,7 +22,7 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
-    ScheduleWakeInput, SecretDelivery, ThemeMode,
+    ScheduleWakeInput, SecretDelivery, SuccessorRequest, ThemeMode, ThreadMovePhase,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -837,6 +837,23 @@ enum DesktopBridgeAction {
         role: Option<String>,
         home: Option<String>,
         title: Option<String>,
+        successor: Option<SuccessorRequest>,
+    },
+    MoveThread {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        title: String,
+    },
+    SetThreadMovedTo {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        to: String,
     },
     SetProjectContext {
         #[serde(rename = "threadId")]
@@ -1383,6 +1400,7 @@ async fn handle_bridge_action(
             role,
             home,
             title,
+            successor,
         } => {
             let Some(rt) = try_parse_runtime_id(&runtime_id) else {
                 write_unsupported_runtime(stream, &runtime_id).await?;
@@ -1405,7 +1423,23 @@ async fn handle_bridge_action(
                 effort,
                 role,
                 home,
+                successor,
             })
+        }
+        DesktopBridgeAction::MoveThread {
+            thread_id,
+            to,
+            phase,
+        } => ClientAction::MoveThread {
+            thread_id,
+            to,
+            phase,
+        },
+        DesktopBridgeAction::SetThreadTitle { thread_id, title } => {
+            ClientAction::SetThreadTitle { thread_id, title }
+        }
+        DesktopBridgeAction::SetThreadMovedTo { thread_id, to } => {
+            ClientAction::SetThreadMovedTo { thread_id, to }
         }
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
@@ -1630,6 +1664,7 @@ async fn handle_bridge_action(
                 ActionOutcome::ThreadCreated { thread_id } => {
                     json!({ "kind": "threadCreated", "threadId": thread_id })
                 }
+                ActionOutcome::ThreadMove(result) => json!({ "kind": "threadMove", "move": result }),
                 ActionOutcome::Folders(page) => {
                     json!({ "kind": "folders", "projectFolders": page })
                 }
@@ -1751,6 +1786,10 @@ async fn handle_bridge_action(
             let mut body = json!({ "ok": false, "error": err.to_string() });
             match &err {
                 EngineError::CommandRejected(reason) => body["code"] = json!(reason),
+                EngineError::ThreadMoved { code, to } => {
+                    body["code"] = json!(code);
+                    body["to"] = json!(to);
+                }
                 EngineError::DeliveryUnknown => body["code"] = json!("delivery_unknown"),
                 EngineError::Relay(RelayError::Closed) => body["code"] = json!("offline"),
                 EngineError::DeviceRevoked(_) => body["code"] = json!("device_revoked"),

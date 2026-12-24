@@ -77,9 +77,9 @@ use crate::state::{
     PlanDecision, PlanDecisionForkView, PlanReviewStatus, ProjectView, QuestionOption,
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
-    ThreadBadge, ThreadDetailView, ThreadProjectView, ThreadResultView, ThreadSummaryView,
-    TimelineItemView, ToastMessage, UsageChartStyle, UsageSnapshotView, WakeJobView,
-    visible_runtimes,
+    ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
+    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 mod ended_threads;
@@ -102,6 +102,9 @@ pub enum EngineError {
     InvalidInput(String),
     #[error("Command rejected by daemon: {0}")]
     CommandRejected(String),
+    /// The thread is moving (`moving`) or was moved (`closed`), and `to` carries it on.
+    #[error("Command rejected by daemon: {code}")]
+    ThreadMoved { code: String, to: String },
     /// The command may have run, so callers must not present it as failed or send it again on their own.
     #[error("机器尚未确认，内容可能已经送达。请先查看会话，再决定是否重发。")]
     DeliveryUnknown,
@@ -159,6 +162,22 @@ pub struct CreateThreadRequest {
     /// The main chat of the project that the thread belongs to.
     #[serde(default)]
     pub home: Option<String>,
+    /// Set when the thread carries on one from another machine.
+    #[serde(default)]
+    pub successor: Option<SuccessorRequest>,
+}
+
+/// What a new thread needs to carry on one from another machine.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SuccessorRequest {
+    /// Chosen before the old machine was asked, because it has to name the new thread.
+    pub nonce: String,
+    /// `{thread, history, package?}`, sent as it is.
+    pub continues: Value,
+    /// The project context for a main chat.
+    #[serde(default)]
+    pub context: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,6 +268,21 @@ pub enum ClientAction {
     Directory {
         machine_id: String,
         action: DirectoryAction,
+    },
+    /// Asks a thread's machine to freeze, close or release it because it moves to another machine.
+    MoveThread {
+        thread_id: String,
+        to: String,
+        phase: ThreadMovePhase,
+    },
+    SetThreadTitle {
+        thread_id: String,
+        title: String,
+    },
+    /// Names the thread that carries this one on.
+    SetThreadMovedTo {
+        thread_id: String,
+        to: String,
     },
     DecideApproval {
         thread_id: String,
@@ -519,6 +553,25 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .finish(),
             Self::CreateThread(req) => f.debug_tuple("CreateThread").field(req).finish(),
+            Self::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => f
+                .debug_struct("MoveThread")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .field("phase", phase)
+                .finish(),
+            Self::SetThreadTitle { thread_id, .. } => f
+                .debug_struct("SetThreadTitle")
+                .field("thread_id", thread_id)
+                .finish(),
+            Self::SetThreadMovedTo { thread_id, to } => f
+                .debug_struct("SetThreadMovedTo")
+                .field("thread_id", thread_id)
+                .field("to", to)
+                .finish(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
@@ -820,6 +873,16 @@ pub enum DirectoryAction {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreadMovePhase {
+    Prepare,
+    Commit,
+    Cancel,
+}
+
+/// Packing and uploading a large workspace takes minutes.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(300);
 /// Folder commands must reach the machine within a minute. This leaves room for a clock that is off.
 const DIRECTORY_COMMAND_TTL_MS: i64 = 30_000;
 const COMMAND_ACK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -834,6 +897,8 @@ pub enum ActionOutcome {
     /// One page of folders, as the machine sent it.
     Folders(Value),
     ProjectRegistered { project_id: String },
+    /// What the old machine answered to a move, as it sent it. Null when it had nothing to add.
+    ThreadMove(Value),
     ApprovalSigned { request_id: String, decision_id: String },
     ApprovalBatchSigned { count: usize, decision_ids: Vec<String> },
     /// `remember_skipped`: the target's rules changed meanwhile, so the decision counts for this task only.
@@ -1398,6 +1463,7 @@ struct PendingCommand {
 
 enum CommandFailure {
     Rejected(String),
+    Moved { code: String, to: String },
     Unknown,
 }
 
@@ -3633,7 +3699,10 @@ impl ClientEngine {
                 };
 
                 let thread_id = if engine_mode == EngineMode::Live {
-                    let nonce = b64u(&bosun_crypto::random_bytes::<16>());
+                    let nonce = match &req.successor {
+                        Some(successor) => successor.nonce.clone(),
+                        None => b64u(&bosun_crypto::random_bytes::<16>()),
+                    };
                     let tid = bosun_crypto::thread_id_of(&account_id, &req.machine_id, &nonce)
                         .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
                     let mut body = Map::new();
@@ -3687,8 +3756,21 @@ impl ClientEngine {
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
                     }
-                    self.send_live_command_and_await_ack(&req.machine_id, &Value::Object(body))
-                        .await?;
+                    let mut timeout = COMMAND_ACK_TIMEOUT;
+                    if let Some(successor) = &req.successor {
+                        timeout = MOVE_TIMEOUT;
+                        body.insert("continues".into(), successor.continues.clone());
+                        if let Some(context) = &successor.context {
+                            body.insert("context".into(), context.clone());
+                        }
+                    }
+                    self.send_live_command_within(
+                        &req.machine_id,
+                        &Value::Object(body),
+                        true,
+                        timeout,
+                    )
+                    .await?;
                     if let Some(rh) = relay_handle_opt {
                         let meta_resume = {
                             let mut guard = self
@@ -3770,6 +3852,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            continues: req.successor.as_ref().and_then(|successor| {
+                                let old = successor.continues.get("thread")?;
+                                old.as_str().map(str::to_owned)
+                            }),
                             ..ThreadProjectView::default()
                         },
                     };
@@ -3868,6 +3954,59 @@ impl ClientEngine {
                     sync_selected_if_matches(d, &thread_id);
                     Ok(ActionOutcome::Ok)
                 })
+            }
+
+            ClientAction::MoveThread {
+                thread_id,
+                to,
+                phase,
+            } => {
+                let (machine_id, moved_to) = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    if d.mode != EngineMode::Live {
+                        return Err(EngineError::CommandRejected("unsupported".into()));
+                    }
+                    let detail = d
+                        .thread_details
+                        .get(&thread_id)
+                        .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
+                    let meta = d.thread_meta_states.get(&thread_id);
+                    (
+                        detail.summary.machine_id.clone(),
+                        meta.and_then(|ms| ms.fields.get("movedTo")).cloned(),
+                    )
+                };
+                let mut payload = json!({
+                    "op": "thread_move",
+                    "thread": thread_id,
+                    "phase": phase,
+                    "to": to,
+                });
+                if phase == ThreadMovePhase::Prepare {
+                    payload["expiresAt"] = json!(now_ms() + MOVE_TIMEOUT.as_millis() as i64);
+                }
+                if phase == ThreadMovePhase::Commit {
+                    // The newest choice with its clock, so that the old machine picks the same one
+                    // as every client.
+                    let (to, hlc) =
+                        moved_to.ok_or_else(|| EngineError::CommandRejected("invalid".into()))?;
+                    payload["to"] = to;
+                    payload["hlc"] = json!(hlc);
+                }
+                let (_, body) = self
+                    .send_live_command_within(&machine_id, &payload, true, MOVE_TIMEOUT)
+                    .await?;
+                Ok(ActionOutcome::ThreadMove(
+                    body.get("move").cloned().unwrap_or(Value::Null),
+                ))
+            }
+
+            ClientAction::SetThreadTitle { thread_id, title } => {
+                self.set_thread_meta(&thread_id, "title", json!(title)).await
+            }
+
+            ClientAction::SetThreadMovedTo { thread_id, to } => {
+                self.set_thread_meta(&thread_id, "movedTo", json!(to)).await
             }
 
             ClientAction::Directory { machine_id, action } => {
@@ -7930,6 +8069,43 @@ impl ClientEngine {
             .await
     }
 
+    async fn set_thread_meta(
+        &self,
+        thread_id: &str,
+        field: &str,
+        value: Value,
+    ) -> Result<ActionOutcome, EngineError> {
+        let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
+        self.mutate(|d| {
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            if d.local_device_revoked {
+                return Err(EngineError::DeviceRevoked(d.identity.device.clone()));
+            }
+            if !d.thread_details.contains_key(thread_id) {
+                return Err(EngineError::ThreadNotFound(thread_id.to_owned()));
+            }
+            apply_and_queue_local_meta_update(
+                d,
+                &self.inner.store,
+                thread_id,
+                field,
+                value,
+                &mut outbound,
+            );
+            recompute_attention(&mut d.state, &d.thread_details);
+            sync_selected_if_matches(d, thread_id);
+            Ok(())
+        })?;
+        for (relay, action) in outbound {
+            if let OutboundSyncAction::PublishMetaRaw { raw_json } = action {
+                let _ = relay.submit_meta_raw(raw_json).await;
+            }
+        }
+        Ok(ActionOutcome::Ok)
+    }
+
     /// Never kept for a later retry: it acts on what the user sees right now.
     async fn directory_command(
         &self,
@@ -8095,6 +8271,7 @@ impl ClientEngine {
                 cleanup_failed(&cmd_id);
                 Err(match failure {
                     CommandFailure::Rejected(reason) => EngineError::CommandRejected(reason),
+                    CommandFailure::Moved { code, to } => EngineError::ThreadMoved { code, to },
                     CommandFailure::Unknown => EngineError::DeliveryUnknown,
                 })
             }
@@ -8616,12 +8793,7 @@ impl ClientEngine {
                                         _ if registered => Ok(body),
                                         Some("accepted") => Ok(body),
                                         Some("indeterminate") => Err(CommandFailure::Unknown),
-                                        _ => Err(CommandFailure::Rejected(
-                                            body.get("reason")
-                                                .and_then(Value::as_str)
-                                                .unwrap_or("rejected")
-                                                .to_owned(),
-                                        )),
+                                        _ => Err(rejection(&body)),
                                     };
                                     let _ = pending.waiter.send(result);
                                 }
@@ -9495,6 +9667,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
+        supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
         discovered: inventory.get("discovered").cloned(),
         permission_cap: machine_cap,
         usage: machine_usage,
@@ -9833,6 +10006,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
             "createdAt": summary.project.created_at_ms,
+            "continues": summary.project.continues,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -10229,6 +10403,11 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+fn moved_to_of(ms: &MetaState) -> Option<String> {
+    let (value, _) = ms.fields.get("movedTo")?;
+    value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
+}
+
 fn apply_verified_meta_update(
     d: &mut EngineData,
     store_mutex: &Mutex<Option<LocalStore>>,
@@ -10269,6 +10448,11 @@ fn apply_verified_meta_update(
             if let Some(ws) = work_status_opt {
                 detail.summary.work_status = ws;
             }
+        }
+        if let Some(to) = moved_to_of(&ms) {
+            update_thread_summary(d, thread_id, |summary| {
+                summary.project.moved_to = Some(to.clone());
+            });
         }
         if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id) {
             if let Some(p) = pinned_opt {
@@ -10982,6 +11166,11 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            if let Some(to) = moved_to_of(&ms) {
+                update_thread_summary(d, &tid, |summary| {
+                    summary.project.moved_to = Some(to.clone());
+                });
+            }
             if let Some(detail) = d.thread_details.get_mut(&tid) {
                 detail.summary.pinned = pinned;
                 detail.summary.archived = archived;
@@ -11025,6 +11214,21 @@ fn restore_verified_state_from_store(
     Ok(())
 }
 
+fn rejection(result: &Value) -> CommandFailure {
+    let code = result
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("rejected")
+        .to_owned();
+    match result.get("to").and_then(Value::as_str) {
+        Some(to) if matches!(code.as_str(), "moving" | "closed") => CommandFailure::Moved {
+            code,
+            to: to.to_owned(),
+        },
+        _ => CommandFailure::Rejected(code),
+    }
+}
+
 fn update_thread_summary(
     d: &mut EngineData,
     thread_id: &str,
@@ -11050,9 +11254,11 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     };
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
+    let continues = other_thread("/continues");
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
+    project.continues = continues.or(project.continues.take());
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -11249,6 +11455,20 @@ fn apply_verified_record_body(
             if data.get("rev").and_then(Value::as_u64).is_some() {
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
+                });
+            }
+        }
+        "thread_moved" => {
+            let state = data
+                .get("state")
+                .and_then(|state| serde_json::from_value::<ThreadMoveState>(state.clone()).ok());
+            if let (Some(state), Some(to)) = (state, data.get("to").and_then(Value::as_str)) {
+                update_thread_summary(d, thread_id, |summary| {
+                    summary.project.move_record = Some(ThreadMoveView {
+                        state,
+                        to: to.to_owned(),
+                        at: ts,
+                    });
                 });
             }
         }

@@ -36,6 +36,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             supports_project_folders: false,
             supports_project_clone: false,
+            supports_thread_move: false,
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
@@ -176,6 +177,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             supports_project_folders: false,
             supports_project_clone: false,
+            supports_thread_move: false,
             discovered: None,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
@@ -916,7 +918,10 @@ pub(crate) fn recompute_attention(
 ) {
     let mut attention = Vec::new();
     for summary in &mut state.threads {
-        if state.removed_machine_ids.contains(&summary.machine_id) {
+        // Nobody waits for an answer in a thread whose machine is gone, or that moved to another one.
+        if state.removed_machine_ids.contains(&summary.machine_id)
+            || summary.project.is_handed_over()
+        {
             summary.pending_attention_count = 0;
             summary.work_status = WorkStatus::Done;
             summary.badge = if summary.unread_count > 0 {

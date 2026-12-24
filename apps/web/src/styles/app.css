@@ -11592,3 +11592,235 @@ button.settings-row:hover {
   flex: 1;
   min-height: 44px;
 }
+
+/* Moving a thread to another machine */
+.bosun-move__targets {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.bosun-move__targets legend {
+  padding: 0 0 4px;
+}
+
+.bosun-move__targets ul {
+  margin: 0;
+  padding: 0;
+  max-height: 200px;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.bosun-move__targets li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.bosun-move__targets li + li {
+  border-top: 1px solid var(--hairline);
+}
+
+.bosun-move__targets li > .btn {
+  flex: none;
+  margin-right: 8px;
+}
+
+.bosun-move__targets label {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 56px;
+  cursor: pointer;
+}
+
+.bosun-move__targets label:has(input:disabled) {
+  cursor: default;
+}
+
+.bosun-move__targets label:has(input:disabled) .truncate:first-child {
+  color: var(--description);
+}
+
+.bosun-move__targets input {
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.bosun-move__targets label:has(input:focus-visible) {
+  border-radius: 8px;
+  box-shadow: inset 0 0 0 2px var(--focus);
+}
+
+.bosun-move__warning {
+  padding: 12px;
+  border: 1px solid var(--warning-border);
+  border-radius: 8px;
+  background: var(--warning-bg);
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--title);
+}
+
+.bosun-move__warning strong {
+  font-weight: 500;
+}
+
+.bosun-move__warning p {
+  margin: 4px 0 0;
+  color: var(--body);
+}
+
+.bosun-move__what {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.bosun-move__what h3 {
+  margin: 0;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-move__what p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-move__what ul {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  font-size: 14px;
+  line-height: 20px;
+  color: var(--subtitle);
+}
+
+.bosun-move__what ul.mono {
+  max-height: 160px;
+  overflow-y: auto;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.bosun-move__running {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+}
+
+.bosun-move__running strong {
+  display: block;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-move__running small {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-move-bar {
+  flex: none;
+  width: calc(100% - 32px);
+  max-width: 760px;
+  margin: 8px auto calc(16px + var(--safe-bottom));
+  padding: 12px 16px;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: var(--surface);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.bosun-move-bar p {
+  flex: 1 1 200px;
+  min-width: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.bosun-move-bar strong {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 20px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-move-bar p > span {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--description);
+}
+
+.bosun-move-bar p > span[role="alert"] {
+  color: var(--danger);
+}
+
+.bosun-move-bar > div {
+  display: flex;
+  gap: 8px;
+}
+
+.bosun-earlier {
+  font-size: 12px;
+  line-height: 20px;
+  text-align: center;
+  color: var(--description);
+}
+
+.bosun-earlier p {
+  margin: 4px 0 0;
+}
+
+.bosun-offline__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bosun-offline__row p {
+  flex: 1 1 200px;
+}
+
+@media (max-width: 767px) {
+  .bosun-move__targets li > .btn,
+  .bosun-move-bar .btn,
+  .bosun-offline__row .btn {
+    min-height: 44px;
+    padding-inline: 16px;
+  }
+
+  .bosun-earlier .bosun-inline-action {
+    min-height: 44px;
+  }
+}
+
+.bosun-earlier .bosun-inline-action {
+  padding: 0 4px;
+  border: 0;
+  background: none;
+}
+
+.bosun-earlier .bosun-inline-action:hover {
+  background: none;
+  color: var(--subtitle);
+}

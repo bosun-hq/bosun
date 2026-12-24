@@ -68,6 +68,7 @@ import {
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
+import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { ThreadsTab } from "./screens/ThreadsTab.tsx";
@@ -278,6 +279,7 @@ function BosunShell({
   const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
+  const [moving, setMoving] = useState<{ threadId: ThreadId; resume: boolean } | null>(null);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
@@ -1093,6 +1095,32 @@ function BosunShell({
   const incomingTaskDialog = incomingTaskId && (
     <IncomingTaskDialog key={incomingTaskId} taskId={incomingTaskId} source={source} onClose={closeIncomingTask} />
   );
+  const openMove = (threadId: ThreadId, resume = false) => setMoving({ threadId, resume });
+  const moveDialog = moving && (
+    <MoveThreadDialog
+      key={`${moving.threadId}:${moving.resume}`}
+      source={source}
+      homes={homes}
+      threadId={moving.threadId}
+      resume={moving.resume}
+      onClose={() => setMoving(null)}
+      onMoved={(to, follow) => {
+        const from = moving.threadId;
+        setMoving(null);
+        const paneId = workspace.focusedPane.id;
+        const { text, attachments } = workspace.getPaneDraft(paneId, from);
+        if (text || attachments.length > 0) {
+          workspace.setPaneDraftText(paneId, to, text);
+          workspace.setPaneDraftAttachments(paneId, to, attachments);
+          workspace.setPaneDraftText(paneId, from, "");
+          workspace.setPaneDraftAttachments(paneId, from, []);
+        }
+        const shown = tab === "threads" && !creatingThread && (workspace.focusedPane.threadId ?? activeThreadId) === from;
+        if (follow || shown) openThread(to);
+      }}
+    />
+  );
+
   const newProjectDialog = newProjectOpen && (
     <NewProjectDialog
       source={source}
@@ -1532,6 +1560,9 @@ function BosunShell({
         : null;
     const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
     const activeThreadSummary = activeSnapshot?.summary ?? null;
+    const activeMovedAway = activeThreadSummary !== null && isThreadMovedOrMoving(source, activeThreadSummary);
+    // The earlier part of a thread that moved belongs to the row of the thread that carries on.
+    const listedThreadId = threads.find(t => t.earlier?.some(e => e.id === effectiveThreadId))?.id ?? effectiveThreadId;
     const activeMachine = activeThreadSummary
       ? source.machines().find(m => m.id === activeThreadSummary.location.machineId) ?? null
       : null;
@@ -1587,7 +1618,7 @@ function BosunShell({
             source={source}
             waitingTasksCount={waitingTasksCount}
             activeRoute={desktopRoute}
-            activeThreadId={effectiveThreadId}
+            activeThreadId={listedThreadId}
             activeRightChildId={activeRightChildId}
             canGoBack={historyIdx > 0}
             canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
@@ -1640,13 +1671,14 @@ function BosunShell({
             onGoForward={goForward}
             onOpenSearch={() => setPaletteOpen(true)}
             onFindInThread={() => setFindOpen(true)}
-            {...(activeThreadSummary && source.setThreadPinned
+            {...(canMoveThread(source, activeThreadSummary) ? { onMove: () => openMove(activeThreadSummary!.id) } : {})}
+            {...(activeThreadSummary && source.setThreadPinned && !activeMovedAway
               ? { onTogglePin: () => void source.setThreadPinned!(activeThreadSummary.id, !activeThreadSummary.pinned) }
               : {})}
             {...(activeThreadSummary && source.markThreadRead
               ? { onMarkRead: () => void source.markThreadRead!(activeThreadSummary.id) }
               : {})}
-            {...(activeThreadSummary && source.setThreadArchived
+            {...(activeThreadSummary && source.setThreadArchived && !activeMovedAway
               ? { onToggleArchive: () => void source.setThreadArchived!(activeThreadSummary.id, !activeThreadSummary.archived) }
               : {})}
             onToggleDetails={() => setDetailsOpen(v => !v)}
@@ -1822,6 +1854,7 @@ function BosunShell({
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenProjectTool={openProjectTool}
+                  onMoveThread={openMove}
                 />
                 );
                 return openHome ? renderProject(openHome, chat) : chat();
@@ -1877,6 +1910,7 @@ function BosunShell({
                             onToggleTerminal={() => setTerminalOpen(v => !v)}
                             onOpenMachineSettings={openMachineSettings}
                             onOpenProjectTool={openProjectTool}
+                            onMoveThread={openMove}
                           />
                           ))
                         ) : (
@@ -2072,6 +2106,7 @@ function BosunShell({
         />
         {newProjectDialog}
         {incomingTaskDialog}
+        {moveDialog}
         {connectMachineDialog}
         {notificationBannersOverlay}
         {deviceApprovalDialog}
@@ -2261,6 +2296,7 @@ function BosunShell({
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenProjectTool={openProjectTool}
+                  onMoveThread={openMove}
                 />
                 );
                 return mobileHome ? renderProject(mobileHome, chat) : chat();
@@ -2390,6 +2426,7 @@ function BosunShell({
       />
       {newProjectDialog}
       {incomingTaskDialog}
+      {moveDialog}
       {connectMachineDialog}
       {notificationBannersOverlay}
       {deviceApprovalDialog}

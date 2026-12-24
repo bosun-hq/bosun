@@ -8,14 +8,16 @@ const to = "thr_new";
 const bundle = { blob: "A".repeat(43), fileKey: "A".repeat(43), size: 12 };
 const invalid = expect.objectContaining({ code: "invalid" });
 
-test("a thread move has three phases, and only preparing has a deadline", () => {
+test("a thread move has three phases: only preparing has a deadline, and only the end has a clock", () => {
   const move = { op: "thread_move", thread, to } as const;
   expect(parseThreadMove({ ...move, phase: "prepare", expiresAt: 10, ckpt: {} })).toEqual({ ...move, phase: "prepare", expiresAt: 10 });
-  for (const phase of ["commit", "cancel"] as const) {
-    expect(parseThreadMove({ ...move, phase, ckpt: {} })).toEqual({ ...move, phase });
-    expect(() => parseThreadMove({ ...move, phase, expiresAt: 10 })).toThrow(invalid);
+  const hlc = { wall: 5, n: 0, dev: "dev_1" };
+  expect(parseThreadMove({ ...move, phase: "commit", hlc, ckpt: {} })).toEqual({ ...move, phase: "commit", hlc });
+  expect(parseThreadMove({ ...move, phase: "cancel", ckpt: {} })).toEqual({ ...move, phase: "cancel" });
+  for (const change of [{ phase: "commit", hlc, expiresAt: 10 }, { phase: "commit" }, { phase: "commit", hlc: { ...hlc, wall: -1 } }, { phase: "cancel", hlc }, { phase: "prepare", expiresAt: 10, hlc }]) {
+    expect(() => parseThreadMove({ ...move, ...change })).toThrow(invalid);
   }
-  for (const change of [{ phase: "prepare" }, { phase: "undo" }, { phase: "commit", to: thread }, { phase: "commit", to: "new" }, { phase: "commit", force: true }]) {
+  for (const change of [{ phase: "prepare" }, { phase: "undo" }, { phase: "cancel", to: thread }, { phase: "cancel", to: "new" }, { phase: "cancel", force: true }]) {
     expect(() => parseThreadMove({ ...move, ...change })).toThrow(invalid);
   }
 });

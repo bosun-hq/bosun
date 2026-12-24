@@ -254,6 +254,9 @@ fn step(thread: &str, phase: &str, to: &str) -> Value {
     if phase == "prepare" {
         body["expiresAt"] = json!(now() + 30_000);
     }
+    if phase == "commit" {
+        body["hlc"] = json!({ "wall": now(), "n": 0, "dev": "dev_client" });
+    }
     body
 }
 
@@ -651,8 +654,17 @@ fn reads_the_three_phases() {
         panic!("the ids of this test are out of date");
     }
     assert!(matches!(parse_move(&step(thread, "prepare", to)), Ok((_, _, MovePhase::Prepare { .. }))));
-    assert!(is_commit(&step(thread, "commit", to)));
-    assert!(!is_commit(&step(thread, "cancel", to)));
+    let commit = |wall: u64, n: u64, dev: &str| {
+        let mut body = step(thread, "commit", to);
+        body["hlc"] = json!({ "wall": wall, "n": n, "dev": dev });
+        commit_order(&body).unwrap()
+    };
+    assert!(commit(10, 0, "a") > commit(9, 5, "b") && commit(9, 5, "a") > commit(9, 4, "b"));
+    assert!(commit(9, 5, "b") > commit(9, 5, "a"));
+    assert!(commit_order(&step(thread, "cancel", to)).is_none());
+    let mut body = step(thread, "commit", to);
+    body.as_object_mut().unwrap().remove("hlc");
+    assert_eq!(parse_move(&body), Err("invalid"));
     let mut body = step(thread, "commit", to);
     body["expiresAt"] = json!(1);
     assert_eq!(parse_move(&body), Err("invalid"));
@@ -830,6 +842,11 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     }
     daemon.shutdown().await;
 
+    let choice = |to: &str, wall: u64| {
+        let mut body = step(&moved.thread, "commit", to);
+        body["hlc"]["wall"] = json!(wall);
+        body
+    };
     // The machine is off. One message waits in each thread, and a phone sends one more before the
     // move is finished without this machine.
     let store = crate::store::QueueStore::open(&paths.queue_db).unwrap();
@@ -844,7 +861,10 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
         relay.finish = false;
         relay.mailbox = vec![
             command("cmd_early", send(&moved.thread, "too late")),
-            command("cmd_commit", step(&moved.thread, "commit", &target)),
+            // Two more devices moved the thread. Neither the first nor the last to arrive counts.
+            command("cmd_first", choice(&new().thread, 7)),
+            command("cmd_commit", choice(&target, 9)),
+            command("cmd_last", choice(&new().thread, 8)),
         ];
     }
     let daemon = Machine::start(&root, &turns).await;
@@ -857,7 +877,10 @@ async fn a_machine_that_comes_back_applies_a_commit_before_anything_else() {
     until("the answers", || reply("cmd_early").is_some() && reply("cmd_commit").is_some()).await;
     let early = reply("cmd_early").unwrap();
     assert_eq!((early["reason"].as_str(), early["to"].as_str()), (Some("closed"), Some(target.as_str())));
-    assert_eq!(reply("cmd_commit").unwrap()["outcome"], "accepted");
+    for id in ["cmd_first", "cmd_commit", "cmd_last"] {
+        until("each commit's answer", || reply(id).is_some()).await;
+        assert_eq!(reply(id).unwrap()["move"]["to"], json!(target));
+    }
     let prompts = || -> Vec<(String, String)> {
         let turns = turns.lock().unwrap();
         turns.iter().map(|t: &RecordedWakeTurn| (t.thread_id.clone(), t.prompt.clone())).collect()

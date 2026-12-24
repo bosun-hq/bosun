@@ -1,5 +1,7 @@
 // §5.17: a thread moves to another machine. A new thread there continues it, and the old one is closed.
 import type { BlobReference } from "@bosun/crypto";
+import type { Hlc } from "./hlc.ts";
+import { parseHlc, THREAD_ID } from "./meta.ts";
 import { parseBlobReference } from "./storage-s3.ts";
 import type { RecordBody } from "./types.ts";
 import { ProtocolError } from "./validate.ts";
@@ -13,7 +15,9 @@ const MAX_LISTED_PATHS = 200;
 
 export type ThreadMoveCommand = { op: typeof THREAD_MOVE; thread: string; to: string } & (
   | { phase: "prepare"; expiresAt: number }
-  | { phase: "commit" | "cancel" }
+  /** `hlc` is the clock of the `movedTo` update that names `to`, so that the newest of several choices counts. */
+  | { phase: "commit"; hlc: Hlc }
+  | { phase: "cancel" }
 );
 
 export type ThreadMoveState = "moving" | "moved" | "cancelled";
@@ -36,17 +40,20 @@ export type ThreadMoveResult = {
 export type ThreadContinues = { thread: string; history: string; package?: BlobReference };
 
 const invalid = (what: string) => new ProtocolError("invalid", `Invalid ${what}`);
-const isThreadId = (value: unknown): value is string => typeof value === "string" && /^thr_[A-Za-z0-9_-]{1,100}$/.test(value);
+const isThreadId = (value: unknown): value is string => typeof value === "string" && THREAD_ID.test(value);
 const isCount = (value: unknown): value is number => typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 const isObject = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
 const hasOnly = (value: Record<string, unknown>, keys: readonly string[]) => Object.keys(value).every(key => keys.includes(key));
 
 export function parseThreadMove(body: Record<string, unknown>): ThreadMoveCommand {
-  const { op, thread, to, phase, expiresAt } = body;
+  const { op, thread, to, phase, expiresAt, hlc } = body;
   if (op !== THREAD_MOVE || !isThreadId(thread) || !isThreadId(to) || thread === to ||
-      !hasOnly(body, ["op", "thread", "to", "phase", "expiresAt", "ckpt"])) throw invalid("thread move");
-  if (phase === "prepare" && isCount(expiresAt)) return { op, thread, to, phase, expiresAt };
-  if ((phase === "commit" || phase === "cancel") && !Object.hasOwn(body, "expiresAt")) return { op, thread, to, phase };
+      !hasOnly(body, ["op", "thread", "to", "phase", "expiresAt", "hlc", "ckpt"])) throw invalid("thread move");
+  const dated = Object.hasOwn(body, "expiresAt");
+  const clocked = Object.hasOwn(body, "hlc");
+  if (phase === "prepare" && isCount(expiresAt) && !clocked) return { op, thread, to, phase, expiresAt };
+  if (phase === "commit" && !dated) return { op, thread, to, phase, hlc: parseHlc(hlc) };
+  if (phase === "cancel" && !dated && !clocked) return { op, thread, to, phase };
   throw invalid("thread move");
 }
 

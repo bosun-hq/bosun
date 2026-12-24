@@ -420,25 +420,36 @@ fn resume_all(shared: &Arc<EngineShared>) {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MovePhase {
     Prepare { expires_at: i64 },
-    Commit,
+    Commit(MoveClock),
     Cancel,
+}
+
+/// The clock of the `movedTo` update that a `commit` carries out. It sorts like metadata does.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MoveClock {
+    wall: u64,
+    n: u64,
+    dev: String,
 }
 
 pub(crate) fn parse_move(body: &Value) -> Result<(String, String, MovePhase), Reason> {
     let map = body.as_object().ok_or("invalid")?;
     if map.keys().any(|key| {
-        !matches!(key.as_str(), "op" | "thread" | "phase" | "to" | "expiresAt" | "ckpt")
+        !matches!(key.as_str(), "op" | "thread" | "phase" | "to" | "expiresAt" | "hlc" | "ckpt")
     }) {
         return Err("invalid");
     }
     let id = |field: &str| body[field].as_str().filter(|s| is_thread_id(s)).ok_or("invalid");
     let (thread, to) = (id("thread")?, id("to")?);
-    let phase = match (body["phase"].as_str(), map.get("expiresAt")) {
-        (Some("prepare"), Some(at)) => MovePhase::Prepare {
+    let phase = match (body["phase"].as_str(), map.get("expiresAt"), map.get("hlc")) {
+        (Some("prepare"), Some(at), None) => MovePhase::Prepare {
             expires_at: at.as_i64().filter(|at| *at >= 0).ok_or("invalid")?,
         },
-        (Some("commit"), None) => MovePhase::Commit,
-        (Some("cancel"), None) => MovePhase::Cancel,
+        (Some("commit"), None, Some(clock)) => {
+            MovePhase::Commit(serde_json::from_value(clock.clone()).map_err(|_| "invalid")?)
+        }
+        (Some("cancel"), None, None) => MovePhase::Cancel,
         _ => return Err("invalid"),
     };
     if thread == to {
@@ -447,9 +458,16 @@ pub(crate) fn parse_move(body: &Value) -> Result<(String, String, MovePhase), Re
     Ok((thread.to_owned(), to.to_owned(), phase))
 }
 
-/// Whether an opened command is a `commit`. The mailbox applies those first.
-pub(crate) fn is_commit(body: &Value) -> bool {
-    matches!(parse_move(body), Ok((_, _, MovePhase::Commit))) && body["op"] == "thread_move"
+/// The clock and new thread of an opened `commit`, or nothing for another command. The mailbox
+/// applies the highest first, because the first one decides.
+pub(crate) fn commit_order(body: &Value) -> Option<(MoveClock, String)> {
+    if body["op"] != "thread_move" {
+        return None;
+    }
+    match parse_move(body) {
+        Ok((_, to, MovePhase::Commit(clock))) => Some((clock, to)),
+        _ => None,
+    }
 }
 
 struct Refusal {
@@ -564,7 +582,7 @@ pub(crate) async fn handle_thread_move(
             wake_pending_queue(shared, &thread);
             answer(Ok(summary(&to, 0, 0)));
         }
-        MovePhase::Commit => {
+        MovePhase::Commit(_) => {
             // The first commit decides. Later ones learn who it chose.
             let to = {
                 let _guard = queue.lock_mutation(&thread).await;

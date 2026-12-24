@@ -7368,14 +7368,16 @@ async fn apply_mailbox(
     cmds: Vec<Value>,
     source: DirectRouteTarget,
 ) {
-    let is_commit = |raw: &Value| {
-        let Ok(cmd) = parse_command_envelope(raw) else { return false };
-        let Ok(sender) = session.list.require_active(&cmd.from, None) else { return false };
-        open_command::<Value>(&cmd, &sender.sign, &shared.identity)
-            .is_ok_and(|body| crate::thread_move::is_commit(&body))
+    let commit_order = |raw: &Value| {
+        let cmd = parse_command_envelope(raw).ok()?;
+        let sender = session.list.require_active(&cmd.from, None).ok()?;
+        let body = open_command::<Value>(&cmd, &sender.sign, &shared.identity).ok()?;
+        crate::thread_move::commit_order(&body)
     };
-    let (commits, rest): (Vec<_>, Vec<_>) = cmds.into_iter().partition(is_commit);
-    for cmd in commits.iter().chain(&rest) {
+    let mut cmds: Vec<_> = cmds.into_iter().map(|cmd| (commit_order(&cmd), cmd)).collect();
+    // `None` sorts last. Two offline moves of one thread are settled as their metadata is.
+    cmds.sort_by(|(a, _), (b, _)| b.cmp(a));
+    for (_, cmd) in &cmds {
         handle_inbound_message(session, shared, queue_engine, cmd, source).await;
     }
 }
@@ -9795,7 +9797,7 @@ async fn handle_inbound_command(
         "id": cmd.id,
         "from": cmd.from,
     });
-    let commit = crate::thread_move::is_commit(&body);
+    let commit = crate::thread_move::commit_order(&body).is_some();
     if !commit {
         session.send_json(&ack);
     }

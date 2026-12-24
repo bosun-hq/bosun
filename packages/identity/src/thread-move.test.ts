@@ -11,7 +11,7 @@ const create = { op: "thread_create", thread, nonce: "bm9uY2U", project: "prj_re
 
 test("only a client may move a thread or carry one on, and only with an agreed device list", () => {
   for (const [body, guarded] of [
-    [{ op: "thread_move", thread: "thr_old", to: thread, phase: "commit" }, true],
+    [{ op: "thread_move", thread: "thr_old", to: thread, phase: "commit", hlc: { wall: 1, n: 0, dev: mac.device } }, true],
     [{ ...create, continues: { thread: "thr_old", history: "" } }, true],
     [create, false],
   ] as const) {
