@@ -39,10 +39,12 @@ use crate::config::{
     default_ssh_host, load_or_create_config, load_or_create_identity, save_config, user_home,
     BosunConfig, BosunPaths,
 };
+use crate::command_ledger::CommandLedger;
+use crate::commands::{self, Commands};
 use crate::crypto::{
     b64u, base32_encode, build_command, build_discovery, build_frame, build_record,
     canonical_bytes, from_b64u, from_b64u_fixed, genesis_hash, hkdf_sha256, hmac_sha256,
-    open_command, open_discovery, random_bytes, relay_auth_response, result_command_id,
+    open_discovery, random_bytes, relay_auth_response, result_command_id,
     sha256_parts, thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole,
     RelayAuthChallenge,
 };
@@ -52,7 +54,7 @@ use crate::files::{
 };
 use crate::identity_ext::{
     build_thread_grant, commit_thread_key, is_thread_id, key_number, open_grant,
-    parse_command_envelope, verify_account_setting_envelope, DeviceInfo, DeviceList,
+    verify_account_setting_envelope, DeviceInfo, DeviceList,
 };
 use crate::local_pairing::{ensure_local_identity, LocalPairing};
 use crate::local_relay::{
@@ -130,6 +132,7 @@ const IDLE_REAPER_SECS: u64 = 30;
 const AUTOMATION_TICK_SECS: u64 = 2;
 const MAX_WAKE_JOBS_PER_TICK: usize = 8;
 const SHUTDOWN_DRAIN_SECS: u64 = 5;
+const COMMAND_STOP_LIMIT: Duration = Duration::from_secs(5);
 
 /// Result summary of one bounded daemon automation scheduler tick.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -296,6 +299,7 @@ impl RunningDaemon {
         let _ = self.automation_store.checkpoint_truncate();
         let _ = self.browser_shares.checkpoint_truncate();
         let _ = self.shared.task_store.checkpoint_truncate();
+        self.shared.commands.maintain();
         drop(self._daemon_lock.take());
         info!("bosund shutdown complete");
     }
@@ -556,6 +560,7 @@ pub async fn start_daemon(
         automation_store: Arc::clone(&automation_store),
         browser_shares: Arc::clone(&browser_shares),
         task_store: Arc::clone(&task_store),
+        commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
         uplink: Default::default(),
         secrets: crate::secrets::Secrets::open(&paths.home)?,
         projects: Arc::clone(&projects),
@@ -1317,6 +1322,7 @@ pub(crate) struct EngineShared {
     pub(crate) projects: Arc<ProjectRegistry>,
     pub(crate) supervisor: Arc<IdleSupervisor>,
     pub(crate) task_store: Arc<TaskStore>,
+    pub(crate) commands: Arc<Commands>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
     pub(crate) orchestrator: Mutex<Option<Arc<Orchestrator>>>,
@@ -2162,16 +2168,21 @@ impl EngineShared {
         body: &Value,
         ckpt: Option<crate::protocol::Checkpoint>,
     ) -> Result<(), &'static str> {
-        let peer_dev = {
+        let (peer_dev, list_ckpt) = {
             let list = self.terminal_device_list.lock().unwrap();
-            list.require_active(target_machine, Some(DeviceRole::Machine))
+            let peer = list
+                .require_active(target_machine, Some(DeviceRole::Machine))
                 .cloned()
-                .map_err(|_| "unknown_target")?
+                .map_err(|_| "unknown_target")?;
+            (peer, list.checkpoint().ok())
         };
         let mut wire_body = body.clone();
-        if let (Some(c), Some(obj)) = (ckpt, wire_body.as_object_mut()) {
-            if let Ok(val) = serde_json::to_value(c) {
-                obj.insert("ckpt".into(), val);
+        if let Some(obj) = wire_body.as_object_mut() {
+            // A receiver checks all three fields: account, position and hash (§11.2).
+            if let Some(full) = list_ckpt {
+                obj.insert("ckpt".into(), json!(full));
+            } else if let Some(c) = ckpt {
+                obj.insert("ckpt".into(), json!(c));
             }
         }
         let env = build_command(
@@ -6540,6 +6551,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
 // Live In-Process Engine Task
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(crate) struct EngineSession {
     pub(crate) account: String,
     pub(crate) route: DirectRouteTarget,
@@ -6550,6 +6562,8 @@ pub(crate) struct EngineSession {
     pub(crate) disable_background_probes: bool,
     pub(crate) runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     pub(crate) cached_runtimes: Option<Vec<DiscoveredRuntime>>,
+    /// Commands whose sender has seen a newer device list.
+    pub(crate) behind: Vec<Value>,
 }
 
 impl EngineSession {
@@ -6848,16 +6862,21 @@ impl EngineSession {
         else {
             return;
         };
+        let mut body = body.clone();
+        if let Ok(ckpt) = self.list.checkpoint() {
+            body["ckpt"] = json!(ckpt);
+        }
         if let Ok(env) = build_command(
             &shared.identity,
             &sender.device,
             &sender.box_pub,
             &res_id,
-            body,
+            &body,
             None,
             None,
         ) {
             if let Ok(raw) = serde_json::to_string(&env) {
+                shared.commands.save_result(&sender.device, reply_to_id, &res_id, &raw);
                 self.send_raw_envelope(shared, raw);
             }
         }
@@ -6873,11 +6892,6 @@ impl EngineSession {
         body.insert("op".into(), json!("command_result"));
         body.insert("replyTo".into(), json!(reply_to_id));
         body.insert("at".into(), json!(Utc::now().timestamp_millis()));
-        if let Ok(ckpt) = self.list.checkpoint() {
-            if let Ok(val) = serde_json::to_value(&ckpt) {
-                body.insert("ckpt".into(), val);
-            }
-        }
         self.send_command_result_value(shared, sender, reply_to_id, &Value::Object(body));
     }
 
@@ -7353,6 +7367,7 @@ fn activate_remote_session(
         disable_background_probes,
         runtime_probe_override,
         cached_runtimes: None,
+        behind: Vec::new(),
     };
     rs.sync_orchestrator_peers(shared);
     shared.direct_lan.update_device_list(&rs.list);
@@ -7550,6 +7565,7 @@ async fn run_in_process_engine(
         shared.refresh_worktrees_bytes_async();
     }
 
+    commands::resend_results(&shared, DirectRouteTarget::Local);
     // 6. Process any mailbox commands buffered during initial local sync.
     for cmd_val in buffered_cmds {
         handle_inbound_message(
@@ -7766,6 +7782,7 @@ async fn run_in_process_engine(
                 let _ = shared.automation_store.checkpoint_truncate();
                 let _ = shared.browser_shares.checkpoint_truncate();
                 let _ = shared.task_store.checkpoint_truncate();
+                shared.commands.maintain();
                 let _ = broker.checkpoint_truncate();
             }
             maybe_remote = remote_in_rx.recv() => {
@@ -7782,6 +7799,7 @@ async fn run_in_process_engine(
                                     rs.list = fresh_list;
                                 }
                                 rs.last_disc_seq = 0;
+                                rs.behind.clear();
                                 shared.peer_inventories.lock().unwrap().clear();
                                 rs.send_json(&json!({
                                     "v": 0,
@@ -7839,6 +7857,7 @@ async fn run_in_process_engine(
                                         shared.send_raw_envelope_on(DirectRouteTarget::Remote, raw);
                                     }
                                     shared.uplink_resume();
+                                    commands::resend_results(&shared, DirectRouteTarget::Remote);
                                     if !std::mem::replace(&mut resent_task_outcomes, true) {
                                         shared.resend_incoming_task_outcomes(DirectRouteTarget::Remote);
                                     }
@@ -7948,6 +7967,7 @@ async fn run_in_process_engine(
         }
     }
 
+    shared.commands.finish(COMMAND_STOP_LIMIT).await;
     shared.direct_lan.stop();
     if let Some(h) = dynamic_remote_handle {
         h.abort();
@@ -8343,6 +8363,7 @@ async fn bootstrap_in_process_session(
             disable_background_probes,
             runtime_probe_override,
             cached_runtimes: None,
+            behind: Vec::new(),
         },
         relay_rx,
         buffered_cmds,
@@ -9584,6 +9605,7 @@ async fn handle_inbound_message(
                 shared.sync_terminal_device_list(&session.list);
                 session.sync_orchestrator_peers(shared);
                 shared.direct_lan.update_device_list(&session.list);
+                commands::receive_behind(session, shared, queue_engine).await;
             }
         }
         "relay_keys" => {
@@ -9628,8 +9650,9 @@ async fn handle_inbound_message(
             apply_account_setting_envelope(msg, &session.list, &session.account_keys, shared);
         }
         "cmd" => {
-            handle_inbound_command(session, shared, queue_engine, msg).await;
+            commands::receive(session, shared, queue_engine, msg).await;
         }
+        "queued" | "error" => commands::on_mailbox_answer(shared, source, msg),
         "device_direct" => {
             engine_dispatch::handle_device_direct_message(session, shared, msg, source).await;
         }
@@ -9650,53 +9673,6 @@ async fn handle_inbound_message(
         }
         _ => {}
     }
-}
-
-async fn handle_inbound_command(
-    session: &mut EngineSession,
-    shared: &Arc<EngineShared>,
-    queue_engine: &Arc<QueueEngine>,
-    raw_msg: &Value,
-) {
-    let Ok(cmd) = parse_command_envelope(raw_msg) else {
-        return;
-    };
-    if cmd.to != shared.identity.device {
-        return;
-    }
-
-    // Look up active sender in verified DeviceList.
-    let Ok(sender) = session.list.require_active(&cmd.from, None).cloned() else {
-        // Still acknowledge mailbox item from revoked/unknown sender so it doesn't redeliver endlessly.
-        session.send_json(&json!({
-            "v": 0,
-            "t": "ack",
-            "id": cmd.id,
-            "from": cmd.from,
-        }));
-        return;
-    };
-
-    // Decrypt & verify Ed25519 signature over header + ciphertext.
-    let Ok(body) = open_command::<Value>(&cmd, &sender.sign, &shared.identity) else {
-        session.send_json(&json!({
-            "v": 0,
-            "t": "ack",
-            "id": cmd.id,
-            "from": cmd.from,
-        }));
-        return;
-    };
-
-    // Immediately ACK mailbox delivery before executing.
-    session.send_json(&json!({
-        "v": 0,
-        "t": "ack",
-        "id": cmd.id,
-        "from": cmd.from,
-    }));
-
-    engine_dispatch::dispatch_command(session, shared, queue_engine, &sender, &cmd.id, &body).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -10545,6 +10521,7 @@ pub(crate) fn gen_id(prefix: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::open_command;
     use crate::crypto::{open_discovery, open_record, user_message_item_id};
     use crate::identity_ext::{create_local_identity_bundle, ThreadDescriptor};
     use crate::protocol::{CommandEnvelope, DiscoveryEnvelope, RecordEnvelope};
@@ -14343,6 +14320,7 @@ done
             disable_background_probes: true,
             runtime_probe_override: None,
             cached_runtimes: None,
+            behind: Vec::new(),
         };
         let shared = &daemon.shared;
         let thread = shared.ensure_incoming_tasks_thread(&session).unwrap();

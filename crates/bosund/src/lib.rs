@@ -8,6 +8,8 @@ pub const BUILD_COMMIT: Option<&str> = option_env!("BOSUN_BUILD_COMMIT");
 pub mod approvals;
 mod automation_dispatch;
 pub mod browser_share;
+mod command_ledger;
+mod commands;
 pub mod config;
 pub mod crypto;
 pub mod direct_lan;

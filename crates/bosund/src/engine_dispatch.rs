@@ -111,7 +111,7 @@ pub(crate) async fn dispatch_command(
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
-        send_non_client_rejection(session, shared, sender, cmd_id, op);
+        send_op_rejection(session, shared, sender, cmd_id, op, "not_client");
         return;
     }
 
@@ -275,18 +275,20 @@ pub(crate) async fn dispatch_command(
     }
 }
 
-fn send_non_client_rejection(
+/// Rejects a command before its handler ran, in the reply form of its operation.
+pub(crate) fn send_op_rejection(
     session: &EngineSession,
     shared: &EngineShared,
     sender: &DeviceInfo,
     cmd_id: &str,
     op: &str,
+    reason: &str,
 ) {
     let now_ms = Utc::now().timestamp_millis();
     let ckpt = current_list_ckpt(session);
     match op {
         "thread_delete" => {
-            if let Ok(val) = build_thread_delete_rejected_reply(cmd_id, "not_client", now_ms, ckpt.as_ref()) {
+            if let Ok(val) = build_thread_delete_rejected_reply(cmd_id, reason, now_ms, ckpt.as_ref()) {
                 session.send_command_result_value(shared, sender, cmd_id, &val);
                 return;
             }
@@ -294,7 +296,7 @@ fn send_non_client_rejection(
         "task_cancel" | "task_reopen" | "task_retry" | "task_reassign" | "task_abandon" => {
             if let Ok(val) = build_task_command_rejected_reply(
                 cmd_id,
-                "not_client",
+                reason,
                 op == "task_retry",
                 now_ms,
                 ckpt.as_ref(),
@@ -305,7 +307,7 @@ fn send_non_client_rejection(
         }
         "task_handoff_preview" => {
             if let Ok(val) =
-                build_handoff_preview_rejected_reply(cmd_id, "not_client", now_ms, ckpt.as_ref())
+                build_handoff_preview_rejected_reply(cmd_id, reason, now_ms, ckpt.as_ref())
             {
                 session.send_command_result_value(shared, sender, cmd_id, &val);
                 return;
@@ -313,7 +315,7 @@ fn send_non_client_rejection(
         }
         _ => {}
     }
-    session.send_rejected(shared, sender, cmd_id, "not_client");
+    session.send_rejected(shared, sender, cmd_id, reason);
 }
 
 // ---------------------------------------------------------------------------

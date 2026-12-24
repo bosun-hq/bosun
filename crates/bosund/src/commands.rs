@@ -1,0 +1,385 @@
+//! Receives commands from the relay mailbox (docs/protocol.md §5.1).
+//!
+//! A command is authenticated, checked against the sender's device-list checkpoint, recorded in the
+//! ledger, run and acknowledged, in this order. Until the acknowledgement the relay delivers it again,
+//! so a stop at any point loses nothing, and the ledger keeps a repeat from running twice.
+//!
+//! Commands of one conversation run in the order they arrived. Conversations don't wait for each other,
+//! and reads don't wait for anything: a slow `gh` call must not hold back an approval or an interrupt.
+
+use chrono::Utc;
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing::{error, warn};
+
+use crate::command_ledger::{Admission, CommandLedger};
+use crate::crypto::{command_digest, open_command, random_bytes, user_message_item_id};
+use crate::engine::{EngineSession, EngineShared};
+use crate::engine_dispatch::{self, publish_message};
+use crate::files::is_file_op;
+use crate::identity_ext::{parse_checkpoint, parse_command_envelope, DeviceInfo};
+use crate::protocol::RecordBody;
+use crate::queue::QueueEngine;
+use crate::secrets::is_secret_op;
+use crate::upgrade::DirectRouteTarget;
+
+/// Commands kept back until the device list catches up with their sender's.
+const MAX_BEHIND: usize = 256;
+const MAX_RESULT_RETRY_MS: u64 = 30_000;
+
+/// Closes when the work before it is done.
+type Tail = watch::Receiver<()>;
+
+#[derive(Default)]
+struct Lanes {
+    tails: Mutex<HashMap<String, Tail>>,
+}
+
+impl Lanes {
+    /// Runs `work` after everything queued earlier under any of `keys`. No key means at once.
+    fn spawn(&self, keys: &[&str], work: impl std::future::Future<Output = ()> + Send + 'static) {
+        let (done, tail) = watch::channel(());
+        let mut tails = self.tails.lock().unwrap();
+        tails.retain(|_, tail| tail.has_changed().is_ok());
+        let before: Vec<Tail> =
+            keys.iter().filter_map(|key| tails.insert((*key).to_owned(), tail.clone())).collect();
+        if keys.is_empty() {
+            tails.insert(format!("read:{}", crate::crypto::b64u(&random_bytes::<8>())), tail);
+        }
+        drop(tails);
+        tokio::spawn(async move {
+            let _done = done;
+            for mut tail in before {
+                let _ = tail.changed().await;
+            }
+            work.await;
+        });
+    }
+
+    async fn idle(&self) {
+        let tails: Vec<Tail> = self.tails.lock().unwrap().values().cloned().collect();
+        for mut tail in tails {
+            let _ = tail.changed().await;
+        }
+    }
+}
+
+pub(crate) struct Commands {
+    ledger: CommandLedger,
+    lanes: Lanes,
+    /// How often the relay refused a result because the client's mailbox was full.
+    refused: Mutex<HashMap<String, u32>>,
+}
+
+impl Commands {
+    pub(crate) fn new(ledger: CommandLedger) -> Self {
+        ledger.prune(Utc::now().timestamp_millis());
+        Self { ledger, lanes: Lanes::default(), refused: Mutex::default() }
+    }
+
+    pub(crate) fn save_result(&self, sender: &str, id: &str, result_id: &str, result: &str) {
+        if let Err(err) = self.ledger.save_result(sender, id, result_id, result) {
+            error!(command = id, error = %err, "failed to save a command result");
+        }
+    }
+
+    pub(crate) fn maintain(&self) {
+        self.ledger.prune(Utc::now().timestamp_millis());
+        let _ = self.ledger.checkpoint_truncate();
+    }
+
+    /// Waits for commands that are running, so that a stop does not leave their outcome open.
+    pub(crate) async fn finish(&self, limit: Duration) {
+        if tokio::time::timeout(limit, self.lanes.idle()).await.is_err() {
+            warn!("stopped while commands were still running");
+        }
+    }
+}
+
+/// Reads can run again: their answer is never saved, and nothing depends on their order.
+fn is_read(op: &str) -> bool {
+    is_file_op(op)
+        || matches!(
+            op,
+            "pr.read" | "pr.detail" | "pr.diff" | "pr.checks" | "pr.mergeTarget"
+                | "github.preview" | "github.previewPage"
+                | "read_ref" | "project_folders" | "project_workspaces" | "scratch_list"
+                | "task_handoff_preview"
+        )
+}
+
+/// Operations that run in their conversation's lane. Everything else changes machine-wide state and
+/// runs on the main loop.
+fn lane_keys<'a>(op: &str, body: &'a Value) -> Option<Vec<&'a str>> {
+    if is_read(op) {
+        return Some(Vec::new());
+    }
+    let in_lane = is_secret_op(op)
+        || matches!(
+            op,
+            "thread_create" | "thread_fork" | "thread_fork_seed_settle" | "thread_delete" | "thread_settings"
+                | "thread_runtime_switch" | "send" | "queue_edit" | "approve" | "answer" | "interrupt"
+                | "session_restart" | "limit_resume" | "artifact_reply" | "artifact_delete" | "capture_ref"
+                | "permission_mode_set" | "pr.merge" | "pr.checkout"
+        );
+    let keys: Vec<&str> = ["thread", "sourceThread"].iter().filter_map(|key| body[*key].as_str()).collect();
+    (in_lane && !keys.is_empty()).then_some(keys)
+}
+
+/// Decisions of the person, and task spawns: the sender must see the same device list as this machine
+/// (§11.2, `SENSITIVE_OPS` in `packages/identity/src/command.ts`).
+fn is_sensitive(op: &str, body: &Value) -> bool {
+    match op {
+        "thread_create" => body["project"].is_null() || body["workspace"] == "attach",
+        "thread_settings" => body.get("profile").is_some(),
+        "send" | "queue_edit" | "interrupt" | "wake_list" | "webhook_list" | "command_result" => false,
+        _ => is_secret_op(op) || !is_read(op),
+    }
+}
+
+enum Checkpoint {
+    Agrees,
+    Behind,
+    Refused(&'static str),
+}
+
+fn check_list(session: &mut EngineSession, op: &str, body: &Value) -> Checkpoint {
+    let Some(raw) = body.get("ckpt").filter(|_| is_sensitive(op, body)) else {
+        return Checkpoint::Agrees;
+    };
+    match parse_checkpoint(raw).and_then(|ckpt| session.list.accept_checkpoint(&ckpt)) {
+        Ok(()) => Checkpoint::Agrees,
+        Err(err) if err.code() == "list_behind" => Checkpoint::Behind,
+        Err(err) => Checkpoint::Refused(err.code()),
+    }
+}
+
+fn acknowledge(session: &EngineSession, from: &str, id: &str) {
+    session.send_json(&json!({ "v": 0, "t": "ack", "id": id, "from": from }));
+}
+
+pub(crate) async fn receive(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    queue: &Arc<QueueEngine>,
+    raw: &Value,
+) {
+    let Ok(cmd) = parse_command_envelope(raw) else {
+        return;
+    };
+    if cmd.to != shared.identity.device {
+        return;
+    }
+    // A command nobody on the device list signed is dropped without an answer.
+    let sender = session.list.require_active(&cmd.from, None).cloned();
+    let opened = sender.ok().and_then(|sender| {
+        let body = open_command::<Value>(&cmd, &sender.sign, &shared.identity).ok()?;
+        Some((sender, body))
+    });
+    let Some((sender, body)) = opened else {
+        return acknowledge(session, &cmd.from, &cmd.id);
+    };
+    let op = body["op"].as_str().unwrap_or_default().to_owned();
+
+    let refused = match check_list(session, &op, &body) {
+        Checkpoint::Agrees => None,
+        Checkpoint::Refused(reason) => Some(reason),
+        Checkpoint::Behind => {
+            // Not acknowledged: the relay delivers it again if this connection ends first.
+            if session.behind.len() < MAX_BEHIND {
+                session.behind.push(raw.clone());
+            }
+            return;
+        }
+    };
+
+    match lane_keys(&op, &body) {
+        Some(keys) => {
+            let (mut session, shared, queue, id) = (session.clone(), Arc::clone(shared), Arc::clone(queue), cmd.id);
+            let lanes = Arc::clone(&shared.commands);
+            let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
+            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
+            lanes.lanes.spawn(&keys, async move {
+                apply(&mut session, &shared, &queue, &sender, &id, &op, &body, refused).await;
+            });
+        }
+        None => apply(session, shared, queue, &sender, &cmd.id, &op, &body, refused).await,
+    }
+}
+
+/// Commands that waited for a device-list entry.
+pub(crate) async fn receive_behind(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    queue: &Arc<QueueEngine>,
+) {
+    for raw in std::mem::take(&mut session.behind) {
+        receive(session, shared, queue, &raw).await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply(
+    session: &mut EngineSession,
+    shared: &Arc<EngineShared>,
+    queue: &Arc<QueueEngine>,
+    sender: &DeviceInfo,
+    id: &str,
+    op: &str,
+    body: &Value,
+    refused: Option<&'static str>,
+) {
+    // Answers to our own commands are not requests, and a read has nothing to protect.
+    let recorded = op != "command_result" && op != "result_frame" && !is_read(op);
+    if recorded {
+        let mut operation = body.clone();
+        if let Some(fields) = operation.as_object_mut() {
+            fields.remove("ckpt");
+        }
+        let admission = command_digest(&operation).map_err(|err| err.to_string()).and_then(|digest| {
+            shared
+                .commands
+                .ledger
+                .admit(&sender.device, id, &digest, session.route, Utc::now().timestamp_millis())
+                .map_err(|err| err.to_string())
+        });
+        match admission {
+            Ok(Admission::New) => {}
+            Ok(Admission::Done(result)) => {
+                if let Some(result) = result {
+                    session.send_raw_envelope(shared, result);
+                }
+                return acknowledge(session, &sender.device, id);
+            }
+            Ok(Admission::Conflict) => {
+                warn!(command = id, "dropped a command that reuses the id of another one");
+                return acknowledge(session, &sender.device, id);
+            }
+            Ok(Admission::Interrupted) => {
+                if settle_interrupted(session, shared, queue, sender, id, op, body) {
+                    return acknowledge(session, &sender.device, id);
+                }
+            }
+            Err(err) => {
+                // Without a record the command could run twice. The relay delivers it again.
+                error!(command = id, error = %err, "failed to record a command");
+                return;
+            }
+        }
+    }
+    match refused {
+        Some(reason) => engine_dispatch::send_op_rejection(session, shared, sender, id, op, reason),
+        None => engine_dispatch::dispatch_command(session, shared, queue, sender, id, body).await,
+    }
+    if recorded {
+        if let Err(err) = shared.commands.ledger.finish(&sender.device, id) {
+            error!(command = id, error = %err, "failed to close a command");
+        }
+    }
+    acknowledge(session, &sender.device, id);
+}
+
+/// A command that was running when the daemon stopped. Returns false if it can run again.
+fn settle_interrupted(
+    session: &EngineSession,
+    shared: &EngineShared,
+    queue: &Arc<QueueEngine>,
+    sender: &DeviceInfo,
+    id: &str,
+    op: &str,
+    body: &Value,
+) -> bool {
+    let mut extra = Map::new();
+    match op {
+        // These recognize work they already did.
+        "thread_create" | "thread_delete" | "task_spawn" | "task_ack" | "task_cancel" => return false,
+        op if is_secret_op(op) => return false,
+        "send" => {
+            let thread = body["thread"].as_str().unwrap_or_default();
+            let Ok(item) = user_message_item_id(&sender.device, &shared.identity.device, id) else {
+                return false;
+            };
+            extra.insert("item".into(), json!(item));
+            extra.insert("thread".into(), json!(thread));
+            let record = shared.events.latest_record_of_item(thread, &item).ok().flatten();
+            let status = record.and_then(|json| serde_json::from_str::<RecordBody>(&json).ok()).map(|body| body.status);
+            let row = queue.list(thread).ok().and_then(|(_, rows)| {
+                rows.into_iter().find_map(|row| {
+                    let payload: Value = serde_json::from_str(&row.payload_json).ok()?;
+                    (payload["item"] == item.as_str()).then_some((row, payload))
+                })
+            });
+            match (row, status) {
+                (None, None) => return false,
+                (Some((row, payload)), status) if !row.held => {
+                    if status.is_none() {
+                        let _ = publish_message(shared, thread, &payload, row.queue_seq, "pending", None);
+                    }
+                    queue.wake_pump(thread);
+                    session.send_accepted(shared, sender, id, "queued", extra);
+                    return true;
+                }
+                (None, Some(status)) if status != "waiting" => {
+                    session.send_accepted(shared, sender, id, "dispatched", extra);
+                    return true;
+                }
+                // A message handed to a running turn: the runtime may or may not have taken it.
+                _ => {}
+            }
+        }
+        _ => {
+            if let Some(thread) = body["thread"].as_str() {
+                extra.insert("thread".into(), json!(thread));
+            }
+        }
+    }
+    extra.insert("outcome".into(), json!("indeterminate"));
+    extra.insert("reason".into(), json!("delivery_unknown"));
+    session.send_command_result(shared, sender, id, extra);
+    true
+}
+
+/// Resends results the relay has not confirmed, at the start of a relay session.
+pub(crate) fn resend_results(shared: &EngineShared, route: DirectRouteTarget) {
+    match shared.commands.ledger.unsent_results(route, Utc::now().timestamp_millis()) {
+        Ok(results) => {
+            for result in results {
+                shared.send_raw_envelope_on(route, result);
+            }
+        }
+        Err(err) => error!(error = %err, "failed to read unsent command results"),
+    }
+}
+
+/// The relay's answer to a message this machine put in a mailbox.
+pub(crate) fn on_mailbox_answer(shared: &Arc<EngineShared>, route: DirectRouteTarget, msg: &Value) {
+    let Some(id) = msg["id"].as_str() else {
+        return;
+    };
+    if msg["t"] == "queued" {
+        shared.commands.refused.lock().unwrap().remove(id);
+        if let Err(err) = shared.commands.ledger.mark_queued(id) {
+            error!(error = %err, "failed to save that a command result was sent");
+        }
+    } else if msg["code"] == "mailbox_full" {
+        let attempt = {
+            let mut refused = shared.commands.refused.lock().unwrap();
+            let attempt = refused.entry(id.to_owned()).or_default();
+            *attempt += 1;
+            *attempt
+        };
+        let longest = (1_000 << attempt.min(5)).min(MAX_RESULT_RETRY_MS);
+        let jitter = u64::from(u32::from_le_bytes(random_bytes::<4>()));
+        let wait = Duration::from_millis(1_000 + jitter % (longest - 999));
+        let (shared, id) = (Arc::clone(shared), id.to_owned());
+        tokio::spawn(async move {
+            tokio::time::sleep(wait).await;
+            if let Ok(Some(result)) = shared.commands.ledger.unsent_result(&id) {
+                shared.send_raw_envelope_on(route, result);
+            }
+        });
+    }
+}
