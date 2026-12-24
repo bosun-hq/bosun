@@ -269,6 +269,7 @@ export function MobileComposer({
     onAttachmentsChange?.(next);
   };
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
+  const [sendError, setSendError] = useState<string | null>(null);
   const [modelOpenReq, setModelOpenReq] = useState(0);
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
@@ -514,6 +515,7 @@ export function MobileComposer({
   const dispatch = async (kind: "send" | "steer" | "queue") => {
     if (!canSubmit) return;
     setSending(true);
+    setSendError(null);
     const body = text.trim();
     const files = [...attachments];
     try {
@@ -530,6 +532,9 @@ export function MobileComposer({
       setAttachments([]);
       setPasteNotice(null);
       if (textareaRef.current) textareaRef.current.style.height = "auto";
+    } catch (err) {
+      // The draft stays, so the user can send it again.
+      setSendError(err instanceof Error && err.message ? err.message : "请稍后重试。");
     } finally {
       setSending(false);
     }
@@ -630,6 +635,19 @@ export function MobileComposer({
       data-testid="mobile-composer"
     >
       <div className="composer-inner">
+        {sendError && (
+          <div role="alert" className="bosun-paste-notice">
+            <span>发送未完成：{sendError}</span>
+            <button
+              type="button"
+              aria-label="关闭提示"
+              style={{ color: "var(--info-fg)", padding: 4 }}
+              onClick={() => setSendError(null)}
+            >
+              <X size={14} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
         {pasteNotice && (
           <div data-testid="paste-notice" className="bosun-paste-notice">
             <span>{pasteNotice}</span>

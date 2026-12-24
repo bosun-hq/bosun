@@ -658,6 +658,8 @@ export interface BosunDataSource {
   queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void>;
   removeQueued(threadId: ThreadId, queuedId: string): Promise<void>;
+  /** Sends a queued message to the active run in one step. Without it, callers steer and then remove. */
+  promoteQueued?(threadId: ThreadId, queuedId: string): Promise<void>;
   interrupt(threadId: ThreadId): Promise<void>;
 
   approve(threadId: ThreadId, itemId: string, decision: ApprovalDecision, feedback?: string): Promise<ApprovalReceipt>;
