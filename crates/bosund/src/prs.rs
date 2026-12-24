@@ -526,6 +526,11 @@ async fn run_cmd(program: &str, args: &[&str], cwd: &Path, limit: Duration) -> C
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("GH_NO_EXTENSION_UPDATE_NOTIFIER", "1")
             .env("GH_TELEMETRY", "false");
+        // A sign-in for Bosun alone, instead of the one of `gh`.
+        let saved = std::fs::read_to_string(crate::config::bosun_home().join("github-token"));
+        if let Some(token) = saved.ok().as_deref().map(str::trim).filter(|token| !token.is_empty()) {
+            cmd.env("GH_TOKEN", token);
+        }
     }
     let child = match cmd.spawn() {
         Ok(c) => c,

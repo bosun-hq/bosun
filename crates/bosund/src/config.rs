@@ -55,6 +55,20 @@ pub struct BosunPaths {
 }
 
 impl BosunPaths {
+    /// The token of a development relay, when `BOSUN_SHARED_TOKEN_RELAY=1` allows one. The file keeps it out of
+    /// service units.
+    pub(crate) fn development_relay_token(&self) -> Result<Option<String>, &'static str> {
+        if std::env::var("BOSUN_SHARED_TOKEN_RELAY").as_deref() != Ok("1") {
+            return Ok(None);
+        }
+        let given = std::env::var("BOSUN_RELAY_TOKEN").ok().filter(|token| !token.is_empty());
+        let saved = || fs::read_to_string(self.home.join("relay-token")).ok().map(|token| token.trim().to_owned());
+        match given.or_else(saved).filter(|token| !token.is_empty()) {
+            Some(token) => Ok(Some(token)),
+            None => Err("relay token missing: set BOSUN_RELAY_TOKEN or write BOSUN_HOME/relay-token"),
+        }
+    }
+
     pub fn from_env() -> Self {
         let home = bosun_home();
         Self::new(home)

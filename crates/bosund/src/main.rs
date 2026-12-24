@@ -46,6 +46,8 @@ Environment:
   BOSUN_SSH_HOST        SSH name or alias advertised by the daemon (default system hostname)
   BOSUN_ACCOUNT_URL     Account socket for new enrollment (alias: BOSUN_RELAY_URL, default: config.json \"relay\")
   BOSUN_LIVE_RELAY_URL  Live relay origin for enrolled devices (default: config.json \"liveRelay\")
+  BOSUN_RELAY_TOKEN     Relay token (else read from $BOSUN_HOME/relay-token, mode 0600)
+  BOSUN_SHARED_TOKEN_RELAY  Set to 1 for a shared-token development relay
   BOSUN_GH_EXECUTABLE   GitHub CLI used for pull requests (default gh on PATH)";
 
 type CommandResult = Result<ExitCode, Box<dyn std::error::Error>>;

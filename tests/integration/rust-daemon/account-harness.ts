@@ -8,7 +8,7 @@ import {
   exportDevice, genesisEntry, joinRequest, keyActiveEntry, revokeEntry, threadIdOf,
 } from "@bosun/identity";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
-import { type Fixture, fixture, relayUrl, TestClient, until } from "../../../apps/bosund/src/testing/e2e.ts";
+import { type Fixture, fixture, relayUrl, TestClient, TOKEN, until } from "../../../apps/bosund/src/testing/e2e.ts";
 
 export const RUST_BOSUND = process.env.BOSUND_RUST_BIN ?? join(import.meta.dir, "../../../crates/bosund/target/debug/bosund");
 export const hasRustDaemon = existsSync(RUST_BOSUND);
@@ -92,16 +92,18 @@ export class Daemon {
     writeFileSync(join(this.home, "identity"), JSON.stringify(exportDevice(fx.machine)), { mode: 0o600 });
   }
 
-  static async create({ paired = true, push }: { paired?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"] } = {}): Promise<Daemon> {
+  /** `sharedToken`: a development relay that knows no device signatures. */
+  static async create({ paired = true, sharedToken = false, push }: { paired?: boolean; sharedToken?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"] } = {}): Promise<Daemon> {
     const received: string[] = [];
-    const daemon = new Daemon(await fixture({ signedRelay: true, activatedAccountKey: true, deletionFixture: true, ...(push && { push }),
+    const daemon = new Daemon(await fixture({ activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({
       version: 1, machineName: "rust", device: { id: fx.machine.device, placeholder: false }, ...(paired && { accountId: fx.account, relay }),
     }), { mode: 0o600 });
-    if (paired) {
+    if (sharedToken) writeFileSync(join(home, "relay-token"), TOKEN + "\n", { mode: 0o600 });
+    else if (paired) {
       // What pairing with an account leaves behind.
       const state = new Database(join(home, "local-relay.db"));
       state.run("CREATE TABLE local_relay_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
@@ -119,8 +121,8 @@ export class Daemon {
   get logFile() { return join(this.dir, "daemon.log"); }
   get sockets() { return join(this.home, "run"); }
 
-  env() {
-    return { HOME: this.dir, BOSUN_HOME: this.home, PATH: `${join(this.dir, "bin")}:/usr/bin:/bin`, BOSUN_LOCAL_SOCKET_DIR: this.sockets,
+  env(): Record<string, string> {
+    return { ...(existsSync(join(this.home, "relay-token")) && { BOSUN_SHARED_TOKEN_RELAY: "1" }), HOME: this.dir, BOSUN_HOME: this.home, PATH: `${join(this.dir, "bin")}:/usr/bin:/bin`, BOSUN_LOCAL_SOCKET_DIR: this.sockets,
       BOSUN_ALLOW_UNSIGNED_LOCAL_PEER: "1", RUST_LOG: process.env.RUST_LOG ?? "bosund=debug" };
   }
   start() {

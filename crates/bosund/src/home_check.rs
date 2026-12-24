@@ -136,6 +136,9 @@ pub fn check_home(paths: &BosunPaths, prepare: bool) -> io::Result<()> {
     for file in [&paths.config, &paths.identity, &paths.legacy_machine_key, &paths.pid_file, &paths.daemon_log] {
         state_file(file, &relative(paths, file), uid)?;
     }
+    for secret in ["relay-token", "github-token"] {
+        state_file(&paths.home.join(secret), secret, uid)?;
+    }
     let mut open = Vec::new();
     for store in [
         &paths.eventlog_db,

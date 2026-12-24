@@ -2,7 +2,7 @@
 // crates/bosund, or name it in BOSUND_RUST_BIN.
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { signActivityKey, type PushDelivery } from "@bosun/identity";
 import { b64u, buildMeta, matchesForkNotice, parseForkedFrom, type RecordBody } from "@bosun/protocol";
@@ -278,6 +278,20 @@ esac
     daemon.start();
     const read = await client.call({ op: "read_ref", ref: captured.item }, { resultTimeoutMs: 15_000 });
     expect(client.replies.get(read.id)![0]!.body).toMatchObject({ outcome: "accepted", reference: { text: "quote" } });
+  }, 60_000);
+
+  test("works with a development relay that takes a shared token", async () => {
+    daemon = await Daemon.create({ sharedToken: true });
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, "hello");
+    await client.waitFor(thread, reply("ok: hello"), "reply", 15_000);
+    await daemon.stop();
+    rmSync(join(daemon.home, "relay-token"));
+    const refused = Bun.spawnSync([RUST_BOSUND, "run"], { env: { ...daemon.env(), BOSUN_SHARED_TOKEN_RELAY: "1" }, timeout: 15_000 });
+    expect(refused.exitCode).toBe(1);
+    expect(refused.stderr.toString()).toContain("relay token missing: set BOSUN_RELAY_TOKEN or write BOSUN_HOME/relay-token");
   }, 60_000);
 
   test("a relay that forgot devices gets nothing until it knows them again", async () => {

@@ -494,6 +494,7 @@ pub async fn start_daemon(
         });
     }
 
+    let development_token = paths.development_relay_token().map_err(std::io::Error::other)?;
     let initial_account = cfg
         .account_id
         .clone()
@@ -885,6 +886,10 @@ pub async fn start_daemon(
         broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
         let broker = LocalRelayBroker::new(broker_opts)?;
+        if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
+            // Nothing paired this machine: the operator named the account.
+            broker.use_account(account)?;
+        }
         ensure_local_identity(&broker, &identity)?;
         *shared.local_broker.lock().unwrap() = Some(Arc::clone(&broker));
         *shared.account_joining.lock().unwrap() = Some((Arc::clone(&broker), Arc::clone(&upgrade_ctx)));
@@ -988,12 +993,17 @@ pub async fn start_daemon(
         (Some(url.clone()), Some(acc))
     } else if let (Some(acc), Some(relay)) = (attached_account.clone(), attached_relay.clone()) {
         (Some(relay), Some(acc))
-    } else if !is_local_only && cfg.account_id.is_some() {
+    } else if (!is_local_only || development_token.is_some()) && cfg.account_id.is_some() {
         let url = cfg.relay.clone().or(env_account_relay);
         let acc = url.as_ref().and_then(|_| cfg.account_id.clone());
         (url, acc)
     } else {
         (None, None)
+    };
+    // An account that this machine was paired with always takes the machine's signature.
+    let shared_token = match (&remote_relay_url, &attached_relay) {
+        (Some(_), None) => development_token,
+        _ => None,
     };
 
     let relay_handle = if let (Some(url), Some(account_for_remote)) =
@@ -1005,6 +1015,7 @@ pub async fn start_daemon(
             url,
             live_relay_url,
             account_for_remote,
+            shared_token,
             remote_in_tx.clone(),
             Arc::clone(&remote_status_tx),
             shutdown_rx.clone(),
@@ -1090,6 +1101,7 @@ fn spawn_remote_relay_bridge(
     relay_url: String,
     live_relay_url: Option<String>,
     account_id: String,
+    shared_token: Option<String>,
     remote_in_tx: mpsc::UnboundedSender<Value>,
     remote_status_tx: Arc<watch::Sender<RemoteRelayStatus>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -1098,6 +1110,7 @@ fn spawn_remote_relay_bridge(
     *shared.remote_relay_url.lock().unwrap() = Some(relay_url.clone());
     *shared.remote_live_relay_url.lock().unwrap() = live_relay_url.clone();
     opts.live_relay_url = live_relay_url;
+    opts.shared_token = shared_token;
     opts.direct_bridge = Some(Arc::clone(&shared.direct_bridge));
     if let Ok(parsed_url) = parse_relay_url(&relay_url) {
         if let Some(backend) = shared.blob_backend.lock().unwrap().clone() {
@@ -8209,6 +8222,7 @@ async fn run_in_process_engine(
                             info.relay,
                             live_relay,
                             info.account.clone(),
+                            None,
                             remote_in_tx.clone(),
                             Arc::clone(&remote_status_tx),
                             shutdown_rx.clone(),
