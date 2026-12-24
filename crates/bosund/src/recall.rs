@@ -14,10 +14,13 @@ use regex_automata::meta::Regex;
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
+use crate::approvals::{
+    ApprovalPolicyAction, ManagedMcpServer, ManagedMcpTool, McpRisk, McpServerScope, McpServerStatus, PolicyEvalContext, RuleEffect,
+};
 use crate::crypto::DeviceRole;
 use crate::engine::EngineShared;
 use crate::identity_ext::{open_grant, DeviceList};
-use crate::protocol::{RecordBody, RecordEnvelope, MAX_ENVELOPE_BYTES};
+use crate::protocol::{PermissionMode, RecordBody, RecordEnvelope, MAX_ENVELOPE_BYTES};
 use crate::secrets::tool_result;
 use crate::task_carry::Entry;
 use crate::task_outcome::cut_utf8;
@@ -25,6 +28,8 @@ use crate::thread_ops::HandoffBoundary;
 use crate::upgrade::RemoteUpgradeSocket;
 
 pub(crate) const RECALL_TOOLS: [&str; 3] = ["bosun_thread_read", "bosun_search", "bosun_thread_list"];
+/// Rules name the recall tools as tools of this MCP server.
+const REGISTRATION: &str = "bosun_recall";
 const GRANT_MS: i64 = 10 * 60_000;
 const CURSOR_MS: i64 = 5 * 60_000;
 const MAX_CURSORS: usize = 128;
@@ -551,7 +556,37 @@ pub(crate) async fn read_remote_records(
     Ok(entries)
 }
 
+/// How the recall tools appear among the machine's MCP servers, where the user can deny them.
+pub(crate) fn registration() -> ManagedMcpServer {
+    ManagedMcpServer {
+        id: REGISTRATION.to_owned(),
+        name: "Bosun Recall".to_owned(),
+        scope: McpServerScope::User,
+        status: McpServerStatus::Connected,
+        tools: RECALL_TOOLS
+            .map(|tool| ManagedMcpTool { id: tool.to_owned(), name: tool.to_owned(), metadata_risk: McpRisk::Read })
+            .into(),
+        enforces_rules: true,
+        fixed_risk: true,
+        oauth: None,
+    }
+}
+
 impl EngineShared {
+    /// Whether a rule of the user denies `tool` to the thread.
+    fn denies_recall(&self, thread: &str, project: Option<&str>, tool: &str) -> bool {
+        let setting =
+            self.mcp.evaluate_tool_decision(REGISTRATION, tool, McpRisk::Read, Some(thread), None, project);
+        let context = PolicyEvalContext {
+            project: project.map(str::to_owned),
+            thread: Some(thread.to_owned()),
+            runtime_gen: None,
+        };
+        let action = ApprovalPolicyAction::mcp(REGISTRATION, tool, true);
+        setting == RuleEffect::Deny
+            || self.permissions.evaluate(PermissionMode::FullAccess, &action, &context) == RuleEffect::Deny
+    }
+
     /// Lets the thread's running session look at the whole machine or account for a while.
     pub(crate) fn grant_recall(&self, body: &Value, client: &str) -> Result<(), &'static str> {
         const KEYS: [&str; 6] = ["op", "thread", "runtimeEpoch", "scope", "expiresAt", "ckpt"];
@@ -564,10 +599,10 @@ impl EngineShared {
         if !is_closed {
             return Err("invalid");
         }
-        let (current, is_child) = {
+        let (current, is_child, project) = {
             let threads = self.threads.lock().unwrap();
             let state = threads.get(thread).ok_or("unknown_thread")?;
-            (state.runtime_epoch, state.parent_thread.is_some())
+            (state.runtime_epoch, state.parent_thread.is_some(), state.project_id.clone())
         };
         if epoch != current {
             return Err("stale_runtime");
@@ -579,7 +614,7 @@ impl EngineShared {
         if expires_at - now > GRANT_MS {
             return Err("invalid");
         }
-        if is_child {
+        if is_child || RECALL_TOOLS.iter().all(|tool| self.denies_recall(thread, project.as_deref(), tool)) {
             return Err("denied");
         }
         let session = self.live_session(thread).ok_or("runtime_unavailable")?;
@@ -588,8 +623,16 @@ impl EngineShared {
         Ok(())
     }
 
-    fn check_recall(&self, thread: &str, scope: &str, session: &Session) -> Result<(), Denial> {
-        let is_child = self.threads.lock().unwrap().get(thread).ok_or("denied")?.parent_thread.is_some();
+    fn check_recall(&self, thread: &str, tool: &str, scope: &str, session: &Session) -> Result<(), Denial> {
+        let (is_child, project) = {
+            let threads = self.threads.lock().unwrap();
+            let state = threads.get(thread).ok_or("denied")?;
+            (state.parent_thread.is_some(), state.project_id.clone())
+        };
+        if self.denies_recall(thread, project.as_deref(), tool) {
+            self.recall.state.lock().unwrap().grants.remove(&(thread.to_owned(), scope.to_owned()));
+            return Err("denied");
+        }
         let list = self.terminal_device_list.lock().unwrap();
         if list.require_open().is_err() || (is_child && scope != "project") {
             return Err("denied");
@@ -618,7 +661,7 @@ impl EngineShared {
     async fn recall(self: &Arc<Self>, thread: &str, tool: &str, args: &Value) -> Result<String, Denial> {
         let session = self.live_session(thread).ok_or("stale_session")?;
         let call = parse(tool, args).ok_or("invalid")?;
-        self.check_recall(thread, &call.scope, &session)?;
+        self.check_recall(thread, tool, &call.scope, &session)?;
         let query = json!([tool, call.scope, call.limit, args.get("query")]);
         let after = match call.cursor {
             None => None,
@@ -642,7 +685,7 @@ impl EngineShared {
         if self.live_session(thread).as_ref() != Some(&session) {
             return Err("stale_session");
         }
-        self.check_recall(thread, &call.scope, &session)?;
+        self.check_recall(thread, tool, &call.scope, &session)?;
         if head != self.device_list_head() {
             return Err("denied");
         }

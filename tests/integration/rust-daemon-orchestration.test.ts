@@ -436,6 +436,43 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         ["bosun_thread_list", "machine", "denied"], ["bosun_thread_list", "machine", "allowed"]]);
     }, 60_000);
 
+    test("the user can deny a recall tool for the machine, a project or a thread", async () => {
+      await start();
+      const list = "bosun_thread_list";
+      const look = async (thread = parent) => {
+        const before = source.tools(list).length;
+        await source.send(thread, run({ call: list, args: {} }, { say: "looked" }));
+        await until(() => source.tools(list).length > before && !source.client.items(thread).some(r => r.kind === "run" && r.status === "running"),
+          15_000, "recall");
+        return answers(source, list).at(-1);
+      };
+      const denied = { error: { reason: "denied" } };
+      const setting = { op: "mcp_tool_setting", server: "bosun_recall", tool: list };
+      expect(await source.client.call({ ...setting, setting: "deny" })).toMatchObject({ outcome: "accepted" });
+      expect(await look()).toEqual(denied);
+      expect(source.client.items(parent).findLast(r => r.data.code === "recall_denied")!.data).toMatchObject({ tool: list, reason: "denied" });
+      const listed = (await source.client.call({ op: "permission_rule_list" })).permissions as any;
+      const [shown] = listed.rules;
+      expect(shown).toMatchObject({ effect: "deny", pattern: { kind: "mcp_tool", server: "bosun_recall", name: list } });
+      await source.stop();
+      source.start();
+      expect(await look()).toEqual(denied);
+      expect(await source.client.call({ op: "permission_rule_revoke", rule: shown.id, ifRevision: shown.revision })).toMatchObject({ outcome: "accepted" });
+      expect(await look()).toMatchObject({ untrusted: true });
+
+      const other = await source.createThread();
+      const deny = { op: "permission_rule_edit", tool: list, effect: "deny", pattern: { kind: "mcp_tool", server: "bosun_recall", name: list } };
+      const revoke = async (rule: any) =>
+        expect(await source.client.call({ op: "permission_rule_revoke", rule: rule.id, ifRevision: rule.revision })).toMatchObject({ outcome: "accepted" });
+      const session = await source.client.call({ ...deny, scope: "session", thread: parent });
+      expect([await look(), await look(other)]).toMatchObject([denied, { untrusted: true }]);
+      await revoke((session.permissions as any).rule);
+      const inProject = await source.client.call({ ...deny, scope: "project", project });
+      expect([await look(), await look(other)]).toEqual([denied, denied]);
+      await revoke((inProject.permissions as any).rule);
+      expect(await look()).toMatchObject({ untrusted: true });
+    }, 60_000);
+
     test("an agent reads a captured passage, also after a restart", async () => {
       await start();
       const ref = await capture(source, parent);

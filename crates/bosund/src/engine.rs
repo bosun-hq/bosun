@@ -510,6 +510,7 @@ pub async fn start_daemon(
         Some(Arc::clone(&permissions)),
     ));
     let mcp = Arc::new(McpManager::open(&paths.home, &identity.device)?);
+    mcp.register_server(crate::recall::registration());
     let artifacts = Arc::new(
         ArtifactStore::open(paths.home.join("artifacts.json"))
             .unwrap_or_else(|_| ArtifactStore::in_memory()),

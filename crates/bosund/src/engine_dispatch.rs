@@ -2796,6 +2796,15 @@ async fn handle_permission_command(
         |_tid| false,
     );
 
+    // The list also shows the rules of MCP servers, which are kept apart.
+    let res = match (res, body["rule"].as_str()) {
+        (Err("unknown_rule"), Some(rule)) if body["op"] == "permission_rule_revoke" => shared
+            .mcp
+            .revoke_rule(rule, body["ifRevision"].as_u64())
+            .map(|revoked| PermissionCommandResponse::Permission(PermissionResult::Revoked { revoked })),
+        (res, _) => res,
+    };
+
     let mut changed_discovery = false;
     if let Ok(ref resp) = res {
         match resp {
