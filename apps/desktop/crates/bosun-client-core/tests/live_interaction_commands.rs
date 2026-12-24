@@ -280,9 +280,18 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
                             data: json!({
                                 "request": format!("apr_live_{n}"),
                                 "bind": format!("bind_apr_{n}"),
-                                "tool": "command",
-                                "title": format!("Run step {n}"),
-                                "command": format!("make step-{n}"),
+                                "type": "command",
+                                "tool": "Bash",
+                                // Codex records a shell line as an object and argv as an array.
+                                "command": if n == 1 {
+                                    json!({ "shell": "make step-1 && make check" })
+                                } else {
+                                    json!(["make", "step-2"])
+                                },
+                                "cwd": "/repo/app",
+                                "action": {
+                                    "network": if n == 1 { Value::Null } else { json!({ "host": "example.test" }) },
+                                },
                             }),
                             native: None,
                         });
@@ -431,6 +440,45 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         })
     })
     .await;
+
+    // Approvals keep the whole command, where it runs, and whether it is all there is to approve.
+    let approvals: Vec<_> = engine.all_thread_details()[&thread_id]
+        .timeline
+        .iter()
+        .filter_map(|it| match it {
+            TimelineItemView::ApprovalRequest {
+                title,
+                approval_type,
+                command,
+                command_complete,
+                cwd,
+                ..
+            } => Some((
+                title.clone(),
+                approval_type.clone(),
+                command.clone(),
+                *command_complete,
+                cwd.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    let approval = |text: &str, complete: bool| {
+        (
+            text.to_owned(),
+            Some("command".to_owned()),
+            Some(text.to_owned()),
+            complete,
+            Some("/repo/app".to_owned()),
+        )
+    };
+    assert_eq!(
+        approvals,
+        vec![
+            approval("make step-1 && make check", true),
+            approval("make step-2", false),
+        ]
+    );
 
     // 1. SendMessage: exactly ONE user message — the daemon's verified record, never a local echo.
     engine

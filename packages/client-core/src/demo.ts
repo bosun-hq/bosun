@@ -1048,6 +1048,7 @@ export function deriveWebPushCekAndNonce(
           who: "Claude Code · MacBook Pro",
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/push/src/webpush.test.ts packages/identity/src/push.test.ts",
+          commandComplete: true,
           reason: "验证 RFC 8291 Appendix A 向量与 Web Push 注册结构测试全部通过",
           state: "pending",
           ts: t - 3 * MINUTE,
@@ -1169,7 +1170,7 @@ export function deriveWebPushCekAndNonce(
           summary: "目标机器 build-arm-02 离线导致测试中断，可重试或切换在线机器",
           attempt: 1,
           canRetry: true,
-          updatedAt: t - 3 * MINUTE,
+          updatedAt: t - 35_000,
           ts: t - 6 * MINUTE,
         },
         {
@@ -1477,6 +1478,7 @@ export function deriveWebPushCekAndNonce(
           who: "Codex · MacBook Pro (子会话)",
           cwd: "/Users/demo/Desktop/project/bosun",
           command: "bun test apps/web/src/sw-notify.test.ts --bail",
+          commandComplete: true,
           reason: "在子会话隔离工作树内执行完整 Service Worker 深链回归测试",
           state: "pending",
           ts: t - 30_000,
@@ -1650,7 +1652,7 @@ export function deriveWebPushCekAndNonce(
         summary: "目标环境未安装 nvcc 12.1 工具链，已跳过旧版兼容编译",
         attempt: 1,
         canRetry: true,
-        updatedAt: t - 48 * MINUTE,
+        updatedAt: t - 8 * MINUTE,
         ts: t - 55 * MINUTE,
       },
     ];

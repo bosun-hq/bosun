@@ -379,31 +379,47 @@ export function parseRecordFileChanges(
   return [...byPath.values()];
 }
 
+function formatCommandValue(value: unknown): string | undefined {
+  if (typeof value === "string" && value.trim()) return value;
+  if (Array.isArray(value)) {
+    const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
+    if (parts.length > 0) return parts.join(" ");
+  }
+  if (value && typeof value === "object") {
+    const shell = (value as Record<string, unknown>).shell;
+    if (typeof shell === "string" && shell.trim()) return shell;
+  }
+  return undefined;
+}
+
+function approvalAction(data: Record<string, unknown>): Record<string, unknown> {
+  return data.action && typeof data.action === "object" ? (data.action as Record<string, unknown>) : {};
+}
+
+export function approvalCwd(data: Record<string, unknown>): string {
+  const cwd = data.cwd ?? approvalAction(data).cwd;
+  return typeof cwd === "string" ? cwd : "";
+}
+
+/** Whether an approval record is a command whose text shows everything that approving it grants. */
+export function isCompleteCommandApproval(data: Record<string, unknown>): boolean {
+  if (data.type !== "command") return false;
+  const action = approvalAction(data);
+  const command = formatCommandValue(data.command) ? data.command : action.command;
+  if (!formatCommandValue(command)) return false;
+  if (Array.isArray(command) && command.some(part => typeof part !== "string" || !part)) return false;
+  const isSet = (value: unknown) =>
+    value !== undefined && value !== null && (typeof value !== "object" || Object.keys(value).length > 0);
+  return ![data.hosts, data.changes, data.diffs, action.env, action.additionalPermissions, action.network].some(isSet);
+}
+
 /** Format a readable plain-text summary for an approval card's command/header line. */
 export function formatApprovalCommand(
   data: Record<string, unknown>,
   diffs: readonly UnifiedFileDiff[],
 ): string {
-  const formatCmdValue = (value: unknown): string | undefined => {
-    if (typeof value === "string" && value.trim()) return value;
-    if (Array.isArray(value)) {
-      const parts = value.filter((part): part is string => typeof part === "string" && part.length > 0);
-      if (parts.length > 0) return parts.join(" ");
-    }
-    if (value && typeof value === "object") {
-      const shell = (value as Record<string, unknown>).shell;
-      if (typeof shell === "string" && shell.trim()) return shell;
-    }
-    return undefined;
-  };
-
-  const direct = formatCmdValue(data.command);
-  if (direct) return direct;
-
-  if (data.action && typeof data.action === "object") {
-    const nested = formatCmdValue((data.action as Record<string, unknown>).command);
-    if (nested) return nested;
-  }
+  const command = formatCommandValue(data.command) ?? formatCommandValue(approvalAction(data).command);
+  if (command) return command;
 
   if (diffs.length === 1) {
     const first = diffs[0]!;

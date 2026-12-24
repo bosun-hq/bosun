@@ -309,6 +309,8 @@ export interface ApprovalItem {
   who: string;
   cwd: string;
   command: string;
+  /** Set by the source when `command` is everything being approved, so it can be answered from its text alone. */
+  commandComplete?: true;
   reason: string;
   state: ApprovalState;
   onceOnly?: boolean;

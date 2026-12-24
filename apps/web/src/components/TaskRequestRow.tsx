@@ -11,8 +11,11 @@ function answerable(source: BosunDataSource, request: WorkTaskRequest): Approval
   const item = source
     .thread(target.threadId)
     ?.items.find(i => i.id === target.itemId || ((i.kind === "approval" || i.kind === "question") && i.requestId === target.itemId));
-  // Only a command is fully visible in a row. Every other approval has more to read before the user signs it.
-  if (item?.kind === "approval") return item.state === "pending" && item.type === "command" && !item.scopeSummary ? item : null;
+  // Only a whole command is fully visible in a row. Every other approval has more to read before the user signs it.
+  if (item?.kind === "approval") {
+    const complete = item.type === "command" && item.commandComplete && !item.scopeSummary && !item.diffs?.length && !item.hosts?.length;
+    return item.state === "pending" && complete ? item : null;
+  }
   if (item?.kind !== "question" || item.state !== "waiting" || item.questions.length !== 1) return null;
   const question = item.questions[0]!;
   return !question.multiSelect && question.options.length > 0 && question.options.length <= MAX_OPTIONS ? item : null;
@@ -62,6 +65,7 @@ export function TaskRequestRow({
         <span className={`bosun-task-request__title${item ? " bosun-task-request__title--full" : " truncate"}`}>
           {full || request.title}
           {item?.kind === "approval" && item.cwd && <small title="工作目录">{item.cwd}</small>}
+          {item?.kind === "approval" && item.reason && <small title="原因">{item.reason}</small>}
         </span>
         <ChevronRight size={14} strokeWidth={1.8} />
       </button>

@@ -227,7 +227,7 @@ export function ProjectScreen({
         </div>
       )}
       {orchestratorOpen && (
-        <TaskOrchestratorModal source={source} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
+        <TaskOrchestratorModal source={source} home={home} onClose={() => setOrchestratorOpen(false)} onCreated={onOpenThread} />
       )}
     </div>
   );

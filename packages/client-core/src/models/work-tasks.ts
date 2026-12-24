@@ -239,7 +239,9 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     const parent = threadById.get(subtask.parentThreadId);
     const child = subtask.childThreadId ? threadById.get(subtask.childThreadId) : undefined;
     const location = child?.location ?? parent?.location;
-    const own = subtaskWorkStatus(subtask.state);
+    // Like any failure, a failed subtask stops asking for the user once its parent session has moved on after it.
+    const settled = subtask.state === "failed" && parent !== undefined && parent.updatedAt > subtask.updatedAt;
+    const own = settled ? "done" : subtaskWorkStatus(subtask.state);
     const inChild = child ? attentionByThread.get(child.id) ?? [] : [];
     const waiting = subtask.state === "waiting_approval" || subtask.state === "waiting_input";
     // An escalated decision repeats what a waiting subtask already asks.

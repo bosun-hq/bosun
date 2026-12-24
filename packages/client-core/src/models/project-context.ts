@@ -66,14 +66,23 @@ export interface ProjectContextEdit {
   added?: readonly ProjectDecision[];
 }
 
-export function applyContextEdit(context: ProjectContext, edit: ProjectContextEdit): ProjectContext {
+/**
+ * `base` is the version the edit was started from. With it, an edited decision that was deleted in the meantime
+ * is kept with the user's text.
+ */
+export function applyContextEdit(context: ProjectContext, edit: ProjectContextEdit, base?: ProjectContext): ProjectContext {
+  const current = new Set(context.decisions.map(d => d.id));
+  // A save can arrive even though it looked failed, and then an added decision is already there.
+  const added = new Map((edit.added ?? []).map(d => [d.id, d.text]));
+  const deletedElsewhere = (base?.decisions ?? []).filter(d => !current.has(d.id) && edit.decisions?.[d.id]?.trim());
   return {
     rev: context.rev,
     goal: (edit.goal ?? context.goal).trim(),
     rules: (edit.rules ?? context.rules).trim(),
     decisions: [
-      ...context.decisions.map(d => ({ ...d, text: (edit.decisions?.[d.id] ?? d.text).trim() })),
-      ...(edit.added ?? []).map(d => ({ ...d, text: d.text.trim() })),
+      ...context.decisions.map(d => ({ ...d, text: (edit.decisions?.[d.id] ?? added.get(d.id) ?? d.text).trim() })),
+      ...deletedElsewhere.map(d => ({ ...d, text: edit.decisions![d.id]!.trim() })),
+      ...(edit.added ?? []).filter(d => !current.has(d.id)).map(d => ({ ...d, text: d.text.trim() })),
     ].filter(d => d.text),
   };
 }

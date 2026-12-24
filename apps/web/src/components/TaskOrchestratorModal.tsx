@@ -7,11 +7,13 @@ import {
   type BosunDataSource,
   type Machine,
   type PermissionMode,
+  type ProjectHome,
   type ProjectInfo,
   type RuntimeId,
   type RuntimeLabel,
   type ThreadId,
 } from "@bosun/client-core";
+import { threadTitle } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { StatusDot } from "./Primitives.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
@@ -133,12 +135,25 @@ interface WorkerDraft {
   prompt: string;
 }
 
+/** The machines and directories a plan may use: those of the project, or all when it has no directory. */
+function planMachines(source: BosunDataSource, home: ProjectHome | undefined): readonly Machine[] {
+  const all = source.machines();
+  if (!home || home.members.length === 0) return all;
+  return all.flatMap(m => {
+    const own = m.projects.filter(p => home.members.some(x => x.machineId === m.id && x.projectId === p.id));
+    return own.length > 0 ? [{ ...m, projects: own }] : [];
+  });
+}
+
 export function TaskOrchestratorModal({
   source,
+  home,
   onClose,
   onCreated,
 }: {
   source: BosunDataSource;
+  /** Keeps the plan inside this project and opens its lead session as a Thread of it. */
+  home?: ProjectHome;
   onClose: () => void;
   onCreated: (threadId: ThreadId) => void;
 }) {
@@ -149,7 +164,7 @@ export function TaskOrchestratorModal({
   }, [source]);
   void sourceRev;
 
-  const machines = source.machines();
+  const machines = planMachines(source, home);
   const onlineMachines = machines.filter(m => m.online);
   const eligibleMachines = orchestratableMachines(machines);
 
@@ -237,7 +252,9 @@ export function TaskOrchestratorModal({
     source.connection() !== "connected"
       ? "当前已离线，重新连接后可发起编排。"
       : eligibleMachines.length === 0
-        ? "暂无在线且已登记项目的机器，请先在设置中连接机器并登记项目。"
+        ? home && home.members.length > 0
+          ? "这个项目所在的机器都不在线，连接后可发起编排。"
+          : "暂无在线且已登记项目的机器，请先在设置中连接机器并登记项目。"
         : null;
 
   const workerIssue = (worker: WorkerDraft): string | null => {
@@ -327,7 +344,7 @@ export function TaskOrchestratorModal({
     }
 
     // Re-validate against live source inventory without non-null assertions or silent rerouting.
-    const liveMachines = source.machines();
+    const liveMachines = planMachines(source, home);
     const liveLead = orchestratableMachines(liveMachines).find(m => m.id === leadMachineId);
     if (!liveLead) {
       setError("所选主控机器已离线或不可用，请重新选择主控机器。");
@@ -421,6 +438,7 @@ export function TaskOrchestratorModal({
         runtimeId: liveLeadRuntime.id,
         ...(liveLeadRuntime.defaultModel ? { model: liveLeadRuntime.defaultModel } : {}),
         permissionMode,
+        ...(home?.chat && liveLead.supportsProjectContext ? { home: home.chat.id, title: threadTitle(goal) } : {}),
         text: prompt,
       });
       onClose();

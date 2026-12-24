@@ -85,7 +85,7 @@ function ContextForm({
       ? `${machine.name} 离线，重新连接后可以修改。`
       : null;
 
-  const merged = applyContextEdit(context, edit);
+  const merged = applyContextEdit(context, edit, draft?.base);
   const same = (a: ProjectContext, b: ProjectContext) =>
     JSON.stringify([a.goal, a.rules, a.decisions]) === JSON.stringify([b.goal, b.rules, b.decisions]);
   const dirty = !same(merged, applyContextEdit(context, {}));
@@ -130,12 +130,15 @@ function ContextForm({
     </label>
   );
 
+  const current = new Map(context.decisions.map(d => [d.id, d.text]));
+  // An added decision that already reached the project is edited like any other.
+  const isAdded = (id: string) => !current.has(id) && edit.added?.some(d => d.id === id);
   const setDecision = (id: string, text: string) => {
-    if (edit.added?.some(d => d.id === id)) update({ ...edit, added: edit.added.map(d => (d.id === id ? { ...d, text } : d)) });
+    if (isAdded(id)) update({ ...edit, added: edit.added!.map(d => (d.id === id ? { ...d, text } : d)) });
     else update({ ...edit, decisions: { ...edit.decisions, [id]: text } });
   };
   const removeDecision = (id: string) => {
-    if (edit.added?.some(d => d.id === id)) update({ ...edit, added: edit.added.filter(d => d.id !== id) });
+    if (isAdded(id)) update({ ...edit, added: edit.added!.filter(d => d.id !== id) });
     else update({ ...edit, decisions: { ...edit.decisions, [id]: "" } });
     if (editing === id) setEditing(null);
   };
@@ -145,10 +148,37 @@ function ContextForm({
     setEditing(id);
   };
 
+  const added = new Map((edit.added ?? []).map(d => [d.id, d.text]));
+  const base = new Map(draft?.base.decisions.map(d => [d.id, d.text]));
+  const editedText = (id: string) => edit.decisions?.[id] ?? added.get(id);
+  /** What happened elsewhere to a decision the user has an unsaved change for. */
+  const changedElsewhere = (id: string): string | null => {
+    const text = edit.decisions?.[id];
+    if (text === undefined || !base.has(id) || current.get(id) === base.get(id)) return null;
+    if (!current.has(id)) return "这一项刚在别处删除，保存后会以你写的为准。";
+    if (current.get(id) === text) return null;
+    return text ? "这一项刚在别处改过，保存后会以你写的为准。" : "这一项刚在别处改过，保存后会删除。";
+  };
   const rows: ProjectDecision[] = [
-    ...context.decisions.map(d => ({ ...d, text: edit.decisions?.[d.id] ?? d.text })).filter(d => d.text || d.id === editing),
-    ...(edit.added ?? []),
+    // A decision the user removed is shown again when it changed elsewhere, so that the newer text is not deleted unseen.
+    ...context.decisions
+      .map(d => ({ ...d, text: d.id !== editing && changedElsewhere(d.id) ? editedText(d.id) || d.text : (editedText(d.id) ?? d.text) }))
+      .filter(d => d.text || d.id === editing),
+    ...(draft?.base.decisions ?? [])
+      .filter(d => !current.has(d.id) && (edit.decisions?.[d.id] || (d.id === editing && edit.decisions?.[d.id] !== undefined)))
+      .map(d => ({ ...d, text: edit.decisions![d.id]! })),
+    ...(edit.added ?? []).filter(d => !current.has(d.id)),
   ];
+  const elsewhereNote = (id: string) => {
+    const text = changedElsewhere(id);
+    return (
+      text && (
+        <span className="bosun-project-context__note" role="status">
+          {text}
+        </span>
+      )
+    );
+  };
   const threads = new Map(source.threads().map(t => [t.id, t.title]));
 
   return (
@@ -173,19 +203,23 @@ function ContextForm({
             {rows.map(d => (
               <li key={d.id} data-testid={`project-decision:${d.id}`}>
                 {editing === d.id ? (
-                  <textarea
-                    className="field"
-                    autoFocus
-                    aria-label="决定"
-                    data-testid="project-decision-input"
-                    placeholder="缓存用 Redis，不用进程内缓存"
-                    disabled={busy}
-                    value={d.text}
-                    onChange={e => setDecision(d.id, e.target.value)}
-                  />
+                  <span className="bosun-project-context__edited">
+                    <textarea
+                      className="field"
+                      autoFocus
+                      aria-label="决定"
+                      data-testid="project-decision-input"
+                      placeholder="缓存用 Redis，不用进程内缓存"
+                      disabled={busy}
+                      value={d.text}
+                      onChange={e => setDecision(d.id, e.target.value)}
+                    />
+                    {elsewhereNote(d.id)}
+                  </span>
                 ) : (
                   <div className="bosun-project-context__decision">
                     <p>{d.text}</p>
+                    {elsewhereNote(d.id)}
                     <span className="bosun-project-context__note">
                       {d.thread && threads.has(d.thread) ? (
                         <button type="button" onClick={() => onOpenThread(d.thread!)}>

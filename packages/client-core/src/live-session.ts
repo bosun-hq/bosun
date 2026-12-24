@@ -84,7 +84,9 @@ import { machineInviteCommand } from "./machine-onboarding.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
   collectAuthoritativeFileDiffs,
+  approvalCwd,
   formatApprovalCommand,
+  isCompleteCommandApproval,
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
@@ -582,8 +584,9 @@ function recordBodyToTimelineItem(
         bindDigest: typeof data.bind === "string" ? data.bind : "",
         type: approvalType,
         who: machineName,
-        cwd: typeof data.cwd === "string" ? data.cwd : "",
+        cwd: approvalCwd(data),
         command: formatApprovalCommand(data, diffs),
+        ...(isCompleteCommandApproval(data) ? { commandComplete: true as const } : {}),
         reason: typeof data.reason === "string" ? data.reason : "",
         state,
         ...(onceOnly ? { onceOnly: true } : {}),
