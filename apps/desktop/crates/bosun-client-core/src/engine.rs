@@ -12628,7 +12628,9 @@ fn apply_verified_record_body(
             }
         }
         "notice" | "error" => {
-            if kind == "error" {
+            // While the runtime retries, the run goes on.
+            let failed = kind == "error" && data["willRetry"] != true;
+            if failed {
                 d.active_run_items.remove(thread_id);
                 if let Some(stream) = d.thread_streams.get_mut(thread_id) {
                     stream.assistant = None;
@@ -12650,7 +12652,7 @@ fn apply_verified_record_body(
                 .to_owned();
             let view = TimelineItemView::Notice {
                 id: item_id.clone(),
-                tone: if kind == "error" {
+                tone: if failed {
                     NoticeTone::Error
                 } else {
                     NoticeTone::Info

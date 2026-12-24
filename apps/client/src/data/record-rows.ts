@@ -221,6 +221,8 @@ export function errorRow(body: RecordBody): NoticeItem | undefined {
   const coded = failure ? undefined : knownNotice(data);
   if (coded) return coded.form === "hidden" ? undefined : { kind: "notice", id, tone: coded.tone, icon: coded.icon, title: coded.title, body: coded.body };
   const message = text(data.message);
+  // The run went on, so it is not a failure.
+  if (data.willRetry === true) return { kind: "notice", id, tone: "neutral", icon: "stop", title: "运行时遇到临时错误，已自动重试", body: message };
   return { kind: "notice", id, tone: "danger", icon: "alert", title: (Object.hasOwn(errorTitles, failure) ? errorTitles[failure] : undefined) ?? errorTitles.unknown!, body: message };
 }
 

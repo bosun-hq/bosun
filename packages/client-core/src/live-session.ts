@@ -883,7 +883,7 @@ function recordBodyToTimelineItem(
       return {
         kind: "notice",
         id: body.item,
-        tone: body.kind === "error" ? "danger" : "info",
+        tone: body.kind === "error" && data.willRetry !== true ? "danger" : "info",
         ...noticeText(body.kind, data, nameOf),
         ts,
       };

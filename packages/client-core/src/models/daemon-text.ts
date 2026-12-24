@@ -166,6 +166,8 @@ export interface NoticeText {
 export function noticeText(kind: "notice" | "error", data: Record<string, unknown>, nameOf?: MachineNameOf): NoticeText {
   const written = daemonText(text(data.body) || text(data.message) || text(data.text), nameOf);
   const title = daemonText(text(data.title), nameOf);
+  // The run went on, so it is not a failure.
+  if (data.willRetry === true) return { title: "运行时遇到临时错误，已自动重试", body: written };
   if (kind === "error") return { title: title || "运行异常", body: written || errorClassText(text(data.class)) };
   switch (data.code) {
     case "settings_changed":
