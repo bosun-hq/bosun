@@ -6,7 +6,7 @@ import {
   type RuntimeQuotaWindow,
   type RuntimeSummary,
 } from "@bosun/identity";
-import { ProtocolError } from "@bosun/protocol";
+import { ProtocolError, WORKSPACE_CLEANUP_DELAYS } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -18,6 +18,7 @@ import {
 } from "./models/diff-parser.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import type { FetchLike } from "./web-account.ts";
+import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
   ApprovalDecision,
@@ -57,6 +58,7 @@ import type {
   UsageRange,
   UsageSnapshot,
   WaitingKind,
+  WorkspaceCleanupAfter,
   WorkspaceMode,
 } from "./types.ts";
 
@@ -186,6 +188,7 @@ interface RustMachineView {
   supportsProjectChat?: boolean;
   supportsProjectContext?: boolean;
   usage?: unknown;
+  workspaceCleanup?: string | null;
   runtimes: RustRuntimeStatus[];
 }
 
@@ -784,6 +787,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const singleMachine = (this.snapshot?.state.machines?.length ?? 0) <= 1;
       const machineLastSeen = validBridgeTimestamp(m.lastSeenMs);
       const parsedUsage = machineLastSeen !== undefined ? readUsageSummary(m.usage, machineLastSeen) : undefined;
+      const workspaceCleanup = WORKSPACE_CLEANUP_DELAYS.find(delay => delay === m.workspaceCleanup);
       return {
         id: m.id,
         name: m.name,
@@ -797,6 +801,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
+        ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
@@ -1180,13 +1185,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               ...(o.description ? { description: o.description } : {}),
             }))
           : [];
+        const signedQuestions = parseQuestionPrompts(raw.questions);
         const qItem: QuestionItem = {
           kind: "question",
           id: requestId,
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
-          state: raw.answered ? "answered" : "waiting",
-          questions: [
+          state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
               header: "确认项",
@@ -1726,8 +1732,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
   }
 
-  async editQueued(_threadId: ThreadId, _queuedId: string, _text: string): Promise<void> {
-    // Queue editing not yet exposed as a separate ClientAction in Rust engine.
+  async editQueued(threadId: ThreadId, queuedId: string, text: string): Promise<void> {
+    await this.dispatchAction({ kind: "editQueued", threadId, queuedId, text });
   }
 
   async removeQueued(threadId: ThreadId, queuedId: string): Promise<void> {
@@ -1744,6 +1750,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       threadId,
       requestId: itemId,
       decision,
+      ...(feedback ? { feedback } : {}),
     });
     return {
       decision,
@@ -1755,13 +1762,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async answerQuestion(threadId: ThreadId, itemId: string, answer: QuestionAnswer | null): Promise<void> {
-    const first = answer ? Object.values(answer)[0] : undefined;
     await this.dispatchAction({
       kind: "answerQuestion",
       threadId,
       requestId: itemId,
-      selected: first?.selected ?? [],
-      freeform: first?.other ?? null,
+      ...(answer ? { answers: answer } : { skip: true }),
     });
   }
 
@@ -1802,8 +1807,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
   }
 
-  async declineSecret(_threadId: ThreadId, _itemId: string): Promise<void> {
-    // Decline handled locally if unsupported by remote engine.
+  async declineSecret(threadId: ThreadId, itemId: string): Promise<void> {
+    await this.dispatchAction({ kind: "declineSecret", threadId, requestId: itemId });
   }
 
   private findSubtaskThreadId(subtaskId: string): string {
@@ -1905,8 +1910,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
   }
 
-  async setWorkspaceCleanup(): Promise<void> {
-    // Managed by daemon policy.
+  async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {
+    await this.dispatchAction({ kind: "setWorkspaceCleanup", machineId, after });
   }
 
   async sendDesktopEmailOtp(serviceUrl: string, email: string): Promise<void> {

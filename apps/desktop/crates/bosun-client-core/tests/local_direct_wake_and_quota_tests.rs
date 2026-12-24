@@ -61,6 +61,7 @@ struct MockLocalDaemonState {
     received_ops: Vec<String>,
     disc_seq: u64,
     claude_remaining: f64,
+    cleanup_after: String,
 }
 
 impl MockLocalDaemonState {
@@ -77,6 +78,7 @@ impl MockLocalDaemonState {
             received_ops: Vec::new(),
             disc_seq: 1,
             claude_remaining: 0.42,
+            cleanup_after: "2h".into(),
         }
     }
 
@@ -92,6 +94,7 @@ impl MockLocalDaemonState {
             "name": "Local MacBook Pro",
             "os": "macOS",
             "at": now,
+            "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
             "runtimes": [
                 {
                     "id": "claude",
@@ -497,6 +500,16 @@ fn spawn_mock_local_relay(
                                             "reason": "applied",
                                         })
                                     }
+                                    "workspace_cleanup_settings" => {
+                                        guard.cleanup_after = body["after"].as_str().unwrap().into();
+                                        extra_disc = Some(guard.build_disc_envelope());
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": "accepted",
+                                            "disposition": "applied",
+                                        })
+                                    }
                                     "runtime_refresh" => {
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
@@ -635,6 +648,22 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
         .await,
         "quota_refresh must propagate updated real window remaining value"
     );
+
+    // The saved cleanup delay reaches the daemon and the machine view reports what it holds.
+    let cleanup = || {
+        let st = engine1.state();
+        st.machines.iter().find(|m| m.id == daemon_device_id).unwrap().workspace_cleanup.clone()
+    };
+    assert_eq!(cleanup().as_deref(), Some("2h"));
+    engine1
+        .dispatch(ClientAction::SetWorkspaceCleanup {
+            machine_id: daemon_device_id.clone(),
+            after: "6h".into(),
+        })
+        .await
+        .expect("set workspace cleanup");
+    assert_eq!(daemon_state.lock().unwrap().cleanup_after, "6h");
+    assert_eq!(cleanup().as_deref(), Some("6h"));
 
     // Verify Track 2: Real Wake/Cron CRUD over local-relay.sock
     let created1 = match engine1

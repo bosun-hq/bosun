@@ -70,6 +70,7 @@ import {
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
 import { machineInviteCommand } from "./machine-onboarding.ts";
+import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
   collectAuthoritativeFileDiffs,
   formatApprovalCommand,
@@ -119,7 +120,6 @@ import type {
   PlanReviewItem,
   QuestionAnswer,
   QuestionItem,
-  QuestionPrompt,
   RuntimeId,
   RuntimeLabel,
   SecretDelivery,
@@ -538,23 +538,7 @@ function recordBodyToTimelineItem(
       };
     }
     case "question": {
-      const rawQuestions = Array.isArray(data.questions) ? data.questions : [];
-      const questions: QuestionPrompt[] = rawQuestions
-        .filter((q): q is Record<string, unknown> => Boolean(q && typeof q === "object"))
-        .map((q, idx) => ({
-          id: typeof q.id === "string" ? q.id : `q_${idx}`,
-          header: typeof q.header === "string" ? q.header : "确认项",
-          prompt: typeof q.prompt === "string" ? q.prompt : "",
-          multiSelect: Boolean(q.multiSelect ?? q.multi_select),
-          allowOther: Boolean(q.allowOther ?? q.allow_other),
-          options: Array.isArray(q.options)
-            ? (q.options as Record<string, unknown>[]).map(o => ({
-                label: typeof o.label === "string" ? o.label : "",
-                ...(typeof o.description === "string" ? { description: o.description } : {}),
-                ...(o.recommended === true ? { recommended: true } : {}),
-              }))
-            : [],
-        }));
+      const questions = parseQuestionPrompts(data.questions);
       const qState: QuestionItem["state"] = body.status === "waiting"
         ? "waiting"
         : body.status === "completed"

@@ -36,6 +36,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
                 RuntimeStatusView {
@@ -172,6 +173,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             supports_project_context: true,
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
+            workspace_cleanup: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
                 RuntimeStatusView {
@@ -376,6 +378,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             TimelineItemView::QuestionCard {
                 id: "itm_q1".into(),
                 request_id: "q_artifact_viewer".into(),
+                bind: None,
+                questions: vec![],
+                skipped: false,
                 prompt: "How should GPUI Desktop open HTML/site artifacts when clicked?".into(),
                 multi_select: false,
                 options: vec![
