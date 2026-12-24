@@ -1897,4 +1897,31 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
     ]);
     bridge.close();
   });
+
+  test("WebLiveSession.createThread sends the files with the first message and declares a project's main chat", async () => {
+    const session = new WebLiveSession({
+      relayUrl: "ws://127.0.0.1:8787/ws",
+      accountId: createAccount().keys.account,
+      keyStore: new MemoryDeviceKeyStore(),
+      localStore: new MemoryLocalStore(),
+    });
+    const created: Record<string, unknown>[] = [];
+    const sent: unknown[][] = [];
+    Object.assign(session, {
+      signDispatchAndAwaitAck: async (_machine: string, body: Record<string, unknown>) => void created.push(body),
+      followThread: async () => {},
+      sendMessage: async (...args: unknown[]) => void sent.push(args),
+    });
+    const file = { id: "att_1", name: "notes.txt", mimeType: "text/plain", size: 2 } as never;
+    const base = { machineId: "dev_a", workspaceMode: "scratch", runtimeId: "claude", permissionMode: "auto_edit" } as const;
+    const plain = await session.createThread({ ...base, text: "", attachments: [file] });
+    expect(sent).toEqual([[plain, "", [file]]]);
+    expect(created[0]).not.toHaveProperty("role");
+
+    const chat = await session.createThread({ ...base, role: "project", title: "接口性能", text: "" });
+    expect(created[1]).toMatchObject({ role: "project", title: "接口性能", project: null });
+    expect(session.threads().find(t => t.id === chat)).toMatchObject({ role: "project", title: "接口性能" });
+    expect(sent).toHaveLength(1);
+    session.close();
+  });
 });

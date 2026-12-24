@@ -26,6 +26,8 @@ export function ChoiceSelect<T extends string = string>({
   emptyLabel = "—",
   align = "end",
   onOpen,
+  trigger,
+  triggerClassName,
 }: {
   value: T;
   options: readonly ChoiceOption<T>[];
@@ -38,6 +40,9 @@ export function ChoiceSelect<T extends string = string>({
   emptyLabel?: string;
   align?: "start" | "end";
   onOpen?: () => void;
+  /** Replaces the selected label, for a control that opens a menu of actions. */
+  trigger?: React.ReactNode;
+  triggerClassName?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
@@ -211,7 +216,7 @@ export function ChoiceSelect<T extends string = string>({
         data-testid={testId}
         data-value={value}
         disabled={disabled}
-        className={`bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${compact ? " bosun-choice__trigger--compact" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
+        className={triggerClassName ?? `bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${compact ? " bosun-choice__trigger--compact" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
         onMouseDown={e => e.stopPropagation()}
         onClick={e => {
           e.stopPropagation();
@@ -220,13 +225,17 @@ export function ChoiceSelect<T extends string = string>({
         }}
         onKeyDown={handleKeyDown}
       >
-        <span className="truncate bosun-choice__label">{displayLabel}</span>
-        <ChevronsUpDown
-          size={12}
-          strokeWidth={1.8}
-          aria-hidden="true"
-          style={{ color: "var(--subtitle)", flexShrink: 0 }}
-        />
+        {trigger ?? (
+          <>
+            <span className="truncate bosun-choice__label">{displayLabel}</span>
+            <ChevronsUpDown
+              size={12}
+              strokeWidth={1.8}
+              aria-hidden="true"
+              style={{ color: "var(--subtitle)", flexShrink: 0 }}
+            />
+          </>
+        )}
       </button>
 
       {open && !disabled && typeof document !== "undefined" &&

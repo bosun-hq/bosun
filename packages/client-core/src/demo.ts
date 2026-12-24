@@ -177,6 +177,7 @@ export class DemoDataSource implements BosunDataSource {
         workspaceCleanup: "24h",
         supportsWorktree: true,
         supportsScratch: true,
+        supportsProjectChat: true,
         disabledRuntimes: ["grok"],
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/Users/demo/Desktop/project/bosun", remote: "github.com/bosun-hq/bosun", branch: "feat/web-push", dirty: true },
@@ -258,6 +259,7 @@ export class DemoDataSource implements BosunDataSource {
         workspaceCleanup: "24h",
         supportsWorktree: true,
         supportsScratch: true,
+        supportsProjectChat: true,
         projects: [
           { id: "prj_inference", name: "inference-engine", path: "/srv/ml/inference-engine", branch: "fix/kv-cache", dirty: true },
         ],
@@ -309,6 +311,7 @@ export class DemoDataSource implements BosunDataSource {
         workspaceCleanup: "24h",
         supportsWorktree: true,
         supportsScratch: true,
+        supportsProjectChat: true,
         projects: [
           { id: "prj_bosun", name: "bosun", path: "/srv/ci/bosun", remote: "github.com/bosun-hq/bosun", branch: "main", dirty: false },
         ],
@@ -373,6 +376,7 @@ export class DemoDataSource implements BosunDataSource {
 
     this.seedThreads(t);
     this.seedAutomation(t);
+    this.seedProjectChat(t);
   }
 
   private seedAutomation(t: number): void {
@@ -720,6 +724,109 @@ export class DemoDataSource implements BosunDataSource {
         ],
       },
     ];
+  }
+
+  private seedProjectChat(t: number): void {
+    const id = "thr_bosun_main";
+    const subtask = (
+      input: Pick<SubtaskItem, "id" | "title" | "state" | "runtime" | "summary"> & Partial<SubtaskItem>,
+    ): SubtaskItem => ({
+      kind: "subtask",
+      parentThreadId: id,
+      parentThreadTitle: "bosun",
+      machineId: "dev_macbook_pro",
+      machine: "MacBook Pro",
+      machineOnline: true,
+      updatedAt: t - 2 * MINUTE,
+      ts: t - 50 * MINUTE,
+      ...input,
+    });
+    const say = (kind: "user" | "assistant", itemId: string, minutesAgo: number, md: string): TimelineItem =>
+      kind === "user"
+        ? { kind, id: itemId, md, ts: t - minutesAgo * MINUTE, from: "这台设备" }
+        : { kind, id: itemId, md, ts: t - minutesAgo * MINUTE, streaming: false };
+    this.threadsMap.set(id, {
+      summary: {
+        id,
+        role: "project",
+        createdAt: t - 3 * DAY,
+        title: "bosun",
+        location: {
+          machineId: "dev_macbook_pro",
+          machineName: "MacBook Pro",
+          runtimeId: "claude",
+          runtime: "Claude Code",
+          project: "bosun",
+          projectId: "prj_bosun",
+          path: "/Users/demo/Desktop/project/bosun",
+          branch: "main",
+          workspaceMode: "main",
+          model: "claude-sonnet-4-6",
+          effort: "medium",
+          permissionMode: "auto_edit",
+        },
+        updatedAt: t - 2 * MINUTE,
+        badge: null,
+        unread: 0,
+        messageCount: 7,
+        waiting: [],
+        pinned: true,
+        running: false,
+        lastPreview: "发布流程和 iOS 检查同时在修",
+      },
+      queued: [],
+      contextUsedTokens: 21_400,
+      contextLimitTokens: 200_000,
+      changedFiles: [],
+      items: [
+        say("user", "itm_pm_u1", 64, "登录页在小屏上按钮被挡住了，修一下"),
+        say("assistant", "itm_pm_a1", 63, "好，我开了一个任务来修，会在 375 宽的屏幕上验证。"),
+        subtask({
+          id: "sub_pm_login",
+          title: "修复小屏登录按钮被遮挡",
+          state: "done",
+          runtime: "Codex",
+          summary: "按钮改为跟随内容滚动，375 和 320 宽都已验证",
+          updatedAt: t - 31 * MINUTE,
+          ts: t - 62 * MINUTE,
+        }),
+        say("assistant", "itm_pm_a2", 30, "登录按钮已经修好，375 和 320 宽的屏幕上都能点到。"),
+        say("user", "itm_pm_u2", 12, "发布流程坏了，顺便把 iOS 检查也弄稳定"),
+        say("assistant", "itm_pm_a3", 11, "这是两件独立的事，我分成两个任务同时做。"),
+        subtask({
+          id: "sub_pm_release",
+          title: "修复打标签后的发布流程",
+          state: "running",
+          runtime: "Claude Code",
+          currentAction: "签名步骤已通过，等当前提交的检查跑完",
+          summary: "签名步骤已通过，等当前提交的检查跑完",
+          ts: t - 11 * MINUTE,
+        }),
+        subtask({
+          id: "sub_pm_ios",
+          title: "让 iOS 检查稳定下来",
+          state: "running",
+          runtime: "Codex",
+          currentAction: "正在对比最近三次失败的日志",
+          summary: "正在对比最近三次失败的日志",
+          ts: t - 11 * MINUTE,
+        }),
+      ],
+    });
+    for (const [subtaskId, prNumber, state] of [
+      ["sub_pm_login", 408, "passed"],
+      ["sub_pm_release", 410, "watching"],
+    ] as const) {
+      this.deliveryWatchesList.push({
+        ...this.deliveryWatchesList[0]!,
+        id: `watch_${subtaskId}`,
+        threadId: id,
+        subtaskId,
+        prNumber,
+        prUrl: `https://github.com/bosun/bosun/pull/${prNumber}`,
+        state,
+      });
+    }
   }
 
   private seedThreads(t: number): void {
@@ -1818,6 +1925,8 @@ export function deriveWebPushCekAndNonce(
     return snap;
   }
 
+  readonly sendsFiles = true;
+
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
     const snap = this.getThreadOrThrow(threadId);
     const ts = this.now();
@@ -2193,7 +2302,7 @@ export function deriveWebPushCekAndNonce(
     const meta = runtimeMeta(input.runtimeId);
     const ts = this.now();
     const id = `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const title = input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
+    const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
     const effectiveMode: PermissionMode = input.runtimeId === "agy"
       ? "approval_required"
@@ -2202,6 +2311,8 @@ export function deriveWebPushCekAndNonce(
     const snap: ThreadSnapshot = {
       summary: {
         id,
+        ...(input.role ? { role: input.role } : {}),
+        createdAt: ts,
         title,
         location: {
           machineId: machine.id,
@@ -2219,7 +2330,7 @@ export function deriveWebPushCekAndNonce(
           permissionMode: effectiveMode,
         },
         updatedAt: ts,
-        badge: "running",
+        badge: input.text.trim() ? "running" : null,
         unread: 0,
         messageCount: 1,
         waiting: [],

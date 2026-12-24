@@ -130,7 +130,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               type="button"
               data-testid={`task-child:${task.id}`}
               className="btn btn--ghost btn--sm"
-              style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
               onClick={() => {
                 if (onOpenSubtask) onOpenSubtask(task.parentThreadId, task);
                 else onOpenThread(task.childThreadId!);
@@ -144,7 +143,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               type="button"
               data-testid={`task-stop:${task.id}`}
               className="btn btn--secondary btn--sm"
-              style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
               disabled={busy}
               onClick={() => void runAction(() => source.cancelSubtask(task.id))}
             >
@@ -156,7 +154,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               type="button"
               data-testid={`task-retry:${task.id}`}
               className="btn btn--secondary btn--sm"
-              style={{ minHeight: 28, padding: "0 10px", fontSize: 12 }}
               disabled={busy || targetOffline}
               onClick={() => void runAction(() => source.retrySubtask!(task.id))}
             >
@@ -176,7 +173,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               type="button"
               data-testid={`task-approve:${task.id}`}
               className="btn btn--primary btn--sm"
-              style={{ minHeight: 30, padding: "0 12px" }}
               disabled={busy}
               onClick={() => void runAction(() => source.approveSubtask(task.id, "approve_once"))}
             >
@@ -186,7 +182,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               type="button"
               data-testid={`task-decline:${task.id}`}
               className="btn btn--secondary btn--sm"
-              style={{ minHeight: 30, padding: "0 12px" }}
               disabled={busy}
               onClick={() => void runAction(() => source.approveSubtask(task.id, "decline"))}
             >
@@ -207,7 +202,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 type="button"
                 data-testid={`task-reply-open:${task.id}`}
                 className="btn btn--secondary btn--sm"
-                style={{ minHeight: 30, padding: "0 12px" }}
                 onClick={() => setReplyOpen(true)}
               >
                 回复子任务
@@ -216,7 +210,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 type="button"
                 data-testid={`task-answer:${task.id}`}
                 className="btn btn--ghost btn--sm"
-                style={{ minHeight: 30, padding: "0 10px" }}
                 onClick={() => onOpenThread(task.parentThreadId)}
               >
                 去父会话回复
@@ -249,7 +242,6 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 type="button"
                 data-testid={`task-reply-send:${task.id}`}
                 className="btn btn--primary btn--sm"
-                style={{ minHeight: 32, padding: "0 12px" }}
                 disabled={busy || !replyDraft.trim()}
                 onClick={() => {
                   const text = replyDraft.trim();

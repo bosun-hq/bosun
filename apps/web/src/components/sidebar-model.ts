@@ -11,7 +11,7 @@ import {
 } from "@bosun/client-core";
 
 export type TaskStatus = "waiting" | "running" | "review" | "todo" | "idle";
-export type SidebarGroupMode = "project" | "machine" | "status";
+export type SidebarGroupMode = "recent" | "project" | "machine" | "status";
 export type SidebarStatusFilter = "all" | "attention" | "running" | "todo";
 
 export interface SidebarFilterState {
@@ -22,6 +22,7 @@ export interface SidebarFilterState {
 }
 
 export const DEFAULT_GROUP_LIMIT = 5;
+export const RECENT_LIMIT = 12;
 
 export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
   waiting: "等你处理",
@@ -32,6 +33,7 @@ export const TASK_STATUS_LABEL: Readonly<Record<TaskStatus, string>> = {
 };
 
 export const GROUP_MODE_LABEL: Readonly<Record<SidebarGroupMode, string>> = {
+  recent: "最近",
   project: "按项目",
   machine: "按机器",
   status: "按状态",
@@ -297,6 +299,36 @@ export function buildSidebarGroups(input: {
     }
     return true;
   });
+
+  if (filter.groupBy === "recent") {
+    if (filtered.length === 0) return [];
+    // Pinned sessions stand on their own, unless a filter turns the list into search results.
+    const pinned = hasFilter ? [] : sortGroupThreads(filtered.filter(t => t.pinned));
+    const rest = [...filtered].filter(t => !pinned.includes(t)).sort((a, b) => b.updatedAt - a.updatedAt);
+    return ([["pinned", "置顶", pinned], ["recent", "会话", rest]] as const).flatMap(([key, name, list]) =>
+      list.length === 0
+        ? []
+        : [
+            {
+              key,
+              kind: "recent" as const,
+              name,
+              machineIds: [...new Set(list.map(t => t.location.machineId))],
+              presence: "none" as const,
+              secondLine: "",
+              threads: [...list],
+              ...foldGroupThreads([...list], statusOf, {
+                expanded: hasQuery || key === "pinned" || expandedGroups.has(key),
+                selectedId,
+                limit: RECENT_LIMIT,
+              }),
+              counts: countGroup(list, statusOf),
+              showMachineOnRows: false,
+              showProjectOnRows: true,
+            },
+          ],
+    );
+  }
 
   if (filter.groupBy === "status") {
     const buckets = new Map<TaskStatus, ThreadSummary[]>();

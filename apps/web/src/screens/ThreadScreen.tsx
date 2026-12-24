@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -22,12 +22,15 @@ import {
   type PendingAttachment,
   type SubtaskItem,
   type ThreadId,
+  type WorkTaskTarget,
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
+import type { ProjectTool } from "./TasksTab.tsx";
+import { DispatchedTasks, groupDispatched } from "../components/DispatchedTasks.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
 import { QueuedBubbles } from "../components/QueuedBubbles.tsx";
@@ -39,7 +42,6 @@ import {
   QuestionCard,
   ReasoningRow,
   SecretCard,
-  SubtaskOrchestrationGroup,
   ToolRunCard,
 } from "../components/TimelineCards.tsx";
 
@@ -74,7 +76,8 @@ export function ThreadScreen({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
-  onManageWakes,
+  onOpenProjectTool,
+  tabs,
 }: {
   source: BosunDataSource;
   threadId: ThreadId;
@@ -100,13 +103,15 @@ export function ThreadScreen({
   onSwitchPaneThread?: (threadId: ThreadId) => void;
   onCloseFind?: () => void;
   onBack: () => void;
-  onOpenThread?: (threadId: ThreadId) => void;
+  onOpenThread?: (threadId: ThreadId, itemId?: string) => void;
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
-  onManageWakes?: (threadId: ThreadId) => void;
+  onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
+  /** Shown under the header, above the messages. */
+  tabs?: React.ReactNode;
 }) {
   const snapshot = source.thread(threadId);
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
@@ -164,6 +169,14 @@ export function ThreadScreen({
     }
   }, [focusSeq, threadId]);
 
+  // A project's main chat opens at its newest message and follows new ones, unless the user scrolled up to read.
+  const followsNewest = Boolean(tabs);
+  const atNewest = useRef(true);
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (followsNewest && el && atNewest.current && !focusItemId) el.scrollTop = el.scrollHeight;
+  }, [followsNewest, focusItemId, snapshot]);
+
   const mentionFiles = useMemo(() => {
     if (!snapshot) return [];
     const set = new Set<string>(snapshot.changedFiles ?? []);
@@ -188,8 +201,14 @@ export function ThreadScreen({
   }
 
   const { summary, items, queued } = snapshot;
-  const threadSubtasks = items.filter((i): i is SubtaskItem => i.kind === "subtask");
-  const firstSubtaskId = threadSubtasks[0]?.id ?? null;
+  const openTaskThread = (id: ThreadId, itemId?: string) => {
+    if (id === threadId && itemId) jumpToItem(itemId);
+    else onOpenThread?.(id, itemId);
+  };
+  const openTaskTarget = (target: WorkTaskTarget) => {
+    if (target.type === "thread") openTaskThread(target.threadId, target.itemId);
+    else onOpenProjectTool?.(target.threadId, target.type);
+  };
 
   const currentModelChoice: ModelChoice = {
     runtimeId: summary.location.runtimeId,
@@ -246,6 +265,8 @@ export function ThreadScreen({
       return true;
     });
   }, [items, findNeedle]);
+
+  const dispatchedGroups = useMemo(() => groupDispatched(visibleItems), [visibleItems]);
 
   const workspaceLabel =
     summary.location.workspaceMode === "worktree" ? "隔离工作树" :
@@ -380,6 +401,8 @@ export function ThreadScreen({
         </header>
       )}
 
+      {tabs}
+
       {!desktop && parentBreadcrumb && (
         <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">
           <button
@@ -450,7 +473,14 @@ export function ThreadScreen({
         </div>
       )}
 
-      <div ref={scrollRef} className="scroll-body">
+      <div
+        ref={scrollRef}
+        className="scroll-body"
+        onScroll={e => {
+          const el = e.currentTarget;
+          atNewest.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+        }}
+      >
         <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           {visibleItems.map(item => {
             switch (item.kind) {
@@ -555,23 +585,20 @@ export function ThreadScreen({
                   />
                 );
 
-              case "subtask":
-                if (item.id !== firstSubtaskId) return null;
+              case "subtask": {
+                const group = dispatchedGroups.get(item.id) ?? [];
+                if (group.length === 0) return null;
                 return (
-                  <SubtaskOrchestrationGroup
-                    key={`subtasks-${threadId}`}
-                    title="子任务编排"
-                    subtasks={threadSubtasks}
-                    testId="thread-subtasks-panel"
-                    {...(activeRightChildId !== undefined ? { activeRightChildId } : {})}
-                    {...(onOpenThread ? { onOpenThread } : {})}
+                  <DispatchedTasks
+                    key={`dispatched-${item.id}`}
+                    subtasks={group}
+                    source={source}
+                    onOpenTarget={openTaskTarget}
+                    onOpenThread={openTaskThread}
                     {...(onOpenSubtask ? { onOpenSubtask } : {})}
-                    onReply={(id, text) => source.replyToSubtask(id, text)}
-                    onApprove={(id, dec) => source.approveSubtask(id, dec)}
-                    onCancel={id => source.cancelSubtask(id)}
-                    {...(source.retrySubtask ? { onRetry: id => source.retrySubtask!(id) } : {})}
                   />
                 );
+              }
 
               case "artifact":
                 return (
@@ -656,7 +683,7 @@ export function ThreadScreen({
         {...(machine ? { machineOnline: machine.online } : {})}
         desktop={desktop}
         secondary={secondary}
-        {...(onManageWakes ? { onManage: onManageWakes } : {})}
+        {...(onOpenProjectTool ? { onManage: (id: ThreadId) => onOpenProjectTool(id, "schedules") } : {})}
       />
 
       <MobileComposer
@@ -668,6 +695,7 @@ export function ThreadScreen({
         inThread
         desktop={desktop}
         mentionFiles={mentionFiles}
+        sendsFiles={Boolean(source.sendsFiles)}
         pendingApprovalCount={pendingApprovals.length}
         meta={{
           machineName: summary.location.machineName,

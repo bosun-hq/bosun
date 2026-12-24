@@ -83,6 +83,8 @@ export interface Machine {
   workspaceCleanup?: WorkspaceCleanupAfter;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
+  /** True when the machine can run the main chat of a project. */
+  supportsProjectChat?: boolean;
 }
 
 export interface ModelOption {
@@ -136,6 +138,9 @@ export interface ThreadLocation {
 export interface ThreadSummary {
   id: ThreadId;
   parentThreadId?: ThreadId;
+  /** `project` marks a session made to be the main chat of its project. */
+  role?: "project";
+  createdAt?: number;
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
@@ -620,6 +625,9 @@ export interface CreateThreadInput {
   effort?: string;
   fast?: boolean;
   permissionMode: PermissionMode;
+  /** Makes this the main chat of the project, named `title`. */
+  role?: "project";
+  title?: string;
   text: string;
   attachments?: PendingAttachment[];
 }
@@ -655,6 +663,8 @@ export interface BosunDataSource {
   refreshMachines?(): Promise<void>;
   subscribe(listener: (event: DataEvent) => void): () => void;
 
+  /** True when files sent with a message reach the machine. */
+  readonly sendsFiles?: boolean;
   sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   steer(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;
   queueMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void>;

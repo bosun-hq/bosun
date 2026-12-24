@@ -35,8 +35,7 @@ export const WORK_TASK_STATUS_LABEL: Readonly<Record<WorkTaskStatus, string>> = 
 /** Where one tap takes the user to answer a request. */
 export type WorkTaskTarget =
   | { type: "thread"; threadId: ThreadId; itemId?: string }
-  | { type: "plans" }
-  | { type: "schedules" };
+  | { type: "plans" | "schedules"; threadId: ThreadId };
 
 export interface WorkTaskRequest {
   id: string;
@@ -171,13 +170,13 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   const subtaskIds = new Set(input.subtasks.map(s => s.id));
   for (const decision of input.childDecisions ?? []) {
     if (decision.state !== "pending_user") continue;
-    const request: WorkTaskRequest = { id: decision.id, label: "待决定", title: decision.question, target: { type: "plans" } };
+    const request: WorkTaskRequest = { id: decision.id, label: "待决定", title: decision.question, target: { type: "plans", threadId: decision.parentThreadId } };
     if (subtaskIds.has(decision.subtaskId)) push(decisionsBySubtask, decision.subtaskId, request);
     else push(recordsByThread, decision.parentThreadId, request);
   }
   for (const plan of input.plans ?? []) {
     if (plan.status !== "waiting_user" && plan.status !== "revision_requested") continue;
-    push(recordsByThread, plan.threadId, { id: plan.id, label: "待确认计划", title: plan.title, target: { type: "plans" } });
+    push(recordsByThread, plan.threadId, { id: plan.id, label: "待确认计划", title: plan.title, target: { type: "plans", threadId: plan.threadId } });
   }
 
   const waitsByThread = new Map<ThreadId, string[]>();
@@ -185,7 +184,15 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
   // Only the newest run of a check counts: an older failure was replaced by it.
   const newestWatch = new Map<string, DeliveryWatchRecord>();
   for (const watch of input.deliveryWatches ?? []) {
-    const key = JSON.stringify([watch.threadId, watch.kind, watch.repo, watch.workflow, watch.environment]);
+    const key = JSON.stringify([
+      watch.threadId,
+      watch.subtaskId,
+      watch.kind,
+      watch.repo,
+      watch.prNumber,
+      watch.workflow,
+      watch.environment,
+    ]);
     const seen = newestWatch.get(key);
     if (!seen || watch.updatedAtMs > seen.updatedAtMs) newestWatch.set(key, watch);
   }
@@ -204,7 +211,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
           id: watch.id,
           label: watch.state === "failed" ? `${label} 失败` : `${label} 超时`,
           title: watch.failureReason ?? watch.workflow,
-          target: { type: "plans" },
+          target: { type: "plans", threadId: watch.threadId },
         },
       });
     }
@@ -214,7 +221,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     if (job.state === "exhausted") {
       push(failuresByThread, job.threadId, {
         at: job.updatedAtMs,
-        request: { id: job.id, label: "定时任务失败", title: job.title, target: { type: "schedules" } },
+        request: { id: job.id, label: "定时任务失败", title: job.title, target: { type: "schedules", threadId: job.threadId } },
       });
     } else if (job.state === "waiting_online") {
       timerByThread.set(job.threadId, "定时任务等机器上线");
@@ -269,6 +276,8 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
     if (subtaskByChild.has(thread.id)) continue;
     const running = thread.running || thread.badge === "running";
     const requests = [...(attentionByThread.get(thread.id) ?? []), ...(recordsByThread.get(thread.id) ?? [])];
+    // A main chat hands out work and is not work itself, so it only shows up when it asks for something.
+    if (thread.role === "project" && requests.length === 0) continue;
     // A failure stops asking for the user once the session has moved on after it.
     if (!running) {
       for (const failure of failuresByThread.get(thread.id) ?? []) {

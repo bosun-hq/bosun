@@ -712,6 +712,16 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt">;
+
+/** The parts of a thread header that never change after the thread was created. */
+function readThreadIdentity(header: Record<string, unknown>): ThreadIdentity {
+  return {
+    ...(header.role === "project" ? { role: "project" as const } : {}),
+    ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
+  };
+}
+
 export class WebLiveSession implements BosunDataSource {
   readonly mode = "live" as const;
   readonly accountId: string;
@@ -1280,12 +1290,14 @@ export class WebLiveSession implements BosunDataSource {
       }
       const items: TimelineItem[] = [];
       let restoredRuntimeEpoch: number | undefined;
+      let restoredIdentity: ThreadIdentity = {};
       let restoredProjectPath = "";
       for (const rec of state.records) {
         const body = rec.item as RecordBody;
         const pos = { epoch: rec.epoch, seq: rec.seq };
         if (body.kind === "thread") {
           const d = (body.data ?? {}) as Record<string, unknown>;
+          restoredIdentity = readThreadIdentity(d);
           if (d.project && typeof d.project === "object" && typeof (d.project as Record<string, unknown>).path === "string") {
             restoredProjectPath = (d.project as Record<string, unknown>).path as string;
           }
@@ -1350,6 +1362,7 @@ export class WebLiveSession implements BosunDataSource {
             permissionMode: "auto_edit",
           },
           ...(restoredRuntimeEpoch !== undefined ? { runtimeEpoch: restoredRuntimeEpoch } : {}),
+          ...restoredIdentity,
           updatedAt: Date.now(),
           badge: null,
           unread: row.unread,
@@ -1869,6 +1882,7 @@ export class WebLiveSession implements BosunDataSource {
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
+        ...(inv.projectChat ? { supportsProjectChat: true } : {}),
       };
       this.machinesMap.set(machine.id, machine);
       this.emit({ type: "machines" });
@@ -2810,6 +2824,7 @@ export class WebLiveSession implements BosunDataSource {
       if (opened.body.kind === "thread") {
         const d = (opened.body.data ?? {}) as Record<string, unknown>;
         const prevRuntimeId = snap.summary.location.runtimeId;
+        Object.assign(snap.summary, readThreadIdentity(d));
         if (typeof d.title === "string" && d.title.trim()) {
           snap.summary.title = d.title;
         }
@@ -3188,6 +3203,8 @@ export class WebLiveSession implements BosunDataSource {
     return snap.summary.location.machineId;
   }
 
+  readonly sendsFiles = true;
+
   async sendMessage(threadId: ThreadId, text: string, attachments?: PendingAttachment[]): Promise<void> {
     const target = this.writerOf(threadId);
     const uploadedRefs = [];
@@ -3451,6 +3468,8 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
+      ...(input.role ? { role: input.role } : {}),
+      ...(input.role && input.title ? { title: input.title } : {}),
     };
     await this.signDispatchAndAwaitAck(input.machineId, createBody, descriptor.thread);
 
@@ -3460,7 +3479,8 @@ export class WebLiveSession implements BosunDataSource {
       this.threadsMap.set(descriptor.thread, {
         summary: {
           id: descriptor.thread,
-          title: input.text.trim().slice(0, 48) || "新会话",
+          ...(input.role ? { role: input.role } : {}),
+          title: input.title || input.text.trim().slice(0, 48) || "新会话",
           location: {
             machineId: input.machineId,
             machineName: machine?.name ?? input.machineId,
@@ -3488,13 +3508,8 @@ export class WebLiveSession implements BosunDataSource {
     }
     await this.followThread(descriptor.thread);
 
-    if (input.text.trim().length > 0) {
-      await this.signDispatchAndAwaitAck(input.machineId, {
-        op: "send",
-        thread: descriptor.thread,
-        delivery: "new",
-        text: input.text,
-      }, descriptor.thread);
+    if (input.text.trim() || input.attachments?.length) {
+      await this.sendMessage(descriptor.thread, input.text, input.attachments);
     }
     return descriptor.thread;
   }

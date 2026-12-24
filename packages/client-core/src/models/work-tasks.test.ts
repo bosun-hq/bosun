@@ -199,6 +199,8 @@ describe("buildWorkTasks", () => {
     expect(root([watch("w", "failed", 200)])).toMatchObject({ status: "needs_you", requests: [{ label: "CI 失败" }] });
     expect(root([watch("w", "failed", 200)], 300).status).toBe("review");
     expect(root([watch("w1", "failed", 200), watch("w2", "passed", 250)]).status).toBe("review");
+    // A pass on one pull request does not hide the failure of another
+    expect(root([{ ...watch("w1", "failed", 200), prNumber: 1 }, { ...watch("w2", "passed", 250), prNumber: 2 }]).status).toBe("needs_you");
   });
 
   it("shows a pull request on the task that owns it, with the state of its checks", () => {
