@@ -2151,7 +2151,7 @@ async fn handle_project_remove(
     else {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     };
-    if shared.terminals.project_busy(project) {
+    if shared.project_busy(project) {
         return session.send_rejected(shared, sender, cmd_id, "busy");
     }
 

@@ -831,9 +831,9 @@ fn validate_site_tar(tar: &[u8]) -> Result<(String, u64)> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::engine::{provision_child_thread_for_subtask, start_daemon, ChildThreadProvisionInput, DaemonRunOptions};
+    use crate::engine::{provision_child_thread_for_subtask, start_daemon, ChildThreadProvisionInput, DaemonRunOptions, RunningDaemon};
     use crate::protocol::RuntimeId;
     use crate::relay::{send_local_ipc, LocalIpcRequest};
     use crate::config::BosunPaths;
@@ -945,34 +945,29 @@ mod tests {
         assert!(String::from_utf8_lossy(&shown.bytes).contains(r#"<img src="./chart.png" alt="Q1 &lt;chart&gt;" />"#));
     }
 
-    #[tokio::test]
-    async fn a_thread_publishes_updates_lists_and_deletes_through_the_daemon() {
-        let tmp = tempfile::tempdir().unwrap();
+    pub(crate) async fn start_quiet_daemon(dir: &Path) -> RunningDaemon {
         let options = DaemonRunOptions {
-            local_socket_dir_override: Some(tmp.path().join("run")),
+            local_socket_dir_override: Some(dir.join("run")),
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
             allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(Vec::new()),
             ..Default::default()
         };
-        let paths = BosunPaths::new(tmp.path().join("home"));
-        let daemon = start_daemon(paths, options).await.unwrap();
-        let socket = daemon.paths.local_socket.clone();
-        while !socket.exists() {
-            tokio::task::yield_now().await;
-        }
-        let shared = &daemon.shared;
+        start_daemon(BosunPaths::new(dir.join("home")), options).await.unwrap()
+    }
+
+    pub(crate) fn thread_in(daemon: &RunningDaemon, project: &str) -> &'static str {
         let thread = "thr_aaaaaaaaaaaaaaaaaaaaaaaaaa";
-        let provision = ChildThreadProvisionInput {
+        let input = ChildThreadProvisionInput {
             account: "acct_test",
             list: None,
-            task_id: "task_artifacts",
+            task_id: "task_test",
             attempt_id: "att_1",
             child_thread: thread,
             parent_thread: "thr_bbbbbbbbbbbbbbbbbbbbbbbbbb",
             tnonce: None,
-            project: "",
+            project,
             runtime: RuntimeId::Codex,
             mode: PermissionMode::AutoEdit,
             model: None,
@@ -982,7 +977,20 @@ mod tests {
             key_id: None,
             route_override: None,
         };
-        provision_child_thread_for_subtask(shared, &provision).unwrap();
+        provision_child_thread_for_subtask(&daemon.shared, &input).unwrap();
+        thread
+    }
+
+    #[tokio::test]
+    async fn a_thread_publishes_updates_lists_and_deletes_through_the_daemon() {
+        let tmp = tempfile::tempdir().unwrap();
+        let daemon = start_quiet_daemon(tmp.path()).await;
+        let socket = daemon.paths.local_socket.clone();
+        while !socket.exists() {
+            tokio::task::yield_now().await;
+        }
+        let shared = &daemon.shared;
+        let thread = thread_in(&daemon, "");
         let folder = shared.threads.lock().unwrap()[thread].cwd.clone();
         fs::write(folder.join("report.md"), "# Report").unwrap();
 
