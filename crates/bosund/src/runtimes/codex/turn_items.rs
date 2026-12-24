@@ -298,14 +298,19 @@ pub(super) fn follow_up_questions(own: &str, params: &Value, runtime_gen: &str) 
     let item = &params["item"];
     let id = item["id"].as_str().unwrap_or("message");
     let questions = item["questions"].as_array().map(Vec::as_slice).unwrap_or_default();
-    questions.iter().enumerate().filter_map(|(index, question)| {
-        let prompt = text(question, "title")?;
-        let request = format!("question:{id}:{index}");
-        let options: Vec<Value> = question["options"].as_array().into_iter().flatten()
+    let asked: Vec<(&str, Vec<Value>)> = questions.iter().filter_map(|question| {
+        let options = question["options"].as_array().into_iter().flatten()
             .filter_map(Value::as_str).filter(|s| !s.is_empty())
             .map(|label| json!({ "label": label })).collect();
-        let questions = json!([{ "id": request, "header": "", "prompt": prompt, "options": options,
-            "multiSelect": false, "allowOther": options.is_empty() }]);
+        Some((text(question, "title")?, options))
+    }).collect();
+    // The next message answers all of them, so they share a card. One card holds up to four.
+    asked.chunks(4).enumerate().filter_map(|(index, asked)| {
+        let request = format!("question:{id}:{index}");
+        let questions: Value = asked.iter().enumerate().map(|(n, (prompt, options))| {
+            json!({ "id": format!("{request}:{n}"), "header": "", "prompt": prompt, "options": options,
+                "multiSelect": false, "allowOther": true })
+        }).collect();
         let bind = compute_question_bind(&request, &questions, runtime_gen).ok()?;
         Some(TurnEvent::Item {
             item: request.clone(),

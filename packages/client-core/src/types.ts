@@ -240,6 +240,8 @@ export interface UserItem {
   steer?: boolean;
   attachments?: AttachmentMeta[];
   from?: string;
+  /** Set when the message is the outcome of a subtask, not something the user wrote. */
+  subtaskResult?: { taskId: string; failed: boolean };
 }
 
 export interface AssistantItem {
@@ -369,6 +371,8 @@ export interface QuestionItem {
   runtime: RuntimeLabel;
   questions: QuestionPrompt[];
   state: "waiting" | "answered" | "skipped";
+  /** The agent does not wait for it. The user's next message is the answer. */
+  followUp?: true;
   answer?: QuestionAnswer;
   resolution?: string;
   ts: number;

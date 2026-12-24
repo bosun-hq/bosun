@@ -559,14 +559,16 @@ export function ApprovalCard({
               color: "var(--description)",
             }}
           >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+            <span
+              style={{ display: "inline-flex", alignItems: "center", gap: 6 }}
+              title={item.receipt.signaturePreview ? `签名 ${item.receipt.signaturePreview}` : undefined}
+            >
               <ShieldCheck size={14} strokeWidth={1.8} style={{ color: item.state === "approved" ? "var(--success-fg)" : "var(--danger)" }} />
               <span>
                 {item.receipt.by} · {formatClock(item.receipt.at)}
                 {item.receipt.feedback ? ` · 「${item.receipt.feedback}」` : ""}
               </span>
             </span>
-            <span className="mono tabular">sig:{item.receipt.signaturePreview}</span>
           </div>
         )}
       </div>
@@ -666,6 +668,9 @@ export function QuestionCard({
   };
 
   const waiting = item.state === "waiting";
+  // The agent does not wait for a follow-up, and one click can be the whole reply.
+  const oneClick = item.followUp && item.questions.length === 1 && !item.questions[0]!.multiSelect;
+  const written = Object.values(others).some(text => text.trim());
 
   return (
     <section
@@ -692,7 +697,7 @@ export function QuestionCard({
           return (
             <div key={q.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div style={{ fontSize: 13.5, fontWeight: 500, color: "var(--title)" }}>
-                {q.header}：{q.prompt}
+                {q.header ? `${q.header}：${q.prompt}` : q.prompt}
               </div>
               <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                 {q.options.map(opt => {
@@ -701,8 +706,12 @@ export function QuestionCard({
                     <button
                       key={opt.label}
                       type="button"
-                      disabled={!waiting}
-                      onClick={() => toggle(q.id, opt.label, q.multiSelect)}
+                      disabled={!waiting || (oneClick && busy)}
+                      onClick={() =>
+                        oneClick
+                          ? void send({ [q.id]: { selected: [opt.label], other: null } })
+                          : toggle(q.id, opt.label, q.multiSelect)
+                      }
                       style={{
                         display: "flex",
                         alignItems: "flex-start",
@@ -734,11 +743,12 @@ export function QuestionCard({
                   );
                 })}
               </div>
-              {q.allowOther && waiting && (
+              {(q.allowOther || item.followUp) && waiting && (
                 <input
                   type="text"
                   className="field"
-                  placeholder="其他自定义回答（可选）"
+                  aria-label={`${q.prompt} 自己写回答`}
+                  placeholder={q.options.length > 0 ? "其他自定义回答（可选）" : "写下你的回答"}
                   value={others[q.id] ?? ""}
                   onChange={e => setOthers(prev => ({ ...prev, [q.id]: e.target.value }))}
                 />
@@ -759,20 +769,22 @@ export function QuestionCard({
           <button
             type="button"
             className="btn btn--primary btn--sm"
-            disabled={busy}
+            disabled={busy || (oneClick && !written)}
             data-testid={`question-submit:${item.id}`}
             onClick={() => void submit()}
           >
             提交回答
           </button>
-          <button
-            type="button"
-            className="btn btn--ghost btn--sm"
-            disabled={busy}
-            onClick={() => void send(null)}
-          >
-            跳过
-          </button>
+          {!item.followUp && (
+            <button
+              type="button"
+              className="btn btn--ghost btn--sm"
+              disabled={busy}
+              onClick={() => void send(null)}
+            >
+              跳过
+            </button>
+          )}
         </div>
       )}
     </section>

@@ -857,7 +857,7 @@ fn create_thread(
             branch,
             base_commit,
         } if !base_commit.is_empty() => {
-            let work = thread_move::workspace_work(&cwd);
+            let work = thread_move::workspace_work(&cwd, Some(&base_commit));
             let mut ws_rec = RecordBody {
                 item: "itm_workspace".to_owned(),
                 kind: "workspace".to_owned(),
@@ -2471,30 +2471,15 @@ async fn handle_workspace_action(
                 if let Some(wt_cwd) = tracked_cwd {
                     let pinned = cfg.pinned.contains(ws_id);
                     let cleaned = matches!(action, "clean_now" | "discard") && !wt_cwd.exists();
-                    let base_commit = if wt_cwd.exists() {
-                        files::probe_git_branch_and_head(&wt_cwd).1
-                    } else {
-                        None
-                    }
-                    .or_else(|| {
-                        shared
-                            .events
-                            .records_after(ws_id, (0, 0), 2048)
-                            .ok()
-                            .and_then(|rows| {
-                                rows.into_iter().rev().find_map(|r| {
-                                    serde_json::from_str::<RecordBody>(&r.payload_json)
-                                        .ok()
-                                        .filter(|b| b.kind == "workspace")
-                                        .and_then(|b| {
-                                            b.data
-                                                .get("baseCommit")
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned)
-                                        })
-                                })
-                            })
-                    });
+                    // The commit the worktree started from. The current one only stands in for it when it is unknown.
+                    let base_commit = shared
+                        .events
+                        .latest_record_of_item(ws_id, "itm_workspace")
+                        .ok()
+                        .flatten()
+                        .and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok())
+                        .and_then(|body| body.data["baseCommit"].as_str().map(str::to_owned))
+                        .or_else(|| files::probe_git_branch_and_head(&wt_cwd).1);
                     if let Some(base_commit) = base_commit {
                         let mut data = json!({
                             "id": ws_id,
@@ -2507,7 +2492,7 @@ async fn handle_workspace_action(
                         });
                         if cleaned {
                             data["bytes"] = json!(0u64);
-                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd) {
+                        } else if let Some((dirty, unpushed)) = thread_move::workspace_work(&wt_cwd, Some(&base_commit)) {
                             data["dirty"] = json!(dirty);
                             data["unpushed"] = json!(unpushed);
                         }
@@ -4094,6 +4079,11 @@ fn handle_canonical_task_spawn(
             "textPreview".into(),
             json!(cut_utf8_bytes(text, TASK_REQUEST_PREVIEW_MAX_BYTES)),
         );
+        // The person decides on the task as this machine received it, so a preview that may be cut comes
+        // with all of it. A cut inside a character leaves up to three bytes unused.
+        if text.len() + 3 >= TASK_REQUEST_PREVIEW_MAX_BYTES {
+            card_data.insert("text".into(), json!(text));
+        }
         card_data.insert("expiresAt".into(), json!(entry.expires_at));
         card_data.insert("policyRevision".into(), json!(cfg.task_policy_revision));
         if let Some(ref prof) = profile {

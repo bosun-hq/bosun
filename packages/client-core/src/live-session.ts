@@ -92,7 +92,8 @@ import {
   parseRecordFileChanges,
 } from "./models/diff-parser.ts";
 import { formatRelativeTime } from "./models/format.ts";
-import { runtimeMeta } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, runtimeMeta } from "./models/runtime-visibility.ts";
+import { followUpReply, readSubtaskResult, settleFollowUps } from "./models/thread-messages.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import type {
   BrowserShareSessionRecord,
@@ -503,6 +504,7 @@ function recordBodyToTimelineItem(
     threadTitle?: string;
     runtimeLabel?: RuntimeLabel;
     machinesMap?: Map<MachineId, Machine>;
+    deviceNameOf?: (deviceId: string) => string | undefined;
     projectPath?: string;
   },
 ): TimelineItem | null {
@@ -516,7 +518,10 @@ function recordBodyToTimelineItem(
       return {
         kind: "user",
         id: body.item,
-        md: typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
+        ...readSubtaskResult(
+          body.item,
+          typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
+        ),
         ts,
       };
     case "assistant_message":
@@ -600,7 +605,7 @@ function recordBodyToTimelineItem(
         (rawDecision === "approve_once" || rawDecision === "approve_session" || rawDecision === "decline")
           ? {
               decision: rawDecision,
-              by: typeof resObj.by === "string" ? resObj.by : machineName,
+              by: typeof resObj.by === "string" ? ctx?.deviceNameOf?.(resObj.by) ?? "另一台设备" : machineName,
               at: typeof resObj.at === "number" ? resObj.at : ts,
               signaturePreview: typeof data.bind === "string" ? data.bind.slice(0, 12) : "",
             }
@@ -706,6 +711,7 @@ function recordBodyToTimelineItem(
         runtime: runtimeLabel,
         questions,
         state: qState,
+        ...(data.delivery === "follow_up" ? { followUp: true as const } : {}),
         ts,
       };
     }
@@ -1393,7 +1399,7 @@ export class WebLiveSession implements BosunDataSource {
     const limits: UsageSnapshot["limits"] = [];
     for (const machine of machines) {
       for (const rt of machine.runtimes) {
-        if (rt.login !== "logged_in" || rt.healthy === false) continue;
+        if (!isRuntimeSignedIn(rt) || rt.healthy === false) continue;
         const meta = runtimeMeta(rt.id);
         if (filter.runtime && meta.label !== filter.runtime) continue;
         activeRuntimes.add(meta.label);
@@ -3396,6 +3402,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private recomputeThreadWaiting(snap: ThreadSnapshot): void {
+    settleFollowUps(snap.items, snap.queued);
     const waiting: ("approval" | "question" | "plan" | "secret")[] = [];
     for (const item of snap.items) {
       if (item.kind === "approval" && item.state === "pending" && !waiting.includes("approval")) {
@@ -3680,6 +3687,7 @@ export class WebLiveSession implements BosunDataSource {
       threadTitle: snap.summary.title,
       runtimeLabel: snap.summary.location.runtime,
       machinesMap: this.machinesMap,
+      deviceNameOf: id => (id === this.deviceId ? "这台设备" : this.machinesMap.get(id)?.name),
       ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
     });
     if (mapped) {
@@ -4210,6 +4218,10 @@ export class WebLiveSession implements BosunDataSource {
     const item = snap?.items.find((i): i is QuestionItem =>
       i.kind === "question" && (i.id === itemId || i.requestId === itemId),
     );
+    if (item?.followUp) {
+      if (answer) await this.sendMessage(threadId, followUpReply(item, answer));
+      return;
+    }
     await this.signDispatchAndAwaitAck(this.writerOf(threadId), {
       op: "answer",
       thread: threadId,

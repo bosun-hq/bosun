@@ -1439,10 +1439,12 @@ pub(crate) fn history_delivered(shared: &EngineShared, thread: &str) {
 // Workspace state
 // ---------------------------------------------------------------------------
 
-/// Whether a worktree has uncommitted changes, and how many commits no remote has.
-pub(crate) fn workspace_work(dir: &Path) -> Option<(bool, u64)> {
+/// Whether a worktree has uncommitted changes, and how many commits since `base` no remote has.
+/// Commits that were there before belong to the repository, which may have no remote at all.
+pub(crate) fn workspace_work(dir: &Path, base: Option<&str>) -> Option<(bool, u64)> {
     let dirty = files::probe_worktree_dirty(dir)?;
-    let unpushed = files::count_commits(dir, &["HEAD", "--not", "--remotes"])?;
+    let known = [&["HEAD", "--not", "--remotes"][..], base.as_slice()].concat();
+    let unpushed = files::count_commits(dir, &known)?;
     Some((dirty, unpushed))
 }
 
@@ -1457,13 +1459,13 @@ pub(crate) async fn publish_workspace_work(shared: &EngineShared, thread: &str) 
             _ => return,
         }
     };
-    let Ok((dirty, unpushed)) = blocking(move || workspace_work(&dir).ok_or("unavailable")).await else {
-        return;
+    let latest = || {
+        let raw = shared.events.latest_record_of_item(thread, "itm_workspace").ok().flatten()?;
+        serde_json::from_str::<RecordBody>(&raw).ok()
     };
-    let latest = shared.events.latest_record_of_item(thread, "itm_workspace").ok().flatten();
-    let Some(mut record) = latest.and_then(|raw| serde_json::from_str::<RecordBody>(&raw).ok()) else {
-        return;
-    };
+    let base = latest().and_then(|record| record.data["baseCommit"].as_str().map(str::to_owned));
+    let work = blocking(move || workspace_work(&dir, base.as_deref()).ok_or("unavailable")).await;
+    let (Ok((dirty, unpushed)), Some(mut record)) = (work, latest()) else { return };
     if record.data["state"] == "cleaned"
         || (record.data["dirty"] == dirty && record.data["unpushed"] == unpushed)
     {

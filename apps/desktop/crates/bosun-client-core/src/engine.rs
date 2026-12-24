@@ -4160,23 +4160,25 @@ impl ClientEngine {
                 request_id,
                 reply,
             } => {
-                let (mode, machine_id, item_id, bind, answers) = {
+                let (mode, machine_id, item_id, bind, answers, follow_up) = {
                     let guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = guard
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let (item_id, bind, options, first_id) = detail
+                    let (item_id, bind, options, first_id, questions, follow_up) = detail
                         .timeline
                         .iter()
                         .find_map(|item| match item {
                             TimelineItemView::QuestionCard {
-                                id, request_id: rid, bind, questions, options, ..
+                                id, request_id: rid, bind, questions, options, follow_up, ..
                             } if rid == &request_id => Some((
                                 id.clone(),
                                 bind.clone(),
                                 options,
                                 questions.first().and_then(|q| q.get("id")).and_then(Value::as_str),
+                                questions,
+                                *follow_up,
                             )),
                             _ => None,
                         })
@@ -4205,8 +4207,22 @@ impl ClientEngine {
                     if answers.as_ref().is_some_and(BTreeMap::is_empty) {
                         return Err(EngineError::InvalidInput("Answer cannot be empty".into()));
                     }
-                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers)
+                    let follow_up = follow_up
+                        .then(|| answers.as_ref().map(|answers| follow_up_reply(questions, answers)));
+                    (guard.mode, detail.summary.machine_id.clone(), item_id, bind, answers, follow_up)
                 };
+                // Nothing waits for this one. The answer is an ordinary message.
+                if let Some(reply) = follow_up {
+                    let text = reply.ok_or_else(|| {
+                        EngineError::InvalidInput("A follow-up question cannot be skipped".into())
+                    })?;
+                    return Box::pin(self.dispatch(ClientAction::SendMessage {
+                        thread_id,
+                        text,
+                        attachments: vec![],
+                    }))
+                    .await;
+                }
                 if mode == EngineMode::Live {
                     let mut payload = json!({
                         "op": "answer",
@@ -12236,6 +12252,7 @@ fn apply_verified_record_body(
                 freeform_answer,
                 answered: status != "waiting",
                 skipped: !matches!(status, "waiting" | "completed"),
+                follow_up: data.get("delivery").and_then(Value::as_str) == Some("follow_up"),
                 ts_ms: ts,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -12247,6 +12264,7 @@ fn apply_verified_record_body(
                 } else {
                     detail.timeline.push(view);
                 }
+                settle_follow_ups(&mut detail.timeline);
             }
         }
         "secret_request" => {
@@ -12344,6 +12362,7 @@ fn apply_verified_record_body(
                     } else {
                         detail.timeline.push(view);
                     }
+                    settle_follow_ups(&mut detail.timeline);
                     detail.summary.updated_at_ms = detail.summary.updated_at_ms.max(ts);
                     detail.summary.preview = text.chars().take(90).collect();
                 }
@@ -12659,6 +12678,42 @@ fn format_reset_in_label(reset_at_ms: i64, now: i64) -> String {
         format!("{days}d {rem_hours}h 后重置")
     } else {
         format!("{days}d 后重置")
+    }
+}
+
+/// The message that answers a follow-up question, as in `followUpReply` of the TypeScript client.
+fn follow_up_reply(questions: &[Value], answers: &BTreeMap<String, QuestionAnswer>) -> String {
+    let replies: Vec<(&str, String)> = questions
+        .iter()
+        .filter_map(|q| {
+            let answer = answers.get(q.get("id")?.as_str()?)?;
+            let other = answer.other.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let reply = answer.selected.iter().map(String::as_str).chain(other).collect::<Vec<_>>();
+            (!reply.is_empty()).then(|| (q["prompt"].as_str().unwrap_or_default(), reply.join("，")))
+        })
+        .collect();
+    match (questions.len(), replies.as_slice()) {
+        (1, [(_, reply)]) => reply.clone(),
+        _ => replies.iter().map(|(prompt, reply)| format!("{prompt}\n{reply}")).collect::<Vec<_>>().join("\n\n"),
+    }
+}
+
+/// A follow-up question is open until the person's next message. The outcome of a subtask is no such message.
+fn settle_follow_ups(timeline: &mut [TimelineItemView]) {
+    let mut replied = false;
+    for item in timeline.iter_mut().rev() {
+        match item {
+            TimelineItemView::UserMessage { id, .. } => {
+                replied |= !id.starts_with("itm_task_result_");
+            }
+            TimelineItemView::QuestionCard {
+                follow_up: true,
+                skipped: false,
+                answered,
+                ..
+            } => *answered = replied,
+            _ => {}
+        }
     }
 }
 

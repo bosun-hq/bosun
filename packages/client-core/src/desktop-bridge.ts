@@ -50,6 +50,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { readSubtaskResult } from "./models/thread-messages.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -414,6 +415,8 @@ export interface BridgeSnapshotPayload {
 }
 
 /** The Rust core sends no more with one message. */
+/** How long a refusal by this device can take. A machine that is offline does not answer at all. */
+const OFFLINE_ANSWER_MS = 500;
 const MAX_BRIDGE_ATTACHMENTS = 16;
 /** All attachments of one message must fit the loopback host's request limit once base64url-encoded. */
 const MAX_BRIDGE_MESSAGE_ATTACHMENT_BYTES = 64 * 1024 * 1024;
@@ -1303,7 +1306,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         items.push({
           kind: "user",
           id,
-          md: String(raw.text ?? ""),
+          ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
         });
@@ -1472,6 +1475,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           machine: summary.location.machineName,
           runtime: summary.location.runtime,
           state: raw.skipped ? "skipped" : raw.answered ? "answered" : "waiting",
+          ...(raw.follow_up === true ? { followUp: true as const } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
             {
               id: "q0",
@@ -2101,13 +2105,36 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     attachments: BridgeAttachmentPayload[],
   ): Promise<void> {
     const sentAt = Date.now();
+    const message = { id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt };
+    const wait = () => {
+      this.waiting.push(message);
+      this.emit({ type: "thread", threadId });
+    };
+    const sent = this.dispatchAction({ kind, threadId, text, attachments });
     try {
-      await this.dispatchAction({ kind, threadId, text, attachments });
+      if (!this.machineIsOffline(threadId)) {
+        await sent;
+        return;
+      }
+      // Nobody answers there. A refusal by this device comes at once, and anything later is about a message on its way.
+      const answered = await Promise.race([
+        sent.then(() => true),
+        new Promise<false>(resolve => setTimeout(resolve, OFFLINE_ANSWER_MS, false)),
+      ]);
+      if (answered) return;
+      wait();
+      sent.then(
+        () => void this.dismissWaitingMessage(threadId, message.id),
+        (err: unknown) => {
+          if (err instanceof ProtocolError && err.code === "delivery_unknown") return;
+          this.waiting = this.waiting.map(w => (w.id === message.id ? { ...w, failed: true } : w));
+          this.emit({ type: "thread", threadId });
+        },
+      );
     } catch (err) {
       // The relay keeps the message until its machine is back.
       if (err instanceof ProtocolError && err.code === "delivery_unknown" && this.machineIsOffline(threadId)) {
-        this.waiting.push({ id: `wait_${sentAt}_${this.waiting.length}`, threadId, text, files: attachments.length, sentAt });
-        this.emit({ type: "thread", threadId });
+        wait();
         return;
       }
       if (err instanceof ProtocolError && err.code === "stale_run") {

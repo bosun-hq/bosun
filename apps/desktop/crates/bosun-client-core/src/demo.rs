@@ -399,6 +399,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 bind: None,
                 questions: vec![],
                 skipped: false,
+                follow_up: false,
                 prompt: "How should GPUI Desktop open HTML/site artifacts when clicked?".into(),
                 multi_select: false,
                 options: vec![

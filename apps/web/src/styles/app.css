@@ -996,6 +996,25 @@ a:focus-visible,
   -webkit-overflow-scrolling: touch;
 }
 
+/* Shown while the user reads further up. It takes no height, so the messages do not move when it appears. */
+.bosun-to-newest {
+  position: sticky;
+  bottom: 12px;
+  display: flex;
+  justify-content: center;
+  height: 0;
+  pointer-events: none;
+}
+
+.bosun-to-newest .btn {
+  flex: none;
+  transform: translateY(-100%);
+  border: 1px solid var(--hairline);
+  background: var(--bg);
+  box-shadow: var(--shadow-popover);
+  pointer-events: auto;
+}
+
 /* Sticky approval banner inside ThreadScreen */
 .approval-jump-bar {
   display: flex;
@@ -11313,7 +11332,7 @@ button.settings-row:hover {
 }
 
 .bosun-offline p span {
-  margin-left: 8px;
+  display: block;
 }
 
 .bosun-offline strong {

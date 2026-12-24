@@ -98,10 +98,15 @@ pub struct RuntimeStatusView {
 }
 
 impl RuntimeStatusView {
+    /// An API key says nothing about a subscription, so `logged_in` stays false for it.
+    pub fn is_signed_in(&self) -> bool {
+        self.logged_in || self.api_key_auth
+    }
+
     /// Bosun iron rule: only `installed && enabled && logged_in && healthy` runtimes may appear
     /// in new-thread pickers, model selectors, or status bars.
     pub fn is_visible(&self) -> bool {
-        self.installed && self.enabled && self.logged_in && self.healthy
+        self.installed && self.enabled && self.is_signed_in() && self.healthy
     }
 }
 
@@ -546,6 +551,9 @@ pub enum TimelineItemView {
         /// Closed without an answer (skipped, cancelled or expired).
         #[serde(default)]
         skipped: bool,
+        /// The agent does not wait for it. It is open until the person's next message, which is the answer.
+        #[serde(default)]
+        follow_up: bool,
         ts_ms: i64,
     },
     PlanReview {

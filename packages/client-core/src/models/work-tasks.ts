@@ -332,7 +332,7 @@ export function buildWorkTasks(input: WorkTaskInput): WorkTask[] {
           ? "running"
           : thread.badge === "new_result"
             ? "review"
-            : thread.messageCount === 0
+            : [...(thread.earlier ?? []), thread].every(t => t.messageCount === 0)
               ? "todo"
               : "done";
     const timer = timerByThread.get(thread.id);

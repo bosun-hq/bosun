@@ -1894,7 +1894,6 @@ function BosunShell({
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
-                  followNewest={Boolean(homes.ofChat(effectiveThreadId))}
                   key={`${focusedPane.id}:${effectiveThreadId}`}
                   source={source}
                   threadId={effectiveThreadId}
@@ -1943,7 +1942,6 @@ function BosunShell({
                           renderPane(paneThreadId, tabs => (
                           <ThreadScreen
                             tabs={tabs}
-                            followNewest={Boolean(homes.ofChat(paneThreadId))}
                             key={`${pane.id}:${paneThreadId}`}
                             source={source}
                             threadId={paneThreadId}
@@ -2322,7 +2320,6 @@ function BosunShell({
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
-                  followNewest={Boolean(homes.ofChat(activeThreadId))}
                   key={`${workspace.focusedPane.id}:${activeThreadId}`}
                   source={source}
                   threadId={activeThreadId}
