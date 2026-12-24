@@ -22,6 +22,7 @@ export function ChoiceSelect<T extends string = string>({
   testId,
   disabled = false,
   fullWidth = false,
+  compact = false,
   emptyLabel = "—",
   align = "end",
   onOpen,
@@ -33,6 +34,7 @@ export function ChoiceSelect<T extends string = string>({
   testId?: string;
   disabled?: boolean;
   fullWidth?: boolean;
+  compact?: boolean;
   emptyLabel?: string;
   align?: "start" | "end";
   onOpen?: () => void;
@@ -196,7 +198,7 @@ export function ChoiceSelect<T extends string = string>({
   return (
     <div
       ref={rootRef}
-      className={`bosun-choice${fullWidth ? " bosun-choice--full" : ""}`}
+      className={`bosun-choice${fullWidth ? " bosun-choice--full" : ""}${compact ? " bosun-choice--compact" : ""}`}
     >
       <button
         ref={triggerRef}
@@ -209,8 +211,13 @@ export function ChoiceSelect<T extends string = string>({
         data-testid={testId}
         data-value={value}
         disabled={disabled}
-        className={`bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
-        onClick={() => (open ? closeMenu(false) : openMenu())}
+        className={`bosun-choice__trigger${fullWidth ? " bosun-choice__trigger--full" : ""}${compact ? " bosun-choice__trigger--compact" : ""}${open ? " bosun-choice__trigger--open" : ""}`}
+        onMouseDown={e => e.stopPropagation()}
+        onClick={e => {
+          e.stopPropagation();
+          if (open) closeMenu(false);
+          else openMenu();
+        }}
         onKeyDown={handleKeyDown}
       >
         <span className="truncate bosun-choice__label">{displayLabel}</span>

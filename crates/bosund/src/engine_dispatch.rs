@@ -20,6 +20,7 @@ use crate::approvals::{
     is_mcp_client_op, is_permission_client_op, parse_answer_command, parse_approve_command,
     ApprovalChoice, PermissionCommandResponse, PermissionResult, NATIVE_RULE_REVOKE_OP,
 };
+use crate::automation_dispatch::{handle_automation_command, is_automation_op};
 use crate::config::{save_config, user_home, TaskPolicyPeer, UsageConsentConfig};
 use crate::crypto::{
     b64u, base32_encode, build_command, command_digest, from_b64u, genesis_hash, is_device_id,
@@ -253,6 +254,11 @@ pub(crate) async fn dispatch_command(
         "task_reassign" => handle_task_reassign(session, shared, sender, cmd_id, body),
         "task_abandon" => handle_task_abandon(session, shared, sender, cmd_id, body).await,
         "task_ack" => handle_task_ack(session, shared, sender, cmd_id, body),
+
+        // --- Automation, Plan Lifecycle, Delivery Watch & Browser Share Ops ---
+        op if is_automation_op(op) => {
+            handle_automation_command(session, shared, sender, cmd_id, op, body).await
+        }
 
         _ => {
             session.send_rejected(shared, sender, cmd_id, "unsupported_op");
@@ -1796,10 +1802,13 @@ async fn handle_thread_delete(
         return send_del_rejected(session, "unknown_thread");
     }
 
-    // Stop runtime adapter, cancel interactions, clear pending queue, expire session rules.
+    // Stop runtime adapter, cancel interactions, clear pending queue, cancel active wakes, expire session rules.
     let _ = shared
         .interactions
         .cancel_thread(&parsed.thread, "thread_deleted");
+    let _ = shared
+        .wake_store
+        .cancel_jobs_for_thread(&parsed.thread, now_ms);
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&parsed.thread).await {
         let _ = adapter.shutdown().await;
     }

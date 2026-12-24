@@ -4,6 +4,23 @@ import { b64u, type PermissionMode, type WorkspaceCleanupAfter } from "@bosun/pr
 import { formatClock } from "./models/format.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
 import type {
+  BrowserShareSessionRecord,
+  ChildDecisionRecord,
+  CreateBrowserShareInput,
+  CreateWebhookInput,
+  DeliveryWatchRecord,
+  IngestWebhookInput,
+  PlanConfirmOutcomeRecord,
+  PlanLifecycleRecord,
+  PlanWorkItemRecord,
+  ScheduleWakeInput,
+  SubmitDeliveryWatchEventInput,
+  WakeJobRecord,
+  WatchEventOutcomeRecord,
+  WebhookBindingRecord,
+  WebhookIngestOutcomeRecord,
+} from "./automation.ts";
+import type {
   ApprovalDecision,
   ApprovalItem,
   ApprovalReceipt,
@@ -95,6 +112,14 @@ export class DemoDataSource implements BosunDataSource {
   private extraSubtasks: SubtaskItem[] = [];
   private devicesList: DeviceRosterItem[];
   private lastWebPushPayload: WebPushRegistrationPayload | null = null;
+  private wakeJobsList: WakeJobRecord[] = [];
+  private webhookBindingsList: WebhookBindingRecord[] = [];
+  private planLifecyclesList: PlanLifecycleRecord[] = [];
+  private childDecisionsList: ChildDecisionRecord[] = [];
+  private deliveryWatchesList: DeliveryWatchRecord[] = [];
+  private browserSharesList: BrowserShareSessionRecord[] = [];
+  private planConfirmationsMap = new Map<string, PlanConfirmOutcomeRecord>();
+  private watchOutcomesMap = new Map<string, WatchEventOutcomeRecord>();
   private streamTimers: ReturnType<typeof setTimeout>[] = [];
   /** Audit log of individual Ed25519 approval signatures issued during this session. */
   readonly signedApprovalLog: { threadId: ThreadId; itemId: string; decision: ApprovalDecision; sig: string }[] = [];
@@ -310,6 +335,354 @@ export class DemoDataSource implements BosunDataSource {
     ];
 
     this.seedThreads(t);
+    this.seedAutomation(t);
+  }
+
+  private seedAutomation(t: number): void {
+    this.wakeJobsList = [
+      {
+        id: "wake_ci_check",
+        accountId: this.accountId,
+        threadId: "thr_web_push",
+        machineId: "dev_macbook_pro",
+        title: "复检 Web Push E2E 构建与测试结果",
+        kind: "next_check",
+        state: "scheduled",
+        timezone: "Asia/Shanghai",
+        nextRunAtMs: t + 12 * MINUTE,
+        intervalMs: 15 * MINUTE,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "wake_ci_check_v1",
+        permissionMode: "auto_edit",
+        projectId: "prj_bosun",
+        createdAtMs: t - 40 * MINUTE,
+        updatedAtMs: t - 5 * MINUTE,
+        recentRuns: [
+          {
+            runId: "run_wake_1",
+            jobId: "wake_ci_check",
+            dedupKey: "wake_ci_check:1",
+            scheduledForMs: t - 15 * MINUTE,
+            firedAtMs: t - 15 * MINUTE + 120,
+            status: "succeeded",
+            outcome: "已检查 3 项单元测试，等待最后一轮集成测试完成",
+          },
+        ],
+      },
+      {
+        id: "wake_nightly_audit",
+        accountId: this.accountId,
+        threadId: "thr_kv_cache",
+        machineId: "dev_gpu_box_01",
+        title: "每日 KV Cache 吞吐与显存回归巡检",
+        kind: "cron",
+        state: "scheduled",
+        timezone: "Asia/Shanghai",
+        cronExpr: "0 9 * * 1-5",
+        nextRunAtMs: t + 8 * HOUR,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 2,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "wake_nightly_audit_v1",
+        permissionMode: "auto_edit",
+        projectId: "prj_inference",
+        createdAtMs: t - 3 * DAY,
+        updatedAtMs: t - 2 * HOUR,
+      },
+      {
+        id: "wake_arm_offline",
+        accountId: this.accountId,
+        threadId: "thr_web_push",
+        machineId: "dev_build_arm_02",
+        title: "ARM64 节点恢复在线后补跑交叉编译",
+        kind: "at",
+        state: "waiting_online",
+        timezone: "UTC",
+        nextRunAtMs: t - 4 * MINUTE,
+        misfirePolicy: "coalesce_once",
+        retryCount: 0,
+        maxRetries: 3,
+        minIntervalMs: 60_000,
+        revision: 1,
+        idempotencyKey: "wake_arm_offline_v1",
+        permissionMode: "auto_edit",
+        projectId: "prj_bosun",
+        createdAtMs: t - 25 * MINUTE,
+        updatedAtMs: t - 4 * MINUTE,
+      },
+    ];
+
+    this.webhookBindingsList = [
+      {
+        id: "wh_ci_bosun",
+        accountId: this.accountId,
+        name: "GitHub Actions · bosun CI 回传",
+        threadId: "thr_web_push",
+        machineId: "dev_macbook_pro",
+        projectId: "prj_bosun",
+        permissionMode: "auto_edit",
+        allowedEvents: ["check_run", "workflow_run", "deployment_status"],
+        paused: false,
+        rateLimitPerMin: 20,
+        createdAtMs: t - 5 * DAY,
+        updatedAtMs: t - 9 * MINUTE,
+        recentDeliveries: [
+          {
+            deliveryId: "dlv_9012a",
+            bindingId: "wh_ci_bosun",
+            eventType: "workflow_run",
+            receivedAtMs: t - 9 * MINUTE,
+            status: "accepted",
+            summary: "HMAC-SHA256 验签通过，已关联 commit 9f41c2a",
+          },
+          {
+            deliveryId: "dlv_9012a",
+            bindingId: "wh_ci_bosun",
+            eventType: "workflow_run",
+            receivedAtMs: t - 8 * MINUTE,
+            status: "duplicate",
+            summary: "重复 delivery_id 已幂等去重",
+          },
+        ],
+      },
+    ];
+
+    this.planLifecyclesList = [
+      {
+        id: "plan_web_push_release",
+        accountId: this.accountId,
+        threadId: "thr_web_push",
+        revision: 2,
+        title: "Web Push 加密管线与端到端交付计划",
+        goal: "完成 RFC 8291 加密发送、中继零明文验证与 CI 全绿交付",
+        status: "waiting_external",
+        permissionMode: "auto_edit",
+        confirmedExecutions: 1,
+        confirmationDigest: "sha256:plan_web_push_release:rev2",
+        prLinks: [
+          {
+            repo: "bosun/bosun",
+            number: 412,
+            url: "https://github.com/bosun/bosun/pull/412",
+            commitSha: "9f41c2a8b10e4d7a",
+            state: "open",
+          },
+        ],
+        items: [
+          {
+            id: "pi_1",
+            title: "实现 aes128gcm 内容加密与 VAPID 签名",
+            owner: "主控 Agent",
+            ownerMachine: "MacBook Pro",
+            stage: "done",
+            progress: "已完成 12/12 单测",
+            dependsOn: [],
+            outcome: "所有向量校验通过，无明文落盘",
+          },
+          {
+            id: "pi_2",
+            title: "跨机器压测与推送回执幂等校验",
+            owner: "子任务 · gpu-box-01",
+            ownerMachine: "gpu-box-01",
+            stage: "waiting_ci",
+            progress: "等待 CI workflow_run (9f41c2a)",
+            dependsOn: ["pi_1"],
+            externalWait: {
+              kind: "ci",
+              watchId: "watch_ci_412",
+              label: "CI · bosun-web-push (9f41c2a)",
+              commitSha: "9f41c2a8b10e4d7a",
+              environment: "ci",
+            },
+            prUrl: "https://github.com/bosun/bosun/pull/412",
+          },
+          {
+            id: "pi_3",
+            title: "更新移动端 PWA 订阅与重试文档",
+            owner: "主控 Agent",
+            ownerMachine: "MacBook Pro",
+            stage: "backlog",
+            progress: "待 CI 通过后自动继续",
+            dependsOn: ["pi_2"],
+          },
+        ],
+        createdAtMs: t - 55 * MINUTE,
+        updatedAtMs: t - 3 * MINUTE,
+      },
+      {
+        id: "plan_kv_rollout",
+        accountId: this.accountId,
+        threadId: "thr_kv_cache",
+        revision: 1,
+        title: "KV Cache 分块回收优化方案",
+        goal: "修复长上下文下显存碎片并验证吞吐提升",
+        status: "waiting_user",
+        permissionMode: "auto_edit",
+        confirmedExecutions: 0,
+        prLinks: [],
+        items: [
+          {
+            id: "kv_1",
+            title: "调整 paged-attention 块大小与释放阈值",
+            owner: "gpu-box-01",
+            ownerMachine: "gpu-box-01",
+            stage: "planning",
+            progress: "等待你确认后执行",
+            dependsOn: [],
+          },
+          {
+            id: "kv_2",
+            title: "运行 32K 上下文基准对比并输出产物",
+            owner: "gpu-box-01",
+            ownerMachine: "gpu-box-01",
+            stage: "backlog",
+            progress: "依赖步骤 1",
+            dependsOn: ["kv_1"],
+          },
+        ],
+        createdAtMs: t - 18 * MINUTE,
+        updatedAtMs: t - 2 * MINUTE,
+      },
+    ];
+
+    this.childDecisionsList = [
+      {
+        id: "dec_parent_auto_1",
+        parentThreadId: "thr_web_push",
+        subtaskId: "sub_push_tests",
+        childMachineId: "dev_macbook_pro",
+        remote: false,
+        trustedMachine: true,
+        question: "是否在 worktree 中运行 bun test apps/push 验证加密向量？",
+        options: ["运行单测", "跳过测试"],
+        risk: "routine",
+        requiresSecret: false,
+        outOfScope: false,
+        explicitAsk: false,
+        needsHumanChoice: false,
+        parentMode: "auto_edit",
+        requestedMode: "auto_edit",
+        machineCap: "auto_edit",
+        state: "resolved_by_parent",
+        answer: "运行单测",
+        source: "parent_agent",
+        rationale: "属于父会话已授权 worktree 内的常规测试步骤，父 Agent 自动批准继续。",
+        policyBasis: "auto_edit_in_scope",
+        idempotencyKey: "dec_parent_auto_1",
+        createdAtMs: t - 11 * MINUTE,
+        updatedAtMs: t - 11 * MINUTE,
+      },
+      {
+        id: "dec_escalate_prod_1",
+        parentThreadId: "thr_kv_cache",
+        subtaskId: "sub_gpu_bench",
+        childMachineId: "dev_gpu_box_01",
+        remote: true,
+        trustedMachine: true,
+        question: "基准脚本需要把 staging 推理集群并发上限从 64 调高至 128，是否放行？",
+        options: ["批准调整 staging 并发", "保持 64 仅测本地"],
+        risk: "high",
+        requiresSecret: false,
+        outOfScope: true,
+        explicitAsk: true,
+        needsHumanChoice: true,
+        parentMode: "auto_edit",
+        requestedMode: "auto_edit",
+        machineCap: "auto_edit",
+        state: "pending_user",
+        rationale: "涉及外部共享 staging 环境配置变更，超出本地工作区范围，已升级等待你决策。",
+        policyBasis: "escalated_high_risk_or_out_of_scope",
+        idempotencyKey: "dec_escalate_prod_1",
+        createdAtMs: t - 4 * MINUTE,
+        updatedAtMs: t - 4 * MINUTE,
+      },
+    ];
+
+    this.deliveryWatchesList = [
+      {
+        id: "watch_ci_412",
+        accountId: this.accountId,
+        threadId: "thr_web_push",
+        planId: "plan_web_push_release",
+        planItemId: "pi_2",
+        kind: "ci",
+        repo: "bosun/bosun",
+        prNumber: 412,
+        prUrl: "https://github.com/bosun/bosun/pull/412",
+        commitSha: "9f41c2a8b10e4d7a",
+        workflow: "bosun-web-push-ci",
+        environment: "ci",
+        state: "watching",
+        authority: { observeStatus: true, canMerge: false, canRelease: false, canWriteProd: false },
+        timeoutAtMs: t + 28 * MINUTE,
+        rateLimitHits: 0,
+        continuationCount: 0,
+        createdAtMs: t - 7 * MINUTE,
+        updatedAtMs: t - 2 * MINUTE,
+      },
+      {
+        id: "watch_deploy_staging",
+        accountId: this.accountId,
+        threadId: "thr_kv_cache",
+        kind: "deployment",
+        repo: "bosun/inference-engine",
+        commitSha: "3e8a10f9c241b7de",
+        workflow: "staging-rollout",
+        environment: "staging",
+        deploymentVersion: "v0.9.4-rc2",
+        state: "failed",
+        authority: { observeStatus: true, canMerge: false, canRelease: false, canWriteProd: false },
+        failureReason: "健康检查 /readyz 连续 3 次返回 503（显存预留不足）",
+        logUrl: "https://ci.example.test/runs/88214",
+        nextStep: "调低预分配页缓存比例后重新提交 commit，等待新一次只读观测。",
+        timeoutAtMs: t + 10 * MINUTE,
+        rateLimitHits: 0,
+        continuationCount: 1,
+        createdAtMs: t - 32 * MINUTE,
+        updatedAtMs: t - 6 * MINUTE,
+      },
+    ];
+
+    this.browserSharesList = [
+      {
+        id: "bshare_local_preview",
+        accountId: this.accountId,
+        threadId: "thr_web_push",
+        ownerDeviceId: this.deviceId,
+        targetMachineId: "dev_macbook_pro",
+        label: "本地预览页 · 127.0.0.1:4173",
+        scope: "read_only",
+        allowedOrigin: "http://127.0.0.1:4173",
+        allowedTabId: "tab_preview_01",
+        allowedPathPrefix: "/preview",
+        expiresAtMs: t + 25 * MINUTE,
+        createdAtMs: t - 5 * MINUTE,
+        auditLog: [
+          {
+            atMs: t - 3 * MINUTE,
+            action: "inspect_dom",
+            tabId: "tab_preview_01",
+            url: "http://127.0.0.1:4173/preview/push",
+            allowed: true,
+            reason: "已命中授权标签页与只读范围",
+          },
+          {
+            atMs: t - 2 * MINUTE,
+            action: "read_cookies",
+            tabId: "tab_preview_01",
+            url: "http://127.0.0.1:4173/preview/push",
+            allowed: false,
+            reason: "策略禁止读取 Cookie、存储或个人浏览器数据",
+          },
+        ],
+      },
+    ];
   }
 
   private seedThreads(t: number): void {
@@ -549,7 +922,7 @@ export function deriveWebPushCekAndNonce(
           id: "itm_sub_1",
           parentThreadId: "thr_web_push",
           parentThreadTitle: "重构 Web Push 加密管线与移动端审批推送",
-          childThreadId: "thr_mobile_tabs",
+          childThreadId: "thr_sub_sw_verify",
           title: "校验 Service Worker 通知折叠与深链跳转",
           machineId: "dev_macbook_pro",
           machine: "MacBook Pro",
@@ -571,6 +944,7 @@ export function deriveWebPushCekAndNonce(
           id: "itm_sub_2",
           parentThreadId: "thr_web_push",
           parentThreadTitle: "重构 Web Push 加密管线与移动端审批推送",
+          childThreadId: "thr_sub_cors_check",
           title: "检查 CORS 白名单对 cookie 凭证的预检响应",
           machineId: "dev_macbook_pro",
           machine: "MacBook Pro",
@@ -835,10 +1209,165 @@ export function deriveWebPushCekAndNonce(
       ],
     };
 
+    const childThreadSwVerify: ThreadSnapshot = {
+      summary: {
+        id: "thr_sub_sw_verify",
+        parentThreadId: "thr_web_push",
+        title: "校验 Service Worker 通知折叠与深链跳转",
+        location: {
+          machineId: "dev_macbook_pro",
+          machineName: "MacBook Pro",
+          runtimeId: "codex",
+          runtime: "Codex",
+          project: "bosun",
+          projectId: "prj_bosun",
+          path: "/Users/demo/Desktop/project/bosun",
+          branch: "feat/web-push",
+          workspaceMode: "worktree",
+          model: "gpt-5.4",
+          effort: "medium",
+          permissionMode: "auto_edit",
+        },
+        updatedAt: t - 30_000,
+        badge: "waiting_approval",
+        unread: 0,
+        messageCount: 4,
+        waiting: ["approval"],
+        running: true,
+        lastPreview: "已验证 3/4 项 Service Worker 通知聚焦路径，等待确认运行通知回归脚本",
+      },
+      queued: [],
+      changedFiles: ["apps/web/public/sw.js"],
+      items: [
+        {
+          kind: "user",
+          id: "itm_sw_u1",
+          md: "验证 Service Worker 在收到相同 threadId 的多条推送时按 tag 折叠，且点击后聚焦已有 PWA 窗口跳转到 `/thread/:id?item=:item`。",
+          ts: t - 5 * MINUTE,
+          from: "主控会话派发",
+        },
+        {
+          kind: "tool_run",
+          id: "itm_sw_tr1",
+          summary: "执行了 2 步 · 全部通过",
+          ts: t - 3 * MINUTE,
+          steps: [
+            {
+              id: "sw_st_1",
+              kind: "read",
+              status: "ok",
+              title: "检查 apps/web/public/sw.js notificationclick 逻辑",
+              code: "apps/web/public/sw.js",
+              duration: "0.2s",
+              output: "已确认 matchAll({ type: 'window', includeUncontrolled: true }) 与 client.navigate() 回退链路",
+            },
+            {
+              id: "sw_st_2",
+              kind: "shell",
+              status: "ok",
+              title: "运行通知 tag 去重单元测试",
+              code: "bun test apps/web/src/sw-notify.test.ts",
+              duration: "1.1s",
+              exitCode: 0,
+              output: "PASS 4/4 notification collapse & deep-link routing checks",
+            },
+          ],
+        },
+        {
+          kind: "assistant",
+          id: "itm_sw_a1",
+          streaming: true,
+          run: "run_sw_sub_01",
+          ts: t - 42_000,
+          md: "已完成 3/4 项校验：同一 `threadId` 的审批推送通过 `tag: bosun:<threadId>` 自动折叠，且深链点击在已有窗口存活时优先 `client.focus()` + `postMessage` 定位目标卡片。\n\n最后一步需批准在当前子会话工作树内运行完整回归脚本以确认边界状态。",
+        },
+        {
+          kind: "approval",
+          id: "itm_sw_ap_1",
+          requestId: "req_sw_child_01",
+          bindDigest: "sha256:subsw0194ab",
+          type: "command",
+          who: "Codex · MacBook Pro (子会话)",
+          cwd: "/Users/demo/Desktop/project/bosun",
+          command: "bun test apps/web/src/sw-notify.test.ts --bail",
+          reason: "在子会话隔离工作树内执行完整 Service Worker 深链回归测试",
+          state: "pending",
+          ts: t - 30_000,
+        },
+      ],
+    };
+
+    const childThreadCorsCheck: ThreadSnapshot = {
+      summary: {
+        id: "thr_sub_cors_check",
+        parentThreadId: "thr_web_push",
+        title: "检查 CORS 白名单对 cookie 凭证的预检响应",
+        location: {
+          machineId: "dev_macbook_pro",
+          machineName: "MacBook Pro",
+          runtimeId: "claude",
+          runtime: "Claude Code",
+          project: "bosun",
+          projectId: "prj_bosun",
+          path: "/Users/demo/Desktop/project/bosun",
+          branch: "feat/web-push",
+          workspaceMode: "worktree",
+          model: "claude-sonnet-4-6",
+          effort: "low",
+          permissionMode: "auto_edit",
+        },
+        updatedAt: t - 7 * MINUTE,
+        badge: null,
+        unread: 0,
+        messageCount: 3,
+        waiting: [],
+        running: false,
+        lastPreview: "已确认 Access-Control-Allow-Credentials 与精确 Origin 匹配，未允许通配符 *",
+      },
+      queued: [],
+      changedFiles: ["apps/api/src/accounts.ts"],
+      items: [
+        {
+          kind: "user",
+          id: "itm_cors_u1",
+          md: "核对 `apps/api/src/accounts.ts` 中 `OPTIONS` 预检响应头，确认仅放行显式白名单 Origin 且正确返回 `Vary: Origin`。",
+          ts: t - 9 * MINUTE,
+          from: "主控会话派发",
+        },
+        {
+          kind: "tool_run",
+          id: "itm_cors_tr1",
+          summary: "执行了 1 步 · 全部通过",
+          ts: t - 8 * MINUTE,
+          steps: [
+            {
+              id: "cors_st_1",
+              kind: "shell",
+              status: "ok",
+              title: "运行 CORS 预检与 Origin 拒绝断言",
+              code: "bun test apps/api/src/web-origin.test.ts",
+              duration: "0.7s",
+              exitCode: 0,
+              output: "PASS 6/6 strict origin allowlist assertions",
+            },
+          ],
+        },
+        {
+          kind: "assistant",
+          id: "itm_cors_a1",
+          streaming: false,
+          ts: t - 7 * MINUTE,
+          md: "全部 6 项 CORS 预检断言已通过：\n- 携带凭证请求严格回显已登记的精确 Origin，不返回通配符 `*`\n- 未登记 Origin 直接返回 `403` 且不附带 `Access-Control-Allow-Origin`\n- 响应头已包含 `Vary: Origin`",
+        },
+      ],
+    };
+
     this.threadsMap.set(thread1.summary.id, thread1);
     this.threadsMap.set(thread2.summary.id, thread2);
     this.threadsMap.set(thread3.summary.id, thread3);
     this.threadsMap.set(thread4.summary.id, thread4);
+    this.threadsMap.set(childThreadSwVerify.summary.id, childThreadSwVerify);
+    this.threadsMap.set(childThreadCorsCheck.summary.id, childThreadCorsCheck);
 
     // Additional cross-machine subtasks visible on TasksTab grouped by parent thread:
     this.extraSubtasks = [
@@ -975,7 +1504,12 @@ export function deriveWebPushCekAndNonce(
   threads(): ThreadSummary[] {
     return [...this.threadsMap.values()]
       .map(s => s.summary)
-      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt - a.updatedAt);
+      .sort(
+        (a, b) =>
+          Number(Boolean(a.parentThreadId)) - Number(Boolean(b.parentThreadId)) ||
+          Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) ||
+          b.updatedAt - a.updatedAt,
+      );
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
@@ -1731,6 +2265,473 @@ export function deriveWebPushCekAndNonce(
 
   getRegisteredWebPush(): WebPushRegistrationPayload | null {
     return this.lastWebPushPayload;
+  }
+
+  // ---- P0 (1)-(4) & P1 (5), (8): Automation & Scoped Browser Sharing ----
+
+  wakeJobs(): WakeJobRecord[] {
+    return this.wakeJobsList.map(j => ({ ...j, ...(j.recentRuns ? { recentRuns: [...j.recentRuns] } : {}) }));
+  }
+
+  async scheduleWake(input: ScheduleWakeInput): Promise<WakeJobRecord> {
+    const now = this.now();
+    const minIntervalMs = Math.max(60_000, input.minIntervalMs ?? 60_000);
+    if (input.intervalMs !== undefined && input.intervalMs < 60_000) {
+      throw new Error("循环唤醒间隔不能低于 60 秒");
+    }
+    const idempotencyKey = input.idempotencyKey ?? `${input.threadId}:${input.kind}:${input.title}:${now}`;
+    const existing = this.wakeJobsList.find(j => j.idempotencyKey === idempotencyKey);
+    if (existing) return { ...existing };
+
+    const machine = this.machinesList.find(m => m.id === input.machineId);
+    const nextRunAtMs =
+      input.runAtMs ??
+      (input.delayMs !== undefined ? now + Math.max(1_000, input.delayMs) : now + (input.intervalMs ?? 5 * MINUTE));
+    const job: WakeJobRecord = {
+      id: `wake_${Math.random().toString(36).slice(2, 9)}`,
+      accountId: this.accountId,
+      threadId: input.threadId,
+      machineId: input.machineId,
+      title: input.title.trim() || "定时唤醒任务",
+      kind: input.kind,
+      action: input.action ?? "notify_only",
+      ...(input.action === "continue_thread" && input.continuationPrompt?.trim()
+        ? { continuationPrompt: input.continuationPrompt.trim() }
+        : {}),
+      state: machine && !machine.online ? "waiting_online" : "scheduled",
+      timezone: input.timezone || "Asia/Shanghai",
+      ...(input.cronExpr ? { cronExpr: input.cronExpr } : {}),
+      nextRunAtMs,
+      ...(input.intervalMs !== undefined ? { intervalMs: input.intervalMs } : {}),
+      misfirePolicy: input.misfirePolicy ?? "coalesce_once",
+      retryCount: 0,
+      maxRetries: input.maxRetries ?? 3,
+      minIntervalMs,
+      revision: 1,
+      idempotencyKey,
+      permissionMode: input.permissionMode ?? "auto_edit",
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      createdAtMs: now,
+      updatedAtMs: now,
+    };
+    this.wakeJobsList = [job, ...this.wakeJobsList];
+    this.emit({ type: "automation" });
+    return { ...job };
+  }
+
+  async pauseWake(jobId: string): Promise<void> {
+    const job = this.wakeJobsList.find(j => j.id === jobId);
+    if (!job || job.state === "completed" || job.state === "cancelled") return;
+    job.state = "paused";
+    job.revision += 1;
+    job.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async resumeWake(jobId: string): Promise<void> {
+    const job = this.wakeJobsList.find(j => j.id === jobId);
+    if (!job || job.state !== "paused") return;
+    const machine = this.machinesList.find(m => m.id === job.machineId);
+    job.state = machine && !machine.online ? "waiting_online" : "scheduled";
+    job.revision += 1;
+    job.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async cancelWake(jobId: string): Promise<void> {
+    const job = this.wakeJobsList.find(j => j.id === jobId);
+    if (!job || job.state === "completed" || job.state === "cancelled") return;
+    job.state = "cancelled";
+    job.revision += 1;
+    job.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async deleteWake(jobId: string): Promise<void> {
+    this.wakeJobsList = this.wakeJobsList.filter(j => j.id !== jobId);
+    this.emit({ type: "automation" });
+  }
+
+  webhookBindings(): WebhookBindingRecord[] {
+    return this.webhookBindingsList.map(b => ({
+      ...b,
+      allowedEvents: [...b.allowedEvents],
+      ...(b.recentDeliveries ? { recentDeliveries: [...b.recentDeliveries] } : {}),
+    }));
+  }
+
+  async createWebhook(input: CreateWebhookInput): Promise<WebhookBindingRecord> {
+    if (!input.secret || input.secret.trim().length < 16) {
+      throw new Error("Webhook 验签密钥长度至少 16 位");
+    }
+    const now = this.now();
+    const binding: WebhookBindingRecord = {
+      id: `wh_${Math.random().toString(36).slice(2, 9)}`,
+      accountId: this.accountId,
+      name: input.name.trim() || "未命名 Webhook",
+      threadId: input.threadId,
+      machineId: input.machineId,
+      ...(input.projectId ? { projectId: input.projectId } : {}),
+      permissionMode: input.permissionMode ?? "auto_edit",
+      allowedEvents: input.allowedEvents.length > 0 ? [...input.allowedEvents] : ["workflow_run"],
+      paused: false,
+      rateLimitPerMin: Math.max(1, Math.min(120, input.rateLimitPerMin ?? 20)),
+      createdAtMs: now,
+      updatedAtMs: now,
+      recentDeliveries: [],
+    };
+    this.webhookBindingsList = [binding, ...this.webhookBindingsList];
+    this.emit({ type: "automation" });
+    return { ...binding };
+  }
+
+  async setWebhookPaused(bindingId: string, paused: boolean): Promise<void> {
+    const binding = this.webhookBindingsList.find(b => b.id === bindingId);
+    if (!binding) return;
+    binding.paused = paused;
+    binding.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async deleteWebhook(bindingId: string): Promise<void> {
+    this.webhookBindingsList = this.webhookBindingsList.filter(b => b.id !== bindingId);
+    this.emit({ type: "automation" });
+  }
+
+  planLifecycles(): PlanLifecycleRecord[] {
+    return this.planLifecyclesList.map(p => ({
+      ...p,
+      items: p.items.map(i => ({ ...i, dependsOn: [...i.dependsOn] })),
+      prLinks: p.prLinks.map(l => ({ ...l })),
+    }));
+  }
+
+  lastPlanConfirmation(planId: string): PlanConfirmOutcomeRecord | undefined {
+    return this.planConfirmationsMap.get(planId);
+  }
+
+  async updatePlanLifecycle(
+    planId: string,
+    patch: { expectedRevision: number; title?: string; items?: PlanWorkItemRecord[] },
+  ): Promise<PlanLifecycleRecord> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan) throw new Error(`Unknown plan: ${planId}`);
+    if (plan.revision !== patch.expectedRevision) {
+      throw new Error("计划版本已更新，请刷新后再编辑");
+    }
+    if (patch.title !== undefined && patch.title.trim()) plan.title = patch.title.trim();
+    if (patch.items) plan.items = patch.items.map(i => ({ ...i, dependsOn: [...i.dependsOn] }));
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+    return { ...plan };
+  }
+
+  async confirmPlanLifecycle(
+    planId: string,
+    expectedRevision: number,
+    mode: PermissionMode,
+  ): Promise<PlanLifecycleRecord> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan) throw new Error(`Unknown plan: ${planId}`);
+    const digest = `sha256:${plan.id}:rev${expectedRevision}`;
+    // Idempotent single-execution guarantee: repeated confirmation of the same revision never double-runs!
+    if (plan.confirmationDigest === digest && plan.confirmedExecutions >= 1) {
+      this.planConfirmationsMap.set(plan.id, {
+        plan: { ...plan },
+        executed: false,
+        confirmationDigest: digest,
+      });
+      return { ...plan };
+    }
+    if (plan.revision !== expectedRevision) {
+      throw new Error("计划版本已变更，需要重新确认最新版本");
+    }
+    plan.permissionMode = mode;
+    plan.confirmationDigest = digest;
+    plan.confirmedExecutions += 1;
+    plan.status = "running";
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    if (plan.items[0] && (plan.items[0].stage === "planning" || plan.items[0].stage === "backlog")) {
+      plan.items[0].stage = "in_progress";
+      plan.items[0].progress = "已确认，正在执行";
+    }
+    this.planConfirmationsMap.set(plan.id, {
+      plan: { ...plan },
+      executed: true,
+      confirmationDigest: digest,
+    });
+    this.emit({ type: "automation" });
+    return { ...plan };
+  }
+
+  async requestPlanRevision(planId: string, feedback: string): Promise<PlanLifecycleRecord> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan) throw new Error(`Unknown plan: ${planId}`);
+    plan.status = "revision_requested";
+    plan.revisionFeedback = feedback.trim() || "请补充验证步骤后重拟计划";
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+    return { ...plan };
+  }
+
+  async pausePlan(planId: string): Promise<void> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (
+      !plan ||
+      plan.confirmedExecutions === 0 ||
+      plan.status === "completed" ||
+      plan.status === "cancelled" ||
+      plan.status === "draft" ||
+      plan.status === "revision_requested"
+    ) {
+      return;
+    }
+    plan.status = "paused";
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async resumePlan(planId: string): Promise<void> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan || plan.status !== "paused") return;
+    for (const item of plan.items) {
+      if (!item.externalWait) continue;
+      const watch = this.deliveryWatchesList.find(w => w.id === item.externalWait?.watchId);
+      if (!watch || watch.state === "cancelled") {
+        delete item.externalWait;
+        if (item.stage === "waiting_ci") {
+          item.stage = plan.confirmedExecutions > 0 || item.subtaskId ? "in_progress" : "planning";
+        }
+      } else if (watch.state === "passed") {
+        delete item.externalWait;
+        item.stage = "done";
+      } else if (watch.state === "failed" || watch.state === "timed_out") {
+        delete item.externalWait;
+        item.stage = "waiting_user";
+      }
+    }
+    if (plan.items.some(i => i.stage === "waiting_user")) {
+      plan.status = "waiting_user";
+    } else if (plan.items.some(i => i.stage === "waiting_ci" || i.externalWait)) {
+      plan.status = "waiting_external";
+    } else if (plan.items.length > 0 && plan.items.every(i => i.stage === "done")) {
+      plan.status = "completed";
+    } else if (plan.confirmedExecutions > 0) {
+      plan.status = "running";
+    } else {
+      plan.status = plan.revisionFeedback ? "revision_requested" : "waiting_user";
+    }
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async completePlan(planId: string, summary: string): Promise<void> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan || plan.status === "cancelled") return;
+    plan.status = "completed";
+    plan.resultSummary = summary.trim() || "计划已完成";
+    for (const item of plan.items) {
+      if (item.stage !== "cancelled") item.stage = "done";
+    }
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  async cancelPlan(planId: string, reason?: string): Promise<void> {
+    const plan = this.planLifecyclesList.find(p => p.id === planId);
+    if (!plan || plan.status === "completed" || plan.status === "cancelled") return;
+    plan.status = "cancelled";
+    plan.resultSummary = reason?.trim() || "用户已取消计划";
+    plan.revision += 1;
+    plan.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+  }
+
+  childDecisions(): ChildDecisionRecord[] {
+    return this.childDecisionsList.map(d => ({ ...d, options: [...d.options] }));
+  }
+
+  async answerChildDecision(
+    decisionId: string,
+    approved: boolean,
+    answer: string,
+    rationale?: string,
+  ): Promise<ChildDecisionRecord> {
+    const dec = this.childDecisionsList.find(d => d.id === decisionId);
+    if (!dec) throw new Error(`Unknown decision: ${decisionId}`);
+    if (dec.state !== "pending_user") {
+      throw new Error("该决策已处理，不可重复提交");
+    }
+    dec.state = approved ? "resolved_by_user" : "rejected";
+    dec.source = "human_user";
+    dec.answer = answer;
+    if (rationale) dec.rationale = rationale;
+    dec.updatedAtMs = this.now();
+    this.emit({ type: "automation" });
+    return { ...dec };
+  }
+
+  deliveryWatches(): DeliveryWatchRecord[] {
+    return this.deliveryWatchesList.map(w => ({ ...w, authority: { ...w.authority } }));
+  }
+
+  lastWatchOutcome(watchId: string): WatchEventOutcomeRecord | undefined {
+    return this.watchOutcomesMap.get(watchId);
+  }
+
+  async submitDeliveryWatchEvent(input: SubmitDeliveryWatchEventInput): Promise<WatchEventOutcomeRecord> {
+    const watch = this.deliveryWatchesList.find(w => w.id === input.watchId);
+    if (!watch) throw new Error(`Unknown watch: ${input.watchId}`);
+    if (watch.state === "cancelled") {
+      const out: WatchEventOutcomeRecord = { action: "ignored_cancelled", watch: { ...watch } };
+      this.watchOutcomesMap.set(watch.id, out);
+      return out;
+    }
+    if (input.commitSha !== watch.commitSha) {
+      const out: WatchEventOutcomeRecord = {
+        action: "ignored_stale_commit",
+        expectedCommit: watch.commitSha,
+        receivedCommit: input.commitSha,
+      };
+      this.watchOutcomesMap.set(watch.id, out);
+      return out;
+    }
+    watch.updatedAtMs = input.observedAtMs ?? this.now();
+    if (input.status === "passed" || input.status === "failed") {
+      watch.state = input.status;
+      watch.continuationCount = 1;
+      if (input.failureReason) watch.failureReason = input.failureReason;
+      if (input.nextStep) watch.nextStep = input.nextStep;
+      const out: WatchEventOutcomeRecord = {
+        action: "continue_once",
+        watch: { ...watch },
+        passed: input.status === "passed",
+        authority: { ...watch.authority },
+      };
+      this.watchOutcomesMap.set(watch.id, out);
+      this.emit({ type: "automation" });
+      return out;
+    }
+    watch.state = input.status === "rate_limited" ? "rate_limited" : "watching";
+    const out: WatchEventOutcomeRecord = {
+      action: "still_waiting",
+      watch: { ...watch },
+      ...(input.retryAfterMs !== undefined ? { retryAfterMs: input.retryAfterMs } : {}),
+    };
+    this.watchOutcomesMap.set(watch.id, out);
+    this.emit({ type: "automation" });
+    return out;
+  }
+
+  async ingestWebhook(input: IngestWebhookInput): Promise<WebhookIngestOutcomeRecord> {
+    const binding = this.webhookBindingsList.find(b => b.id === input.bindingId);
+    if (!binding) throw new Error(`Unknown webhook: ${input.bindingId}`);
+    const now = this.now();
+    const delivery = {
+      deliveryId: input.deliveryId,
+      bindingId: binding.id,
+      eventType: input.eventType,
+      receivedAtMs: now,
+      status: "accepted" as const,
+      summary: `已接收 ${input.eventType}`,
+    };
+    binding.recentDeliveries = [delivery, ...(binding.recentDeliveries ?? [])];
+    this.emit({ type: "automation" });
+    return { result: { status: "accepted", delivery } };
+  }
+
+  async cancelDeliveryWatch(watchId: string): Promise<void> {
+    const watch = this.deliveryWatchesList.find(w => w.id === watchId);
+    if (!watch || watch.state === "cancelled" || watch.state === "passed" || watch.state === "failed" || watch.state === "timed_out") {
+      return;
+    }
+    watch.state = "cancelled";
+    watch.updatedAtMs = this.now();
+    if (watch.planId && watch.planItemId) {
+      const plan = this.planLifecyclesList.find(
+        p => p.id === watch.planId && p.accountId === watch.accountId && p.threadId === watch.threadId,
+      );
+      if (plan && plan.status !== "completed" && plan.status !== "cancelled" && plan.status !== "paused") {
+        const item = plan.items.find(i => i.id === watch.planItemId);
+        if (item && item.externalWait?.watchId === watch.id) {
+          delete item.externalWait;
+          if (item.stage === "waiting_ci") {
+            item.stage = plan.confirmedExecutions > 0 || item.subtaskId ? "in_progress" : "planning";
+            item.progress = `已取消 ${watch.workflow} 监听，等待后续继续`;
+          }
+          if (
+            plan.status === "waiting_external" &&
+            !plan.items.some(i => i.stage === "waiting_ci" || i.externalWait)
+          ) {
+            plan.status = plan.confirmedExecutions > 0 ? "running" : "waiting_user";
+          }
+          plan.updatedAtMs = this.now();
+        }
+      }
+    }
+    this.emit({ type: "automation" });
+  }
+
+  browserShares(): BrowserShareSessionRecord[] {
+    return this.browserSharesList.map(s => ({ ...s, auditLog: [...s.auditLog] }));
+  }
+
+  async createBrowserShare(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord> {
+    let parsed: URL;
+    try {
+      parsed = new URL(input.allowedOrigin);
+    } catch {
+      throw new Error("请填写合法的 http:// 或 https:// 站点来源");
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error("仅允许共享 http:// 或 https:// 页面");
+    }
+    if (!input.allowedTabId.trim()) {
+      throw new Error("必须指定要共享的标签页 ID");
+    }
+    const now = this.now();
+    const ttlMs = Math.max(60_000, Math.min(4 * HOUR, input.ttlMs));
+    const rec: BrowserShareSessionRecord = {
+      id: `bshare_${Math.random().toString(36).slice(2, 9)}`,
+      accountId: this.accountId,
+      threadId: input.threadId,
+      ownerDeviceId: this.deviceId,
+      targetMachineId: input.targetMachineId,
+      label: input.label.trim() || `${parsed.host} · ${input.allowedTabId.trim()}`,
+      scope: input.scope,
+      allowedOrigin: parsed.origin,
+      allowedTabId: input.allowedTabId.trim(),
+      ...(input.allowedPathPrefix?.trim() ? { allowedPathPrefix: input.allowedPathPrefix.trim() } : {}),
+      expiresAtMs: now + ttlMs,
+      createdAtMs: now,
+      auditLog: [
+        {
+          atMs: now,
+          action: "inspect_dom",
+          tabId: input.allowedTabId.trim(),
+          url: parsed.origin,
+          allowed: true,
+          reason: `用户创建${input.scope === "operate" ? "操作" : "只读"}共享授权`,
+        },
+      ],
+    };
+    this.browserSharesList = [rec, ...this.browserSharesList];
+    this.emit({ type: "automation" });
+    return { ...rec };
+  }
+
+  async revokeBrowserShare(sessionId: string, reason = "user_revoked"): Promise<void> {
+    const rec = this.browserSharesList.find(s => s.id === sessionId);
+    if (!rec || rec.revokedAtMs !== undefined) return;
+    rec.revokedAtMs = this.now();
+    rec.revokeReason = reason;
+    this.emit({ type: "automation" });
   }
 
   close(): void {

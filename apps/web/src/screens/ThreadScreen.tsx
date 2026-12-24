@@ -22,9 +22,11 @@ import {
   type PendingAttachment,
   type SubtaskItem,
   type ThreadId,
+  type ThreadSummary,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
-import { SearchInput } from "../components/FormControls.tsx";
+import { ActiveBrowserShareBanner } from "../components/AutomationPanels.tsx";
+import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { StatusDot } from "../components/Primitives.tsx";
@@ -47,14 +49,26 @@ export function ThreadScreen({
   focusItemId,
   showBackButton,
   desktop = false,
+  secondary = false,
+  focusSeq = 0,
   findOpen = false,
   draft,
   onDraftChange,
   attachments,
   onAttachmentsChange,
+  paneId,
+  paneFocused = true,
+  canClosePane = false,
+  availableThreads,
+  activeRightChildId,
+  parentBreadcrumb,
+  onFocusPane,
+  onClosePane,
+  onSwitchPaneThread,
   onCloseFind,
   onBack,
   onOpenThread,
+  onOpenSubtask,
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
@@ -64,14 +78,26 @@ export function ThreadScreen({
   focusItemId?: string | null;
   showBackButton: boolean;
   desktop?: boolean;
+  secondary?: boolean;
+  focusSeq?: number;
   findOpen?: boolean;
   draft?: string;
   onDraftChange?: (next: string) => void;
   attachments?: PendingAttachment[];
   onAttachmentsChange?: React.Dispatch<React.SetStateAction<PendingAttachment[]>>;
+  paneId?: string;
+  paneFocused?: boolean;
+  canClosePane?: boolean;
+  availableThreads?: readonly ThreadSummary[];
+  activeRightChildId?: ThreadId | null;
+  parentBreadcrumb?: { title: string; onBackToParent: () => void };
+  onFocusPane?: () => void;
+  onClosePane?: () => void;
+  onSwitchPaneThread?: (threadId: ThreadId) => void;
   onCloseFind?: () => void;
   onBack: () => void;
   onOpenThread?: (threadId: ThreadId) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings: (machineId: string) => void;
@@ -80,6 +106,7 @@ export function ThreadScreen({
   const [highlightedId, setHighlightedId] = useState<string | null>(focusItemId ?? null);
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
+  const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -120,6 +147,16 @@ export function ThreadScreen({
       setFindQuery("");
     }
   }, [findOpen]);
+
+  useEffect(() => {
+    if (!focusSeq) return;
+    const composerEl = rootRef.current?.querySelector<HTMLTextAreaElement>('[data-testid="composer-input"]');
+    if (composerEl) {
+      composerEl.focus({ preventScroll: true });
+    } else {
+      rootRef.current?.focus({ preventScroll: true });
+    }
+  }, [focusSeq, threadId]);
 
   const mentionFiles = useMemo(() => {
     if (!snapshot) return [];
@@ -210,9 +247,57 @@ export function ThreadScreen({
 
   return (
     <div
-      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0 }}
-      data-testid="thread-screen"
+      ref={rootRef}
+      tabIndex={secondary ? -1 : undefined}
+      style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0, minWidth: 0, outline: "none" }}
+      data-testid={secondary ? "secondary-thread-screen" : "thread-screen"}
+      data-thread-id={threadId}
+      onMouseDown={() => onFocusPane?.()}
     >
+      {canClosePane && paneId && (
+        <div
+          className={`bosun-pane-header${paneFocused ? " bosun-pane-header--focused" : ""}`}
+          data-testid={`pane-header:${paneId}`}
+        >
+          <span className="status-dot" style={{ background: paneFocused ? "var(--info-fg)" : "var(--border)" }} />
+          <span className="truncate" style={{ flex: 1, fontSize: 12, fontWeight: 600, color: "var(--title)" }}>
+            {summary.title}
+          </span>
+          {availableThreads && availableThreads.length > 1 && onSwitchPaneThread && (
+            <ChoiceSelect
+              compact
+              ariaLabel="切换窗格会话"
+              testId={`pane-thread-select:${paneId}`}
+              value={threadId}
+              options={availableThreads.map(t => ({ value: t.id, label: t.title }))}
+              onChange={onSwitchPaneThread}
+            />
+          )}
+          {onClosePane && (
+            <button
+              type="button"
+              className="bosun-chrome-icon-btn"
+              style={{ width: 22, height: 22 }}
+              aria-label="关闭分屏窗格"
+              data-testid={`pane-close:${paneId}`}
+              onClick={e => {
+                e.stopPropagation();
+                onClosePane();
+              }}
+            >
+              <X size={13} strokeWidth={1.8} />
+            </button>
+          )}
+        </div>
+      )}
+
+      <ActiveBrowserShareBanner
+        shares={(source.browserShares?.() ?? []).filter(s => s.threadId === threadId)}
+        {...(source.revokeBrowserShare
+          ? { onRevoke: sessionId => source.revokeBrowserShare!(sessionId, "user_revoked_from_thread") }
+          : {})}
+      />
+
       {/* Mobile-only header (`< 900px`); Desktop uses `DesktopTopBar` (`ChromeBar`) above the workspace card */}
       {!desktop && (
         <header className="top-header" style={{ paddingLeft: showBackButton ? 6 : 16 }}>
@@ -221,8 +306,8 @@ export function ThreadScreen({
               type="button"
               className="btn--icon"
               data-testid="thread-back-btn"
-              aria-label="返回对话列表"
-              onClick={onBack}
+              aria-label={parentBreadcrumb ? `返回父会话：${parentBreadcrumb.title}` : "返回对话列表"}
+              onClick={parentBreadcrumb ? parentBreadcrumb.onBackToParent : onBack}
             >
               <ArrowLeft size={20} strokeWidth={1.8} />
             </button>
@@ -289,6 +374,20 @@ export function ThreadScreen({
         </header>
       )}
 
+      {!desktop && parentBreadcrumb && (
+        <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">
+          <button
+            type="button"
+            className="bosun-mobile-parent-bar__btn"
+            data-testid="mobile-back-to-parent-btn"
+            onClick={parentBreadcrumb.onBackToParent}
+          >
+            <ArrowLeft size={13} strokeWidth={1.8} />
+            <span className="truncate">子会话 · 返回父会话：{parentBreadcrumb.title}</span>
+          </button>
+        </div>
+      )}
+
       {/* Optional in-thread Find bar (`⌘F`, matching `apps/client/src/ui/Search.tsx:96-125`) */}
       {findOpen && (
         <div className="bosun-find-bar" data-testid="thread-find-bar">
@@ -346,7 +445,7 @@ export function ThreadScreen({
       )}
 
       <div ref={scrollRef} className="scroll-body">
-        <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
+        <div className={secondary ? "timeline timeline--secondary" : desktop ? "timeline timeline--desktop" : "timeline"}>
           {visibleItems.map(item => {
             switch (item.kind) {
               case "user":
@@ -455,7 +554,9 @@ export function ThreadScreen({
                     title="子任务编排"
                     subtasks={threadSubtasks}
                     testId="thread-subtasks-panel"
+                    {...(activeRightChildId !== undefined ? { activeRightChildId } : {})}
                     {...(onOpenThread ? { onOpenThread } : {})}
+                    {...(onOpenSubtask ? { onOpenSubtask } : {})}
                     onReply={(id, text) => source.replyToSubtask(id, text)}
                     onApprove={(id, dec) => source.approveSubtask(id, dec)}
                     onCancel={id => source.cancelSubtask(id)}

@@ -68,6 +68,7 @@ interface PaletteCommand {
 
 interface PaletteSession {
   id: ThreadId;
+  parentThreadId?: ThreadId;
   title: string;
   runtime: string;
   ticket: string | null;
@@ -590,6 +591,7 @@ export function CommandPalette({
         const projectName = t.location.project || "无项目";
         return {
           id: t.id,
+          ...(t.parentThreadId ? { parentThreadId: t.parentThreadId } : {}),
           title: t.title,
           runtime: t.location.runtime,
           ticket: threadTicket(t),
@@ -633,7 +635,7 @@ export function CommandPalette({
     });
     if (words.length === 0) {
       const limit = category === "sessions" ? SESSION_LIMIT : RECENT_LIMIT;
-      return [...scoped].sort(byRecent).slice(0, limit);
+      return scoped.filter(s => !s.parentThreadId).sort(byRecent).slice(0, limit);
     }
     return scoped
       .filter(s => matchesAll(words, [s.ticket ?? "", s.title, s.branch, s.path ?? "", s.project, s.machine, s.runtime]))

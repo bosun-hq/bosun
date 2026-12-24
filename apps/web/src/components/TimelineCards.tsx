@@ -239,6 +239,44 @@ export function ApprovalBatchBar({
   );
 }
 
+function ActionCardHeader({
+  icon,
+  iconTone = "var(--description)",
+  title,
+  context,
+  contextMono = false,
+  status,
+  testId,
+}: {
+  icon: React.ReactNode;
+  iconTone?: string;
+  title: string;
+  context?: React.ReactNode;
+  contextMono?: boolean;
+  status: React.ReactNode;
+  testId?: string;
+}) {
+  return (
+    <div className="action-card__head" data-testid={testId}>
+      <div className="action-card__title-group">
+        <span className="action-card__icon" style={{ color: iconTone }} aria-hidden="true">
+          {icon}
+        </span>
+        <span className="action-card__title">{title}</span>
+      </div>
+      {context && (
+        <div
+          className={`action-card__context${contextMono ? " mono" : ""}`}
+          data-testid={testId ? `${testId}:context` : undefined}
+        >
+          {context}
+        </div>
+      )}
+      <div className="action-card__status">{status}</div>
+    </div>
+  );
+}
+
 export function ApprovalCard({
   item,
   highlighted,
@@ -284,24 +322,22 @@ export function ApprovalCard({
       data-testid={`approval-card:${item.id}`}
       className={`action-card${pending ? " action-card--attention" : ""}${highlighted ? " action-card--highlight" : ""}`}
     >
-      <div className="action-card__head">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <span style={{ color: pending ? "var(--warning-fg)" : "var(--description)", display: "inline-flex" }}>
-            {typeIcon}
-          </span>
-          <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>{typeLabel}</span>
-          <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
-            {item.who}
-          </span>
-        </div>
-        {pending ? (
-          <span className="badge badge--warning">待审批</span>
-        ) : item.state === "approved" ? (
-          <span className="badge badge--success">已批准</span>
-        ) : (
-          <span className="badge badge--danger">已拒绝</span>
-        )}
-      </div>
+      <ActionCardHeader
+        testId={`approval-card-head:${item.id}`}
+        icon={typeIcon}
+        iconTone={pending ? "var(--warning-fg)" : "var(--description)"}
+        title={typeLabel}
+        context={item.who}
+        status={
+          pending ? (
+            <span className="badge badge--warning">待审批</span>
+          ) : item.state === "approved" ? (
+            <span className="badge badge--success">已批准</span>
+          ) : (
+            <span className="badge badge--danger">已拒绝</span>
+          )
+        }
+      />
 
       <div className="action-card__body">
         <div
@@ -602,18 +638,18 @@ export function QuestionCard({
       data-testid={`question-card:${item.id}`}
       className={`action-card${waiting ? " action-card--attention" : ""}${highlighted ? " action-card--highlight" : ""}`}
     >
-      <div className="action-card__head">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <MessageSquareMore size={16} strokeWidth={1.8} style={{ color: waiting ? "var(--info-fg)" : "var(--description)" }} />
-          <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>需要你的选择</span>
-          <span style={{ fontSize: 12, color: "var(--description)" }}>
-            {item.runtime} · {item.machine}
+      <ActionCardHeader
+        testId={`question-card-head:${item.id}`}
+        icon={<MessageSquareMore size={16} strokeWidth={1.8} />}
+        iconTone={waiting ? "var(--info-fg)" : "var(--description)"}
+        title="需要你的选择"
+        context={`${item.runtime} · ${item.machine}`}
+        status={
+          <span className={`badge ${waiting ? "badge--info" : "badge--neutral"}`}>
+            {waiting ? "待回答" : item.state === "skipped" ? "已跳过" : "已回答"}
           </span>
-        </div>
-        <span className={`badge ${waiting ? "badge--info" : "badge--neutral"}`}>
-          {waiting ? "待回答" : item.state === "skipped" ? "已跳过" : "已回答"}
-        </span>
-      </div>
+        }
+      />
 
       <div className="action-card__body">
         {item.questions.map(q => {
@@ -784,32 +820,32 @@ export function PlanReviewCard({
       data-testid={`plan-card:${item.id}`}
       className={`action-card${waiting ? " action-card--attention" : ""}${highlighted ? " action-card--highlight" : ""}`}
     >
-      <div className="action-card__head">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <ListChecks size={16} strokeWidth={1.8} style={{ color: waiting ? "var(--warning-fg)" : "var(--success-fg)", flexShrink: 0 }} />
-          <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)", whiteSpace: "nowrap", flexShrink: 0 }}>执行计划</span>
-          <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
-            {item.runtime} · {item.machine}
-          </span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
-          {waiting && (
-            <button
-              type="button"
-              className="btn btn--ghost btn--sm"
-              style={{ minHeight: 30, padding: "0 8px", fontSize: 12 }}
-              data-testid={`plan-edit-toggle:${item.id}`}
-              onClick={() => setEditingSteps(v => !v)}
-            >
-              <Pencil size={12} strokeWidth={1.8} />
-              <span>{editingSteps ? "完成编辑" : "编辑步骤"}</span>
-            </button>
-          )}
-          <span className={`badge ${waiting ? "badge--warning" : item.state === "approved" ? "badge--success" : "badge--neutral"}`}>
-            {waiting ? "待确认" : item.state === "approved" ? (item.continuousAutoRun ? "连续执行" : "已启动") : "已发回"}
-          </span>
-        </div>
-      </div>
+      <ActionCardHeader
+        testId={`plan-card-head:${item.id}`}
+        icon={<ListChecks size={16} strokeWidth={1.8} />}
+        iconTone={waiting ? "var(--warning-fg)" : "var(--success-fg)"}
+        title="执行计划"
+        context={`${item.runtime} · ${item.machine}`}
+        status={
+          <>
+            {waiting && (
+              <button
+                type="button"
+                className="btn btn--ghost btn--sm"
+                style={{ minHeight: 30, padding: "0 8px", fontSize: 12 }}
+                data-testid={`plan-edit-toggle:${item.id}`}
+                onClick={() => setEditingSteps(v => !v)}
+              >
+                <Pencil size={12} strokeWidth={1.8} />
+                <span>{editingSteps ? "完成编辑" : "编辑步骤"}</span>
+              </button>
+            )}
+            <span className={`badge ${waiting ? "badge--warning" : item.state === "approved" ? "badge--success" : "badge--neutral"}`}>
+              {waiting ? "待确认" : item.state === "approved" ? (item.continuousAutoRun ? "连续执行" : "已启动") : "已发回"}
+            </span>
+          </>
+        }
+      />
 
       <div className="action-card__body">
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
@@ -1194,16 +1230,19 @@ export function SecretCard({
       data-testid={`secret-card:${item.id}`}
       className={`action-card${waiting ? " action-card--attention" : ""}${highlighted ? " action-card--highlight" : ""}`}
     >
-      <div className="action-card__head">
-        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-          <KeyRound size={16} strokeWidth={1.8} style={{ color: waiting ? "var(--warning-fg)" : "var(--description)" }} />
-          <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }}>密钥请求</span>
-          <span className="mono" style={{ fontSize: 12, color: "var(--description)" }}>{item.label}</span>
-        </div>
-        <span className={`badge ${waiting ? "badge--warning" : item.state === "saved" ? "badge--success" : "badge--neutral"}`}>
-          {waiting ? "待提供" : item.state === "saved" ? "已加密送达" : "已拒绝"}
-        </span>
-      </div>
+      <ActionCardHeader
+        testId={`secret-card-head:${item.id}`}
+        icon={<KeyRound size={16} strokeWidth={1.8} />}
+        iconTone={waiting ? "var(--warning-fg)" : "var(--description)"}
+        title="密钥请求"
+        context={item.label}
+        contextMono
+        status={
+          <span className={`badge ${waiting ? "badge--warning" : item.state === "saved" ? "badge--success" : "badge--neutral"}`}>
+            {waiting ? "待提供" : item.state === "saved" ? "已加密送达" : "已拒绝"}
+          </span>
+        }
+      />
 
       <form onSubmit={handleSubmit}>
         <div className="action-card__body">
@@ -1357,8 +1396,10 @@ const SUBTASK_PHASE_LABELS: Record<NonNullable<SubtaskItem["phase"]>, string> = 
 export function SubtaskCard({
   item,
   compact = false,
+  activeInRightPane = false,
   onOpenParent,
   onOpenThread,
+  onOpenSubtask,
   onReply,
   onApprove,
   onCancel,
@@ -1366,8 +1407,10 @@ export function SubtaskCard({
 }: {
   item: SubtaskItem;
   compact?: boolean;
+  activeInRightPane?: boolean;
   onOpenParent?: (threadId: string) => void;
   onOpenThread?: (threadId: string) => void;
+  onOpenSubtask?: (parentThreadId: string, subtask: SubtaskItem) => void;
   onReply?: (subtaskId: string, text: string) => Promise<void>;
   onApprove?: (subtaskId: string, decision: "approve_once" | "decline") => Promise<void>;
   onCancel?: (subtaskId: string) => Promise<void>;
@@ -1408,7 +1451,7 @@ export function SubtaskCard({
 
   return (
     <div
-      className="surface-card"
+      className="surface-card subtask-card"
       data-testid={`subtask-card:${item.id}`}
       style={{
         padding: "12px 14px",
@@ -1423,32 +1466,18 @@ export function SubtaskCard({
               : "var(--hairline)",
       }}
     >
-      <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 8 }}>
-        <div style={{ display: "flex", alignItems: "flex-start", gap: 8, minWidth: 0, flex: 1 }}>
-          <span style={{ marginTop: 6, display: "inline-flex", flexShrink: 0 }}>
+      <div className="subtask-card__head" data-testid={`subtask-card-head:${item.id}`}>
+        <div className="subtask-card__title-group">
+          <span className="subtask-card__dot">
             <StatusDot tone={tone} pulse={item.state === "running"} />
           </span>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div
-              style={{
-                fontSize: 13.5,
-                fontWeight: 600,
-                color: "var(--title)",
-                lineHeight: 1.4,
-                wordBreak: "break-word",
-                display: detailsOpen ? "block" : "-webkit-box",
-                WebkitLineClamp: detailsOpen ? undefined : 2,
-                WebkitBoxOrient: detailsOpen ? undefined : "vertical",
-                overflow: detailsOpen ? "visible" : "hidden",
-              }}
-            >
-              {item.title}
-            </div>
+          <div className={`subtask-card__title${detailsOpen ? " subtask-card__title--expanded" : ""}`}>
+            {item.title}
           </div>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
+        <div className="subtask-card__status">
           {item.progress && item.progress.total > 0 && (
-            <span className="tabular mono" style={{ fontSize: 11.5, color: "var(--description)" }}>
+            <span className="tabular mono" style={{ fontSize: 12, color: "var(--description)" }}>
               {item.progress.completed}/{item.progress.total}
             </span>
           )}
@@ -1457,13 +1486,13 @@ export function SubtaskCard({
       </div>
 
       {/* Machine online status + runtime + permission mode + phase */}
-      <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, color: "var(--description)", flexWrap: "wrap" }}>
+      <div className="subtask-card__meta" data-testid={`subtask-card-meta:${item.id}`}>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
           <StatusDot tone={item.machineOnline === false ? "danger" : "success"} />
           <span style={{ color: item.machineOnline === false ? "var(--danger)" : "var(--subtitle)", fontWeight: 500 }}>
             {item.machine}
           </span>
-          {item.machineOnline === false && <span className="badge badge--danger" style={{ height: 18, fontSize: 11 }}>离线</span>}
+          {item.machineOnline === false && <span className="badge badge--danger" style={{ height: 20 }}>离线</span>}
         </span>
         <span>·</span>
         <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
@@ -1681,15 +1710,24 @@ export function SubtaskCard({
               取消
             </button>
           )}
-          {(onOpenThread || onOpenParent) && (
+          {(onOpenSubtask || onOpenThread || onOpenParent) && (
             <button
               type="button"
               className="btn btn--ghost btn--sm"
-              style={{ minHeight: 34, color: "var(--info-fg)" }}
+              style={{
+                minHeight: 34,
+                color: activeInRightPane ? "var(--title)" : "var(--info-fg)",
+                background: activeInRightPane ? "var(--fill-weak)" : undefined,
+              }}
+              aria-current={activeInRightPane ? "true" : undefined}
               data-testid={`subtask-locate:${item.id}`}
-              onClick={() => (onOpenThread ?? onOpenParent)?.(targetThreadId)}
+              data-subtask-link={item.childThreadId ? "linked" : "unlinked"}
+              onClick={() => {
+                if (onOpenSubtask) onOpenSubtask(item.parentThreadId, item);
+                else (onOpenThread ?? onOpenParent)?.(targetThreadId);
+              }}
             >
-              定位线程
+              {activeInRightPane ? "正在右侧显示" : onOpenSubtask ? "打开子会话" : "定位线程"}
             </button>
           )}
         </div>
@@ -1702,8 +1740,10 @@ export function SubtaskOrchestrationGroup({
   title,
   subtasks,
   testId = "thread-subtasks-panel",
+  activeRightChildId,
   onOpenParent,
   onOpenThread,
+  onOpenSubtask,
   onReply,
   onApprove,
   onCancel,
@@ -1712,8 +1752,10 @@ export function SubtaskOrchestrationGroup({
   title: string;
   subtasks: SubtaskItem[];
   testId?: string;
+  activeRightChildId?: string | null;
   onOpenParent?: (threadId: string) => void;
   onOpenThread?: (threadId: string) => void;
+  onOpenSubtask?: (parentThreadId: string, subtask: SubtaskItem) => void;
   onReply?: (subtaskId: string, text: string) => Promise<void>;
   onApprove?: (subtaskId: string, decision: "approve_once" | "decline") => Promise<void>;
   onCancel?: (subtaskId: string) => Promise<void>;
@@ -1728,34 +1770,21 @@ export function SubtaskOrchestrationGroup({
 
   return (
     <section
-      className="surface-card"
+      className="surface-card subtask-group"
       data-testid={testId}
       style={{
         overflow: "hidden",
         borderColor: attentionItems.length > 0 ? "var(--warning-border)" : "var(--hairline)",
       }}
     >
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-          padding: "10px 14px",
-          background: "var(--bg-medium)",
-          borderBottom: "1px solid var(--hairline)",
-          flexWrap: "wrap",
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
-          <span style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)" }} className="truncate">
-            {title}
-          </span>
+      <div className="subtask-group__head">
+        <div className="subtask-group__title-group">
+          <span className="subtask-group__title">{title}</span>
           <span className="tabular" style={{ fontSize: 12, color: "var(--description)", flexShrink: 0 }}>
             共 {subtasks.length} 项
           </span>
         </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+        <div className="subtask-group__badges">
           {attentionItems.length > 0 && (
             <span className="badge badge--warning tabular">{attentionItems.length} 需处理</span>
           )}
@@ -1783,7 +1812,9 @@ export function SubtaskOrchestrationGroup({
           <SubtaskCard
             key={task.id}
             item={task}
+            activeInRightPane={Boolean(activeRightChildId && task.childThreadId === activeRightChildId)}
             {...(onOpenThread ? { onOpenThread } : {})}
+            {...(onOpenSubtask ? { onOpenSubtask } : {})}
             {...(onReply ? { onReply } : {})}
             {...(onApprove ? { onApprove } : {})}
             {...(onCancel ? { onCancel } : {})}
@@ -1830,7 +1861,9 @@ export function SubtaskOrchestrationGroup({
                   key={task.id}
                   item={task}
                   compact
+                  activeInRightPane={Boolean(activeRightChildId && task.childThreadId === activeRightChildId)}
                   {...(onOpenThread ? { onOpenThread } : {})}
+                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
                   {...(onReply ? { onReply } : {})}
                   {...(onApprove ? { onApprove } : {})}
                   {...(onCancel ? { onCancel } : {})}

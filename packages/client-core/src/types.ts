@@ -1,5 +1,22 @@
 import type { RuntimeSummary } from "@bosun/identity";
 import type { PermissionMode, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type {
+  BrowserShareSessionRecord,
+  ChildDecisionRecord,
+  CreateBrowserShareInput,
+  CreateWebhookInput,
+  DeliveryWatchRecord,
+  IngestWebhookInput,
+  PlanConfirmOutcomeRecord,
+  PlanLifecycleRecord,
+  PlanWorkItemRecord,
+  ScheduleWakeInput,
+  SubmitDeliveryWatchEventInput,
+  WakeJobRecord,
+  WatchEventOutcomeRecord,
+  WebhookBindingRecord,
+  WebhookIngestOutcomeRecord,
+} from "./automation.ts";
 
 export type { PermissionMode, RuntimeSummary, WorkspaceCleanupAfter };
 
@@ -112,6 +129,7 @@ export interface ThreadLocation {
 
 export interface ThreadSummary {
   id: ThreadId;
+  parentThreadId?: ThreadId;
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
@@ -582,7 +600,8 @@ export type DataEvent =
   | { type: "subtasks" }
   | { type: "usage" }
   | { type: "devices" }
-  | { type: "device_joins" };
+  | { type: "device_joins" }
+  | { type: "automation" };
 
 export interface BosunDataSource {
   readonly mode: "demo" | "live";
@@ -639,6 +658,55 @@ export interface BosunDataSource {
   isWebPushSessionStale?(): boolean;
   reconnectForWebPush?(): Promise<boolean>;
   registerWebPush?(subscription: WebPushRegistrationPayload | null): Promise<boolean>;
+
+  // P0 (1)-(4) & P1 (5), (8): Wake, Cron, Webhooks, Plan Lifecycle, Child Decisions, Delivery Watches, Browser Sharing
+  wakeJobs?(): WakeJobRecord[];
+  scheduleWake?(input: ScheduleWakeInput): Promise<WakeJobRecord>;
+  pauseWake?(jobId: string): Promise<void>;
+  resumeWake?(jobId: string): Promise<void>;
+  cancelWake?(jobId: string): Promise<void>;
+  deleteWake?(jobId: string): Promise<void>;
+
+  webhookBindings?(): WebhookBindingRecord[];
+  createWebhook?(input: CreateWebhookInput): Promise<WebhookBindingRecord>;
+  ingestWebhook?(input: IngestWebhookInput): Promise<WebhookIngestOutcomeRecord>;
+  setWebhookPaused?(bindingId: string, paused: boolean): Promise<void>;
+  deleteWebhook?(bindingId: string): Promise<void>;
+
+  planLifecycles?(): PlanLifecycleRecord[];
+  lastPlanConfirmation?(planId: string): PlanConfirmOutcomeRecord | undefined;
+  updatePlanLifecycle?(
+    planId: string,
+    patch: { expectedRevision: number; title?: string; items?: PlanWorkItemRecord[] },
+  ): Promise<PlanLifecycleRecord>;
+  confirmPlanLifecycle?(
+    planId: string,
+    expectedRevision: number,
+    mode: PermissionMode,
+  ): Promise<PlanLifecycleRecord>;
+  requestPlanRevision?(planId: string, feedback: string): Promise<PlanLifecycleRecord>;
+  pausePlan?(planId: string): Promise<void>;
+  resumePlan?(planId: string): Promise<void>;
+  completePlan?(planId: string, summary: string): Promise<void>;
+  cancelPlan?(planId: string, reason?: string): Promise<void>;
+
+  childDecisions?(): ChildDecisionRecord[];
+  answerChildDecision?(
+    decisionId: string,
+    approved: boolean,
+    answer: string,
+    rationale?: string,
+  ): Promise<ChildDecisionRecord>;
+
+  deliveryWatches?(): DeliveryWatchRecord[];
+  submitDeliveryWatchEvent?(input: SubmitDeliveryWatchEventInput): Promise<WatchEventOutcomeRecord>;
+  lastWatchOutcome?(watchId: string): WatchEventOutcomeRecord | undefined;
+  cancelDeliveryWatch?(watchId: string): Promise<void>;
+
+  browserShares?(): BrowserShareSessionRecord[];
+  createBrowserShare?(input: CreateBrowserShareInput): Promise<BrowserShareSessionRecord>;
+  revokeBrowserShare?(sessionId: string, reason?: string): Promise<void>;
+
   close?(): void;
 }
 

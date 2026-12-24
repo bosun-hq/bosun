@@ -1773,6 +1773,85 @@ impl Orchestrator {
         Ok((updated_rec, answered_q))
     }
 
+    /// Marks a remote child's blocking question answered after the answer has already been
+    /// delivered over the authorized peer `task_send` path (without enqueueing to a non-existent
+    /// local child thread queue). Enforces single-answer idempotence identically to `answer_question`.
+    pub fn resolve_remote_question(
+        &self,
+        task_id: &str,
+        question_id: &str,
+        answer: &str,
+        answered_by: &str,
+    ) -> Result<(TaskRecord, BlockingQuestion), OrchestrationError> {
+        let clean_answer = answer.trim();
+        if clean_answer.is_empty() {
+            return Err(OrchestrationError::InvalidInput(
+                "answer text cannot be empty".into(),
+            ));
+        }
+        let responder = if answered_by.trim().is_empty() {
+            "lead".to_owned()
+        } else {
+            answered_by.trim().to_owned()
+        };
+
+        let ts = Utc::now().timestamp_millis();
+        let mut map = self.tasks.lock().unwrap();
+        let rec = map
+            .get_mut(task_id)
+            .ok_or_else(|| OrchestrationError::TaskNotFound(task_id.to_owned()))?;
+        if rec.state.is_terminal() {
+            return Err(OrchestrationError::IllegalTransition {
+                from: rec.state,
+                to: TaskState::Running,
+            });
+        }
+        let mut prior = self.prior_phases.lock().unwrap();
+        let mut questions = self.questions.lock().unwrap();
+        let q = questions
+            .get_mut(question_id)
+            .filter(|q| q.task_id == task_id)
+            .ok_or_else(|| OrchestrationError::QuestionNotFound {
+                task_id: task_id.to_owned(),
+                question_id: question_id.to_owned(),
+            })?;
+        if q.answer.is_some() {
+            return Err(OrchestrationError::QuestionAlreadyAnswered(
+                question_id.to_owned(),
+            ));
+        }
+        q.answer = Some(clean_answer.to_owned());
+        q.answered_by = Some(responder.clone());
+        q.answered_at = Some(ts);
+        let answered_q = q.clone();
+
+        rec.open_questions.retain(|open| open.id != question_id);
+        if let Some(next_open) = rec.open_questions.iter().find(|open| open.is_open()) {
+            rec.phase = TaskPhase::Blocked;
+            rec.state = TaskState::WaitingInput;
+            rec.now = normalize_now(&format!("Blocked: {}", next_open.text));
+        } else {
+            let restored = prior
+                .remove(task_id)
+                .filter(|p| p.is_active())
+                .unwrap_or(TaskPhase::Building);
+            rec.phase = restored;
+            if matches!(
+                rec.state,
+                TaskState::WaitingInput
+                    | TaskState::WaitingApproval
+                    | TaskState::Accepted
+                    | TaskState::Stalled
+                    | TaskState::Paused
+            ) {
+                rec.state = TaskState::Running;
+            }
+            rec.now = normalize_now(&format!("Resumed after answer from {responder}"));
+        }
+        rec.updated_at = ts;
+        Ok((rec.clone(), answered_q))
+    }
+
     /// Aggregates all currently unanswered blocking questions across active tasks,
     /// optionally scoped to a single parent orchestration thread.
     pub fn list_open_questions(&self, parent_thread: Option<&str>) -> Vec<BlockingQuestion> {

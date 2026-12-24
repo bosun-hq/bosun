@@ -1251,6 +1251,54 @@ pub struct ApprovalResolution {
     pub cancel_reason: Option<String>,
 }
 
+/// Read-only snapshot of an open pending question registered in `InteractionBroker`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingQuestionSnapshot {
+    pub thread: String,
+    pub item_id: String,
+    pub request_id: String,
+    pub bind: String,
+    pub questions: Vec<QuestionDef>,
+    pub declinable: bool,
+}
+
+/// Builds a validated `QuestionAnswerEntry` map for a single-question prompt when `answer_text`
+/// matches an offered option or `allow_other` is enabled. Returns `None` if no valid answer maps.
+pub fn build_question_answer_map(
+    questions: &[QuestionDef],
+    answer_text: &str,
+) -> Option<BTreeMap<String, QuestionAnswerEntry>> {
+    let trimmed = answer_text.trim();
+    if trimmed.is_empty() || questions.len() != 1 {
+        return None;
+    }
+    let q = &questions[0];
+    let mut map = BTreeMap::new();
+    if let Some(opt) = q.options.iter().find(|o| o.label.trim() == trimmed) {
+        map.insert(
+            q.id.clone(),
+            QuestionAnswerEntry {
+                selected: vec![opt.label.clone()],
+                other: None,
+                note: None,
+            },
+        );
+    } else if q.allow_other {
+        map.insert(
+            q.id.clone(),
+            QuestionAnswerEntry {
+                selected: Vec::new(),
+                other: Some(trimmed.to_owned()),
+                note: None,
+            },
+        );
+    } else {
+        return None;
+    }
+    validate_question_answers(questions, &map).ok()?;
+    Some(map)
+}
+
 /// Outcome delivered to the runtime adapter awaiting a user question answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1765,6 +1813,59 @@ impl InteractionBroker {
         };
         let _ = entry.tx.send(resolution.clone());
         Ok(resolution)
+    }
+
+    /// Finds an active pending question registered for `thread`.
+    /// When `request_id` is provided, requires exact `(thread, request_id)` match.
+    /// Otherwise requires an unambiguous prompt match (or the sole open question matching `prompt_hint`).
+    pub fn find_pending_question_for_thread(
+        &self,
+        thread: &str,
+        request_id: Option<&str>,
+        prompt_hint: Option<&str>,
+    ) -> Option<PendingQuestionSnapshot> {
+        let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(req_id) = request_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let entry = guard.questions.get(req_id)?;
+            if entry.thread != thread {
+                return None;
+            }
+            return Some(PendingQuestionSnapshot {
+                thread: entry.thread.clone(),
+                item_id: entry.item_id.clone(),
+                request_id: req_id.to_owned(),
+                bind: entry.bind.clone(),
+                questions: entry.questions.clone(),
+                declinable: entry.declinable,
+            });
+        }
+
+        let hint = prompt_hint.map(str::trim).filter(|s| !s.is_empty());
+        let mut matches: Vec<PendingQuestionSnapshot> = guard
+            .questions
+            .iter()
+            .filter(|(_, e)| e.thread == thread)
+            .filter(|(_, e)| match hint {
+                None => true,
+                Some(h) => e
+                    .questions
+                    .iter()
+                    .any(|q| q.prompt.trim() == h || q.header.as_deref().map(str::trim) == Some(h)),
+            })
+            .map(|(req_id, e)| PendingQuestionSnapshot {
+                thread: e.thread.clone(),
+                item_id: e.item_id.clone(),
+                request_id: req_id.clone(),
+                bind: e.bind.clone(),
+                questions: e.questions.clone(),
+                declinable: e.declinable,
+            })
+            .collect();
+        if matches.len() == 1 {
+            matches.pop()
+        } else {
+            None
+        }
     }
 
     /// Resolves a parsed `AnswerCommand`.

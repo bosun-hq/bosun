@@ -39,7 +39,7 @@ export function ThreadsTab({
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const machines = source.machines();
-  const threads = source.threads();
+  const threads = useMemo(() => source.threads().filter(t => !t.parentThreadId), [source, source.threads()]);
   const attention = source.attentionItems();
   const connection = source.connection();
   const archivedCount = useMemo(() => threads.filter(t => t.archived).length, [threads]);

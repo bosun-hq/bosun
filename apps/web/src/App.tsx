@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { BarChart3, ListTodo, MessageSquare, Settings } from "lucide-react";
+import { BarChart3, Columns2, ListTodo, MessageSquare, Plus, Settings, X } from "lucide-react";
 import {
   clearPersistedSessionPointer,
   clearPersistedWebSession,
@@ -7,6 +7,7 @@ import {
   getDesktopBridgeConfig,
   IndexedDbLocalStore,
   recordTrackedSelfDevice,
+  resolveAuthorizedSubtaskChild,
   restoreValidatedWebSession,
   validateDesktopBridgeConfig,
   validateRelayUrl,
@@ -19,6 +20,7 @@ import {
   type PendingAttachment,
   type RecoverySyncKeyStore,
   type RuntimeLabel,
+  type SubtaskItem,
   type ThreadId,
   type UsageRange,
   type UsageViewTab,
@@ -34,6 +36,7 @@ import {
   DetailsPopover,
   TerminalDock,
   type DesktopRoute,
+  type RightSplitChildTab,
 } from "./components/DesktopChrome.tsx";
 import {
   DesktopSettingsPage,
@@ -61,6 +64,7 @@ import {
   type UsageController,
 } from "./screens/UsageTab.tsx";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
+import { useWorkspaceLayout } from "./state/workspace-layout.tsx";
 
 type MainTab = "threads" | "tasks" | "usage" | "settings";
 
@@ -241,9 +245,6 @@ function BosunShell({
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
   const [newThreadAttachments, setNewThreadAttachments] = useState<PendingAttachment[]>([]);
-  const [threadDrafts, setThreadDrafts] = useState<
-    Record<ThreadId, { text: string; attachments: PendingAttachment[] }>
-  >({});
   const [inAppBanners, setInAppBanners] = useState<LocalNotificationBanner[]>([]);
   const seenAttentionIdsRef = useRef<Set<string> | null>(null);
   const [settingsSubpage, setSettingsSubpage] = useState<SettingsSubpage>({ kind: "root" });
@@ -261,11 +262,16 @@ function BosunShell({
   const [usageRuntime, setUsageRuntime] = useState<RuntimeLabel | null>(null);
   const [usageRefreshing, setUsageRefreshing] = useState(false);
 
-  // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx`)
+  // Desktop-specific workspace chrome states (`apps/client/src/AppShell.tsx` & `apps/client/src/data/split.ts`)
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [terminalOpen, setTerminalOpen] = useState(false);
-  const [splitOpen, setSplitOpen] = useState(false);
+  const [rightSplitByParent, setRightSplitByParent] = useState<
+    Record<ThreadId, { open: boolean; activeTab: string; childTabs: RightSplitChildTab[] }>
+  >({});
+  const [rightChildFocusSeq, setRightChildFocusSeq] = useState(0);
+  const [subtaskNotice, setSubtaskNotice] = useState<{ parentThreadId: ThreadId; message: string } | null>(null);
+  const [mobileReturnParentId, setMobileReturnParentId] = useState<ThreadId | null>(null);
   const [findOpen, setFindOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [mobileKeyboardOpen, setMobileKeyboardOpen] = useState(false);
@@ -355,37 +361,45 @@ function BosunShell({
   const activeSource = auth.status === "authenticated" ? auth.source : null;
   const isNativeLocal = auth.status === "authenticated" && auth.nativeLocal && !auth.source.accountId;
 
+  // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
+  const activeIdentityKey = activeSource
+    ? `${activeSource.mode}:${activeSource.accountId ?? ""}:${activeSource.deviceId ?? ""}`
+    : "";
+  const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
+  const workspace = useWorkspaceLayout(workspaceAccountKey);
+
   const resetTransientUi = useCallback(() => {
     setDesktopSettings(null);
     setPaletteOpen(false);
     setDetailsOpen(false);
     setTerminalOpen(false);
-    setSplitOpen(false);
+    setRightSplitByParent({});
+    setSubtaskNotice(null);
+    setMobileReturnParentId(null);
     setFindOpen(false);
     setCreatingThread(false);
     setNewThreadDraft("");
     setNewThreadAttachments([]);
-    setThreadDrafts({});
+    workspace.clearDrafts();
     setInAppBanners([]);
     seenAttentionIdsRef.current = null;
     setSettingsSubpage({ kind: "root" });
-  }, []);
+  }, [workspace.clearDrafts]);
 
-  // Clear all unsent drafts, attachments, and in-app alerts whenever the authenticated account/source identity changes.
-  const activeIdentityKey = activeSource
-    ? `${activeSource.mode}:${activeSource.accountId ?? ""}:${activeSource.deviceId ?? ""}`
-    : "";
   const prevIdentityKeyRef = useRef<string>(activeIdentityKey);
   useEffect(() => {
     if (prevIdentityKeyRef.current !== activeIdentityKey) {
       prevIdentityKeyRef.current = activeIdentityKey;
       setNewThreadDraft("");
       setNewThreadAttachments([]);
-      setThreadDrafts({});
+      workspace.clearDrafts();
+      setRightSplitByParent({});
+      setSubtaskNotice(null);
+      setMobileReturnParentId(null);
       setInAppBanners([]);
       seenAttentionIdsRef.current = null;
     }
-  }, [activeIdentityKey]);
+  }, [activeIdentityKey, workspace.clearDrafts]);
 
   // Real local incoming alert feed: surfaces newly arrived attention items (respecting per-account thread mute
   // and `notifyShowContent` privacy setting) without spamming on initial boot or sending plaintext remotely.
@@ -396,18 +410,32 @@ function BosunShell({
       seenAttentionIdsRef.current = new Set(items.map(i => i.id));
       return;
     }
+    const visibleThreadIds = new Set<ThreadId>();
+    if (!desktopSettings && !creatingThread && tab === "threads") {
+      if (isDesktop) {
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const fallbackId = topT.find(t => !t.archived)?.id ?? topT[0]?.id ?? allT[0]?.id ?? null;
+        for (const pane of workspace.activeDesktop.panes) {
+          const tid = pane.threadId ?? activeThreadId ?? fallbackId;
+          if (tid) visibleThreadIds.add(tid);
+        }
+        const focusedTid = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+        const focusedSplit = focusedTid ? rightSplitByParent[focusedTid] : undefined;
+        if (focusedSplit?.open && focusedSplit.activeTab.startsWith("child:")) {
+          visibleThreadIds.add(focusedSplit.activeTab.slice(6));
+        }
+      } else if (activeThreadId) {
+        visibleThreadIds.add(activeThreadId);
+      }
+    }
     const seen = seenAttentionIdsRef.current;
     const fresh: LocalNotificationBanner[] = [];
     for (const item of items) {
       if (seen.has(item.id)) continue;
       seen.add(item.id);
       if (isThreadMuted(activeIdentityKey, item.threadId)) continue;
-      const viewingThisThread =
-        !desktopSettings &&
-        !creatingThread &&
-        tab === "threads" &&
-        activeThreadId === item.threadId;
-      if (viewingThisThread) continue;
+      if (visibleThreadIds.has(item.threadId)) continue;
       fresh.push({
         id: item.id,
         threadId: item.threadId,
@@ -432,43 +460,16 @@ function BosunShell({
     activeSource,
     activeIdentityKey,
     tick,
+    isDesktop,
     isThreadMuted,
     desktopSettings,
     creatingThread,
     tab,
     activeThreadId,
+    workspace.activeDesktop.panes,
+    workspace.focusedPane.threadId,
+    rightSplitByParent,
   ]);
-
-  const setThreadDraftText = useCallback((threadId: ThreadId, next: string) => {
-    setThreadDrafts(prev => {
-      const cur = prev[threadId] ?? { text: "", attachments: [] };
-      if (!next && cur.attachments.length === 0) {
-        if (!(threadId in prev)) return prev;
-        const copy = { ...prev };
-        delete copy[threadId];
-        return copy;
-      }
-      return { ...prev, [threadId]: { text: next, attachments: cur.attachments } };
-    });
-  }, []);
-
-  const setThreadDraftAttachments = useCallback(
-    (threadId: ThreadId, updater: React.SetStateAction<PendingAttachment[]>) => {
-      setThreadDrafts(prev => {
-        const cur = prev[threadId] ?? { text: "", attachments: [] };
-        const nextAttachments =
-          typeof updater === "function" ? updater(cur.attachments) : updater;
-        if (!cur.text && nextAttachments.length === 0) {
-          if (!(threadId in prev)) return prev;
-          const copy = { ...prev };
-          delete copy[threadId];
-          return copy;
-        }
-        return { ...prev, [threadId]: { text: cur.text, attachments: nextAttachments } };
-      });
-    },
-    [],
-  );
 
   // Explicit Sign-Out: closes live session immediately, clears persisted session + device keys +
   // signed-out account store, and NEVER silently retains an active workspace on cleanup failure.
@@ -643,14 +644,60 @@ function BosunShell({
         e.preventDefault();
         setSidebarOpen(v => !v);
       } else if (key === "\\" && !desktopSettings && tab === "threads" && !creatingThread) {
-        e.preventDefault();
-        setSplitOpen(v => !v);
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const targetId =
+          workspace.focusedPane.threadId ??
+          activeThreadId ??
+          topT.find(t => !t.archived)?.id ??
+          topT[0]?.id ??
+          allT[0]?.id ??
+          null;
+        if (targetId) {
+          e.preventDefault();
+          setRightSplitByParent(prev => {
+            const cur = prev[targetId] ?? { open: false, activeTab: "files", childTabs: [] };
+            return { ...prev, [targetId]: { ...cur, open: !cur.open } };
+          });
+        }
       } else if (key === "j" && !desktopSettings && tab === "threads" && !creatingThread) {
         e.preventDefault();
         setTerminalOpen(v => !v);
-      } else if (key === "w" && splitOpen && !desktopSettings && tab === "threads" && !creatingThread) {
-        e.preventDefault();
-        setSplitOpen(false);
+      } else if (key === "w" && !desktopSettings && tab === "threads" && !creatingThread) {
+        const allT = activeSource.threads();
+        const topT = allT.filter(t => !t.parentThreadId);
+        const targetId =
+          workspace.focusedPane.threadId ??
+          activeThreadId ??
+          topT.find(t => !t.archived)?.id ??
+          topT[0]?.id ??
+          allT[0]?.id ??
+          null;
+        const curSplit = targetId ? rightSplitByParent[targetId] : undefined;
+        if (targetId && curSplit?.open) {
+          e.preventDefault();
+          setRightSplitByParent(prev => {
+            const cur = prev[targetId];
+            if (!cur?.open) return prev;
+            if (cur.activeTab.startsWith("child:")) {
+              const cid = cur.activeTab.slice(6);
+              const remaining = cur.childTabs.filter(c => c.threadId !== cid);
+              if (remaining.length > 0) {
+                return {
+                  ...prev,
+                  [targetId]: {
+                    ...cur,
+                    open: true,
+                    activeTab: `child:${remaining[remaining.length - 1]!.threadId}`,
+                    childTabs: remaining,
+                  },
+                };
+              }
+              return { ...prev, [targetId]: { open: false, activeTab: "files", childTabs: [] } };
+            }
+            return { ...prev, [targetId]: { ...cur, open: false } };
+          });
+        }
       } else if (key === "f" && !desktopSettings && tab === "threads" && !creatingThread) {
         e.preventDefault();
         setFindOpen(true);
@@ -667,7 +714,16 @@ function BosunShell({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [isDesktop, activeSource, tab, creatingThread, desktopSettings, splitOpen]);
+  }, [
+    isDesktop,
+    activeSource,
+    tab,
+    creatingThread,
+    desktopSettings,
+    rightSplitByParent,
+    workspace.focusedPane.threadId,
+    activeThreadId,
+  ]);
 
   const attentionCount = useMemo(() => {
     void tick;
@@ -766,7 +822,10 @@ function BosunShell({
     setCreatingThread(false);
     setActiveThreadId(threadId);
     setFocusItemId(itemId ?? null);
+    setSubtaskNotice(null);
+    setMobileReturnParentId(null);
     setFindOpen(false);
+    workspace.assignThreadToFocusedPane(threadId, itemId ?? null);
     if (pushHistory) {
       setHistory(prev => {
         const sliced = historyIdx >= 0 ? prev.slice(0, historyIdx + 1) : prev;
@@ -777,6 +836,115 @@ function BosunShell({
       });
     }
     void source.markThreadRead?.(threadId);
+  };
+
+  const toggleRightSplitFor = (parentId: ThreadId | null) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open: !cur.open } };
+    });
+  };
+
+  const setRightSplitOpenFor = (parentId: ThreadId | null, open: boolean) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: false, activeTab: "files", childTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open } };
+    });
+  };
+
+  const setRightSplitTabFor = (parentId: ThreadId | null, activeTab: string) => {
+    if (!parentId) return;
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId] ?? { open: true, activeTab: "files", childTabs: [] };
+      return { ...prev, [parentId]: { ...cur, open: true, activeTab } };
+    });
+  };
+
+  const closeRightChildTabFor = (parentId: ThreadId, childThreadId: ThreadId) => {
+    setRightSplitByParent(prev => {
+      const cur = prev[parentId];
+      if (!cur) return prev;
+      const remaining = cur.childTabs.filter(c => c.threadId !== childThreadId);
+      const closingActive = cur.activeTab === `child:${childThreadId}`;
+      if (!closingActive) {
+        return { ...prev, [parentId]: { ...cur, childTabs: remaining } };
+      }
+      if (remaining.length > 0) {
+        const nextChild = remaining[remaining.length - 1]!;
+        return {
+          ...prev,
+          [parentId]: { ...cur, open: true, activeTab: `child:${nextChild.threadId}`, childTabs: remaining },
+        };
+      }
+      return {
+        ...prev,
+        [parentId]: { open: false, activeTab: "files", childTabs: [] },
+      };
+    });
+  };
+
+  const openSubtaskSplit = (parentThreadId: ThreadId, subtask: SubtaskItem) => {
+    const resolved = resolveAuthorizedSubtaskChild(source, parentThreadId, subtask);
+    if (!resolved.ok) {
+      setSubtaskNotice({ parentThreadId, message: resolved.message });
+      return;
+    }
+    setSubtaskNotice(null);
+    const { childThreadId } = resolved;
+
+    if (isDesktop) {
+      // Keep parent visible on the LEFT without remounting/clearing its draft, scroll, or running state!
+      const allThreads = source.threads();
+      const topThreads = allThreads.filter(t => !t.parentThreadId);
+      const fallbackId = topThreads.find(t => !t.archived)?.id ?? topThreads[0]?.id ?? allThreads[0]?.id ?? null;
+      const currentLeftThreadId = workspace.focusedPane.threadId ?? activeThreadId ?? fallbackId;
+      const alreadyViewingParent =
+        tab === "threads" && !creatingThread && currentLeftThreadId === parentThreadId;
+      if (!alreadyViewingParent) {
+        openThread(parentThreadId);
+      }
+      setRightSplitByParent(prev => {
+        const cur = prev[parentThreadId] ?? { open: false, activeTab: "files", childTabs: [] };
+        const exists = cur.childTabs.some(c => c.threadId === childThreadId);
+        const nextTabs = exists
+          ? cur.childTabs.map(c =>
+              c.threadId === childThreadId
+                ? { ...c, title: subtask.title, runtime: subtask.runtime }
+                : c,
+            )
+          : [
+              ...cur.childTabs,
+              {
+                threadId: childThreadId,
+                subtaskId: subtask.id,
+                title: subtask.title,
+                runtime: subtask.runtime,
+              },
+            ];
+        return {
+          ...prev,
+          [parentThreadId]: {
+            open: true,
+            activeTab: `child:${childThreadId}`,
+            childTabs: nextTabs,
+          },
+        };
+      });
+      setRightChildFocusSeq(v => v + 1);
+      void source.markThreadRead?.(childThreadId);
+      return;
+    }
+
+    // Mobile (`< 900px`): single-view navigation to child while remembering exact parent to return to!
+    setTab("threads");
+    setCreatingThread(false);
+    setMobileReturnParentId(parentThreadId);
+    setActiveThreadId(childThreadId);
+    setFocusItemId(null);
+    setFindOpen(false);
+    void source.markThreadRead?.(childThreadId);
   };
 
   const goBack = () => {
@@ -886,10 +1054,22 @@ function BosunShell({
     }
 
     const threads = source.threads();
+    const topLevelThreads = threads.filter(t => !t.parentThreadId);
+    const defaultThreadId =
+      topLevelThreads.find(t => !t.archived)?.id ?? topLevelThreads[0]?.id ?? threads[0]?.id ?? null;
+    const activeDesktop = workspace.activeDesktop;
+    const focusedPane = workspace.focusedPane;
+    const isMultiPane = activeDesktop.panes.length > 1;
+    const showWorkspaceStrip = workspace.layout.desktops.length > 1 || isMultiPane;
+    const resolvedFocusedThreadId = focusedPane.threadId ?? activeThreadId ?? defaultThreadId;
     const effectiveThreadId =
-      tab === "threads" && !creatingThread
-        ? activeThreadId ?? threads.find(t => !t.archived)?.id ?? threads[0]?.id ?? null
-        : activeThreadId;
+      tab === "threads" && !creatingThread ? resolvedFocusedThreadId : activeThreadId;
+    const activeRightSplit = effectiveThreadId ? rightSplitByParent[effectiveThreadId] : undefined;
+    const splitOpen = Boolean(activeRightSplit?.open);
+    const activeRightChildId =
+      splitOpen && activeRightSplit?.activeTab.startsWith("child:")
+        ? activeRightSplit.activeTab.slice(6)
+        : null;
     const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
     const activeThreadSummary = activeSnapshot?.summary ?? null;
     const activeMachine = activeThreadSummary
@@ -945,6 +1125,7 @@ function BosunShell({
             source={source}
             activeRoute={desktopRoute}
             activeThreadId={effectiveThreadId}
+            activeRightChildId={activeRightChildId}
             canGoBack={historyIdx > 0}
             canGoForward={historyIdx >= 0 && historyIdx < history.length - 1}
             onGoBack={goBack}
@@ -953,6 +1134,7 @@ function BosunShell({
             onNewThread={() => navigateDesktop("new")}
             onOpenSearch={() => setPaletteOpen(true)}
             onSelectThread={(id, itemId) => openThread(id, itemId)}
+            onOpenSubtask={openSubtaskSplit}
             onNavigate={navigateDesktop}
             onOpenMachineSettings={openMachineSettings}
             onOpenProjectsSettings={() => {
@@ -989,7 +1171,22 @@ function BosunShell({
               : {})}
             onToggleDetails={() => setDetailsOpen(v => !v)}
             onToggleTerminal={() => setTerminalOpen(v => !v)}
-            onToggleSplit={() => setSplitOpen(v => !v)}
+            onToggleSplit={() => toggleRightSplitFor(effectiveThreadId)}
+            canAddPane={workspace.canAddPane}
+            canAddDesktop={workspace.canAddDesktop}
+            onAddSessionPane={() => {
+              const used = new Set(activeDesktop.panes.map(p => p.threadId).filter(Boolean));
+              const nextThread = topLevelThreads.find(t => !t.archived && !used.has(t.id))?.id ?? effectiveThreadId;
+              // Ensure existing primary pane is pinned to the current thread before adding the split pane
+              if (!focusedPane.threadId && effectiveThreadId) {
+                workspace.assignThreadToPane(focusedPane.id, effectiveThreadId);
+              }
+              workspace.addPane(nextThread);
+            }}
+            onAddDesktop={() => {
+              const nextThread = topLevelThreads.find(t => !t.archived && t.id !== effectiveThreadId)?.id ?? defaultThreadId;
+              workspace.addDesktop(nextThread);
+            }}
             {...(desktopRoute === "usage"
               ? {
                   usageLeft: (
@@ -1014,6 +1211,93 @@ function BosunShell({
           <div className="bosun-desktop-workspace-row">
             {/* Floating rounded-[24px] surface card (`apps/client/src/AppShell.tsx`) */}
             <main className="bosun-workspace-card" data-testid="desktop-workspace-card">
+              {/* Quiet on-demand Multi-Desktop & Split-Pane strip (hidden in default 1-desktop 1-pane view) */}
+              {desktopRoute === "threads" && showWorkspaceStrip && (
+                <div className="bosun-workspace-strip" data-testid="workspace-desktop-strip">
+                  <div className="bosun-workspace-strip__tabs" role="tablist" aria-label="工作桌面">
+                    {workspace.layout.desktops.map(desk => {
+                      const active = desk.id === activeDesktop.id;
+                      return (
+                        <div
+                          key={desk.id}
+                          className={`bosun-workspace-tab${active ? " bosun-workspace-tab--active" : ""}`}
+                        >
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={active}
+                            data-testid={`desktop-tab:${desk.id}`}
+                            className="bosun-workspace-tab__btn"
+                            onClick={() => workspace.switchDesktop(desk.id)}
+                          >
+                            <span>{desk.name}</span>
+                            {desk.panes.length > 1 && (
+                              <span className="tabular" style={{ fontSize: 10.5, color: "var(--helper)" }}>
+                                {desk.panes.length} 窗格
+                              </span>
+                            )}
+                          </button>
+                          {workspace.layout.desktops.length > 1 && (
+                            <button
+                              type="button"
+                              aria-label={`关闭 ${desk.name}`}
+                              data-testid={`desktop-close:${desk.id}`}
+                              className="bosun-workspace-tab__close"
+                              onClick={() => workspace.closeDesktop(desk.id)}
+                            >
+                              <X size={11} strokeWidth={2} />
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {workspace.canAddDesktop && (
+                      <button
+                        type="button"
+                        className="bosun-workspace-strip__btn"
+                        data-testid="desktop-add-btn"
+                        onClick={() => workspace.addDesktop(defaultThreadId)}
+                      >
+                        <Plus size={12} />
+                        <span>新桌面</span>
+                      </button>
+                    )}
+                  </div>
+                  <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                    {workspace.canAddPane && (
+                      <button
+                        type="button"
+                        className="bosun-workspace-strip__btn"
+                        data-testid="pane-add-btn"
+                        onClick={() => {
+                          const used = new Set(activeDesktop.panes.map(p => p.threadId).filter(Boolean));
+                          const nextThread = topLevelThreads.find(t => !t.archived && !used.has(t.id))?.id ?? defaultThreadId;
+                          workspace.addPane(nextThread);
+                        }}
+                      >
+                        <Columns2 size={12} />
+                        <span>分屏 ({activeDesktop.panes.length}/3)</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {subtaskNotice && (
+                <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                  <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                  <button
+                    type="button"
+                    className="bosun-chrome-icon-btn"
+                    style={{ width: 22, height: 22 }}
+                    aria-label="关闭提示"
+                    onClick={() => setSubtaskNotice(null)}
+                  >
+                    <X size={13} strokeWidth={1.8} />
+                  </button>
+                </div>
+              )}
+
               {(desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId)) && (
                 <NewThreadScreen
                   source={source}
@@ -1029,26 +1313,94 @@ function BosunShell({
                 />
               )}
 
-              {desktopRoute === "threads" && effectiveThreadId && (
+              {desktopRoute === "threads" && effectiveThreadId && !isMultiPane && (
                 <ThreadScreen
-                  key={effectiveThreadId}
+                  key={`${focusedPane.id}:${effectiveThreadId}`}
                   source={source}
                   threadId={effectiveThreadId}
-                  focusItemId={focusItemId}
+                  focusItemId={focusedPane.focusItemId ?? focusItemId}
                   showBackButton={false}
                   desktop
                   findOpen={findOpen}
-                  draft={threadDrafts[effectiveThreadId]?.text ?? ""}
-                  onDraftChange={next => setThreadDraftText(effectiveThreadId, next)}
-                  attachments={threadDrafts[effectiveThreadId]?.attachments ?? []}
-                  onAttachmentsChange={updater => setThreadDraftAttachments(effectiveThreadId, updater)}
+                  activeRightChildId={activeRightChildId}
+                  draft={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).text}
+                  onDraftChange={next => workspace.setPaneDraftText(focusedPane.id, effectiveThreadId, next)}
+                  attachments={workspace.getPaneDraft(focusedPane.id, effectiveThreadId).attachments}
+                  onAttachmentsChange={updater => workspace.setPaneDraftAttachments(focusedPane.id, effectiveThreadId, updater)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
                   onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
                   onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
                 />
+              )}
+
+              {desktopRoute === "threads" && isMultiPane && (
+                <div
+                  className="bosun-pane-grid"
+                  data-testid="multi-pane-grid"
+                  style={{ gridTemplateColumns: `repeat(${activeDesktop.panes.length}, minmax(0, 1fr))` }}
+                >
+                  {activeDesktop.panes.map(pane => {
+                    const paneThreadId = pane.threadId ?? defaultThreadId;
+                    const paneFocused = pane.id === focusedPane.id;
+                    return (
+                      <div
+                        key={pane.id}
+                        data-testid={`pane:${pane.id}`}
+                        data-pane-focused={String(paneFocused)}
+                        className={`bosun-pane-cell${paneFocused ? " bosun-pane-cell--focused" : ""}`}
+                        onMouseDown={() => workspace.setFocusedPane(pane.id)}
+                      >
+                        {paneThreadId ? (
+                          <ThreadScreen
+                            key={`${pane.id}:${paneThreadId}`}
+                            source={source}
+                            threadId={paneThreadId}
+                            focusItemId={pane.focusItemId ?? null}
+                            showBackButton={false}
+                            desktop
+                            findOpen={findOpen && paneFocused}
+                            activeRightChildId={paneFocused ? activeRightChildId : null}
+                            draft={workspace.getPaneDraft(pane.id, paneThreadId).text}
+                            onDraftChange={next => workspace.setPaneDraftText(pane.id, paneThreadId, next)}
+                            attachments={workspace.getPaneDraft(pane.id, paneThreadId).attachments}
+                            onAttachmentsChange={updater => workspace.setPaneDraftAttachments(pane.id, paneThreadId, updater)}
+                            paneId={pane.id}
+                            paneFocused={paneFocused}
+                            canClosePane
+                            availableThreads={topLevelThreads.filter(t => !t.archived)}
+                            onFocusPane={() => workspace.setFocusedPane(pane.id)}
+                            onClosePane={() => workspace.removePane(pane.id)}
+                            onSwitchPaneThread={tid => workspace.assignThreadToPane(pane.id, tid)}
+                            onCloseFind={() => setFindOpen(false)}
+                            onBack={() => workspace.removePane(pane.id)}
+                            onOpenThread={id => workspace.assignThreadToPane(pane.id, id)}
+                            onOpenSubtask={openSubtaskSplit}
+                            onNewThread={openNewThread}
+                            onToggleTerminal={() => setTerminalOpen(v => !v)}
+                            onOpenMachineSettings={openMachineSettings}
+                          />
+                        ) : (
+                          <NewThreadScreen
+                            source={source}
+                            desktop
+                            draft={newThreadDraft}
+                            onDraftChange={setNewThreadDraft}
+                            attachments={newThreadAttachments}
+                            onAttachmentsChange={setNewThreadAttachments}
+                            focusRequest={newThreadFocusSeq}
+                            onBack={() => workspace.removePane(pane.id)}
+                            onCreated={id => workspace.assignThreadToPane(pane.id, id)}
+                            onOpenMachineSettings={openMachineSettings}
+                          />
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
               )}
 
               {desktopRoute === "tasks" && (
@@ -1056,6 +1408,7 @@ function BosunShell({
                   source={source}
                   desktop
                   onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={() => openMachineSettings()}
                 />
               )}
@@ -1079,6 +1432,7 @@ function BosunShell({
                   subtasks={activeThreadSubtasks}
                   onClose={() => setDetailsOpen(false)}
                   onOpenMachineSettings={openMachineSettings}
+                  onOpenSubtask={openSubtaskSplit}
                 />
               )}
 
@@ -1088,12 +1442,37 @@ function BosunShell({
               )}
             </main>
 
-            {/* Collapsible docked right SplitPane */}
+            {/* Collapsible docked right SplitPane (files/diff, subtasks, artifacts, AND linked child conversations) */}
             {desktopRoute === "threads" && splitOpen && activeSnapshot && (
               <DesktopSplitPane
                 snapshot={activeSnapshot}
                 subtasks={activeThreadSubtasks}
-                onClose={() => setSplitOpen(false)}
+                activeTab={activeRightSplit?.activeTab ?? "files"}
+                onActiveTabChange={nextTab => setRightSplitTabFor(activeSnapshot.summary.id, nextTab)}
+                childTabs={activeRightSplit?.childTabs ?? []}
+                revealSeq={rightChildFocusSeq}
+                onCloseChildTab={childId => closeRightChildTabFor(activeSnapshot.summary.id, childId)}
+                onOpenSubtask={openSubtaskSplit}
+                renderChildPane={child => (
+                  <ThreadScreen
+                    key={`right-split:${child.threadId}`}
+                    source={source}
+                    threadId={child.threadId}
+                    showBackButton={false}
+                    desktop
+                    secondary
+                    focusSeq={rightChildFocusSeq}
+                    draft={workspace.getPaneDraft("right-split", child.threadId).text}
+                    onDraftChange={next => workspace.setPaneDraftText("right-split", child.threadId, next)}
+                    attachments={workspace.getPaneDraft("right-split", child.threadId).attachments}
+                    onAttachmentsChange={updater => workspace.setPaneDraftAttachments("right-split", child.threadId, updater)}
+                    onBack={() => closeRightChildTabFor(activeSnapshot.summary.id, child.threadId)}
+                    onOpenThread={id => openThread(id)}
+                    onOpenSubtask={openSubtaskSplit}
+                    onOpenMachineSettings={openMachineSettings}
+                  />
+                )}
+                onClose={() => setRightSplitOpenFor(activeSnapshot.summary.id, false)}
                 {...(source.openArtifactExternal
                   ? {
                       onOpenArtifactExternal: (artifactId: string) =>
@@ -1148,7 +1527,7 @@ function BosunShell({
             : {})}
           onToggleSidebar={() => setSidebarOpen(v => !v)}
           onToggleTerminal={() => setTerminalOpen(v => !v)}
-          onToggleSplit={() => setSplitOpen(v => !v)}
+          onToggleSplit={() => toggleRightSplitFor(effectiveThreadId)}
           onSetTheme={setTheme}
           onNavigate={navigateDesktop}
         />
@@ -1206,21 +1585,93 @@ function BosunShell({
 
             {!creatingThread && activeThreadId && (
               <div className="shell-detail-pane">
+                {subtaskNotice && (
+                  <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                    <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                    <button
+                      type="button"
+                      className="bosun-chrome-icon-btn"
+                      style={{ width: 24, height: 24 }}
+                      aria-label="关闭提示"
+                      onClick={() => setSubtaskNotice(null)}
+                    >
+                      <X size={13} strokeWidth={1.8} />
+                    </button>
+                  </div>
+                )}
+                {(workspace.layout.desktops.length > 1 || workspace.activeDesktop.panes.length > 1) && (
+                  <div className="bosun-mobile-workspace-switcher" data-testid="mobile-workspace-switcher">
+                    {workspace.layout.desktops.map(desk => (
+                      <button
+                        key={desk.id}
+                        type="button"
+                        data-testid={`mobile-desktop-tab:${desk.id}`}
+                        className={`bosun-pill-btn${desk.id === workspace.activeDesktop.id ? " bosun-pill-btn--active" : ""}`}
+                        onClick={() => {
+                          workspace.switchDesktop(desk.id);
+                          const targetPane = desk.panes.find(p => p.id === desk.focusedPaneId) ?? desk.panes[0];
+                          if (targetPane?.threadId) setActiveThreadId(targetPane.threadId);
+                        }}
+                      >
+                        {desk.name}
+                      </button>
+                    ))}
+                    {workspace.activeDesktop.panes.length > 1 &&
+                      workspace.activeDesktop.panes.map((pane, idx) => (
+                        <button
+                          key={pane.id}
+                          type="button"
+                          data-testid={`mobile-pane-tab:${pane.id}`}
+                          className={`bosun-pill-btn${pane.id === workspace.focusedPane.id ? " bosun-pill-btn--active" : ""}`}
+                          onClick={() => {
+                            workspace.setFocusedPane(pane.id);
+                            if (pane.threadId) setActiveThreadId(pane.threadId);
+                          }}
+                        >
+                          窗格 {idx + 1}
+                        </button>
+                      ))}
+                  </div>
+                )}
                 <ThreadScreen
-                  key={activeThreadId}
+                  key={`${workspace.focusedPane.id}:${activeThreadId}`}
                   source={source}
                   threadId={activeThreadId}
                   focusItemId={focusItemId}
                   showBackButton
-                  draft={threadDrafts[activeThreadId]?.text ?? ""}
-                  onDraftChange={next => setThreadDraftText(activeThreadId, next)}
-                  attachments={threadDrafts[activeThreadId]?.attachments ?? []}
-                  onAttachmentsChange={updater => setThreadDraftAttachments(activeThreadId, updater)}
+                  {...(mobileReturnParentId && mobileReturnParentId !== activeThreadId
+                    ? {
+                        parentBreadcrumb: {
+                          title: source.thread(mobileReturnParentId)?.summary.title ?? "父会话",
+                          onBackToParent: () => {
+                            const parentId = mobileReturnParentId;
+                            setMobileReturnParentId(null);
+                            setActiveThreadId(parentId);
+                            setFocusItemId(null);
+                            setSubtaskNotice(null);
+                          },
+                        },
+                      }
+                    : {})}
+                  draft={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).text}
+                  onDraftChange={next => workspace.setPaneDraftText(workspace.focusedPane.id, activeThreadId, next)}
+                  attachments={workspace.getPaneDraft(workspace.focusedPane.id, activeThreadId).attachments}
+                  onAttachmentsChange={updater =>
+                    workspace.setPaneDraftAttachments(workspace.focusedPane.id, activeThreadId, updater)
+                  }
                   onBack={() => {
+                    if (mobileReturnParentId && mobileReturnParentId !== activeThreadId) {
+                      const parentId = mobileReturnParentId;
+                      setMobileReturnParentId(null);
+                      setActiveThreadId(parentId);
+                      setFocusItemId(null);
+                      return;
+                    }
                     setActiveThreadId(null);
                     setFocusItemId(null);
                   }}
                   onOpenThread={id => openThread(id)}
+                  onOpenSubtask={openSubtaskSplit}
                   onOpenMachineSettings={openMachineSettings}
                 />
               </div>
@@ -1230,9 +1681,24 @@ function BosunShell({
 
         {tab === "tasks" && (
           <div className="shell-detail-pane">
+            {subtaskNotice && (
+              <div className="bosun-subtask-notice" role="status" data-testid="subtask-unavailable-notice">
+                <span style={{ flex: 1, minWidth: 0 }}>{subtaskNotice.message}</span>
+                <button
+                  type="button"
+                  className="bosun-chrome-icon-btn"
+                  style={{ width: 24, height: 24 }}
+                  aria-label="关闭提示"
+                  onClick={() => setSubtaskNotice(null)}
+                >
+                  <X size={13} strokeWidth={1.8} />
+                </button>
+              </div>
+            )}
             <TasksTab
               source={source}
               onOpenThread={id => openThread(id)}
+              onOpenSubtask={openSubtaskSplit}
               onOpenMachineSettings={() => openMachineSettings()}
             />
           </div>

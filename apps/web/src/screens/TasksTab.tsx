@@ -7,6 +7,12 @@ import {
   type ThreadId,
 } from "@bosun/client-core";
 import {
+  BrowserSharePanel,
+  GlobalInboxPanel,
+  PlanAndDeliveryPanel,
+  WakeAndWebhookPanel,
+} from "../components/AutomationPanels.tsx";
+import {
   dotBgColor,
   OrchestrationMapView,
   SharedTaskActions,
@@ -23,6 +29,8 @@ import { isSubtaskAttention, SubtaskCard } from "../components/TimelineCards.tsx
 const ENDED_PAGE = 20;
 
 type TaskFilter = "all" | "attention" | "running" | "finished";
+type TaskCenterTab = TaskBoardViewMode | "inbox" | "plans" | "schedules" | "browser";
+type MobileTaskCenterTab = Exclude<TaskCenterTab, "map">;
 
 interface ParentTaskGroup {
   parentThreadId: ThreadId;
@@ -42,6 +50,7 @@ function DesktopTaskGroup({
   source,
   threadMachineById,
   onOpenThread,
+  onOpenSubtask,
   children,
 }: {
   testId: string;
@@ -51,6 +60,7 @@ function DesktopTaskGroup({
   source: BosunDataSource;
   threadMachineById: ReadonlyMap<ThreadId, string>;
   onOpenThread: (threadId: ThreadId) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   children?: React.ReactNode;
 }) {
   const count = totalCount ?? tasks.length;
@@ -129,7 +139,12 @@ function DesktopTaskGroup({
                   )}
                 </div>
 
-                <SharedTaskActions task={task} source={source} onOpenThread={onOpenThread} />
+                <SharedTaskActions
+                  task={task}
+                  source={source}
+                  onOpenThread={onOpenThread}
+                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                />
               </div>
             );
           })}
@@ -144,18 +159,20 @@ export function TasksTab({
   source,
   desktop = false,
   onOpenThread,
+  onOpenSubtask,
   onOpenMachineSettings,
 }: {
   source: BosunDataSource;
   desktop?: boolean;
-  onOpenThread: (threadId: ThreadId) => void;
+  onOpenThread: (threadId: ThreadId, itemId?: string) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
 }) {
   const subtasks = source.subtasks();
   const machines = source.machines();
   const threads = source.threads();
 
-  const [taskView, setTaskView] = useState<TaskBoardViewMode>("list");
+  const [taskView, setTaskView] = useState<TaskCenterTab>("list");
   const [showAllEnded, setShowAllEnded] = useState(false);
   const [orchestratorOpen, setOrchestratorOpen] = useState(false);
 
@@ -246,24 +263,75 @@ export function TasksTab({
     });
   }, [parentGroups, filter]);
 
-  // ---- DESKTOP `TaskBoard` + `OrchestrationMapView` (`apps/client/src/ui/TaskBoard.tsx`) ----
+  // ---- DESKTOP `TaskBoard` + `OrchestrationMapView` + P0/P1 Automation Center ----
   if (desktop) {
     const visibleEnded = showAllEnded ? boardGroups.ended : boardGroups.ended.slice(0, ENDED_PAGE);
     const total = boardGroups.pending.length + boardGroups.active.length + boardGroups.ended.length;
+    const desktopTabBar = (
+      <div className="bosun-task-center-tabs" data-testid="task-center-tabs">
+        <SegmentedControl<TaskCenterTab>
+          size="sm"
+          scrollable
+          label="任务中心视图"
+          testId="task-center-tab"
+          value={taskView}
+          onChange={setTaskView}
+          items={[
+            { id: "list", label: "子任务列表", testId: "task-center-tab:list" },
+            { id: "map", label: "编排图", testId: "task-center-tab:map" },
+            { id: "inbox", label: "全局收件箱", testId: "task-center-tab:inbox" },
+            { id: "plans", label: "计划与交付", testId: "task-center-tab:plans" },
+            { id: "schedules", label: "定时与钩子", testId: "task-center-tab:schedules" },
+            { id: "browser", label: "浏览器共享", testId: "task-center-tab:browser" },
+          ]}
+        />
+      </div>
+    );
 
     return (
       <div className="bosun-task-shell" data-testid="tasks-desktop-root">
         {taskView === "map" ? (
           <OrchestrationMapView
             source={source}
-            view={taskView}
-            onViewChange={setTaskView}
+            view="map"
+            onViewChange={v => setTaskView(v)}
             canOrchestrate={canOrchestrate}
             {...(orchestrateDisabledReason ? { orchestrateDisabledReason } : {})}
             onOrchestrate={() => setOrchestratorOpen(true)}
             onOpenThread={onOpenThread}
+            {...(onOpenSubtask ? { onOpenSubtask } : {})}
             {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
           />
+        ) : taskView !== "list" ? (
+          <div className="bosun-task-board" data-testid="task-board">
+            <div className="scroll-body bosun-task-board__scroll" data-testid="task-board-scroll">
+              <div className="bosun-task-board__inner">
+                <div className="bosun-task-board__header">
+                  <div className="bosun-task-page-title-row">
+                    <h1 className="bosun-task-page-title">任务中心</h1>
+                    <button
+                      type="button"
+                      data-testid="task-board-orchestrate"
+                      className="btn btn--primary btn--sm"
+                      style={{ minHeight: 32, padding: "0 12px" }}
+                      disabled={!canOrchestrate}
+                      title={orchestrateDisabledReason}
+                      onClick={() => setOrchestratorOpen(true)}
+                    >
+                      <Plus size={14} strokeWidth={2} />
+                      <span>编排任务</span>
+                    </button>
+                  </div>
+                  {desktopTabBar}
+                </div>
+
+                {taskView === "inbox" && <GlobalInboxPanel source={source} onOpenThread={onOpenThread} />}
+                {taskView === "plans" && <PlanAndDeliveryPanel source={source} onOpenThread={onOpenThread} />}
+                {taskView === "schedules" && <WakeAndWebhookPanel source={source} onOpenThread={onOpenThread} />}
+                {taskView === "browser" && <BrowserSharePanel source={source} onOpenThread={onOpenThread} />}
+              </div>
+            </div>
+          </div>
         ) : (
           <div className="bosun-task-board" data-testid="task-board">
             <div className="scroll-body bosun-task-board__scroll" data-testid="task-board-scroll">
@@ -283,8 +351,9 @@ export function TasksTab({
                       <Plus size={14} strokeWidth={2} />
                       <span>编排任务</span>
                     </button>
-                    <TaskViewSwitch view={taskView} onChange={setTaskView} />
+                    <TaskViewSwitch view="list" onChange={v => setTaskView(v)} />
                   </div>
+                  {desktopTabBar}
                   {total > 0 && (
                     <div data-testid="task-board-lead" className="bosun-task-board__lead tabular">
                       {boardGroups.pending.length} 个待处理，{boardGroups.active.length} 个执行中，
@@ -329,6 +398,7 @@ export function TasksTab({
                       source={source}
                       threadMachineById={threadMachineById}
                       onOpenThread={onOpenThread}
+                      {...(onOpenSubtask ? { onOpenSubtask } : {})}
                     />
                     <DesktopTaskGroup
                       testId="task-group-active"
@@ -337,6 +407,7 @@ export function TasksTab({
                       source={source}
                       threadMachineById={threadMachineById}
                       onOpenThread={onOpenThread}
+                      {...(onOpenSubtask ? { onOpenSubtask } : {})}
                     />
                     <DesktopTaskGroup
                       testId="task-group-ended"
@@ -346,6 +417,7 @@ export function TasksTab({
                       source={source}
                       threadMachineById={threadMachineById}
                       onOpenThread={onOpenThread}
+                      {...(onOpenSubtask ? { onOpenSubtask } : {})}
                     >
                       {!showAllEnded && boardGroups.ended.length > ENDED_PAGE && (
                         <div style={{ paddingTop: 6 }}>
@@ -379,6 +451,8 @@ export function TasksTab({
   }
 
   // ---- MOBILE `TasksTab` (`< 900px`) ----
+  const mobileTaskView: MobileTaskCenterTab = taskView === "map" ? "list" : taskView;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", flex: 1, minHeight: 0 }} data-testid="tasks-tab">
       <header className="top-header" style={{ justifyContent: "space-between" }}>
@@ -393,6 +467,35 @@ export function TasksTab({
 
       <div className="scroll-body" style={{ padding: "14px 16px 28px" }}>
         <div style={{ maxWidth: 820, margin: "0 auto", display: "flex", flexDirection: "column", gap: 16 }}>
+          <div className="bosun-task-center-tabs" data-testid="mobile-task-center-tabs">
+            <SegmentedControl<MobileTaskCenterTab>
+              size="sm"
+              scrollable
+              touch
+              label="任务中心视图"
+              testId="task-center-tab"
+              value={mobileTaskView}
+              onChange={setTaskView}
+              items={[
+                { id: "list", label: "子任务", testId: "task-center-tab:list" },
+                { id: "inbox", label: "收件箱", testId: "task-center-tab:inbox" },
+                { id: "plans", label: "计划与交付", testId: "task-center-tab:plans" },
+                { id: "schedules", label: "定时与钩子", testId: "task-center-tab:schedules" },
+                { id: "browser", label: "浏览器共享", testId: "task-center-tab:browser" },
+              ]}
+            />
+          </div>
+
+          {mobileTaskView === "inbox" ? (
+            <GlobalInboxPanel source={source} onOpenThread={onOpenThread} />
+          ) : mobileTaskView === "plans" ? (
+            <PlanAndDeliveryPanel source={source} onOpenThread={onOpenThread} />
+          ) : mobileTaskView === "schedules" ? (
+            <WakeAndWebhookPanel source={source} onOpenThread={onOpenThread} />
+          ) : mobileTaskView === "browser" ? (
+            <BrowserSharePanel source={source} onOpenThread={onOpenThread} />
+          ) : (
+            <>
           {machines.length > 0 && (
             <div
               data-testid="tasks-machines-strip"
@@ -534,6 +637,7 @@ export function TasksTab({
                         key={task.id}
                         item={task}
                         onOpenThread={onOpenThread}
+                        {...(onOpenSubtask ? { onOpenSubtask } : {})}
                         onReply={(id, text) => source.replyToSubtask(id, text)}
                         onApprove={(id, dec) => source.approveSubtask(id, dec)}
                         onCancel={id => source.cancelSubtask(id)}
@@ -591,6 +695,7 @@ export function TasksTab({
                               item={task}
                               compact
                               onOpenThread={onOpenThread}
+                              {...(onOpenSubtask ? { onOpenSubtask } : {})}
                               onReply={(id, text) => source.replyToSubtask(id, text)}
                               onApprove={(id, dec) => source.approveSubtask(id, dec)}
                               onCancel={id => source.cancelSubtask(id)}
@@ -603,6 +708,8 @@ export function TasksTab({
                 </section>
               );
             })
+          )}
+            </>
           )}
         </div>
       </div>

@@ -542,6 +542,8 @@ impl QueueStore {
                status       TEXT NOT NULL,
                via          TEXT NOT NULL DEFAULT 'user',
                held         INTEGER NOT NULL DEFAULT 0,
+               dedup_key    TEXT,
+               wake_id      TEXT,
                created_at   INTEGER NOT NULL,
                updated_at   INTEGER NOT NULL,
                UNIQUE (thread_id, queue_seq)
@@ -549,9 +551,29 @@ impl QueueStore {
              CREATE INDEX IF NOT EXISTS idx_message_queue_thread_status
                ON message_queue (thread_id, status, sort_order, queue_seq);",
         )?;
+        Self::ensure_column(&conn, "dedup_key", "TEXT")?;
+        Self::ensure_column(&conn, "wake_id", "TEXT")?;
+        conn.execute_batch(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_message_queue_dedup
+               ON message_queue (dedup_key) WHERE dedup_key IS NOT NULL;
+             CREATE INDEX IF NOT EXISTS idx_message_queue_wake
+               ON message_queue (wake_id, status) WHERE wake_id IS NOT NULL;",
+        )?;
         Ok(Self {
             conn: Mutex::new(conn),
         })
+    }
+
+    fn ensure_column(conn: &Connection, col: &str, ty: &str) -> Result<(), StoreError> {
+        let mut stmt = conn.prepare("PRAGMA table_info(message_queue)")?;
+        let exists = stmt
+            .query_map([], |r| r.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .any(|name| name == col);
+        if !exists {
+            conn.execute(&format!("ALTER TABLE message_queue ADD COLUMN {col} {ty}"), [])?;
+        }
+        Ok(())
     }
 
     /// Persists a message immediately and returns an instant ACK (`queue_seq`, `queue_depth`, `rev`).
@@ -763,6 +785,157 @@ impl QueueStore {
         let updated = Self::get_row_tx(&tx, thread_id, item_id)?.unwrap();
         tx.commit()?;
         Ok(updated)
+    }
+
+    /// Atomically enqueues a durable message with a required `dedup_key` and optional `wake_id`.
+    /// If a row with `dedup_key` already exists (in any status), returns its ACK and
+    /// `newly_enqueued = false` without creating a duplicate across crash/restart retries.
+    pub fn enqueue_idempotent(
+        &self,
+        thread_id: &str,
+        payload_json: &str,
+        via: QueueVia,
+        dedup_key: &str,
+        wake_id: Option<&str>,
+    ) -> Result<(QueueAck, bool), StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        if let Some((existing_id, existing_tid, existing_seq, existing_ts)) = tx
+            .query_row(
+                "SELECT id, thread_id, queue_seq, created_at
+                 FROM message_queue WHERE dedup_key = ?1",
+                params![dedup_key],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)? as u64,
+                        r.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            let rev: u64 = tx
+                .query_row(
+                    "SELECT rev FROM queue_meta WHERE thread_id = ?1",
+                    params![existing_tid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()?
+                .unwrap_or(0) as u64;
+            let depth: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM message_queue
+                 WHERE thread_id = ?1 AND status IN ('queued', 'delivering')",
+                params![existing_tid],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            return Ok((
+                QueueAck {
+                    id: existing_id,
+                    thread_id: existing_tid,
+                    queue_seq: existing_seq,
+                    queue_depth: depth as usize,
+                    rev,
+                    accepted_at: existing_ts,
+                },
+                false,
+            ));
+        }
+
+        let id = gen_queue_id();
+        let (seq, rev) = Self::bump_meta_tx(&tx, thread_id, true)?;
+        let sort_order = seq as i64 * 1000;
+        tx.execute(
+            "INSERT INTO message_queue
+               (id, thread_id, queue_seq, sort_order, payload_json, status, via, held, dedup_key, wake_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, 0, ?7, ?8, ?9, ?9)",
+            params![
+                id,
+                thread_id,
+                seq as i64,
+                sort_order,
+                payload_json,
+                via.as_str(),
+                dedup_key,
+                wake_id,
+                ts,
+            ],
+        )?;
+        let depth: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM message_queue
+             WHERE thread_id = ?1 AND status IN ('queued', 'delivering')",
+            params![thread_id],
+            |r| r.get(0),
+        )?;
+        tx.commit()?;
+
+        Ok((
+            QueueAck {
+                id,
+                thread_id: thread_id.to_owned(),
+                queue_seq: seq,
+                queue_depth: depth as usize,
+                rev,
+                accepted_at: ts,
+            },
+            true,
+        ))
+    }
+
+    /// Cancels all still-queued (not yet delivering) items associated with `wake_id`,
+    /// returning the cancelled items so callers can also mark signed timeline records cancelled.
+    pub fn cancel_queued_for_wake(&self, wake_id: &str) -> Result<Vec<QueueItem>, StoreError> {
+        let ts = now_ms();
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction()?;
+
+        let mut rows = {
+            let mut stmt = tx.prepare(
+                "SELECT id, thread_id, queue_seq, sort_order, payload_json, status, via, held, created_at, updated_at
+                 FROM message_queue
+                 WHERE wake_id = ?1 AND status = 'queued'
+                 ORDER BY sort_order ASC, queue_seq ASC",
+            )?;
+            let collected = stmt
+                .query_map(params![wake_id], Self::map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            collected
+        };
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        tx.execute(
+            "UPDATE message_queue SET status = 'cancelled', updated_at = ?1
+             WHERE wake_id = ?2 AND status = 'queued'",
+            params![ts, wake_id],
+        )?;
+
+        let mut bumped = std::collections::HashSet::new();
+        for item in &mut rows {
+            item.status = QueueStatus::Cancelled;
+            item.updated_at = ts;
+            if bumped.insert(item.thread_id.clone()) {
+                Self::bump_meta_tx(&tx, &item.thread_id, false)?;
+            }
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    /// Counts all queue rows (any status) recorded for a given `wake_id`.
+    pub fn count_for_wake(&self, wake_id: &str) -> Result<usize, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM message_queue WHERE wake_id = ?1",
+            params![wake_id],
+            |r| r.get(0),
+        )?;
+        Ok(count as usize)
     }
 
     /// Cancels all queued items for `thread_id`, returning the count cleared.

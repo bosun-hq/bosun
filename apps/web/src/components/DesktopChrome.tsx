@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  Columns2,
   Copy,
   FileCode2,
   Filter,
@@ -16,6 +17,7 @@ import {
   GitBranch,
   Info,
   Laptop,
+  Layers,
   ListTodo,
   Lock,
   Maximize2,
@@ -45,6 +47,7 @@ import {
   type AttentionItem,
   type BosunDataSource,
   type Machine,
+  type RuntimeLabel,
   type SubtaskItem,
   type ThreadId,
   type ThreadSnapshot,
@@ -515,6 +518,7 @@ export function DesktopSidebar({
   source,
   activeRoute,
   activeThreadId,
+  activeRightChildId,
   canGoBack,
   canGoForward,
   onGoBack,
@@ -523,6 +527,7 @@ export function DesktopSidebar({
   onNewThread,
   onOpenSearch,
   onSelectThread,
+  onOpenSubtask,
   onNavigate,
   onOpenMachineSettings,
   onOpenProjectsSettings,
@@ -531,6 +536,7 @@ export function DesktopSidebar({
   source: BosunDataSource;
   activeRoute: DesktopRoute;
   activeThreadId: ThreadId | null;
+  activeRightChildId?: ThreadId | null;
   canGoBack: boolean;
   canGoForward: boolean;
   onGoBack: () => void;
@@ -539,6 +545,7 @@ export function DesktopSidebar({
   onNewThread: () => void;
   onOpenSearch: () => void;
   onSelectThread: (threadId: ThreadId, focusItemId?: string) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onNavigate: (route: DesktopRoute) => void;
   onOpenMachineSettings: (machineId: string) => void;
   onOpenProjectsSettings?: () => void;
@@ -627,8 +634,8 @@ export function DesktopSidebar({
   ).length;
   const onlineMachines = machines.filter(m => m.online).length;
 
-  const activeThreads = useMemo(() => threads.filter(t => !t.archived), [threads]);
-  const archivedThreads = useMemo(() => threads.filter(t => t.archived), [threads]);
+  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId), [threads]);
+  const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
   const machineScopedThreads = useMemo(
@@ -1208,13 +1215,20 @@ export function DesktopSidebar({
                           const subDetail = [subMachineLabel, sub.state === "queued" ? "排队中" : undefined]
                             .filter(Boolean)
                             .join(" · ");
+                          const subOpenRight = Boolean(
+                            activeRightChildId && sub.childThreadId && sub.childThreadId === activeRightChildId,
+                          );
                           return (
                             <button
                               key={sub.id}
                               type="button"
                               data-testid={`subtask-row:${sub.id}`}
-                              className="bosun-sidebar-subtask"
-                              onClick={() => onSelectThread(sub.childThreadId ?? thread.id)}
+                              aria-current={subOpenRight ? "true" : undefined}
+                              className={`bosun-sidebar-subtask${subOpenRight ? " bosun-sidebar-subtask--active" : ""}`}
+                              onClick={() => {
+                                if (onOpenSubtask) onOpenSubtask(thread.id, sub);
+                                else onSelectThread(sub.childThreadId ?? thread.id);
+                              }}
                             >
                               <RuntimeTile runtime={sub.runtime} status={subStatus} size={16} />
                               <span className="truncate" style={{ flex: 1, fontSize: 13 }}>{sub.title}</span>
@@ -1465,6 +1479,10 @@ export function DesktopTopBar({
   onToggleDetails,
   onToggleTerminal,
   onToggleSplit,
+  onAddSessionPane,
+  onAddDesktop,
+  canAddPane = false,
+  canAddDesktop = false,
   usageLeft,
   usageActions,
 }: {
@@ -1487,6 +1505,10 @@ export function DesktopTopBar({
   onToggleDetails: () => void;
   onToggleTerminal: () => void;
   onToggleSplit: () => void;
+  onAddSessionPane?: () => void;
+  onAddDesktop?: () => void;
+  canAddPane?: boolean;
+  canAddDesktop?: boolean;
   usageLeft?: React.ReactNode;
   usageActions?: React.ReactNode;
 }) {
@@ -1588,6 +1610,32 @@ export function DesktopTopBar({
               {...(onToggleArchive ? { onToggleArchive } : {})}
             />
           )}
+          {activeRoute === "threads" && onAddSessionPane && (
+            <button
+              type="button"
+              className="bosun-chrome-icon-btn"
+              aria-label="拆分会话窗格"
+              title="拆分会话窗格"
+              disabled={!canAddPane || !thread}
+              data-testid="topbar-split-session-btn"
+              onClick={onAddSessionPane}
+            >
+              <Columns2 size={15} strokeWidth={1.8} />
+            </button>
+          )}
+          {activeRoute === "threads" && onAddDesktop && (
+            <button
+              type="button"
+              className="bosun-chrome-icon-btn"
+              aria-label="新建工作桌面"
+              title="新建工作桌面"
+              disabled={!canAddDesktop}
+              data-testid="topbar-new-desktop-btn"
+              onClick={onAddDesktop}
+            >
+              <Layers size={15} strokeWidth={1.8} />
+            </button>
+          )}
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "threads" && detailsOpen ? " bosun-chrome-icon-btn--active" : ""}`}
@@ -1638,12 +1686,14 @@ export function DetailsPopover({
   subtasks,
   onClose,
   onOpenMachineSettings,
+  onOpenSubtask,
 }: {
   snapshot: ThreadSnapshot;
   machine: Machine | null;
   subtasks: readonly SubtaskItem[];
   onClose: () => void;
   onOpenMachineSettings: (machineId: string) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { summary } = snapshot;
   const used = snapshot.contextUsedTokens ?? 0;
@@ -1731,10 +1781,19 @@ export function DetailsPopover({
             </div>
             <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
               {subtasks.slice(0, 4).map(sub => (
-                <div key={sub.id} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
-                  <span className="truncate" style={{ color: "var(--body)" }}>{sub.title}</span>
+                <button
+                  key={sub.id}
+                  type="button"
+                  data-testid={`details-subtask:${sub.id}`}
+                  className="bosun-details-subtask-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSubtask?.(snapshot.summary.id, sub);
+                  }}
+                >
+                  <span className="truncate" style={{ color: "var(--body)", flex: 1, textAlign: "left" }}>{sub.title}</span>
                   <span style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{sub.state}</span>
-                </div>
+                </button>
               ))}
             </div>
           </div>
@@ -1815,19 +1874,46 @@ export function TerminalDock({
 
 // ---- Docked Right SplitPane (`apps/client/src/ui/SplitPane.tsx`) ----
 
+export interface RightSplitChildTab {
+  threadId: ThreadId;
+  subtaskId: string;
+  title: string;
+  runtime: RuntimeLabel;
+}
+
 export function DesktopSplitPane({
   snapshot,
   subtasks,
+  activeTab: controlledTab,
+  onActiveTabChange,
+  childTabs = [],
+  revealSeq,
+  onCloseChildTab,
+  onOpenSubtask,
+  renderChildPane,
   onClose,
   onOpenArtifactExternal,
 }: {
   snapshot: ThreadSnapshot;
   subtasks: readonly SubtaskItem[];
+  activeTab?: string;
+  onActiveTabChange?: (tabId: string) => void;
+  childTabs?: readonly RightSplitChildTab[];
+  revealSeq?: number;
+  onCloseChildTab?: (childThreadId: ThreadId) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
+  renderChildPane?: (child: RightSplitChildTab) => React.ReactNode;
   onClose: () => void;
   onOpenArtifactExternal?: (artifactId: string) => void;
 }) {
-  const [activeTab, setActiveTab] = useState<"files" | "subtasks" | "artifacts">("files");
+  const [uncontrolledTab, setUncontrolledTab] = useState<string>("files");
   const [expanded, setExpanded] = useState(false);
+
+  const activeTab = controlledTab ?? uncontrolledTab;
+  const setActiveTab = (next: string) => {
+    if (onActiveTabChange) onActiveTabChange(next);
+    else setUncontrolledTab(next);
+  };
 
   const diffs = useMemo<UnifiedFileDiff[]>(() => {
     const out: UnifiedFileDiff[] = [...(snapshot.fileDiffs ?? [])];
@@ -1857,8 +1943,8 @@ export function DesktopSplitPane({
     [snapshot.items],
   );
 
-  const tabItems = useMemo<SegmentedItem<"files" | "subtasks" | "artifacts">[]>(() => {
-    const items: SegmentedItem<"files" | "subtasks" | "artifacts">[] = [
+  const tabItems = useMemo<SegmentedItem<string>[]>(() => {
+    const items: SegmentedItem<string>[] = [
       {
         id: "files",
         label: "文件与 Diff",
@@ -1882,28 +1968,49 @@ export function DesktopSplitPane({
         testId: "split-pane-tab:artifacts",
       });
     }
+    for (const child of childTabs) {
+      const shortTitle = child.title.length > 14 ? `${child.title.slice(0, 14)}…` : child.title;
+      items.push({
+        id: `child:${child.threadId}`,
+        label: shortTitle,
+        leading: <RuntimeLogo runtime={child.runtime} size={12} />,
+        testId: `split-pane-tab:child:${child.threadId}`,
+      });
+    }
     return items;
-  }, [diffs.length, subtasks.length, artifacts.length]);
+  }, [diffs.length, subtasks.length, artifacts.length, childTabs]);
 
-  const effectiveTab: "files" | "subtasks" | "artifacts" =
-    activeTab === "artifacts" && artifacts.length === 0 ? "files" : activeTab;
+  const activeChild = useMemo(() => {
+    if (!activeTab.startsWith("child:")) return null;
+    const targetId = activeTab.slice(6);
+    return childTabs.find(c => c.threadId === targetId) ?? null;
+  }, [activeTab, childTabs]);
+
+  const effectiveTab = useMemo(() => {
+    if (activeTab === "artifacts" && artifacts.length === 0) return "files";
+    if (activeTab.startsWith("child:") && !activeChild) return "files";
+    return activeTab;
+  }, [activeTab, artifacts.length, activeChild]);
 
   useEffect(() => {
-    if (activeTab === "artifacts" && artifacts.length === 0) {
-      setActiveTab("files");
+    if (effectiveTab !== activeTab) {
+      setActiveTab(effectiveTab);
     }
-  }, [activeTab, artifacts.length]);
+  }, [effectiveTab, activeTab]);
+
+  const showingChild = Boolean(activeChild && effectiveTab === `child:${activeChild.threadId}`);
 
   return (
     <section
-      className={`bosun-split-pane${expanded ? " bosun-split-pane--wide" : ""}`}
+      className={`bosun-split-pane${showingChild ? " bosun-split-pane--child" : ""}${expanded ? " bosun-split-pane--wide" : ""}`}
       data-testid="desktop-split-pane"
     >
       <div className="bosun-split-pane__head">
-        <SegmentedControl<"files" | "subtasks" | "artifacts">
+        <SegmentedControl<string>
           role="tablist"
           size="xs"
           scrollable
+          {...(revealSeq !== undefined ? { revealKey: revealSeq } : {})}
           label="右侧分栏视图"
           testId="split-pane-tabs"
           value={effectiveTab}
@@ -1922,6 +2029,7 @@ export function DesktopSplitPane({
           <button
             type="button"
             className="bosun-chrome-icon-btn"
+            data-testid="split-pane-close-btn"
             aria-label="关闭分栏"
             onClick={onClose}
           >
@@ -1930,39 +2038,106 @@ export function DesktopSplitPane({
         </div>
       </div>
 
-      <div className="bosun-split-pane__body">
-        {effectiveTab === "files" && (
-          diffs.length > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {diffs.map(d => (
-                <DiffView key={d.path} diff={d} />
-              ))}
+      {showingChild && activeChild ? (
+        <div className="bosun-split-pane__child-host" data-testid="subtask-right-pane" data-child-thread={activeChild.threadId}>
+          <div className="bosun-split-breadcrumb" data-testid="subtask-right-breadcrumb">
+            <div className="bosun-split-breadcrumb__trail">
+              <span className="truncate bosun-split-breadcrumb__parent">{snapshot.summary.title}</span>
+              <span className="bosun-split-breadcrumb__sep" aria-hidden="true">›</span>
+              <RuntimeLogo runtime={activeChild.runtime} size={13} />
+              <span className="truncate bosun-split-breadcrumb__child">{activeChild.title}</span>
             </div>
-          ) : (snapshot.changedFiles?.length ?? 0) > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {snapshot.changedFiles!.map(path => (
-                <div key={path} className="mono" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}>
-                  {path}
-                </div>
-              ))}
-            </div>
-          ) : (
-            <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-              本线程尚无文件改动。
-            </div>
-          )
-        )}
+            {onCloseChildTab && (
+              <button
+                type="button"
+                className="bosun-split-breadcrumb__close"
+                data-testid="subtask-right-close"
+                aria-label="关闭子会话并返回父会话"
+                onClick={() => onCloseChildTab(activeChild.threadId)}
+              >
+                关闭子会话
+              </button>
+            )}
+          </div>
+          <div className="bosun-split-pane__child-thread">
+            {renderChildPane ? renderChildPane(activeChild) : null}
+          </div>
+        </div>
+      ) : (
+        <div className="bosun-split-pane__body">
+          {effectiveTab === "files" && (
+            diffs.length > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+                {diffs.map(d => (
+                  <DiffView key={d.path} diff={d} />
+                ))}
+              </div>
+            ) : (snapshot.changedFiles?.length ?? 0) > 0 ? (
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                {snapshot.changedFiles!.map(path => (
+                  <div key={path} className="mono" style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}>
+                    {path}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
+                本线程尚无文件改动。
+              </div>
+            )
+          )}
 
-        {effectiveTab === "subtasks" && (
-          subtasks.length === 0 ? (
-            <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-              本线程尚无派发子任务。
-            </div>
-          ) : (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {subtasks.map(sub => (
+          {effectiveTab === "subtasks" && (
+            subtasks.length === 0 ? (
+              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
+                本线程尚无派发子任务。
+              </div>
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {subtasks.map(sub => {
+                  const isOpenChild = Boolean(sub.childThreadId && childTabs.some(c => c.threadId === sub.childThreadId));
+                  return (
+                    <button
+                      key={sub.id}
+                      type="button"
+                      data-testid={`split-subtask-open:${sub.id}`}
+                      className={`bosun-split-subtask-row${isOpenChild ? " bosun-split-subtask-row--open" : ""}`}
+                      onClick={() => onOpenSubtask?.(snapshot.summary.id, sub)}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%" }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                          <RuntimeLogo runtime={sub.runtime} size={13} />
+                          <span className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>
+                            {sub.title}
+                          </span>
+                        </span>
+                        <span className="badge badge--neutral">{sub.state}</span>
+                      </div>
+                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", marginTop: 4 }}>
+                        <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
+                          {sub.machine} · {sub.runtime}
+                        </span>
+                        <span style={{ fontSize: 11.5, color: sub.childThreadId ? "var(--info-fg)" : "var(--helper)", flexShrink: 0 }}>
+                          {isOpenChild ? "已在右侧打开" : sub.childThreadId ? "打开子会话" : "暂未同步"}
+                        </span>
+                      </div>
+                      {sub.summary && (
+                        <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4, textAlign: "left" }}>
+                          {sub.summary}
+                        </div>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          )}
+
+          {effectiveTab === "artifacts" && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              {artifacts.map(art => (
                 <div
-                  key={sub.id}
+                  key={art.id}
                   style={{
                     padding: "10px 12px",
                     borderRadius: 12,
@@ -1970,53 +2145,26 @@ export function DesktopSplitPane({
                     background: "var(--bg)",
                   }}
                 >
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                    <span style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>{sub.title}</span>
-                    <span className="badge badge--neutral">{sub.state}</span>
+                  <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>{art.title}</div>
+                  <div className="tabular" style={{ fontSize: 11.5, color: "var(--description)", marginTop: 2 }}>
+                    {art.mime} · {formatBytes(art.bytes)}
                   </div>
-                  <div style={{ fontSize: 12, color: "var(--description)", marginTop: 4 }}>
-                    {sub.machine} · {sub.runtime}
-                  </div>
-                  {sub.summary && (
-                    <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4 }}>{sub.summary}</div>
+                  {onOpenArtifactExternal && (
+                    <button
+                      type="button"
+                      className="btn btn--secondary btn--sm"
+                      style={{ marginTop: 8 }}
+                      onClick={() => onOpenArtifactExternal(art.id)}
+                    >
+                      在系统浏览器预览
+                    </button>
                   )}
                 </div>
               ))}
             </div>
-          )
-        )}
-
-        {effectiveTab === "artifacts" && (
-          <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            {artifacts.map(art => (
-              <div
-                key={art.id}
-                style={{
-                  padding: "10px 12px",
-                  borderRadius: 12,
-                  border: "1px solid var(--hairline)",
-                  background: "var(--bg)",
-                }}
-              >
-                <div style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>{art.title}</div>
-                <div className="tabular" style={{ fontSize: 11.5, color: "var(--description)", marginTop: 2 }}>
-                  {art.mime} · {formatBytes(art.bytes)}
-                </div>
-                {onOpenArtifactExternal && (
-                  <button
-                    type="button"
-                    className="btn btn--secondary btn--sm"
-                    style={{ marginTop: 8 }}
-                    onClick={() => onOpenArtifactExternal(art.id)}
-                  >
-                    在系统浏览器预览
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+          )}
+        </div>
+      )}
     </section>
   );
 }

@@ -133,6 +133,39 @@ impl QueueEngine {
         Ok(ack)
     }
 
+    /// Atomically persists an idempotent message keyed by `dedup_key` (and optional `wake_id`)
+    /// and wakes the thread pump if newly enqueued or still pending.
+    pub fn enqueue_idempotent(
+        self: &Arc<Self>,
+        thread_id: &str,
+        payload: &Value,
+        via: QueueVia,
+        dedup_key: &str,
+        wake_id: Option<&str>,
+    ) -> Result<(QueueAck, bool), QueueError> {
+        let payload_json = serde_json::to_string(payload)?;
+        let (ack, newly_enqueued) = self.store.enqueue_idempotent(
+            thread_id,
+            &payload_json,
+            via,
+            dedup_key,
+            wake_id,
+        )?;
+        if newly_enqueued
+            || self.store.list_pending(thread_id).is_ok_and(|(_, items)| {
+                items.iter().any(|i| !i.held && i.status == crate::protocol::QueueStatus::Queued)
+            })
+        {
+            self.wake_pump(thread_id);
+        }
+        Ok((ack, newly_enqueued))
+    }
+
+    /// Cancels all still-queued items owned by a cancelled/paused Wake job.
+    pub fn cancel_queued_for_wake(&self, wake_id: &str) -> Result<Vec<QueueItem>, QueueError> {
+        Ok(self.store.cancel_queued_for_wake(wake_id)?)
+    }
+
     pub fn edit(
         &self,
         thread_id: &str,

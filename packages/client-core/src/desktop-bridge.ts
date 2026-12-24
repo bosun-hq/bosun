@@ -172,6 +172,7 @@ interface RustProjectView {
 
 interface RustThreadSummary {
   id: string;
+  parentThreadId?: string | null;
   title: string;
   machineId: string;
   machineName: string;
@@ -741,8 +742,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           : t.unreadCount > 0
             ? "new_result"
             : null;
+    const derivedParent =
+      (typeof t.parentThreadId === "string" && t.parentThreadId.trim() && t.parentThreadId !== t.id
+        ? t.parentThreadId.trim()
+        : undefined) ??
+      (this.snapshot?.state.subtasks ?? []).find(
+        sub => sub.childThreadId === t.id && sub.threadId && sub.threadId !== t.id,
+      )?.threadId;
     return {
       id: t.id,
+      ...(derivedParent ? { parentThreadId: derivedParent } : {}),
       title: t.title,
       location: {
         machineId: t.machineId,

@@ -102,6 +102,7 @@ export function SegmentedControl<T extends string>({
   scrollable = false,
   touch = false,
   hideCountsWhenTight = false,
+  revealKey,
   testId,
   className,
 }: {
@@ -116,6 +117,7 @@ export function SegmentedControl<T extends string>({
   scrollable?: boolean;
   touch?: boolean;
   hideCountsWhenTight?: boolean;
+  revealKey?: number | undefined;
   testId?: string;
   className?: string;
 }) {
@@ -158,31 +160,75 @@ export function SegmentedControl<T extends string>({
     });
   }, []);
 
+  // Container-local horizontal reveal for scrollable strips: adjusts ONLY `scrollLeft`
+  // on `.segmented-scroll-wrap` and NEVER calls `scrollIntoView()` (which scrolls ancestors).
+  const ensureActiveTabVisible = useCallback(() => {
+    if (!scrollable) return;
+    const scroller = scrollWrapRef.current;
+    const btn = btnRefs.current.get(activeValueRef.current);
+    if (!scroller || !btn) return;
+    const viewWidth = scroller.clientWidth;
+    const maxScroll = Math.max(0, scroller.scrollWidth - viewWidth);
+    if (viewWidth <= 0 || maxScroll <= 0) return;
+    const scrollerRect = scroller.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    let btnLeft: number;
+    let btnRight: number;
+    if (scrollerRect.width > 0 && btnRect.width > 0) {
+      btnLeft = btnRect.left - scrollerRect.left + scroller.scrollLeft;
+      btnRight = btnLeft + btnRect.width;
+    } else {
+      btnLeft = btn.offsetLeft;
+      btnRight = btnLeft + btn.offsetWidth;
+    }
+    if (btnRight <= btnLeft) return;
+    const pad = 8;
+    const curLeft = scroller.scrollLeft;
+    const curRight = curLeft + viewWidth;
+    let nextLeft = curLeft;
+    if (btnRight - btnLeft + pad * 2 >= viewWidth) {
+      nextLeft = Math.min(maxScroll, Math.max(0, btnLeft - pad));
+    } else if (btnLeft - pad < curLeft) {
+      nextLeft = Math.max(0, btnLeft - pad);
+    } else if (btnRight + pad > curRight) {
+      nextLeft = Math.min(maxScroll, btnRight + pad - viewWidth);
+    }
+    if (Math.abs(nextLeft - curLeft) >= 1) {
+      scroller.scrollLeft = nextLeft;
+    }
+  }, [scrollable]);
+
   useLayoutEffect(() => {
     const valueChanged = prevValueRef.current !== value;
     prevValueRef.current = value;
     measure(valueChanged);
-  }, [value, itemsSig, fullWidth, equal, size, touch, measure]);
+    ensureActiveTabVisible();
+  }, [value, itemsSig, fullWidth, equal, size, touch, scrollable, revealKey, measure, ensureActiveTabVisible]);
 
   useEffect(() => {
-    const onRelayout = () => measure(false);
+    const onRelayout = () => {
+      measure(false);
+      ensureActiveTabVisible();
+    };
+    const onScroll = () => measure(false);
     let ro: ResizeObserver | null = null;
     if (typeof ResizeObserver !== "undefined") {
       ro = new ResizeObserver(onRelayout);
+      if (scrollWrapRef.current) ro.observe(scrollWrapRef.current);
       if (railRef.current) ro.observe(railRef.current);
       for (const el of btnRefs.current.values()) ro.observe(el);
     }
     window.addEventListener("resize", onRelayout);
     window.addEventListener("orientationchange", onRelayout);
     const scroller = scrollWrapRef.current;
-    scroller?.addEventListener("scroll", onRelayout, { passive: true });
+    scroller?.addEventListener("scroll", onScroll, { passive: true });
     return () => {
       ro?.disconnect();
       window.removeEventListener("resize", onRelayout);
       window.removeEventListener("orientationchange", onRelayout);
-      scroller?.removeEventListener("scroll", onRelayout);
+      scroller?.removeEventListener("scroll", onScroll);
     };
-  }, [itemKeysSig, scrollable, measure]);
+  }, [itemKeysSig, scrollable, measure, ensureActiveTabVisible]);
 
   useEffect(() => {
     let cancelled = false;

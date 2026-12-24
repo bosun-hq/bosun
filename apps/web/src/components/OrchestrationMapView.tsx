@@ -82,13 +82,14 @@ export interface SharedTaskActionsProps {
   task: SubtaskItem;
   source: BosunDataSource;
   onOpenThread: (threadId: ThreadId) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }
 
 /**
  * Shared working controls used by both `TaskBoard` list rows and `OrchestrationMapView` details pane
  * (`apps/client/src/ui/TaskActions.tsx`). Every button invokes real `BosunDataSource` methods.
  */
-export function SharedTaskActions({ task, source, onOpenThread }: SharedTaskActionsProps) {
+export function SharedTaskActions({ task, source, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState("");
   const [busy, setBusy] = useState(false);
@@ -128,7 +129,10 @@ export function SharedTaskActions({ task, source, onOpenThread }: SharedTaskActi
               data-testid={`task-child:${task.id}`}
               className="btn btn--ghost btn--sm"
               style={{ minHeight: 28, padding: "0 8px", fontSize: 12 }}
-              onClick={() => onOpenThread(task.childThreadId!)}
+              onClick={() => {
+                if (onOpenSubtask) onOpenSubtask(task.parentThreadId, task);
+                else onOpenThread(task.childThreadId!);
+              }}
             >
               打开子会话
             </button>
@@ -668,6 +672,7 @@ export function OrchestrationMapView({
   orchestrateDisabledReason,
   onOrchestrate,
   onOpenThread,
+  onOpenSubtask,
   onOpenMachineSettings,
 }: {
   source: BosunDataSource;
@@ -677,6 +682,7 @@ export function OrchestrationMapView({
   orchestrateDisabledReason?: string;
   onOrchestrate: () => void;
   onOpenThread: (threadId: ThreadId) => void;
+  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenMachineSettings?: () => void;
 }) {
   const machines = source.machines();
@@ -1091,6 +1097,7 @@ export function OrchestrationMapView({
                       task={selectedNode.task}
                       source={source}
                       onOpenThread={onOpenThread}
+                      {...(onOpenSubtask ? { onOpenSubtask } : {})}
                     />
                   )}
                 </div>
