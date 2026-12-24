@@ -814,7 +814,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         handleNextMachineCmd(),
       ]);
       expect(switchRejErr).not.toBeNull();
-      expect(switchRejErr?.message).toContain("stale");
+      expect((switchRejErr as { code?: string } | null)?.code).toBe("stale");
       expect(switchRejCmd).toMatchObject({
         op: "thread_runtime_switch",
         thread: threadId,
