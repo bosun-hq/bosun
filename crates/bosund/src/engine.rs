@@ -48,6 +48,7 @@ use crate::crypto::{
     sha256_parts, thread_id_of, xchacha20poly1305_open, DeviceIdentity, DeviceRole,
     RelayAuthChallenge,
 };
+use crate::live_reply;
 use crate::engine_dispatch;
 use crate::files::{
     discover_project_candidates, ProjectFolderBrowser, StoredRefEntry, WorkspaceCleanupConfig,
@@ -1122,6 +1123,7 @@ fn is_reconcilable_active(kind: &str, status: &str) -> bool {
             && matches!(
                 kind,
                 "approval_request" | "question" | "command" | "tool_call" | "file_change" | "run"
+                    | "assistant_message" | "reasoning"
             )
 }
 
@@ -2612,6 +2614,13 @@ impl EngineShared {
                         reconciled += 1;
                     }
                 }
+                // What was written so far stays readable.
+                "assistant_message" | "reasoning" => {
+                    let settled = RecordBody { ts: now, status: "interrupted".to_owned(), ..latest };
+                    if self.emit_thread_record(thread_id, &settled).is_ok() {
+                        reconciled += 1;
+                    }
+                }
                 "command" | "tool_call" | "file_change" | "run" => {
                     let mut data = latest.data.as_object().cloned().unwrap_or_default();
                     data.insert("reason".into(), json!(reason));
@@ -3478,6 +3487,7 @@ struct ActiveAssistantSegment {
     item_id: String,
     buf: String,
     idx: u64,
+    repeated: live_reply::Repeated,
 }
 
 const MAX_REASONING_TEXT_BYTES: usize = 64 * 1024;
@@ -3702,6 +3712,7 @@ struct ActiveReasoningSegment {
     buf: String,
     started_at: Instant,
     idx: u64,
+    repeated: live_reply::Repeated,
 }
 
 impl ActiveReasoningSegment {
@@ -3729,6 +3740,7 @@ impl ActiveReasoningSegment {
             buf: String::new(),
             started_at: Instant::now(),
             idx: 0,
+            repeated: Default::default(),
         }
     }
 
@@ -4773,7 +4785,33 @@ impl TurnDispatcher for EngineTurnDispatcher {
                 let mut pending_questions: HashMap<String, (String, String, Vec<QuestionDef>)> =
                     HashMap::new();
 
-                while let Some(ev) = ev_rx.recv().await {
+                let mut snapshots = live_reply::every(live_reply::SNAPSHOT_INTERVAL);
+                let mut heartbeats = live_reply::every(live_reply::HEARTBEAT_INTERVAL);
+                loop {
+                    let ev = tokio::select! {
+                        ev = ev_rx.recv() => match ev {
+                            Some(ev) => ev,
+                            None => break,
+                        },
+                        _ = snapshots.tick() => {
+                            if let Some(seg) = &mut active_assistant {
+                                seg.repeated.update(
+                                    &stream_shared, &stream_tid, &seg.item_id, "text", &seg.buf, seg.idx,
+                                    Some(&stream_run),
+                                );
+                            }
+                            for seg in active_reasoning.iter_mut().chain(native_reasoning.values_mut()) {
+                                seg.repeated.update(
+                                    &stream_shared, &stream_tid, &seg.item_id, "reasoning", &seg.buf, seg.idx, None,
+                                );
+                            }
+                            continue;
+                        }
+                        _ = heartbeats.tick() => {
+                            live_reply::send_heartbeat(&stream_shared, &stream_tid, &stream_run);
+                            continue;
+                        }
+                    };
                     match ev {
                         TurnEvent::SessionStarted { native_session_id } => {
                             let _ = stream_shared.events.ensure_thread(
@@ -4811,6 +4849,7 @@ impl TurnDispatcher for EngineTurnDispatcher {
                                     item_id,
                                     buf: String::new(),
                                     idx: 0,
+                                    repeated: Default::default(),
                                 }
                             });
                             let mut extra = Map::new();

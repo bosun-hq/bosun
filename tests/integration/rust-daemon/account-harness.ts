@@ -148,6 +148,21 @@ export class Daemon {
     return result;
   }
 
+  /** A device that joins the account now. */
+  async addClient(): Promise<TestClient> {
+    const { client, machine, relay, account } = this.fx;
+    const keys = createDevice("client");
+    const entry = addEntry(client.list, deviceSigner(client.keys), joinRequest(keys, account), Date.now());
+    client.list.append(JSON.parse(JSON.stringify(entry)));
+    await client.publish(entry);
+    const list = new DeviceList(account);
+    for (const known of client.list.entries) list.append(JSON.parse(JSON.stringify(known)));
+    const added = new TestClient(keys, () => relay.port!, machine, list, true);
+    await added.connect();
+    await added.fetchGrants();
+    return added;
+  }
+
   /** Uses the machine without an account, as the desktop app does before sign-in. */
   async openLocal(): Promise<LocalClient> {
     const path = join(this.sockets, "local-relay.sock");

@@ -19,6 +19,7 @@ pub mod engine;
 mod engine_dispatch;
 pub mod files;
 pub mod identity_ext;
+mod live_reply;
 mod local_pairing;
 pub mod local_relay;
 pub mod orchestration;

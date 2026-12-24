@@ -40,6 +40,38 @@ describe.skipIf(!hasRustDaemon)("Rust daemon in an account", () => {
     expect(client.alerts).toEqual([]);
   }, 60_000);
 
+  test("a device that opens a thread in the middle of a reply sees all of it", async () => {
+    daemon = await Daemon.create();
+    const { client } = daemon.fx;
+    daemon.start();
+    const thread = await daemon.createThread(client);
+    await daemon.send(client, thread, `STREAM ${JSON.stringify([Array.from({ length: 40 }, (_, n) => `part ${n} `), 200])}`);
+    await client.waitFor(thread, body => body.kind === "assistant_message" && String(body.data.text).length > 0, "checkpoint", 10_000);
+
+    // A device joins the account now. It gets the key of the thread and the reply so far.
+    const late = await daemon.addClient();
+    await until(() => late.keyrings.has(thread), 5000, "thread key for the new device");
+    late.sub(thread);
+    const snapshot = () => late.frames.get(thread)!.find(frame => frame.kind === "delta_snapshot");
+    await until(() => snapshot() !== undefined, 5000, "snapshot");
+    const { item, part, through, text } = snapshot()!;
+    expect(part).toBe("text");
+    const sent = client.frames.get(thread)!.filter(frame => frame.kind === "delta" && frame.item === item && Number(frame.idx) <= Number(through));
+    expect(String(text)).toBe(sent.map(frame => frame.text).join(""));
+    const unfinished = late.items(thread).find(body => body.kind === "assistant_message")!;
+    expect(unfinished.status).toBe("running");
+    expect(String(text)).toStartWith(String(unfinished.data.text));
+
+    // Killed in the middle of the reply: it ends as interrupted and keeps its text.
+    await daemon.stop("SIGKILL");
+    daemon.start();
+    const settled = await late.waitFor(thread, body => body.item === item && body.status === "interrupted", "settled reply", 15_000);
+    expect(String(settled.data.text).length).toBeGreaterThan(0);
+    await daemon.send(client, thread, "after");
+    await late.waitFor(thread, reply("ok: after"), "next reply", 15_000);
+    expect(late.alerts).toEqual([]);
+  }, 60_000);
+
   test("threads from before pairing appear in the account and stay in sync", async () => {
     daemon = await Daemon.create({ paired: false });
     const { client } = daemon.fx;
