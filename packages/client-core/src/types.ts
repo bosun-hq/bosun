@@ -429,7 +429,7 @@ export interface SecretItem {
   consumer: { kind: "http"; host: string } | null;
   login: { runtime: string } | null;
   ttlHours: number;
-  state: "waiting" | "saved" | "declined" | "deleted";
+  state: "waiting" | "saved" | "declined" | "cancelled" | "deleted";
   deliveredMode?: SecretDelivery;
   resolution?: string;
   ts: number;

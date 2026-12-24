@@ -155,15 +155,39 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await session.setProjectContext(chat, context);
     await until("the saved context", () => session.thread(chat)?.summary.projectContext?.rev === 1);
     await expect(session.setProjectContext(chat, { ...context, goal: "过期的修改" })).rejects.toThrow();
+    const threads: string[] = [];
     for (const on of [studio, server]) {
       const thread = await session.createThread({ ...inRepo(on), home: chat, title: "加锁", text: "开始做" });
+      threads.push(thread);
       await until("a reply", () => text(thread).includes("开始做"));
       const prompt = readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").find(line => line.includes("开始做"));
       for (const shared of [context.goal, context.rules, "用乐观锁"]) expect(prompt).toContain(shared);
       expect(session.thread(thread)?.summary).toMatchObject({ homeThreadId: chat, title: "加锁" });
     }
     expect(session.thread(chat)?.summary.projectContext?.goal).toBe(context.goal);
-  }, 60_000);
+
+    const prompts = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").filter(line => line.includes(ask));
+    const askBoth = async (ask: string) => {
+      for (const [i, on] of [studio, server].entries()) {
+        await session.sendMessage(threads[i]!, ask, []);
+        await until("a reply", () => text(threads[i]!).includes(ask));
+        await until("an idle thread", () => session.thread(threads[i]!)?.summary.running === false);
+        expect(prompts(on, ask).some(line => line.includes(rules))).toBe(true);
+      }
+    };
+    let rules = "先写测试";
+    await session.setProjectContext(chat, { ...context, rev: 1, rules });
+    await askBoth("按新规则做");
+
+    // Threads follow the main chat to another computer.
+    const { machineId, runtimeId, permissionMode } = base(server);
+    const { threadId: moved } = await session.moveThread(chat, { machineId, runtimeId, permissionMode });
+    await until("the context there", () => session.thread(moved)?.summary.projectContext);
+    rules = "接口不变";
+    await session.setProjectContext(moved, { ...session.thread(moved)!.summary.projectContext!, rules });
+    await askBoth("搬家以后");
+  }, 90_000);
 
   test("approves a command", async () => {
     const thread = await session.createThread({ ...base(studio), workspaceMode: "scratch", text: "需要审批" });

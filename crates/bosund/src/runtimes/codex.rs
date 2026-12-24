@@ -3002,6 +3002,14 @@ impl RuntimeAdapter for CodexAdapter {
                         if let Some(process) = process {
                             let _ = process.shutdown().await;
                         }
+                        // Codex never says so itself, and what it wrote so far would stay unfinished.
+                        if let Some(outer) = &events_tx {
+                            let _ = outer.send(TurnEvent::Completed {
+                                text: accumulated.clone(),
+                                native_session_id: Some(native_tid.clone()),
+                                interrupted: true,
+                            });
+                        }
                         break;
                     }
                 };

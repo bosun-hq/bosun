@@ -158,7 +158,7 @@ fn is_read(op: &str) -> bool {
             op,
             "pr.read" | "pr.detail" | "pr.diff" | "pr.checks" | "pr.mergeTarget"
                 | "github.preview" | "github.previewPage"
-                | "read_ref" | "project_threads" | "project_folders" | "project_workspaces" | "scratch_list"
+                | "read_ref" | "project_threads" | "project_context" | "project_folders" | "project_workspaces" | "scratch_list"
                 | "task_handoff_preview"
         )
 }

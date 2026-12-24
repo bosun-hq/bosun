@@ -175,6 +175,8 @@ export function noticeText(kind: "notice" | "error", data: Record<string, unknow
         title: "已切换运行时",
         body: data.workspace === "same" ? "" : "新的运行时不在原来的工作目录里，请先确认改动还在。",
       };
+    case "interrupt_requested":
+      return { title: "已请求停止", body: "" };
     case "server_restarted":
       return { title: "Bosun 在那台机器上重启了，这次运行已中断", body: "" };
     case "task_result_delivered":

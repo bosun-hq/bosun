@@ -34,6 +34,14 @@ const secret: SecretItem = {
   ts: 1,
 };
 
+it("says that a request nobody answered was cancelled, not declined", () => {
+  render(<ApprovalCard item={{ ...approval, state: "cancelled" }} onApprove={vi.fn()} />);
+  render(<SecretCard item={{ ...secret, state: "cancelled" }} onProvide={vi.fn()} onDecline={vi.fn()} />);
+  for (const head of ["approval-card-head:apr_1", "secret-card-head:sec_1"]) {
+    expect(screen.getByTestId(head)).toHaveTextContent("已取消");
+  }
+});
+
 describe("Refused card actions", () => {
   it("keeps the typed decline reason and shows why it was refused", async () => {
     const onApprove = vi.fn().mockRejectedValue(new Error("feedback_unsupported"));

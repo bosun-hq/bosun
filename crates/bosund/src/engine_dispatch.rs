@@ -113,6 +113,8 @@ pub(crate) async fn dispatch_command(
             | "task_ack"
             | "read_ref"
             | "project_threads"
+            | "project_context"
+            | "project_decision"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -214,13 +216,12 @@ pub(crate) async fn dispatch_command(
         "scratch_remove" => handle_scratch_remove(session, shared, sender, cmd_id, body),
         op if is_file_op(op) => handle_file_command(session, shared, sender, cmd_id, body),
         "read_ref" => handle_read_ref(session, shared, sender, cmd_id, body),
-        "project_threads" => match crate::project_context::threads_for(shared, sender, body) {
-            Ok(threads) => {
-                let extra = Map::from_iter([("threads".to_owned(), threads)]);
-                session.send_accepted(shared, sender, cmd_id, "applied", extra);
+        "project_threads" | "project_context" | "project_decision" => {
+            match crate::project_context::answer_machine(shared, sender, body) {
+                Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+                Err(code) => session.send_rejected(shared, sender, cmd_id, code),
             }
-            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
-        },
+        }
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---

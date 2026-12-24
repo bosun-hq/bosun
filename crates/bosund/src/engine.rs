@@ -2394,7 +2394,7 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads")) {
+        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context")) {
             // The incoming task keeps its last report and repeats it. A read is not worth repeating.
             self.send_raw_envelope_on(route, raw);
         } else {
@@ -5129,6 +5129,7 @@ impl EngineTurnDispatcher {
             let results = Arc::new(results);
             let stream_results = Arc::clone(&results);
             let native_session = adapter.native_session_id().await;
+            crate::project_context::refresh(&self.shared, thread_id).await;
             let mut project_context = crate::project_context::for_turn(
                 &self.shared, thread_id, runtime, native_session.as_deref(), &prompt,
             );

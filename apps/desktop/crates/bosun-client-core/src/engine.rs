@@ -12089,6 +12089,7 @@ fn apply_verified_record_body(
                         ApprovalStatus::ApprovedOnce
                     }
                 }
+                "cancelled" => ApprovalStatus::Cancelled,
                 _ => ApprovalStatus::Denied,
             };
             let changes = extract_file_change_entries(&data);

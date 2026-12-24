@@ -1597,11 +1597,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           state:
             stRaw === "submitted"
               ? "saved"
-              : stRaw === "cancelled"
-                ? "declined"
-                : stRaw === "deleted"
-                  ? "deleted"
-                  : "waiting",
+              : stRaw === "cancelled" || stRaw === "deleted"
+                ? stRaw
+                : "waiting",
           ...(deliveredMode === "use" || deliveredMode === "runtime_login" || deliveredMode === "file"
             ? { deliveredMode }
             : {}),
