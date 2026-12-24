@@ -1388,8 +1388,8 @@ async fn handle_interrupt(
     cmd_id: &str,
     body: &Value,
 ) {
-    let (thread, force) = match ParsedInterrupt::parse(body) {
-        Ok(p) => (p.thread, p.force),
+    let (thread, named, force) = match ParsedInterrupt::parse(body) {
+        Ok(p) => (p.thread, Some(p.run), p.force),
         Err(_) => {
             let Some(tid) = body
                 .get("thread")
@@ -1399,15 +1399,27 @@ async fn handle_interrupt(
                 return session.send_rejected(shared, sender, cmd_id, "invalid");
             };
             let f = body.get("force").and_then(Value::as_bool).unwrap_or(false);
-            (tid.to_owned(), f)
+            (tid.to_owned(), None, f)
         }
     };
     if !is_thread_id(&thread) {
         return session.send_rejected(shared, sender, cmd_id, "invalid");
     }
 
-    if let Some(run) = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone()) {
-        shared.stopped_runs.lock().unwrap().insert(run);
+    let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    if let Some(run) = active {
+        // A stop meant for a run that has ended must not stop the next one.
+        if named.is_some_and(|named| named != run) {
+            return session.send_rejected(shared, sender, cmd_id, "stale_run");
+        }
+        if shared.stopped_runs.lock().unwrap().insert(run.clone()) {
+            let _ = shared.emit_thread_record(&thread, &RecordBody {
+                item: gen_id("ntc"), kind: "notice".to_owned(), run: Some(run),
+                ts: Utc::now().timestamp_millis(), status: "completed".to_owned(),
+                data: json!({ "level": "info", "code": "interrupt_requested", "text": "Interrupt requested" }),
+                native: None,
+            });
+        }
     }
     let _ = shared.interactions.cancel_thread(&thread, "interrupted");
     let mut had_live_adapter = false;

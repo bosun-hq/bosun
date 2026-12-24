@@ -1341,7 +1341,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
             Ok(()) = withdrawn => {
                 ctx.broker.cancel_question(&question_thread, &q_req_id);
                 if let Some(ref tx) = events_tx {
-                    let _ = tx.send(TurnEvent::QuestionResolved { item_id, request_id: q_req_id, declined: true });
+                    let _ = tx.send(TurnEvent::QuestionResolved { item_id, request_id: q_req_id, declined: true, resolution: None });
                 }
                 return;
             }
@@ -1353,17 +1353,19 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                         item_id,
                         request_id: q_req_id,
                         declined: false,
+                        resolution: Some(res.clone()),
                     });
                 }
                 let updated = build_claude_question_updated_input(&input, &questions, &res.answer);
                 build_claude_control_allow(&request_id, updated, tool_use_id.as_deref())
             }
-            _ => {
+            answer => {
                 if let Some(ref tx) = events_tx {
                     let _ = tx.send(TurnEvent::QuestionResolved {
                         item_id,
                         request_id: q_req_id,
                         declined: true,
+                        resolution: answer.ok(),
                     });
                 }
                 build_claude_control_deny(

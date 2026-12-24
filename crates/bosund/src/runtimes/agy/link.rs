@@ -736,15 +736,16 @@ impl Link {
             questions: shown,
         });
         self.open_card(Card::Question(request_id.clone()));
-        let (declined, result) = match answered.await {
-            Ok(answer) if answer.decline => (true, json!({ "action": "decline" })),
-            Ok(answer) if !answer.cancelled => {
+        let resolution = answered.await.ok();
+        let (declined, result) = match &resolution {
+            Some(answer) if answer.decline => (true, json!({ "action": "decline" })),
+            Some(answer) if !answer.cancelled => {
                 let content = Value::Object(form.build_accept_content(&answer.answer));
                 (false, json!({ "action": "accept", "content": content }))
             }
             _ => (true, json!({ "action": "cancel" })),
         };
-        self.emit(TurnEvent::QuestionResolved { item_id, request_id, declined });
+        self.emit(TurnEvent::QuestionResolved { item_id, request_id, declined, resolution });
         self.write(&reply(result)).await;
     }
 }

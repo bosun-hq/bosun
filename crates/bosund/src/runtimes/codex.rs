@@ -1319,7 +1319,7 @@ async fn handle_codex_server_request(
     rpc: Arc<CodexRpc>,
     active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<TurnEvent>>>>,
     hooks: Arc<StdMutex<CodexHooks>>,
-    patches: Arc<Mutex<HashMap<String, Value>>>,
+    patches: Arc<approvals::Patches>,
     req_turn_gen: u64,
     turn_gen: Arc<AtomicU64>,
     task_mcp_registration: Arc<StdMutex<Option<Arc<TaskMcpRegistration>>>>,
@@ -1460,17 +1460,19 @@ async fn handle_codex_server_request(
                             item_id,
                             request_id: q_req_id,
                             declined: false,
+                            resolution: Some(res.clone()),
                         });
                     }
                     let result = build_codex_question_answers(&questions, &res.answer);
                     json!({ "id": req_id, "result": result })
                 }
-                _ => {
+                answer => {
                     if let Some(ref tx) = events_tx {
                         let _ = tx.send(TurnEvent::QuestionResolved {
                             item_id,
                             request_id: q_req_id,
                             declined: true,
+                            resolution: answer,
                         });
                     }
                     json!({ "id": req_id, "result": { "answers": {} } })
@@ -1920,7 +1922,7 @@ impl CodexProcess {
         let reader_new_thread = Arc::clone(&new_thread);
         let turn_error = Arc::new(StdMutex::new(None::<Value>));
         let reader_turn_error = Arc::clone(&turn_error);
-        let patches: Arc<Mutex<HashMap<String, Value>>> = Arc::new(Mutex::new(HashMap::new()));
+        let patches = Arc::new(approvals::Patches::default());
         let runtime_gen = new_interaction_id("gen");
         let task_mcp_registration = Arc::new(StdMutex::new(None));
         let reader_task_mcp_registration = Arc::clone(&task_mcp_registration);
@@ -2138,10 +2140,7 @@ impl CodexProcess {
                                 params.pointer("/item/id").and_then(Value::as_str),
                                 params.pointer("/item/changes"),
                             ) {
-                                reader_patches
-                                    .lock()
-                                    .await
-                                    .insert(id_str.to_owned(), changes.clone());
+                                reader_patches.set(id_str, Some(changes.clone()));
                             }
                         }
                     }
@@ -2150,15 +2149,12 @@ impl CodexProcess {
                             params.get("itemId").and_then(Value::as_str),
                             params.get("changes"),
                         ) {
-                            reader_patches
-                                .lock()
-                                .await
-                                .insert(id_str.to_owned(), changes.clone());
+                            reader_patches.set(id_str, Some(changes.clone()));
                         }
                     }
                     "item/completed" => {
                         if let Some(id_str) = params.pointer("/item/id").and_then(Value::as_str) {
-                            reader_patches.lock().await.remove(id_str);
+                            reader_patches.set(id_str, None);
                             task_calls.remove(id_str);
                             if external_turn_thread
                                 .as_deref()
@@ -2286,7 +2282,7 @@ impl CodexProcess {
                         if let Some(call_id) = params["itemId"].as_str() {
                             events.push(TurnEvent::FileChangeUpdated {
                                 call_id: call_id.to_owned(),
-                                changes: params["changes"].clone(),
+                                changes: codex_file_changes(&params),
                             });
                         }
                     }
@@ -3090,7 +3086,16 @@ impl RuntimeAdapter for CodexAdapter {
             let result = rpc.request_with_timeout("turn/steer", json!({
                 "threadId": thread, "expectedTurnId": turn, "clientUserMessageId": item,
                 "input": codex_input(text, attachments),
-            }), Duration::from_secs(30)).await?;
+            }), Duration::from_secs(30)).await.map_err(|e| match e {
+                // The turn ended meanwhile, or it takes no messages.
+                AdapterError::Rpc { code, ref data, .. }
+                    if code == Some(-32600) || !data["codexErrorInfo"]["activeTurnNotSteerable"].is_null()
+                        || data["codexErrorInfo"] == "activeTurnNotSteerable" =>
+                {
+                    AdapterError::Unavailable(RuntimeId::Codex, "turn ended".into())
+                }
+                e => e,
+            })?;
             if result["turnId"].as_str() != Some(turn.as_str()) {
                 return Err(AdapterError::Protocol(RuntimeId::Codex, "steer turn mismatch".into()));
             }

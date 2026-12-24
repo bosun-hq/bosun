@@ -2116,13 +2116,13 @@ fn approval_base_data(
         data.insert("tool".into(), Value::String(tool.clone()));
     }
     if let Some(path) = &details.path {
-        data.insert("path".into(), Value::String(path.clone()));
+        data.insert("path".into(), Value::String(crate::runtimes::approval_display::visible(path)));
     }
     if let Some(cmd) = &details.command {
-        data.insert("command".into(), cmd.clone());
+        data.insert("command".into(), crate::runtimes::approval_display::command(cmd));
     }
     if let Some(cwd) = &details.cwd {
-        data.insert("cwd".into(), Value::String(cwd.clone()));
+        data.insert("cwd".into(), Value::String(crate::runtimes::approval_display::visible(cwd)));
     }
     if let Some(changes) = &details.changes {
         data.insert("changes".into(), changes.clone());

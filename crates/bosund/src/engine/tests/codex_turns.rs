@@ -455,6 +455,8 @@ impl Fixture {
 #[tokio::test]
 async fn a_message_with_files_joins_the_running_turn() {
     let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin;;
+        *'"method":"turn/steer"'*RACE*) refuse '{"code":-32600,"message":"expected turn id does not match the active turn"}';;
+        *'"method":"turn/steer"'*REVIEW*) refuse '{"code":-32603,"message":"no","data":{"codexErrorInfo":{"activeTurnNotSteerable":{}}}}';;
         *'"method":"turn/steer"'*) reply '{"turnId":"t1"}'; case "$line" in *LAST*) finish completed;; esac;;"#).await;
     let (first, image, notes) = (
         f.upload("shot.png", "image/png", b"first"),
@@ -494,6 +496,14 @@ async fn a_message_with_files_joins_the_running_turn() {
         "expectedRun": run, "attachments": [missing] })).await;
     assert_eq!(refused["reason"], "attachment_unavailable", "{refused}");
     assert_eq!(f.daemon.queue_store.depth(&thread).unwrap(), 1);
+
+    // A turn that takes no message leaves it with the person, and the transcript shows nothing.
+    let messages = f.of_kind("user_message").len();
+    for text in ["RACE", "REVIEW"] {
+        let refused = f.command(json!({ "op": "send", "thread": thread, "text": text, "delivery": "steer", "expectedRun": run })).await;
+        assert_eq!(refused["reason"], "stale_run", "{refused}");
+    }
+    assert_eq!((f.of_kind("user_message").len(), f.of_kind("error").len()), (messages, 0));
 
     let last = f.command(json!({ "op": "send", "thread": thread, "text": "LAST", "delivery": "steer", "expectedRun": run })).await;
     assert_eq!(last["outcome"], "accepted", "{last}");
@@ -683,5 +693,67 @@ async fn a_runtime_that_had_the_thread_before_goes_on_in_its_old_session() {
     assert!(sent[2].contains("User: BETWEEN") && !sent[2].contains("BEFORE"), "{}", sent[2]);
     // Codex lost its session, so it gets the whole conversation again.
     assert!(sent[4].contains("User: BEFORE") && sent[4].contains("User: AGAIN"), "{}", sent[4]);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_stop_is_noted_once_and_never_stops_a_later_run() {
+    let mut f = Fixture::new("read_only", r#"*'"method":"turn/start"'*) begin;; *'"method":"turn/interrupt"'*) reply '{}'; sleep 0.5; finish interrupted;;"#).await;
+    f.send("go").await;
+    f.wait(|f| f.trace("turn/start").pop()).await;
+    let thread = f.thread.clone();
+    let run = f.daemon.shared.threads.lock().unwrap()[&thread].active_run.clone().unwrap();
+    let stale = f.command(json!({ "op": "interrupt", "thread": thread, "run": "run_earlier" })).await;
+    assert_eq!(stale["reason"], "stale_run", "{stale}");
+    assert!(f.of_kind("notice").is_empty() && f.trace("turn/interrupt").is_empty());
+    for _ in 0..2 {
+        f.command(json!({ "op": "interrupt", "thread": thread, "run": run })).await;
+    }
+    assert_eq!(f.ended(1).await.status, "interrupted");
+    let notices = f.of_kind("notice");
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!((&notices[0].data["code"], notices[0].run.as_ref()), (&json!("interrupt_requested"), Some(&run)));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_answered_question_keeps_the_answer_and_who_gave_it() {
+    let mut f = Fixture::new("approval_required", r#"*'"method":"turn/start"'*) begin
+          ask q1 item/tool/requestUserInput '"itemId":"i","questions":[{"id":"env","question":"Where?","options":[{"label":"staging","description":"x"}]}]';;
+        *'"id":"q1"'*) finish completed;;"#).await;
+    f.send("go").await;
+    let card = f.wait(|f| f.of_kind("question").pop()).await;
+    let thread = f.thread.clone();
+    let answer = json!({ "env": { "selected": ["staging"], "other": null, "note": null } });
+    let reply = f.command(json!({ "op": "answer", "thread": thread, "item": card.item, "request": card.data["request"],
+        "bind": card.data["bind"], "origin": "user", "answer": answer })).await;
+    assert_eq!(reply["outcome"], "accepted", "{reply}");
+    f.ended(1).await;
+    assert_eq!(f.answer("q1")["answers"]["env"]["answers"], json!(["staging"]));
+    let done = f.of_kind("question").pop().unwrap();
+    assert_eq!((done.status.as_str(), &done.data["answer"]), ("completed", &answer));
+    assert_ne!(done.data["resolution"]["by"], json!(f.daemon.shared.identity.device));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_patch_that_changes_under_its_card_gets_a_new_card() {
+    let mut f = Fixture::new("approval_required", r#"*'"method":"turn/start"'*) begin
+          item started '{"type":"fileChange","id":"i","status":"inProgress","changes":[{"path":"a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-x\n+first"}]}'
+          ask q1 item/fileChange/requestApproval '"itemId":"i"'
+          while [ ! -e "$dir/seen" ]; do sleep 0.02; done
+          note item/fileChange/patchUpdated '"itemId":"i","changes":[{"path":"a","kind":{"type":"update","move_path":null},"diff":"@@ -1 +1 @@\n-x\n+second"}]';;
+        *'"id":"q1"'*) finish completed;;"#).await;
+    f.send("go").await;
+    let first = f.card().await;
+    std::fs::write(f.tmp.path().join("seen"), "").unwrap();
+    let second = f.wait(|f| f.of_kind("approval_request").pop().filter(|r| r.item != first.item)).await;
+    let old = f.of_kind("approval_request").into_iter().rfind(|r| r.item == first.item).unwrap();
+    assert_eq!((old.status.as_str(), &old.data["reason"]), ("cancelled", &json!("action_changed")));
+    assert_eq!(second.data["changes"], json!([{ "path": "a", "kind": "update", "additions": 1, "deletions": 1,
+        "diff": "@@ -1 +1 @@\n-x\n+second" }]));
+    f.approve(&second, "approve_once").await;
+    f.ended(1).await;
+    assert_eq!(f.answer("q1"), json!({ "decision": "accept" }));
     f.daemon.shutdown().await;
 }

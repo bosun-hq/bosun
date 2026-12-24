@@ -6501,23 +6501,24 @@ impl EngineTurnDispatcher {
                             item_id,
                             request_id,
                             declined,
+                            resolution,
                         } => {
                             if !has_thread_key {
                                 pending_questions.remove(&request_id);
                                 continue;
                             }
                             let now_ms = Utc::now().timestamp_millis();
-                            let resolution = QuestionResolution {
+                            let resolution = resolution.unwrap_or_else(|| QuestionResolution {
                                 request: request_id.clone(),
                                 item_id: item_id.clone(),
                                 thread: stream_tid.clone(),
                                 answer: std::collections::BTreeMap::new(),
-                                decline: declined,
+                                decline: false,
                                 by: stream_shared.identity.device.clone(),
                                 at: now_ms,
-                                cancelled: false,
-                                cancel_reason: None,
-                            };
+                                cancelled: declined,
+                                cancel_reason: declined.then(|| "resolved_elsewhere".to_owned()),
+                            });
                             if let Some((_, bind, qdefs)) = pending_questions.remove(&request_id) {
                                 let rec = build_question_resolved_record(
                                     item_id,

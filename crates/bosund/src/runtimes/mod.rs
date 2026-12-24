@@ -2,6 +2,7 @@
 //! and 5-minute idle subprocess supervisor (`IdleSupervisor`).
 
 mod agent_group;
+pub(crate) mod approval_display;
 pub mod agy;
 pub(crate) mod billing;
 mod protected_paths;
@@ -219,6 +220,8 @@ pub enum TurnEvent {
         item_id: String,
         request_id: String,
         declined: bool,
+        /// What the person answered. `None` when the runtime withdrew the question.
+        resolution: Option<crate::approvals::QuestionResolution>,
     },
     ContextUsageUpdate {
         used: u64,
