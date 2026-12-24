@@ -1987,14 +1987,14 @@ pub type PtyOutputCallback = Arc<dyn Fn(&[u8], u64) + Send + Sync>;
 pub type PtyExitCallback = Arc<dyn Fn(TerminalExit) + Send + Sync>;
 
 #[cfg(unix)]
-struct UnixAccountInfo {
-    username: String,
-    homedir: String,
-    shell: String,
+pub(crate) struct UnixAccountInfo {
+    pub(crate) username: String,
+    pub(crate) homedir: String,
+    pub(crate) shell: String,
 }
 
 #[cfg(unix)]
-fn lookup_unix_account() -> UnixAccountInfo {
+pub(crate) fn unix_account() -> UnixAccountInfo {
     use std::ffi::CStr;
 
     let mut username = String::new();
@@ -2198,7 +2198,7 @@ impl PtySession {
 
         let rt = tokio::runtime::Handle::try_current().map_err(|_| PtyError::RuntimeUnavailable)?;
 
-        let account = lookup_unix_account();
+        let account = unix_account();
         let (program, args) = match config.program {
             Some(prog) => {
                 if !is_executable_file(&prog) {

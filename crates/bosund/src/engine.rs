@@ -847,6 +847,10 @@ pub async fn start_daemon(
         None
     };
 
+    if let Err(err) = crate::editor::serve_editor(&paths.home, &identity.device, shutdown_rx.clone()) {
+        warn!(error = %err, "opening files in a local editor is unavailable");
+    }
+
     // Inbound channel bridging RemoteRelaySession frames (`cmd`/`dev`/`grant`/`device_direct`)
     // directly into the main engine loop.
     let (remote_in_tx, remote_in_rx) = mpsc::unbounded_channel::<Value>();

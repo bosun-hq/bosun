@@ -478,10 +478,15 @@ pub fn parse_fish_user_paths(text: &str) -> Vec<String> {
 }
 
 /// Assembles a clean, deduplicated daemon PATH for launchd/systemd units.
+pub fn service_path(home: &Path) -> String {
+    tool_dirs(home).join(":")
+}
+
+/// Directories where tools usually live, searched after PATH.
 ///
 /// Matches `apps/bosund/src/runtimes.ts` (`defaultExtraDirs`) + `service.ts` (`servicePath`)
 /// plus `~/.cargo/bin` and existing Antigravity CLI directories.
-pub fn service_path(home: &Path) -> String {
+pub fn tool_dirs(home: &Path) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
     dirs.extend(fish_user_paths(home));
 
@@ -524,7 +529,16 @@ pub fn service_path(home: &Path) -> String {
             deduped.push(dir);
         }
     }
-    deduped.join(":")
+    deduped
+}
+
+pub fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(name) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `name` is a valid NUL-terminated string.
+    path.is_file() && unsafe { libc::access(name.as_ptr(), libc::X_OK) } == 0
 }
 
 // ---------------------------------------------------------------------------
