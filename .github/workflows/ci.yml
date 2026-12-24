@@ -162,7 +162,9 @@ jobs:
   ios-native:
     # Compiles the client's native crates for iOS; macOS and Linux builds do not compile their iOS-only code.
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: macos-26
+    # GitHub cancels the job after 15 minutes when its arm64 macOS pool has no free runner. The Intel pool has the same
+    # Xcode, and the targets below are cross-compiled, so the host architecture does not change what is checked.
+    runs-on: macos-26-intel
     permissions:
       contents: read
     timeout-minutes: 40
