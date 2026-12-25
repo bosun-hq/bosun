@@ -619,6 +619,7 @@ export function ThreadScreen({
           return (
             <TaskResult
               item={item}
+              phone={!desktop}
               md={said.text}
               {...(said.original ? { original: said.original } : {})}
               title={subtaskResultTitle(items, item.subtaskResult)}
@@ -627,13 +628,14 @@ export function ThreadScreen({
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
+        return <UserMessage item={item} phone={!desktop} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
         return (
           <AssistantMessage
             item={item}
+            phone={!desktop}
             live={live}
             footer={answers.owners.has(item.id)}
             open={live || (item.id === answers.tail && summary.running)}
