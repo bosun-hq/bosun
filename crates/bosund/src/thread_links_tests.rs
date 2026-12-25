@@ -83,6 +83,43 @@ async fn agents_link_threads_of_their_own_project_only() {
 }
 
 #[tokio::test]
+async fn a_link_that_fails_on_one_side_leaves_nothing_on_the_other() {
+    let dir = tempdir().unwrap();
+    let mut f = Fixture::new(dir.path()).await;
+    let chat = f.main_chat().await;
+    let many: Vec<_> = (0..16).map(|_| json!({ "thread": f.new_thread().0, "at": 5 })).collect();
+    let full = f.create(json!({ "home": chat, "title": "满了", "links": many })).await;
+    let cache = f.create(json!({ "home": chat, "title": "加缓存" })).await;
+    let load = f.create(json!({ "home": chat, "title": "压测" })).await;
+
+    assert_eq!(f.tool(&cache, "link_thread", json!({ "to": full })).await["error"], "too_large");
+    assert!(f.records(&cache, "thread_links").is_empty());
+
+    let write_fails = |fails: bool| {
+        let sql = match fails {
+            true => format!(
+                "CREATE TRIGGER fail BEFORE INSERT ON records WHEN new.thread_id = '{load}' BEGIN SELECT RAISE(ABORT, 'x'); END"
+            ),
+            false => "DROP TRIGGER fail".to_owned(),
+        };
+        f.daemon.events.conn.lock().unwrap().execute_batch(&sql).unwrap();
+    };
+    let half = || f.records(&cache, "thread_links").pop().unwrap().data["links"][0].clone();
+    write_fails(true);
+    assert_eq!(f.tool(&cache, "link_thread", json!({ "to": load })).await["error"], "unavailable");
+    assert_eq!((&half()["thread"], &half()["removed"]), (&json!(load), &json!(true)));
+    write_fails(false);
+    assert_eq!(f.tool(&cache, "link_thread", json!({ "to": load })).await["ok"], true);
+    assert_eq!(half().get("removed"), None);
+    // A link that was there before stays.
+    write_fails(true);
+    assert_eq!(f.tool(&cache, "link_thread", json!({ "to": load })).await["error"], "unavailable");
+    assert_eq!(half().get("removed"), None);
+    write_fails(false);
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn an_agent_looks_things_up_in_the_other_threads_of_its_project() {
     let dir = tempdir().unwrap();
     let mut f = Fixture::new(dir.path()).await;

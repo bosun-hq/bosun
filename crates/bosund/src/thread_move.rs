@@ -250,8 +250,13 @@ fn write_state(shared: &EngineShared, thread: &str, state: MoveState, to: &str) 
     Ok(())
 }
 
-/// Drops everything kept about a deleted thread.
+/// Drops everything kept about a deleted thread, except where it went on: that one is not deleted.
 pub(crate) fn forget(shared: &EngineShared, thread: &str) {
+    if let Ok(Some(Move { state: MoveState::Moved, to })) = current(shared, thread) {
+        if let Err(err) = shared.task_store.put(crate::task_store::MOVED_AWAY, thread, &to) {
+            warn!(%thread, error = %err, "failed to note where a deleted thread went on");
+        }
+    }
     shared.moves.known.lock().unwrap().remove(thread);
     shared.moves.unrecorded.lock().unwrap().remove(thread);
     shared.moves.stalled.lock().unwrap().remove(thread);

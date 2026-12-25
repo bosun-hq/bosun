@@ -190,7 +190,31 @@ impl EventStore {
                epoch             INTEGER NOT NULL,
                seq               INTEGER NOT NULL,
                PRIMARY KEY (thread_id, runtime)
-             ) WITHOUT ROWID;",
+             ) WITHOUT ROWID;
+             -- Where the latest record of each item is. The trigger also covers an older daemon that
+             -- writes here after a downgrade. Threads from before it are in no `items_indexed` until
+             -- `index_items` has read them.
+             CREATE TABLE IF NOT EXISTS latest_items (
+               thread_id TEXT NOT NULL REFERENCES threads(thread_id) ON DELETE CASCADE,
+               item      TEXT NOT NULL,
+               kind      TEXT,
+               epoch     INTEGER NOT NULL,
+               seq       INTEGER NOT NULL,
+               PRIMARY KEY (thread_id, item)
+             ) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS items_indexed (
+               thread_id TEXT PRIMARY KEY REFERENCES threads(thread_id) ON DELETE CASCADE
+             ) WITHOUT ROWID;
+             CREATE TRIGGER IF NOT EXISTS records_latest_item AFTER INSERT ON records
+             WHEN CASE WHEN json_valid(new.payload_json) THEN json_type(new.payload_json, '$.item') END = 'text'
+             BEGIN
+               INSERT INTO latest_items (thread_id, item, kind, epoch, seq)
+               VALUES (new.thread_id, json_extract(new.payload_json, '$.item'),
+                       json_extract(new.payload_json, '$.kind'), new.epoch, new.seq)
+               ON CONFLICT (thread_id, item) DO UPDATE
+                 SET kind = excluded.kind, epoch = excluded.epoch, seq = excluded.seq;
+               INSERT OR IGNORE INTO items_indexed SELECT new.thread_id WHERE new.epoch = 0 AND new.seq = 1;
+             END;",
         )?;
         conn.execute_batch(crate::account_store::SCHEMA)?;
         conn.execute_batch(crate::s3_deletes::SCHEMA)?;
@@ -708,25 +732,69 @@ impl EventStore {
         Ok(grants)
     }
 
+    /// Reads a thread from before `latest_items` into it, once. Call it before taking a lock under which
+    /// an item is looked up: a long thread takes a moment.
+    pub(crate) fn index_items(&self, thread_id: &str) -> Result<(), StoreError> {
+        const PAGE: i64 = 1000;
+        let mut after = (0, 0);
+        loop {
+            // Released after each page, so that records can be written meanwhile.
+            let mut conn = self.conn.lock().unwrap();
+            let done = "SELECT EXISTS (SELECT 1 FROM items_indexed WHERE thread_id = ?1)";
+            if conn.prepare_cached(done)?.query_row(params![thread_id], |r| r.get(0))? {
+                return Ok(());
+            }
+            let tx = conn.transaction()?;
+            let end: Option<(i64, i64)> = tx
+                .query_row(
+                    "SELECT epoch, seq FROM records WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3)
+                     ORDER BY epoch, seq LIMIT 1 OFFSET ?4",
+                    params![thread_id, after.0, after.1, PAGE - 1],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let last = end.unwrap_or((i64::MAX, i64::MAX));
+            tx.execute(
+                "INSERT INTO latest_items (thread_id, item, kind, epoch, seq)
+                 SELECT thread_id, json_extract(payload_json, '$.item'), json_extract(payload_json, '$.kind'), epoch, seq
+                 FROM records WHERE thread_id = ?1 AND (epoch, seq) > (?2, ?3) AND (epoch, seq) <= (?4, ?5)
+                   AND CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.item') END = 'text'
+                 ORDER BY epoch, seq
+                 ON CONFLICT (thread_id, item) DO UPDATE
+                   SET kind = excluded.kind, epoch = excluded.epoch, seq = excluded.seq
+                   WHERE (excluded.epoch, excluded.seq) > (latest_items.epoch, latest_items.seq)",
+                params![thread_id, after.0, after.1, last.0, last.1],
+            )?;
+            if end.is_none() {
+                tx.execute(
+                    "INSERT OR IGNORE INTO items_indexed SELECT thread_id FROM threads WHERE thread_id = ?1",
+                    params![thread_id],
+                )?;
+            }
+            tx.commit()?;
+            match end {
+                Some(end) => after = end,
+                None => return Ok(()),
+            }
+        }
+    }
+
     /// Returns the newest stored body of `item`, across epochs.
     pub fn latest_record_of_item(
         &self,
         thread_id: &str,
         item: &str,
     ) -> Result<Option<String>, StoreError> {
-        // `instr` skips parsing large bodies that cannot match.
+        self.index_items(thread_id)?;
         Ok(self
             .conn
             .lock()
             .unwrap()
-            .query_row(
-                "SELECT payload_json FROM records
-                 WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0
-                   AND json_extract(payload_json, '$.item') = ?2
-                 ORDER BY epoch DESC, seq DESC LIMIT 1",
-                params![thread_id, item],
-                |r| r.get(0),
-            )
+            .prepare_cached(
+                "SELECT r.payload_json FROM latest_items i CROSS JOIN records r USING (thread_id, epoch, seq)
+                 WHERE i.thread_id = ?1 AND i.item = ?2",
+            )?
+            .query_row(params![thread_id, item], |r| r.get(0))
             .optional()?)
     }
 
@@ -745,14 +813,14 @@ impl EventStore {
             .optional()?)
     }
 
-    /// Every stored record of `kind`, oldest first.
-    pub(crate) fn records_of_kind(&self, thread_id: &str, kind: &str) -> Result<Vec<String>, StoreError> {
+    /// The latest record of each item of `kind`, oldest first.
+    pub(crate) fn items_of_kind(&self, thread_id: &str, kind: &str) -> Result<Vec<String>, StoreError> {
+        self.index_items(thread_id)?;
         let conn = self.conn.lock().unwrap();
-        // `instr` skips parsing large bodies that cannot match.
-        let mut found = conn.prepare(
-            "SELECT payload_json FROM records
-             WHERE thread_id = ?1 AND instr(payload_json, ?2) > 0 AND json_extract(payload_json, '$.kind') = ?2
-             ORDER BY epoch, seq",
+        // A plain JOIN may be turned around to read the whole thread.
+        let mut found = conn.prepare_cached(
+            "SELECT r.payload_json FROM latest_items i CROSS JOIN records r USING (thread_id, epoch, seq)
+             WHERE i.thread_id = ?1 AND i.kind = ?2 ORDER BY i.epoch, i.seq",
         )?;
         let rows = found.query_map(params![thread_id, kind], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
@@ -2393,6 +2461,52 @@ mod tests {
         assert_eq!(limit, SQLITE_JOURNAL_SIZE_LIMIT_BYTES);
 
         stores.checkpoint_all().unwrap();
+    }
+
+    #[test]
+    fn items_are_found_without_reading_the_thread_also_in_an_older_database() {
+        let dir = tempdir().unwrap();
+        let db = dir.path().join("test.sqlite");
+        let write = |store: &EventStore, thread: &str, epoch: u64, seq: u64, item: &str, kind: &str| {
+            let body = format!(r#"{{"item":"{item}","kind":"{kind}","n":{seq}}}"#);
+            store.append_record(thread, RuntimeId::Codex, epoch, seq, "h", &body).unwrap();
+        };
+        let latest = |store: &EventStore, thread: &str, item: &str| store.latest_record_of_item(thread, item).unwrap();
+        let store = EventStore::open(&db).unwrap();
+        // As a daemon from before the index left it.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER records_latest_item; DROP TABLE latest_items; DROP TABLE items_indexed;")
+            .unwrap();
+        for seq in 1..=2500 {
+            write(&store, "thr_old", 0, seq, &format!("itm_{}", seq % 1200), "text");
+        }
+        store.append_record("thr_old", RuntimeId::Codex, 0, 2501, "h", "not json").unwrap();
+        write(&store, "thr_old", 0, 2502, "itm_a", "ticket");
+        drop(store);
+
+        let store = EventStore::open(&db).unwrap();
+        // Written before the older records are read.
+        write(&store, "thr_old", 1, 1, "itm_7", "text");
+        write(&store, "thr_new", 0, 1, "itm_b", "ticket");
+        assert_eq!(latest(&store, "thr_old", "itm_7").unwrap(), r#"{"item":"itm_7","kind":"text","n":1}"#);
+        assert_eq!(latest(&store, "thr_old", "itm_8").unwrap(), r#"{"item":"itm_8","kind":"text","n":2408}"#);
+        assert_eq!(latest(&store, "thr_old", "itm_b"), None);
+        write(&store, "thr_old", 1, 2, "itm_c", "ticket");
+        write(&store, "thr_old", 1, 3, "itm_a", "ticket");
+        let tickets = store.items_of_kind("thr_old", "ticket").unwrap();
+        assert_eq!(tickets.len(), 2);
+        assert!(tickets[0].contains("itm_c") && tickets[1].contains(r#""itm_a","kind":"ticket","n":3"#), "{tickets:?}");
+        assert_eq!(store.items_of_kind("thr_new", "ticket").unwrap().len(), 1);
+
+        let conn = store.conn.lock().unwrap();
+        let indexed: i64 = conn.query_row("SELECT count(*) FROM items_indexed", [], |r| r.get(0)).unwrap();
+        assert_eq!(indexed, 2);
+        drop(conn);
+        store.erase_thread("thr_old").unwrap();
+        assert_eq!(latest(&store, "thr_old", "itm_7"), None);
     }
 
     #[test]
