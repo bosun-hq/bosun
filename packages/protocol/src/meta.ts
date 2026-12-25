@@ -34,10 +34,13 @@ export type ReadPosition = { epoch: number; seq: number };
 export type DraftReference = { ref: string; label?: string };
 export type DraftAttachment = { id: string; name: string; mime: string; size: number; blob: string; fileKey: string; storageId?: string };
 export type MetaDraft = { text: string; refs: DraftReference[]; attachments: DraftAttachment[] };
+export type TicketMark = { done: boolean; group: string | null };
 export type MetaUpdate = { hlc: Hlc } & (
   | { field: "title"; value: string | null }
   | { field: "ticket"; value: string | null }
   | { field: "workStatus"; value: WorkStatus | null }
+  /** The person's own group for this task inside its project. */
+  | { field: "group"; value: string | null }
   | { field: "pinned" | "archived"; value: boolean }
   /** The thread on another machine that carries this one on (§5.17). */
   | { field: "movedTo"; value: string }
@@ -45,7 +48,12 @@ export type MetaUpdate = { hlc: Hlc } & (
   | { field: `draft:${string}`; value: MetaDraft | null }
   /** On a main chat: what this device changed while the machine was away (§5.18). */
   | { field: `contextEdits:${string}`; value: ContextEdit[] | null }
+  /** On a main chat: what the person decided about one of its tickets, which has no thread of its own. */
+  | { field: `ticketMark:${string}`; value: TicketMark | null }
 );
+
+export const TASK_GROUP_MAX = 64;
+const TICKET_ID = /^tkt_[A-Za-z0-9_-]{1,64}$/;
 
 function invalid(message: string): never {
   throw new ProtocolError("invalid", message);
@@ -135,6 +143,13 @@ function draft(raw: unknown): MetaDraft | null {
   return { text: string(value.text, DRAFT_TEXT_BYTES, "bytes"), refs, attachments };
 }
 
+function taskGroup(raw: unknown): string | null {
+  if (raw === null) return null;
+  const name = string(raw, TASK_GROUP_MAX, "characters");
+  if (!name.trim() || TICKET_FORBIDDEN.test(name)) invalid("Invalid metadata group");
+  return name;
+}
+
 /** The clock of one update. The signature that carries it says whose it may be. */
 export function parseHlc(raw: unknown): Hlc {
   const clock = exact(raw, ["wall", "n", "dev"]);
@@ -155,6 +170,7 @@ export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
       if (!text.trim() || TICKET_FORBIDDEN.test(text)) invalid("Invalid metadata ticket");
       return { field, value: text, hlc };
     }
+    case "group": return { field, value: taskGroup(value), hlc };
     case "workStatus":
       if (value !== null && !isWorkStatus(value)) invalid("Invalid metadata workStatus");
       return { field, value, hlc };
@@ -175,6 +191,14 @@ export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
         const edits = value === null ? null : readContextEdits(value);
         if (edits?.some(edit => editDevice(edit) !== author)) throw new ProtocolError("wrong_author", "Context edits belong to another device");
         return { field: `contextEdits:${author}`, value: edits, hlc };
+      }
+      if (field.startsWith("ticketMark:")) {
+        const ticket = field.slice("ticketMark:".length);
+        if (!TICKET_ID.test(ticket)) invalid("Invalid metadata ticketMark");
+        if (value === null) return { field: `ticketMark:${ticket}`, value: null, hlc };
+        const mark = exact(value, ["done", "group"]);
+        if (typeof mark.done !== "boolean") invalid("Expected a metadata boolean");
+        return { field: `ticketMark:${ticket}`, value: { done: mark.done, group: taskGroup(mark.group) }, hlc };
       }
       if (!field.startsWith("draft:")) return null;
       if (field !== `draft:${author}`) throw new ProtocolError("wrong_author", "Draft belongs to another device");

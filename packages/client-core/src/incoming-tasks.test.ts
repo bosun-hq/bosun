@@ -245,7 +245,7 @@ describe("texts from the machine", () => {
 
   test("anything unknown stays as it is", () => {
     for (const text of ["Fix the cache", "Confirmed scope for 1 subtask(s): new_reason:dev_target", ""]) expect(daemonText(text, nameOf)).toBe(text);
-    expect(rejectionText("brand_new")).toContain("brand_new");
+    expect(rejectionText("brand_new")).not.toContain("brand_new");
   });
 
   test("a notice with a code says something", () => {
@@ -254,7 +254,7 @@ describe("texts from the machine", () => {
     expect(notRun({ state: "declined", reason: null })).toBe("这个任务被拒绝了，没有运行。");
     expect(notRun({ state: "not_started", reason: "expired" })).toContain("过期");
     expect(notRun({ state: "cancelled", reason: "withdrawn" })).toContain("取消");
-    expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已请求停止");
+    expect(noticeText("notice", { code: "interrupt_requested", text: "Interrupt requested" }).title).toBe("已停止");
     expect(noticeText("notice", { code: "agy_action_not_asked", text: "Antigravity edited a file" }).title).toContain("未经询问");
     expect(noticeText("notice", { code: "agy_silent", text: "Antigravity has reported nothing" }).body).toContain("停止");
     expect(noticeText("notice", { code: "runtime_auth_retry", text: "Authentication failed. The runtime is retrying." })).toEqual({

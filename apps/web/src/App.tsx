@@ -76,7 +76,7 @@ import {
 } from "./screens/SignInScreen.tsx";
 import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { useStoredState } from "./components/useStoredState.ts";
-import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
+import { isOpenProject, ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
 import { linkChoices, ThreadLinksDialog } from "./components/ThreadLinks.tsx";
@@ -299,8 +299,10 @@ function BosunShell({
   const [creatingThread, setCreatingThread] = useState(false);
   const [newThreadProjectKey, setNewThreadProjectKey] = useState<string>();
   /** An open project that has no main chat yet. With one, the open thread says which project it is. */
-  const [emptyProjectKey, setEmptyProjectKey] = useState<string | null>(null);
-  const [projectView, setProjectView] = useState<{ key: string; view: ProjectView } | null>(null);
+  const [emptyProjectKey, setEmptyProjectKey] = useStoredState<string | null>(
+    "bosun.web.open-project.v1", null, (v): v is string | null => !initialDeepLink.threadId && typeof v === "string");
+  const [projectView, setProjectView] = useStoredState<{ key: string; view: ProjectView } | null>(
+    "bosun.web.project-view.v1", null, (v): v is { key: string; view: ProjectView } => !initialDeepLink.threadId && isOpenProject(v));
   /** The user wants the main chat on its own, also where the list fits beside it. */
   const [besideHidden, setBesideHidden] = useStoredState("bosun.web.project-list-hidden.v1", false, (v): v is boolean => typeof v === "boolean");
   const [newProjectOpen, setNewProjectOpen] = useState(false);

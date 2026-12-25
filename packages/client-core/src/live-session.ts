@@ -72,6 +72,8 @@ import {
   type MetaEnvelope,
   type ContextEdit,
   type MetaState,
+  type TicketMark,
+  type WorkStatus,
   type MetaStreamCursor,
   type MetaUpdate,
   type PermissionMode,
@@ -109,6 +111,8 @@ import { approvalDetails } from "./models/approval-details.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, runtimeModeCap, strictestMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
+import { answerChildApproval } from "./child-approval.ts";
+import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
@@ -672,6 +676,7 @@ function recordBodyToTimelineItem(
         id: body.item,
         requestId: typeof data.request === "string" ? data.request : body.item,
         bindDigest: typeof data.bind === "string" ? data.bind : "",
+        ...(typeof data.profile === "string" && data.profile ? { profile: data.profile } : {}),
         type: approvalType,
         who: machineName,
         cwd: approvalCwd(data),
@@ -1369,6 +1374,20 @@ export class WebLiveSession implements BosunDataSource {
     return this.state;
   }
 
+  async reconnect(): Promise<void> {
+    if (this.closed || this.state === "connected") return;
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    const stuck = this.socket;
+    this.socket = null;
+    try {
+      stuck?.close(1000, "retry");
+    } catch {
+      // A socket that never opened can refuse to close.
+    }
+    this.connect();
+  }
+
   machines(): Machine[] {
     return [...this.machinesMap.values()];
   }
@@ -1920,7 +1939,7 @@ export class WebLiveSession implements BosunDataSource {
         this.pendingCommands.delete(msg.id);
         if (refused) {
           clearTimeout(refused.timer);
-          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : `没有发出去，中继没有接收（${code}）。请重试。`));
+          refused.reject(new ProtocolError(code, isRejectionCode(code) ? rejectionText(code) : "没有发出去，请重试。"));
         }
         await this.localStore.acknowledge(msg.id);
         return;
@@ -3325,6 +3344,7 @@ export class WebLiveSession implements BosunDataSource {
     const movedTo = ms?.movedTo?.value;
     if (typeof movedTo === "string") snap.summary.movedTo = movedTo;
     else delete snap.summary.movedTo;
+    applyTaskMeta(snap.summary, ms);
     this.applyContextEditsMeta(snap.summary, ms);
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
@@ -3623,6 +3643,23 @@ export class WebLiveSession implements BosunDataSource {
     if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     const update: MetaUpdate = { field: "archived", value: archived, hlc: this.hlcClock.tick() };
     await this.applyAndPublishMeta(threadId, update);
+  }
+
+  private async publishTaskMeta(threadId: ThreadId, body: TaskMetaBody): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    await this.applyAndPublishMeta(threadId, { ...body, hlc: this.hlcClock.tick() } as MetaUpdate);
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "workStatus", value });
+  }
+
+  async setThreadGroup(threadId: ThreadId, group: string | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "group", value: group?.trim() || null });
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {
+    await this.publishTaskMeta(chatId, { field: `ticketMark:${ticketId}`, value: { done, group: group?.trim() || null } });
   }
 
   /** Takes one reply to a file read. Every reply restarts the wait, so a large file does not time out on its way. */
@@ -4603,6 +4640,7 @@ export class WebLiveSession implements BosunDataSource {
       bind: item?.bindDigest ?? "",
       decision,
       scope,
+      ...(item?.profile ? { profile: item.profile } : {}),
       ...(feedback ? { feedback } : {}),
     }, threadId);
     return {
@@ -4755,8 +4793,8 @@ export class WebLiveSession implements BosunDataSource {
 
   async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
     const task = this.subtasks().find(s => s.id === subtaskId);
-    if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
-    await this.approve(task.parentThreadId, subtaskId, decision);
+    if (!task) throw new ProtocolError("unknown_task", rejectionText("unknown_task"));
+    await answerChildApproval(this, task, decision);
   }
 
   async cancelSubtask(subtaskId: string): Promise<void> {

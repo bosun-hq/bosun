@@ -878,3 +878,40 @@ test("a task that never ran says so in the user's language, from its state and n
     session.close();
   }
 });
+
+describe("answering a request to start subtasks", () => {
+  test("names the native profile that the machine asked about", async () => {
+    const h = await createLiveHarness();
+    const now = Date.now();
+    h.seal({
+      item: "itm_thread", kind: "thread", status: "completed", ts: now,
+      data: { title: "Split", machine: h.machineId, runtime: "claude", mode: "approval_required", project: null },
+    });
+    const card = (request: string, profile?: string) => h.seal({
+      item: request, kind: "approval_request", status: "waiting", ts: now + 1,
+      data: { request, type: "tool", bind: `bind_${request}`, ...(profile ? { profile } : {}), action: { tool: "spawn_tasks", input: {} } },
+    });
+    card("apr_agy", "agy_native_default");
+    card("apr_codex");
+    const session = h.createSession();
+    const sent: Record<string, unknown>[] = [];
+    Object.assign(session, {
+      signDispatchAndAwaitAck: async (_: string, body: Record<string, unknown>) => {
+        sent.push(body);
+        return { envelope: { sig: "s".repeat(20) } };
+      },
+    });
+    try {
+      await session.start();
+      await h.waitUntil(() => session.thread(h.threadId)?.items.filter(i => i.kind === "approval").length === 2);
+      await session.approve(h.threadId, "apr_agy", "approve_once");
+      await session.approve(h.threadId, "apr_codex", "approve_once");
+      expect(sent.map(b => [b.request, b.bind, b.profile])).toEqual([
+        ["apr_agy", "bind_apr_agy", "agy_native_default"],
+        ["apr_codex", "bind_apr_codex", undefined],
+      ]);
+    } finally {
+      session.close();
+    }
+  });
+});

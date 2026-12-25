@@ -455,22 +455,21 @@ fn cards(events: &[TurnEvent]) -> usize {
 }
 
 #[tokio::test]
-async fn auto_answers_an_edit_in_the_project_and_still_asks_for_what_claude_would_ask_too() {
-    let outside = tempfile::tempdir().unwrap();
+async fn auto_answers_edits_and_commands_and_still_asks_about_protected_and_outside_places() {
     let f = Fixture::open(&format!(
         r#"{WRITE}write "$(dirname "$0")/new.txt" 1; write "$(dirname "$0")/.git/hooks/pre-commit" 2
-write "{}/x" 3; ask 90 t1 make; IFS= read -r a; log "$a"; reply '{{"stopReason":"end_turn"}}'"#,
-        outside.path().display()
+write /opt/bosun-test/x 3; ask 90 t1 "make && curl https://example.com"; IFS= read -r a; log "$a"
+ask 91 t2 "rm -rf /etc/bosun-test"; IFS= read -r a; log "$a"; reply '{{"stopReason":"end_turn"}}'"#
     ))
     .await;
     let _home = f.set_mode(PermissionMode::AutoEdit);
     let (turn, mut rx) = f.start();
-    for expected in ["pre-commit", "/x", "make"] {
+    for expected in ["pre-commit", "/opt/bosun-test/x", "rm -rf /etc/bosun-test"] {
         let shown = f.decide(&mut rx, ApprovalChoice::Decline).await;
         assert!(shown.ends_with(expected), "{shown}");
     }
     finish(turn, rx).await.0.unwrap();
-    assert_eq!(f.answers(), ["yes", "no", "no", "no"]);
+    assert_eq!(f.answers(), ["yes", "no", "no", "yes", "no"]);
 }
 
 #[tokio::test]

@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
 import {
   buildFileMenuEntries,
   buildLocalCommands,
@@ -64,6 +65,7 @@ function ActionSlot({
   ready,
   submitLabel,
   hasAlternate,
+  stopPending,
   onPrimary,
   onStop,
   onOpenChoices,
@@ -72,6 +74,7 @@ function ActionSlot({
   ready: boolean;
   submitLabel?: string;
   hasAlternate: boolean;
+  stopPending: boolean;
   onPrimary: () => void;
   onStop: () => void;
   onOpenChoices: () => void;
@@ -80,7 +83,7 @@ function ActionSlot({
   const longPressedRef = useRef(false);
 
   const stopping = mode === "stop";
-  const disabled = !stopping && !ready;
+  const disabled = stopping ? stopPending : !ready;
   const testId =
     mode === "stop"
       ? "interrupt-btn"
@@ -89,7 +92,7 @@ function ActionSlot({
         : mode === "queue"
           ? "queue-btn"
           : "send-btn";
-  const label = mode === "send" && submitLabel ? submitLabel : ACTION_LABEL[mode];
+  const label = stopping && stopPending ? "正在停止" : mode === "send" && submitLabel ? submitLabel : ACTION_LABEL[mode];
   const tooltip =
     mode === "steer"
       ? "插话 · 立即参考（⇧⌘↵ 排队）"
@@ -112,6 +115,7 @@ function ActionSlot({
       aria-label={label}
       title={tooltip}
       disabled={disabled}
+      aria-busy={stopping && stopPending}
       className={`bosun-action-slot${stopping ? " bosun-action-slot--stop" : ready ? " bosun-action-slot--primary" : " bosun-action-slot--idle"}`}
       onPointerDown={() => {
         longPressedRef.current = false;
@@ -141,7 +145,9 @@ function ActionSlot({
     >
       {ACTION_MODES.map(face => (
         <span key={face} className={`bosun-action-slot__face${face === mode ? " bosun-action-slot__face--shown" : ""}`}>
-          <Icon name={ACTION_ICON[face]} />
+          {face === "stop" && stopPending
+            ? <Loader2 size={16} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
+            : <Icon name={ACTION_ICON[face]} />}
         </span>
       ))}
     </button>
@@ -276,6 +282,8 @@ export function MobileComposer({
   };
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [stopPending, setStopPending] = useState(false);
+  const [stopError, setStopError] = useState<string | null>(null);
   const [modelOpenReq, setModelOpenReq] = useState(0);
   const [modeOpenReq, setModeOpenReq] = useState(0);
   const [sendChoicesOpen, setSendChoicesOpen] = useState(false);
@@ -283,6 +291,29 @@ export function MobileComposer({
   const latestText = useRef(text);
   latestText.current = text;
   const [focusPulse, setFocusPulse] = useState(false);
+
+  // The run ends a moment after the machine takes the request. One that goes on can be stopped again.
+  useEffect(() => {
+    if (!running) {
+      setStopPending(false);
+      setStopError(null);
+    } else if (stopPending) {
+      const timer = setTimeout(() => setStopPending(false), 15_000);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [running, stopPending]);
+  const stopRun = async () => {
+    if (!onInterrupt || stopPending) return;
+    setStopPending(true);
+    setStopError(null);
+    try {
+      await onInterrupt();
+    } catch (err) {
+      setStopPending(false);
+      setStopError(err instanceof Error && err.message ? err.message : "请重试。");
+    }
+  };
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -482,7 +513,7 @@ export function MobileComposer({
         onNewThread?.();
         break;
       case "stop":
-        void onInterrupt?.();
+        void stopRun();
         break;
       case "terminal":
         onToggleTerminal?.();
@@ -805,13 +836,17 @@ export function MobileComposer({
                 {...(submitLabel ? { submitLabel } : {})}
                 hasAlternate={Boolean(alternateRunningAction)}
                 onPrimary={handlePrimarySubmit}
-                onStop={() => void onInterrupt?.()}
+                stopPending={stopPending}
+                onStop={() => void stopRun()}
                 onOpenChoices={() => setSendChoicesOpen(true)}
               />
             </div>
           </div>
         </div>
 
+        {stopError && (
+          <p role="alert" data-testid="composer-stop-error" className="bosun-composer-error">没有停下来。{stopError}</p>
+        )}
         {sendError && (
           <p role="alert" data-testid="composer-send-error" className="bosun-composer-error">
             消息发送失败。{sendError}

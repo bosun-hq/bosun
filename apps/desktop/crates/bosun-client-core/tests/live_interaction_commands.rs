@@ -16,12 +16,12 @@ use std::time::Duration;
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ApprovalStatus, ClientAction, ClientEngine, ConnectionState,
     CreateThreadRequest, EngineError, LiveEngineConfig, PendingAttachment, QuestionReply,
-    TimelineItemView, build_signed_command, open_signed_command,
+    TaskChange, TimelineItemView, build_signed_command, open_signed_command,
 };
 use bosun_crypto::{b64u, ed25519_verify, from_b64u_fixed, genesis_hash, random_bytes};
 use bosun_protocol::{
     CommandEnvelope, DeviceList, DeviceRole, PermissionMode, RecordBody, RelayAuthChallenge,
-    RelayAuthMode, RuntimeId, WorkspaceMode, build_discovery, build_record, build_thread_grant,
+    RelayAuthMode, RuntimeId, WorkStatus, WorkspaceMode, build_discovery, build_record, build_thread_grant,
     commit_thread_key, create_device, create_local_identity_bundle, relay_auth_digest,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -178,6 +178,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         let mut thread_chain: Option<(String, [u8; 32], u64, [u8; 32])> = None;
         let mut resolved: HashSet<String> = HashSet::new();
         let mut sent_messages = 0usize;
+        let mut ticket_rev = 0i64;
 
         while let Some(Ok(msg)) = ws.next().await {
             let Message::Text(text) = msg else { continue };
@@ -279,6 +280,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
                             data: json!({
                                 "request": format!("apr_live_{n}"),
                                 "bind": format!("bind_apr_{n}"),
+                                "profile": if n == 1 { json!("agy_native_default") } else { Value::Null },
                                 "type": "command",
                                 "tool": "Bash",
                                 // Codex records a shell line as an object and argv as an array.
@@ -338,6 +340,22 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
                     } else {
                         accepted.clone()
                     }
+                }
+                "project_ticket_set" => {
+                    ticket_rev += 1;
+                    new_bodies.push(RecordBody {
+                        item: body["ticket"].as_str().unwrap().to_owned(),
+                        kind: "project_ticket".into(),
+                        run: None,
+                        ts: 4_000 + ticket_rev,
+                        status: "completed".into(),
+                        data: json!({
+                            "id": body["ticket"], "rev": ticket_rev, "state": "open", "title": body["title"], "text": body["text"],
+                            "by": "user", "createdAt": 4_000,
+                        }),
+                        native: None,
+                    });
+                    accepted.clone()
                 }
                 other => rejected(&format!("unsupported_op:{other}")),
             };
@@ -426,6 +444,9 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
             role: None,
             home: None,
             successor: None,
+            brief: None,
+            ticket: None,
+            tickets: vec![],
         }))
         .await
         .unwrap();
@@ -603,6 +624,30 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         vec![ApprovalStatus::ApprovedOnce, ApprovalStatus::Denied]
     );
 
+    // Work written down for later, and what the person says about it, are the account's synced records.
+    let ticket = "tkt_11111111-2222-4333-8444-555555555555".to_owned();
+    let change = |change: TaskChange| ClientAction::ChangeTask { thread_id: thread_id.clone(), change };
+    let title = |title: &str, rev: u64| change(TaskChange::SaveTicket { ticket: ticket.clone(), rev, title: title.into(), text: "why".into() });
+    engine.dispatch(title("Export", 0)).await.unwrap();
+    engine.dispatch(title("Export CSV", 1)).await.unwrap();
+    engine.dispatch(change(TaskChange::TicketMark { ticket: ticket.clone(), done: true, group: Some(" v2 ".into()) })).await.unwrap();
+    engine.dispatch(change(TaskChange::Group { name: Some("v2".into()) })).await.unwrap();
+    engine.dispatch(change(TaskChange::WorkStatus { value: Some(WorkStatus::Done) })).await.unwrap();
+    let shown = |engine: &ClientEngine| {
+        let project = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap().project;
+        let ticket = project.tickets.first().cloned().unwrap_or_default();
+        let field = |name: &str| project.task_fields.get(name).map(|f| f["value"].clone());
+        (ticket["title"].clone(), ticket["rev"].clone(), field(&format!("ticketMark:{}", ticket["id"].as_str().unwrap_or_default())), field("group"), field("workStatus"))
+    };
+    let kept = (json!("Export CSV"), json!(2), Some(json!({ "done": true, "group": "v2" })), Some(json!("v2")), Some(json!("done")));
+    wait_until("the ticket and its marks", || shown(&engine) == kept).await;
+
+    // The receipt shows a ticket at once; a restart needs its record.
+    wait_until("the record of the ticket", || {
+        engine.state().threads.iter().flat_map(|t| &t.project.tickets).any(|t| t["ts"] == 4_002)
+    })
+    .await;
+
     {
         let ops = executed_ops.lock().unwrap();
         let sends: Vec<&Value> = ops.iter().filter(|v| v["op"] == "send").collect();
@@ -627,8 +672,11 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         assert_eq!(approvals[0]["request"], "apr_live_1");
         assert_eq!(approvals[0]["bind"], "bind_apr_1");
         assert_eq!(approvals[0]["decision"], "approve_once");
+        // The machine refuses an approval that does not name the profile it asked about.
+        assert_eq!(approvals[0]["profile"], "agy_native_default");
         assert_eq!(approvals[1]["request"], "apr_live_2");
         assert_eq!(approvals[1]["decision"], "decline");
+        assert!(approvals[1].get("profile").is_none());
     }
 
     // 6. Cold restart: the FULL persisted timeline is restored (more than one 200-row page),
@@ -650,6 +698,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         ..Default::default()
     })
     .unwrap();
+    assert_eq!(shown(&restored), kept);
     let restored_detail = restored.all_thread_details().remove(&thread_id).unwrap();
     assert_eq!(
         restored_detail.timeline.len(),

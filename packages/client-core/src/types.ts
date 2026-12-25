@@ -23,6 +23,7 @@ import type {
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
+import type { TicketMark, WorkStatus } from "@bosun/protocol";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { ThreadLink } from "./models/thread-links.ts";
@@ -222,6 +223,12 @@ export interface ThreadSummary {
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
   tickets?: readonly ProjectTicket[];
+  /** What the person said about the state of this task, and when. */
+  workStatus?: { value: WorkStatus; at: number };
+  /** The person's own group for this task inside its project. */
+  group?: string;
+  /** On a main chat: what the person decided about its tickets, by ticket id. */
+  ticketMarks?: Readonly<Record<string, TicketMark>>;
   /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
   links?: readonly ThreadLink[];
   /** The pull request of the branch this thread works on. */
@@ -409,6 +416,8 @@ export interface ApprovalItem {
   id: string;
   requestId: string;
   bindDigest: string;
+  /** The runtime profile it names. The machine wants it back with the answer. */
+  profile?: string;
   type: ApprovalType;
   who: string;
   cwd: string;
@@ -878,6 +887,8 @@ export interface BosunDataSource {
   readonly relayUrl?: string | undefined;
   readonly deviceId?: string | undefined;
   connection(): ConnectionState;
+  /** Tries the server again now, instead of after the wait between two attempts. */
+  reconnect?(): Promise<void>;
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
@@ -962,6 +973,12 @@ export interface BosunDataSource {
   setThreadBrief?(threadId: ThreadId, edit: ThreadBriefEdit): Promise<void>;
   /** Adds a ticket (`rev` 0) or changes one. Fails with `conflict` when `rev` is no longer the current one. */
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
+  /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
+  setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
+  /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */
+  setThreadGroup?(threadId: ThreadId, group: string | null): Promise<void>;
+  /** The same two for a ticket, which has no thread yet. */
+  setTicketMark?(chatId: ThreadId, ticketId: string, mark: TicketMark): Promise<void>;
   /** Deletes a ticket that was not started. */
   deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
   /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */

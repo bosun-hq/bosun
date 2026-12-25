@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Monitor, Plus, Server } from "lucide-react";
+import { Loader2, Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
   type BosunDataSource,
@@ -100,7 +100,10 @@ export interface SharedTaskActionsProps {
 export function SharedTaskActions({ task, source, answeredInChild = false, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState("");
-  const [busy, setBusy] = useState(false);
+  const [doing, setDoing] = useState<string | null>(null);
+  const inFlight = useRef(false);
+  const busy = doing !== null;
+  const [error, setError] = useState<string | null>(null);
 
   const offline = source.connection() !== "connected";
   const targetOffline = task.machineOnline === false;
@@ -111,15 +114,24 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
     (task.state === "failed" || task.state === "not_started" || task.state === "cancelled") &&
     task.canRetry !== false;
 
-  const runAction = async (fn: () => Promise<void>) => {
-    if (busy) return;
-    setBusy(true);
+  const runAction = async (name: string, fn: () => Promise<void>) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setDoing(name);
+    setError(null);
     try {
       await fn();
+    } catch (err) {
+      setError(err instanceof Error && err.message ? err.message : "没有成功，请重试。");
     } finally {
-      setBusy(false);
+      inFlight.current = false;
+      setDoing(null);
     }
   };
+  const face = (name: string, label: string, working: string) =>
+    doing === name
+      ? <><Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />{working}</>
+      : label;
 
   return (
     <div className="bosun-task-actions" data-testid={`task-actions:${task.id}`}>
@@ -150,9 +162,9 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               data-testid={`task-stop:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.cancelSubtask(task.id))}
+              onClick={() => void runAction("stop", () => source.cancelSubtask(task.id))}
             >
-              {task.state === "queued" ? "取消" : "停止"}
+              {task.state === "queued" ? face("stop", "取消", "正在取消…") : face("stop", "停止", "正在停止…")}
             </button>
           )}
           {canRetry && (
@@ -161,9 +173,9 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               data-testid={`task-retry:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy || targetOffline}
-              onClick={() => void runAction(() => source.retrySubtask!(task.id))}
+              onClick={() => void runAction("retry", () => source.retrySubtask!(task.id))}
             >
-              重试
+              {face("retry", "重试", "正在重试…")}
             </button>
           )}
         </div>
@@ -180,18 +192,18 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               data-testid={`task-approve:${task.id}`}
               className="btn btn--primary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.approveSubtask(task.id, "approve_once"))}
+              onClick={() => void runAction("approve", () => source.approveSubtask(task.id, "approve_once"))}
             >
-              批准一次
+              {face("approve", "批准一次", "正在批准…")}
             </button>
             <button
               type="button"
               data-testid={`task-decline:${task.id}`}
               className="btn btn--secondary btn--sm"
               disabled={busy}
-              onClick={() => void runAction(() => source.approveSubtask(task.id, "decline"))}
+              onClick={() => void runAction("decline", () => source.approveSubtask(task.id, "decline"))}
             >
-              拒绝
+              {face("decline", "拒绝", "正在拒绝…")}
             </button>
           </div>
         </div>
@@ -236,7 +248,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                   if (e.key === "Enter" && replyDraft.trim()) {
                     e.preventDefault();
                     const text = replyDraft.trim();
-                    void runAction(async () => {
+                    void runAction("reply", async () => {
                       await source.replyToSubtask(task.id, text);
                       setReplyDraft("");
                       setReplyOpen(false);
@@ -252,17 +264,22 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
                 onClick={() => {
                   const text = replyDraft.trim();
                   if (!text) return;
-                  void runAction(async () => {
+                  void runAction("reply", async () => {
                     await source.replyToSubtask(task.id, text);
                     setReplyDraft("");
                     setReplyOpen(false);
                   });
                 }}
               >
-                发送
+                {face("reply", "发送", "正在发送…")}
               </button>
             </div>
           )}
+        </div>
+      )}
+      {error && (
+        <div role="alert" data-testid={`task-action-error:${task.id}`} style={{ fontSize: 12, color: "var(--danger-fg)" }}>
+          {error}
         </div>
       )}
     </div>

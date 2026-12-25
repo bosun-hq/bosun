@@ -1,5 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
-import { X } from "lucide-react";
+import React, { useState } from "react";
 import {
   briefBytes,
   briefHeadline,
@@ -26,7 +25,7 @@ import {
 import { unsentStart, type UnsentStart } from "../screens/NewThreadScreen.tsx";
 import { ChoiceSelect } from "./FormControls.tsx";
 import { TaskStatusIcon } from "./TaskStatusIcon.tsx";
-import { useModalFocus } from "./useModalFocus.ts";
+import { TicketModal } from "./TicketModal.tsx";
 
 /** Why tickets of this project cannot be written now. */
 export function ticketsBlocked(source: BosunDataSource, home: ProjectHome): string | null {
@@ -113,6 +112,8 @@ export function TicketRow({
   ticket,
   code,
   line,
+  done = false,
+  marks,
   projectName,
   onOpenThread,
   onCreatedUnsent,
@@ -125,6 +126,10 @@ export function TicketRow({
   code: string;
   /** Shows it on one line. */
   line: boolean;
+  /** The person marked it as finished without starting it. */
+  done?: boolean;
+  /** The buttons to mark and group it. */
+  marks?: React.ReactNode;
   projectName?: string;
   onOpenThread: (threadId: ThreadId) => void;
   onCreatedUnsent?: (unsent: UnsentStart) => void;
@@ -162,8 +167,9 @@ export function TicketRow({
 
   const latest = briefHeadline(ticket.text);
   const meta = [line ? null : code, projectName, `${ticket.by === "agent" ? "Agent " : ""}${formatRelativeTime(ticket.createdAt)}记下`].filter(Boolean).join(" · ");
-  const actions = (
-    <span className="bosun-ticket__actions">
+  const actions = (<>
+    {marks}
+    {!done && <span className="bosun-ticket__actions">
       <button type="button" data-testid={`ticket-choose:${ticket.id}`} className="btn btn--ghost btn--sm" aria-haspopup="dialog" disabled={busy} onClick={() => setDialog("start")}>
         选择机器
       </button>
@@ -178,8 +184,8 @@ export function TicketRow({
       >
         {busy && !dialog ? "正在开始…" : "开始"}
       </button>
-    </span>
-  );
+    </span>}
+  </>);
   return (
     <div data-testid={`ticket:${ticket.id}`} className={line ? "bosun-task-line" : "bosun-task-row"}>
       {line ? (
@@ -193,14 +199,14 @@ export function TicketRow({
             onClick={() => setDialog("edit")}
           >
             <span className="bosun-task-line__code">{code}</span>
-            <TaskStatusIcon status="todo" size={16} />
+            <TaskStatusIcon status={done ? "done" : "todo"} size={16} />
             <span className="truncate bosun-task-line__title">{ticket.title}</span>
           </button>
           {actions}
         </div>
       ) : (
         <div className="bosun-task-row__thread bosun-ticket">
-          <TaskStatusIcon status="todo" />
+          <TaskStatusIcon status={done ? "done" : "todo"} />
           <button type="button" data-testid={`ticket-open:${ticket.id}`} className="bosun-task-row__link" aria-haspopup="dialog" onClick={() => setDialog("edit")}>
             <span className="truncate bosun-task-row__title">{ticket.title}</span>
             {latest && <span className="truncate bosun-task-row__latest">{latest}</span>}
@@ -217,72 +223,6 @@ export function TicketRow({
           setError(null);
         }} />
       )}
-    </div>
-  );
-}
-
-function TicketModal({
-  title,
-  testId,
-  busy,
-  onClose,
-  onSubmit,
-  footer,
-  children,
-}: {
-  title: string;
-  testId: string;
-  busy: boolean;
-  onClose: () => void;
-  onSubmit: () => void;
-  footer: React.ReactNode;
-  children: React.ReactNode;
-}) {
-  const dialog = useRef<HTMLFormElement>(null);
-  useModalFocus(dialog);
-  const close = () => {
-    if (!busy) onClose();
-  };
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented && !e.isComposing) close();
-    };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  });
-  useEffect(() => {
-    if (!dialog.current?.contains(document.activeElement)) dialog.current?.focus();
-  }, []);
-  return (
-    <div
-      className="bosun-modal-backdrop"
-      data-testid={testId}
-      onMouseDown={e => {
-        if (e.target === e.currentTarget) close();
-      }}
-    >
-      <form
-        ref={dialog}
-        className="bosun-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        tabIndex={-1}
-        onSubmit={e => {
-          e.preventDefault();
-          e.stopPropagation();
-          onSubmit();
-        }}
-      >
-        <header className="bosun-modal__head">
-          <h2 className="bosun-modal__title">{title}</h2>
-          <button type="button" className="bosun-modal__close" aria-label="关闭" onClick={close} disabled={busy}>
-            <X size={16} strokeWidth={1.8} aria-hidden="true" />
-          </button>
-        </header>
-        <div className="bosun-modal__body">{children}</div>
-        <footer className="bosun-modal__foot">{footer}</footer>
-      </form>
     </div>
   );
 }

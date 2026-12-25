@@ -38,6 +38,7 @@ export * from "./models/text-search.ts";
 export * from "./models/project-search.ts";
 export * from "./models/repositories.ts";
 export * from "./models/pull-requests.ts";
+export * from "./models/task-marks.ts";
 export * from "./models/work-tasks.ts";
 export * from "./models/composer-menu.ts";
 export * from "./models/paste.ts";

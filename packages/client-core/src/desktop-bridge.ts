@@ -1,3 +1,6 @@
+import { taskMetaOf } from "./models/task-marks.ts";
+import { readProjectTicket, readThreadBrief, type ProjectTicketEdit, type ThreadBriefEdit } from "./models/thread-brief.ts";
+import { answerChildApproval } from "./child-approval.ts";
 import { MAX_BLOB_PLAINTEXT_BYTES } from "@bosun/crypto";
 import {
   LIMIT_WINDOWS,
@@ -18,6 +21,8 @@ import {
   type FolderNavigation,
   type ProjectFolders,
   type RecordBody,
+  type TicketMark,
+  type WorkStatus,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
@@ -245,6 +250,8 @@ interface RustMachineView {
   supportsProjectContext?: boolean;
   supportsProjectFolders?: boolean;
   supportsProjectClone?: boolean;
+  supportsThreadBrief?: boolean;
+  supportsProjectTickets?: boolean;
   supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
   discovered?: unknown;
@@ -293,6 +300,11 @@ interface RustThreadSummary {
   movedTo?: string;
   localChanges?: boolean;
   projectContext?: unknown;
+  brief?: Record<string, unknown> & { ts: number };
+  briefBefore?: Record<string, unknown> & { ts: number };
+  ticketId?: string;
+  tickets?: (Record<string, unknown> & { ts: number })[];
+  taskFields?: Record<string, { value: unknown; at: number }>;
   result?: { summary: string; ts: number };
 }
 
@@ -1109,6 +1121,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsProjectContext ? { supportsProjectContext: true } : {}),
         ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
         ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
+        ...(m.supportsThreadBrief ? { supportsThreadBrief: true } : {}),
+        ...(m.supportsProjectTickets ? { supportsProjectTickets: true } : {}),
         ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
@@ -1224,6 +1238,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ? (index.projectPaths.get(`${t.machineId}\n${t.projectId}`) ?? index.projectPaths.get(t.projectId) ?? "")
       : "";
     const projectContext = readProjectContext(t.projectContext);
+    const brief = t.brief && readThreadBrief(t.brief, t.brief.ts);
+    const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
+    const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
@@ -1235,6 +1252,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(t.movedTo ? { movedTo: t.movedTo } : {}),
       ...(t.localChanges ? { localChanges: true } : {}),
       ...(projectContext ? { projectContext } : {}),
+      ...(brief ? { brief } : {}),
+      ...(briefBefore ? { briefBefore } : {}),
+      ...(t.ticketId ? { ticketId: t.ticketId } : {}),
+      ...(tickets.length > 0 ? { tickets } : {}),
+      ...taskMetaOf(t.taskFields),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
       ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
@@ -1259,7 +1281,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       updatedAt: t.updatedAtMs,
       badge,
       unread: t.unreadCount,
-      messageCount: detail?.timeline.length ?? 0,
+      // Without its content nobody can say that a thread is empty.
+      messageCount: detail ? detail.timeline.length : 1,
       waiting: [...waiting],
       archived: t.archived,
       pinned: t.pinned,
@@ -1510,6 +1533,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           id: requestId,
           requestId,
           bindDigest: String(raw.bind ?? requestId),
+          ...(typeof raw.profile === "string" && raw.profile ? { profile: raw.profile } : {}),
+          ...(raw.once_only === true ? { onceOnly: true } : {}),
           type: approvalType,
           who: `${summary.location.runtime} · ${summary.location.machineName}`,
           cwd: typeof raw.cwd === "string" ? raw.cwd : "",
@@ -2406,11 +2431,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   async approveSubtask(subtaskId: string, decision: "approve_once" | "decline"): Promise<void> {
-    if (decision === "decline") {
-      await this.cancelSubtask(subtaskId);
-    } else {
-      await this.replyToSubtask(subtaskId, "Approved");
-    }
+    const task = this.subtasks().find(s => s.id === subtaskId);
+    if (!task) throw new Error(rejectionText("unknown_task"));
+    await answerChildApproval(this, task, decision);
   }
 
   async cancelSubtask(subtaskId: string): Promise<void> {
@@ -2516,6 +2539,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(input.effort ? { effort: input.effort } : {}),
       // Files go apart, once the thread is there.
       text: files.length ? "" : input.text,
+      ...(input.home && input.brief?.text.trim() ? { brief: { text: input.brief.text, by: input.brief.by } } : {}),
+      ...(input.home && input.ticket ? { ticket: input.ticket } : {}),
+      ...(input.tickets?.length ? { tickets: input.tickets.map(({ id, title, text, by, createdAt }) => ({ id, title, text, by, createdAt })) } : {}),
       ...(input.id && input.continues
         ? { successor: { nonce: input.id.nonce, continues: input.continues, expiresAt: input.expiresAt, ...(context ? { context } : {}) } }
         : {}),
@@ -2533,6 +2559,34 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       }
     }
     return threadId;
+  }
+
+  private async changeTask(threadId: ThreadId, change: Record<string, unknown> & { type: string }): Promise<void> {
+    await this.dispatchAction({ kind: "changeTask", threadId, change });
+  }
+
+  async setThreadBrief(threadId: ThreadId, { rev, text }: ThreadBriefEdit): Promise<void> {
+    await this.changeTask(threadId, { type: "saveBrief", rev, text });
+  }
+
+  async saveTicket(chatId: ThreadId, { id, rev, title, text }: ProjectTicketEdit): Promise<void> {
+    await this.changeTask(chatId, { type: "saveTicket", ticket: id, rev, title, text });
+  }
+
+  async deleteTicket(chatId: ThreadId, ticketId: string): Promise<void> {
+    await this.changeTask(chatId, { type: "closeTicket", ticket: ticketId });
+  }
+
+  async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {
+    await this.changeTask(threadId, { type: "workStatus", value });
+  }
+
+  async setThreadGroup(threadId: ThreadId, name: string | null): Promise<void> {
+    await this.changeTask(threadId, { type: "group", name });
+  }
+
+  async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {
+    await this.changeTask(chatId, { type: "ticketMark", ticket: ticketId, done, group });
   }
 
   async browseFolders(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders> {
@@ -2778,6 +2832,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       kind: "connectLiveRelay",
       relayUrl,
     });
+  }
+
+  async reconnect(): Promise<void> {
+    if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
+    await this.connectDesktopRelay(this.relayUrl);
   }
 
   async signOutDesktop(): Promise<void> {

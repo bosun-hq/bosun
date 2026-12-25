@@ -46,6 +46,7 @@ import {
 import {
   buildWorkTasks,
   workTaskInput,
+  isNotStarted,
   type ProjectHome,
   type ProjectHomes,
   buildPopoverQuotaView,
@@ -701,7 +702,9 @@ export function DesktopSidebar({
   );
   const onlineMachines = machines.filter(m => m.online).length;
 
-  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads]);
+  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)
+    // A task that nobody started is no conversation yet. It is in its project's list.
+    && (!isNotStarted(t) || (activeRoute === "threads" && t.id === activeThreadId))), [threads, homes, activeRoute, activeThreadId]);
   const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 

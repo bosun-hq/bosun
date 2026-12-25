@@ -112,6 +112,8 @@ export function ConnectMachineDialog({
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
 
+  const [reconnecting, setReconnecting] = useState(false);
+
   const revokeActiveInvite = useCallback(() => {
     runIdRef.current += 1;
     const prev = activeInviteRef.current;
@@ -200,6 +202,21 @@ export function ConnectMachineDialog({
       if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
     };
   }, [open, cliRelease, startFreshInvite, revokeActiveInvite]);
+
+  const retryConnection = async () => {
+    if (reconnecting) return;
+    setReconnecting(true);
+    const run = runIdRef.current;
+    try {
+      if (source.connection() !== "connected") await source.reconnect?.();
+      for (let i = 0; i < 50 && source.connection() !== "connected"; i++) await new Promise(done => setTimeout(done, 200));
+    } catch {
+      // The notice that is still there says that there is no connection.
+    } finally {
+      setReconnecting(false);
+    }
+    if (runIdRef.current === run) void startFreshInvite();
+  };
 
   // 1-second countdown ticker while waiting / SAS / confirming.
   const activeExpiresAt =
@@ -405,10 +422,12 @@ export function ConnectMachineDialog({
             type="button"
             className="btn btn--secondary btn--sm"
             data-testid="connect-machine-retry-btn"
-            onClick={() => void startFreshInvite()}
+            aria-busy={reconnecting || undefined}
+            disabled={reconnecting}
+            onClick={() => void retryConnection()}
           >
-            <RefreshCw size={13} strokeWidth={1.8} />
-            <span>重试</span>
+            <RefreshCw size={13} strokeWidth={1.8} className={reconnecting ? "bosun-spin" : ""} />
+            <span>{reconnecting ? "正在重连…" : "重试"}</span>
           </button>
         </div>
       )}

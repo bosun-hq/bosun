@@ -51,6 +51,21 @@ it("shows what a subtask approval starts, and the input of a tool", () => {
   expect(screen.getByTestId("approval-card:apr_1")).toHaveTextContent("github.create_issuetitle坏了");
 });
 
+it("takes one press of 批准 and shows that it is on its way", async () => {
+  let refuse!: (err: Error) => void;
+  const onApprove = vi.fn(() => new Promise<never>((_, reject) => (refuse = reject)));
+  render(<ApprovalCard item={approval} onApprove={onApprove} />);
+  const card = screen.getByTestId("approval-card:apr_1");
+  const approve = screen.getByRole("button", { name: /批准/ });
+  fireEvent.click(approve);
+  fireEvent.click(approve);
+  expect(onApprove).toHaveBeenCalledTimes(1);
+  expect(card).toHaveTextContent("正在批准…");
+  refuse(new Error("机器离线"));
+  expect(await screen.findByRole("alert")).toHaveTextContent("机器离线");
+  expect(screen.getByRole("button", { name: /批准/ })).toBeEnabled();
+});
+
 describe("Refused card actions", () => {
   it("keeps the typed decline reason and shows why it was refused", async () => {
     const onApprove = vi.fn().mockRejectedValue(new Error("feedback_unsupported"));

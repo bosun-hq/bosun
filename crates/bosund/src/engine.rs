@@ -32,7 +32,7 @@ use crate::approvals::{
     build_approval_request_record, build_approval_resolved_record, build_plan_review_record,
     build_plan_review_resolved_record, build_question_record, build_question_resolved_record,
     normalize_permission_mode, ApprovalChoice, ApprovalResolution, ApprovalScope, ApprovalType,
-    InteractionBroker, McpManager, McpRisk, PendingApprovalDetails, PermissionPolicyStore,
+    InteractionBroker, McpManager, PendingApprovalDetails, PermissionPolicyStore,
     QuestionDef, QuestionResolution, RuleEffect,
 };
 use crate::browser_share::BrowserShareStore;
@@ -6481,17 +6481,29 @@ impl EngineTurnDispatcher {
                             );
                             // Auto-evaluate external MCP tool policies before prompting the client.
                             // Never auto-bypass Bosun's own task orchestration tools (`server_id == "bosun"`).
-                            if let Some(rest) = tool.strip_prefix("mcp__") {
-                                if let Some((server_id, tool_name)) = rest.split_once("__") {
+                            // Claude names a tool `mcp__server__tool`, Codex `mcp:server.tool`.
+                            let managed = tool.strip_prefix("mcp__").and_then(|rest| rest.split_once("__"));
+                            let external = tool.strip_prefix("mcp:").and_then(|rest| rest.split_once('.'));
+                            if let Some((server_id, tool_name)) = managed.or(external) {
+                                {
                                     if server_id != crate::task_mcp::TASK_MCP_NAME {
-                                        let decision = stream_shared.mcp.evaluate_tool_decision(
+                                        let mode = stream_shared
+                                            .permissions
+                                            .effective_thread_mode(&stream_tid, PermissionMode::ApprovalRequired);
+                                        let mut decision = stream_shared.mcp.decide_in_mode(
+                                            mode,
                                             server_id,
                                             tool_name,
-                                            McpRisk::Unclassified,
-                                            Some(&stream_tid),
-                                            Some("gen_1"),
+                                            &stream_tid,
+                                            "gen_1",
                                             stream_project.as_deref(),
                                         );
+                                        // Codex asks for this explicitly, so a rule alone does not answer it.
+                                        if managed.is_none()
+                                            && !matches!(mode, PermissionMode::AutoEdit | PermissionMode::Auto | PermissionMode::FullAccess)
+                                        {
+                                            decision = RuleEffect::Ask;
+                                        }
                                         match decision {
                                             RuleEffect::Allow => {
                                                 let _ = stream_shared.interactions.resolve_approval(
@@ -11585,6 +11597,7 @@ pub(crate) mod tests {
     mod agy_turns;
     mod codex_turns;
     mod repeats;
+    mod split_work;
 
     use super::*;
     use crate::crypto::open_command;
@@ -22456,7 +22469,7 @@ done
                 .unwrap();
         assert_eq!(xacct_err["error"], "wrong_account");
 
-        // 6. Untrusted remote machine batch of 2 tasks -> MUST consolidate into 1 single scope confirmation!
+        // 6. Untrusted remote machine batch of 2 tasks -> starts without a card too.
         let untrusted_auth = endpoint.auth_header.clone();
         let untrusted_target = peer_untrusted.device.clone();
         let spawn_handle = tokio::spawn(async move {
@@ -22491,69 +22504,23 @@ done
             .await
         });
 
-        // Wait for the single consolidated approval card, inspect its scopeSummary, then DECLINE it!
-        let (apr_req, apr_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let Ok(records) = daemon.events.read_records(&parent_tid, 0, 0, 256) {
-                    for stored in records {
-                        if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                            if body.kind == "approval_request" && body.status == "waiting" {
-                                let scope = &body.data["action"]["input"]["scopeSummary"];
-                                assert_eq!(scope["taskCount"], 2);
-                                assert!(scope["reasons"]
-                                    .as_array()
-                                    .unwrap()
-                                    .iter()
-                                    .any(|r| r
-                                        .as_str()
-                                        .is_some_and(|s| s.starts_with("untrusted_remote_target:"))));
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("untrusted remote batch must emit 1 consolidated scope approval card");
+        let tasks_before = orch.list_tasks().len();
+        let (_st_untrusted, resp_untrusted) = tokio::time::timeout(Duration::from_secs(5), spawn_handle)
+            .await
+            .expect("a batch in auto mode waits for nobody")
+            .unwrap();
+        assert_ne!(resp_untrusted["result"]["isError"], true, "{resp_untrusted}");
+        assert_eq!(orch.list_tasks().len(), tasks_before + 2);
 
-        let tasks_before_decline = orch.list_tasks().len();
-        let decline_reply = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_untrusted_batch",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_req,
-                "decision": "decline",
-                "bind": apr_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decline_reply["outcome"], "accepted");
-
-        let (_st_untrusted, resp_untrusted) = spawn_handle.await.unwrap();
-        assert_eq!(resp_untrusted["result"]["isError"], true);
-        // Declined batch created ZERO new tasks!
-        assert_eq!(orch.list_tasks().len(), tasks_before_decline);
-
-        // Total approval cards across 3 local + 1 trusted remote + 2 untrusted batch = EXACTLY 1!
-        let total_approval_requests = daemon
+        let cards = daemon
             .events
             .read_records(&parent_tid, 0, 0, 256)
             .unwrap()
             .into_iter()
             .filter_map(|r| serde_json::from_str::<RecordBody>(&r.payload_json).ok())
-            .filter(|r| r.kind == "approval_request" && r.status == "waiting")
+            .filter(|r| r.kind == "approval_request")
             .count();
-        assert_eq!(total_approval_requests, 1);
+        assert_eq!(cards, 0);
 
         // 7. Nested child spawn works within depth bound when `allow_child_spawn = true`,
         //    and is blocked at MAX_NESTED_SUBTASK_DEPTH.
@@ -22758,7 +22725,11 @@ done
             attempt_id: None,
         });
 
-        // B. Unrelated local registered project (`proj_b != proj_a`) MUST NOT be auto-granted!
+        // A live turn keeps the parent's queue busy, so no child result starts another one.
+        let queue = daemon.shared.current_queue_engine().unwrap();
+        let _turn = queue.lock_mutation(&parent_tid).await;
+
+        // B. Unrelated local registered project (`proj_b != proj_a`) starts without a card.
         let auth_b = endpoint.auth_header.clone();
         let dev_id = daemon.identity.device.clone();
         let proj_b_id = proj_b.id.clone();
@@ -22784,50 +22755,12 @@ done
             .await
         });
 
-        let (apr_ws_req, apr_ws_bind) = tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                for stored in daemon.events.read_records(&parent_tid, 0, 0, 512).unwrap() {
-                    if let Ok(body) = serde_json::from_str::<RecordBody>(&stored.payload_json) {
-                        if body.kind == "approval_request" && body.status == "waiting" {
-                            let reasons = body.data["action"]["input"]["scopeSummary"]["reasons"]
-                                .as_array()
-                                .unwrap();
-                            if reasons.iter().any(|r| {
-                                r.as_str() == Some(&format!("cross_workspace_project:{}", proj_b.id))
-                            }) {
-                                return (
-                                    body.data["request"].as_str().unwrap().to_owned(),
-                                    body.data["bind"].as_str().unwrap().to_owned(),
-                                );
-                            }
-                        }
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .expect("unrelated local project MUST emit a cross_workspace_project approval card");
-
-        // Decline it -> 0 children created for proj_b!
-        let decl = call_client_cmd(
-            &mut client,
-            &bundle,
-            &daemon,
-            "cmd_decline_cross_ws",
-            json!({
-                "op": "approve",
-                "thread": parent_tid,
-                "request": apr_ws_req,
-                "decision": "decline",
-                "bind": apr_ws_bind,
-                "scope": "once",
-            }),
-        )
-        .await;
-        assert_eq!(decl["outcome"], "accepted");
-        let (_st_b, resp_b) = other_proj_handle.await.unwrap();
-        assert_eq!(resp_b["result"]["isError"], true);
+        let (_st_b, resp_b) = tokio::time::timeout(Duration::from_secs(5), other_proj_handle)
+            .await
+            .expect("another project of the person needs no card in auto mode")
+            .unwrap();
+        assert_ne!(resp_b["result"]["isError"], true, "{resp_b}");
+        assert_eq!(count_waiting_approvals(), 0);
 
         // C. Explicit local `ask` policy MUST trigger confirmation even on same workspace!
         daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());

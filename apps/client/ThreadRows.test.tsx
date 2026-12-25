@@ -140,7 +140,7 @@ test("a stop request is one quiet line by its code, not a card and not its Engli
   const app = await start();
   await app.waitFor("id:notice-line:itm_i");
   const text = app.texts().join("\n");
-  expect(text).toContain("已请求停止");
+  expect(text).toContain("已停止");
   expect(text).not.toContain("Interrupt requested");
   expect(app.shows("id:notice:itm_i")).toBe(false);
   // A line like the 工作记录 line, with no fill of its own (the card's is the fill-weak grey).

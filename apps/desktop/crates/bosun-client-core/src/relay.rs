@@ -940,6 +940,11 @@ impl RelayHandle {
     pub fn close(&self) {
         let _ = self.shutdown.shutdown.send(true);
     }
+
+    /// Whether both handles belong to the same connection.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shutdown, &other.shutdown)
+    }
 }
 
 /// High-level Bosun Relay WebSocket client.
@@ -1068,12 +1073,19 @@ async fn run_single_session(
     established: &mut bool,
 ) -> Result<(), RelayError> {
     let url = config.validate_url()?;
-    let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
-        .await
-        .map_err(|_| RelayError::Transport("Connection timed out".into()))?
-        .map_err(|e| RelayError::Transport(e.to_string()))?;
-
-    let (device, online, meta_resume, thread_delete) = perform_handshake(config, &mut ws).await?;
+    let connect = async {
+        let (mut ws, _) = tokio::time::timeout(config.handshake_timeout, connect_async(url.as_str()))
+            .await
+            .map_err(|_| RelayError::Transport("Connection timed out".into()))?
+            .map_err(|e| RelayError::Transport(e.to_string()))?;
+        let welcome = perform_handshake(config, &mut ws).await?;
+        Ok::<_, RelayError>((ws, welcome))
+    };
+    // A server that does not answer must not keep a closed session alive.
+    let (ws, (device, online, meta_resume, thread_delete)) = tokio::select! {
+        connected = connect => connected?,
+        _ = shut_rx.wait_for(|closed| *closed) => return Ok(()),
+    };
     *established = true;
     let _ = ev_tx
         .send(RelayEvent::Connected {

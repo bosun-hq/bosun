@@ -22,7 +22,7 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
-    ScheduleWakeInput, SecretDelivery, SuccessorRequest, ThemeMode, ThreadMovePhase,
+    ScheduleWakeInput, SecretDelivery, SuccessorRequest, TaskChange, ThemeMode, ThreadMovePhase,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -842,6 +842,10 @@ enum DesktopBridgeAction {
         home: Option<String>,
         title: Option<String>,
         successor: Option<SuccessorRequest>,
+        brief: Option<Value>,
+        ticket: Option<String>,
+        #[serde(default)]
+        tickets: Vec<Value>,
     },
     MoveThread {
         #[serde(rename = "threadId")]
@@ -858,6 +862,11 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         to: String,
+    },
+    ChangeTask {
+        #[serde(rename = "threadId")]
+        thread_id: String,
+        change: TaskChange,
     },
     SetProjectContext {
         #[serde(rename = "threadId")]
@@ -1446,6 +1455,9 @@ async fn handle_bridge_action(
             home,
             title,
             successor,
+            brief,
+            ticket,
+            tickets,
         } => {
             let Some(rt) = try_parse_runtime_id(&runtime_id) else {
                 write_unsupported_runtime(stream, &runtime_id).await?;
@@ -1464,6 +1476,9 @@ async fn handle_bridge_action(
                 role,
                 home,
                 successor,
+                brief,
+                ticket,
+                tickets,
             })
         }
         DesktopBridgeAction::MoveThread {
@@ -1480,6 +1495,9 @@ async fn handle_bridge_action(
         }
         DesktopBridgeAction::SetThreadMovedTo { thread_id, to } => {
             ClientAction::SetThreadMovedTo { thread_id, to }
+        }
+        DesktopBridgeAction::ChangeTask { thread_id, change } => {
+            ClientAction::ChangeTask { thread_id, change }
         }
         DesktopBridgeAction::SetProjectContext { thread_id, context } => {
             ClientAction::SetProjectContext { thread_id, context }
@@ -3266,6 +3284,28 @@ mod tests {
             }
         });
         (origin, secrets)
+    }
+
+    #[test]
+    fn task_changes_arrive_as_the_shared_ui_sends_them() {
+        let change = |change: Value| {
+            let sent = json!({ "kind": "changeTask", "threadId": "thr_1", "change": change });
+            match serde_json::from_value(sent).unwrap() {
+                DesktopBridgeAction::ChangeTask { thread_id, change } => (thread_id, change),
+                other => panic!("{other:?}"),
+            }
+        };
+        let of = |expected| ("thr_1".to_owned(), expected);
+        assert_eq!(
+            change(json!({ "type": "ticketMark", "ticket": "tkt_1", "done": true, "group": null })),
+            of(TaskChange::TicketMark { ticket: "tkt_1".into(), done: true, group: None })
+        );
+        assert_eq!(
+            change(json!({ "type": "saveTicket", "ticket": "tkt_1", "rev": 0, "title": "a", "text": "b" })),
+            of(TaskChange::SaveTicket { ticket: "tkt_1".into(), rev: 0, title: "a".into(), text: "b".into() })
+        );
+        assert_eq!(change(json!({ "type": "workStatus", "value": null })), of(TaskChange::WorkStatus { value: None }));
+        assert_eq!(change(json!({ "type": "group", "name": "v2" })), of(TaskChange::Group { name: Some("v2".into()) }));
     }
 
     #[test]

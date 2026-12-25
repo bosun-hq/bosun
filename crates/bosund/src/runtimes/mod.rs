@@ -6,6 +6,7 @@ pub(crate) mod approval_display;
 pub mod agy;
 pub(crate) mod billing;
 mod protected_paths;
+pub(crate) mod risky_command;
 pub mod catalog;
 pub mod claude;
 pub mod codex;

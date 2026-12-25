@@ -216,6 +216,30 @@ pub struct CreateThreadRequest {
     /// Set when the thread carries on one from another machine.
     #[serde(default)]
     pub successor: Option<SuccessorRequest>,
+    /// `{ text, by }`: what it has to do and why.
+    #[serde(default)]
+    pub brief: Option<Value>,
+    /// The ticket of `home` that it is started from.
+    #[serde(default)]
+    pub ticket: Option<String>,
+    /// The open tickets of a main chat that this one carries on.
+    #[serde(default)]
+    pub tickets: Vec<Value>,
+}
+
+/// A change to a task of a project, or to what is known about it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum TaskChange {
+    /// `None` leaves the state to what the thread does.
+    WorkStatus { value: Option<WorkStatus> },
+    Group { name: Option<String> },
+    /// On a main chat, about one of its tickets.
+    TicketMark { ticket: String, done: bool, group: Option<String> },
+    /// Adds a ticket (`rev` 0) or changes one.
+    SaveTicket { ticket: String, rev: u64, title: String, text: String },
+    CloseTicket { ticket: String },
+    SaveBrief { rev: u64, text: String },
 }
 
 /// What a new thread needs to carry on one from another machine.
@@ -313,6 +337,10 @@ pub enum ClientAction {
     },
     CreateThread(CreateThreadRequest),
     /// Replaces what a project's threads share. `context.rev` names the version it was based on.
+    ChangeTask {
+        thread_id: String,
+        change: TaskChange,
+    },
     SetProjectContext {
         thread_id: String,
         context: Value,
@@ -663,6 +691,10 @@ impl std::fmt::Debug for ClientAction {
                 .field("thread_id", thread_id)
                 .field("to", to)
                 .finish(),
+            Self::ChangeTask { thread_id, .. } => f
+                .debug_struct("ChangeTask")
+                .field("thread_id", thread_id)
+                .finish_non_exhaustive(),
             Self::SetProjectContext { thread_id, .. } => f
                 .debug_struct("SetProjectContext")
                 .field("thread_id", thread_id)
@@ -3887,7 +3919,7 @@ impl ClientEngine {
 
             ClientAction::CreateThread(req) => {
                 let ts = now_ms();
-                let initial_prompt = req.initial_prompt.clone();
+                let mut initial_prompt = req.initial_prompt.clone();
 
                 let (
                     engine_mode,
@@ -3952,6 +3984,17 @@ impl ClientEngine {
                         remote_context,
                     )
                 };
+
+                let brief = req.brief.clone().filter(|_| req.home.is_some());
+                let keeps_brief = validated_machine_model.0.supports_thread_brief;
+                if !keeps_brief
+                    && let (Some(prompt), Some(text)) = (initial_prompt.as_mut(), brief.as_ref().and_then(|b| b["text"].as_str()))
+                    && !prompt.trim().is_empty()
+                {
+                    // Without a brief on the machine, only the first message carries the text.
+                    prompt.push_str("\n\n");
+                    prompt.push_str(text);
+                }
 
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
@@ -4020,6 +4063,17 @@ impl ClientEngine {
                     }
                     if let Some(context) = remote_context {
                         body.insert("context".into(), context);
+                    }
+                    if keeps_brief && req.home.is_some() {
+                        if let Some(brief) = &brief {
+                            body.insert("brief".into(), json!({ "text": brief["text"], "by": brief["by"] }));
+                        }
+                        if let Some(ticket) = &req.ticket {
+                            body.insert("ticket".into(), json!(ticket));
+                        }
+                    }
+                    if !req.tickets.is_empty() && validated_machine_model.0.supports_project_tickets {
+                        body.insert("tickets".into(), json!(req.tickets));
                     }
                     let mut timeout = COMMAND_ACK_TIMEOUT;
                     if let Some(successor) = &req.successor {
@@ -4144,6 +4198,10 @@ impl ClientEngine {
                             role: req.role.clone(),
                             home_thread_id: req.home.clone(),
                             created_at_ms: Some(ts),
+                            ticket_id: req.ticket.clone().filter(|_| req.home.is_some()),
+                            brief: brief.as_ref().filter(|_| keeps_brief).map(|brief| {
+                                json!({ "rev": 0, "text": brief["text"], "by": brief["by"], "ts": ts })
+                            }),
                             continues: req.successor.as_ref().and_then(|successor| {
                                 let old = successor.continues.get("thread")?;
                                 old.as_str().map(str::to_owned)
@@ -4195,6 +4253,16 @@ impl ClientEngine {
                             EngineError::Relay(RelayError::Closed) => "offline".into(),
                             _ => "internal".into(),
                         };
+                        match (&req.home, &req.ticket) {
+                            (Some(home), Some(ticket)) if keeps_brief => {
+                                self.close_started_ticket(home, ticket, &thread_id);
+                            }
+                            // The ticket is still the only copy of its text.
+                            _ => self.mutate(|d| {
+                                update_thread_summary(d, &thread_id, |summary| summary.project.ticket_id = None);
+                                Ok(())
+                            })?,
+                        }
                         return Ok(ActionOutcome::ThreadCreatedUnsent { thread_id, code, error: err.to_string() });
                     }
                 } else if let Some(prompt) = initial_prompt
@@ -4208,8 +4276,13 @@ impl ClientEngine {
                     .await?;
                 }
 
+                if let (EngineMode::Live, Some(home), Some(ticket)) = (engine_mode, &req.home, &req.ticket) {
+                    self.close_started_ticket(home, ticket, &thread_id);
+                }
                 Ok(ActionOutcome::ThreadCreated { thread_id })
             }
+
+            ClientAction::ChangeTask { thread_id, change } => self.change_task(&thread_id, change).await,
 
             ClientAction::SetProjectContext {
                 thread_id,
@@ -4342,26 +4415,23 @@ impl ClientEngine {
                 decision,
                 feedback,
             } => {
-                let (mode, machine_id, bind_opt) = {
+                let (mode, machine_id, bind_opt, profile) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = d
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let bind = detail.timeline.iter().find_map(|item| {
-                        if let TimelineItemView::ApprovalRequest {
-                            request_id: rid,
-                            bind,
-                            ..
-                        } = item
-                            && rid == &request_id
-                        {
-                            bind.clone()
-                        } else {
-                            None
-                        }
-                    });
-                    (d.mode, detail.summary.machine_id.clone(), bind)
+                    let (bind, profile) = detail
+                        .timeline
+                        .iter()
+                        .find_map(|item| match item {
+                            TimelineItemView::ApprovalRequest { request_id: rid, bind, profile, .. } if rid == &request_id => {
+                                Some((bind.clone(), profile.clone()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default();
+                    (d.mode, detail.summary.machine_id.clone(), bind, profile)
                 };
 
                 if mode == EngineMode::Live {
@@ -4378,6 +4448,9 @@ impl ClientEngine {
                         "bind": bind_opt.unwrap_or_default(),
                         "scope": wire_scope,
                     });
+                    if let Some(profile) = profile {
+                        payload["profile"] = json!(profile);
+                    }
                     if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         payload["feedback"] = json!(fb);
                     }
@@ -6413,13 +6486,13 @@ impl ClientEngine {
         let (handle, mut events) = RelayClient::spawn(cfg)?;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -6514,13 +6587,13 @@ impl ClientEngine {
         )?;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-            guard.relay_handle = Some(handle);
+            guard.relay_handle = Some(handle.clone());
         }
 
         let engine = self.clone();
         tokio::spawn(async move {
             while let Some(ev) = events.recv().await {
-                engine.handle_relay_event(ev);
+                engine.handle_relay_event(&handle, ev);
             }
         });
         Ok(())
@@ -8681,6 +8754,88 @@ impl ClientEngine {
         Ok(ActionOutcome::Ok)
     }
 
+    async fn change_task(&self, thread_id: &str, change: TaskChange) -> Result<ActionOutcome, EngineError> {
+        let group = |name: Option<String>| name.map(|n| n.trim().to_owned()).filter(|n| !n.is_empty());
+        let command = match change {
+            TaskChange::WorkStatus { value } => return self.set_thread_meta(thread_id, "workStatus", json!(value)).await,
+            TaskChange::Group { name } => return self.set_thread_meta(thread_id, "group", json!(group(name))).await,
+            TaskChange::TicketMark { ticket, done, group: name } => {
+                let mark = json!({ "done": done, "group": group(name) });
+                return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
+            }
+            TaskChange::SaveTicket { ticket, rev, title, text } => {
+                json!({ "op": "project_ticket_set", "thread": thread_id, "ticket": ticket, "rev": rev, "title": title, "text": text })
+            }
+            TaskChange::CloseTicket { ticket } => {
+                json!({ "op": "project_ticket_close", "thread": thread_id, "ticket": ticket })
+            }
+            TaskChange::SaveBrief { rev, text } => {
+                json!({ "op": "thread_brief_set", "thread": thread_id, "rev": rev, "text": text })
+            }
+        };
+        let machine_id = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported".into()));
+            }
+            let detail = d.thread_details.get(thread_id).ok_or_else(|| EngineError::ThreadNotFound(thread_id.to_owned()))?;
+            detail.summary.machine_id.clone()
+        };
+        // Not kept for a later retry: by then the text it replaces may have changed.
+        self.send_live_command_and_await_ack_opts(&machine_id, &command, false).await?;
+        // The record follows the receipt. Until then this shows what was just accepted.
+        self.mutate(|d| {
+            let ts = now_ms();
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                let next = |rev: u64| json!({ "rev": rev + 1, "text": command["text"], "by": "user", "ts": ts });
+                match (command["op"].as_str(), command["ticket"].as_str()) {
+                    (Some("thread_brief_set"), _) => {
+                        let rev = command["rev"].as_u64().unwrap_or_default();
+                        let before = project.brief.take().filter(|brief| brief["rev"].as_u64() != Some(0));
+                        keep_brief(&mut project.brief, next(rev));
+                        project.brief_before = before.or(project.brief_before.take());
+                    }
+                    (op, Some(ticket)) => {
+                        let known = project.tickets.iter().find(|t| t["id"] == ticket).cloned();
+                        let mut shown = known.unwrap_or_else(|| json!({ "id": ticket, "by": "user", "createdAt": ts, "rev": 0 }));
+                        shown["ts"] = json!(ts);
+                        if op == Some("project_ticket_close") {
+                            shown["rev"] = json!(shown["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["state"] = json!("closed");
+                        } else {
+                            shown["rev"] = json!(command["rev"].as_u64().unwrap_or_default() + 1);
+                            shown["title"] = command["title"].clone();
+                            shown["text"] = command["text"].clone();
+                            shown["state"] = json!("open");
+                        }
+                        keep_ticket(&mut project.tickets, shown);
+                    }
+                    _ => {}
+                }
+            });
+            sync_selected_if_matches(d, thread_id);
+            Ok(ActionOutcome::Ok)
+        })
+    }
+
+    /// Tells the main chat which thread a ticket became. The thread names the ticket too, so a chat
+    /// whose machine is off can hear it later.
+    fn close_started_ticket(&self, home: &str, ticket: &str, thread: &str) {
+        let machine = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            d.thread_details.get(home).map(|detail| detail.summary.machine_id.clone())
+        };
+        let command = json!({ "op": "project_ticket_close", "thread": home, "ticket": ticket, "startedAs": thread });
+        let Some(machine) = machine else { return };
+        let engine = self.clone();
+        tokio::spawn(async move {
+            if let Err(err) = engine.send_live_command_and_await_ack(&machine, &command).await {
+                tracing::debug!("the ticket stays open until its machine hears of the thread: {err}");
+            }
+        });
+    }
+
     /// Never kept for a later retry: it acts on what the user sees right now.
     async fn directory_command(
         &self,
@@ -9016,11 +9171,16 @@ impl ClientEngine {
         }
     }
 
-    fn handle_relay_event(&self, event: RelayEvent) {
+    /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
+    /// another server, can still report that it failed. That says nothing about the connection in use.
+    fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
         let _ = self.mutate(|d| {
+            if !d.relay_handle.as_ref().is_some_and(|current| current.is_same(from)) {
+                return Ok(());
+            }
             retry_deferred_meta(d, &self.inner.store, false);
             match event {
                 RelayEvent::Connecting { attempt } => {
@@ -10371,6 +10531,8 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             == Some(true),
         supports_project_clone: inventory.get("projectClone").and_then(Value::as_bool)
             == Some(true),
+        supports_thread_brief: inventory.get("threadBrief").and_then(Value::as_bool) == Some(true),
+        supports_project_tickets: inventory.get("projectTickets").and_then(Value::as_bool) == Some(true),
         supports_workspace_changes: inventory.get("workspaceChanges").and_then(Value::as_bool)
             == Some(true),
         supports_thread_move: inventory.get("threadMove").and_then(Value::as_bool) == Some(true),
@@ -10715,6 +10877,7 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "parentThread": summary.project.parent_thread_id,
             "createdAt": summary.project.created_at_ms,
             "continues": summary.project.continues,
+            "ticket": summary.project.ticket_id,
         }),
         unread: i64::from(summary.unread_count),
         pinned: summary.pinned,
@@ -11111,6 +11274,36 @@ fn persist_meta_cursor(d: &EngineData, store_mutex: &Mutex<Option<LocalStore>>, 
     }
 }
 
+/// The person's decision about a ticket is a field of the main chat, named after the ticket.
+const TICKET_MARK: &str = "ticketMark:";
+
+/// The synced fields about a task, with the time each was set.
+fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
+    ms.fields
+        .iter()
+        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group") || name.starts_with(TICKET_MARK))
+        .filter(|(_, (value, _))| !value.is_null())
+        .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
+        .collect()
+}
+
+fn keep_brief(slot: &mut Option<Value>, brief: Value) {
+    let rev = |brief: &Value| brief["rev"].as_u64().unwrap_or_default();
+    // A replay must not put an older version back.
+    if brief["text"].is_string() && slot.as_ref().is_none_or(|known| rev(known) <= rev(&brief)) {
+        *slot = Some(brief);
+    }
+}
+
+fn keep_ticket(tickets: &mut Vec<Value>, ticket: Value) {
+    let rev = |ticket: &Value| ticket["rev"].as_u64().unwrap_or_default();
+    match tickets.iter_mut().find(|known| known["id"] == ticket["id"]) {
+        Some(known) if rev(known) > rev(&ticket) => {}
+        Some(known) => *known = ticket,
+        None => tickets.push(ticket),
+    }
+}
+
 fn moved_to_of(ms: &MetaState) -> Option<String> {
     let (value, _) = ms.fields.get("movedTo")?;
     value.as_str().filter(|to| !to.is_empty()).map(str::to_owned)
@@ -11157,6 +11350,8 @@ fn apply_verified_meta_update(
                 detail.summary.work_status = ws;
             }
         }
+        let task_fields = task_fields_of(&ms);
+        update_thread_summary(d, thread_id, |summary| summary.project.task_fields = task_fields.clone());
         if let Some(to) = moved_to_of(&ms) {
             update_thread_summary(d, thread_id, |summary| {
                 summary.project.moved_to = Some(to.clone());
@@ -11879,6 +12074,8 @@ fn restore_verified_state_from_store(
                 .and_then(|(v, _)| v.as_str())
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
+            let task_fields = task_fields_of(&ms);
+            update_thread_summary(d, &tid, |summary| summary.project.task_fields = task_fields.clone());
             if let Some(to) = moved_to_of(&ms) {
                 update_thread_summary(d, &tid, |summary| {
                     summary.project.moved_to = Some(to.clone());
@@ -11968,10 +12165,12 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     let parent = other_thread("/parentThread").or_else(|| other_thread("/parent/thread"));
     let home = other_thread("/home");
     let continues = other_thread("/continues");
+    let ticket = other_thread("/ticket");
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
+    project.ticket_id = ticket.or(project.ticket_id.take());
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -12133,6 +12332,22 @@ fn apply_verified_record_body(
                 update_thread_summary(d, thread_id, |summary| {
                     summary.project.project_context = Some(data.clone());
                 });
+            }
+        }
+        "thread_brief" => {
+            let mut brief = data.clone();
+            brief["ts"] = json!(ts);
+            let current = item_id == "itm_brief";
+            update_thread_summary(d, thread_id, |summary| {
+                let project = &mut summary.project;
+                keep_brief(if current { &mut project.brief } else { &mut project.brief_before }, brief.clone());
+            });
+        }
+        "project_ticket" => {
+            if data["id"].is_string() && data["rev"].is_u64() {
+                let mut ticket = data.clone();
+                ticket["ts"] = json!(ts);
+                update_thread_summary(d, thread_id, |summary| keep_ticket(&mut summary.project.tickets, ticket.clone()));
             }
         }
         "thread_moved" => {
@@ -12761,6 +12976,8 @@ fn apply_verified_record_body(
                 id: item_id.clone(),
                 request_id: request_id.clone(),
                 bind,
+                profile: data_text("profile"),
+                once_only: is_once_only(&data),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))
@@ -13657,6 +13874,14 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
 }
 
 /// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+/// Whether an approval offers no answer for the rest of the session.
+fn is_once_only(data: &Value) -> bool {
+    let lists_without = |key: &str, wanted: &str| {
+        data.get(key).and_then(Value::as_array).is_some_and(|list| !list.iter().any(|entry| entry == wanted))
+    };
+    lists_without("choices", "approve_session") || lists_without("scope", "session")
+}
+
 fn approval_command_text(data: &Value) -> Option<String> {
     let format = |value: &Value| -> Option<String> {
         let text = match value {
