@@ -12,8 +12,6 @@ use super::*;
 
 /// How long the relay may take before this computer is shown without it.
 const RELAY_GRACE: Duration = Duration::from_secs(2);
-/// A shorter session on the socket counts as a failed one.
-const STABLE_AFTER: Duration = Duration::from_secs(10);
 const RETRY_AT_ONCE_AFTER: Duration = Duration::from_secs(1);
 const REMEMBERED: usize = 4096;
 

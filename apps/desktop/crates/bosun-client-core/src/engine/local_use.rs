@@ -76,6 +76,22 @@ pub(super) fn clear_local_workspace(d: &mut EngineData) {
     d.state.incoming_tasks.clear();
 }
 
+/// Asks until the daemon answers, less and less often: one that refuses this app would refuse every try.
+fn wait_for_daemon(limit: Duration, mut answers: impl FnMut() -> bool) -> Result<(), &'static str> {
+    let waits = BackoffSchedule { initial_ms: 50, max_ms: 1_000 };
+    let deadline = std::time::Instant::now() + limit;
+    let mut attempt = 0;
+    while !answers() {
+        attempt += 1;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("local_service_timeout");
+        }
+        std::thread::sleep(waits.delay_for_attempt(attempt).min(left));
+    }
+    Ok(())
+}
+
 impl ClientEngine {
     fn save_computer_setting(&self, key: &str, value: Value) -> Result<(), EngineError> {
         let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
@@ -118,16 +134,9 @@ impl ClientEngine {
             let cli = editor::locate_bundled_bosun_cli(cli.as_deref()).ok_or("local_cli_missing")?;
             editor::start_bundled_bosun_daemon(&cli, home.as_deref(), socket_dir.as_deref())
                 .map_err(|_| "local_service_failed")?;
-            let deadline = std::time::Instant::now() + START_TIMEOUT;
-            while !editor::inspect_local_daemon(socket_dir.as_deref(), home.as_deref())
-                .socket_path
-                .is_some()
-            {
-                if std::time::Instant::now() >= deadline {
-                    return Err("local_service_timeout");
-                }
-                std::thread::sleep(Duration::from_millis(80));
-            }
+            wait_for_daemon(START_TIMEOUT, || {
+                editor::inspect_local_daemon(socket_dir.as_deref(), home.as_deref()).socket_path.is_some()
+            })?;
             Ok(())
         })
         .await
@@ -228,5 +237,23 @@ impl ClientEngine {
             let _ = client.sign_out(&session.session_cookie).await;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_daemon_that_refuses_is_not_asked_all_the_time() {
+        let mut asked = 0;
+        let refused = wait_for_daemon(Duration::from_secs(2), || {
+            asked += 1;
+            false
+        });
+        assert_eq!(refused, Err("local_service_timeout"));
+        assert!((4..=8).contains(&asked), "{asked}");
+        let mut answers = [false, false, true].into_iter();
+        assert_eq!(wait_for_daemon(Duration::from_secs(2), || answers.next().unwrap()), Ok(()));
     }
 }

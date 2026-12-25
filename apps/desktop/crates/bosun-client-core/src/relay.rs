@@ -40,6 +40,10 @@ use crate::credentials::{CredentialKey, CredentialStore};
 #[cfg(unix)]
 use crate::editor;
 
+/// A shorter session with the daemon counts as a failed one.
+#[cfg(unix)]
+const STABLE_AFTER: Duration = Duration::from_secs(10);
+
 #[cfg(unix)]
 mod account_link;
 #[cfg(unix)]
@@ -1631,6 +1635,7 @@ pub fn spawn_local_unix_relay(
             let _ = ev_tx.send(RelayEvent::Connecting { attempt }).await;
 
             let mut established = false;
+            let started = std::time::Instant::now();
             match run_single_local_unix_session(
                 &socket_path,
                 &account_id,
@@ -1645,7 +1650,8 @@ pub fn spawn_local_unix_relay(
             {
                 Ok(()) => break,
                 Err(err) => {
-                    if established {
+                    // A daemon that takes the app and drops it at once is not asked twice a second.
+                    if established && started.elapsed() >= STABLE_AFTER {
                         attempt = 1;
                     }
                     let delay = backoff.delay_for_attempt(attempt);
