@@ -4,15 +4,18 @@ import { Icon } from "./Icon.tsx";
 import { Button, ErrorLine } from "./kit.tsx";
 import "../styles/artifact-card.css";
 
-const KIND: Record<ArtifactItem["artifactKind"], string> = { html: "HTML", site: "站点", markdown: "Markdown", text: "文本", image: "图片" };
+export const ARTIFACT_KIND_LABEL: Record<ArtifactItem["artifactKind"], string> = { html: "HTML", site: "站点", markdown: "Markdown", text: "文本", image: "图片" };
 
-/** "站点 · 6 个文件 · 已更新 v2 · 14.5 KB" */
+export const artifactIcon = (kind: ArtifactItem["artifactKind"]) => (kind === "site" ? "globe" : "file");
+
+/** "站点 · 6 个文件 · 已更新 v2 · 14.5 KB · 可回复" */
 export function artifactMeta(item: ArtifactItem): string {
   return [
-    KIND[item.artifactKind],
+    ARTIFACT_KIND_LABEL[item.artifactKind],
     item.artifactKind === "site" && item.files !== undefined && `${item.files} 个文件`,
     item.version > 1 ? `已更新 v${item.version}` : "v1",
     item.bytes > 0 && formatBytes(item.bytes),
+    item.replies && "可回复",
   ].filter(Boolean).join(" · ");
 }
 
@@ -24,7 +27,7 @@ export function ArtifactCard({ item, isOpen = false, onOpenPreview, onOpenExtern
 }) {
   const [opening, setOpening] = useState(false);
   const [error, setError] = useState<string>();
-  const icon = item.artifactKind === "site" ? "globe" : "file";
+  const icon = artifactIcon(item.artifactKind);
 
   if (item.state === "deleted") {
     return (

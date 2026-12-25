@@ -1,0 +1,102 @@
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
+import type { ArtifactItem, ArtifactReply, ArtifactReplyReceipt } from "@bosun/client-core";
+import { ArtifactBridge, type ReplyStatus } from "../artifact/bridge.ts";
+import { ARTIFACT_SANDBOX, artifactThemeCss, buildArtifactPage } from "../artifact/page.ts";
+import { mobileShell } from "../mobile/shell.ts";
+import { keep, keptNow, loadKept } from "../state/artifact-storage.ts";
+
+export interface ArtifactFrameEvents {
+  onReply(status: ReplyStatus): void;
+  onNotice(text: string): void;
+  onBlocked(what: "network" | "page"): void;
+}
+
+/**
+ * The policy of the apps for macOS and iOS lets no scripts of others run, and a frame without an address inherits it. They
+ * serve an empty page with its own policy, which then gets the artifact's page.
+ */
+const servesFrame = () => Boolean(window.__BOSUN_DESKTOP_BRIDGE__ || mobileShell());
+
+/** The running page of an HTML artifact or a site, apart from the app. It goes on while the theme changes. */
+export function ArtifactFrame({ item, html, theme, reply, ...events }: ArtifactFrameEvents & {
+  item: ArtifactItem;
+  html: string;
+  theme: "light" | "dark";
+  reply?: ((reply: ArtifactReply) => Promise<ArtifactReplyReceipt>) | undefined;
+}) {
+  const frame = useRef<HTMLIFrameElement>(null);
+  const write = (kept: Record<string, string>) => buildArtifactPage(html, { theme, kept, hosted: true });
+  const [page, setPage] = useState(() => {
+    const kept = keptNow(item.id);
+    return kept && write(kept);
+  });
+  const latest = useRef({ item, reply, theme, events, page });
+  latest.current = { item, reply, theme, events, page };
+  const served = servesFrame();
+
+  useEffect(() => {
+    if (page !== undefined) return;
+    let gone = false;
+    void loadKept(item.id).then(kept => { if (!gone) setPage(write(kept)); });
+    return () => { gone = true; };
+    // The page is written once. A new version of the artifact gets a new frame.
+  }, []);
+
+  const post = (message: Record<string, unknown>) => {
+    // Its origin has no name to send to.
+    frame.current?.contentWindow?.postMessage(message, "*");
+  };
+  const sendTheme = () => post({ type: "bosun.theme", css: artifactThemeCss(latest.current.theme), colorScheme: latest.current.theme });
+
+  useLayoutEffect(() => {
+    if (page === undefined) return;
+    const bridge = new ArtifactBridge({
+      item,
+      reply: message => latest.current.reply?.(message) ?? Promise.reject(Object.assign(new Error("No way to reply"), { code: "read_only_thread" })),
+      post,
+      kept: keptNow(item.id) ?? {},
+      onKept: values => keep(item.id, values, text => latest.current.events.onNotice(text)),
+      onStorageFull: () => latest.current.events.onNotice("产物本地存储已达 5 MiB 上限"),
+      onReply: status => latest.current.events.onReply(status),
+      onReady: sendTheme,
+      onBlocked: what => latest.current.events.onBlocked(what),
+      // Only a press opens a site, not the page on its own. A press in the frame counts for the app too.
+      onOpenLink: url => {
+        if (navigator.userActivation?.isActive === false) return false;
+        window.open(url, "_blank", "noopener,noreferrer");
+        return true;
+      },
+    });
+    const listen = ({ source, data }: MessageEvent) => {
+      if (!source || source !== frame.current?.contentWindow) return;
+      if ((data as { type?: unknown } | null)?.type === "bosun.frameReady") post({ type: "bosun.page", html: latest.current.page });
+      else bridge.handle(data);
+    };
+    // Its script tried to take the frame elsewhere. The browser leaves the frame empty then.
+    const left = ({ effectiveDirective }: SecurityPolicyViolationEvent) => {
+      if (effectiveDirective === "frame-src") latest.current.events.onBlocked("page");
+    };
+    window.addEventListener("message", listen);
+    document.addEventListener("securitypolicyviolation", left);
+    return () => {
+      window.removeEventListener("message", listen);
+      document.removeEventListener("securitypolicyviolation", left);
+    };
+  }, [page]);
+
+  // The app puts its new colours on the document in an effect of its own, after this one.
+  useEffect(() => queueMicrotask(sendTheme), [theme]);
+
+  if (page === undefined) return null;
+  return (
+    <iframe
+      ref={frame}
+      data-testid="artifact-preview-iframe"
+      title={item.title}
+      sandbox={ARTIFACT_SANDBOX}
+      referrerPolicy="no-referrer"
+      {...(served ? { src: "/artifact-frame.html" } : { srcDoc: page })}
+      className="bosun-artifact-pane__iframe"
+    />
+  );
+}

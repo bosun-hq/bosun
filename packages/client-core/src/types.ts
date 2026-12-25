@@ -1,4 +1,5 @@
 import type { RetryOffer } from "./models/task-offers.ts";
+import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
 import type { SubtaskMoves } from "./models/reassign.ts";
 import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
@@ -457,6 +458,8 @@ export interface UserItem {
   steer?: boolean;
   attachments?: AttachmentMeta[];
   from?: string;
+  /** The artifact whose page sent it. */
+  via?: { artifact: string; version: number };
   /** Set when the message is the outcome of a subtask, not something the user wrote. */
   subtaskResult?: { taskId: string; failed: boolean };
   run?: string;
@@ -791,6 +794,8 @@ export interface ArtifactItem {
   files?: number;
   mime: string;
   state: "active" | "deleted";
+  /** Its page may send messages to the thread. */
+  replies?: boolean;
   previewHtml?: string;
   previewText?: string;
   ts: number;
@@ -1250,6 +1255,10 @@ export interface BosunDataSource {
   setUsageLimitChoice?(change: Partial<UsageLimitChoice>): Promise<void>;
   openArtifactExternal?(threadId: ThreadId, artifactId: string): Promise<void>;
   loadArtifactPreview?(threadId: ThreadId, artifactId: string): Promise<void>;
+  /** Sends what the page of an artifact wants to say to its thread. */
+  replyArtifact?(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt>;
+  /** Deletes an artifact on all devices. */
+  deleteArtifact?(threadId: ThreadId, artifactId: string): Promise<void>;
 
   /** Throws `ThreadCreatedError` when the thread was created and only its first message failed. */
   createThread(input: CreateThreadInput): Promise<ThreadId>;

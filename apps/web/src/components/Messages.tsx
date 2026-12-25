@@ -84,14 +84,31 @@ const Time = ({ ts, from }: { ts: number; from?: string }) => {
   return time && <span className="msg-time" title={[from, time.full].filter(Boolean).join(" · ")}>{time.compact}</span>;
 };
 
+/** "来自产物 · 投票 v2": the version stays in view when the title is cut. */
+function ArtifactChip({ label: [from, title, version], onOpen }: { label: readonly [string, string | undefined, string]; onOpen: (() => void) | undefined }) {
+  const text = <><span>{from}{" · "}</span>{title && <span className="truncate">{title}</span>}<span>{title && "\u00a0"}{version}</span></>;
+  return onOpen
+    ? <button type="button" className="msg-chip msg-chip--artifact" data-testid="user-via-artifact" onClick={onOpen}>{text}</button>
+    : <span className="msg-chip msg-chip--artifact" data-testid="user-via-artifact">{text}</span>;
+}
+
 /** What the user said, on the right. `last`: the newest message keeps its actions in view. */
-export function UserMessage({ item, last, phone = false, onQuote, onFork }: { item: UserItem; last: boolean; phone?: boolean; onQuote?: OnQuote | undefined; onFork?: OnFork | undefined }) {
+export function UserMessage({ item, last, phone = false, artifact, onQuote, onFork }: {
+  item: UserItem;
+  last: boolean;
+  phone?: boolean;
+  /** The artifact whose page sent it. */
+  artifact?: { label: readonly [string, string | undefined, string]; onOpen: (() => void) | undefined } | undefined;
+  onQuote?: OnQuote | undefined;
+  onFork?: OnFork | undefined;
+}) {
   const text = useRef<HTMLDivElement>(null);
   const { on, menu } = useMessageMenu({ item, phone, onQuote, onFork, restarts: true });
   return (
     <div className="msg msg--user" data-testid={`msg-body:${item.id}`} {...on}>
       {menu}
       {item.steer && <span className="msg-chip msg-chip--steer">插话</span>}
+      {artifact && <ArtifactChip {...artifact} />}
       {item.md && <div className="user-bubble" ref={text}><MarkdownBody markdown={item.md} /></div>}
       {onQuote && <QuoteSelection itemId={item.id} within={text} onQuote={onQuote} />}
       {!!item.attachments?.length && <MessageFiles itemId={item.id} files={item.attachments} />}

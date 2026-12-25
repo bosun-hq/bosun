@@ -250,14 +250,13 @@ describe("artifact-bundle safe multi-file static site compilation", () => {
     const compiled = await compileStaticSiteBundle(tar);
     expect(compiled.format).toBe("tar");
     expect(compiled.entry).toBe("index.html");
-    expect(compiled.strippedScripts).toBe(2);
+    expect(compiled.scripts).toBe(2);
     expect(compiled.inlinedAssets).toBeGreaterThanOrEqual(4);
     expect(compiled.html).toContain("Static Bundle Report");
     expect(compiled.html).toContain("--accent: #b85d19");
     expect(compiled.html).toContain("data:image/png;base64,");
     expect(compiled.html).toContain("data:image/svg+xml;base64,");
-    // Scripts, <base>, and external URLs must never survive
-    expect(compiled.html).not.toContain("<script");
+    // <base> and the addresses of pictures and styles outside the site must never survive
     expect(compiled.html).not.toContain("<base");
     expect(compiled.html).not.toContain("https://evil.example/pixel.png");
     expect(compiled.html).not.toContain("https://evil.example/bg.png");
@@ -344,19 +343,34 @@ describe("artifact-bundle safe multi-file static site compilation", () => {
     expect(["too_large", "invalid"]).toContain((lyingErr as ProtocolError).code);
   });
 
-  test("returns honest unsupported fallback for script-only empty SPA bundles", async () => {
-    const spaTar = buildTarArchive([
-      {
-        name: "index.html",
-        content: utf8.encode(`<!doctype html><html><body><div id="root"></div><script type="module" src="./main.js"></script></body></html>`),
-      },
-      {
-        name: "main.js",
-        content: utf8.encode(`document.getElementById("root").textContent = "dynamic";`),
-      },
+  test("gives a page its own scripts, and lets its modules find each other without a network", async () => {
+    const page = `<!doctype html><html><head><script defer src="lib/classic.js"></script></head><body><div id="root"></div>
+<script>const html = '<img src="a.png">';</script>
+<script type="module" crossorigin src="./main.js"></script>
+<script src="https://cdn.example/x.js"></script></body></html>`;
+    const site = buildTarArchive([
+      { name: "index.html", content: utf8.encode(page) },
+      { name: "a.png", content: new Uint8Array([1]) },
+      { name: "lib/classic.js", content: utf8.encode("window.classic = '</script>';") },
+      { name: "main.js", content: utf8.encode(`import{a}from"./lib/a.js";import("/lib/b.js");import "./missing.js";`) },
+      { name: "lib/a.js", content: utf8.encode(`import { b } from './b.js'; export const a = b;`) },
+      { name: "lib/b.js", content: utf8.encode(`import "./a.js"; export const b = 1;`) },
     ]);
-    const err = await compileStaticSiteBundle(spaTar).then(() => null, e => e);
-    expect(err).toBeInstanceOf(ProtocolError);
-    expect((err as ProtocolError).code).toBe("unsupported");
+    const { html, scripts } = await compileStaticSiteBundle(site);
+    const code = (address: string) => new TextDecoder().decode(Uint8Array.from(atob(address.split(",")[1]!), c => c.charCodeAt(0)));
+    const sources = [...html.matchAll(/src="(data:text\/javascript[^"]+)"/g)].map(found => code(found[1]!));
+    expect(scripts).toBe(4);
+    expect(sources).toEqual([
+      "window.classic = '</script>';",
+      `import{a}from"bosun-site/lib/a.js";import("bosun-site/lib/b.js");import "./missing.js";`,
+    ]);
+    expect(html).toStartWith('<!doctype html><html><head><script type="importmap">');
+    const { imports } = JSON.parse(/<script type="importmap">(.*?)<\/script>/.exec(html)![1]!);
+    expect(Object.keys(imports).sort()).toEqual(["bosun-site/lib/a.js", "bosun-site/lib/b.js"]);
+    expect(code(imports["bosun-site/lib/b.js"])).toBe(`import "bosun-site/lib/a.js"; export const b = 1;`);
+    // What is inside a script stays as it is. An address outside the site stays too, and the frame does not load it.
+    expect(html).toContain(`const html = '<img src="a.png">';`);
+    expect(html).toContain(`<script src="https://cdn.example/x.js"></script>`);
+    expect(html).toContain('<script defer src="data:');
   });
 });

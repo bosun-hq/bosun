@@ -41,6 +41,15 @@ import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
 import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
+import {
+  artifactDeleteCommand,
+  artifactReplyCommand,
+  checkArtifactDeleted,
+  readArtifactReplyReceipt,
+  type ArtifactReply,
+  type ArtifactReplyReceipt,
+} from "./models/artifact-actions.ts";
+import { compileStaticSiteBundle } from "./artifact-bundle.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
@@ -688,17 +697,14 @@ const ARTIFACT_ERROR_CODE: Record<string, string> = {
 
 /**
  * The Rust core reports `Artifact unavailable (<code>): …`; show the person the sentence the web
- * client uses for the same failure. `unsupported` has two causes the code does not tell apart: a
- * site has no inline preview, anything else is content in an S3 bucket that the account no longer names.
+ * client uses for the same failure. `unsupported` is content in an S3 bucket that the account no longer names.
  */
-function localizeArtifactError(err: unknown, siteWithoutInlinePreview = false): unknown {
+function localizeArtifactError(err: unknown): unknown {
   const raw = err instanceof Error ? err.message : "";
   const code = /Artifact unavailable \(([a-z_]+)\)/.exec(raw)?.[1];
   if (!code) return err;
   const text = code === "unsupported"
-    ? siteWithoutInlinePreview
-      ? "站点类产物暂不支持在此内联预览，请在浏览器中打开"
-      : "该产物存放在账号现在没有配置的 S3 存储中，无法读取"
+    ? "该产物存放在账号现在没有配置的 S3 存储中，无法读取"
     : ARTIFACT_ERROR_TEXT[code] ?? "产物下载失败";
   return new ProtocolError(ARTIFACT_ERROR_CODE[code] ?? "unavailable", text);
 }
@@ -1733,6 +1739,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ts,
           from: "这台设备",
           ...(raw.steer ? { steer: true } : {}),
+          ...(raw.via ? { via: raw.via as { artifact: string; version: number } } : {}),
           ...turnOf(id),
           ...messageAttachments(raw.files),
         });
@@ -2100,6 +2107,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(typeof raw.files === "number" ? { files: raw.files } : {}),
           mime,
           state: deleted ? "deleted" : "active",
+          ...(raw.replies === true && !deleted ? { replies: true } : {}),
           ...(previewHtml !== undefined ? { previewHtml } : {}),
           ...(previewText !== undefined ? { previewText } : {}),
           ts,
@@ -2891,10 +2899,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       try {
         outcome = await this.dispatchAction({ kind: "loadArtifactPreview", threadId, artifactId });
       } catch (err) {
-        throw localizeArtifactError(err, current.artifactKind === "site");
+        throw localizeArtifactError(err);
       }
       const version = Number(outcome.version);
-      const html = typeof outcome.html === "string" ? outcome.html : undefined;
+      const site = outcome.site as { archive: string; entry?: string | null } | undefined;
+      const html = site
+        ? (await compileStaticSiteBundle(fromB64u(site.archive), site.entry ? { entry: site.entry } : {})).html
+        : typeof outcome.html === "string" ? outcome.html : undefined;
       const text = typeof outcome.text === "string" ? outcome.text : undefined;
       if (
         this.closed ||
@@ -3024,6 +3035,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async deleteThread(threadId: ThreadId): Promise<void> {
     const machine = reachableMachine(this.machineOf(threadId));
     checkThreadDeleted(await this.changeMachine(machine.id, threadDeleteCommand(threadId)), threadId);
+  }
+
+  async replyArtifact(threadId: ThreadId, reply: ArtifactReply): Promise<ArtifactReplyReceipt> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    return readArtifactReplyReceipt(await this.changeMachine(machine.id, { ...artifactReplyCommand(threadId, reply) }), threadId);
+  }
+
+  async deleteArtifact(threadId: ThreadId, artifactId: string): Promise<void> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    checkArtifactDeleted(await this.changeMachine(machine.id, { ...artifactDeleteCommand(threadId, artifactId) }), threadId);
   }
 
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {

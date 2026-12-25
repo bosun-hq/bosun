@@ -35,10 +35,12 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
+import type { ArtifactReply, ArtifactReplyReceipt } from "./models/artifact-actions.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
   ApprovalReceipt,
+  ArtifactItem,
   AttentionItem,
   BosunDataSource,
   CloneProjectInput,
@@ -1451,6 +1453,7 @@ export function deriveWebPushCekAndNonce(
           bytes: 14_820,
           mime: "text/html",
           state: "active",
+          replies: true,
           ts: t - 90_000,
           previewHtml: `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><style>body{font-family:-apple-system,system-ui,sans-serif;padding:24px;color:#1d1d1c;background:#fbfaf9;line-height:1.6}h1{font-size:20px;margin:0 0 8px}table{width:100%;border-collapse:collapse;margin-top:16px}th,td{text-align:left;padding:8px 10px;border-bottom:1px solid #e6dfd9;font-size:13px}.ok{color:#00684f;font-weight:600}</style></head><body><h1>RFC 8291 / 8292 Web Push 校验报告</h1><p>范围：零明文推送网关与移动端 PWA Service Worker</p><table><thead><tr><th>检查项</th><th>状态</th><th>说明</th></tr></thead><tbody><tr><td>RFC 8291 Appendix A</td><td class="ok">通过</td><td>16B salt + 0x02 定界符校验一致</td></tr><tr><td>VAPID ES256 签名</td><td class="ok">通过</td><td>aud 与 endpoint origin 精确匹配</td></tr><tr><td>零明文负载约束</td><td class="ok">通过</td><td>仅发送固定泛型文案（approval / task）</td></tr></tbody></table></body></html>`,
         },
@@ -2958,6 +2961,34 @@ export function deriveWebPushCekAndNonce(
 
   canDeleteThread(): boolean {
     return true;
+  }
+
+  private activeArtifact(threadId: ThreadId, artifactId: string): ArtifactItem {
+    const found = this.getThreadOrThrow(threadId).items.find((i): i is ArtifactItem => i.kind === "artifact" && i.id === artifactId);
+    if (found?.state !== "active") throw new ProtocolError("artifact_deleted", "The artifact was deleted");
+    return found;
+  }
+
+  async replyArtifact(threadId: ThreadId, { artifact, version, text, data }: ArtifactReply): Promise<ArtifactReplyReceipt> {
+    const { title } = this.activeArtifact(threadId, artifact);
+    const snap = this.getThreadOrThrow(threadId);
+    const ts = this.now();
+    snap.items.push({
+      kind: "user",
+      id: `itm_u_${ts.toString(36)}`,
+      md: [text ?? `来自产物「${title}」`, ...(data === undefined ? [] : ["```json\n" + JSON.stringify(data, null, 2) + "\n```"])].join("\n\n"),
+      ts,
+      via: { artifact, version },
+    });
+    this.emit({ type: "thread", threadId });
+    return { disposition: "dispatched" };
+  }
+
+  async deleteArtifact(threadId: ThreadId, artifactId: string): Promise<void> {
+    const { previewHtml: _html, previewText: _text, ...rest } = this.activeArtifact(threadId, artifactId);
+    const snap = this.getThreadOrThrow(threadId);
+    snap.items = snap.items.map(item => (item.kind === "artifact" && item.id === artifactId ? { ...rest, bytes: 0, state: "deleted" } : item));
+    this.emit({ type: "thread", threadId });
   }
 
   async deleteThread(threadId: ThreadId): Promise<void> {

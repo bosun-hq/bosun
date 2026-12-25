@@ -46,6 +46,8 @@ pub struct ActiveArtifact {
     pub entry: Option<String>,
     /// `site` only: how many files it has.
     pub files: Option<u64>,
+    /// Its page may send messages to the thread.
+    pub replies: bool,
     pub updated_at: i64,
 }
 
@@ -196,6 +198,7 @@ pub fn parse_artifact_record(body: &Value) -> Option<ArtifactRecord> {
                 storage_id,
                 entry,
                 files: d.get("files").and_then(Value::as_u64),
+                replies,
                 updated_at,
             }))
         }

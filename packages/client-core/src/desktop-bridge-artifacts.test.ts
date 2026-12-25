@@ -80,6 +80,27 @@ const makeBridge = (initial: BridgeSnapshotPayload, reply: (action: Record<strin
 };
 
 describe("desktop bridge artifacts", () => {
+  test("a page's message and a deletion go to the thread's machine, and count only when it says so", async () => {
+    const start = snapshot([card("art_html", { replies: true }), { kind: "user_message", id: "itm_1", text: "ok", ts_ms: 1, via: { artifact: "art_html", version: 2 } }]);
+    Object.assign(start.state, { machines: [{ id: "dev_m1", name: "Mac Studio", platform: "macos", online: true, runtimes: [] }] });
+    let answer: Record<string, unknown> = { thread: THREAD, disposition: "queued" };
+    const { bridge, actions, artifact } = makeBridge(start, () => ({ outcome: { kind: "changed", answer } }));
+    expect(artifact("art_html")?.replies).toBe(true);
+    expect(bridge.thread(THREAD)?.items.find(item => item.kind === "user")).toMatchObject({ via: { artifact: "art_html", version: 2 } });
+
+    expect(await bridge.replyArtifact(THREAD, { artifact: "art_html", version: 1, data: { ok: true } })).toEqual({ disposition: "queued" });
+    const failure = await bridge.deleteArtifact(THREAD, "art_html").catch(err => err);
+    expect((failure as ProtocolError).code).toBe("delivery_unknown");
+    answer = { thread: THREAD, disposition: "applied" };
+    await bridge.deleteArtifact(THREAD, "art_html");
+    expect(actions.map(action => [action.kind, action.machineId, action.command])).toEqual([
+      ["changeMachine", "dev_m1", { op: "artifact_reply", thread: THREAD, artifact: "art_html", version: 1, data: { ok: true }, origin: "user" }],
+      ["changeMachine", "dev_m1", { op: "artifact_delete", thread: THREAD, artifact: "art_html", origin: "user" }],
+      ["changeMachine", "dev_m1", { op: "artifact_delete", thread: THREAD, artifact: "art_html", origin: "user" }],
+    ]);
+    bridge.close();
+  });
+
   test("reads and saves the pictures of messages through the desktop app", async () => {
     const bytes = new Uint8Array([1, 2, 3]);
     const { bridge, actions } = makeBridge(snapshot([]), action =>
@@ -262,11 +283,6 @@ describe("desktop bridge artifacts", () => {
     expect((await load("art_html", "Artifact unavailable (timeout): x")).message).toBe("从中继存储下载该产物超时，请稍后重试");
     expect((await load("art_html", "Artifact unavailable (too_large): x")).code).toBe("too_large");
     expect((await load("art_html", "Artifact unavailable (brand_new_code): x")).message).toBe("产物下载失败");
-    // `unsupported` means "no inline preview" for a site and "own object storage" otherwise.
-    expect(await load("art_site", "Artifact unavailable (unsupported): x")).toEqual({
-      code: "unsupported",
-      message: "站点类产物暂不支持在此内联预览，请在浏览器中打开",
-    });
     expect(await load("art_html", "Artifact unavailable (unsupported): x")).toEqual({
       code: "unsupported",
       message: "该产物存放在账号现在没有配置的 S3 存储中，无法读取",

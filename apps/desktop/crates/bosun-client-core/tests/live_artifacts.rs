@@ -653,6 +653,7 @@ impl Harness {
                 version,
                 html,
                 text,
+                site: None,
             } => {
                 assert_eq!(artifact_id, artifact);
                 Ok((version, html, text))
@@ -708,6 +709,7 @@ async fn artifact_cards_follow_verified_records_and_only_move_forward() {
             preview_url: None,
             version: 1,
             deleted: false,
+            replies: false,
             ts_ms: 1_765_000_100_001,
         }]
     );
@@ -862,12 +864,18 @@ async fn previews_return_exactly_what_the_machine_sealed() {
     assert_eq!((version, got_html.as_deref()), (2, Some("<h1>v2</h1>")));
     assert_eq!(h.blob_get_count(), gets + 1);
 
-    // 5. A site has no inline preview and is not downloaded for one.
+    // 5. A site comes back as its archive, with the page to open.
     let site = build_tar(&[("index.html", b"<h1>site</h1>"), ("app.js", b"1")]);
     h.publish_artifact("art_site", 1, "Docs site", "site", &site).await;
+    let request = ClientAction::LoadArtifactPreview { thread_id: h.thread_id.clone(), artifact_id: "art_site".into() };
+    let ActionOutcome::ArtifactPreview { html: None, text: None, site: Some(found), .. } =
+        h.engine.dispatch(request).await.unwrap()
+    else {
+        panic!("expected the archive");
+    };
+    assert_eq!(found.archive, b64u(&site));
+    assert_eq!(found.entry.as_deref(), Some("index.html"));
     let gets = h.blob_get_count();
-    assert_eq!(artifact_code(h.preview("art_site").await.unwrap_err()), "unsupported");
-    assert_eq!(h.blob_get_count(), gets);
 
     // 6. An artifact in the user's own object storage: refused without asking the relay.
     let (reference, digest) = h.seal(b"<h1>byos</h1>");
