@@ -1,20 +1,23 @@
 // Totals of the token history that machines publish (protocol §11.5.1). The merge follows apps/client/src/data/usage-history.ts.
-import { shiftUsageDay, USAGE_CLOCK_SKEW_MS, USAGE_HOUR_MS, USAGE_HOURS, USAGE_RUNTIMES, USAGE_STALE_MS, type UsageRuntime } from "@bosun/identity";
+import { shiftUsageDay, USAGE_CALENDAR_DAYS, USAGE_CLOCK_SKEW_MS, USAGE_HOUR_MS, USAGE_HOURS, USAGE_RUNTIMES, USAGE_STALE_MS, type UsageRuntime } from "@bosun/identity";
 import { estimateCacheSavingsUsd, estimateUsageBucketCosts, estimateUsageBucketUsd, type CostByType } from "@bosun/identity/usage-pricing";
-import type { Machine, RuntimeId, RuntimeLabel, UsageBucket, UsageConsentRequest, UsageFilter, UsageModelRow, UsageRange, UsageSnapshot, UsageTokenCosts } from "../types.ts";
+import type { Machine, RuntimeId, RuntimeLabel, UsageBucket, UsageCalendarDay, UsageConsentRequest, UsageFilter, UsageMachineRow, UsageModelRow, UsageRange, UsageSnapshot, UsageTokenCosts } from "../types.ts";
 import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, VISIBLE_RUNTIMES } from "./runtime-visibility.ts";
 
-const RANGE_LENGTH: Record<UsageRange, number> = { "24h": USAGE_HOURS, "7d": 7, "30d": 30, "90d": 90 };
+const RANGE_LENGTH: Record<UsageRange | "calendar", number> = { "24h": USAGE_HOURS, "7d": 7, "30d": 30, "90d": 90, calendar: USAGE_CALENDAR_DAYS };
+
+type Selection = Omit<UsageFilter, "range">;
 
 export type UsageHistory = Pick<UsageSnapshot,
-  "activeRuntimes" | "totalCostUsd" | "totalTokens" | "tokenSplit" | "tokenCosts" | "buckets" | "models" | "consent"> & {
+  "activeRuntimes" | "totalCostUsd" | "totalTokens" | "tokenSplit" | "tokenCosts" | "buckets" | "models" | "consent" |
+  "requests" | "requestsByRuntime" | "fastExtraByRuntime" | "machineRows"> & {
   capabilities: NonNullable<UsageSnapshot["capabilities"]>;
 };
 
 interface ModelTokens { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd?: number | null; costByType?: CostByType }
 
-/** What one machine reports for one runtime in one day or hour, all accounts together. */
-interface Slot { tokens: number; requests: number; unpriced: number; costUsd: number; models: ModelTokens[] }
+/** What one machine reports for one runtime in one day or hour, all chosen accounts together. */
+interface Slot { tokens: number; requests: number; unpriced: number; costUsd: number; fastExtraUsd?: number; models: ModelTokens[] }
 
 interface Report {
   machine: Machine;
@@ -53,11 +56,11 @@ function modelCosts(m: ModelTokens): CostByType | null {
 const scaleCosts = (c: CostByType, by: number): CostByType =>
   ({ input: c.input * by, cacheRead: c.cacheRead * by, cacheWrite: c.cacheWrite * by, output: c.output * by });
 
-const selected = (machines: readonly Machine[], filter: UsageFilter) =>
+const selected = (machines: readonly Machine[], filter: Selection) =>
   machines.filter(m => !filter.machineId || m.id === filter.machineId);
 
 /** The agents whose numbers a machine keeps back until someone allows them. */
-export function usageConsentRequests(machines: readonly Machine[], filter: UsageFilter): UsageConsentRequest[] {
+export function usageConsentRequests(machines: readonly Machine[], filter: Selection): UsageConsentRequest[] {
   return selected(machines, filter).flatMap(machine => {
     const signedIn = machine.runtimes.filter(isRuntimeSignedIn);
     const rows = signedIn.length ? signedIn : machine.runtimes;
@@ -70,13 +73,13 @@ export function usageConsentRequests(machines: readonly Machine[], filter: Usage
   });
 }
 
-function readReport(machine: Machine, hourly: boolean, wanted: ReadonlySet<string>, now: number): Report | null {
+function readReport(machine: Machine, hourly: boolean, wanted: ReadonlySet<string>, account: string | null, now: number): Report | null {
   const { history, extended, modelBreakdown } = machine.usage ?? {};
   if (!history || history.at > now + USAGE_CLOCK_SKEW_MS || (hourly && !extended)) return null;
   const slots: Report["slots"] = new Map();
   const rows = hourly ? extended!.hours.map(row => ({ ...row, day: hourKey(row.hour) })) : extended?.days ?? history.days;
   for (const row of rows) {
-    if (!wanted.has(row.day)) continue;
+    if (!wanted.has(row.day) || (account && row.account !== account)) continue;
     const byBucket = slots.get(row.runtime) ?? new Map<string, Slot>();
     slots.set(row.runtime, byBucket);
     const slot = byBucket.get(row.day) ?? { tokens: 0, requests: 0, unpriced: 0, costUsd: 0, models: [] };
@@ -85,9 +88,10 @@ function readReport(machine: Machine, hourly: boolean, wanted: ReadonlySet<strin
     slot.requests += row.requests;
     slot.unpriced += row.unpriced;
     slot.costUsd += row.costUsd;
+    if (row.fastExtraUsd !== undefined) slot.fastExtraUsd = (slot.fastExtraUsd ?? 0) + row.fastExtraUsd;
   }
   const models = hourly ? (modelBreakdown?.hours ?? []).map(row => ({ ...row, day: hourKey(row.hour) })) : modelBreakdown?.days ?? [];
-  for (const row of models) slots.get(row.runtime)?.get(row.day)?.models.push(row);
+  for (const row of models) if (!account || row.account === account) slots.get(row.runtime)?.get(row.day)?.models.push(row);
   return {
     machine, at: history.at, slots,
     from: hourly ? hourKey(extended!.hourFrom) : extended?.from ?? history.from,
@@ -108,13 +112,51 @@ function bucketLabel(key: string, hourly: boolean): string {
   return `${Number(key.slice(5, 7))}/${Number(key.slice(8, 10))}`;
 }
 
+/** "11 月 20 日", or "11 月 26 日 14:00 – 15:00" for an hour, in the time of this device. */
+export function bucketTitle(key: string, hourly: boolean): string {
+  if (!hourly) return `${Number(key.slice(5, 7))} 月 ${Number(key.slice(8, 10))} 日`;
+  const start = new Date(key);
+  const end = new Date(start.getTime() + USAGE_HOUR_MS);
+  return `${start.getMonth() + 1} 月 ${start.getDate()} 日 ${bucketLabel(key, true)} – ${bucketLabel(end.toISOString(), true)}`;
+}
+
 function scanTime(at: number): string {
   const d = new Date(at);
   const two = (n: number) => String(n).padStart(2, "0");
   return `${d.getMonth() + 1} 月 ${d.getDate()} 日 ${two(d.getHours())}:${two(d.getMinutes())}`;
 }
 
-export function usageHistory(machines: readonly Machine[], filter: UsageFilter, now: number): UsageHistory {
+/** Every account that the machines name in their history or quota, in one order for all pages. */
+export function usageAccounts(machines: readonly Machine[]): { id: string; label: string }[] {
+  const byRuntime = new Map<UsageRuntime, Set<string>>();
+  const add = (rt: UsageRuntime, id: string | null) => {
+    if (id) byRuntime.set(rt, (byRuntime.get(rt) ?? new Set()).add(id));
+  };
+  for (const machine of machines) {
+    const { history, extended, accounts } = machine.usage ?? {};
+    const allowed = (rt: UsageRuntime) => runtimeMeta(rt).visibleInV1 && isUsageAllowed(machine, rt) && !machine.disabledRuntimes?.includes(rt);
+    for (const row of extended?.days ?? history?.days ?? []) if (allowed(row.runtime)) add(row.runtime, row.account);
+    for (const account of accounts ?? []) if (allowed(account.runtime)) add(account.runtime, account.id);
+  }
+  const several = byRuntime.size > 1;
+  return USAGE_RUNTIMES.flatMap(rt => [...byRuntime.get(rt) ?? []].sort().map((id, i) =>
+    ({ id, label: `${several ? `${runtimeMeta(rt).label} · ` : ""}账号 ${i + 1}` })));
+}
+
+/** The days of the last year with usage, whatever range the page shows. */
+export function usageCalendar(machines: readonly Machine[], filter: Selection, now: number): UsageCalendarDay[] {
+  const { buckets } = usageHistory(machines, { ...filter, range: "calendar" }, now);
+  const sum = (values: Partial<Record<RuntimeLabel, number>> = {}) => Object.values(values).reduce((a, b) => a + b, 0);
+  return buckets.flatMap(bucket => {
+    const requests = sum(bucket.byRuntimeRequests);
+    return Object.keys(bucket.byRuntimeTokens).length ? [{
+      day: bucket.key, tokens: sum(bucket.byRuntimeTokens), requests, costUsd: sum(bucket.byRuntimeCost),
+      unpriced: sum(bucket.byRuntimeUnpriced), partial: bucket.missing === true,
+    }] : [];
+  });
+}
+
+export function usageHistory(machines: readonly Machine[], filter: Selection & { range: UsageRange | "calendar" }, now: number): UsageHistory {
   const hourly = filter.range === "24h";
   const relevant = USAGE_RUNTIMES.filter(rt => {
     const meta = runtimeMeta(rt);
@@ -138,16 +180,23 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
   const reports: Report[] = [];
   const missing: Machine[] = [];
   for (const machine of scoped) {
-    const report = readReport(machine, hourly, wanted, now);
+    const report = readReport(machine, hourly, wanted, filter.account ?? null, now);
     if (report) reports.push(report);
     else missing.push(machine);
   }
 
   const buckets = new Map<string, UsageBucket>(keys.map(key =>
-    [key, { key, label: bucketLabel(key, hourly), byRuntimeCost: {}, byRuntimeTokens: {} }]));
+    [key, {
+      key, label: bucketLabel(key, hourly), title: bucketTitle(key, hourly),
+      byRuntimeCost: {}, byRuntimeTokens: {}, byRuntimeRequests: {}, byRuntimeUnpriced: {},
+      ...(!reports.some(r => key >= r.from && key <= r.to) && { missing: true as const }),
+    }]));
   const models = new Map<string, UsageModelRow>();
   const split = { cacheRead: 0, cacheWrite: 0, output: 0, uncachedInput: 0, cacheSavingsUsd: 0 };
   const costs: UsageTokenCosts = { uncachedInput: null, cacheRead: null, cacheWrite: null, output: null, other: 0 };
+  const requestsByRuntime: Partial<Record<RuntimeLabel, number>> = {};
+  const fastExtraByRuntime: Partial<Record<RuntimeLabel, number>> = {};
+  const machineRows = new Map<string, UsageMachineRow>();
   const seen = new Set<RuntimeLabel>();
   const used = new Set<Report>();
   const excluded = new Set<string>();
@@ -157,13 +206,24 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
   let requests = 0;
   let unpriced = 0;
 
-  const add = (rt: UsageRuntime, key: string, slot: Slot) => {
+  const add = (rt: UsageRuntime, key: string, slot: Slot, machine: Machine) => {
     const { label } = runtimeMeta(rt);
     const bucket = buckets.get(key)!;
     seen.add(label);
     // Usage without any price leaves the cost open.
     if (slot.unpriced < slot.requests) bucket.byRuntimeCost[label] = (bucket.byRuntimeCost[label] ?? 0) + slot.costUsd;
     bucket.byRuntimeTokens[label] = (bucket.byRuntimeTokens[label] ?? 0) + slot.tokens;
+    const count = (into: Partial<Record<RuntimeLabel, number>> | undefined, n: number) => { if (into) into[label] = (into[label] ?? 0) + n; };
+    count(bucket.byRuntimeRequests, slot.requests);
+    count(bucket.byRuntimeUnpriced, slot.unpriced);
+    count(requestsByRuntime, slot.requests);
+    if (slot.fastExtraUsd !== undefined) count(fastExtraByRuntime, slot.fastExtraUsd);
+    const onMachine = machineRows.get(machine.id) ?? { machineId: machine.id, name: machine.name, runtimes: [], costUsd: null, tokens: 0, partial: false };
+    machineRows.set(machine.id, onMachine);
+    if (!onMachine.runtimes.includes(label)) onMachine.runtimes.push(label);
+    if (slot.unpriced < slot.requests) onMachine.costUsd = (onMachine.costUsd ?? 0) + slot.costUsd;
+    onMachine.tokens += slot.tokens;
+    onMachine.partial ||= slot.unpriced > 0;
     totalCostUsd += slot.costUsd;
     totalTokens += slot.tokens;
     requests += slot.requests;
@@ -226,7 +286,7 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
         const reporting = members.filter(r => r.slots.get(rt)?.has(key));
         if (!reporting.length) continue;
         const winner = reporting.reduce((a, b) => preferred(a, b, key, now));
-        add(rt, key, winner.slots.get(rt)!.get(key)!);
+        add(rt, key, winner.slots.get(rt)!.get(key)!, winner.machine);
       }
     }
   }
@@ -274,6 +334,10 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
     tokenCosts: costs,
     buckets: reports.length ? [...buckets.values()] : [],
     models: [...models.values()].sort((a, b) => (b.costUsd ?? -1) - (a.costUsd ?? -1) || b.tokens - a.tokens),
+    requests,
+    requestsByRuntime,
+    fastExtraByRuntime,
+    machineRows: [...machineRows.values()],
     ...(consent.length ? { consent } : {}),
     capabilities: {
       ranges: ["24h", "7d", "30d", "90d"],

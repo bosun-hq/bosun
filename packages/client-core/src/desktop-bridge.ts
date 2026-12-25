@@ -82,7 +82,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { quotaFailures } from "./models/quota-error.ts";
-import { withUsageAllowed } from "./models/usage-history.ts";
+import { usageCalendar, withUsageAllowed } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
@@ -131,6 +131,8 @@ import type {
   UsageLimitChoice,
   UsageModelRow,
   UsageRange,
+  UsageCalendarDay,
+  UsageFilter,
   UsageSnapshot,
   WaitingKind,
   WaitingMessage,
@@ -2106,7 +2108,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return (this.snapshot.state.subtasks ?? []).map(s => this.mapSubtaskView(s));
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usageCalendar(filter: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    return usageCalendar(this.machines(), filter, Date.now());
+  }
+
+  usage(filter: UsageFilter): UsageSnapshot {
     const reporting = this.machines();
     // An app of an earlier version hands over only totals.
     if (reporting.some(machine => machine.usage || machine.usageConsent)) return usageSnapshot(reporting, filter, Date.now());

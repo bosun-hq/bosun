@@ -12,7 +12,7 @@ import {
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
 import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
-import { usageConsentRequests, withUsageAllowed } from "./models/usage-history.ts";
+import { bucketTitle, usageConsentRequests, withUsageAllowed } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
   ChildDecisionRecord,
@@ -61,6 +61,8 @@ import type {
   UsageBucket,
   UsageModelRow,
   UsageRange,
+  UsageCalendarDay,
+  UsageFilter,
   UsageSnapshot,
   WaitingMessage,
   WebPushRegistrationPayload,
@@ -127,11 +129,13 @@ function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineI
 
     const byRuntimeCost: Partial<Record<RuntimeLabel, number>> = {};
     const byRuntimeTokens: Partial<Record<RuntimeLabel, number>> = {};
+    const byRuntimeRequests: Partial<Record<RuntimeLabel, number>> = {};
 
     const add = (rt: RuntimeLabel, cost: number, tokPerUsd: number) => {
       if (runtimeFilter && runtimeFilter !== rt) return;
       byRuntimeCost[rt] = cost;
       byRuntimeTokens[rt] = Math.round(cost * tokPerUsd);
+      byRuntimeRequests[rt] = Math.round(cost * 9);
     };
 
     add("Claude Code", claudeCost, 3_150_000);
@@ -141,8 +145,11 @@ function makeDemoBuckets(range: UsageRange, now: number, machineFilter: MachineI
     buckets.push({
       key: `${range}:${i}`,
       label,
+      title: range === "24h" ? bucketTitle(new Date(Math.floor(ts / HOUR) * HOUR).toISOString(), true) : `${d.getMonth() + 1} 月 ${d.getDate()} 日`,
       byRuntimeCost,
       byRuntimeTokens,
+      byRuntimeRequests,
+      byRuntimeUnpriced: {},
     });
   }
   return buckets;
@@ -2036,7 +2043,20 @@ export function deriveWebPushCekAndNonce(
     return [...fromThreads, ...this.extraSubtasks].sort((a, b) => b.updatedAt - a.updatedAt);
   }
 
-  usage(filter: { range: UsageRange; machineId: MachineId | null; runtime: RuntimeLabel | null }): UsageSnapshot {
+  usageCalendar({ machineId, runtime }: Omit<UsageFilter, "range">): UsageCalendarDay[] {
+    const sum = (values: Partial<Record<RuntimeLabel, number>> = {}) => Object.values(values).reduce((a, b) => a + b, 0);
+    // Older days repeat the last ones, with some days off.
+    const recent = makeDemoBuckets("90d", this.now(), machineId, runtime);
+    return Array.from({ length: 280 }, (_, back) => back).filter(back => back % 7 < 5 || back % 4 === 0).map(back => {
+      const bucket = recent[recent.length - 1 - (back % recent.length)]!;
+      return {
+        day: new Date(this.now() - back * DAY).toISOString().slice(0, 10), tokens: sum(bucket.byRuntimeTokens),
+        requests: sum(bucket.byRuntimeRequests), costUsd: sum(bucket.byRuntimeCost), unpriced: 0, partial: false,
+      };
+    });
+  }
+
+  usage(filter: UsageFilter): UsageSnapshot {
     const t = this.now();
     const buckets = makeDemoBuckets(filter.range, t, filter.machineId, filter.runtime);
 
@@ -2195,6 +2215,17 @@ export function deriveWebPushCekAndNonce(
       tokenCosts: { uncachedInput: costOf(0.09), cacheRead: costOf(0.17), cacheWrite: costOf(0.1), output: costOf(0.64), other: 0 },
       buckets,
       models,
+      requests: buckets.reduce((sum, b) => sum + Object.values(b.byRuntimeRequests ?? {}).reduce((x, y) => x + y, 0), 0),
+      requestsByRuntime: Object.fromEntries(activeRuntimes.map(rt => [rt, buckets.reduce((sum, b) => sum + (b.byRuntimeRequests?.[rt] ?? 0), 0)])),
+      ...(claude.cost > 0 && { fastExtraByRuntime: { "Claude Code": claude.cost * 0.07 } }),
+      machineRows: [["dev_macbook_pro", 0.64], ["dev_gpu_box_01", 0.36]].flatMap(([id, share]) => {
+        const machine = this.machinesList.find(m => m.id === id && (!filter.machineId || filter.machineId === id));
+        const part = filter.machineId ? 1 : share as number;
+        return machine ? [{
+          machineId: machine.id, name: machine.name, runtimes: activeRuntimes,
+          costUsd: totalCostUsd * part, tokens: Math.round(totalTokens * part), partial: false,
+        }] : [];
+      }),
       limits: filteredLimits,
       consent: usageConsentRequests(this.machinesList, filter),
       capabilities: {

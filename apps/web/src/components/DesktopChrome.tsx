@@ -1684,7 +1684,7 @@ export function DesktopStatusBar({
   }, [usage, machines, connection, now, machineLabel]);
 
   const consent = source.allowUsage
-    ? usageConsentRequests(machines.filter(m => m.online), { range: "30d", machineId: null, runtime: null })
+    ? usageConsentRequests(machines.filter(m => m.online), { machineId: null, runtime: null })
     : [];
 
   // Groups with numbers say it themselves.
