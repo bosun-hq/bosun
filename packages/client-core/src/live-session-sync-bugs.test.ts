@@ -632,6 +632,35 @@ describe("Bug 3: Unified diff & changedFiles mapping, deduplication, and stale-e
     }
   });
 
+  test("an approval names the execution profile its card asks for", async () => {
+    const h = await createLiveHarness();
+    const now = Date.now();
+    h.seal({ item: "itm_thread", kind: "thread", status: "completed", ts: now,
+      data: { title: "Subtasks", machine: h.machineId, runtime: "claude", runtimeEpoch: 0 } });
+    for (const [request, profile] of [["apr_profile", "agy_native_default"], ["apr_plain", undefined]] as const) {
+      h.seal({ item: request, kind: "approval_request", status: "waiting", ts: now + 1,
+        data: { request, type: "tool", bind: `bind_${request}`, ...(profile ? { profile } : {}) } });
+    }
+    const session = h.createSession();
+    try {
+      await session.start();
+      await h.waitUntil(() => session.thread(h.threadId)?.items.some(i => i.id === "apr_plain") === true);
+      const sent: Record<string, unknown>[] = [];
+      Object.assign(session, {
+        signDispatchAndAwaitAck: async (_writer: string, body: Record<string, unknown>) => {
+          sent.push(body);
+          return { envelope: { sig: "signature" } };
+        },
+      });
+      await session.approve(h.threadId, "apr_profile", "approve_once");
+      await session.approve(h.threadId, "apr_plain", "approve_once");
+      expect(sent[0]).toMatchObject({ op: "approve", request: "apr_profile", bind: "bind_apr_profile", profile: "agy_native_default" });
+      expect(sent[1]).not.toHaveProperty("profile");
+    } finally {
+      session.close();
+    }
+  });
+
   test("DesktopBridgeDataSource preserves structured file_edit and approval_request diffs without duplicates or stale declined entries", () => {
     const payload: BridgeSnapshotPayload = {
       state: {

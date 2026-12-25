@@ -543,6 +543,9 @@ pub enum TimelineItemView {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
+        /// The execution profile an approval consents to. The machine refuses one that does not name it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
         tool: String,
         /// The daemon's `data.type` (`kind` is the serde tag of this enum).
         #[serde(default, skip_serializing_if = "Option::is_none")]

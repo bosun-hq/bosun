@@ -4286,26 +4286,28 @@ impl ClientEngine {
                 decision,
                 feedback,
             } => {
-                let (mode, machine_id, bind_opt) = {
+                let (mode, machine_id, bind, profile) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = d
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let bind = detail.timeline.iter().find_map(|item| {
+                    let signed = detail.timeline.iter().find_map(|item| {
                         if let TimelineItemView::ApprovalRequest {
                             request_id: rid,
                             bind,
+                            profile,
                             ..
                         } = item
                             && rid == &request_id
                         {
-                            bind.clone()
+                            Some((bind.clone().unwrap_or_default(), profile.clone()))
                         } else {
                             None
                         }
                     });
-                    (d.mode, detail.summary.machine_id.clone(), bind)
+                    let (bind, profile) = signed.unwrap_or_default();
+                    (d.mode, detail.summary.machine_id.clone(), bind, profile)
                 };
 
                 if mode == EngineMode::Live {
@@ -4319,9 +4321,12 @@ impl ClientEngine {
                         "thread": thread_id,
                         "request": request_id,
                         "decision": wire_decision,
-                        "bind": bind_opt.unwrap_or_default(),
+                        "bind": bind,
                         "scope": wire_scope,
                     });
+                    if let Some(profile) = profile {
+                        payload["profile"] = json!(profile);
+                    }
                     if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         payload["feedback"] = json!(fb);
                     }
@@ -12709,6 +12714,7 @@ fn apply_verified_record_body(
                 id: item_id.clone(),
                 request_id: request_id.clone(),
                 bind,
+                profile: data_text("profile"),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))

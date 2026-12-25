@@ -690,6 +690,7 @@ function recordBodyToTimelineItem(
         id: body.item,
         requestId: typeof data.request === "string" ? data.request : body.item,
         bindDigest: typeof data.bind === "string" ? data.bind : "",
+        ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
         type: approvalType,
         who: machineName,
         cwd: approvalCwd(data),
@@ -4646,6 +4647,7 @@ export class WebLiveSession implements BosunDataSource {
       bind: item?.bindDigest ?? "",
       decision,
       scope,
+      ...(item?.profile ? { profile: item.profile } : {}),
       ...(feedback ? { feedback } : {}),
     }, threadId);
     return {

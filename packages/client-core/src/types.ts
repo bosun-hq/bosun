@@ -454,6 +454,8 @@ export interface ApprovalItem {
   id: string;
   requestId: string;
   bindDigest: string;
+  /** The execution profile an approval consents to. The machine refuses one that does not name it. */
+  profile?: string;
   type: ApprovalType;
   who: string;
   cwd: string;
