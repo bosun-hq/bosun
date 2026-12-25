@@ -317,11 +317,8 @@ pub(crate) async fn retry(
     for cap in [command.mode, parent_mode, resolved.cap] {
         entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
     }
-    if entry.profile.is_some() {
-        if entry.effective_mode == PermissionMode::ReadOnly {
-            return Err("unsupported_target");
-        }
-        entry.effective_mode = PermissionMode::ApprovalRequired;
+    if entry.profile.is_some() && entry.effective_mode == PermissionMode::ReadOnly {
+        return Err("unsupported_target");
     }
     entry.project_id = resolved.project_id;
     entry.same_workspace = resolved.same_workspace;

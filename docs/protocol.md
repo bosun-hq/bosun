@@ -547,7 +547,7 @@ index range and digest of the redacted text in the prepared intent and
 sealed header. Raw text and all these bindings stay sealed on the wire.
 
 Both methods MUST use the source runtime, §5.9 defaults for model, effort
-and fast output, §5.3's `approval_required` default narrowed by the machine
+and fast output, §5.3's `auto_edit` default narrowed by the machine
 cap, no new workspace and `runtimeEpoch: 0`. Omit `native` at genesis. Record
 the new native id only after the provider confirms it. Use `thread_settings`
 and `thread_runtime_switch` for later changes, with the normal policy checks.
@@ -1674,7 +1674,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_continue_import` | `thread`, `nonce`, `sourceThread`, `project`, `method` (`native`\|`context`) | Creates a separate writable thread from verified local native history as specified in [Native history continuation](#native-history-continuation-297). |
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
-| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, with `mode` absent or `approval_required`, and for `agy` it must be `agy_native_default`, with any `mode` but `read_only`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
 | `project_context_edit` | `thread`, `edits` | Saves changes to a project's context that may have waited for the machine (§5.18). Client op. |
 | `thread_brief_set` | `thread`, `rev`, `text` | Replaces the brief of a Thread of a project (`thread_brief`). `rev` is the version the edit is based on, 0 for the first; another one is `conflict`. Limit 64 KiB as JSON (`too_large`). |
 | `project_ticket_set` | `thread`, `ticket`, `rev`, `title`, `text` | Adds a ticket to a main chat (`rev` 0) or changes an open one. `ticket` is a `tkt_…` id that the client makes. `title` is one line of at most 200 characters. A stale `rev` is `conflict`, a closed ticket `unknown_item`. Limits: 64 KiB for a ticket, 256 KiB for all open ones (`too_large`). |
@@ -2376,15 +2376,24 @@ authorize a later call. Rule data and action inputs remain encrypted
 across the relay and excluded from plaintext logs.
 
 **Permission mode.** New permission-aware writers use the ordered values
-`read_only` (只读), `approval_required` (需审批), `auto_edit` (自动编辑),
+`read_only` (只读), `approval_required` (需确认), `auto_edit` (自动),
 and `full_access` (完全放行). Decode legacy `auto` as `auto_edit` and `approval-required` as
 `approval_required` when reading legacy thread, plan or subtask values.
 Validate a plan decision against its original signed values before
 normalizing. New writers use the canonical values above; clients use the vocabulary advertised by the target when talking to legacy
 writers. Account clients use their verified §6.1 default for new threads
 and send the selection as `thread_create.mode`. An omitted selection or
-absent, reset or invalid synced default resolves to `approval_required`. A default change affects future creation only.
+absent, reset or invalid synced default resolves to `auto_edit`, for every
+runtime. A default change affects future creation only.
 The encrypted thread header records the mode.
+
+Earlier writers let Antigravity threads and threads continued from imported
+history start only in `approval_required`. A writer records when it first
+ran a version that offers a choice. When it next opens such a thread, whose
+latest `approval_required` header is older than that and which no person had
+put in that mode before, it sets the mode to `auto_edit`, or to the narrower
+mode that was chosen earlier, within the machine cap, and publishes the
+header. A child thread keeps its mode.
 
 `permission_mode_set` is a closed client command to the writer. On an idle
 thread the writer validates the advertised mode, applies the strictest of
@@ -2532,7 +2541,8 @@ configuration and withhold the affected capability.
   profile in §10.5 and has no legacy exception. The CLI decides which
   actions ask, and Bosun does not check the actions it runs without
   asking. Bosun grants a request only with a client-device-signed
-  approval bound to that call, and stops the version for every thread
+  approval bound to that call or, in `auto_edit` and `full_access`, by the
+  thread's mode, and stops the version for every thread
   this writer runs when ACP reports an approved call changed, a call
   that asked was reported complete without a grant, or a refused call was
   still reported running when its turn's result arrived. Detection is
@@ -2565,12 +2575,12 @@ conveys capability only, never authorization.
   ceiling never authorizes one.
 - The writer records the profile on the thread header, bound to the
   runtime epoch in which it was authorized (§3.3).
-- Inside a profile the Bosun-side mode is `approval_required`. Every
+- Inside a profile the Bosun-side mode is `approval_required`, except
+  for `agy`, which also offers `auto_edit` and `full_access` (§10.5). Every
   native permission request exposed as a Bosun approval requires a
   current client-device signature bound to that request. Only `once` is
   offered. An unbindable or unsupported request is cancelled without
-  granting permission. Remembered scopes, `auto_edit` and `full_access`
-  are not offered.
+  granting permission. Remembered scopes are not offered.
 - A profile never satisfies a mode or ceiling that requires Bosun
   mediation. A `read_only` ceiling refuses it; a wider ceiling does not
   imply it.
@@ -5448,13 +5458,13 @@ Account-level settings (chat defaults, default reply target, notification prefer
 
   | Field | Accepted value | Effective default when absent or reset |
   |---|---|---|
-  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"approval_required"` for new threads. |
+  | `settings.chat.defaultPermissionMode` | `PermissionMode` (§5.3) or `null` | `"auto_edit"` for new threads. |
   | `settings.chat.usageLimit.onLimit` | `"ask"`, `"auto"`, or `null` | `"ask"` leaves new pauses unscheduled. |
   | `settings.chat.usageLimit.subtasks` | `"on"`, `"off"`, or `null` | `"on"` includes child attempts when the mode is `"auto"`. |
   | `settings.storage.s3` | `UserS3StorageConfig` (v1 object below) or `null` | Relay/account default blob store (§3.6). |
 
   Writers reject other values. Readers treat an invalid winner as absent.
-New threads then default to `approval_required`, and limit scheduling
+New threads then default to `auto_edit`, and limit scheduling
 defaults to `ask` as specified in §5.7. The device-local usage reminder is the reminder control in Desktop-Usage-Limit, section D3; it has no synced field. D3 uses the same signed `acct` envelope and key cutover as the other settings.
 
   **`settings.storage.s3` (v1 schema, rc7).** Encrypted under the account key inside `acct` (never visible to the relay or account service, and never readable by unapproved devices). Its canonical JSON encoding MUST fit within the 16 KiB `value` bound. `null` clears the configuration.
@@ -6087,10 +6097,14 @@ A mode is never widened (hard rule 4).
 - **`full_access` caller.** Calls proceed without approval within the inherited ceiling and target accept policy, except for profile spawns below. Decode legacy `auto` as `auto_edit` (§5.3).
 
 **Profile subtasks.** DSH runs only under `dsh_native_default` (§§5.3,
-10.4). agy is not offered as a subtask runtime in this version: `list_targets`
-never lists it, and a `spawn_task`, `spawn_tasks` entry or `retry_task`
-naming it returns `unsupported_target` before any approval or dispatch
-(§10.5). The agent never passes a profile. On every path (`spawn_task`,
+10.4). The Rust writer offers agy as a subtask runtime under
+`agy_native_default`. On the machine of the calling thread it starts like
+any other runtime, in the child's effective mode, and the profile asks for
+nothing more. On another machine it needs the source consent below, and is
+sent as `approval_required` unless the target's `permissionCaps` has an
+`agy` entry. A writer that does not offer it never lists it in
+`list_targets` and returns `unsupported_target` before any approval or
+dispatch. The agent never passes a profile. On every path (`spawn_task`,
 `spawn_tasks`, `retry_task`, reassign, dependent dispatch and automatic
 retry) the source resolves the attempt's profile from the runtime the
 attempt runs on and drops any profile an earlier attempt carried.
@@ -6372,7 +6386,7 @@ Each machine decides what it accepts from each other machine. The policy is loca
   - **Immediate rejection.** `reject`, or a project or runtime outside the policy, gives `task_ack { state: "not_started", reason: "policy_rejected" | "project_not_allowed" | "runtime_not_allowed" }`. This uses the `requested`/`not_delivered → not_started` edge.
   - **`ask`** gives `pending_policy`. Clients see it on an incoming-task card (below).
   - **`accept`** proceeds.
-  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; a spawn naming `agy`, with or without a profile, never starts. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
+  - **Profile spawns.** A target that implements profile subtasks admits a spawn for a runtime that runs only under a profile (§5.3) only as `orchestrationVersion: 2`, or as `orchestrationVersion: 3` for an exact start (§8.4.1), naming that runtime's subtask profile; this version admits only DSH under `dsh_native_default`; the Rust writer also starts `agy` under `agy_native_default` (§8.4), in any effective mode but `read_only`. A version-2 spawn that names any other runtime, has no `profile`, or names a different profile, a version-3 spawn that names a profile other than its runtime's subtask profile, or a version-1 spawn that names a profile, ends `not_started` with `invalid_schema`. For spawns that pass schema checks, the immediate rejections above apply first. An otherwise eligible version-1 or version-3 DSH spawn without a profile ends `not_started` with `runtime_not_allowed`. The same outcome applies when the operator disabled the profile (§11.5), the spawn mode differs from `approval_required`, or the effective cap is below `approval_required`. After rejecting inactive
     machines, reject rules, disallowed projects or runtimes, unavailable
     profiles and insufficient ceilings, a matching profile entry follows
     the rule's decision. Without a matching profile entry, an otherwise
@@ -7322,13 +7336,13 @@ filesystem, command or network confinement for it.
   request, also outside the project. `approval_required` therefore means
   that every request agy sends needs an approval, not that every edit or
   command sends one. When a call of kind `edit`, `delete`, `move` or `execute` that
-  sent no answerable request is reported `completed`, the Rust writer writes the
-  notice `agy_action_not_asked`, once per turn; the action has already
+  sent no answerable request is reported `completed` in `approval_required`, the
+  Rust writer writes the notice `agy_action_not_asked`, once per turn; the action has already
   happened, and nothing is stopped for it. Bosun configures no
   confinement. A client that authorizes the profile consents to this.
   Bosun's guarantees are limited to: (a) Bosun grants a request agy
-  sends only with a client-device-signed approval bound to that exact
-  call; and (b) the writer stops the version when ACP reports that an
+  sends only for that exact call, with a client-device-signed approval
+  bound to it or by the thread's mode (Modes); and (b) the writer stops the version when ACP reports that an
   approved call was changed, that a call that asked was reported complete
   without a grant, or that a refused call was still reported running when
   its turn's result arrived (Quarantine).
@@ -7342,7 +7356,8 @@ filesystem, command or network confinement for it.
   only once Bosun writes `allow_once` for a request. Immediately before
   writing it, Bosun checks that the call has reported no completion, that
   the request is still the call's one outstanding request, that a card
-  was published for exactly that request and that no other grant for the
+  was published for exactly that request, or the thread's mode was applied
+  to exactly it, and that no other grant for the
   call is live; otherwise it answers `cancelled`. A
   grant belongs to that process, session and tool call ID, and is
   consumed by the call's first terminal status. A grant does not outlive
@@ -7488,10 +7503,20 @@ filesystem, command or network confinement for it.
   the CLI reports another version, or a Bosun release that lists the
   record as superseded. A record file that cannot be read stops every
   version until a later read or save finds it readable and valid again.
-- **Modes.** `read_only`, `auto_edit` and `full_access` are not offered:
-  `unsupported_setting` for create and `permission_mode_set`,
-  `unsupported_target` for a switch. A `read_only` ceiling refuses the
-  profile. agy is not admitted as a subtask in this version (§§8.4, 8.6).
+- **Modes.** `approval_required`, `auto_edit` and `full_access` are
+  offered. `read_only` is not, because the CLI can act without asking:
+  `unsupported_setting` for create, `thread_settings` and
+  `permission_mode_set`, `unsupported_target` for a switch. A `read_only`
+  ceiling refuses the profile. The mode decides who answers a request the
+  CLI sends; the CLI itself stays in its native mode `default` in each of
+  them. In `approval_required` every answerable request becomes a card. In
+  `auto_edit` Bosun answers with the `allow_once` choice what §5.3 allows
+  in that mode: a confined read, and an edit of a known shape (Edit
+  approvals) of a regular file in the project that is not a protected
+  path. A command, a web request, any other tool, and an edit of any other
+  shape still becomes a card. In `full_access` Bosun answers every
+  answerable request so. The mode is the thread's current one when the
+  request arrives.
 - **Native mode.** After every open the adapter confirms native mode
   `default`. When the open reported another mode or none it sends
   `session/set_mode` and requires its result and a matching mode update;
@@ -7507,8 +7532,7 @@ filesystem, command or network confinement for it.
   handoff (§5.3), and approvals are refused. A rule that takes effect
   mid-turn stops granting, cancels the turn and every open request, and
   ends the run `cancelled` with notice `agy_rules_changed`. Cancellation
-  cannot undo an executed action. `allow` rules and remembered grants
-  are ignored for native grants.
+  cannot undo an executed action.
 - **Open.** `session/new` or `session/resume` with `cwd` and empty
   `mcpServers` (no Bosun MCP attachments); never `session/load`. A resume
   can reset the model, thought level and mode, so after every open and
@@ -7524,7 +7548,8 @@ filesystem, command or network confinement for it.
   every option has a non-empty `optionId`, the option IDs are distinct,
   and exactly one option has kind `allow_once` and exactly one
   `reject_once`; other option kinds may be present. Each answerable
-  request, whatever its tool call ID looks like, becomes one `tool` card bound to the full
+  request the thread's mode does not answer (Modes), whatever its tool call
+  ID looks like, becomes one `tool` card bound to the full
   execution-relevant action, the offered choices, native IDs and runtime
   generation, with four exceptions, each answered `cancelled` without a
   card. (a) One that arrives when no run is open and accepting requests
@@ -7779,9 +7804,10 @@ The parent machine picks the child thread with the **target as writer** (`thread
 - `threadDeletion: true` advertises §5.2.4. Only literal boolean `true` has
   capability effect. The writer also requires a capable account service (§7.1).
 - `permissionCaps` has at most one entry per advertised runtime and at
-  most three total (`claude`, `codex`, `dsh`). A writer publishes no
-  `agy` entry: earlier readers discard the whole map when it names a
-  runtime they do not list. Each value is closed:
+  most three total (`claude`, `codex`, `dsh`, `agy`). A writer that takes
+  more than `approval_required` for agy publishes an `agy` entry, whose
+  `modes` never contain `read_only`. A client offers and sends only
+  `approval_required` for agy to a writer without one. Each value is closed:
   `modes` contains at most four unique canonical §5.3 modes, `scopes`
   at most five unique §5.3 scopes, `cap` is one canonical mode, and
   `rules` is a boolean. Modes above the cap invalidate the entry.
@@ -7843,7 +7869,7 @@ The parent machine picks the child thread with the **target as writer** (`thread
   runtime that runs only under a profile must also advertise that
   profile. `permissionCaps` keeps exactly its three keys. Nothing in an
   `agy` row, `taskProfileChildren` or `taskProfilePolicy` implies any
-  permission for an `agy` subtask.
+  permission for an `agy` subtask from another machine.
 - **`runtimes[].buildState`.** Only on an `agy` row, and only while the
   installed CLI cannot run: `outdated` when its reported version is below
   the writer's supported minimum, `quarantined` when this writer stopped

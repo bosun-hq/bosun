@@ -11,6 +11,7 @@ import {
   formatBytes,
   isMachineOffline,
   formatClock,
+  runtimeModeCap,
   type ApprovalDecision,
   type ApprovalItem,
   type BosunDataSource,
@@ -295,9 +296,7 @@ export function ThreadScreen({
     ...(summary.location.fast !== undefined ? { fast: summary.location.fast } : {}),
   };
 
-  const machineCap =
-    machine?.permissionCaps?.[summary.location.runtimeId] ?? machine?.permissionCap;
-  const isNativeProfileLocked = summary.location.runtimeId === "agy";
+  const machineCap = runtimeModeCap(machine, summary.location.runtimeId);
 
   const handleBatchApprove = async (targets: ApprovalItem[], decision: ApprovalDecision = "approve_once") => {
     if (batchBusy) return;
@@ -773,7 +772,6 @@ export function ThreadScreen({
         modelChoice={currentModelChoice}
         permissionMode={summary.location.permissionMode}
         {...(machineCap ? { permissionCeiling: machineCap } : {})}
-        nativeProfileLocked={isNativeProfileLocked}
         inThread
         desktop={desktop}
         mentionFiles={mentionFiles}

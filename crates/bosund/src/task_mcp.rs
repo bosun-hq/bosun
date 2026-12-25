@@ -1617,7 +1617,7 @@ pub struct CallerSpawnGateTarget {
 /// - `ReadOnly` is always rejected (never spawned).
 /// - Nested child spawns require `allow_child_spawn == true` and `depth < MAX_NESTED_SUBTASK_DEPTH`.
 /// - `ApprovalRequired` (strict caller mode) ALWAYS requires explicit user confirmation.
-/// - Profile runtimes (`agy_native_default`) ALWAYS require signed profile consent.
+/// - Profile runtimes (`agy_native_default`) on ANOTHER machine require signed profile consent.
 /// - Unrelated local projects (`is_local && !same_workspace`) are NEVER auto-granted just because they
 ///   are registered — they require explicit consolidated scope confirmation.
 /// - Explicit `"ask"` policy on local or remote targets is NEVER silently bypassed.
@@ -1648,7 +1648,7 @@ pub fn evaluate_caller_spawn_gate(
     if caller_mode == PermissionMode::ApprovalRequired {
         push_unique("strict_caller_mode".to_owned());
     }
-    if let Some(prof) = batch_profile {
+    if let Some(prof) = batch_profile.filter(|_| targets.iter().any(|t| !t.is_local)) {
         push_unique(format!("profile_consent_required:{prof}"));
     }
     if previously_declined {
@@ -1991,6 +1991,12 @@ impl<'a> TargetChecks<'a> {
                     shared.permissions.mode_cap(),
                     peer_mode_cap(&peer_inv.inventory),
                 );
+                // A daemon that names no modes for Antigravity takes only this one.
+                let cap = if runtime == RuntimeId::Agy && peer_inv.inventory.pointer("/permissionCaps/agy").is_none() {
+                    PermissionMode::strictest(cap, PermissionMode::ApprovalRequired)
+                } else {
+                    cap
+                };
                 let trusted = peer_dec == "accept" || (rp.trusted_auto_accept && peer_dec != "ask");
                 (pid, false, cap, trusted, true)
             } else {
@@ -2170,16 +2176,8 @@ async fn handle_spawn_batch(
         }
         let requested_mode = explicit_mode.unwrap_or(current_mode);
 
-        // Narrow child mode by live caller mode, target machine/peer cap, and profile cap (agy -> approval_required).
-        let profile_cap = if profile.is_some() {
-            PermissionMode::ApprovalRequired
-        } else {
-            PermissionMode::FullAccess
-        };
-        let cap = PermissionMode::strictest(
-            PermissionMode::strictest(current_mode, target_cap),
-            profile_cap,
-        );
+        // Narrow child mode by live caller mode and target machine/peer cap.
+        let cap = PermissionMode::strictest(current_mode, target_cap);
         let effective_mode = PermissionMode::strictest(requested_mode, cap);
 
         let choice = |key: &str| match obj.get(key) {
@@ -2380,7 +2378,7 @@ async fn handle_spawn_batch(
     // Routine in-scope subtasks in `AutoEdit` / `Auto` / `FullAccess` within authorized bounds on the
     // parent's own workspace OR onto a verified, explicitly trusted same-account remote machine
     // auto-dispatch with 0 extra popups. Strict mode (`ApprovalRequired`), unrelated local projects,
-    // explicit `ask` policy, profile runtimes (`agy_native_default`), or untrusted remote targets
+    // explicit `ask` policy, Antigravity on another machine, or untrusted remote targets
     // consolidate the whole batch into ONE clear scope confirmation card.
     let gate_targets: Vec<CallerSpawnGateTarget> = prepared
         .iter()
@@ -3081,11 +3079,7 @@ async fn handle_retry_task(
             }
             entry.effective_mode = mode;
         }
-        let profile_cap = match entry.profile {
-            Some(_) => PermissionMode::ApprovalRequired,
-            None => PermissionMode::FullAccess,
-        };
-        for cap in [current_mode, resolved.cap, profile_cap] {
+        for cap in [current_mode, resolved.cap] {
             entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
         }
         entry.project_id = resolved.project_id;
@@ -3388,13 +3382,22 @@ mod tests {
             }
         );
 
-        // 7. Profile runtime (agy) even under AutoEdit -> still requires signed profile consent
+        // 7. Antigravity starts by itself here; another machine still needs the signed profile consent.
         assert_eq!(
             evaluate_caller_spawn_gate(
                 PermissionMode::AutoEdit,
                 Some("agy_native_default"),
                 false,
                 &[local_in_scope.clone()],
+            ),
+            CallerSpawnGateDecision::AutoDispatch
+        );
+        assert_eq!(
+            evaluate_caller_spawn_gate(
+                PermissionMode::AutoEdit,
+                Some("agy_native_default"),
+                false,
+                &[CallerSpawnGateTarget { is_local: false, ..local_in_scope.clone() }],
             ),
             CallerSpawnGateDecision::RequireConsolidatedApproval {
                 reasons: vec!["profile_consent_required:agy_native_default".to_owned()],

@@ -39,6 +39,7 @@ mod machine_sign_in;
 mod native_fork;
 mod native_fork_claude;
 mod native_history;
+mod mode_defaults;
 mod native_import;
 pub mod orchestration;
 mod pairing;

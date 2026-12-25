@@ -71,57 +71,44 @@ describe("Bosun Mobile Web PWA", () => {
     demo.close();
   });
 
-  it("defaults NewThreadScreen to Auto (自动编辑) mode with original ModeSheet and zero Auto confirmation", async () => {
+  it("starts every runtime in 自动 and offers Antigravity the modes it has", async () => {
     setMobileViewport();
     const demo = new DemoDataSource();
     render(<App initialSource={demo} />);
 
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     expect(screen.getByTestId("new-thread-screen")).toBeInTheDocument();
-    // Default permission trigger matches original MODE_LABEL (`自动编辑`) while preserving `auto_edit` default policy
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
-    // ModeSheet shows original MODE_LABEL items cleanly (`只读`, `需审批`, `自动编辑`, `完全放行`)
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getByTestId("mode-option:read_only")).toHaveTextContent("只读");
-    expect(screen.getByTestId("mode-option:approval_required")).toHaveTextContent("需审批");
-    expect(screen.getByTestId("mode-option:auto_edit")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-option:approval_required")).toHaveTextContent("需确认");
     expect(screen.getByTestId("mode-option:full_access")).toHaveTextContent("完全放行");
-
-    // Selecting 自动编辑 closes immediately with zero confirmation dialog
     fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
     expect(screen.queryByTestId("mode-sheet")).not.toBeInTheDocument();
 
-    // Switching runtime to Antigravity (agy) shows its effective native-profile mode (`approval_required`),
-    // locks ModeSheet honestly, and creates the thread with `approval_required`!
-    fireEvent.click(screen.getByTestId("model-trigger"));
-    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
-    const agyModelBtn = within(screen.getByTestId("model-sheet"))
-      .getAllByTestId(/^model-option:/)[0]!;
-    fireEvent.click(agyModelBtn);
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认 · 原生");
-    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("agy_native_default");
+    const pickRuntime = (name: string) => {
+      fireEvent.click(screen.getByTestId("model-trigger"));
+      fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name }));
+      fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    };
+    pickRuntime("Antigravity");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    expect(screen.getByTestId("mode-native-profile-lock")).toBeInTheDocument();
-    expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByLabelText("关闭"));
+    expect(screen.getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
+      "mode-option:approval_required", "mode-option:auto_edit", "mode-option:full_access",
+    ]);
+    expect(document.body.textContent).not.toMatch(/agy_native_default|approval_required|原生配置/);
+    fireEvent.click(screen.getByTestId("mode-option:approval_required"));
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认");
+    fireEvent.click(screen.getByTestId("mode-trigger"));
+    fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
 
-    // Switching back to Claude restores 自动编辑 cleanly
-    fireEvent.click(screen.getByTestId("model-trigger"));
-    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
-    fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
-
-    // Switch back to Antigravity and create thread -> passes `approval_required` (never `auto_edit`)
-    fireEvent.click(screen.getByTestId("model-trigger"));
-    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
-    fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
-    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Verify agy profile thread" } });
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Antigravity by itself" } });
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {
-      const agyThread = demo.threads().find(t => t.title.includes("Verify agy profile thread"));
-      expect(agyThread?.location.runtimeId).toBe("agy");
-      expect(agyThread?.location.permissionMode).toBe("approval_required");
+      const thread = demo.threads().find(t => t.title.includes("Antigravity by itself"));
+      expect(thread?.location).toMatchObject({ runtimeId: "agy", permissionMode: "auto_edit" });
     });
 
     demo.close();
@@ -631,9 +618,9 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("toggle-split"));
     expect(screen.getByTestId("desktop-split-pane")).toBeInTheDocument();
 
-    // Desktop ModePicker trigger keeps "自动编辑", while popover uses compact GPUI style:
-    // Auto first with default marker, no leading row icons, right-side centered check, pending/cap notices intact.
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    // Desktop ModePicker trigger keeps "自动", while popover uses compact GPUI style:
+    // 自动 first, no leading row icons, right-side centered check, pending/cap notices intact.
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const modeMenu = screen.getByTestId("mode-menu");
     const menuItems = within(modeMenu).getAllByRole("menuitemradio");
@@ -643,10 +630,10 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:approval_required",
       "mode-option:full_access",
     ]);
-    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveTextContent("Auto 自动编辑（默认）");
-    expect(within(modeMenu).getByTestId("mode-option:read_only")).toHaveTextContent("只读规划");
-    expect(within(modeMenu).getByTestId("mode-option:approval_required")).toHaveTextContent("严格审批");
-    expect(within(modeMenu).getByTestId("mode-option:full_access")).toHaveTextContent("完全访问");
+    expect(within(modeMenu).getByTestId("mode-option:auto_edit")).toHaveTextContent("自动");
+    expect(within(modeMenu).getByTestId("mode-option:read_only")).toHaveTextContent("只读");
+    expect(within(modeMenu).getByTestId("mode-option:approval_required")).toHaveTextContent("需确认");
+    expect(within(modeMenu).getByTestId("mode-option:full_access")).toHaveTextContent("完全放行");
     // No leading icons on desktop rows: active row has only the 1 right-side check SVG; inactive rows have 0 SVGs
     expect(within(modeMenu).getByTestId("mode-option:auto_edit").querySelectorAll("svg")).toHaveLength(1);
     expect(within(modeMenu).getByTestId("mode-option:read_only").querySelectorAll("svg")).toHaveLength(0);
@@ -658,9 +645,9 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("mode-full-dialog")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("mode-full-cancel"));
     expect(screen.queryByTestId("mode-full-dialog")).not.toBeInTheDocument();
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
-    // Draft (new thread) desktop ModePicker uses the same compact style, enforces agy native lock, and respects caps
+    // Draft (new thread) desktop ModePicker uses the same compact style, and respects caps
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
     const draftMenu = screen.getByTestId("mode-menu");
@@ -671,13 +658,14 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    // Switching draft runtime to Antigravity (agy) shows locked native profile notice instead of Auto options
+    // Antigravity can't be held to reading.
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("model-runtime:agy"));
     fireEvent.click(screen.getByTestId("model-option:gemini-2.5-pro"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    expect(screen.getByTestId("mode-native-profile-lock")).toHaveTextContent("agy_native_default");
-    expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
+    expect(within(screen.getByTestId("mode-menu")).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
+      "mode-option:auto_edit", "mode-option:approval_required", "mode-option:full_access",
+    ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
     // Switching draft machine to gpu-box-01 via machine sheet dialog leaves agy and restores Auto popover
     fireEvent.click(screen.getByTestId("new-thread-machine-btn"));
@@ -806,7 +794,7 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:approval_required",
     ]);
     expect(within(cappedMenu).queryByTestId("mode-option:full_access")).not.toBeInTheDocument();
-    expect(cappedMenu).toHaveTextContent("当前机器/运行时策略上限");
+    expect(cappedMenu).toHaveTextContent("这台机器最高允许：自动");
   });
 
   it("shows understated matching-scope ApprovalBatchBar only for exact matching commands and requires inline confirmation", async () => {
@@ -1593,7 +1581,7 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.queryByTestId("workspace-mode-segments")).not.toBeInTheDocument();
     expect(zeroScreen.textContent).not.toContain("bosund");
     // Auto default mode stays intact
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
     // Typing text + adding an attachment keeps Send disabled and preserves BOTH text & attachment on Enter and Cmd+Enter
     const zeroInput = screen.getByTestId("composer-input") as HTMLTextAreaElement;

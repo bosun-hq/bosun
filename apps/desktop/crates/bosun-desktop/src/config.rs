@@ -620,9 +620,9 @@ pub const fn workspace_mode_label(mode: WorkspaceMode) -> &'static str {
 pub const fn permission_mode_label(mode: PermissionMode) -> &'static str {
     match mode {
         PermissionMode::ReadOnly => "只读",
-        PermissionMode::ApprovalRequired => "严格审批",
-        PermissionMode::AutoEdit | PermissionMode::Auto => "Auto",
-        PermissionMode::FullAccess => "完全访问",
+        PermissionMode::ApprovalRequired => "需确认",
+        PermissionMode::AutoEdit | PermissionMode::Auto => "自动",
+        PermissionMode::FullAccess => "完全放行",
     }
 }
 

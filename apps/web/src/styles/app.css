@@ -5534,15 +5534,6 @@ a:focus-visible,
   color: var(--title);
 }
 
-.bosun-new-thread-desktop__notice {
-  padding: 8px 10px;
-  border-radius: 10px;
-  font-size: 12px;
-  color: var(--info-fg);
-  background: var(--info-bg);
-  border: 1px solid var(--info-border);
-}
-
 .bosun-paste-notice {
   display: flex;
   align-items: center;
@@ -5775,23 +5766,6 @@ a:focus-visible,
   font-weight: 500;
   color: var(--title);
   line-height: 1.35;
-}
-
-.bosun-native-lock-box {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  border: 1px solid var(--info-border);
-  background: var(--info-bg);
-}
-
-.bosun-native-lock-box__head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 /* Exact Original ModelPicker (`apps/client/src/ui/ModelPicker.tsx`) */

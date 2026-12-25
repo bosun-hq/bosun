@@ -1,5 +1,6 @@
 //! Commands repeated by their sender after the daemon stopped before it saved the answer.
 
+mod mode_defaults;
 mod task_asks;
 
 use super::*;

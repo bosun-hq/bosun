@@ -1451,7 +1451,7 @@ export function DesktopSettingsPage({
 
                 <SettingSection title="审批规则与 MCP 服务器">
                   <p style={{ margin: 0, fontSize: 13, lineHeight: 1.55, color: "var(--description)" }}>
-                    单条自定义审批规则与 MCP 工具权限配置当前由各机器本地守护进程策略控制，尚未接入当前 Web/桌面桥接协议接口；日常线程默认使用 Auto 自动编辑并严格受上述机器与运行时权限上限约束。
+                    审批规则和 MCP 工具权限在各台机器上设置，这里还不能改。
                   </p>
                 </SettingSection>
               </div>

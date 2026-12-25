@@ -273,10 +273,7 @@ impl BosunApp {
                                             })),
                                     )
                                     .child({
-                                        let is_agy_new = !in_thread && self.draft_runtime == RuntimeId::Agy;
-                                        let active_mode = if is_agy_new {
-                                            PermissionMode::ApprovalRequired
-                                        } else if in_thread {
+                                        let active_mode = if in_thread {
                                             self.state
                                                 .active_thread
                                                 .as_ref()
@@ -285,11 +282,7 @@ impl BosunApp {
                                         } else {
                                             self.draft_permission_mode
                                         };
-                                        let mode_label = if is_agy_new {
-                                            "需确认 · 原生"
-                                        } else {
-                                            permission_mode_label(active_mode)
-                                        };
+                                        let mode_label = permission_mode_label(active_mode);
                                         div()
                                             .id("composer-perm-trigger")
                                             .flex()
@@ -702,28 +695,21 @@ impl BosunApp {
         theme: &BosunTheme,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        const MODES: [(PermissionMode, &str, &str); 4] = [
-            (
-                PermissionMode::AutoEdit,
-                "Auto 自动编辑（默认）",
-                "工作区内自动编辑并连续执行授权子任务，跨边界与高风险仍需确认",
-            ),
-            (
-                PermissionMode::ReadOnly,
-                "只读规划",
-                "仅读取文件与搜索，不允许改动",
-            ),
-            (
-                PermissionMode::ApprovalRequired,
-                "严格审批",
-                "每次命令、文件修改与子任务派发均需设备签名确认",
-            ),
-            (
-                PermissionMode::FullAccess,
-                "完全访问",
-                "由运行时在沙箱策略下自主执行（高权限，请谨慎开启）",
-            ),
+        const MODES: [(PermissionMode, &str); 4] = [
+            (PermissionMode::AutoEdit, "直接修改项目内的文件，其他操作先问你"),
+            (PermissionMode::ReadOnly, "只能查看，不能修改"),
+            (PermissionMode::ApprovalRequired, "修改文件和运行命令前先问你"),
+            (PermissionMode::FullAccess, "直接执行，不再询问"),
         ];
+        // Antigravity never asks for everything, so it can't be held to reading.
+        let runtime = if in_thread {
+            self.state.active_thread.as_ref().map(|t| t.summary.runtime)
+        } else {
+            Some(self.draft_runtime)
+        };
+        let modes = MODES.into_iter().filter(move |(mode, _)| {
+            runtime != Some(RuntimeId::Agy) || *mode != PermissionMode::ReadOnly
+        });
         let hover_weak = theme.fill_weak;
         let current_mode = if in_thread {
             self.state
@@ -757,35 +743,7 @@ impl BosunApp {
             pop = pop.top(px(158.));
         }
 
-        if !in_thread && self.draft_runtime == RuntimeId::Agy {
-            return pop.child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(8.))
-                    .bg(theme.info_bg)
-                    .border_1()
-                    .border_color(theme.info_border)
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.title)
-                            .child("需确认（agy_native_default）"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(theme.description)
-                            .child("Antigravity (agy) 使用受控原生配置，建线程时固定以 approval_required 运行；Claude / Codex 默认 Auto 自动编辑。"),
-                    ),
-            );
-        }
-
-        pop.children(MODES.into_iter().map(|(mode, title, desc)| {
+        pop.children(modes.map(|(mode, desc)| {
             let active = current_mode == mode
                 || (mode == PermissionMode::AutoEdit && current_mode == PermissionMode::Auto);
             div()
@@ -809,7 +767,7 @@ impl BosunApp {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(theme.title)
-                                .child(title),
+                                .child(permission_mode_label(mode)),
                         )
                         .child(
                             div()

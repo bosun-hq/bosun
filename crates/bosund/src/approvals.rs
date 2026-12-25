@@ -3637,6 +3637,7 @@ struct PolicyStoreState {
 pub struct PermissionPolicyStore {
     path: PathBuf,
     machine_id: String,
+    modes_chosen_since: i64,
     state: Mutex<PolicyStoreState>,
 }
 
@@ -3681,6 +3682,7 @@ impl PermissionPolicyStore {
         Ok(Self {
             path,
             machine_id: machine_id.into(),
+            modes_chosen_since: crate::mode_defaults::chosen_since(bosun_home),
             state: Mutex::new(PolicyStoreState {
                 durable_rules,
                 session_rules: BTreeMap::new(),
@@ -3694,6 +3696,11 @@ impl PermissionPolicyStore {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// See `mode_defaults::chosen_since`.
+    pub(crate) fn modes_chosen_since(&self) -> i64 {
+        self.modes_chosen_since
     }
 
     pub fn mode_cap(&self) -> PermissionMode {
@@ -3860,8 +3867,27 @@ impl PermissionPolicyStore {
         evaluate_approval_policy(effective_mode, action, &rules, remembered)
     }
 
+    /// `evaluate` for a runtime that asks Bosun first. In `full_access` only a rule of the person's own
+    /// still asks, as with Codex.
+    pub(crate) fn decide(
+        &self,
+        mode: PermissionMode,
+        action: &ApprovalPolicyAction,
+        context: &PolicyEvalContext,
+    ) -> RuleEffect {
+        match self.evaluate(mode, action, context) {
+            RuleEffect::Ask
+                if strictest_mode(mode, self.mode_cap()) == PermissionMode::FullAccess
+                    && !self.has_ask_rule(action, context) =>
+            {
+                RuleEffect::Allow
+            }
+            effect => effect,
+        }
+    }
+
     /// Whether a rule of the person's asks for this action, whatever the mode allows.
-    pub(crate) fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
+    fn has_ask_rule(&self, action: &ApprovalPolicyAction, context: &PolicyEvalContext) -> bool {
         self.applicable_rules(context)
             .iter()
             .any(|rule| rule.effect == RuleEffect::Ask && rule_matches(rule, action))
@@ -4142,7 +4168,6 @@ impl PermissionPolicyStore {
     /// Builds `permissionCaps` JSON for `DiscoveryEnvelope` (`apps/bosund/src/inventory/discovery.ts:697-710`),
     /// accepted by `readPermissionCaps` in `packages/protocol/src/permissions.ts:225-234`.
     ///
-    /// Strictly limited to V1 runtimes supporting Bosun permission modes (`claude`, `codex`).
     pub fn permission_caps_for_runtimes(&self, runtimes: &[RuntimeId]) -> Value {
         let cap = canonical_permission_mode(self.mode_cap());
         let cap_rank = canonical_mode_rank(cap);
@@ -4193,7 +4218,18 @@ impl PermissionPolicyStore {
                         }),
                     );
                 }
-                // Antigravity does not advertise Bosun permissionModes (`apps/bosund/src/runtimes/agy.ts:58`).
+                // It never asks for everything, so it can't be read only, and every approval is for one action.
+                RuntimeId::Agy if cap != PermissionMode::ReadOnly => {
+                    caps_map.insert(
+                        "agy".into(),
+                        json!({
+                            "modes": modes[1..],
+                            "scopes": [ApprovalScope::Once.as_str()],
+                            "rules": false,
+                            "cap": cap_wire,
+                        }),
+                    );
+                }
                 RuntimeId::Agy => {}
             }
         }
@@ -6036,11 +6072,18 @@ mod tests {
         let rev_reply = build_permission_reply("cmd_7", 1236, Ok(revoked), None);
         assert_eq!(rev_reply["permissions"]["revoked"], rule.id);
 
-        // `permissionCaps` strictly exposes only V1 permission-capable runtimes (`claude`, `codex`).
         let caps = store.permission_caps_json();
         assert_eq!(caps["claude"]["rules"], true);
         assert_eq!(caps["codex"]["rules"], false);
-        assert!(caps.get("agy").is_none());
+        assert_eq!(
+            caps["agy"],
+            json!({
+                "modes": ["approval_required", "auto_edit", "full_access"],
+                "scopes": ["once"],
+                "rules": false,
+                "cap": "full_access",
+            })
+        );
         assert_eq!(caps["claude"]["cap"], "full_access");
     }
 
@@ -6733,7 +6776,9 @@ enabled = false
             caps_auto["codex"]["modes"],
             json!(["read_only", "approval_required", "auto_edit"])
         );
-        assert!(caps_auto.get("agy").is_none());
+        assert_eq!(caps_auto["agy"]["modes"], json!(["approval_required", "auto_edit"]));
+        store_auto.set_mode_cap(PermissionMode::ReadOnly);
+        assert!(store_auto.permission_caps_for_runtimes(&RuntimeId::ALL).get("agy").is_none());
 
         let store_full =
             PermissionPolicyStore::open(dir.path(), "dev_host", PermissionMode::FullAccess)

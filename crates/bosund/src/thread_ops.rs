@@ -923,13 +923,7 @@ impl ParsedThreadCreate {
         let runtime = read_v1_runtime(map, "runtime")?;
 
         let mode = match map.get("mode").filter(|v| !v.is_null()) {
-            None => {
-                if profile_for_runtime(runtime).is_some() {
-                    PermissionMode::ApprovalRequired
-                } else {
-                    PermissionMode::AutoEdit
-                }
-            }
+            None => PermissionMode::AutoEdit,
             Some(Value::String(s)) => parse_permission_mode_command(s)
                 .ok_or_else(|| ThreadOpError::invalid("mode must be a valid permission mode"))?,
             Some(_) => return Err(ThreadOpError::invalid("mode must be a string")),
@@ -1031,11 +1025,11 @@ impl ParsedThreadCreate {
             }
             Some(expected) => {
                 if self.profile.as_deref() != Some(expected)
-                    || self.mode != PermissionMode::ApprovalRequired
+                    || self.mode == PermissionMode::ReadOnly
                 {
                     return Err(ThreadOpError::new(
                         "unsupported_setting",
-                        "profile runtime requires its profile and approval_required mode",
+                        "profile runtime requires its profile and a mode that is not read_only",
                     ));
                 }
                 Ok(Some(expected))
@@ -6286,7 +6280,7 @@ mod tests {
         );
         assert_eq!(att.validate_profile().unwrap(), Some(AGY_NATIVE_PROFILE_ID));
 
-        // Agy with non-approval_required mode fails profile admission with `unsupported_setting`
+        // It never asks for everything, so it can't be held to reading.
         let bad_agy = ParsedThreadCreate::parse(&json!({
             "op": "thread_create",
             "thread": SAMPLE_THREAD,
@@ -6294,7 +6288,7 @@ mod tests {
             "project": SAMPLE_PROJECT,
             "runtime": "agy",
             "profile": AGY_NATIVE_PROFILE_ID,
-            "mode": "full_access",
+            "mode": "read_only",
         }))
         .unwrap();
         assert_eq!(

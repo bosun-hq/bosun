@@ -5,7 +5,7 @@ import {
   modeConfirmationCopy,
   modeMenuDescription,
   PERMISSION_MODE_META,
-  permissionModesUpTo,
+  runtimeModes,
   strictestMode,
   type PermissionMode,
   type RuntimeId,
@@ -48,8 +48,6 @@ export interface ModePickerProps {
   ceiling?: PermissionMode;
   /** Current runtime (used for Codex workspace sandbox wording vs standard wording). */
   runtime?: RuntimeId | RuntimeLabel;
-  /** When true (e.g. `agy_native_default`), locks mode to `approval_required`. */
-  nativeProfileLocked?: boolean;
   /** Pending approval count in active thread, shown as notice when changing mode. */
   pendingApprovalCount?: number;
   /** Incrementing signal to open the menu programmatically (e.g. `/mode` local command). */
@@ -74,30 +72,10 @@ const DESKTOP_MODE_ORDER: readonly PermissionMode[] = [
   "full_access",
 ];
 
-const DESKTOP_MODE_COPY: Record<PermissionMode, { title: string; desc: string }> = {
-  auto_edit: {
-    title: "Auto 自动编辑（默认）",
-    desc: "工作区内自动编辑并连续执行授权子任务，跨边界与高风险仍需确认",
-  },
-  read_only: {
-    title: "只读规划",
-    desc: "仅读取文件与搜索，不允许改动",
-  },
-  approval_required: {
-    title: "严格审批",
-    desc: "每次命令、修改与子任务派发均需设备签名",
-  },
-  full_access: {
-    title: "完全访问",
-    desc: "由运行时在沙箱策略下自主执行（高权限，请谨慎开启）",
-  },
-};
-
 export function ModePicker({
   value,
   ceiling = "full_access",
   runtime,
-  nativeProfileLocked = false,
   pendingApprovalCount = 0,
   openRequest = 0,
   compact = false,
@@ -155,18 +133,12 @@ export function ModePicker({
     };
   }, [open, isNarrow]);
 
-  const effectiveCeiling = nativeProfileLocked ? "approval_required" : ceiling;
-  const options = useMemo(
-    () => permissionModesUpTo(effectiveCeiling),
-    [effectiveCeiling],
-  );
+  const options = useMemo(() => runtimeModes(runtime, ceiling), [runtime, ceiling]);
   const desktopOptions = useMemo(
     () => DESKTOP_MODE_ORDER.filter(m => options.includes(m)),
     [options],
   );
-  const shown: PermissionMode = nativeProfileLocked
-    ? "approval_required"
-    : strictestMode(value, effectiveCeiling);
+  const shown = strictestMode(value, ceiling);
 
   const apply = (mode: PermissionMode) => {
     if (busy) return;
@@ -198,7 +170,7 @@ export function ModePicker({
   };
 
   const choose = (mode: PermissionMode) => {
-    if (busy || nativeProfileLocked) return;
+    if (busy) return;
     if (!options.includes(mode)) return;
     // Desktop & mobile: `full_access` asks once per session before enabling.
     // On mobile, widening to `full_access` asks; selecting Auto (`auto_edit`) applies immediately with zero friction!
@@ -211,16 +183,13 @@ export function ModePicker({
     void apply(mode);
   };
 
-  const pillLabel = nativeProfileLocked
-    ? "需确认 · 原生"
-    : PERMISSION_MODE_META[shown].shortLabel;
+  const pillLabel = PERMISSION_MODE_META[shown].shortLabel;
 
   const mainMobileOptions = options.filter(m => m !== "full_access");
   const dangerMobileOption = options.find(m => m === "full_access") ?? null;
 
   const renderDesktopMenuRow = (mode: PermissionMode) => {
     const active = shown === mode;
-    const copy = DESKTOP_MODE_COPY[mode];
     return (
       <button
         key={mode}
@@ -234,10 +203,10 @@ export function ModePicker({
       >
         <span className="bosun-mode-row__body">
           <span className="bosun-mode-row__title">
-            {copy.title}
+            {PERMISSION_MODE_META[mode].label}
           </span>
           <span className="bosun-mode-row__desc" data-testid={`mode-desc:${mode}`}>
-            {copy.desc}
+            {modeMenuDescription(mode, runtime)}
           </span>
         </span>
         <span className="bosun-mode-row__check" aria-hidden={!active}>
@@ -294,7 +263,7 @@ export function ModePicker({
         aria-label={`权限模式：${pillLabel}`}
         aria-expanded={open}
         aria-haspopup="menu"
-        title={nativeProfileLocked ? "需确认（agy_native_default 原生配置）" : PERMISSION_MODE_META[shown].label}
+        title={modeMenuDescription(shown, runtime)}
         className={`bosun-mode-pill${compact ? " bosun-mode-pill--compact" : ""}${open ? " bosun-mode-pill--open" : ""}`}
         onClick={() => {
           setFailed(false);
@@ -321,22 +290,10 @@ export function ModePicker({
           className={`bosun-mode-popover${placement.below ? " bosun-mode-popover--below" : ""}`}
           style={{ maxHeight: placement.maxHeight }}
         >
-          {nativeProfileLocked ? (
-            <div data-testid="mode-native-profile-lock" className="bosun-native-lock-box">
-              <div className="bosun-native-lock-box__head">
-                <span className="bosun-mode-row__title">需确认（agy_native_default）</span>
-                <span className="badge badge--info">原生配置</span>
-              </div>
-              <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
-              </div>
-            </div>
-          ) : (
-            <>
-              {desktopOptions.map(renderDesktopMenuRow)}
-              {MODE_RANK[effectiveCeiling] < MODE_RANK.full_access && (
+                        {desktopOptions.map(renderDesktopMenuRow)}
+              {MODE_RANK[ceiling] < MODE_RANK.full_access && (
                 <div className="bosun-mode-popover__foot">
-                  当前机器/运行时策略上限：{PERMISSION_MODE_META[effectiveCeiling].shortLabel}
+                  这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
                 </div>
               )}
               {pendingApprovalCount > 0 && (
@@ -349,8 +306,6 @@ export function ModePicker({
                   无法切换模式，当前模式未改变。
                 </div>
               )}
-            </>
-          )}
         </div>
       )}
 
@@ -367,17 +322,7 @@ export function ModePicker({
           }}
           testId="mode-sheet"
         >
-          {nativeProfileLocked ? (
-            <div data-testid="mode-native-profile-lock" className="bosun-native-lock-box">
-              <div className="bosun-native-lock-box__head">
-                <span className="bosun-mode-row__title">需确认（agy_native_default）</span>
-                <span className="badge badge--info">原生配置</span>
-              </div>
-              <div className="bosun-mode-row__desc">
-                Antigravity (agy) 使用受控原生配置文件，仅支持「需确认（approval_required）」模式；哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。切换到 Claude 或 Codex 即可默认使用 Auto 自动编辑。
-              </div>
-            </div>
-          ) : askingMode ? (
+          {askingMode ? (
             <div data-testid="mode-confirm" style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <p style={{ margin: 0, fontSize: 15, lineHeight: 1.55, color: "var(--body)" }}>
                 {modeConfirmationCopy(askingMode, runtime)}
@@ -418,9 +363,9 @@ export function ModePicker({
                   {renderMobileSheetRow(dangerMobileOption, true)}
                 </div>
               )}
-              {MODE_RANK[effectiveCeiling] < MODE_RANK.full_access && (
+              {MODE_RANK[ceiling] < MODE_RANK.full_access && (
                 <div style={{ fontSize: 12.5, color: "var(--description)", padding: "0 4px" }}>
-                  当前机器/运行时策略上限：{PERMISSION_MODE_META[effectiveCeiling].shortLabel}
+                  这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
                 </div>
               )}
               {pendingApprovalCount > 0 && (

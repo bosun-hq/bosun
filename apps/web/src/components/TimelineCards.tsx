@@ -1461,11 +1461,10 @@ function formatScopeReason(reason: string): string {
   if (reason.startsWith("explicit_ask_policy:")) {
     return `显式审批策略：${reason.slice("explicit_ask_policy:".length)}`;
   }
-  if (reason.startsWith("profile_consent_required:")) {
-    return `运行时 Profile 确认：${reason.slice("profile_consent_required:".length)}`;
-  }
+  if (reason.startsWith("profile_consent_required:")) return "Antigravity 会在另一台机器上运行";
+  if (reason === "strict_caller_mode") return "父会话的权限是需确认";
   if (reason === "previously_declined_retry") return "曾被拒绝的重试需重新确认";
-  if (reason === "caller_mode_requires_approval") return "父会话为严格审批模式";
+  if (reason === "caller_mode_requires_approval") return "父会话的权限是需确认";
   return reason;
 }
 

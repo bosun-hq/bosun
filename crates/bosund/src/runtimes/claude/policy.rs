@@ -36,20 +36,13 @@ pub(super) fn decide(
         thread: Some(thread.to_owned()),
         runtime_gen: Some(runtime_gen.to_owned()),
     };
-    if mode == PermissionMode::FullAccess {
-        return match ctx.permissions.evaluate(mode, action, &scope) {
-            // As with Codex, only a rule of the person's own still asks here.
-            RuleEffect::Ask if !ctx.permissions.has_ask_rule(action, &scope) => RuleEffect::Allow,
-            effect => effect,
-        };
-    }
-    if manages_session(tool) {
+    if mode != PermissionMode::FullAccess && manages_session(tool) {
         return match ctx.permissions.evaluate(PermissionMode::ApprovalRequired, action, &scope) {
             RuleEffect::Deny => RuleEffect::Deny,
             _ => RuleEffect::Allow,
         };
     }
-    ctx.permissions.evaluate(mode, action, &scope)
+    ctx.permissions.decide(mode, action, &scope)
 }
 
 /// Answers a `PreToolUse` hook. It runs for every call, also those Claude Code would allow itself.

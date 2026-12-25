@@ -7,6 +7,9 @@ import {
   lastMachineOf,
   projectRemote,
   runtimeCatalogs,
+  runtimeModeCap,
+  runtimeModes,
+  strictestMode,
   type BosunDataSource,
   type Machine,
   type ModelChoice,
@@ -214,15 +217,12 @@ export function NewThreadScreen({
   const remote = projectRemote(members, allMachines);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
-  const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
-  const machineCap = activeMachine?.permissionCaps?.[activeRuntimeId] ?? activeMachine?.permissionCap;
-  const modeRank = (m: PermissionMode) =>
-    m === "read_only" ? 0 : m === "approval_required" ? 1 : m === "auto_edit" ? 2 : 3;
-  const effectivePermissionMode: PermissionMode = isNativeProfileRuntime
-    ? "approval_required"
-    : machineCap && modeRank(permissionMode) > modeRank(machineCap)
-      ? machineCap
-      : permissionMode;
+  const machineCap = runtimeModeCap(activeMachine, activeRuntimeId);
+  // A mode picked for another runtime may not exist for this one.
+  const effectivePermissionMode = strictestMode(
+    runtimeModes(activeRuntimeId, "full_access").includes(permissionMode) ? permissionMode : "auto_edit",
+    machineCap,
+  );
 
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
     if (!activeMachine || !effectiveChoice) return;
@@ -407,7 +407,6 @@ export function NewThreadScreen({
               modelChoice={effectiveChoice}
               permissionMode={effectivePermissionMode}
               {...(machineCap ? { permissionCeiling: machineCap } : {})}
-              nativeProfileLocked={isNativeProfileRuntime}
               desktop
               tallInput
               autoFocusOnMount
@@ -552,15 +551,6 @@ export function NewThreadScreen({
             </div>
 
             {machineHint}
-
-            {isNativeProfileRuntime && (
-              <div
-                data-testid="agy-native-profile-notice"
-                className="bosun-new-thread-desktop__notice"
-              >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-              </div>
-            )}
           </div>
         </div>
         {sheets}
@@ -587,22 +577,6 @@ export function NewThreadScreen({
               {desktopTitle}
             </h2>
             {contextNote && <p className="bosun-new-thread__context">{contextNote}</p>}
-            {isNativeProfileRuntime && (
-              <div
-                data-testid="agy-native-profile-notice"
-                style={{
-                  marginTop: 10,
-                  padding: "8px 10px",
-                  borderRadius: 10,
-                  fontSize: 12.5,
-                  color: "var(--info-fg)",
-                  background: "var(--info-bg)",
-                  border: "1px solid var(--info-border)",
-                }}
-              >
-                当前运行时已应用原生配置 <span className="mono">agy_native_default</span> · 生效模式：需确认（approval_required）。哪些操作需要批准由 Antigravity 自己决定，修改文件也可能不经询问。
-              </div>
-            )}
           </div>
 
           <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
@@ -740,7 +714,6 @@ export function NewThreadScreen({
         modelChoice={effectiveChoice}
         permissionMode={effectivePermissionMode}
         {...(machineCap ? { permissionCeiling: machineCap } : {})}
-        nativeProfileLocked={isNativeProfileRuntime}
         desktop={false}
         sendsFiles={Boolean(source.sendsFiles)}
         autoFocusOnMount
