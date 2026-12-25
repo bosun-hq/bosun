@@ -19,6 +19,9 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
     sponsor: false,
     localError: start.localError,
     usageConsent: { decided: true, allowedRuntimes: ["claude", "codex", "agy"], revision: 0 },
+    refusal: undefined as string | undefined,
+    switching: undefined as { from: string; to: string; threads: number } | undefined,
+    threads: [] as Record<string, unknown>[],
     toasts: [] as { id: string; tone: string; title: string; detail?: string }[],
     runtimes: [
       runtime("codex", "Codex", {
@@ -37,7 +40,8 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
             reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 }, usageConsent: core.usageConsent } } }]
         : [],
       projects: [],
-      threads: [],
+      threads: core.threads,
+      ...(core.refusal ? { accountRefusal: core.refusal } : {}),
       attention: [],
       subtasks: [],
       usage: EMPTY_USAGE,
@@ -45,6 +49,7 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
         relayUrl: "ws://127.0.0.1:41237/ws",
         accountUrl: "http://127.0.0.1:41237",
         agentSetupDone: core.setupDone,
+        ...(core.switching ? { accountSwitch: core.switching } : {}),
         ...(core.pending ? { pendingAccount: core.pending } : {}),
         ...(core.offer ? { localMachineOffer: core.offer } : {}),
       },
@@ -56,6 +61,14 @@ export function firstRunBridge(start: { signsIn?: "needs_keys"; localError?: str
   const refuse = (body: Record<string, unknown>) => new Response(JSON.stringify({ ok: false, error: "refused", ...body }), { status: 400 });
   const act = (action: Record<string, unknown>): Record<string, unknown> | Response => {
     switch (action.kind) {
+      case "deleteAccountCopies":
+        core.auth = { kind: "signed_out" };
+        core.refusal = undefined;
+        core.threads = [];
+        return { kind: "ok" };
+      case "answerAccountSwitch":
+        core.switching = undefined;
+        return { kind: "ok" };
       case "startLocalUse":
         if (core.localError) return refuse({ code: core.localError });
         core.auth = { kind: "local_only" };

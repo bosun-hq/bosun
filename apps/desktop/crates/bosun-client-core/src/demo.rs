@@ -947,6 +947,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             local_machine: None,
             agent_setup_done: true,
             pending_account: None,
+            account_switch: None,
             default_workspace_mode: WorkspaceMode::Worktree,
             default_permission_mode: PermissionMode::AutoEdit,
         },
@@ -954,6 +955,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         removed_machine_ids: Vec::new(),
         incoming_tasks: Vec::new(),
         deleted_thread_ids: Vec::new(),
+        account_refusal: None,
     };
 
     recompute_attention(&mut state, &thread_details);

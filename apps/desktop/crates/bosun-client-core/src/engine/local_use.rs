@@ -69,7 +69,7 @@ pub(super) fn clear_local_workspace(d: &mut EngineData) {
 }
 
 impl ClientEngine {
-    fn save_computer_setting(&self, key: &str, value: Value) -> Result<(), EngineError> {
+    pub(super) fn save_computer_setting(&self, key: &str, value: Value) -> Result<(), EngineError> {
         let guard = self.inner.store.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(store) = guard.as_ref() {
             store.set_setting(None, key, value)?;
@@ -79,6 +79,7 @@ impl ClientEngine {
 
     /// Starts the bundled daemon if none runs, and works with it directly.
     pub(super) async fn start_local_use(&self) -> Result<(), EngineError> {
+        self.leave_refused_account().await?;
         let daemon = {
             let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             match d.state.auth_state {

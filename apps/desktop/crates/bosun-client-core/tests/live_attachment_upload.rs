@@ -74,24 +74,6 @@ where
     .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
 }
 
-fn user_messages(engine: &ClientEngine, thread_id: &str) -> Vec<(String, String)> {
-    engine
-        .all_thread_details()
-        .get(thread_id)
-        .map(|d| {
-            d.timeline
-                .iter()
-                .filter_map(|it| match it {
-                    TimelineItemView::UserMessage { id, text, .. } => {
-                        Some((id.clone(), text.clone()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn live_attachments_are_sealed_uploaded_and_referenced_from_the_send_command() {
     run_attachment_flow(false).await;

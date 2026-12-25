@@ -593,6 +593,10 @@ pub enum ClientAction {
         id: String,
     },
     SignOut,
+    /// Deletes what this app still keeps of an account that took this device out.
+    DeleteAccountCopies,
+    /// The answer to `SettingsView::account_switch`.
+    AnswerAccountSwitch { accept: bool },
     StartLocalDaemon,
     /// Reconciles this host's local Bosun daemon against the signed-in account:
     /// reuses an already CLI-paired Mac daemon, refuses foreign/revoked daemons without mutation,
@@ -919,6 +923,11 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .finish(),
             Self::StartLocalUse => f.write_str("StartLocalUse"),
+            Self::AnswerAccountSwitch { accept } => f
+                .debug_struct("AnswerAccountSwitch")
+                .field("accept", accept)
+                .finish(),
+            Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
             Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
             Self::ForgetPendingAccount => f.write_str("ForgetPendingAccount"),
             Self::SendEmailOtp { service_url, email } => f
@@ -2032,6 +2041,8 @@ struct EngineData {
     snapshots: snapshots::Snapshots,
     /// Authenticated HTTP account session retained solely for completing pending device approval.
     pending_account_session: Option<PendingAccountSession>,
+    /// Tells the sign-in that waits whether this computer may leave the account that refused it.
+    switch_answer: Option<oneshot::Sender<bool>>,
     device_profiles: device_profiles::DeviceProfiles,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
@@ -2208,6 +2219,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 device_profiles: Default::default(),
                 pending_account_session: None,
+                switch_answer: None,
                 pending_oauth: None,
                 login_methods_session: None,
                 active_pairing_join: None,
@@ -2530,12 +2542,14 @@ impl ClientEngine {
                 local_machine_offer: None,
                 local_machine: Some(local_machine::this_computer()),
                 agent_setup_done: first_run.agent_setup_done,
+                account_switch: None,
                 pending_account: first_run.pending_account,
                 default_workspace_mode: WorkspaceMode::Worktree,
                 default_permission_mode: PermissionMode::AutoEdit,
             },
             removed_machine_ids: Vec::new(),
             deleted_thread_ids: Vec::new(),
+            account_refusal: None,
             toasts: vec![],
         };
 
@@ -2600,6 +2614,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             device_profiles: Default::default(),
             pending_account_session: None,
+            switch_answer: None,
             pending_oauth: None,
             login_methods_session: None,
             active_pairing_join: None,
@@ -2821,6 +2836,11 @@ impl ClientEngine {
         let profile = client.get_account(&session.session_cookie).await?;
         let now_ms = Utc::now().timestamp_millis().max(0) as u64;
         let login_identity = session.email.trim().to_ascii_lowercase();
+        let next = profile.as_ref().map(|existing| existing.account_id.as_str());
+        if let Err(err) = self.agree_to_switch(next, &session.email).await {
+            let _ = client.sign_out(&session.session_cookie).await;
+            return Err(err);
+        }
 
         // 1. Inspect any resumable first-device stage in protected credentials BEFORE remote mutation.
         let mut staged_journal: Option<StagedFirstDeviceJournal> =
@@ -6115,6 +6135,7 @@ impl ClientEngine {
                 let now_ms = Utc::now().timestamp_millis().max(0) as u64;
                 let fresh_device = create_device(DeviceRole::Client);
                 let trimmed_account = account_id.trim();
+                self.agree_to_switch(Some(trimmed_account), email.as_deref().unwrap_or_default()).await?;
                 let prior_self = load_self_devices(
                     self.inner.credentials.as_ref(),
                     &ws_url,
@@ -6424,6 +6445,15 @@ impl ClientEngine {
                 Ok(ActionOutcome::Ok)
             }
 
+            ClientAction::AnswerAccountSwitch { accept } => {
+                self.answer_switch(accept);
+                Ok(ActionOutcome::Ok)
+            }
+            ClientAction::DeleteAccountCopies => {
+                self.delete_account_copies()?;
+                Ok(ActionOutcome::Ok)
+            }
+
             ClientAction::StartLocalDaemon => {
                 editor::start_local_daemon_service()?;
                 let running = editor::probe_local_daemon().is_some();
@@ -6509,6 +6539,7 @@ impl ClientEngine {
                 d.device_list = DeviceList::new(&account_id).ok();
                 d.keyring = Some(Keyring::new(&account_id));
                 d.local_device_revoked = false;
+                d.state.account_refusal = None;
                 d.devs_synced = false;
                 d.last_devs_after = None;
                 d.grant_cursor = 0;
@@ -6620,6 +6651,7 @@ impl ClientEngine {
             d.device_list = DeviceList::new(&prep.account_id).ok();
             d.keyring = Some(Keyring::new(&prep.account_id));
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
@@ -7207,6 +7239,7 @@ impl ClientEngine {
             d.device_list = verified_list;
             d.keyring = Some(Keyring::new(account_id));
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
@@ -7288,6 +7321,7 @@ impl ClientEngine {
             d.device_list = None;
             d.keyring = None;
             d.local_device_revoked = false;
+            d.state.account_refusal = None;
             d.devs_synced = false;
             d.last_devs_after = None;
             d.grant_cursor = 0;
@@ -8696,6 +8730,44 @@ impl ClientEngine {
         }
     }
 
+    /// Drops what only counts for the connection that just ended.
+    fn connection_lost(&self, d: &mut EngineData) {
+        // Dropping the senders fails every waiting upload with `offline`.
+        d.pending_blob_exchanges.clear();
+        d.devs_synced = false;
+        d.subscribed_threads.clear();
+        d.caught_up_threads.clear();
+        d.thread_meta_subs.clear();
+        d.last_devs_after = None;
+        d.last_grants_after = None;
+        d.last_discs_after = None;
+        d.ended.disconnected();
+        d.snapshots.disconnected();
+        for pending in &mut d.pending_outbound_meta {
+            pending.in_flight_digest = None;
+        }
+        // Clear ephemeral live streaming state on disconnect so reconnect catch-up
+        // restores cleanly from authoritative persisted records without stale fragments.
+        clear_all_ephemeral_streams(d);
+        // The relay may already hold a command from the outbox, so it stays pending and is sent
+        // again under the same id after the reconnect.
+        let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
+            std::mem::take(&mut d.pending_cmd_acks)
+                .into_iter()
+                .partition(|(_, pending)| pending.resend.is_some());
+        d.pending_cmd_acks = kept;
+        for (cmd_id, pending) in failed {
+            if let Ok(store_guard) = self.inner.store.lock()
+                && let Some(store) = store_guard.as_ref()
+            {
+                let _ = store.acknowledge_command(&cmd_id);
+            }
+            let _ = pending
+                .waiter
+                .send(Err(CommandFailure::Rejected("disconnected".into())));
+        }
+    }
+
     /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
     /// another server, can still report that it failed. That says nothing about the connection in use.
     fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
@@ -8775,40 +8847,17 @@ impl ClientEngine {
                         attempt: 1,
                         next_retry_ms,
                     };
-                    // Dropping the senders fails every waiting upload with `offline`.
-                    d.pending_blob_exchanges.clear();
-                    d.devs_synced = false;
-                    d.subscribed_threads.clear();
-                    d.caught_up_threads.clear();
-                    d.thread_meta_subs.clear();
-                    d.last_devs_after = None;
-                    d.last_grants_after = None;
-                    d.last_discs_after = None;
-                    d.ended.disconnected();
-                    d.snapshots.disconnected();
-                    for pending in &mut d.pending_outbound_meta {
-                        pending.in_flight_digest = None;
+                    self.connection_lost(d);
+                }
+                RelayEvent::Refused { code } => {
+                    d.state.connection_state = ConnectionState::Disconnected;
+                    d.local_device_revoked = d.local_device_revoked || code == "revoked";
+                    d.state.account_refusal = Some(code.to_owned());
+                    d.machine_invite = None;
+                    if let Some(relay) = d.relay_handle.take() {
+                        relay.close();
                     }
-                    // Clear ephemeral live streaming state on disconnect so reconnect catch-up
-                    // restores cleanly from authoritative persisted records without stale fragments.
-                    clear_all_ephemeral_streams(d);
-                    // The relay may already hold a command from the outbox, so it stays pending and is sent
-                    // again under the same id after the reconnect.
-                    let (kept, failed): (HashMap<_, _>, HashMap<_, _>) =
-                        std::mem::take(&mut d.pending_cmd_acks)
-                            .into_iter()
-                            .partition(|(_, pending)| pending.resend.is_some());
-                    d.pending_cmd_acks = kept;
-                    for (cmd_id, pending) in failed {
-                        if let Ok(store_guard) = self.inner.store.lock()
-                            && let Some(store) = store_guard.as_ref()
-                        {
-                            let _ = store.acknowledge_command(&cmd_id);
-                        }
-                        let _ = pending
-                            .waiter
-                            .send(Err(CommandFailure::Rejected("disconnected".into())));
-                    }
+                    self.connection_lost(d);
                 }
                 RelayEvent::Message(msg) => match msg {
                     RelayWireMessage::Devs { entries, .. } => {
@@ -9511,6 +9560,7 @@ fn apply_verified_dev_entries(
             d.machine_invite = None;
         }
         if d.local_device_revoked && !was_revoked {
+            d.state.account_refusal = Some("revoked".into());
             push_toast(
                 &mut d.state,
                 NoticeTone::Error,
@@ -11185,6 +11235,7 @@ fn restore_verified_state_from_store(
                     .get(&d.identity.device)
                     .is_some_and(|info| info.revoked_seq.is_some());
                 if d.local_device_revoked {
+                    d.state.account_refusal = Some("revoked".into());
                     warnings.push((
                         "当前设备已被撤权".into(),
                         "离线缓存已以只读方式恢复，无法向中继发送新命令或元数据。".into(),

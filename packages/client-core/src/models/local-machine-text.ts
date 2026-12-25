@@ -10,6 +10,7 @@ const LOCAL_MACHINE_ERROR: Readonly<Record<string, readonly [problem: string, fi
   local_not_online: ["这台电脑已经加入账号，但还没有上线。", "请稍等片刻再重试。"],
   local_in_use: ["这台电脑上的 Bosun 已经在用别的登录。", "请登录原来的账号继续使用。"],
   local_switch_failed: ["这台电脑还没有换过来。", "请重试。"],
+  switch_declined: ["没有换账号。", "原来账号的会话副本还在这台电脑上。"],
   account_unreachable: ["连不上 Bosun 服务器。", "请检查网络，再试一次。"],
 };
 

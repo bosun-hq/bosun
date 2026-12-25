@@ -43,6 +43,7 @@ import {
   parseSingleFileChange,
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
+import type { LeftCopies } from "./web-session-auth.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
@@ -388,6 +389,13 @@ interface RustThreadDetail {
   itemRuntimes?: Record<string, string>;
 }
 
+/** A sign-in to another account waits until the person agrees that this computer leaves the old one. */
+export interface AccountSwitch {
+  from: string;
+  to: string;
+  threads: number;
+}
+
 interface RustAppState {
   connectionState: unknown;
   authState: unknown;
@@ -446,9 +454,12 @@ interface RustAppState {
     localMachine?: LocalMachineInfo;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
+    accountSwitch?: AccountSwitch;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
+  /** The server refused this device for good: it was removed (`revoked`), or the account is closed (`disabled`). */
+  accountRefusal?: string;
   toasts?: {
     id: string;
     tone: string;
@@ -1059,6 +1070,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   }
 
   private applySnapshot(payload: BridgeSnapshotPayload): void {
+    const refusedBefore = this.accountRefusal() !== undefined;
     this.snapshot = payload;
     this.relayUrl = payload.state.settings?.relayUrl;
     this.accountUrl = payload.state.settings?.accountUrl;
@@ -1109,6 +1121,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     }
     // Previews belong to the signed-in account's verified records.
     if (this._authStateKind === "signed_out") this.artifactPreviewCache.clear();
+    const refusal = this.accountRefusal();
+    if (refusal && !refusedBefore) this.emit({ type: "auth_error", ...refusal });
     this.emit({ type: "connection", state: this.connection() });
     this.emit({ type: "machines" });
     this.emit({ type: "threads" });
@@ -3049,6 +3063,31 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async reconnect(): Promise<void> {
     if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
     await this.connectDesktopRelay(this.relayUrl);
+  }
+
+  /** Why the server takes this device no more. The app has stopped connecting by then. */
+  accountRefusal(): { code: string; message: string } | undefined {
+    const code = this.snapshot?.state.accountRefusal;
+    if (!code || this._authStateKind !== "signed_in") return undefined;
+    return {
+      code,
+      message: code === "disabled" ? "该账号已被停用，请重新登录。" : "这台设备已被移出账号，请重新登录。",
+    };
+  }
+
+  /** What the app still keeps of the account that refused this device. */
+  leftCopies(): LeftCopies | undefined {
+    const threads = this.accountRefusal() ? this.snapshot?.state.threads.length ?? 0 : 0;
+    if (threads === 0) return undefined;
+    return { threads, remove: async () => void (await this.dispatchAction({ kind: "deleteAccountCopies" })) };
+  }
+
+  accountSwitch(): AccountSwitch | undefined {
+    return this.snapshot?.state.settings?.accountSwitch;
+  }
+
+  async answerAccountSwitch(accept: boolean): Promise<void> {
+    await this.dispatchAction({ kind: "answerAccountSwitch", accept });
   }
 
   async signOutDesktop(): Promise<void> {
