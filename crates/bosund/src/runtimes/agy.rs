@@ -1579,6 +1579,10 @@ impl RuntimeAdapter for AgyAcpAdapter {
                 (_, true) => "interrupted",
                 _ => "run_ended",
             };
+            let silent_decline = link.take_unanswered_decline();
+            if silent_decline && !stopped && res.as_ref().is_ok_and(|value| value["stopReason"] != "cancelled") {
+                link.tell_ended_by_decline();
+            }
             link.turn_ends(reason, res.is_ok() && !stopped).await;
             let (accumulated, saw_usage_event, context) =
                 forwarder.await.unwrap_or_else(|_| (String::new(), false, None));
