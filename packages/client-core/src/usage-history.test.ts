@@ -103,6 +103,28 @@ describe("usage history of the machines", () => {
     expect(all.capabilities.notes?.join()).toContain("75%");
   });
 
+  test("shows what the daemon says a model cost, so that the rows add up to the total", () => {
+    const row = { day: DAY, runtime: "codex", account: null, input: 500, output: 50, cacheRead: 0, cacheWrite: 0 };
+    const rows = (...costs: unknown[]) => ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"].map((model, i) =>
+      ({ ...row, model, input: 500 - i, ...(costs[i] === undefined ? {} : { costUsd: costs[i] }) }));
+    const show = (models: object[]) => usageHistory([machine("mac", { usage: report([{ input: 1500, output: 150, costUsd: 7, unpriced: 1 }], { models }) })], ALL, NOW).models;
+    // A daemon with an older price list leaves out what this client could price.
+    expect(show(rows(5, 2, null)).map(m => [m.model, m.costUsd])).toEqual([["gpt-6.2-sol", 5], ["gpt-6.1-sol", 2], ["gpt-6-luna", null]]);
+    // An older daemon says nothing, and a broken number does not hide the row.
+    for (const m of show(rows(undefined, -1, "2"))) expect(m.costUsd).toBeGreaterThan(0);
+  });
+
+  test("leaves the cost open where nothing has a price", () => {
+    const usage = report([
+      { input: 10, output: 0, costUsd: 0, unpriced: 2 },
+      { input: 10, output: 0, costUsd: 3, unpriced: 1, runtime: "claude" },
+    ]);
+    const all = usageHistory([machine("mac", { usage })], ALL, NOW);
+    expect(all.buckets.at(-1)).toMatchObject({ byRuntimeTokens: { Codex: 10, "Claude Code": 10 }, byRuntimeCost: { "Claude Code": 3 } });
+    expect(all.buckets.at(-1)!.byRuntimeCost).not.toHaveProperty("Codex");
+    expect(all.capabilities).toMatchObject({ costAvailable: true, notes: ["有 3 次请求没有价格，没有算进费用。"] });
+  });
+
   test("does not turn missing prices or missing history into zeros", () => {
     const free = usageHistory([machine("mac", { usage: report([{ input: 10, output: 0, costUsd: 0, unpriced: 2 }]) })], ALL, NOW);
     expect(free.capabilities).toMatchObject({ historyAvailable: true, costAvailable: false, tokenSplitAvailable: false });

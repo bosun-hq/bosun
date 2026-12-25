@@ -11,6 +11,7 @@ import {
   type MachineId,
   type QuotaLimitItem,
   type RuntimeLabel,
+  type UsageBucket,
   type UsageChartStyle,
   type UsageMetric,
   type UsageRange,
@@ -58,8 +59,25 @@ export interface UsageController {
   onClose: () => void;
 }
 
-function metricValue(amount: number, metric: UsageMetric): string {
+function metricValue(amount: number | null, metric: UsageMetric): string {
+  if (amount === null) return "—";
   return metric === "cost" ? formatMoney(amount) : compactNumber(amount);
+}
+
+/** The sum over buckets and runtimes, or null when they hold usage but no price for any of it. */
+function metricSum(buckets: readonly UsageBucket[], runtimes: readonly RuntimeLabel[], metric: UsageMetric): number | null {
+  let sum = 0;
+  let priced = false;
+  let used = false;
+  for (const b of buckets) {
+    for (const rt of runtimes) {
+      const value = (metric === "cost" ? b.byRuntimeCost : b.byRuntimeTokens)[rt];
+      sum += value ?? 0;
+      priced ||= value !== undefined;
+      used ||= (b.byRuntimeTokens[rt] ?? 0) > 0;
+    }
+  }
+  return priced || !used ? sum : null;
 }
 
 // ---- Desktop SegGroup & FilterMenu (`apps/client/src/ui/usage/UsageBar.tsx`) ----
@@ -384,10 +402,7 @@ function SwimlanesChart({
           <span style={{ fontWeight: 500, color: "var(--title)" }}>{activeBucket.label}</span>
           <span>
             {runtimes
-              .map(rt => {
-                const map = metric === "cost" ? activeBucket.byRuntimeCost : activeBucket.byRuntimeTokens;
-                return `${runtimeMeta(rt).shortLabel} ${metricValue(map[rt] ?? 0, metric)}`;
-              })
+              .map(rt => `${runtimeMeta(rt).shortLabel} ${metricValue(metricSum([activeBucket], [rt], metric), metric)}`)
               .join(" · ")}
           </span>
         </div>
@@ -417,7 +432,7 @@ function SwimlanesChart({
                 </span>
               </div>
               <span className="tabular" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)" }}>
-                {metricValue(rtTotal, metric)}
+                {metricValue(metricSum(buckets, [rt], metric), metric)}
               </span>
             </div>
 
@@ -439,7 +454,7 @@ function SwimlanesChart({
                   <button
                     key={b.key}
                     type="button"
-                    aria-label={`${rt} ${b.label} ${metricValue(val, metric)}`}
+                    aria-label={`${rt} ${b.label} ${metricValue(metricSum([b], [rt], metric), metric)}`}
                     onClick={() => setSelectedIdx(prev => (prev === bIdx ? null : bIdx))}
                     onMouseEnter={() => setSelectedIdx(bIdx)}
                     style={{
@@ -552,7 +567,7 @@ function StackedBarsChart({
                 </span>
               </div>
               <div className="tabular" style={{ fontSize: 14, fontWeight: 600, color: "var(--title)", marginTop: 4 }}>
-                {metricValue(val, metric)}
+                {metricValue(metricSum(buckets, [rt], metric), metric)}
               </div>
               <div className="tabular" style={{ fontSize: 11, color: "var(--description)" }}>
                 {formatPercent(val / grandTotal)}
@@ -566,11 +581,7 @@ function StackedBarsChart({
         <div className="bosun-usage-hover-strip tabular">
           <span style={{ fontWeight: 600, color: "var(--title)" }}>{hovered.label}</span>
           <span>
-            合计{" "}
-            {metricValue(
-              runtimes.reduce((acc, rt) => acc + ((metric === "cost" ? hovered.byRuntimeCost : hovered.byRuntimeTokens)[rt] ?? 0), 0),
-              metric,
-            )}
+            合计 {metricValue(metricSum([hovered], runtimes, metric), metric)}
           </span>
         </div>
       )}
@@ -724,7 +735,7 @@ function CumulativeMatrixChart({
                     return (
                       <span
                         key={b.key}
-                        title={`${rt} · ${b.label}: ${metricValue(v, metric)}`}
+                        title={`${rt} · ${b.label}: ${metricValue(metricSum([b], [rt], metric), metric)}`}
                         style={{
                           flex: "1 1 0",
                           height: 18,
@@ -780,14 +791,14 @@ function DesktopDetailTable({
         const rts = data.activeRuntimes.filter(
           rt => (b.byRuntimeCost[rt] ?? 0) > 0 || (b.byRuntimeTokens[rt] ?? 0) > 0,
         );
-        const cost = rts.reduce((s, rt) => s + (b.byRuntimeCost[rt] ?? 0), 0);
+        const cost = metricSum([b], rts, "cost");
         const tokens = rts.reduce((s, rt) => s + (b.byRuntimeTokens[rt] ?? 0), 0);
-        const val = priced ? cost : tokens;
+        const val = priced ? cost ?? 0 : tokens;
         return {
           key: b.key,
           label: b.label,
           runtimes: rts,
-          cost: Number(cost.toFixed(2)),
+          cost: cost === null ? null : Number(cost.toFixed(2)),
           tokens,
           share: grand > 0 ? val / grand : 0,
         };

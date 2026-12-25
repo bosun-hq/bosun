@@ -11,7 +11,7 @@ export type UsageHistory = Pick<UsageSnapshot,
   capabilities: NonNullable<UsageSnapshot["capabilities"]>;
 };
 
-interface ModelTokens { model: string; input: number; output: number; cacheRead: number; cacheWrite: number }
+interface ModelTokens { model: string; input: number; output: number; cacheRead: number; cacheWrite: number; costUsd?: number | null }
 
 /** What one machine reports for one runtime in one day or hour, all accounts together. */
 interface Slot { tokens: number; requests: number; unpriced: number; costUsd: number; models: ModelTokens[] }
@@ -141,7 +141,8 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
     const { label } = runtimeMeta(rt);
     const bucket = buckets.get(key)!;
     seen.add(label);
-    bucket.byRuntimeCost[label] = (bucket.byRuntimeCost[label] ?? 0) + slot.costUsd;
+    // Usage without any price leaves the cost open.
+    if (slot.unpriced < slot.requests) bucket.byRuntimeCost[label] = (bucket.byRuntimeCost[label] ?? 0) + slot.costUsd;
     bucket.byRuntimeTokens[label] = (bucket.byRuntimeTokens[label] ?? 0) + slot.tokens;
     totalCostUsd += slot.costUsd;
     totalTokens += slot.tokens;
@@ -151,7 +152,8 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
       const id = `${rt}/${m.model}`;
       const row = models.get(id) ?? { model: m.model, runtime: label, costUsd: null, tokens: 0, shareCost: 0, shareTokens: 0 };
       models.set(id, row);
-      const cost = estimateUsageBucketUsd(m.model, m);
+      // An older daemon does not say what a model cost. The estimate misses long prompts and 1-hour cache writes.
+      const cost = m.costUsd === undefined ? estimateUsageBucketUsd(m.model, m) : m.costUsd;
       if (cost !== null) row.costUsd = (row.costUsd ?? 0) + cost;
       row.tokens += m.input + m.output;
       split.cacheRead += m.cacheRead;
@@ -195,7 +197,7 @@ export function usageHistory(machines: readonly Machine[], filter: UsageFilter, 
 
   const splitTotal = split.cacheRead + split.cacheWrite + split.output + split.uncachedInput;
   const estimated = [...models.values()].reduce((sum, row) => sum + (row.costUsd ?? 0), 0);
-  // Estimates ignore long prompts and speed, so together they can pass the reported total.
+  // Estimates can together pass the reported total.
   const costBase = Math.max(estimated, totalCostUsd);
   for (const row of models.values()) {
     row.shareCost = costBase > 0 ? (row.costUsd ?? 0) / costBase : 0;

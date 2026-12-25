@@ -1751,6 +1751,9 @@ pub struct PersistedTurnUsage {
 
 static NEXT_USAGE_STORE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// In place of a file time: the cached row of the file must be made again.
+pub const USAGE_CACHE_READ_AGAIN: i64 = -1;
+
 pub struct UsageStore {
     conn: Mutex<Connection>,
     store_id: u64,
@@ -1811,7 +1814,8 @@ impl UsageStore {
              );
              CREATE TABLE IF NOT EXISTS usage_request_owner (
                request BLOB PRIMARY KEY,
-               file    INTEGER NOT NULL
+               file    INTEGER NOT NULL,
+               size    INTEGER NOT NULL DEFAULT 0
              ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS recorded_turn_usage (
                id                    INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1833,6 +1837,9 @@ impl UsageStore {
              CREATE INDEX IF NOT EXISTS idx_recorded_turn_usage_ts
                ON recorded_turn_usage(ts_ms, id);",
         )?;
+        if conn.prepare("SELECT size FROM usage_request_owner").is_err() {
+            conn.execute("ALTER TABLE usage_request_owner ADD COLUMN size INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             store_id: NEXT_USAGE_STORE_ID.fetch_add(1, Ordering::Relaxed),
@@ -2137,30 +2144,47 @@ impl UsageStore {
     }
 
     /// Says for each request whether `file` is the one that counts it. The first file to name a
-    /// request keeps it, also across restarts, until that file is no longer one of `known`.
+    /// request keeps it, also across restarts, until that file is no longer one of `known` or a
+    /// larger copy of the request turns up. Only a file that can be read again, one with a path in
+    /// `known`, gives a request up. Those files are returned, and their cached rows are outdated.
     pub fn claim_usage_requests(
         &self,
         file: i64,
-        requests: &[[u8; 16]],
-        known: &HashSet<i64>,
-    ) -> Result<Vec<bool>, StoreError> {
+        requests: &[([u8; 16], u64)],
+        known: &HashMap<i64, Option<String>>,
+    ) -> Result<(Vec<bool>, HashSet<i64>), StoreError> {
         let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut owned = Vec::with_capacity(requests.len());
+        let mut losers: HashSet<i64> = HashSet::new();
         {
-            let mut find = tx.prepare_cached("SELECT file FROM usage_request_owner WHERE request = ?1")?;
-            let mut take = tx.prepare_cached("INSERT OR REPLACE INTO usage_request_owner VALUES (?1, ?2)")?;
-            for request in requests {
-                let owner: Option<i64> = find.query_row([request.as_slice()], |r| r.get(0)).optional()?;
-                let is_ours = owner.is_none_or(|owner| owner == file || !known.contains(&owner));
-                if is_ours && owner != Some(file) {
-                    take.execute(params![request.as_slice(), file])?;
+            let mut find = tx.prepare_cached("SELECT file, size FROM usage_request_owner WHERE request = ?1")?;
+            let mut take = tx.prepare_cached("INSERT OR REPLACE INTO usage_request_owner (request, file, size) VALUES (?1, ?2, ?3)")?;
+            for (request, size) in requests {
+                let size = i64::try_from(*size).unwrap_or(i64::MAX);
+                let owner: Option<(i64, i64)> =
+                    find.query_row([request.as_slice()], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+                let is_ours = owner.is_none_or(|(owner, owner_size)| {
+                    owner == file
+                        || match known.get(&owner) {
+                            None => true,
+                            Some(None) => false,
+                            Some(Some(_)) if size > owner_size => losers.insert(owner) || true,
+                            Some(Some(_)) => false,
+                        }
+                });
+                if is_ours && owner != Some((file, size)) {
+                    take.execute(params![request.as_slice(), file, size])?;
                 }
                 owned.push(is_ours);
             }
+            let mut outdate = tx.prepare_cached("UPDATE usage_file_cache SET mtime_ns = ?2 WHERE path = ?1")?;
+            for path in losers.iter().filter_map(|loser| known.get(loser)?.as_ref()) {
+                outdate.execute(params![path, USAGE_CACHE_READ_AGAIN])?;
+            }
         }
         tx.commit()?;
-        Ok(owned)
+        Ok((owned, losers))
     }
 
     /// Upserts a batch of compact per-file usage summaries in a single SQLite transaction.
