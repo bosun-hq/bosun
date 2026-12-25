@@ -18,7 +18,10 @@ const SCRIPT: &str = include_str!("page_storage.js");
 type Values = BTreeMap<String, String>;
 
 struct Saved {
+    /// How often the page was handed out. Not every copy is shown: a service worker fetches one for itself.
     revision: u64,
+    /// The newest page that sent something, which each does as it starts.
+    shown: u64,
     values: Values,
 }
 
@@ -41,7 +44,7 @@ impl PageStorage {
             .unwrap_or_default();
         Self {
             path,
-            saved: Mutex::new(Saved { revision: 0, values }),
+            saved: Mutex::new(Saved { revision: 0, shown: 0, values }),
             launch: uuid::Uuid::new_v4().simple().to_string(),
         }
     }
@@ -49,7 +52,6 @@ impl PageStorage {
     /// The JavaScript that fills `localStorage`, safe inside a `<script>`.
     pub fn script(&self) -> String {
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-        // What an earlier page still sends must not replace what this one writes.
         saved.revision += 1;
         let start = json!({ "launch": self.launch, "page": saved.revision, "values": saved.values }).to_string();
         let start = start.replace('<', "\\u003c").replace('\u{2028}', "\\u2028").replace('\u{2029}', "\\u2029");
@@ -67,9 +69,11 @@ impl PageStorage {
             return Ok(false);
         };
         let mut saved = self.saved.lock().unwrap_or_else(|e| e.into_inner());
-        if sent.page != saved.revision {
+        // What an earlier page still sends must not replace what a later one wrote.
+        if sent.page < saved.shown || sent.page > saved.revision {
             return Ok(false);
         }
+        saved.shown = sent.page;
         if saved.values == sent.values {
             return Ok(true);
         }
@@ -110,10 +114,16 @@ mod tests {
         let storage = PageStorage::open(Some(dir.clone()));
         let script = storage.script();
         assert!(script.contains("theme") && !script.contains("</script>"));
+        let send = |script: &str, theme: &str| {
+            storage.save(json!({ "page": page(script), "values": { "theme": theme } }).to_string().as_bytes()).unwrap()
+        };
+        assert!(send(&script, "light"));
+        // A copy that nobody opened does not end the page.
+        let next = storage.script();
+        assert!(send(&script, "dark"));
         // A page that was replaced is late.
-        let _ = storage.script();
-        let late = json!({ "page": page(&script), "values": {} }).to_string();
-        assert!(!storage.save(late.as_bytes()).unwrap());
+        assert!(send(&next, "theme"));
+        assert!(!send(&script, "late"));
         assert!(!storage.save(b"[]").unwrap());
         assert!(PageStorage::open(Some(dir.clone())).script().contains("theme"));
         let _ = std::fs::remove_dir_all(dir);
