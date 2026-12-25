@@ -120,8 +120,9 @@ test("Codex: account-linked custom rollouts allow only exact public IDs, never n
   });
   const model = "gpt-6.3-astra";
   expect(parseCodexLine(record(model), start()).usage?.publicModel).toBe(model);
+  expect(parseCodexLine(record("codex-auto-review"), start()).usage?.publicModel).toBe("codex-auto-review");
   for (const alias of ["private/" + model, "openai/" + model, model + "-2026-12-11", model + "[1m]",
-    "gpt-6.3.3141-astra", "claude-sonnet-4-6", "codex-auto-review", "ft:" + model, "constructor"]) {
+    "gpt-6.3.3141-astra", "claude-sonnet-4-6", "private-auto-review", "ft:" + model, "constructor"]) {
     expect(parseCodexLine(record(alias), start()).usage?.publicModel).toBeNull();
   }
   for (const extra of [{ creator_user_id: null }, { creator_account_id: null }, { model_provider: "gateway" },
