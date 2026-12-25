@@ -1094,6 +1094,16 @@ a:focus-visible,
 .diff-line--add .diff-gutter { background: var(--diff-add-gutter); color: var(--diff-add-fg); }
 .diff-line--del .diff-gutter { background: var(--diff-del-gutter); color: var(--diff-del-fg); }
 .diff-code { flex: 1; min-width: 0; padding-right: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.diff-line--add [data-changed] { background: var(--diff-add-emphasis); }
+.diff-line--del [data-changed] { background: var(--diff-del-emphasis); }
+.diff-box__path { flex: 1; min-width: 0; font-weight: 500; color: var(--title); }
+.diff-box__counts { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.diff-box__open { display: inline-flex; align-items: center; justify-content: center; width: 24px; height: 24px; border-radius: 6px; color: var(--description); }
+.diff-box__open:hover { background: var(--fill); color: var(--title); }
+/* 并排 */
+.diff-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+.diff-row > :first-child { border-right: 1px solid var(--fill-strong); }
+.diff-empty { background: repeating-linear-gradient(135deg, transparent 0 4.66px, var(--fill-medium) 4.66px 5.66px); }
 
 /* Notes on diff lines */
 .diff-line--note {

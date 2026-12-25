@@ -1,6 +1,8 @@
-import { Fragment, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
+import { pathInProject } from "../files/paths.ts";
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
+import { MessageLinksContext } from "../markdown/context.ts";
 import { edgesOf, listScrolls, nextFollowing, PIN_MS, START_EDGES } from "../timeline/step-scroll.ts";
 import { TICKER_IDLE, tickerStep, type TickerState } from "../timeline/run-ticker.ts";
 import {
@@ -122,6 +124,8 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
   const state = callState(call, turn, thought?.mode === "streaming");
   const exit = !call.noMatches && call.exitCode ? call.exitCode : undefined;
   const icon = tileIcon(call);
+  const { openFile, pictures } = useContext(MessageLinksContext);
+  const file = openFile && call.path && call.kind !== "list" && call.kind !== "search" ? pathInProject(call.path, pictures?.projectRoot ?? "") : undefined;
   const line: ReactNode = thought
     ? thought.mode === "none" ? "" : thought.label
     : call.description ?? (call.verb
@@ -147,22 +151,29 @@ function CallLine({ call, tiled, turn }: { call: ToolCall; tiled: boolean; turn:
   );
   return (
     <div className="work-step" data-testid={`tool-step:${call.id}`}>
-      {canOpen ? (
-        <button
-          type="button"
-          className="work-line"
-          data-running={state === "running" || undefined}
-          data-thought={thought ? true : undefined}
-          aria-expanded={open}
-          aria-label={words}
-          title={call.path}
-          onClick={() => setChosen(!open)}
-        >
-          {row}
-        </button>
-      ) : (
-        <div className="work-line" data-thought="true">{row}</div>
-      )}
+      <div className="work-step__row">
+        {canOpen ? (
+          <button
+            type="button"
+            className="work-line"
+            data-running={state === "running" || undefined}
+            data-thought={thought ? true : undefined}
+            aria-expanded={open}
+            aria-label={words}
+            title={call.path}
+            onClick={() => setChosen(!open)}
+          >
+            {row}
+          </button>
+        ) : (
+          <div className="work-line" data-thought="true">{row}</div>
+        )}
+        {file && (
+          <button type="button" className="work-icon" data-testid={`call-open-file:${call.id}`} aria-label={`查看文件 ${file}`} title={`查看文件 ${file}`} onClick={() => openFile!(file)}>
+            <Icon name="file" size={12} />
+          </button>
+        )}
+      </div>
       {call.attachments && <div className="work-files"><MessageFiles itemId={call.id} files={call.attachments} /></div>}
       {open && (thought
         ? <div className="work-detail"><p className="work-thought">{opens(thought) ? thought.text : ""}</p></div>

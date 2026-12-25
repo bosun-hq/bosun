@@ -44,6 +44,8 @@ import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswer
 import { PromptNav } from "../components/PromptNav.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 import { MessageLinksContext } from "../markdown/context.ts";
+import { canBrowseFiles } from "../files/paths.ts";
+import { usePanelOpeners } from "../state/panel-openers.ts";
 import "../styles/timeline.css";
 import type { ProjectTool } from "./TasksTab.tsx";
 import { LinkedThreads } from "../components/ThreadLinks.tsx";
@@ -187,10 +189,18 @@ export function ThreadScreen({
   const [batchBusy, setBatchBusy] = useState(false);
   const [findQuery, setFindQuery] = useState("");
   const { path: projectRoot = "", workspaceMode, machineName = "" } = snapshot?.summary.location ?? {};
+  // The openers are new functions on every render of the app, and each link and each tool row reads this context.
+  const openers = usePanelOpeners();
+  const latestOpeners = useRef(openers);
+  latestOpeners.current = openers;
+  const opensFiles = Boolean(openers.openFile && snapshot && canBrowseFiles(source, snapshot.summary));
+  const opensDiff = Boolean(openers.openDiff);
   const messageLinks = useMemo(() => ({
     ...(onOpenThread ? { openThread: (id: string) => onOpenThread(id as ThreadId) } : {}),
     pictures: { source, threadId, projectRoot, scratch: workspaceMode === "scratch", machine: machineName },
-  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName]);
+    ...(opensFiles ? { openFile: (path: string, line?: number) => latestOpeners.current.openFile?.(threadId, path, line) } : {}),
+    ...(opensDiff ? { openDiff: (path: string) => latestOpeners.current.openDiff?.(threadId, path) } : {}),
+  }), [onOpenThread, source, threadId, projectRoot, workspaceMode, machineName, opensFiles, opensDiff]);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const findInputRef = useRef<HTMLInputElement | null>(null);

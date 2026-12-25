@@ -1113,17 +1113,18 @@ export function recordRecentFileInMap(
 
 export function fileListErrorMessage(
   error: unknown,
-  context: { machineName: string; machineOnline: boolean; connection: ConnectionState },
+  context: { machineName: string; machineOnline: boolean; connection: ConnectionState; /** What the files are for. */ verb?: string },
 ): { message: string; retryable: boolean } {
   const code = typeof error === "object" && error !== null && "code" in error && typeof (error as { code?: unknown }).code === "string"
     ? (error as { code: string }).code
     : "";
   const host = context.machineName || "目标机器";
+  const verb = context.verb ?? "引用";
   if (code === "offline" || context.connection !== "connected") {
-    return { message: "当前离线，恢复连接后可引用文件", retryable: true };
+    return { message: `当前离线，恢复连接后可${verb}文件`, retryable: true };
   }
   if (!context.machineOnline) {
-    return { message: `${host} 离线，上线后可引用文件`, retryable: true };
+    return { message: `${host} 离线，上线后可${verb}文件`, retryable: true };
   }
   if (code === "denied" || code === "not_client") {
     return { message: "没有权限读取该项目的文件列表", retryable: true };

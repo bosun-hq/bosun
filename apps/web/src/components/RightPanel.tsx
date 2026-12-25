@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ArtifactItem, ThreadId } from "@bosun/client-core";
 import { shortcutHint } from "../state/shortcuts.ts";
 import {
@@ -25,17 +25,7 @@ import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import "../styles/right-panel.css";
 
-export interface PanelOpeners {
-  /** Opens a project file of the thread, at a line when one is given. */
-  openFile?: (threadId: ThreadId, path: string, line?: number) => void;
-  /** Opens what the thread changed, at a file when one is given. */
-  openDiff?: (threadId: ThreadId, path?: string) => void;
-}
-
-const Openers = createContext<PanelOpeners>({});
-export const PanelOpenersProvider = Openers.Provider;
-/** What can be opened in the right panel from here. An opener is missing where there is no such view, so its button is not drawn. */
-export const usePanelOpeners = (): PanelOpeners => useContext(Openers);
+export { PanelOpenersProvider, usePanelOpeners, type PanelOpeners } from "../state/panel-openers.ts";
 
 const viewOf = (kind: PanelTab["kind"]): PanelView | undefined => PANEL_VIEWS.find(entry => entry.kind === kind);
 export const hasPanelView = (kind: PanelTab["kind"]): boolean => viewOf(kind) !== undefined;

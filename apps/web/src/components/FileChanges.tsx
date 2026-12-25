@@ -1,9 +1,11 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 import type { ThreadId, UnifiedFileDiff } from "@bosun/client-core";
 
+import { pathInProject } from "../files/paths.ts";
 import { copyText, useFlash } from "../markdown/CodeBlock.tsx";
+import { MessageLinksContext } from "../markdown/context.ts";
 import type { ChangedFile, FileChange, WorkRow } from "../timeline/work.ts";
-import { DiffView } from "./DiffView.tsx";
+import { DiffView, firstChangedLine } from "./DiffView.tsx";
 import { Icon } from "./Icon.tsx";
 import { StateMark } from "./ToolCalls.tsx";
 
@@ -45,6 +47,8 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
   const running = change.status === "running" && turn;
   const note = change.status === "ok" || running ? "" : notes[change.status];
   const { diff } = change;
+  const { openFile, openDiff, pictures } = useContext(MessageLinksContext);
+  const place = change.kind === "delete" ? undefined : pathInProject(diff.movedTo ?? change.path, pictures?.projectRoot ?? "");
   const verb = diff.movedTo ? "重命名" : verbs[change.kind];
   const name = nameOf(change.path);
   return (
@@ -76,6 +80,16 @@ function FileCard({ change, turn, nested, notesFor }: { change: FileChange; turn
         {!diff.truncated && <button type="button" className="work-quiet" onClick={() => void copyText(patchText(diff)).then(() => flash("ok"), () => flash("failed"))}>
           {copied === "ok" ? "已复制" : copied === "failed" ? "复制失败" : "复制 diff"}
         </button>}
+        {openDiff && change.status !== "failed" && change.status !== "interrupted" && (
+          <button type="button" className="work-icon" data-testid={`file-open:${change.id}`} aria-label={`在差异面板中查看 ${name}`} title="在差异面板中查看" onClick={() => openDiff(change.path)}>
+            <Icon name="diff" size={14} />
+          </button>
+        )}
+        {openFile && place && (
+          <button type="button" className="work-icon" data-testid={`file-view:${change.id}`} aria-label={`查看文件 ${name}`} title="查看文件" onClick={() => openFile(place, firstChangedLine(diff))}>
+            <Icon name="file" size={14} />
+          </button>
+        )}
       </div>
       {open && <div className="work-diff"><DiffView diff={diff} bare {...(notesFor ? { notesFor } : {})} /></div>}
     </>

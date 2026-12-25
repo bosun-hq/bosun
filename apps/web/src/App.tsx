@@ -98,6 +98,7 @@ import {
   type UsageController,
 } from "./screens/UsageTab.tsx";
 import { clearPictures } from "./state/pictures.ts";
+import { clearFilePreviews } from "./files/useFilePreview.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
 import { OpeningThreads } from "./components/Loading.tsx";
@@ -726,6 +727,7 @@ function BosunShell({
     if (activeSource?.accountId) clearDrafts();
     clearRecentFiles();
     clearPictures();
+    clearFilePreviews();
     setActiveThreadId(null);
     setFocusItemId(null);
     setTab("threads");
