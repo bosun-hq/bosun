@@ -907,6 +907,7 @@ export function DesktopSettingsPage({
                           dev.securityCode.length > 0
                             ? `${isDemo ? "示例指纹" : "安全码"} ${dev.securityCode.slice(0, 4).join(" ")}`
                             : null,
+                          dev.addedAt > 0 ? `${new Date(dev.addedAt).toLocaleDateString("zh-CN")} 添加` : null,
                         ]
                           .filter(Boolean)
                           .join(" · ")}

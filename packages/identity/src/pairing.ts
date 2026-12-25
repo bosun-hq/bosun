@@ -85,7 +85,7 @@ function accountCheckpoint(raw: unknown, account: string): Checkpoint {
 }
 
 const UNSAFE_DISPLAY_CHARS = /[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/;
-const displayName = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 256 && !UNSAFE_DISPLAY_CHARS.test(value);
+export const displayName = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= 256 && !UNSAFE_DISPLAY_CHARS.test(value);
 const accountHintValue = (value: unknown) => typeof value === "string" && value.length > 0 && value.length <= 128 && !UNSAFE_DISPLAY_CHARS.test(value);
 const abortCode = (value: unknown) => typeof value === "string" && /^[a-z_]{1,64}$/.test(value);
 

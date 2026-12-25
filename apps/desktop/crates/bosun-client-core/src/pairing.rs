@@ -29,6 +29,7 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use url::Url;
 
 use crate::account_http::{AccountHttpClient, AccountHttpError};
+use crate::device_name::is_safe_display_name;
 #[cfg(unix)]
 use crate::editor;
 use crate::relay::{
@@ -124,22 +125,6 @@ fn pairing_context_invite(relay_ws_url: &str, rv: &[u8; 16]) -> Result<Vec<u8>, 
         "joiner": null,
     }))
     .map_err(|e| RelayError::Crypto(e.to_string()))
-}
-
-fn is_safe_display_name(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 256
-        && !s.chars().any(|c| {
-            c.is_control()
-                || matches!(
-                    c,
-                    '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
 }
 
 const PAIR_MESSAGE_TIMEOUT: &str = "Timed out waiting for pairing message";

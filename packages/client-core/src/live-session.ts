@@ -12,6 +12,7 @@ import {
   AccountSettingsSubscription,
   readUserS3StorageSetting,
 } from "@bosun/identity/account-settings";
+import { DeviceProfiles, sealDeviceProfile } from "@bosun/identity/device-profile";
 import {
   authenticateThreadMeta,
   buildCommand,
@@ -111,6 +112,7 @@ import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
 import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
+import { browserDeviceProfile } from "./device-profile.ts";
 import { MemoryLocalStore, type ProjectionBatch, type WebLocalStore } from "./indexeddb-local-store.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
 import type {
@@ -239,6 +241,7 @@ export interface WebLiveSessionOptions {
 
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
+const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
@@ -975,6 +978,10 @@ export class WebLiveSession implements BosunDataSource {
     | undefined;
   private readonly allowInsecureLoopback: boolean;
   private accountSettingsSub: AccountSettingsSubscription | null = null;
+  private deviceProfiles: DeviceProfiles | null = null;
+  /** This connection has read every row of the account, so a missing own name really is missing. */
+  private deviceProfilesRead = false;
+  private readonly ownProfile = browserDeviceProfile();
   private readonly listeners = new Set<(event: DataEvent) => void>();
 
   private device: DeviceIdentity | null = null;
@@ -1543,6 +1550,7 @@ export class WebLiveSession implements BosunDataSource {
         const securityCode = Array.from({ length: 8 }, (_, idx) => hex.slice(idx * 4, idx * 4 + 4));
         const machine = this.machinesMap.get(entry.device);
         const isCurrent = entry.device === this.deviceId;
+        const profile = isCurrent ? this.ownProfile : this.deviceProfiles?.get(entry.device);
         const online: boolean | undefined = isCurrent
           ? this.state === "connected"
           : machine
@@ -1552,9 +1560,9 @@ export class WebLiveSession implements BosunDataSource {
               : undefined;
         out.set(entry.device, {
           device: entry.device,
-          name: machine?.name ?? (isCurrent ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
+          name: machine?.name ?? profile?.name ?? (entry.role === "machine" ? "运行机器" : "未命名设备"),
           role: entry.role,
-          platform: machine?.os ?? (isCurrent ? "Web" : "Client"),
+          platform: machine?.os ?? profile?.platform ?? (entry.role === "machine" ? "" : "客户端"),
           addedAt: entry.at,
           current: isCurrent,
           ...(online !== undefined ? { online } : {}),
@@ -2115,6 +2123,7 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       await this.applyGrant(msg);
+      if (msg.scope === this.accountId) await this.settleDeviceProfiles();
       return;
     }
 
@@ -2137,6 +2146,7 @@ export class WebLiveSession implements BosunDataSource {
       } else {
         // Every key is here now. Threads still waiting pass over the records that do not open.
         this.grantsSynced = true;
+        await this.settleDeviceProfiles();
         for (const threadId of [...this.blockedThreads]) await this.followThread(threadId);
       }
       return;
@@ -2145,6 +2155,12 @@ export class WebLiveSession implements BosunDataSource {
     if (type === "acct" || type === "accts_end") {
       if (this.accountSettingsSub) this.accountSettingsSub.receive(msg);
       else this.pendingAcctMessages.push(msg);
+      if (type === "acct") {
+        if (this.deviceProfiles?.receive(msg)) this.emit({ type: "devices" });
+      } else if (msg.more === false && msg.account === this.accountId) {
+        this.deviceProfilesRead = true;
+        await this.settleDeviceProfiles();
+      }
       return;
     }
 
@@ -5133,6 +5149,8 @@ export class WebLiveSession implements BosunDataSource {
       this.keyrings.set(this.accountId, accountKeys);
     }
     this.accountSettingsSub = null;
+    this.deviceProfiles ??= new DeviceProfiles({ list: this.list, accountKeys });
+    this.deviceProfilesRead = false;
     this.pendingAcctMessages.length = 0;
     const sub = new AccountSettingsSubscription(
       { list: this.list, accountKeys },
@@ -5151,6 +5169,32 @@ export class WebLiveSession implements BosunDataSource {
     for (const queued of this.pendingAcctMessages.splice(0)) {
       sub.receive(queued);
     }
+  }
+
+  /** Reads names that waited for a key, and tells the account what this browser is called. */
+  private async settleDeviceProfiles(): Promise<void> {
+    const profiles = this.deviceProfiles;
+    if (!profiles) return;
+    if (profiles.retryWaiting()) this.emit({ type: "devices" });
+    const ctx = { list: this.list, accountKeys: this.keyrings.get(this.accountId)! };
+    const next = this.device && this.deviceProfilesRead ? profiles.next(this.device.device, this.ownProfile) : null;
+    if (!next || !this.device) return;
+    let envelope: ReturnType<typeof sealDeviceProfile>;
+    try {
+      // Another tab of this browser is the same device: each revision is taken once, and before it is sent.
+      let rev = next.rev;
+      await this.localStore.updateSetting(this.accountId, SETTING_DEVICE_PROFILE_REV, stored => {
+        const used = stored as { key?: unknown; rev?: unknown } | null | undefined;
+        if (used?.key === next.key && typeof used.rev === "number") rev = Math.max(rev, used.rev + 1);
+        return { key: next.key, rev };
+      });
+      envelope = sealDeviceProfile(ctx, this.device, this.ownProfile, rev, Date.now());
+    } catch {
+      return; // Storage is closed, or this device was just removed. The next connection tries again.
+    }
+    if (this.socket?.readyState !== WebSocket.OPEN) return;
+    this.sendWire(envelope as unknown as Record<string, unknown>);
+    profiles.receive(envelope);
   }
 
   private resolveUserS3Config(storageId: string): UserS3StorageConfig | null {

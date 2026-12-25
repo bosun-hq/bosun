@@ -5477,7 +5477,7 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   | `keyRotatedAt` | optional safe integer `>= 0` | Milliseconds since Unix epoch when credentials were last saved or rotated; drives post-revocation key-rotation reminders. |
 
   - **Unknown fields and versioning.** Writers MUST reject unknown properties, out-of-bounds values, and blocked endpoints. Readers resolve LWW across verified envelopes within the 16 KiB budget before interpreting the winner: on `v: 1`, readers MUST ignore unknown additive properties; if `v !== 1` or any required property is invalid, readers MUST NOT crash and MUST treat the winner as `unsupported` (shadowing older values, prompting `需要更新 Bosun`).
-  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x22` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
+  - **Slot test vector.** Under the fixture account key `k1` (`secret` = `0x42` × 32 in `packages/identity/src/fixture.ts`), `slot("settings.storage.s3")` = `"slt_6h742qwy5crk3qabjzraszr5eo"`.
 - **Authors.** Only an active **client** authors `acct`. Readers drop envelopes from machines, unknown or revoked devices, and keys not committed in the list.
 - **Relay.** Before storing, the relay checks that `author` is the socket's device and an active client of the account, that `key` is committed, and that `sig` verifies.
   - It keeps one row per `(account, slot, author)` and replaces it only by **compare-and-replace on `rev`**. A higher `rev` replaces the row. A lower `rev` is rejected with `stale`. An equal `rev` with identical bytes answers `duplicate`, and an equal `rev` with different bytes is rejected with `conflict` and the stored row is kept.
@@ -5488,6 +5488,18 @@ defaults to `ask` as specified in §5.7. The device-local usage reminder is the 
   - Each client republishes the current value of every field it has set, resets included, under the new key and slots. Each republished row starts at `rev` 1 under its new slot.
   - Readers merge every envelope they can verify and decrypt, whatever the key, so pre-cutover values stay valid during migration.
   - **v0 retains every row under an older key indefinitely.** Old-key rows are never retired, so an interrupted migration can always resume and no setting or reset is lost. Retirement waits for a later contract that defines durable per-row migration completion.
+
+#### 6.1.1 Device profile (`settings.device.profile`)
+
+Each client tells the other clients of the account what it is called. The name uses the `acct` envelope, encryption, slot and relay rules above, so the relay sees neither the name nor that the row is one.
+
+- **Value.** `{ "name", "platform" }`. Both are 1–256 bytes of UTF-8 without surrounding white space, control characters or bidirectional controls. Writers send exactly these fields and never `null`. Readers ignore other fields, and drop a row whose `name` or `platform` breaks these rules.
+- **One value per author.** This field is not merged across authors. A row names its `author` and no other device, so a client cannot rename another one. Within one account key the highest `rev` wins. Across keys, where `rev` starts again, the later `hlc` wins. The value only labels a device, so the clock bound of §6 does not apply.
+- **Content.** The desktop app sends the computer's name and system. A browser cannot read that name, so it sends the browser and the system. Machines are named by discovery (§11.5) and write no profile.
+- **Publishing.** After the last `accts_end` of a connection, a client writes its profile if its own row under the active account key is missing or differs. `rev` is one more than the highest it has stored or received for that key, and is stored before sending. This also covers key cutover and devices that joined before profiles existed.
+- **Display.** A name is a claim of that device. Lists keep showing the security code derived from its keys. A client without a profile is shown as unnamed.
+- **Older clients** drop these rows as an unknown setting.
+- **Slot test vector.** Under the fixture account key `k1`, `slot("settings.device.profile")` = `"slt_6jp7grgfe44vtdk6kxpwxn27zg"`.
 
 ## 7. Catch-up, snapshots and epochs
 

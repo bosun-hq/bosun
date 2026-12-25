@@ -6,6 +6,7 @@ pub mod account_http;
 pub mod artifact_host;
 pub mod credentials;
 pub mod demo;
+pub mod device_name;
 pub mod editor;
 pub mod engine;
 pub mod formatting;
