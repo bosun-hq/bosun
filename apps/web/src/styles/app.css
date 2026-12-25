@@ -7898,7 +7898,7 @@ button.settings-row:hover {
 .bosun-settings-body {
   display: flex;
   flex-direction: column;
-  gap: 28px;
+  gap: 32px;
 }
 
 .bosun-settings-section {

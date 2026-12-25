@@ -3376,6 +3376,8 @@ async fn handle_machine_runtime_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    // The other relay sessions of this machine publish it too.
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3448,6 +3450,7 @@ async fn handle_machine_usage_consent_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3606,6 +3609,7 @@ async fn handle_machine_task_policy_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 

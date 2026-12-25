@@ -404,6 +404,11 @@ pub enum ClientAction {
         runtime: RuntimeId,
         enabled: bool,
     },
+    /// Changes one of a machine's own settings. `command` is one of `MACHINE_SETTING_OPS`, complete with its revision.
+    ChangeMachine {
+        machine_id: String,
+        command: Value,
+    },
     CompleteOnboarding,
     SetThemeMode(ThemeMode),
     SetUsageChartStyle(UsageChartStyle),
@@ -774,6 +779,11 @@ impl std::fmt::Debug for ClientAction {
                 .field("machine_id", machine_id)
                 .field("runtime", runtime)
                 .field("enabled", enabled)
+                .finish(),
+            Self::ChangeMachine { machine_id, command } => f
+                .debug_struct("ChangeMachine")
+                .field("machine_id", machine_id)
+                .field("op", &command["op"])
                 .finish(),
             Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
             Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
@@ -5570,21 +5580,52 @@ impl ClientEngine {
                 machine_id,
                 runtime,
                 enabled,
-            } => self.mutate(|d| {
-                let machine = d
-                    .state
-                    .machines
-                    .iter_mut()
-                    .find(|m| m.id == machine_id)
-                    .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
-                let rt = machine
-                    .runtimes
-                    .iter_mut()
-                    .find(|r| r.id == runtime)
-                    .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
-                rt.enabled = enabled;
+            } => {
+                let command = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let machine = d
+                        .state
+                        .machines
+                        .iter()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let mut command = json!({
+                        "op": "machine_runtime_set",
+                        "runtime": runtime.as_str(),
+                        "enabled": enabled,
+                        "expiresAt": now_ms() + MACHINE_SETTING_TTL_MS,
+                    });
+                    if let Some(revision) = machine.reported.as_ref()
+                        .and_then(|r| r.pointer("/machineSettings/runtimePreferences/revision"))
+                    {
+                        command["ifRevision"] = revision.clone();
+                    }
+                    (d.mode == EngineMode::Live).then_some(command)
+                };
+                if let Some(command) = command {
+                    self.change_machine(&machine_id, &command).await?;
+                }
+                self.mutate(|d| {
+                    let machine = d
+                        .state
+                        .machines
+                        .iter_mut()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let rt = machine
+                        .runtimes
+                        .iter_mut()
+                        .find(|r| r.id == runtime)
+                        .ok_or_else(|| EngineError::RuntimeUnavailable(runtime, machine_id.clone()))?;
+                    rt.enabled = enabled;
+                    Ok(ActionOutcome::Ok)
+                })
+            }
+
+            ClientAction::ChangeMachine { machine_id, command } => {
+                self.change_machine(&machine_id, &command).await?;
                 Ok(ActionOutcome::Ok)
-            }),
+            }
 
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
@@ -8449,6 +8490,30 @@ impl ClientEngine {
         Ok(info)
     }
 
+    /// The command names what the user sees now, so it reaches only a machine that is online, and is never sent again.
+    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<(), EngineError> {
+        if !command["op"].as_str().is_some_and(|op| MACHINE_SETTING_OPS.contains(&op)) {
+            return Err(EngineError::InvalidInput("not a machine setting".into()));
+        }
+        {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let machine = d
+                .state
+                .machines
+                .iter()
+                .find(|m| m.id == machine_id)
+                .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))?;
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported_op".into()));
+            }
+            if !machine.online {
+                return Err(EngineError::CommandRejected("target_offline".into()));
+            }
+        }
+        self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
+        Ok(())
+    }
+
     async fn send_live_command_and_await_ack(
         &self,
         target_machine_id: &str,
@@ -10133,6 +10198,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         quota_error: rt.get("quotaError").cloned(),
                         login_probe_failed,
                         api_key_auth,
+                        reported: report_of(rt, RUNTIME_REPORT_KEYS),
                         models,
                     })
                 })
@@ -10173,6 +10239,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             .pointer("/workspaceCleanup/after")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        reported: report_of(inventory, MACHINE_REPORT_KEYS),
         runtimes,
         last_seen_ms,
     };
@@ -11774,6 +11841,38 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     if let Some(created) = header.get("createdAt").and_then(Value::as_i64) {
         project.created_at_ms = Some(created);
     }
+}
+
+/// The settings a user may change on a machine, each a signed command of its own.
+const MACHINE_SETTING_OPS: &[&str] = &[
+    "machine_runtime_set",
+    "machine_rename",
+    "machine_usage_consent_set",
+    "machine_task_policy_set",
+    "runtime_update_checks_set",
+    "development_ports_set",
+];
+const MACHINE_SETTING_TTL_MS: i64 = 30_000;
+
+/// What the clients read of a machine's inventory with the readers they share (`machine-settings.ts` in client-core).
+const MACHINE_REPORT_KEYS: &[&str] = &[
+    "machineSettings",
+    "runtimeUpdateChecks",
+    "runtimeBilling",
+    "developmentPorts",
+    "ownTaskDecision",
+    "taskPolicyPeerReset",
+    "usageImport",
+];
+
+const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
+
+fn report_of(source: &Value, keys: &[&str]) -> Option<Value> {
+    let found: serde_json::Map<String, Value> = keys
+        .iter()
+        .filter_map(|&key| Some((key.to_owned(), source.get(key)?.clone())))
+        .collect();
+    (!found.is_empty()).then_some(Value::Object(found))
 }
 
 /// The X25519 box public key of `machine_id`, taken from the verified device list (the machine

@@ -42,6 +42,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
+            reported: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
                 RuntimeStatusView {
@@ -64,6 +65,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![
                         ModelOptionView {
                             id: "claude-sonnet-4-6".into(),
@@ -109,6 +111,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![
                         ModelOptionView {
                             id: "gpt-5.3-codex".into(),
@@ -155,6 +158,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![ModelOptionView {
                         id: "gemini-2.5-pro".into(),
                         label: "Gemini 2.5 Pro".into(),
@@ -187,6 +191,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
+            reported: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
                 RuntimeStatusView {
@@ -209,6 +214,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![ModelOptionView {
                         id: "claude-sonnet-4-6".into(),
                         label: "Claude Sonnet 4.6".into(),
@@ -242,6 +248,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![],
                 },
             ],

@@ -5,6 +5,8 @@ import {
 import { afterEach, expect, it, vi } from "vitest";
 import { AccountPage } from "./AccountPage.tsx";
 import { LoginMethodsPage } from "./LoginMethodsPage.tsx";
+import { MachinePage } from "./MachinePage.tsx";
+import { RuntimesPage } from "./RuntimesPage.tsx";
 
 afterEach(() => { vi.useRealTimers(); vi.restoreAllMocks(); });
 
@@ -75,15 +77,15 @@ it("removes a device, says why it could not, and offers it again", async () => {
 });
 
 it("asks before it drops a name that was typed", async () => {
-  const renameDevice = vi.fn(async () => {});
-  account({ renameDevice });
+  const renameMachine = vi.fn(async () => {});
+  account({ renameMachine });
   click("settings-device-menu:box");
   click("settings-device-rename:box");
   type("settings-rename-input", "build box");
   fireEvent.keyDown(window, { key: "Escape" });
   click("discard-keep");
   await act(async () => click("settings-rename-save"));
-  expect(renameDevice).toHaveBeenCalledWith("box", "build box");
+  expect(renameMachine).toHaveBeenCalledWith("box", "build box");
   expect(screen.queryByTestId("settings-rename-dialog")).toBeNull();
 });
 
@@ -146,3 +148,29 @@ it.each([["unsupported", "login-methods-unsupported"], ["forbidden", "login-meth
     render(<LoginMethodsPage port={{ ...port, list: async () => { throw new LoginMethodsFailure(kind); } }} />);
     expect(await screen.findByTestId(id)).toBeInTheDocument();
   });
+
+it("turns an agent off on its machine, and says why it could not", async () => {
+  const source = new DemoDataSource();
+  const machine = source.machines().find(m => m.id === "dev_macbook_pro")!;
+  const setRuntimeEnabled = vi.fn(async () => { throw new Error("设置刚刚改过，请再试一次。"); });
+  render(<RuntimesPage source={Object.assign(source, { setRuntimeEnabled })} machine={machine} onSelectMachine={() => {}} />);
+  const toggle = screen.getByTestId("runtime-enabled:claude");
+  expect(toggle).toBeChecked();
+  await act(async () => fireEvent.click(toggle));
+  expect(setRuntimeEnabled).toHaveBeenCalledWith("dev_macbook_pro", "claude", false);
+  expect(screen.getByRole("alert")).toHaveTextContent("设置刚刚改过，请再试一次。");
+  expect(toggle).toBeEnabled();
+});
+
+it("renames a machine that can be reached", async () => {
+  const renameMachine = vi.fn(async () => {});
+  const source = Object.assign(new DemoDataSource(), { renameMachine });
+  const machine = source.machines().find(m => m.online)!;
+  const { rerender } = render(<MachinePage source={source} machine={machine} />);
+  click("settings-machine-rename");
+  type("settings-rename-input", "build box");
+  await act(async () => click("settings-rename-save"));
+  expect(renameMachine).toHaveBeenCalledWith(machine.id, "build box");
+  rerender(<MachinePage source={source} machine={{ ...machine, online: false }} />);
+  expect(screen.getByTestId("settings-machine-rename")).toBeDisabled();
+});

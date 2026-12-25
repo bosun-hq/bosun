@@ -181,6 +181,7 @@ import type {
   WorkspaceFileDiff,
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
+import { MachineChanges, readMachineReport } from "./machine-settings.ts";
 import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
@@ -2625,8 +2626,6 @@ export class WebLiveSession implements BosunDataSource {
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
         : Object.values(permissionCaps)[0];
-      const settings = readMachineSettings(inv.machineSettings);
-      const taskPolicy = settings?.taskPolicy;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2641,8 +2640,7 @@ export class WebLiveSession implements BosunDataSource {
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
         ...(usage ? { usage } : {}),
-        ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
-        ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
+        ...readMachineReport(invAny),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
@@ -2656,10 +2654,6 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
-        ...(taskPolicy ? { taskPolicy } : {}),
-        ...(inv.ownTaskDecision ? { ownTaskDecision: inv.ownTaskDecision } : {}),
-        ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
-        ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -5148,20 +5142,29 @@ export class WebLiveSession implements BosunDataSource {
     }, threadId);
   }
 
-  async setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
-    const machine = this.onlineMachine(machineId);
-    if (!machine.taskPolicy) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
-    await this.directoryCommand(machineId, {
-      op: "machine_task_policy_set",
-      patch: edit,
-      ifRevision: machine.taskPolicy.revision,
-      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
-    });
+  private readonly machineChanges = new MachineChanges(
+    id => this.machinesMap.get(id),
+    (id, change) => this.directoryCommand(id, change),
+  );
+
+  setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    return this.machineChanges.setTaskPolicy(machineId, edit);
   }
 
-  async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
-    this.onlineMachine(machineId);
-    await this.directoryCommand(machineId, { op: "development_ports_set", enabled });
+  setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setDevelopmentPorts(machineId, enabled);
+  }
+
+  setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  renameMachine(machineId: MachineId, name: string): Promise<void> {
+    return this.machineChanges.rename(machineId, name);
+  }
+
+  setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
   }
 
   /** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
@@ -5441,15 +5444,8 @@ export class WebLiveSession implements BosunDataSource {
     if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
   }
 
-  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
-    const consent = this.onlineMachine(machineId).usageConsent;
-    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
-    await this.directoryCommand(machineId, {
-      op: "machine_usage_consent_set",
-      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
-      ifRevision: consent.revision,
-      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
-    });
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes);
   }
 
   async refreshRuntimes(machineId: MachineId): Promise<void> {

@@ -3,6 +3,7 @@ import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
   readRuntimeQuotaError,
+  readRuntimeSummaries,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
@@ -22,6 +23,7 @@ import {
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
+import { MachineChanges, readMachineReport } from "./machine-settings.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -34,6 +36,7 @@ import {
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
 import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
@@ -229,6 +232,8 @@ interface RustRuntimeStatus {
   quotaError?: unknown;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
+  /** `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them. */
+  reported?: Record<string, unknown>;
   models?: RustRuntimeModel[];
 }
 
@@ -250,7 +255,22 @@ interface RustMachineView {
   discovered?: unknown;
   usage?: unknown;
   workspaceCleanup?: string | null;
+  /** The settings of the machine, as its daemon sent them. */
+  reported?: Record<string, unknown>;
   runtimes: RustRuntimeStatus[];
+}
+
+/** Read as on the web, from the row the daemon sent. */
+function readRuntimeReport(rt: RustRuntimeStatus, at: number): Partial<Pick<RuntimeSummary, "accountCount" | "privacy" | "update" | "buildState" | "relaysQuestions">> {
+  if (!rt.reported) return {};
+  const row = { ...rt.reported, id: rt.id, version: rt.version, login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out" };
+  const read = readRuntimeSummaries([row], at)?.[0];
+  if (!read) return {};
+  const { accountCount, privacy, update, buildState, relaysQuestions } = read;
+  return {
+    accountCount, ...(privacy && { privacy }), ...(update && { update }), ...(buildState && { buildState }),
+    ...(relaysQuestions && { relaysQuestions }),
+  };
 }
 
 interface RustProjectView {
@@ -1083,6 +1103,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
+        ...readMachineReport(m.reported ?? {}),
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
@@ -1095,6 +1116,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
+          const reported = readRuntimeReport(rt, m.lastSeenMs);
           // Prefer real structured limits/quotaGroups whenever the desktop host reports them.
           // When only scalar remainingFraction/limited is present, fall back to the original
           // `"unknown"` window with `resetAt: null` and a real timestamp — NEVER invent
@@ -1134,6 +1156,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
             accountCount: rt.loggedIn ? 1 : 0,
+            ...reported,
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
             ...(quotaError ? { quotaError } : {}),
@@ -2621,6 +2644,35 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
+  }
+
+  private readonly machineChanges = new MachineChanges(
+    id => this.machines().find(machine => machine.id === id),
+    (machineId, command) => this.dispatchAction({ kind: "changeMachine", machineId, command }),
+  );
+
+  setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    return this.machineChanges.setTaskPolicy(machineId, edit);
+  }
+
+  setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setDevelopmentPorts(machineId, enabled);
+  }
+
+  setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  renameMachine(machineId: MachineId, name: string): Promise<void> {
+    return this.machineChanges.rename(machineId, name);
+  }
+
+  setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
+  }
+
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes);
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {

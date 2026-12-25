@@ -82,3 +82,8 @@
   .kit-modal-backdrop, .kit-modal, .kit-menu { animation: none; }
   .kit-btn { transition: none; }
 }
+
+.kit-copy { flex-shrink: 0; display: inline-flex; align-items: center; justify-content: center; min-width: 72px; height: 28px; padding: 0 8px; border-radius: 8px; font-size: 12px; font-weight: 500; color: var(--title); }
+.kit-copy:hover { background: var(--fill); }
+.kit-copy[data-result="failed"] { color: var(--danger); }
+a.kit-btn { text-decoration: none; }

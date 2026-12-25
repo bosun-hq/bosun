@@ -22,7 +22,7 @@ describe("what a machine allows other machines", () => {
     const edits: TaskPolicyEdit[] = [];
     source.setTaskPolicy = async (_, edit) => void edits.push(edit);
     render(<MachinePermissions source={source} machine={machine} />);
-    expect(screen.getByTestId("machine-task-policy")).toHaveTextContent("来自“MacBook Pro”直接运行它的任务；所有已登记的项目；最高自动编辑");
+    expect(screen.getByTestId("machine-task-peers")).toHaveTextContent("MacBook Pro直接运行它的任务；所有已登记的项目；最高自动编辑");
     choose("task-policy-peer:dev_macbook_pro", "拒绝");
     await waitFor(() => expect(screen.getByTestId("task-policy-cap")).toBeEnabled());
     choose("task-policy-peer:dev_macbook_pro", "默认（先问我）");
