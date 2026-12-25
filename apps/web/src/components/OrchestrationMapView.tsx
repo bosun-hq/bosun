@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
+  retryCount,
   type BosunDataSource,
   type SubtaskItem,
   type SubtaskState,
@@ -11,6 +12,7 @@ import {
 import { DesktopSegGroup } from "../screens/UsageTab.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { ActionButton } from "./kit.tsx";
+import { SubtaskRetryDialog } from "./SubtaskRetryDialog.tsx";
 
 export const TILE_W = 220;
 export const TILE_H = 84;
@@ -101,6 +103,7 @@ export interface SharedTaskActionsProps {
 export function SharedTaskActions({ task, source, answeredInChild = false, onOpenThread, onOpenSubtask }: SharedTaskActionsProps) {
   const [replyOpen, setReplyOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState("");
+  const [confirming, setConfirming] = useState(false);
   const [doing, setDoing] = useState<string | null>(null);
   const inFlight = useRef(false);
   const busy = doing !== null;
@@ -166,18 +169,32 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
               {task.state === "queued" ? face("stop", "取消", "正在取消…") : face("stop", "停止", "正在停止…")}
             </ActionButton>
           )}
+          {canRetry && retryCount(task) && <span className="bosun-task-actions__count tabular">{retryCount(task)}</span>}
           {canRetry && (
             <ActionButton
               type="button"
               data-testid={`task-retry:${task.id}`}
               className="btn btn--secondary btn--sm"
+              busy={doing === "retry"}
               disabled={busy || targetOffline}
-              onClick={() => runAction("retry", () => source.retrySubtask!(task.id))}
+              onClick={() => setConfirming(true)}
             >
               {face("retry", "重试", "正在重试…")}
             </ActionButton>
           )}
         </div>
+      )}
+
+      {confirming && (
+        <SubtaskRetryDialog
+          task={task}
+          available={canRetry && !targetOffline}
+          onClose={() => setConfirming(false)}
+          onConfirm={() => {
+            setConfirming(false);
+            void runAction("retry", () => source.retrySubtask!(task.id));
+          }}
+        />
       )}
 
       {!offline && !answeredInChild && task.state === "waiting_approval" && (
@@ -667,7 +684,7 @@ export function TaskViewSwitch({
         testId="task-view-seg"
         value={view}
         options={[
-          { id: "list", label: "总览", testId: "task-view-list" },
+          { id: "list", label: "列表", testId: "task-view-list" },
           { id: "map", label: "编排图", testId: "task-view-map" },
         ]}
         onChange={onChange}
