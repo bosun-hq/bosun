@@ -431,7 +431,8 @@ fn parse_reset_ms(val: Option<&Value>) -> Option<i64> {
 fn map_claude_limit_window(rate_limit_type: Option<&str>) -> LimitWindowKind {
     match rate_limit_type.map(|s| s.to_ascii_lowercase()) {
         Some(ref s) if s == "five_hour" => LimitWindowKind::FiveHour,
-        Some(ref s) if s.starts_with("seven_day") => LimitWindowKind::Weekly,
+        // `seven_day_opus` and the like are one model's window, not the account's.
+        Some(ref s) if s == "seven_day" => LimitWindowKind::Weekly,
         _ => LimitWindowKind::Unknown,
     }
 }
@@ -777,9 +778,12 @@ fn parse_claude_message(v: &Value) -> Vec<ClaudeStreamLine> {
                 parse_reset_ms(info.get("resetsAt").or_else(|| info.get("resets_at")))
             };
             let limited = info.get("status").and_then(Value::as_str) == Some("rejected");
+            if window == LimitWindowKind::Unknown && !limited {
+                return vec![ClaudeStreamLine::Ignored];
+            }
             vec![ClaudeStreamLine::RateLimit {
                 window,
-                remaining,
+                remaining: if window == LimitWindowKind::Unknown { None } else { remaining },
                 reset_at,
                 limited,
             }]
@@ -2568,6 +2572,24 @@ mod tests {
                 reset_at: Some(1_800_000_000_000),
                 limited: false,
             })
+        );
+    }
+
+    #[test]
+    fn a_limit_of_one_model_is_not_the_accounts_week() {
+        let event = |kind: &str, status: &str| {
+            let info = json!({ "status": status, "rateLimitType": kind, "utilization": 0.9, "resetsAt": 1_800_000_000 });
+            parse_claude_stream_line(&json!({ "type": "rate_limit_event", "rate_limit_info": info }).to_string())
+        };
+        assert!(matches!(
+            event("seven_day", "allowed"),
+            Some(ClaudeStreamLine::RateLimit { window: LimitWindowKind::Weekly, limited: false, .. })
+        ));
+        assert_eq!(event("seven_day_opus", "allowed"), Some(ClaudeStreamLine::Ignored));
+        // The turn was refused all the same.
+        assert_eq!(
+            event("seven_day_opus", "rejected"),
+            Some(ClaudeStreamLine::RateLimit { window: LimitWindowKind::Unknown, remaining: None, reset_at: None, limited: true })
         );
     }
 

@@ -8090,6 +8090,11 @@ to the `disc` envelope, the usage version, or the base bucket keys and limits.
   A candidate that fits exactly retains every eligible premium. One that
   exceeds the limit by one byte retains none.
 
+**Refreshing quota.** `{ op: "quota_refresh" }` asks the runtimes that §11.5.1 consent allows for their
+quota. The writer answers `accepted` when at least one of them answered, when none has a quota to tell, or after
+12 seconds. It answers `rejected` with `unavailable` when every one failed. New numbers arrive in the next
+inventory. A window whose reset has passed is left out of `runtimes[].limits`, and readers skip one that ended since.
+
 #### 11.5.2 Model catalogs and discovered projects (#297, #299)
 
 Both live in the encrypted discovery inventory (§11.5); the relay never reads them, and older readers ignore them. **Malformed optional fields:** a reader validates `models` per runtime and `discovered` as a whole; an invalid `models` array is treated as absent for that runtime (offer only the runtime default), an invalid `discovered` array as absent, and neither invalidates the rest of the inventory — the same rule as the usage extension (§11.5.1).

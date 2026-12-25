@@ -55,6 +55,8 @@ import {
   PERMISSION_MODE_META,
   runtimeShort,
   statusReadings,
+  threadContext,
+  usageConsentRequests,
   type ArtifactItem,
   type AttentionItem,
   type BosunDataSource,
@@ -82,6 +84,7 @@ import {
   StatusText,
   useQuotaRefresh,
 } from "./StatusQuotaPopover.tsx";
+import { UsageConsentNote } from "./UsageConsentNote.tsx";
 import {
   buildSidebarGroups,
   DEFAULT_GROUP_LIMIT,
@@ -1809,9 +1812,8 @@ export function DetailsPopover({
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
 }) {
   const { summary } = snapshot;
-  const used = snapshot.contextUsedTokens ?? 0;
-  const limit = snapshot.contextLimitTokens ?? 200_000;
-  const pct = limit > 0 ? Math.min(100, Math.round((used / limit) * 100)) : 0;
+  const context = threadContext(snapshot, machine);
+  const pct = context ? Math.min(100, Math.round((context.used / context.size) * 100)) : 0;
   const filledCells = Math.round((pct / 100) * 40);
 
   return (
@@ -1855,11 +1857,11 @@ export function DetailsPopover({
           </span>
         </div>
 
-        <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
+        {context && <div data-testid="details-context" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
           <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
             <span style={{ color: "var(--description)" }}>上下文窗口</span>
             <span className="mono tabular" style={{ color: "var(--title)" }}>
-              {Math.round(used / 1000)}k / {Math.round(limit / 1000)}k ({pct}%)
+              {Math.round(context.used / 1000)}k / {Math.round(context.size / 1000)}k ({pct}%)
             </span>
           </div>
           <div className="bosun-context-grid" aria-label={`上下文使用率 ${pct}%`}>
@@ -1870,7 +1872,7 @@ export function DetailsPopover({
               />
             ))}
           </div>
-        </div>
+        </div>}
 
         {(snapshot.changedFiles?.length ?? 0) > 0 && (
           <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
@@ -2552,6 +2554,10 @@ export function DesktopStatusBar({
     });
   }, [usage, machines, connection, now, machineLabel]);
 
+  const consent = source.allowUsage
+    ? usageConsentRequests(machines.filter(m => m.online), { range: "30d", machineId: null, runtime: null })
+    : [];
+
   const runningThreads = threads.filter(t => t.running && !t.archived);
   const onlineMachines = machines.filter(m => m.online).length;
 
@@ -2678,6 +2684,11 @@ export function DesktopStatusBar({
               now={now}
               view={popoverView}
               quotaRefresh={quotaRefresh}
+              notes={consent.length > 0 && (
+                <div className="bosun-usage-notes">
+                  {consent.map(request => <UsageConsentNote key={request.machineId} source={source} request={request} />)}
+                </div>
+              )}
               onRefresh={refreshQuota}
               {...(source.refreshRuntimes
                 ? { onRecheckMachine: (id: MachineId) => source.refreshRuntimes!(id) }

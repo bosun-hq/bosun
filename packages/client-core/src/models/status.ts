@@ -20,7 +20,8 @@ import {
   VISIBLE_RUNTIMES,
   visibleMachineRuntimes,
 } from "./runtime-visibility.ts";
-import type { Machine, MachineId, RuntimeLabel } from "../types.ts";
+import { isUsageAllowed } from "./usage-history.ts";
+import type { Machine, MachineId, RuntimeLabel, ThreadSnapshot } from "../types.ts";
 
 export interface StatusWindow {
   window: QuotaWindowKind;
@@ -161,6 +162,19 @@ export function offlineNote(
   if (offline.length > 1 || !machine) return `${offline.length} 台离线`;
   const away = offlineFor(machine, now);
   return away ? `${machine.name} 离线 ${away}` : `${machine.name} 离线`;
+}
+
+/** How full a thread's context is, or null while its agent has not said. */
+export function threadContext(
+  snapshot: Pick<ThreadSnapshot, "summary" | "contextUsedTokens" | "contextLimitTokens">,
+  machine: Pick<Machine, "runtimes"> | null | undefined,
+): { used: number; size: number } | null {
+  const { contextUsedTokens: used, contextLimitTokens: size } = snapshot;
+  if (used !== undefined && size) return { used, size };
+  const readings = (machine?.runtimes ?? []).flatMap(rt => [...(rt.contextUsages ?? []), ...(rt.contextUsage ? [rt.contextUsage] : [])]);
+  return readings
+    .filter(reading => reading.threadId === snapshot.summary.id && reading.size > 0)
+    .reduce<(typeof readings)[number] | null>((best, reading) => (!best || reading.at > best.at ? reading : best), null);
 }
 
 export type StatusDensity = "full" | "medium" | "numbers";
@@ -397,7 +411,8 @@ export function statusReadings(
         });
       }
       const context = rt.contextUsage;
-      if (context && context.size > 0) {
+      // A share of the context used would read like a share of the quota left.
+      if (!meta.liveQuota && context && context.size > 0) {
         remember({
           ...origin,
           at: context.at,
@@ -524,7 +539,9 @@ export function statusReadings(
         }
       }
       // An installed, authenticated runtime whose first refresh is pending still has a route to Retry.
-      if (!rows.has(runtime) && meta.liveQuota) remember({ ...origin, at: 0, value: "—", period: "" });
+      if (!rows.has(runtime) && meta.liveQuota) {
+        remember({ ...origin, at: 0, value: isUsageAllowed(machine, rt.id) ? "—" : "待允许", period: "" });
+      }
     }
   }
 
