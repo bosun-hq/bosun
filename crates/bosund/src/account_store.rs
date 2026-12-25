@@ -155,6 +155,14 @@ impl EventStore {
         self.change("INSERT OR IGNORE INTO account_copies VALUES (?1, ?2)", params![copy, original])
     }
 
+    /// Every copy of a thread, in this account and in accounts that the machine left.
+    pub(crate) fn account_copies_of(&self, original: &str) -> Result<Vec<String>, StoreError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT copy_id FROM account_copies WHERE original = ?1")?;
+        let rows = stmt.query_map(params![original], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Whether the machine works on this thread. It does not on copies made for an account, nor on
     /// threads that were deleted.
     pub(crate) fn is_retired(&self, thread: &str) -> Result<bool, StoreError> {

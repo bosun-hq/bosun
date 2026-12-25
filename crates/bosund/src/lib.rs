@@ -25,6 +25,7 @@ pub mod enroll;
 mod engine_dispatch;
 mod github_preview;
 pub mod files;
+mod handover;
 pub mod home_check;
 pub mod identity_ext;
 mod local_changes;

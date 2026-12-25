@@ -1208,6 +1208,9 @@ impl BootstrapGuard {
     }
 }
 
+/// Takes the app's client identity, given the account and the relay that this machine is paired with.
+pub type HandoverKeyFn = Arc<dyn Fn(&Value, Option<&str>, Option<&str>) -> Result<(), IdentityError> + Send + Sync>;
+
 pub struct LocalRelayOptions {
     pub home: PathBuf,
     pub daemon: DeviceIdentity,
@@ -1225,6 +1228,7 @@ pub struct LocalRelayOptions {
     pub on_shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     pub on_identity_committed: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
     pub on_upgrade_account: Option<UpgradeAccountFn>,
+    pub on_handover_key: Option<HandoverKeyFn>,
 }
 
 impl LocalRelayOptions {
@@ -1246,6 +1250,7 @@ impl LocalRelayOptions {
             on_shutdown_request: None,
             on_identity_committed: None,
             on_upgrade_account: None,
+            on_handover_key: None,
         }
     }
 }
@@ -1469,6 +1474,7 @@ pub struct LocalRelayBroker {
     on_shutdown_request: Option<Arc<dyn Fn() + Send + Sync>>,
     on_identity_committed: Option<Arc<dyn Fn(&str, bool) + Send + Sync>>,
     on_upgrade_account: Option<UpgradeAccountFn>,
+    on_handover_key: Option<HandoverKeyFn>,
     db: Mutex<Connection>,
     state: Mutex<BrokerState>,
     bootstrap_lock: Mutex<()>,
@@ -1523,6 +1529,7 @@ impl LocalRelayBroker {
             on_shutdown_request: opts.on_shutdown_request,
             on_identity_committed: opts.on_identity_committed,
             on_upgrade_account: opts.on_upgrade_account,
+            on_handover_key: opts.on_handover_key,
             db: Mutex::new(db),
             state: Mutex::new(BrokerState {
                 next_conn_id: 1,
@@ -2372,6 +2379,10 @@ impl LocalRelayBroker {
                 self.on_upgrade_account(conn_id, &msg).await;
                 return;
             }
+            "local_handover_key" => {
+                self.on_handover_key(conn_id, &msg);
+                return;
+            }
             "local_status" => {
                 self.on_local_status(conn_id, &msg);
                 return;
@@ -2663,6 +2674,22 @@ impl LocalRelayBroker {
             Ok(reply) => self.send_to(conn_id, &reply),
             Err(err) => self.send_to(conn_id, &json!({ "v": 0, "t": "error", "code": err.code() })),
         }
+    }
+
+    /// The app of this computer gives its client identity, so that the daemon can answer sign-ins (§11.8.1).
+    fn on_handover_key(&self, conn_id: u64, msg: &Value) {
+        let from_the_app = self.state.lock().unwrap().conns.get(&conn_id)
+            .is_some_and(|conn| conn.external && conn.peer_verified && !conn.authenticated && conn.challenge.is_none());
+        let result = match &self.on_handover_key {
+            Some(_) if !from_the_app => Err("unauthorized"),
+            Some(_) if msg["daemonInstanceId"] != self.daemon_instance_id.as_str() => Err("wrong_instance"),
+            Some(accept) => accept(msg, self.attached_account().as_deref(), self.pair_relay().as_deref()).map_err(|err| err.code()),
+            None => Err("local_unavailable"),
+        };
+        self.send_to(conn_id, &match result {
+            Ok(()) => json!({ "v": PROTOCOL_VERSION, "t": "local_handover_key_ok" }),
+            Err(code) => json!({ "v": PROTOCOL_VERSION, "t": "error", "code": code }),
+        });
     }
 
     async fn on_upgrade_account(&self, conn_id: u64, msg: &Value) {

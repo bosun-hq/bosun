@@ -873,7 +873,8 @@ pub async fn start_daemon(
             upgrade_shared.upgrade_notify.notify_one();
         }));
         let detach_shared = Arc::clone(&shared);
-        upgrade_ctx.on_detached = Some(Arc::new(move |_detached_account: &str| {
+        upgrade_ctx.on_detached = Some(Arc::new(move |detached_account: &str| {
+            detach_shared.keep_from_other_accounts(detached_account);
             let local_origin = detach_shared
                 .local_broker
                 .lock()
@@ -911,7 +912,12 @@ pub async fn start_daemon(
         let upgrade_ctx = Arc::new(upgrade_ctx);
         broker_opts.on_upgrade_account = Some(make_upgrade_account_handler(Arc::clone(&upgrade_ctx)));
 
+        let handover = crate::handover::Handover::open(&paths.home, &identity.device);
+        let accepting = Arc::clone(&handover);
+        broker_opts.on_handover_key = Some(Arc::new(move |message, account, relay| accepting.accept(message, account, relay)));
+
         let broker = LocalRelayBroker::new(broker_opts)?;
+        tokio::spawn(handover.run(Arc::clone(&broker), Arc::clone(&direct_bridge), shutdown_rx.clone()));
         if let Some(account) = cfg.account_id.as_deref().filter(|_| development_token.is_some()) {
             // Nothing paired this machine: the operator named the account.
             broker.use_account(account)?;

@@ -19,6 +19,7 @@ const DAEMON_EXIT: Duration = Duration::from_secs(15);
 const FILES: &[&str] = &[
     "identity",
     "machine-key.json",
+    "handover-key.json",
     "relay-token",
     "github-token",
     "editor-machine-id",
