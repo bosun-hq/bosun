@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { github, type BosunDataSource, type ThreadSummary } from "@bosun/client-core";
+import { github, type BosunDataSource, type ThreadId, type ThreadSummary } from "@bosun/client-core";
 import { Icon } from "../Icon.tsx";
 import { Button, Modal } from "../kit.tsx";
 import { Menu, type MenuItems } from "../Menu.tsx";
@@ -17,13 +17,23 @@ interface Props {
 }
 
 /** 合并: a squash merge at the commit that the dialog names. */
-export function MergeButton({ source, thread, ctx, head, enabled }: Props & { enabled: boolean }) {
+export function MergeButton({ source, threadId, repo, number, head, enabled, variant = "secondary", testId = "pr-merge", onRefresh }: {
+  source: BosunDataSource;
+  threadId: ThreadId;
+  repo: string;
+  number: number;
+  head: string;
+  enabled: boolean;
+  variant?: "primary" | "secondary";
+  testId?: string;
+  /** Reads the pull request again. Without it, the thread's machine reports the new state on its own. */
+  onRefresh?: () => unknown;
+}) {
   const [asked, setAsked] = useState<string>();
   const [failed, setFailed] = useState<string>();
-  const { repo, number } = ctx.target;
   const merge = async () => {
     try {
-      if (await source.mergePullRequest!(thread.id, { repo, number, expectedHeadSha: asked! })) void ctx.refresh();
+      if (await source.mergePullRequest!(threadId, { repo, number, expectedHeadSha: asked! })) onRefresh?.();
       else setFailed("合并未完成");
     } catch (error) {
       setFailed(codeOf(error) === "delivery_unknown" ? "无法确认合并结果" : "合并未完成");
@@ -32,11 +42,11 @@ export function MergeButton({ source, thread, ctx, head, enabled }: Props & { en
   };
   return (
     <>
-      <Button compact label="合并" variant="primary" testId="pr-merge" disabled={!enabled || asked !== undefined} onClick={() => setAsked(head)} />
+      <Button compact label="合并" variant={variant} testId={testId} disabled={!enabled || asked !== undefined} onClick={() => setAsked(head)} />
       {asked && <Confirm id="pr-merge-confirm" title="确认 Squash 合并" action="Squash 合并" busyAction="合并中…" onClose={() => setAsked(undefined)} onConfirm={merge}>{`${repo} #${number} · ${asked}`}</Confirm>}
       {failed && (
         <Modal id="pr-merge-failed" title={failed} onClose={() => setFailed(undefined)} footer={request => (
-          <><Button label="关闭" onClick={request} /><Button label="刷新 PR" variant="primary" onClick={() => { setFailed(undefined); void ctx.refresh(); }} /></>
+          <><Button label="关闭" onClick={request} />{onRefresh && <Button label="刷新 PR" variant="primary" onClick={() => { setFailed(undefined); onRefresh(); }} />}</>
         )}>请刷新 PR，核对提交和检查状态。</Modal>
       )}
     </>
