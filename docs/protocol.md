@@ -93,7 +93,8 @@ Kinds map one-to-one to T3 turn items (`orchestrationV2.ts`), so the T3 importer
             "project": { "id": "prj_demo", "path": "/home/demo/app", "remote": "github.com/acme/app" },
             "parent": { "thread": "thr_parent", "task": "tsk_3", "attempt": "tsk_3.a1" } } }
 ```
-`parent` is set for subtask threads. `continues` is the id of the thread this one carries on from
+`parent` is set for subtask threads. A task that no thread asked for (`bosund task spawn` without `--parent`)
+has no `parent`: its header names `task` and `attempt` itself, and clients list it like any other thread. `continues` is the id of the thread this one carries on from
 another machine (§5.17). It tells where the thread came from and proves nothing about the other thread.
 
 `profile` is present only on a thread that runs under a native-mediated

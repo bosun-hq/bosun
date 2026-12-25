@@ -96,6 +96,43 @@ async fn a_task_from_the_command_line_asks_the_user_and_a_no_reaches_the_parent(
 }
 
 #[tokio::test]
+async fn a_task_that_no_thread_asked_for_gets_a_thread_of_its_own() {
+    let f = Fixture::new().await;
+    let spawn = LocalIpcRequest::TaskSpawn {
+        runtime: "codex".into(),
+        prompt: "BUILD-IT".into(),
+        target: None,
+        mode: Some("auto_edit".into()),
+        parent_thread: None,
+        model: None,
+        effort: None,
+    };
+    let asked = handle_local_ipc_request(&f.daemon.shared, &f.daemon.queue_engine, spawn).await;
+    let task = asked.data.unwrap()["task"].clone();
+    let child = task["childThread"].as_str().unwrap().to_owned();
+    let card = f.card(&f.waiting());
+    assert_eq!(card.data["project"], NO_PROJECT);
+
+    let mut f = f.restart().await;
+    wait_for_daemon_thread_ready(&f.daemon, &child).await;
+    let state = f.daemon.shared.threads.lock().unwrap()[&child].clone();
+    let header = state.last_header.unwrap().data;
+    // A client would look for it under its parent.
+    assert_eq!((state.parent_thread, header.get("parent"), header.get("parentThread")), (None, None, None));
+    assert_eq!((&header["task"], &header["attempt"]), (&task["taskId"], &task["attemptId"]));
+    assert_eq!(f.decide("cmd_1", &card, "accept", json!({})).await["state"], "accepted");
+    assert!(f.only_prompt(&child).await.contains("BUILD-IT"));
+
+    // One with a parent still belongs to it.
+    let (entry, _) = f.ask("cmd_a", "codex").await;
+    let state = f.daemon.shared.threads.lock().unwrap()[&entry.child_key.thread].clone();
+    let header = state.last_header.unwrap().data;
+    assert_eq!((state.parent_thread.as_ref(), &header["parentThread"]), (Some(&f.parent), &json!(f.parent)));
+    assert_eq!(header["parent"]["thread"], json!(f.parent));
+    f.daemon.shutdown().await;
+}
+
+#[tokio::test]
 async fn a_task_that_waits_without_a_request_ends_at_the_next_start() {
     let f = Fixture::new().await;
     // What earlier versions left behind.
