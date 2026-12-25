@@ -1292,7 +1292,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     return done;
   }
 
-  const oauthDonePage = (link: string) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow: true });
+  const oauthDonePage = (link: string, follow = true) => oauthPage({ result: "done", title: "登录成功", detail: "正在回到 Bosun，这个页面可以关掉了。", link, follow });
 
   function nativeOAuthSessionResponse(entry: Extract<PendingNativeOAuth, { kind: "ok" }>): Response {
     const headers = new Headers(noStore);
@@ -1506,7 +1506,10 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (req.method === "GET" && path === "/v0/auth/oauth/failed") {
       return oauthPage({ result: "failed", title: "登录未完成", detail: "这次授权已经失效，请回到 Bosun 重新登录。" });
     }
-    if (req.method === "GET" && path === "/v0/auth/oauth/done") return oauthDonePage("bosun://auth/callback");
+    if (req.method === "GET" && path === "/v0/auth/oauth/done") {
+      // The desktop app has the code and brings itself to the front, so the link is only there to click.
+      return oauthDonePage("bosun://auth/callback", false);
+    }
     if (req.method === "POST" && path === "/v0/auth/oauth/exchange") return handleNativeOAuthExchange(req, clientIp);
     if (req.method === "POST" && path === "/v0/auth/oauth/poll") return handleNativeOAuthPoll(req, clientIp);
     if (req.method === "GET" && path === "/m/pair") return machinePairLanding();

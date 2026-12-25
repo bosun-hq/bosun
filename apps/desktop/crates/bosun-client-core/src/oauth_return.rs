@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 const MAX_REQUEST_BYTES: usize = 16 * 1024;
@@ -24,7 +25,12 @@ pub(crate) struct OAuthReturnListener {
 
 impl OAuthReturnListener {
     /// `done_url` is the account service's closing page, so the code does not stay in the address bar.
-    pub(crate) async fn bind(state: String, done_url: String) -> std::io::Result<Self> {
+    /// `returned` is signalled when the code arrives.
+    pub(crate) async fn bind(
+        state: String,
+        done_url: String,
+        returned: Arc<Notify>,
+    ) -> std::io::Result<Self> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
         let port = listener.local_addr()?.port();
         let code = Arc::new(Mutex::new(None));
@@ -36,10 +42,11 @@ impl OAuthReturnListener {
                     continue;
                 };
                 let (state, done_url, received) = (state.clone(), done_url.clone(), received.clone());
+                let returned = returned.clone();
                 tokio::spawn(async move {
                     let _ = tokio::time::timeout(
                         REQUEST_TIMEOUT,
-                        answer(stream, &state, &done_url, &received),
+                        answer(stream, &state, &done_url, &received, &returned),
                     )
                     .await;
                 });
@@ -68,6 +75,7 @@ async fn answer(
     state: &str,
     done_url: &str,
     received: &Mutex<Option<String>>,
+    returned: &Notify,
 ) -> std::io::Result<()> {
     let mut request = Vec::new();
     let mut chunk = [0u8; 2048];
@@ -81,6 +89,7 @@ async fn answer(
     let response = match callback_code(&request, state) {
         Some(code) => {
             *received.lock().unwrap_or_else(|e| e.into_inner()) = Some(code);
+            returned.notify_one();
             format!(
                 "HTTP/1.1 303 See Other\r\nLocation: {done_url}\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             )

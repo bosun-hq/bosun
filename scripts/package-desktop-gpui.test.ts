@@ -79,6 +79,8 @@ describe("package-desktop-gpui.ts", () => {
     expect(plist).toContain("<string>dev.bosun.client</string>");
     expect(plist).toContain("<string>0.1.4</string>");
     expect(plist).toContain("<string>60</string>");
+    // The browser page after a sign-in links back to the app.
+    expect(plist).toMatch(/<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>bosun<\/string>/);
   });
 
   test("rejects plaintext non-loopback API origin and path-traversal CLI release URLs", () => {
