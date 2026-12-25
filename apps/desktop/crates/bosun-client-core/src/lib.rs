@@ -11,6 +11,7 @@ pub mod engine;
 pub mod formatting;
 pub mod live_records;
 pub mod local_store;
+mod oauth_return;
 pub mod pairing;
 pub mod power;
 pub mod private_ws;

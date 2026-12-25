@@ -40,6 +40,8 @@ struct MockServerState {
     oauth_polls: Vec<MockOAuthPoll>,
     /// Polls turned away with 403 because their `Origin` was missing or not the service origin.
     oauth_forbidden_polls: usize,
+    /// Codes presented to `POST /v0/auth/oauth/exchange`.
+    oauth_codes: Vec<String>,
     /// Answers the next poll with this status line instead of looking the state up.
     oauth_poll_status_once: Option<&'static str>,
     /// Holds every poll back this long before it is processed (lets tests act mid-request).
@@ -61,6 +63,7 @@ struct MockOAuthPoll {
     state: String,
 }
 
+const MOCK_OAUTH_CODE: &str = "one-time-code-one-time-code-one-time-code-1";
 const MOCK_OAUTH_COOKIE: &str = "better-auth.session_token=mock_oauth_session_tok";
 
 /// Server-side derivation written out independently of the client helper:
@@ -188,7 +191,7 @@ async fn start_mock_account_relay(
                     },
                     // Mirrors `handleNativeOAuthPoll`: allowlisted Origin first, then the entry stored
                     // under the state derived from the secret, consumed on the first non-pending answer.
-                    ("POST", "/v0/auth/oauth/poll") => {
+                    ("POST", path @ ("/v0/auth/oauth/poll" | "/v0/auth/oauth/exchange")) => {
                         let delay_ms = state.lock().unwrap().oauth_poll_delay_ms;
                         if delay_ms > 0 {
                             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -197,6 +200,10 @@ async fn start_mock_account_relay(
                         let poll_secret = serde_json::from_slice::<Value>(&body)
                             .ok()
                             .and_then(|v| v.get("pollSecret").and_then(Value::as_str).map(str::to_owned));
+                        if path.ends_with("/exchange") {
+                            let sent = serde_json::from_slice::<Value>(&body).unwrap();
+                            st.oauth_codes.push(sent["code"].as_str().unwrap().to_owned());
+                        }
                         let derived = poll_secret.as_deref().and_then(mock_server_oauth_state);
                         if origin_header.as_deref() != Some(http_origin.as_str()) {
                             st.oauth_forbidden_polls += 1;
@@ -843,9 +850,11 @@ fn parse_start_url(url: &str, http_origin: &str) -> (String, String) {
         .strip_prefix(&prefix)
         .unwrap_or_else(|| panic!("start URL {url} must begin with {prefix}"));
     let pairs: Vec<(&str, &str)> = query.split('&').filter_map(|kv| kv.split_once('=')).collect();
-    assert_eq!(pairs.len(), 2, "start URL carries exactly provider and state: {url}");
+    assert_eq!(pairs.len(), 3, "start URL carries exactly provider, state and return port: {url}");
     assert_eq!(pairs[0].0, "provider");
     assert_eq!(pairs[1].0, "state");
+    assert_eq!(pairs[2].0, "return");
+    assert!(pairs[2].1.parse::<u16>().is_ok_and(|port| port >= 1024));
     (pairs[0].1.to_owned(), pairs[1].1.to_owned())
 }
 
@@ -1002,6 +1011,55 @@ async fn oauth_sign_in_polls_until_authorized_then_completes_like_email_sign_in(
     assert_eq!(oauth_error_code(&err), "no_pending");
 
     engine.disconnect_relay();
+    server_handle.abort();
+}
+
+/// The browser brings the one-time code to the loopback port named in the start URL; the next poll
+/// redeems it with the poll secret instead of asking `/poll`.
+#[tokio::test]
+async fn oauth_sign_in_redeems_the_code_the_browser_brings_to_this_machine() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true, "google": false, "passkey": true })),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+    start_oauth(&engine, &http_origin, "github").await;
+    let start_url = opened.lock().unwrap().last().cloned().unwrap();
+    let (_, oauth_state) = parse_start_url(&start_url, &http_origin);
+    let port = start_url.rsplit_once("&return=").unwrap().1.to_owned();
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()
+        .unwrap();
+    let visit = |state: String| {
+        browser
+            .get(format!("http://127.0.0.1:{port}/oauth/callback?code={MOCK_OAUTH_CODE}&state={state}"))
+            .send()
+    };
+
+    // A visit that does not belong to this attempt changes nothing.
+    assert_eq!(visit("someone-elses".into()).await.unwrap().status(), 404);
+    let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("still pending");
+    assert!(matches!(outcome, ActionOutcome::OAuthPending));
+
+    let done = visit(oauth_state.clone()).await.unwrap();
+    assert_eq!(done.status(), 303);
+    assert_eq!(
+        done.headers()["location"].to_str().unwrap(),
+        format!("{http_origin}/v0/auth/oauth/done"),
+        "the code does not stay in the address bar"
+    );
+    server_state.lock().unwrap().oauth_results.insert(
+        oauth_state,
+        MockOAuthResult::Ok { user_id: "user_oauth_code", email: "code@example.test" },
+    );
+    let outcome = engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("code redeemed");
+    assert!(matches!(outcome, ActionOutcome::SignedIn { .. }), "{outcome:?}");
+    assert_eq!(server_state.lock().unwrap().oauth_codes, vec![MOCK_OAUTH_CODE.to_owned()]);
+    // The port closes with the attempt.
+    assert!(visit("anything".into()).await.is_err());
     server_handle.abort();
 }
 

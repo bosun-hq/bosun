@@ -60,6 +60,7 @@ use crate::local_store::{
 };
 #[cfg(unix)]
 use crate::pairing::run_local_machine_pair_sponsor;
+use crate::oauth_return::OAuthReturnListener;
 use crate::pairing::{run_pair_joiner_ws, run_pair_sponsor_ws};
 use crate::power;
 #[cfg(unix)]
@@ -1535,14 +1536,17 @@ struct ActivePairingJoin {
 }
 
 /// The single in-progress browser OAuth sign-in. `poll_secret` never leaves the engine except in
-/// the body of `POST /v0/auth/oauth/poll`; only the `state` derived from it is put in `start_url`.
+/// the body of `POST /v0/auth/oauth/poll` or `/exchange`; only the `state` derived from it is put in `start_url`.
 struct PendingOAuthSignIn {
     attempt_id: u64,
     provider: OAuthProvider,
     http_origin: String,
     ws_url: String,
     start_url: String,
+    state: String,
     poll_secret: Zeroizing<String>,
+    /// Receives the one-time code; absent when no loopback port could be opened.
+    returns: Option<OAuthReturnListener>,
     expires_at_ms: u64,
     /// A poll (or the sign-in completion that follows a successful one) is running for this attempt.
     poll_in_flight: bool,
@@ -2992,7 +2996,11 @@ impl ClientEngine {
         let poll_secret = Zeroizing::new(b64u(&secret));
         let state = oauth_state_from_poll_secret(&secret);
         secret.zeroize();
-        let start_url = String::from(client.oauth_start_url(provider, &state)?);
+        let returns = OAuthReturnListener::bind(state.clone(), client.oauth_done_url()?.into())
+            .await
+            .ok();
+        let return_port = returns.as_ref().map(OAuthReturnListener::port);
+        let start_url = String::from(client.oauth_start_url(provider, &state, return_port)?);
         validate_browser_url(&start_url)?;
 
         let attempt_id =
@@ -3007,7 +3015,9 @@ impl ClientEngine {
                 http_origin,
                 ws_url,
                 start_url: start_url.clone(),
+                state,
                 poll_secret,
+                returns,
                 expires_at_ms,
                 poll_in_flight: false,
             });
@@ -3022,10 +3032,11 @@ impl ClientEngine {
         })
     }
 
-    /// `PollOAuthSignIn`: one `POST /v0/auth/oauth/poll`. A finished authorization continues into
+    /// `PollOAuthSignIn`: redeems the code the browser brought back, or else asks once with
+    /// `POST /v0/auth/oauth/poll`, which also reports a refused authorization. A finished authorization continues into
     /// `complete_account_sign_in`, exactly like a verified email code.
     async fn poll_oauth_sign_in(&self) -> Result<ActionOutcome, EngineError> {
-        let (attempt_id, http_origin, ws_url, poll_secret) = {
+        let (attempt_id, http_origin, ws_url, state, code, poll_secret) = {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             let now_ms = Utc::now().timestamp_millis().max(0) as u64;
             let Some(pending) = guard.pending_oauth.as_mut() else {
@@ -3044,6 +3055,8 @@ impl ClientEngine {
                 pending.attempt_id,
                 pending.http_origin.clone(),
                 pending.ws_url.clone(),
+                pending.state.clone(),
+                pending.returns.as_ref().and_then(OAuthReturnListener::code),
                 pending.poll_secret.clone(),
             )
         };
@@ -3054,7 +3067,10 @@ impl ClientEngine {
         };
 
         let client = AccountHttpClient::new(&http_origin)?;
-        let polled = client.poll_oauth_sign_in(poll_secret.as_str()).await;
+        let polled = match &code {
+            Some(code) => client.exchange_oauth_code(code, &state, poll_secret.as_str()).await,
+            None => client.poll_oauth_sign_in(poll_secret.as_str()).await,
+        };
         drop(poll_secret);
         let still_current = self
             .inner

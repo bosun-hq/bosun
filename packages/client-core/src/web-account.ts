@@ -45,7 +45,7 @@ import {
   type RecoveryVaultSummary,
   type StoredDevice,
 } from "@bosun/identity";
-import { b64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
+import { b64u, fromB64u, isRelayLoopback, ProtocolError, relayAuthResponse } from "@bosun/protocol";
 import type { WebPushRegistrationPayload } from "./types.ts";
 import { recoverySyncSlotFor, type RecoverySyncKeyStore } from "./web-device-keys.ts";
 
@@ -456,6 +456,19 @@ export class WebAccountClient {
     }
   }
 
+  /**
+   * Starts a sign-in with Better Auth's own redirect and returns the provider's page. The browser
+   * comes back to `callbackUrl` with the account session set, or to `errorUrl`.
+   */
+  async startOAuthRedirect(provider: OAuthProvider, callbackUrl: string, errorUrl: string): Promise<string> {
+    const started = await this.jsonRequest<{ url?: unknown }>("/api/auth/sign-in/social", {
+      method: "POST",
+      body: JSON.stringify({ provider, callbackURL: callbackUrl, errorCallbackURL: errorUrl, disableRedirect: true }),
+    });
+    if (typeof started?.url !== "string") throw new AccountHttpError("http_error", "oauth_failed", 502);
+    return started.url;
+  }
+
   oauthStartUrl(provider: "github" | "google", state: string): string {
     return `${this.httpOrigin}/v0/auth/oauth/start?provider=${encodeURIComponent(provider)}&state=${encodeURIComponent(state)}`;
   }
@@ -464,15 +477,21 @@ export class WebAccountClient {
    * Prepares one browser OAuth sign-in attempt. The random `pollSecret` stays in this tab's memory;
    * only its hash (`state`) goes into the authorization URL, so a page that sees the URL cannot
    * collect the session. Open `startUrl` in a new tab, then call `pollOAuthSignIn(pollSecret)`.
+   * With `returnToApp` the browser ends on `bosun://auth/callback` instead of a page, and only
+   * `redeemOAuthReturn` collects the session.
    */
-  createOAuthAttempt(provider: OAuthProvider, now: number = Date.now()): OAuthAttempt {
+  createOAuthAttempt(
+    provider: OAuthProvider,
+    now: number = Date.now(),
+    options: { returnToApp?: boolean } = {},
+  ): OAuthAttempt {
     const secret = crypto.getRandomValues(new Uint8Array(32));
     try {
       const state = oauthStateFromPollSecret(secret);
       return {
         provider,
         pollSecret: b64u(secret),
-        startUrl: this.oauthStartUrl(provider, state),
+        startUrl: this.oauthStartUrl(provider, state) + (options.returnToApp ? "&return=app" : ""),
         expiresAtMs: now + OAUTH_ATTEMPT_TTL_MS,
       };
     } finally {
@@ -487,11 +506,30 @@ export class WebAccountClient {
    * (`oauth_failed`, `account_disabled`, `expired`, 429).
    */
   async pollOAuthSignIn(pollSecret: string, signal?: AbortSignal): Promise<OAuthPollResult> {
-    const response = await this.fetchImpl(`${this.httpOrigin}/v0/auth/oauth/poll`, {
+    return this.collectOAuthSession("poll", { pollSecret }, signal);
+  }
+
+  /** Redeems the `bosun://auth/callback` link that ended a `returnToApp` attempt. */
+  async redeemOAuthReturn(attempt: OAuthAttempt, callbackUrl: string, signal?: AbortSignal): Promise<OAuthPollResult> {
+    const returned = new URL(callbackUrl).searchParams;
+    const state = oauthStateFromPollSecret(fromB64u(attempt.pollSecret));
+    const code = returned.get("code");
+    if (returned.get("state") !== state || !code) {
+      throw new AccountHttpError("http_error", returned.get("error") || "oauth_failed", 400);
+    }
+    return this.collectOAuthSession("exchange", { code, state, pollSecret: attempt.pollSecret }, signal);
+  }
+
+  private async collectOAuthSession(
+    path: "poll" | "exchange",
+    body: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<OAuthPollResult> {
+    const response = await this.fetchImpl(`${this.httpOrigin}/v0/auth/oauth/${path}`, {
       method: "POST",
       credentials: "include",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pollSecret }),
+      body: JSON.stringify(body),
       ...(signal ? { signal } : {}),
     });
     if (response.status === 202) return { status: "pending" };
