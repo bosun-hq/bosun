@@ -121,6 +121,7 @@ import {
   type PanelTab,
 } from "./state/right-panel.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
+import { useDraftSyncOff } from "./state/draft-sync.ts";
 import { browserDraftStore, clearDrafts, keepDrafts, openDrafts, type Draft } from "./state/drafts.ts";
 import { joinDrafts, paneDraftKey, useWorkspaceLayout, type PaneDraftState } from "./state/workspace-layout.tsx";
 import { mobileLinkRoute } from "@bosun/client-core/mobile";
@@ -601,6 +602,7 @@ function BosunShell({
       : auth.status === "authenticated"
         ? auth.dataStore
         : undefined;
+  useDraftSyncOff(activeSource ?? undefined, chat.syncDrafts);
   // The desktop app can sign in or out while its source stays the same.
   const notesAccount = activeSource?.accountId ?? "";
   useEffect(

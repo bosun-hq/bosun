@@ -3833,6 +3833,7 @@ mod tests {
             of(TaskChange::SaveTicket { ticket: "tkt_1".into(), rev: 0, title: "a".into(), text: "b".into() })
         );
         assert_eq!(change(json!({ "type": "workStatus", "value": null })), of(TaskChange::WorkStatus { value: None }));
+        assert_eq!(change(json!({ "type": "draft", "text": null })), of(TaskChange::Draft { text: None }));
         assert_eq!(change(json!({ "type": "group", "name": "v2" })), of(TaskChange::Group { name: Some("v2".into()) }));
     }
 

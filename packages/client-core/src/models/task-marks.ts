@@ -1,11 +1,13 @@
-import { isWorkStatus, type MetaState, type TicketMark, type WorkStatus } from "@bosun/protocol";
+import { isWorkStatus, type MetaDraft, type MetaState, type TicketMark, type WorkStatus } from "@bosun/protocol";
 import type { BosunDataSource, ThreadSummary } from "../types.ts";
+import { syncedDraftsOf } from "./synced-drafts.ts";
 import type { WorkTask } from "./work-tasks.ts";
 
 export type TaskMetaBody =
   | { field: "workStatus"; value: WorkStatus | null }
   | { field: "group"; value: string | null }
   | { field: "ticket"; value: string | null }
+  | { field: `draft:${string}`; value: MetaDraft | null }
   | { field: `ticketMark:${string}`; value: TicketMark };
 
 const MARK = "ticketMark:";
@@ -13,17 +15,19 @@ const MARK = "ticketMark:";
 /** What the person said about a task, from the thread's synced fields and when each was set. */
 export function taskMetaOf(
   fields: Readonly<Record<string, { value: unknown; at: number } | undefined>> = {},
-): Pick<ThreadSummary, "workStatus" | "group" | "ticketKey" | "ticketMarks"> {
+): Pick<ThreadSummary, "workStatus" | "group" | "ticketKey" | "ticketMarks" | "drafts"> {
   const status = fields.workStatus;
   const group = fields.group?.value;
   const ticket = fields.ticket?.value;
   const marks = Object.entries(fields).flatMap(([field, entry]) =>
     field.startsWith(MARK) && entry?.value ? [[field.slice(MARK.length), entry.value as TicketMark] as const] : []);
+  const drafts = syncedDraftsOf(fields);
   return {
     ...(isWorkStatus(status?.value) ? { workStatus: { value: status!.value as WorkStatus, at: status!.at } } : {}),
     ...(typeof group === "string" && group ? { group } : {}),
     ...(typeof ticket === "string" || ticket === null ? { ticketKey: ticket } : {}),
     ...(marks.length > 0 ? { ticketMarks: Object.fromEntries(marks) } : {}),
+    ...(drafts.length > 0 ? { drafts } : {}),
   };
 }
 
@@ -32,6 +36,7 @@ export function applyTaskMeta(summary: ThreadSummary, meta: MetaState | undefine
   delete summary.group;
   delete summary.ticketKey;
   delete summary.ticketMarks;
+  delete summary.drafts;
   Object.assign(summary, taskMetaOf(Object.fromEntries(
     Object.entries(meta ?? {}).flatMap(([field, entry]) => (entry ? [[field, { value: entry.value, at: entry.hlc.wall }]] : [])),
   )));

@@ -10,7 +10,10 @@
 .draft-recovery__chips, .draft-recovery__actions { display: flex; flex-wrap: wrap; gap: 8px; max-width: 100%; }
 .draft-recovery__error { color: var(--danger); }
 
-.synced-draft { display: flex; flex-direction: column; gap: 2px; padding: 8px 16px 0; font-size: 12px; line-height: 16px; color: var(--description); }
-.synced-draft__text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--body); user-select: text; }
+.synced-draft { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; column-gap: 4px; align-items: center; padding: 8px 12px 0 16px; font-size: 12px; line-height: 16px; color: var(--description); }
+.synced-draft > .kit-btn, .synced-draft > .bosun-chip__remove { grid-row: 1 / 3; }
+.synced-draft > .kit-btn { grid-column: 2; }
+.synced-draft > .bosun-chip__remove { grid-column: 3; }
+.synced-draft__text { grid-column: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--body); user-select: text; }
 
 .msg-quote-selection { align-self: flex-start; }

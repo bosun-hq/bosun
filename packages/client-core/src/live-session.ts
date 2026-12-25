@@ -132,6 +132,7 @@ import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
 import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
+import { draftField, draftValue, isPublished } from "./models/synced-drafts.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { usageCalendar } from "./models/usage-history.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
@@ -3789,6 +3790,13 @@ export class WebLiveSession implements BosunDataSource {
 
   async setTicketMark(chatId: ThreadId, ticketId: string, { done, group }: TicketMark): Promise<void> {
     await this.publishTaskMeta(chatId, { field: `ticketMark:${ticketId}`, value: { done, group: group?.trim() || null } });
+  }
+
+  async publishDraft(threadId: ThreadId, text: string | null): Promise<void> {
+    if (!this.device) return;
+    const value = draftValue(text);
+    if (isPublished(this.threadsMap.get(threadId)?.summary, this.device.device, value)) return;
+    await this.publishTaskMeta(threadId, { field: draftField(this.device.device), value });
   }
 
   /** Takes one reply to a file read. Every reply restarts the wait, so a large file does not time out on its way. */
