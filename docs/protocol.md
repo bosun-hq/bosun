@@ -1644,8 +1644,9 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `thread_fork` | `thread`, `nonce`, `sourceThread`, `item`, `expectedRuntimeEpoch`, `method` (`context`; `native` reserved), `mode`, `profile`?, `workspace`?, `base`? | Creates `thread` on the source's writer from the cut that `item` resolves to, using the context method. It never writes the source. It uses `thread_create`'s prepared grant and genesis path ([Thread fork](#thread-fork)). |
 | `thread_fork_seed_settle` | `thread`, `item`, `attempt`, `choice` (`resend`\|`without`) | Settles an uncertain fork seed ([Thread fork](#thread-fork)). |
 | `thread_create` | `thread`, `nonce`, `project`, `runtime`, `model`?, `effort`?, `fast`?, `mode`?, `profile`?, `workspace`?, `base`?, `worktree`?, `continues`? with `expiresAt` (§5.17.4) | Creates `thread` on the target machine, which becomes its writer. The client derives `thread` = the `thr_…` id of `{ account, writer: target, nonce }` (§11.3), so the id commits to the writer; the target rejects an id that does not commit to itself (`bad_thread_id`). `project` is a project id **registered on the target machine** (BOS-210), or `null` for an advertised scratch thread (§5.2.1). A client never sends a path. The target first durably **prepares** the thread: thread id, nonce, the `k1` secret and commit, and the command intent, keyed by the command's `(from, id)`. Then it stores its own `k1` grant at the relay, which pins the thread's authority (§11.10). Then it commits the thread row and its header record (`thread`, seq 1 of epoch 0) atomically, before the result is sent. After a crash at any point it resumes from the prepared state with the **same** key and nonce. Grant slots are idempotent, so a lost acknowledgment never creates a second, conflicting key. Conformance covers a lost grant acknowledgment followed by a restart. **Idempotent**: re-creating with the same normalized `project`, `runtime`, `model`, `effort`, `fast`, `mode`, `profile`, `workspace`, requested `base` and `worktree` is `accepted`, subject to the scratch allocation check in §5.2.1. Changed values are rejected with `thread_exists`. Replay compares the original normalized intent stored when the creation was prepared, including `runtime` and `profile`, before any current admission check, so an exact replay returns the original result even after a later switch, adoption or operator change. A thread committed by an earlier writer stored no such intent: its replay compares the runtime recorded for its creation where the writer kept one and otherwise the header's current runtime, and matches only a replay without `profile`. **Profiles** (§§5.3, 10.4, 10.5): `profile` is required for `dsh` and must be `dsh_native_default`, and for `agy` it must be `agy_native_default`, with `mode` absent or `approval_required`; a missing or different profile, or another mode, is `unsupported_setting`. A `profile` for a runtime without one is `invalid`. A profile the writer does not currently execute (§11.5) is `runtime_unavailable`, and so is `agy` when the CLI is not installed, signed out, or reports a version that is unparsable, below the writer's supported minimum or quarantined (§10.5); then an applicable `deny` or `ask` rule refuses `agy` with `unsupported_setting`. These checks precede the project and scratch checks. Unknown project: `unknown_project`. Retired registration: `project_removed` (§5.2.3). A frozen device list (§11.2) refuses it with `fork`. |
+| `project_context_edit` | `thread`, `edits` | Saves changes to a project's context that may have waited for the machine (§5.18). Client op. |
 | `thread_move` | `thread`, `phase` (`prepare`\|`commit`\|`cancel`), `to`, `expiresAt` (`prepare` only) | Hands a thread over to `to`, its continuation on another machine (§5.17). Client op, sensitive. |
-| `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`? | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
+| `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`?, `context`? (§5.18) | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
 | `approve` | `thread`, `request`, `decision`, `bind`, `scope`, `planHash`?, `mode`?, `feedback`?, `profile`? | See §5.3; `planHash` and canonical `PermissionMode` only for `plan_review`; `feedback` only for plan decline, managed MCP decline (§5.10), or an explicit native Codex offer described below; `profile` only on a subtask approval that names one, where approving requires it (§8.4). |
@@ -5234,9 +5235,61 @@ The worktree of a moving thread is not cleaned or discarded (`busy`). After the 
 under the rules of §5.11. While it has commits that no other branch contains, only an explicit
 `discard` removes it (`workspace_ineligible`).
 
+### 5.18 A project's context while its main chat's machine is away
+
+The main chat of a project holds the shared context as the record `itm_context` (`project_context`):
+`{ rev, goal, rules, decisions, settled?, conflicts? }`. Only its machine writes it. `project_context_set
+{ thread, rev, goal, rules, decisions }` replaces the content and is rejected with `conflict` when `rev` is
+not the current one. The rest of this section applies to machines that advertise
+`projectContextEdits: true` (§11.5).
+
+**Edits.** A client that cannot save now keeps the change as an edit:
+
+```json
+{ "dev": "dev_mac…/1f2e3d4c", "at": 1795574000123,
+  "goal": { "from": "old text", "to": "new text" }, "rules": { "from": "…", "to": "…" },
+  "decisions": { "dec_1": { "from": "…", "to": "" } }, "added": [{ "id": "dec_2", "text": "…", "ts": 1795574000000 }],
+  "resolves": ["dev_ipad…/9a8b7c6d:1795573000000"] }
+```
+
+- `dev` is the client's device and a name for its session, joined by `/`. `at` grows with each edit of that
+  session and is larger than every `at` the client knows. Everything but `dev` and `at` is optional.
+- The client publishes its unsaved edits as the metadata field `contextEdits:<deviceId>` of the main chat (§6),
+  so that every device shows them. It also sends `project_context_edit { thread, edits }` to the machine,
+  where the mailbox keeps it. When any client sees the machine online with an edit unsaved, it sends all
+  unsaved edits it knows. After 7 days in the mailbox that still brings them.
+- The machine applies edits in the order of `at`, then `dev`. `settled` maps each `dev` to its last applied
+  `at`, and an edit at or below it does nothing. Edits of devices that are not active clients are ignored.
+  The answer carries `thread`, `item` and `rev`. `project_context_edit` is a client op.
+- Each text is replaced only when it still equals `from`. When it already equals `to`, nothing is left to do.
+  Otherwise the change goes to `conflicts` as `{ id: "<dev>:<at>", at, … }`, with the same fields as the edit.
+  An added decision is skipped when its ID exists. A changed decision that is gone is added again with the
+  new text. An edit that would exceed 64 KiB becomes a conflict as a whole. `resolves` removes conflicts.
+- When the main chat moved (§5.17), the edits go to the thread that carries it on. `thread_create` with
+  `continues` takes `settled` and `conflicts` along in `context`.
+- An author publishes `null` once its edits are settled.
+
+**The copy of a Thread.** A Thread whose main chat is on another machine holds a copy in its own `itm_context`.
+Its `rev` counts the copy's changes. `from: { chat, earlier, rev }` names the version it was made from, where
+`earlier` lists the threads that the main chat was before it moved, and `edits` holds unsaved edits.
+
+- A client may add `context` to `send`, and to `thread_create` with `home`: the content with `settled`, `from`
+  and `edits`. It does so when the Thread's record shows an older version. An invalid one is ignored and does
+  not reject a `send`.
+- Within one `chat` the higher `from.rev` is newer. A version whose `earlier` names the other's `chat` is newer.
+  When neither names the other, only the main chat's machine replaces a copy that has a `from`. An older version
+  never replaces a newer one. Unsaved edits of both are joined, until `settled` covers them.
+- `project_context { chat }` between machines answers with `context`, `chat` and `earlier`.
+
+**Decisions of agents.** When the main chat's machine does not answer `project_decision`, the Thread's machine
+stores the decision and sends it again after that machine is back. The command then carries `id`, `ts` and
+`late: true`. The receiver saves an `id` once, also when the person has deleted that decision since. When there
+is no room for a `late` one, it becomes a conflict. Until then, every Thread of the project on the sending
+machine gets the decision with its context.
+
 ## 6. Multi-writer thread state (`meta`)
 
-Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`.
+Fields any client may change: `title`, `pinned`, `archived`, `readUpTo`, `movedTo`, `draft`, `contextEdits`.
 
 ```json
 { "v": 0, "t": "meta", "thread": "thr_8f3k2m", "author": "dev_mac…", "key": "k1", "nonce": "…", "ct": "…", "sig": "…" }
@@ -5260,6 +5313,7 @@ Body: `{ "field": "title", "value": "支付回调偶发 500", "hlc": { "wall": 1
   - `pinned` and `archived` are booleans.
   - `movedTo` is the ID of the thread that carries this one on (§5.17).
   - `draft:<deviceId>` is `{ text, refs, attachments }` with `text` of at most 65,536 UTF-8 bytes, or `null` to clear it. A `draft:` field whose device differs from the envelope `author` is dropped.
+  - `contextEdits:<deviceId>` is a list of at most 256 edits (§5.18) in at most 256 KiB of canonical JSON, or `null`. Like a draft, it must belong to the envelope `author`, and so must each `dev` in it.
   - Unknown fields are ignored (§2).
 - **Convergence.** Two clients that apply the same set of meta envelopes in any order reach the same value for every field. Conformance covers:
   - concurrent title edits from two clients;
@@ -8059,6 +8113,9 @@ It asks only for a validated name that never starts with a hyphen, for at most 2
 the written host when there is no usable answer. A dotted host name that maps to an IP address or a
 short name also stays as written, because other machines know it by that name. The address in the
 Git configuration does not change.
+
+**Project context edits.** A machine advertising `projectContextEdits: true` accepts `project_context_edit` and
+the `context` of a `send` (§5.18). Only literal boolean `true` from a machine counts.
 
 **Moving threads.** A machine advertising `threadMove: true` accepts `thread_move` and the
 `continues` field of `thread_create` (§5.17). Only literal boolean `true` from a machine counts.

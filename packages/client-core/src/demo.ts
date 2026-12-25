@@ -61,7 +61,8 @@ import type {
   WaitingMessage,
   WebPushRegistrationPayload,
 } from "./types.ts";
-import type { ProjectContext } from "./models/project-context.ts";
+import { applyContextEdits, diffContext } from "./models/context-edits.ts";
+import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
@@ -304,6 +305,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsContextEdits: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -400,6 +402,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsContextEdits: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -459,6 +462,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsScratch: true,
         supportsProjectChat: true,
         supportsProjectContext: true,
+        supportsContextEdits: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -2665,6 +2669,20 @@ export function deriveWebPushCekAndNonce(
       throw Object.assign(new Error("项目内容已更新"), { code: "conflict" });
     }
     summary.projectContext = { ...context, rev: context.rev + 1 };
+    this.emit({ type: "threads" });
+  }
+
+  async editProjectContext(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves: readonly string[] = []): Promise<void> {
+    const { summary } = this.getThreadOrThrow(chatId);
+    const saved = summary.projectContext ?? EMPTY_PROJECT_CONTEXT;
+    const at = Math.max(Date.now(), ...Object.values(saved.settled ?? {}).map(n => n + 1), ...(summary.contextEdits ?? []).map(e => e.at + 1));
+    const edits = [...(summary.contextEdits ?? []), { dev: "dev_demo", at, ...diffContext(before, after), resolves: [...resolves] }];
+    if (this.machines().find(m => m.id === summary.location.machineId)?.online) {
+      summary.projectContext = { ...applyContextEdits(saved, edits), rev: saved.rev + 1 };
+      delete summary.contextEdits;
+    } else {
+      summary.contextEdits = edits;
+    }
     this.emit({ type: "threads" });
   }
 

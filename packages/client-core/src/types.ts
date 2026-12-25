@@ -20,6 +20,7 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
+import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
 import type { MoveThreadInput, MoveThreadResult, ThreadMoveStatus } from "./thread-mover.ts";
@@ -93,6 +94,8 @@ export interface Machine {
   supportsProjectChat?: boolean;
   /** The machine gives its Threads the context of their project. */
   supportsProjectContext?: boolean;
+  /** The machine takes edits of the context that waited for it, and a newer context along with a message. */
+  supportsContextEdits?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
@@ -191,6 +194,8 @@ export interface ThreadSummary {
   createdAt?: number;
   /** On a main chat: what every Thread of the project starts from. */
   projectContext?: ProjectContext;
+  /** On a main chat: edits of its context that its machine may not have saved yet. `shownContext` applies them. */
+  contextEdits?: ContextEdit[];
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -817,6 +822,11 @@ export interface BosunDataSource {
   cloneProject?(machineId: MachineId, input: CloneProjectInput): Promise<string>;
   /** Replaces the context of a project. Fails when `context.rev` is no longer the current one. */
   setProjectContext?(chatId: ThreadId, context: ProjectContext): Promise<void>;
+  /**
+   * Changes the context from `before`, which the person saw, to `after`, and settles the conflicts in `resolves`. It is
+   * kept until the main chat's machine has saved it, so it also works while that machine is offline.
+   */
+  editProjectContext?(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves?: readonly string[]): Promise<void>;
   /** Carries a thread on in a new thread on another machine, and closes this one for good. */
   moveThread?(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult>;
   /** What is known about a move of this thread that is not over, or that this device just made. */

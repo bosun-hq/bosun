@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
-import type { WebLiveSession } from "../../packages/client-core/src/index.ts";
+import { shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
@@ -187,6 +187,30 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     rules = "接口不变";
     await session.setProjectContext(moved, { ...session.thread(moved)!.summary.projectContext!, rules });
     await askBoth("搬家以后");
+  }, 90_000);
+
+  test("changes a project's context while the computer of its main chat is off", async () => {
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "离线", text: "" });
+    await session.setProjectContext(chat, { rev: 0, goal: "旧目标", rules: "", decisions: [] });
+    await until("the saved context", () => session.thread(chat)?.summary.projectContext?.rev === 1);
+    const thread = await session.createThread({ ...inRepo(server), home: chat, title: "离线继续", text: "离线前" });
+    await until("a reply", () => text(thread).includes("离线前"));
+    await studio.stop();
+    await until("the computer to be offline", () => studio.machine()?.online === false);
+
+    const shown = () => shownContext(session.threads().find(t => t.id === chat)!);
+    const before = shown().context;
+    await session.editProjectContext(chat, before, { ...before, goal: "离线写的目标", decisions: [{ id: "dec_off", text: "离线写的决定", ts: Date.now() }] });
+    expect(shown()).toMatchObject({ waiting: 1, context: { goal: "离线写的目标" } });
+    await session.sendMessage(thread, "离线时问", []);
+    await until("a reply", () => text(thread).includes("离线时问"));
+    const prompt = readFileSync(join(server.home, ".codex/fake-codex.log"), "utf8").split("\n").find(line => line.includes("离线时问"));
+    for (const shared of ["离线写的目标", "离线写的决定"]) expect(prompt).toContain(shared);
+
+    await studio.start();
+    await until("the edit to be saved", () => shown().waiting === 0, 30_000);
+    expect(session.thread(chat)?.summary.projectContext).toMatchObject({ rev: 2, goal: "离线写的目标", decisions: [{ id: "dec_off" }] });
+    await until("the list to be taken back", () => !session.thread(chat)?.summary.contextEdits);
   }, 90_000);
 
   test("approves a command", async () => {

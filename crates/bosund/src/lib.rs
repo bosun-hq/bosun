@@ -47,6 +47,8 @@ pub mod plan_lifecycle;
 mod ports;
 pub mod project_add;
 pub mod project_clone;
+mod context_edits;
+mod decision_outbox;
 mod project_context;
 pub mod projects;
 pub mod protocol;

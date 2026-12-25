@@ -3,6 +3,7 @@ export * from "./artifact.ts";
 export * from "./workspace.ts";
 export * from "./project-folders.ts";
 export * from "./thread-move.ts";
+export * from "./context-edits.ts";
 export * from "./task-orchestration.ts";
 export * from "./paused-actions.ts";
 export {

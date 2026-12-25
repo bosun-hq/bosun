@@ -69,6 +69,7 @@ import {
   type ArtifactRecordData,
   type CommandEnvelope,
   type MetaEnvelope,
+  type ContextEdit,
   type MetaState,
   type MetaStreamCursor,
   type MetaUpdate,
@@ -194,6 +195,7 @@ import {
   type MoveThreadResult,
   type ThreadMoveStatus,
 } from "./thread-mover.ts";
+import { ProjectContextSync } from "./project-context-sync.ts";
 import { isSnapshotPosition, orderSnapshotItems, snapshotItemPosition } from "./snapshot-start.ts";
 import { buildWebPushRegisterMessage, validateRelayUrl, WebAccountClient, type FetchLike } from "./web-account.ts";
 import { loadDeviceKeys, type DeviceKeyStore } from "./web-device-keys.ts";
@@ -399,6 +401,11 @@ function readLocalChanges(data: unknown): boolean | undefined {
   const { dirty, unpushed } = data as { dirty?: unknown; unpushed?: unknown };
   if (dirty === undefined && unpushed === undefined) return undefined;
   return dirty === true || (typeof unpushed === "number" && unpushed > 0);
+}
+
+/** A copy counts its own versions. `from` names the original's. */
+function withoutRev({ rev: _, ...context }: ProjectContext): Omit<ProjectContext, "rev"> {
+  return context;
 }
 
 function deliveryUnknown(): ProtocolError {
@@ -1060,6 +1067,7 @@ export class WebLiveSession implements BosunDataSource {
   private readonly commandAckTimeoutMs: number;
   private readonly pushAckTimeoutMs: number;
   private readonly mover: ThreadMover;
+  private readonly projectContexts: ProjectContextSync;
   private readonly pendingCommands = new Map<
     string,
     {
@@ -1148,6 +1156,15 @@ export class WebLiveSession implements BosunDataSource {
         this.emit({ type: "thread", threadId });
         this.emit({ type: "threads" });
       },
+    }, options.moveRecoveryDelayMs);
+    this.projectContexts = new ProjectContextSync({
+      deviceId: () => this.deviceId ?? "",
+      connected: () => this.state === "connected" && this.devsSynced,
+      chains: () => this.mover.chains(),
+      thread: id => this.threadsMap.get(id)?.summary,
+      machine: id => this.machinesMap.get(id),
+      command: (machineId, body, threadId) => this.signDispatchAndAwaitAck(machineId, body, threadId),
+      publish: (chatId, edits) => this.publishContextEdits(chatId, edits),
     }, options.moveRecoveryDelayMs);
     this.list = DeviceList.verify(options.initialDeviceEntries ?? [], { account: this.accountId });
     this.blobs = new ThreadBlobTransfers(
@@ -1259,6 +1276,7 @@ export class WebLiveSession implements BosunDataSource {
   close(): void {
     this.closed = true;
     this.mover.close();
+    this.projectContexts.close();
     this.settlePendingPush(false);
     this.rejectPendingCommands("会话已关闭");
     if (this.deferredMetaTimer) {
@@ -1543,7 +1561,10 @@ export class WebLiveSession implements BosunDataSource {
 
   private emit(event: DataEvent): void {
     this.mover.threadsChanged();
-    if (event.type === "threads" || event.type === "machines" || event.type === "connection") this.mover.scheduleRecovery();
+    if (event.type === "threads" || event.type === "machines" || event.type === "connection") {
+      this.mover.scheduleRecovery();
+      this.projectContexts.schedule();
+    }
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -2546,6 +2567,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
         ...(inv.projectChat ? { supportsProjectChat: true } : {}),
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
+        ...(inv.projectContextEdits ? { supportsContextEdits: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
@@ -3239,6 +3261,7 @@ export class WebLiveSession implements BosunDataSource {
     const movedTo = ms?.movedTo?.value;
     if (typeof movedTo === "string") snap.summary.movedTo = movedTo;
     else delete snap.summary.movedTo;
+    this.applyContextEditsMeta(snap.summary, ms);
     const readUpTo = ms?.readUpTo?.value as ReadPosition | undefined;
     const latestIn = this.threadLatestIncomingPos.get(threadId);
     if (latestIn) {
@@ -3248,6 +3271,21 @@ export class WebLiveSession implements BosunDataSource {
     } else if (readUpTo) {
       snap.summary.unread = 0;
     }
+  }
+
+  private applyContextEditsMeta(summary: ThreadSummary, meta: MetaState | undefined): void {
+    const edits = Object.entries(meta ?? {}).flatMap(([field, entry]) => {
+      // What a removed device wrote no longer counts.
+      if (!field.startsWith("contextEdits:") || !entry?.value || this.list.get(entry.hlc.dev)?.revokedSeq !== undefined) return [];
+      return entry.value as ContextEdit[];
+    });
+    if (edits.length > 0) summary.contextEdits = edits;
+    else delete summary.contextEdits;
+  }
+
+  private async publishContextEdits(chatId: ThreadId, edits: ContextEdit[] | null): Promise<void> {
+    if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
+    await this.applyAndPublishMeta(chatId, { field: `contextEdits:${this.device.device}`, value: edits, hlc: this.hlcClock.tick() });
   }
 
   private async persistThreadFlags(threadId: ThreadId, snap: ThreadSnapshot): Promise<void> {
@@ -4378,6 +4416,7 @@ export class WebLiveSession implements BosunDataSource {
         delivery: "new",
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4392,6 +4431,7 @@ export class WebLiveSession implements BosunDataSource {
         ...delivery,
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4404,6 +4444,7 @@ export class WebLiveSession implements BosunDataSource {
         delivery: "queue",
         text,
         ...await this.uploadAttachments(target, attachments),
+        ...this.projectContexts.forMessage(target),
       }, target);
     });
   }
@@ -4650,7 +4691,10 @@ export class WebLiveSession implements BosunDataSource {
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
     // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
     const home = input.home ? this.mover.chains().heads.find(t => t.id === input.home) : undefined;
-    const context = input.context ?? (home?.location.machineId !== input.machineId ? home?.projectContext : undefined);
+    const context = input.context
+      ?? (home && home.location.machineId !== input.machineId && (home.projectContext || home.contextEdits)
+        ? this.projectContexts.copyOf(home)
+        : undefined);
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -4665,7 +4709,7 @@ export class WebLiveSession implements BosunDataSource {
       ...(input.role ? { role: input.role } : {}),
       ...(input.home ? { home: input.home } : {}),
       ...((input.role || input.home) && input.title ? { title: input.title } : {}),
-      ...(context ? { context: { goal: context.goal, rules: context.rules, decisions: context.decisions } } : {}),
+      ...(context ? { context: withoutRev(context) } : {}),
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
@@ -4792,9 +4836,14 @@ export class WebLiveSession implements BosunDataSource {
     // The stored record follows the receipt. Until then this device shows what was just accepted.
     const summary = this.threadsMap.get(chatId)?.summary;
     if (summary && (summary.projectContext?.rev ?? 0) <= rev) {
-      summary.projectContext = { ...context, rev: rev + 1 };
+      const { settled, conflicts } = summary.projectContext ?? {};
+      summary.projectContext = { rev: rev + 1, goal, rules, decisions, ...(settled ? { settled } : {}), ...(conflicts ? { conflicts } : {}) };
       this.emit({ type: "threads" });
     }
+  }
+
+  async editProjectContext(chatId: ThreadId, before: ProjectContext, after: ProjectContext, resolves: readonly string[] = []): Promise<void> {
+    await this.projectContexts.edit(chatId, before, after, resolves);
   }
 
   async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {

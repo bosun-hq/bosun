@@ -36,6 +36,8 @@ export interface Inventory {
   /** The machine can run the main chat of a project (`role: "project"` in `thread_create`). */
   projectChat?: true;
   projectContext?: true;
+  /** The machine takes edits of a project's context that waited for it, and a newer context with a message (§5.18). */
+  projectContextEdits?: true;
   scratchDirectoryManagement?: true;
   /** §11.5 (with `worktreeWorkspace: true`): `project_workspaces` and attaching a thread to an existing worktree. */
   workspaceAttach?: true;
@@ -215,6 +217,7 @@ export function openDiscovery(raw: unknown, ctx: { list: DeviceList; accountKeys
     if (ports) inventory.developmentPorts = ports;
     else delete inventory.developmentPorts;
   }
+  if (author.role !== "machine" || inventory.projectContextEdits !== true) delete inventory.projectContextEdits;
   if (inventory.scratchThreads !== true) delete inventory.scratchThreads;
   if (inventory.os !== "macOS" && inventory.os !== "Linux") delete inventory.os;
   if (inventory.scratchThreads !== true || inventory.scratchDirectoryManagement !== true) delete inventory.scratchDirectoryManagement;

@@ -599,6 +599,7 @@ pub async fn start_daemon(
         task_store: Arc::clone(&task_store),
         task_queue: Mutex::new(()),
         peer_answers: Mutex::new(HashMap::new()),
+        decision_outbox: Default::default(),
         commands: Arc::new(Commands::new(CommandLedger::open(&paths.commands_db)?)),
         uplink: Default::default(),
         secrets: crate::secrets::Secrets::open(&paths.home)?,
@@ -1500,6 +1501,7 @@ pub(crate) struct EngineShared {
     pub(crate) task_queue: Mutex<()>,
     /// Callers waiting for another machine's answer, by command id.
     pub(crate) peer_answers: Mutex<HashMap<String, crate::peer_commands::Waiter>>,
+    pub(crate) decision_outbox: Arc<crate::decision_outbox::DecisionOutbox>,
     pub(crate) commands: Arc<Commands>,
     pub(crate) uplink: crate::uplink::Uplink,
     pub(crate) secrets: crate::secrets::Secrets,
@@ -2450,8 +2452,9 @@ impl EngineShared {
         )
         .map_err(|_| "unavailable")?;
         let raw = serde_json::to_string(&env).map_err(|_| "unavailable")?;
-        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context")) {
-            // The incoming task keeps its last report and repeats it. A read is not worth repeating.
+        if matches!(body["op"].as_str(), Some("task_ack" | "read_ref" | "project_threads" | "project_context" | "project_decision")) {
+            // The incoming task keeps its last report and repeats it, and `decision_outbox` its decisions.
+            // A read is not worth repeating.
             self.send_raw_envelope_on(route, raw);
         } else {
             crate::peer_commands::send(self, route, target_machine, cmd_id, raw);
@@ -8331,6 +8334,7 @@ async fn run_in_process_engine(
     crate::native_import::spawn(&shared);
     crate::worktree_cleanup::spawn(&shared);
     crate::pr_watch::spawn(&shared);
+    crate::decision_outbox::spawn(&shared);
 
     let mut checkpoint_interval = tokio::time::interval(Duration::from_secs(WAL_CHECKPOINT_SECS));
     checkpoint_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -10506,6 +10510,9 @@ async fn handle_inbound_message(
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
+            if msg["online"] != false {
+                crate::decision_outbox::machine_online(shared);
+            }
             crate::ports::observe(shared, msg, source.into());
             if t == "presence" || t == "direct_presence" {
                 if let (Some(dev), Some(false)) = (
@@ -10819,6 +10826,7 @@ fn build_discovery_inventory_with_extras(
         "scratchThreads": true,
         "projectChat": true,
         "projectContext": true,
+        "projectContextEdits": true,
         "scratchDirectoryManagement": true,
         "projectRemoval": true,
         "sendNotAfter": true,
@@ -12598,6 +12606,7 @@ pub(crate) mod tests {
             "scratchThreads",
             "projectChat",
             "projectContext",
+            "projectContextEdits",
             "scratchDirectoryManagement",
             "projectRemoval",
             "sendNotAfter",

@@ -155,7 +155,7 @@ function cloneMetaUpdate(update: MetaUpdate | null): MetaUpdate | null {
         : null,
     };
   }
-  return { ...update, hlc };
+  return { ...structuredClone(update), hlc };
 }
 
 function isExactCachedMetaEnvelope(raw: unknown, sig: string, entry: VerifiedMetaCacheEntry): boolean {

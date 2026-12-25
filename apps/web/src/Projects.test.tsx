@@ -179,6 +179,37 @@ describe("project context", () => {
     await waitFor(() => expect(current().decisions.map(d => d.text)).toContain("我的版本"));
   });
 
+  it("keeps an edit for a machine that is offline, and lets the person settle a conflict", async () => {
+    const chat = () => demo.threads().find(t => t.id === "thr_bosun_main")!;
+    const machine = demo.machines().find(m => m.id === chat().location.machineId)!;
+    machine.online = false;
+    openContext();
+    type("project-context-goal", "离线写的目标");
+    expect(screen.getByTestId("project-context-save")).toHaveTextContent("上线后保存");
+    fireEvent.click(screen.getByTestId("project-context-save"));
+    expect(await screen.findByTestId("project-context-waiting")).toHaveTextContent(`等 ${machine.name} 上线后保存`);
+    expect(screen.getByTestId("project-context-goal")).toHaveValue("离线写的目标");
+    expect(current().goal).not.toBe("离线写的目标");
+
+    // Another device wrote the goal at the same time.
+    const { goal } = current();
+    act(() => {
+      const inner = demo as unknown as { threadsMap: Map<string, ThreadSnapshot>; emit: (event: DataEvent) => void };
+      inner.threadsMap.get("thr_bosun_main")!.summary.contextEdits!.push({ dev: "dev_b", at: Date.now() * 2, goal: { from: goal, to: "另一台的目标" } });
+      inner.emit({ type: "threads" });
+    });
+    const conflict = screen.getByRole("group", { name: "没有保存的修改" });
+    expect(conflict).toHaveTextContent("另一台的目标");
+    fireEvent.click(within(conflict).getByRole("button", { name: "改用这一份" }));
+    expect(screen.getByTestId("project-context-goal")).toHaveValue("另一台的目标");
+    expect(conflict).not.toBeInTheDocument();
+    machine.online = true;
+    fireEvent.click(screen.getByTestId("project-context-save"));
+    await waitFor(() => expect(current().goal).toBe("另一台的目标"));
+    expect(current().conflicts).toBeUndefined();
+    expect(screen.queryByTestId("project-context-waiting")).not.toBeInTheDocument();
+  });
+
   it("lists an added decision once when the save that looked failed had arrived", async () => {
     openContext();
     fireEvent.click(screen.getByTestId("project-decision-add"));

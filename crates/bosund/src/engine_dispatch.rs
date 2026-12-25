@@ -168,6 +168,7 @@ pub(crate) async fn dispatch_command(
         "answer" => handle_answer(session, shared, sender, cmd_id, body),
         "interrupt" => handle_interrupt(session, shared, sender, cmd_id, body).await,
         "project_context_set" => crate::project_context::handle_set(session, shared, sender, cmd_id, body),
+        "project_context_edit" => crate::project_context::handle_edit(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -1036,6 +1037,9 @@ async fn handle_send(
     let _guard = queue_engine.lock_mutation(thread).await;
     if parsed.not_after.is_some_and(|n| n <= Utc::now().timestamp_millis()) {
         return session.send_rejected(shared, sender, cmd_id, "expired");
+    }
+    if let Some(context) = body.get("context") {
+        crate::project_context::take_from_client(shared, thread, context);
     }
     let limited = shared.limits.is_waiting(thread);
     if limited && parsed.delivery == SendDelivery::Steer {

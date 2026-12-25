@@ -44,6 +44,10 @@ pub(crate) const DEFERRED_END: &str = "deferred_end";
 
 /// What another machine said last about a project's Threads there, keyed by main chat and machine.
 pub(crate) const PROJECT_THREADS: &str = "project_threads";
+/// Decision of an agent here that its project's machine has not answered yet, keyed by decision.
+pub(crate) const PROJECT_DECISIONS: &str = "project_decisions";
+/// Decision from another machine that a main chat here has received, keyed by decision.
+pub(crate) const PROJECT_DECIDED: &str = "project_decided";
 
 pub struct TaskStore {
     conn: Mutex<Connection>,

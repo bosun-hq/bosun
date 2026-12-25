@@ -4,6 +4,7 @@ import {
   xchacha20poly1305Open, xchacha20poly1305Seal,
 } from "@bosun/crypto";
 import { b64u, canonicalBase64urlByteLength, fromB64u } from "./b64.ts";
+import { editDevice, readContextEdits, type ContextEdit } from "./context-edits.ts";
 import { envelopeBytes, MAX_ENVELOPE_BYTES } from "./envelopes.ts";
 import type { Hlc } from "./hlc.ts";
 import type { MetaEnvelope } from "./types.ts";
@@ -42,6 +43,8 @@ export type MetaUpdate = { hlc: Hlc } & (
   | { field: "movedTo"; value: string }
   | { field: "readUpTo"; value: ReadPosition }
   | { field: `draft:${string}`; value: MetaDraft | null }
+  /** On a main chat: what this device changed while the machine was away (§5.18). */
+  | { field: `contextEdits:${string}`; value: ContextEdit[] | null }
 );
 
 function invalid(message: string): never {
@@ -167,6 +170,12 @@ export function parseMetaBody(raw: unknown, author: string): MetaUpdate | null {
       return { field, value: { epoch: int(position.epoch), seq: int(position.seq) }, hlc };
     }
     default:
+      if (field.startsWith("contextEdits:")) {
+        if (field !== `contextEdits:${author}`) throw new ProtocolError("wrong_author", "Context edits belong to another device");
+        const edits = value === null ? null : readContextEdits(value);
+        if (edits?.some(edit => editDevice(edit) !== author)) throw new ProtocolError("wrong_author", "Context edits belong to another device");
+        return { field: `contextEdits:${author}`, value: edits, hlc };
+      }
       if (!field.startsWith("draft:")) return null;
       if (field !== `draft:${author}`) throw new ProtocolError("wrong_author", "Draft belongs to another device");
       return { field: `draft:${author}`, value: draft(value), hlc };

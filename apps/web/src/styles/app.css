@@ -11410,6 +11410,12 @@ pre.bosun-server-preview__frame {
   display: inline-flex;
 }
 
+.bosun-project-context__choice {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .bosun-project-context__foot {
   display: flex;
   justify-content: flex-end;

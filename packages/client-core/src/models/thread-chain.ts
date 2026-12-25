@@ -113,9 +113,11 @@ export function buildThreadChains(
     const context = thread.projectContext ?? (thread.role === "project"
       ? earlier.findLast(t => t.projectContext)?.projectContext
       : undefined);
+    const edits = [...earlier, thread].flatMap(t => t.contextEdits ?? []);
     heads.push({
       ...thread,
       earlier,
+      ...(edits.length > 0 ? { contextEdits: edits } : {}),
       ...(context ? { projectContext: thread.projectContext ?? { ...context, rev: 0 } } : {}),
     });
   }
