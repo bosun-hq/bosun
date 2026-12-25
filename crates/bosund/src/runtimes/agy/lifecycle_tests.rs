@@ -147,6 +147,19 @@ reply '{"stopReason":"end_turn"}'"#).await;
 }
 
 #[tokio::test]
+async fn a_turn_that_ends_right_after_a_decline_says_that_nothing_ran() {
+    for (after, silent) in [("", true), ("text understood", false)] {
+        let f = Fixture::open(&format!(r#"ask 90 t1 one; IFS= read -r a; {after}
+reply '{{"stopReason":"end_turn"}}'"#)).await;
+        let (turn, mut rx) = f.start();
+        f.decide(&mut rx, ApprovalChoice::Decline).await;
+        let (result, events) = finish(turn, rx).await;
+        result.unwrap();
+        assert_eq!(has_notice(&events, "agy_ended_declined"), silent, "{after}");
+    }
+}
+
+#[tokio::test]
 async fn a_stop_is_a_notification_and_closes_the_open_card() {
     let f = Fixture::open(r#"text partial; ask 90 t1 one
 IFS= read -r a; log "$a"; IFS= read -r a; log "$a"

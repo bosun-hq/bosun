@@ -6,6 +6,7 @@ pub mod app;
 #[cfg(feature = "gui")]
 pub mod components;
 pub mod config;
+mod page_storage;
 pub mod runtime_bridge;
 #[cfg(feature = "gui")]
 pub mod theme;

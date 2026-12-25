@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import {
   DEFAULT_RELAY_URL,
+  type PermissionMode,
   type SendKeyPreference,
   type ThemePreference,
   type ThreadId,
@@ -43,6 +44,9 @@ export interface UiPreferences {
   usageChartStyle: UsageChartStyle;
   sendKey: SendKeyPreference;
   duringRun: DuringRunPreference;
+  /** The mode a new thread starts in. */
+  defaultMode: PermissionMode;
+  setDefaultMode: (mode: PermissionMode) => void;
   relayUrl: string;
   /** Account-scoped in-app alert preview opt-in (defaults to false); push notifications never carry plaintext. */
   notifyShowContentForAccount: (accountKey: string) => boolean;
@@ -57,6 +61,8 @@ export interface UiPreferences {
   toggleThreadMuted: (accountKey: string, threadId: ThreadId) => void;
 }
 
+const MODES: readonly PermissionMode[] = ["read_only", "approval_required", "auto_edit", "full_access"];
+
 const STORAGE_KEY = "bosun.web.ui-prefs.v1";
 
 interface StoredPrefs {
@@ -65,6 +71,7 @@ interface StoredPrefs {
   usageChartStyle?: UsageChartStyle;
   sendKey?: SendKeyPreference;
   duringRun?: DuringRunPreference;
+  defaultMode?: PermissionMode;
   relayUrl?: string;
   notifyShowContentByAccount?: Record<string, boolean>;
   mutedByAccount?: Record<string, ThreadId[]>;
@@ -107,6 +114,7 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
   );
   const [sendKey, setSendKeyState] = useState<SendKeyPreference>(initial.sendKey ?? "enter");
   const [duringRun, setDuringRunState] = useState<DuringRunPreference>(initial.duringRun ?? "queue");
+  const [defaultMode, setDefaultMode] = useState<PermissionMode>(() => MODES.find(mode => mode === initial.defaultMode) ?? "auto_edit");
   const [chat, setChatState] = useState<ChatPreferences>(() => readChat(initial.chat));
   const setChat = useCallback((change: Partial<ChatPreferences>) => setChatState(prev => ({ ...prev, ...change })), []);
   const [relayUrl, setRelayUrlState] = useState<string>(initial.relayUrl ?? DEFAULT_RELAY_URL);
@@ -154,11 +162,12 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
       relayUrl,
       notifyShowContentByAccount,
       mutedByAccount,
     });
-  }, [chat, theme, usageChartStyle, sendKey, duringRun, relayUrl, notifyShowContentByAccount, mutedByAccount]);
+  }, [chat, theme, usageChartStyle, sendKey, duringRun, defaultMode, relayUrl, notifyShowContentByAccount, mutedByAccount]);
 
   const notifyShowContentForAccount = useCallback(
     (accountKey: string): boolean => Boolean(accountKey && notifyShowContentByAccount[accountKey] === true),
@@ -214,6 +223,8 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
+      setDefaultMode,
       relayUrl,
       notifyShowContentForAccount,
       setNotifyShowContentForAccount,
@@ -234,6 +245,8 @@ export function PreferencesProvider({ children }: { children: React.ReactNode })
       usageChartStyle,
       sendKey,
       duringRun,
+      defaultMode,
+      setDefaultMode,
       relayUrl,
       notifyShowContentForAccount,
       setNotifyShowContentForAccount,

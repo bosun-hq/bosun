@@ -232,6 +232,9 @@ pub struct ThreadProjectView {
     /// Its machine reported work in its directory that is not pushed anywhere.
     #[serde(default)]
     pub local_changes: bool,
+    /// `{kind, data}` of the last record about the working tree it uses, as its machine wrote it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_record: Option<serde_json::Value>,
     /// The thread on another machine that this one says it carries on. It proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,

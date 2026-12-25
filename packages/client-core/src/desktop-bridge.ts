@@ -23,7 +23,9 @@ import {
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, readMachineReport } from "./machine-settings.ts";
+import { MachineChanges, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { MachineTools } from "./machine-tools.ts";
+import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -315,6 +317,7 @@ interface RustThreadSummary {
   move?: unknown;
   movedTo?: string;
   localChanges?: boolean;
+  workspaceRecord?: { kind: string; data: Record<string, unknown> };
   projectContext?: unknown;
   result?: { summary: string; ts: number };
 }
@@ -1107,8 +1110,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(Object.keys(permissionCaps).length > 0 ? { permissionCaps } : {}),
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
-        ...(workspaceCleanup ? { workspaceCleanup } : {}),
         ...readMachineReport(m.reported ?? {}),
+        ...(workspaceCleanup ? { workspaceCleanup } : {}),
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
@@ -1242,6 +1245,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(move ? { move } : {}),
       ...(t.movedTo ? { movedTo: t.movedTo } : {}),
       ...(t.localChanges ? { localChanges: true } : {}),
+      ...(t.workspaceRecord ? readThreadWorkspace(t.workspaceRecord) : {}),
       ...(projectContext ? { projectContext } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
@@ -2648,9 +2652,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
   }
 
+  private async changeMachine(machineId: MachineId, command: MachineChange): Promise<Record<string, unknown>> {
+    const { answer } = await this.dispatchAction({ kind: "changeMachine", machineId, command });
+    return (answer ?? {}) as Record<string, unknown>;
+  }
+
+  private readonly tools = new MachineTools(
+    id => this.machines().find(machine => machine.id === id),
+    (id, change) => this.changeMachine(id, change),
+  );
+
+  get machineTools(): MachineTools | undefined {
+    return this.isDemo() ? undefined : this.tools;
+  }
+
   private readonly machineChanges = new MachineChanges(
     id => this.machines().find(machine => machine.id === id),
-    (machineId, command) => this.dispatchAction({ kind: "changeMachine", machineId, command }),
+    (id, change) => this.changeMachine(id, change),
   );
 
   setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {

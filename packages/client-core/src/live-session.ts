@@ -186,6 +186,8 @@ import type {
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, readMachineReport } from "./machine-settings.ts";
+import { MachineTools } from "./machine-tools.ts";
+import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { noticeItem } from "./models/notices.ts";
 import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
@@ -259,13 +261,15 @@ const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
 const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
 
-/** What the account page calls the device that shows it. */
-function thisClient(): { name: string; platform: string } {
-  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent ?? "";
-  const [name, platform] = /iPad/.test(agent) ? ["iPad", "iPadOS"] : /iPhone/.test(agent) ? ["iPhone", "iOS"]
+/** What the account page calls the device that shows it: "Mac 上的 Chrome". */
+export function thisClient(agent = typeof navigator === "undefined" ? "" : navigator.userAgent ?? ""): { name: string; platform: string } {
+  const [device, platform] = /iPad/.test(agent) ? ["iPad", "iPadOS"] : /iPhone/.test(agent) ? ["iPhone", "iOS"]
     : /Android/.test(agent) ? ["Android", "Android"] : /Mac OS X|Macintosh/.test(agent) ? ["Mac", "macOS"]
-    : /Windows/.test(agent) ? ["Windows", "Windows"] : /Linux/.test(agent) ? ["Linux 客户端", "Linux"] : ["这台设备", ""];
-  return { name: name!, platform: platform! };
+    : /Windows/.test(agent) ? ["Windows", "Windows"] : /Linux/.test(agent) ? ["Linux", "Linux"] : [undefined, ""];
+  // Every browser also names the ones it wants to be taken for, so the order matters.
+  const browser = /Edg(?:e|A|iOS)?\//.test(agent) ? "Edge" : /Firefox\/|FxiOS\//.test(agent) ? "Firefox"
+    : /Chrome\/|CriOS\//.test(agent) ? "Chrome" : /Safari\//.test(agent) ? "Safari" : undefined;
+  return { name: device && browser ? `${device} 上的 ${browser}` : device ?? browser ?? "这台设备", platform: platform! };
 }
 
 interface StreamItemState {
@@ -4049,6 +4053,7 @@ export class WebLiveSession implements BosunDataSource {
       snap.summary.location.workspaceMode = "worktree";
       const localChanges = readLocalChanges(body.data);
       if (localChanges !== undefined) snap.summary.localChanges = localChanges;
+      Object.assign(snap.summary, readThreadWorkspace(body));
     }
     const mapped = recordBodyToTimelineItem(body, machineName, {
       threadId,
@@ -5244,6 +5249,8 @@ export class WebLiveSession implements BosunDataSource {
       await this.deviceRemoval(device).remove(target);
     });
   }
+
+  readonly machineTools = new MachineTools(id => this.machinesMap.get(id), (id, change) => this.directoryCommand(id, change));
 
   private readonly machineChanges = new MachineChanges(
     id => this.machinesMap.get(id),

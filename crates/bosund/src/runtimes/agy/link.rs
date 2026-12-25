@@ -146,6 +146,8 @@ pub(super) struct Link {
     /// Calls that ended, or that nothing is shown of any more.
     closed: StdMutex<HashSet<String>>,
     refused: StdMutex<HashSet<String>>,
+    /// An action was declined and the CLI has said nothing since.
+    unanswered_decline: AtomicBool,
     /// Files an edit names that did not exist when it was first reported.
     absent: StdMutex<HashMap<String, HashSet<PathBuf>>>,
     /// Whether this version's questions become cards. Otherwise they are rejected.
@@ -426,6 +428,15 @@ impl Link {
         }
     }
 
+    /// The CLI can end a turn without a word after its action was declined.
+    pub(super) fn tell_ended_by_decline(&self) {
+        self.warn("agy_ended_declined", "The action was declined, so it did not run. Antigravity then ended the turn without a reply");
+    }
+
+    pub(super) fn take_unanswered_decline(&self) -> bool {
+        self.unanswered_decline.swap(false, Ordering::SeqCst)
+    }
+
     /// Tells the person once per silence that the turn may be stuck, and returns when to look again.
     pub(super) fn watch_silence(&self) -> tokio::time::Instant {
         let asking = guard(&self.answers).iter().any(|answer| !answer.is_finished());
@@ -569,6 +580,9 @@ impl Link {
     /// A chunk with another message ID than the one before it starts a new message.
     fn chunk(&self, kind: &str, update: &Value) {
         let Some(event) = parse_acp_session_updates(update).into_iter().next() else { return };
+        if matches!(event, TurnEvent::TextDelta { .. }) {
+            self.unanswered_decline.store(false, Ordering::SeqCst);
+        }
         let now = update["messageId"].as_str().map(|id| (kind.to_owned(), id.to_owned()));
         let before = std::mem::replace(&mut *guard(&self.speaking), now.clone());
         let next = before.zip(now).is_some_and(|(before, now)| before.0 == now.0 && before.1 != now.1);
@@ -680,7 +694,9 @@ impl Link {
         let first = guard(&self.started).insert(call_id.clone());
         if merged["kind"] == "edit" {
             if first {
-                let missing = edit_paths(merged).filter(|path| path.symlink_metadata().is_err()).collect();
+                // The first report of a call names its files, but doesn't carry the change yet.
+                let named = merged["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(PathBuf::from));
+                let missing = edit_paths(merged).chain(named).filter(|path| path.symlink_metadata().is_err()).collect();
                 guard(&self.absent).insert(call_id.clone(), missing);
             }
             // What an edit did is known when it ends, so it has no row before that.
@@ -829,6 +845,7 @@ impl Link {
             guard(&self.refused).remove(tool);
         } else {
             guard(&self.refused).insert(tool.to_owned());
+            self.unanswered_decline.store(true, Ordering::SeqCst);
             self.emit(TurnEvent::ToolCallDeclined { call_id: tool.to_owned() });
         }
         let reply = option.map_or_else(
@@ -1176,6 +1193,7 @@ impl AcpProcess {
             closed: Default::default(),
             late: Default::default(),
             refused: Default::default(),
+            unanswered_decline: Default::default(),
             absent: Default::default(),
             relaying,
             questions: Default::default(),

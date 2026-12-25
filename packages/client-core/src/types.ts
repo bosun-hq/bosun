@@ -2,7 +2,9 @@ import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { MachineTools } from "./machine-tools.ts";
+import type { McpServerSummary } from "./models/mcp-inventory.ts";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -96,6 +98,23 @@ export interface Machine {
   usageConsent?: UsageConsentState;
   usageImport?: "idle" | "running" | "complete" | "failed";
   workspaceCleanup?: WorkspaceCleanupAfter;
+  /** What the working trees that Bosun made take on its disk. */
+  workspaceBytes?: number;
+  /** The machine lists the working trees of a project. */
+  supportsWorkspaceList?: boolean;
+  /** The machine lists the folders of its threads without a project, and deletes them. */
+  supportsScratchDirectories?: boolean;
+  supportsProjectRemoval?: boolean;
+  /** URLs the machine asks for usage figures, and what they last said. */
+  usageSources?: readonly UsageSourceReport[];
+  /** The machine takes a refresh or removal of one of them. */
+  managesUsageSources?: boolean;
+  /** Whether Claude Code and Codex sessions from outside Bosun are imported there. */
+  nativeImportConsent?: boolean;
+  /** Absent when the machine does not report its MCP servers. */
+  mcpServers?: readonly McpServerSummary[];
+  /** What each agent there offers: modes, and whether it obeys rules. */
+  modeCaps?: Readonly<Partial<Record<RuntimeId, PermissionCaps>>>;
   supportsWorktree?: boolean;
   supportsScratch?: boolean;
   /** True when the machine can run the main chat of a project. */
@@ -250,6 +269,10 @@ export interface ThreadSummary {
   pinned?: boolean;
   running: boolean;
   lastPreview?: string;
+  /** The working tree that Bosun made for this thread. */
+  workspace?: WorkspaceView;
+  /** The working tree of someone else that this thread works in. */
+  attachment?: WorkspaceAttachmentView;
   /** The machine reported work in this session's directory that is not pushed anywhere. */
   localChanges?: boolean;
 }
@@ -948,6 +971,8 @@ export interface BosunDataSource {
   account?(): AccountProfile;
   /** Lists and changes the ways to sign in. Absent where nobody signed in. */
   readonly loginMethods?: LoginMethodsPort | undefined;
+  /** Absent without an account. */
+  readonly machineTools?: MachineTools | undefined;
   renameMachine?(machineId: MachineId, name: string): Promise<void>;
   /** Signs a device out of the account for good. */
   removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;

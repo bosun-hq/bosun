@@ -62,12 +62,14 @@ async fn an_edit_shows_its_files_only_when_the_text_before_is_known() {
       echo x > "$dir/old.txt"
       edit t1 in_progress "$dir/old.txt" ',"oldText":"x"'; edit t1 completed "$dir/old.txt" ',"oldText":"x"'
       edit t2 in_progress "$dir/new.txt"; sleep 0.2; echo new > "$dir/new.txt"; edit t2 completed "$dir/new.txt"
-      edit t3 in_progress "$dir/old.txt"; edit t3 completed "$dir/old.txt"; end"#).await;
+      edit t3 in_progress "$dir/old.txt"; edit t3 completed "$dir/old.txt"
+      update '{"sessionUpdate":"tool_call","toolCallId":"t4","name":"write_file","kind":"edit","status":"in_progress","locations":[{"path":"'"$dir/late.txt"'"}]}'
+      sleep 0.2; echo new > "$dir/late.txt"; edit t4 completed "$dir/late.txt"; end"#).await;
     f.send("go").await;
     f.ended(1).await;
     let changes: Vec<_> = f.of_kind("file_change").into_iter().filter(|r| r.status == "completed")
         .map(|r| (r.data["changes"][0]["kind"].clone(), r.data["changes"][0]["diff"].clone())).collect();
-    assert_eq!(changes, [(json!("update"), json!("@@\n-x\n+new\n")), (json!("add"), json!("@@\n+new\n"))]);
+    assert_eq!(changes, [(json!("update"), json!("@@\n-x\n+new\n")), (json!("add"), json!("@@\n+new\n")), (json!("add"), json!("@@\n+new\n"))]);
     let unknown = f.row("tool_call", "completed").unwrap();
     assert_eq!((&unknown.data["server"], &unknown.data["name"]), (&json!("agy"), &json!("edit (prior content unknown)")));
     f.daemon.shutdown().await;

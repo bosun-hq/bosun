@@ -24,6 +24,7 @@ import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
 import { rememberModel, startingModel } from "../state/last-model.ts";
+import { usePreferences } from "../state/preferences.tsx";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -157,7 +158,9 @@ export function NewThreadScreen({
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>(
     project ? "main" : scope && scope.members.length === 0 ? "scratch" : "worktree",
   );
-  const [permissionMode, setPermissionMode] = useState<PermissionMode>("auto_edit");
+  const { defaultMode } = usePreferences();
+  const [pickedMode, setPermissionMode] = useState<PermissionMode>();
+  const permissionMode = pickedMode ?? defaultMode;
 
   const catalogs = useMemo(() => runtimeCatalogs(activeMachine), [activeMachine]);
   const [customChoice, setCustomChoice] = useState<ModelChoice | null>(null);

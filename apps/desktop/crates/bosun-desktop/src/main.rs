@@ -62,7 +62,7 @@ fn main() {
             );
             std::process::exit(1);
         };
-        match DesktopWebHost::start(&bridge, dist_dir) {
+        match DesktopWebHost::start_with_data(&bridge, dist_dir, config.persistent_data_dir()) {
             Ok(host) => {
                 if config.print_web_url {
                     // A single-use link: the bare origin serves no bridge without it.
@@ -79,7 +79,7 @@ fn main() {
 
     #[cfg(not(target_os = "macos"))]
     let web_host = resolve_web_dist_dir(config.web_dist_dir.as_deref()).and_then(|dist_dir| {
-        match DesktopWebHost::start(&bridge, dist_dir) {
+        match DesktopWebHost::start_with_data(&bridge, dist_dir, config.persistent_data_dir()) {
             Ok(host) => {
                 if config.print_web_url {
                     // A single-use link: the bare origin serves no bridge without it.

@@ -53,6 +53,8 @@ export function useWindowStatus(source: BosunDataSource | null, threadId: Thread
   const title = windowTitle(source, threadId, showStatus);
   useEffect(() => {
     document.title = title;
+    // The desktop app's window doesn't follow the page's title by itself.
+    window.webkit?.messageHandlers?.bosunWindow?.postMessage(`title:${title}`);
   }, [title]);
 
   const last = useRef<{ threadId: ThreadId | null; running: boolean; waiting: number } | null>(null);
