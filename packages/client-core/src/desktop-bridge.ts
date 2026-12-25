@@ -21,7 +21,9 @@ import {
   readProjectFolders,
   readUsageConsent,
   WORKSPACE_CLEANUP_DELAYS,
+  parseForkedFrom,
   type FolderNavigation,
+  type ForkSeedChoice,
   type ProjectFolders,
   type RecordBody,
   type TicketMark,
@@ -68,11 +70,12 @@ import { readProjectContext, readThreadResult, type ProjectContext } from "./mod
 import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { localMachineErrorText } from "./models/local-machine-text.ts";
-import { noticeItem } from "./models/notices.ts";
+import { compactionItem, noticeItem } from "./models/notices.ts";
+import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
-import { daemonReason, daemonText, rejectionText } from "./models/daemon-text.ts";
+import { daemonText, rejectionText, subtaskText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -128,6 +131,7 @@ import type {
   TimelineItem,
   UnifiedFileDiff,
   UsageBucket,
+  ForkThreadInput,
   LimitResumeInput,
   UsageLimitChoice,
   UsageModelRow,
@@ -145,6 +149,8 @@ import type {
 } from "./types.ts";
 import { DesktopUserS3Storage, type DesktopStorageView } from "./desktop-storage.ts";
 import type { EditorHost, EditorPort } from "./editors.ts";
+import { DesktopDirect, type DesktopDirectEvent } from "./desktop-direct.ts";
+import type { TerminalTransport } from "./terminal.ts";
 import type { NativeHistoryPort, NativeHistoryStatus } from "./native-history-consent.ts";
 import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
@@ -163,6 +169,8 @@ export interface DesktopBridgeConfig {
   readonly editors?: boolean;
   /** The host can keep files in the account's own S3 bucket. */
   readonly storage?: boolean;
+  /** The host passes live messages to machines and back. Older ones cannot, so they offer no terminals. */
+  readonly directMessages?: boolean;
   /** Of the app. The build is missing outside a bundle. */
   readonly version?: string;
   readonly build?: string | null;
@@ -331,6 +339,8 @@ interface RustProjectView {
 interface RustThreadSummary {
   id: string;
   parentThreadId?: string | null;
+  taskId?: string;
+  taskAttempt?: number;
   title: string;
   machineId: string;
   machineName: string;
@@ -355,6 +365,7 @@ interface RustThreadSummary {
   createdAtMs?: number;
   homeThreadId?: string;
   continues?: string;
+  forkedFrom?: unknown;
   move?: unknown;
   movedTo?: string;
   localChanges?: boolean;
@@ -412,6 +423,8 @@ interface RustThreadDetail {
   changedFiles?: string[];
   /** The agents of the items that the thread's current agent did not write. */
   itemRuntimes?: Record<string, string>;
+  /** The run of each message, and whether the person began it with that message. */
+  turns?: Record<string, { run: string; opens?: boolean }>;
 }
 
 /** A sign-in to another account waits until the person agrees that this computer leaves the old one. */
@@ -507,6 +520,8 @@ export interface PendingAccount {
   active: boolean;
   /** A device of the account answered, and the keys are on their way. */
   joining?: boolean;
+  /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
+  code?: string;
 }
 
 export type DesktopAuthStateKind = "signed_out" | "signed_in" | "local_only";
@@ -924,6 +939,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   private readonly lifetime = new AbortController();
   // The engine holds the keys and sends the commands. The order of the steps is the same as in the browser.
   private readonly mover: ThreadMover;
+  private readonly direct: DesktopDirect | undefined;
+  readonly developmentServers?: BosunDataSource["developmentServers"];
+  readonly readDevelopmentServer?: BosunDataSource["readDevelopmentServer"];
+  readonly stopDevelopmentServer?: BosunDataSource["stopDevelopmentServer"];
   private readonly settings = new DesktopAccountSettings(action => this.dispatchAction(action));
 
   constructor(
@@ -958,6 +977,17 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         this.emit({ type: "threads" });
       },
     });
+    if (config.directMessages) {
+      const direct = this.direct = new DesktopDirect({
+        dispatch: action => this.dispatchAction(action),
+        connection: () => this.connection(),
+        machine: id => this.machines().find(machine => machine.id === id),
+        thread: id => this.index().threads.get(id),
+      });
+      this.developmentServers = async id => direct.ports.list(direct.serversOf(id));
+      this.readDevelopmentServer = async (id, server) => direct.ports.page(direct.serversOf(id), server);
+      this.stopDevelopmentServer = async (id, server) => direct.ports.stop(direct.serversOf(id), server);
+    }
     if (initialSnapshot) {
       this.applySnapshot(initialSnapshot);
     } else {
@@ -968,6 +998,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   /** Where this device keeps settings of the signed-in account. The demo and a local-only app have no account to keep them for. */
   get accountSettings(): AccountSettingsStore | undefined {
     return this.config.accountSettings && this.accountId && !this.isDemo() ? this.settings : undefined;
+  }
+
+  get terminals(): TerminalTransport | undefined {
+    return this.isDemo() ? undefined : this.direct?.terminals;
   }
 
   private historyAccount = "";
@@ -1093,7 +1127,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           if (frames.length === 0) continue;
           for (const frame of frames) {
             const data = frame.split("\n").filter(line => line.startsWith("data:")).map(line => line.slice(5)).join("\n");
-            if (data) this.applyChanges(JSON.parse(data) as BridgeChanges);
+            if (!data) continue;
+            const message = JSON.parse(data) as BridgeChanges | { direct: DesktopDirectEvent[] };
+            if ("direct" in message) this.direct?.receive(message.direct);
+            else this.applyChanges(message);
           }
         }
       } catch {
@@ -1102,6 +1139,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } finally {
         this.looked = undefined;
         ctrl.abort();
+        // What machines sent in between is gone.
+        this.direct?.disconnected();
       }
     }
   }
@@ -1192,6 +1231,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     for (const id of Object.keys(payload.threadDetails ?? {})) {
       this.emit({ type: "thread", threadId: id });
     }
+    this.direct?.stateChanged();
   }
 
   private emit(event: DataEvent): void {
@@ -1447,12 +1487,16 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
     const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
+    const forkedFrom = parseForkedFrom(t.forkedFrom);
     const result = t.result ? readThreadResult(t.result, t.result.ts) : undefined;
     return {
       id: t.id,
       ...(derivedParent ? { parentThreadId: derivedParent } : {}),
+      ...(t.taskId ? { taskId: t.taskId } : {}),
+      ...(t.taskAttempt ? { taskAttempt: t.taskAttempt } : {}),
       ...(t.homeThreadId ? { homeThreadId: t.homeThreadId } : {}),
       ...(t.continues ? { continues: t.continues } : {}),
+      ...(forkedFrom && forkedFrom.sourceThread !== t.id ? { forkedFrom } : {}),
       ...(move ? { move } : {}),
       ...(t.movedTo ? { movedTo: t.movedTo } : {}),
       ...(t.localChanges ? { localChanges: true } : {}),
@@ -1577,21 +1621,21 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       state,
       ...(usagePause ? { usagePause } : {}),
       ...(phase ? { phase } : {}),
-      ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
+      ...(sub.currentAction ? { currentAction: subtaskText(state, sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
       ...(sub.progressTotal && sub.progressTotal > 0
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
       ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
-      ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
-      ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
+      ...(sub.errorDetail ? { errorDetail: subtaskText(state, sub.errorDetail, this.machineNameOf) } : {}),
+      ...(sub.resultSummary ? { resultSummary: subtaskText(state, sub.resultSummary, this.machineNameOf) } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
       ...(sub.canRetry || state === "failed" || state === "cancelled" ? { canRetry: Boolean(sub.canRetry) } : {}),
       ...(retryOffer ? { retryOffer } : {}),
       ...(moves ? { moves } : {}),
-      summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
+      summary: subtaskText(state, sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
     };
@@ -1610,6 +1654,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const subtasksById = new Map((this.snapshot.state.subtasks ?? []).map(s => [s.id, s]));
     const previews = this.snapshot.artifactPreviews ?? {};
 
+    const turnOf = (id: string) => {
+      const turn = detail.turns?.[id];
+      return turn && { run: turn.run, ...(turn.opens ? { opensTurn: true as const } : {}) };
+    };
     const items: TimelineItem[] = [];
     for (const raw of detail.timeline) {
       const kind = String(raw.kind ?? "");
@@ -1625,6 +1673,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ts,
           from: "这台设备",
           ...(raw.steer ? { steer: true } : {}),
+          ...turnOf(id),
           ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
@@ -1634,6 +1683,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           md: String(raw.markdown ?? ""),
           streaming: Boolean(raw.streaming),
           ...(raw.interrupted ? { interrupted: true } : {}),
+          ...turnOf(id),
           runtime,
           ts,
         });
@@ -1952,7 +2002,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             machineOnline: true,
             runtime: summary.location.runtime,
             state: mapSubtaskState(String(raw.status ?? "running")),
-            summary: daemonText(String(raw.summary ?? ""), this.machineNameOf),
+            summary: subtaskText(mapSubtaskState(String(raw.status ?? "running")), String(raw.summary ?? ""), this.machineNameOf),
             updatedAt: ts,
             ts,
           });
@@ -1987,6 +2037,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           artifactKind,
           version,
           bytes: deleted || !Number.isFinite(rawBytes) || rawBytes < 0 ? 0 : rawBytes,
+          ...(typeof raw.files === "number" ? { files: raw.files } : {}),
           mime,
           state: deleted ? "deleted" : "active",
           ...(previewHtml !== undefined ? { previewHtml } : {}),
@@ -1999,8 +2050,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const failed = raw.tone === "error";
         const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
           : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
-        const notice = data.code === "usage_limited" && data.failure
-          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, endedAt: ts }, ts })
+        const notice = typeof raw.compaction === "string"
+          ? compactionItem(id, raw.compaction, data, ts)
+          : data.code === "usage_limited" && data.failure
+          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, runtime: data.runtime, endedAt: ts }, ts })
           : noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
         if (notice) items.push(notice);
       }
@@ -2854,6 +2907,27 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return threadId;
   }
 
+  /** Forks whose answer never came, by what they start from. */
+  private readonly unansweredForks = new Map<string, string>();
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const key = `${threadId}\n${item}`;
+    const nonce = this.unansweredForks.get(key) ?? b64u(crypto.getRandomValues(new Uint8Array(16)));
+    this.unansweredForks.set(key, nonce);
+    try {
+      const outcome = await this.dispatchAction({ kind: "forkThread", thread: threadId, item, nonce, mode, workspace });
+      this.unansweredForks.delete(key);
+      return String(outcome.threadId ?? "");
+    } catch (err) {
+      if (commandFailure(err).kind !== "unknown") this.unansweredForks.delete(key);
+      throw err;
+    }
+  }
+
+  async settleFork(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void> {
+    await this.dispatchAction({ kind: "settleFork", thread: threadId, item, attempt, choice });
+  }
+
   private async changeTask(threadId: ThreadId, change: Record<string, unknown> & { type: string }): Promise<void> {
     await this.dispatchAction({ kind: "changeTask", threadId, change });
   }
@@ -3043,6 +3117,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     return this.machineChanges.setDevelopmentPorts(machineId, enabled);
   }
 
+  setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    return this.machineChanges.setTerminalsAllowed(machineId, allowed);
+  }
+
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
   }
@@ -3182,7 +3260,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
    * Gets the account's keys from one of its devices that is online. Resolves once this app is signed in,
    * and throws if the keys did not arrive.
    */
-  async joinDesktopAccount(account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">): Promise<void> {
+  async joinDesktopAccount(
+    account: Pick<PendingAccount, "serviceUrl" | "accountId" | "email">,
+    onCode?: (code: string) => void,
+  ): Promise<void> {
     await this.dispatchAction({
       kind: "startDevicePairing",
       serviceUrl: account.serviceUrl,
@@ -3191,7 +3272,10 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
     await new Promise<void>((resolve, reject) => {
       let unsubscribe = () => {};
+      let told: string | undefined;
       const check = () => {
+        const code = this.pendingAccount()?.code;
+        if (code && code !== told) onCode?.(told = code);
         if (this.authStateKind() === "signed_in") resolve();
         else if (!this.pendingAccount()?.joining) reject(new ProtocolError("handover_failed", "没能收到账号密钥"));
         else return false;
@@ -3382,6 +3466,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   close(): void {
     this.mover.close();
+    this.direct?.stop();
     this.closed = true;
     this.lifetime.abort();
     this.abortController?.abort();

@@ -7,7 +7,9 @@ import {
   accountKey, addEntry, type DeviceEntry, buildGrant, committedAccountKey, createAccount, createDevice, type DeviceIdentity, DeviceList, deviceSigner,
   exportDevice, genesisEntry, joinRequest, keyActiveEntry, Keyring, openDiscovery, revokeEntry, threadIdOf,
 } from "@bosun/identity";
+import { ed25519PublicKey } from "@bosun/crypto";
 import { b64u, relayAuthResponse } from "@bosun/protocol";
+import { startLiveRelay } from "../../../apps/relay/src/server.ts";
 import { accountStorage } from "./account-storage.ts";
 import { type Fixture, fixture, relayUrl, TestClient, TOKEN, until } from "../../../apps/bosund/src/testing/e2e.ts";
 
@@ -66,6 +68,22 @@ export class LocalClient extends TestClient {
   }
 }
 
+function freePort(): number {
+  const probe = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  probe.stop(true);
+  return probe.port;
+}
+
+/** The live relay of a split deployment, and what the account service has to know about it. */
+async function startSplitRelay() {
+  const [port, livePort] = [freePort(), freePort()];
+  const signingKey = crypto.getRandomValues(new Uint8Array(32));
+  const issuer = `http://127.0.0.1:${port}`;
+  const origin = `ws://127.0.0.1:${livePort}`;
+  const relay = await startLiveRelay({ issuer, origin, port: livePort, keys: new Map([["test", ed25519PublicKey(signingKey)]]) });
+  return { relay, fixture: { port, relayTransport: { issuer, origin, kid: "test", signingKey } } };
+}
+
 export class Daemon {
   proc: ReturnType<typeof Bun.spawn> | undefined;
   readonly project: string;
@@ -73,6 +91,7 @@ export class Daemon {
   readonly dir: string;
   projectId = "";
   storage: Awaited<ReturnType<typeof accountStorage>> | undefined;
+  private liveRelay: Awaited<ReturnType<typeof startLiveRelay>> | undefined;
   extraEnv: Record<string, string> = {};
 
   /** `received`: what the relay got from every device. */
@@ -95,16 +114,18 @@ export class Daemon {
     writeFileSync(join(this.home, "identity"), JSON.stringify(exportDevice(fx.machine)), { mode: 0o600 });
   }
 
-  /** `sharedToken`: a development relay that knows no device signatures. */
-  static async create({ paired = true, sharedToken = false, push, storage: withStorage = false }: {
-    paired?: boolean; sharedToken?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
+  /** `sharedToken`: a development relay that knows no device signatures. `split`: live messages take a relay of their own. */
+  static async create({ paired = true, sharedToken = false, split = false, push, storage: withStorage = false }: {
+    paired?: boolean; sharedToken?: boolean; split?: boolean; push?: NonNullable<Parameters<typeof fixture>[0]>["push"]; storage?: boolean;
   } = {}): Promise<Daemon> {
     const received: string[] = [];
     const storage = withStorage ? await accountStorage() : undefined;
-    const daemon = new Daemon(await fixture({ activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
+    const live = split ? await startSplitRelay() : undefined;
+    const daemon = new Daemon(await fixture({ ...live?.fixture, activatedAccountKey: true, ...(!sharedToken && { signedRelay: true, deletionFixture: true }), ...(push && { push }),
       ...(storage && { port: storage.port, blobs: storage.blobs, metaPrune: true }),
       observeFrame: (direction, text) => { if (direction === "received") received.push(text); } }), received);
     if (storage) daemon.storage = storage;
+    daemon.liveRelay = live?.relay;
     const { fx, home } = daemon;
     const relay = relayUrl(fx.relay.port!);
     writeFileSync(join(home, "config.json"), JSON.stringify({
@@ -296,6 +317,7 @@ export class Daemon {
     await this.stop("SIGKILL");
     if (process.env.KEEP_LOGS && existsSync(this.logFile)) writeFileSync(process.env.KEEP_LOGS, this.log());
     await this.fx.cleanup();
+    await this.liveRelay?.stop();
     await this.storage?.stop();
   }
 }

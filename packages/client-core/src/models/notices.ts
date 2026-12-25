@@ -1,4 +1,5 @@
-import { daemonText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
+import { daemonText, isBareCode, isLocalText, programErrorText, taskEndText, unstartedText, type MachineNameOf } from "./daemon-text.ts";
+import { FORK_COPY, readForkNotice } from "./thread-fork.ts";
 import type { NoticeItem } from "../types.ts";
 
 /**
@@ -8,7 +9,7 @@ import type { NoticeItem } from "../types.ts";
  */
 
 type Data = Readonly<Record<string, unknown>>;
-type Shown = Pick<NoticeItem, "tone" | "title" | "body" | "quiet"> | null;
+type Shown = Pick<NoticeItem, "tone" | "title" | "body" | "quiet" | "detail"> | null;
 
 const line = (title: string, tone: NoticeItem["tone"] = "neutral"): Shown => ({ tone, title, body: "", quiet: true });
 const card = (tone: NoticeItem["tone"], title: string, body = ""): Shown => ({ tone, title, body });
@@ -69,6 +70,10 @@ const BY_CODE: Record<string, Shown | ((data: Data, nameOf?: MachineNameOf) => S
     "哪些操作需要批准由 Antigravity 按自己的规则决定。这个操作已经完成，Bosun 只能显示它，无法事先拦下。"),
   agy_ended_declined: line("操作被拒绝，没有执行。Antigravity 随后结束了这一轮", "warning"),
   agy_silent: card("warning", "Antigravity 很久没有任何进展", "它可能仍在工作。如果这一轮卡住了，你可以停止它。"),
+  thread_forked: data => card("neutral", data.seed === "none" ? "这个线程从另一线程分叉而来，不带之前的对话" : "这个线程从另一线程的一条消息处分叉",
+    data.changesNotCopied === true ? `${FORK_COPY.intact}${FORK_COPY.uncommitted}` : FORK_COPY.intact),
+  fork_seed_uncertain: card("warning", FORK_COPY.uncertain),
+  fork_seed_settled: data => line(data.resolution === "without" ? "已选择不带摘录继续" : "已选择重新发送摘录"),
   // The settings themselves, the task's own card or the project's pages show these.
   settings_changed: null,
   task_result_delivered: null,
@@ -126,6 +131,24 @@ const ERRORS: Record<string, string> = {
   usage_limit: "已达到用量上限",
 };
 
+/** What the person can do about a failure whose own words are in English. */
+const ADVICE: Record<string, string> = {
+  provider_error: "模型服务没有正常回应。可以稍后重新发送，或换一个模型。",
+  transport_error: "和智能体的连接断开了，这一轮没有完成。请重新发送。",
+  permission_error: "智能体没有权限做这件事。请检查它登录的账号和这个文件夹的权限。",
+  validation_error: "智能体没有接受这个请求。请检查所选的模型和设置，再重新发送。",
+  runtime_unavailable: "智能体没能启动。请在这台机器上确认它已安装并登录，再重新发送。",
+};
+
+/** What to say about a failure, with the program's own words apart when they are not in the person's language. */
+function failureWords(failure: string, words: string): { body: string; detail?: string } {
+  if (!words || isLocalText(words)) return { body: words };
+  if (isBareCode(words)) return { body: taskEndText(words).text };
+  const known = programErrorText(words);
+  if (known) return { body: known, detail: words };
+  return { body: Object.hasOwn(ADVICE, failure) ? ADVICE[failure]! : "智能体遇到错误，这一轮没有完成。可以重新发送。", detail: words };
+}
+
 /** How a turn fails that Bosun stopped with a notice of its own. */
 const STOPPED_BY_BOSUN: ReadonlySet<string> = new Set([
   "Antigravity left its approval mode; the turn was stopped",
@@ -149,17 +172,32 @@ export function noticeItem(kind: "notice" | "error", id: string, data: Data, ts:
   const failure = text(data.class);
   const words = plain(daemonText(text(data.body) || text(data.message) || text(data.text), nameOf));
   const own = plain(daemonText(text(data.title), nameOf));
-  const item = (shown: Shown): NoticeItem | null => shown && { kind: "notice", id, ts, ...(code && { code }), ...shown };
+  const fork = readForkNotice(data);
+  const item = (shown: Shown): NoticeItem | null => shown && { kind: "notice", id, ts, ...(code && { code }), ...(fork && { fork }), ...shown };
 
   // The run went on, so it is not a failure.
-  if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", body: words });
+  if (data.willRetry === true) return item({ tone: "neutral", title: "运行时遇到临时错误，已自动重试", ...(isLocalText(words) || !words ? { body: words } : { body: "", detail: words }) });
   const known = failure ? undefined : shownByCode(code, data, nameOf);
   if (known !== undefined) return item(known);
   // The notice of the stop says it already.
   if (kind === "error" && STOPPED_BY_BOSUN.has(text(data.message))) return null;
-  if (kind === "error") return item(card("danger", (Object.hasOwn(ERRORS, failure) && ERRORS[failure]) || own || "出错了", words));
+  if (kind === "error") {
+    return item({ tone: "danger", title: (Object.hasOwn(ERRORS, failure) && ERRORS[failure]) || own || "出错了", ...failureWords(failure, words) });
+  }
   if (!own && !words) return null;
   const level = text(data.level);
   const tone = level === "error" ? "danger" : level === "warn" || level === "warning" ? "warning" : "neutral";
   return item(own ? card(tone, own, words) : card(tone, words));
+}
+
+/** A `compaction` record: the agent makes its context smaller, or did. */
+export function compactionItem(id: string, status: unknown, data: Data, ts: number): NoticeItem {
+  if (status === "running" || status === "pending") return { kind: "notice", id, ts, tone: "info", title: "正在压缩上下文", body: "", busy: true };
+  const before = count(data.beforeTokens);
+  const after = count(data.afterTokens);
+  return {
+    kind: "notice", id, ts, tone: "neutral", title: "上下文已压缩",
+    body: before !== undefined && after !== undefined
+      ? `上下文从约 ${grouped(before)} 个 token 压缩到 ${grouped(after)}，原始记录仍可查看。` : "原始记录仍可查看。",
+  };
 }

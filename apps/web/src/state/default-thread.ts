@@ -35,3 +35,18 @@ export function useDefaultThread(source: BosunDataSource | null | undefined): { 
   }
   return { id: kept.current!.id, waiting: false };
 }
+
+/** How long a thread may take to arrive after the page knows its ID, as a new one does. */
+export const MISSING_THREAD_MS = 2_000;
+
+/** Whether `id` has been absent for a while, for example because it was open before this device joined the account again. */
+export function useMissingThread(source: BosunDataSource | null | undefined, id: ThreadId | null): boolean {
+  const [missing, setMissing] = useState<ThreadId | null>(null);
+  const absent = Boolean(source && id && source.connection() === "connected" && !source.thread(id) && !source.isThreadDeleted?.(id));
+  useEffect(() => {
+    if (!absent) return setMissing(null);
+    const timer = setTimeout(() => setMissing(id), MISSING_THREAD_MS);
+    return () => clearTimeout(timer);
+  }, [absent, id]);
+  return absent && missing === id;
+}

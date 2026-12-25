@@ -235,6 +235,11 @@ pub struct ThreadProjectView {
     /// The thread whose agent started this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    /// The task this thread runs, and which attempt of it, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<i64>,
     /// `{rev, goal, rules, decisions}` as the daemon recorded it. Only a main chat has one.
@@ -271,6 +276,9 @@ pub struct ThreadProjectView {
     /// The thread on another machine that this one says it carries on. It proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
+    /// The message of another thread that this one goes on from (`forkedFrom` of its header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<serde_json::Value>,
     /// What this thread's machine last recorded about moving it.
     #[serde(default, rename = "move", skip_serializing_if = "Option::is_none")]
     pub move_record: Option<ThreadMoveView>,
@@ -722,6 +730,8 @@ pub enum TimelineItemView {
         title: String,
         artifact_kind: ArtifactKind,
         entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<u64>,
         byte_len: u64,
         preview_url: Option<String>,
         #[serde(default = "default_artifact_version")]
@@ -739,6 +749,9 @@ pub enum TimelineItemView {
         /// The record behind it. A notice with a code has no text of its own.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         data: Option<serde_json::Value>,
+        /// The status of a `compaction` record.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compaction: Option<String>,
     },
     ThreadResult {
         id: String,
@@ -846,6 +859,9 @@ pub struct ThreadDetailView {
     /// The agents of the answers and cards that the thread's current agent did not write, by item.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub item_runtimes: BTreeMap<String, RuntimeId>,
+    /// The run of each message.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub turns: BTreeMap<String, TurnView>,
     /// The run of each answer and card, and the agent of each run. `item_runtimes` follows from them.
     #[serde(skip)]
     pub item_runs: HashMap<String, String>,
@@ -854,6 +870,15 @@ pub struct ThreadDetailView {
     /// Where the files of each message and tool are kept, with their keys, by item. They never reach the page.
     #[serde(skip)]
     pub attachment_refs: HashMap<String, Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnView {
+    pub run: String,
+    /// The user wrote the message, and the run began with it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opens: bool,
 }
 
 impl ThreadDetailView {
@@ -974,6 +999,18 @@ pub struct SubtaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<serde_json::Value>,
     pub updated_at_ms: i64,
+}
+
+impl SubtaskView {
+    /// Counts the attempt that follows `replaced`, unless the card already shows a later one.
+    pub(crate) fn next_attempt(&mut self, replaced: &str) -> bool {
+        if self.attempt_id.as_ref().is_some_and(|now| now != replaced) {
+            return false;
+        }
+        self.attempt = self.attempt.saturating_add(1);
+        self.attempt_id = Some(format!("{}.a{}", self.id, self.attempt));
+        true
+    }
 }
 
 const fn default_true() -> bool {
@@ -1167,6 +1204,9 @@ pub struct PendingAccountView {
     /// A device of the account answered, and the keys are on their way.
     #[serde(default)]
     pub joining: bool,
+    /// The digits that both sides show. Only an earlier version of the app asks its person to compare them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1353,5 +1393,21 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    #[test]
+    fn a_retry_counts_its_attempt_once() {
+        let mut task = crate::demo::build_demo_world().state.subtasks.remove(0);
+        task.attempt = 1;
+        let first = format!("{}.a1", task.id);
+        task.attempt_id = Some(first.clone());
+        assert!(task.next_attempt(&first));
+        assert_eq!((task.attempt, task.attempt_id.clone()), (2, Some(format!("{}.a2", task.id))));
+        // The new card came before the answer to the command.
+        assert!(!task.next_attempt(&first));
+        assert_eq!(task.attempt, 2);
     }
 }

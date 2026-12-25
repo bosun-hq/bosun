@@ -44,6 +44,7 @@ import { caretPosition } from "./caretPosition.ts";
 import { ComposerMentionChips, ComposerMenuPopup } from "./ComposerMenu.tsx";
 import { DispatchMenu, useDispatchPicker } from "./DispatchPicker.tsx";
 import { Icon } from "./Icon.tsx";
+import { RuntimeLogo } from "./RuntimeLogo.tsx";
 import { Button } from "./kit.tsx";
 import { ModePicker } from "./ModePicker.tsx";
 import { ModelPicker } from "./ModelPicker.tsx";
@@ -217,6 +218,8 @@ export interface MobileComposerProps {
   /** Pieces of the conversation that go before the text. */
   quotes?: readonly DraftQuote[];
   onQuotesChange?: React.Dispatch<React.SetStateAction<DraftQuote[]>>;
+  /** The message goes to a subtask instead of this thread. */
+  replyTo?: { runtime: string; label: string; onRemove: () => void } | undefined;
   /** Shown at the top of the box, about what was typed earlier or elsewhere. */
   drafts?: React.ReactNode;
   /** Use paperclip icon on desktop NewThread matching `apps/client/src/ui/NewThread.tsx:509`. */
@@ -291,6 +294,7 @@ export function MobileComposer({
   onAttachmentsChange,
   quotes = NO_QUOTES,
   onQuotesChange,
+  replyTo,
   drafts,
   attachIcon = "plus",
   sendsFiles = true,
@@ -865,6 +869,17 @@ export function MobileComposer({
             {drafts}
             {held?.queue}
             {above}
+            {replyTo && (
+              <div className="bosun-composer-chips">
+                <span className="bosun-chip" data-testid="reply-target">
+                  <RuntimeLogo runtime={replyTo.runtime} size={14} />
+                  <span className="truncate" style={{ fontSize: 12, color: "var(--subtitle)" }}>{replyTo.label}</span>
+                  <button type="button" className="bosun-chip__remove" aria-label="改为回复主线程" onClick={replyTo.onRemove}>
+                    <Icon name="x" size={12} />
+                  </button>
+                </span>
+              </div>
+            )}
             <QuoteChips quotes={quotes} desktop={desktop} onRemove={id => onQuotesChange?.(prev => prev.filter(q => q.id !== id))} />
             <AttachmentTray
               attachments={attachments}

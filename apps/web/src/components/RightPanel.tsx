@@ -272,7 +272,7 @@ export function RightPanel({
     if (!View) return null;
     // A subtask in this panel can ask for its own files and changes.
     const owner = "threadId" in tab && tab.threadId !== rest.snapshot.summary.id ? rest.source?.thread(tab.threadId) : undefined;
-    return <View key={"threadId" in tab ? tab.threadId : rest.snapshot.summary.id} {...context} {...(owner ? { snapshot: owner } : {})} tab={tab} />;
+    return <View key={"threadId" in tab ? tab.threadId : rest.snapshot.summary.id} {...context} {...(owner ? { snapshot: owner } : {})} tab={tab} onClose={() => close(tabKey(tab))} />;
   };
 
   const pane = (

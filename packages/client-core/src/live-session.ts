@@ -22,6 +22,7 @@ import {
   authenticateThreadMeta,
   buildCommand,
   buildPortMessage,
+  buildTerminalMessage,
   cutoffFor,
   DeviceList,
   isDeviceId,
@@ -31,12 +32,14 @@ import {
   openDiscovery,
   openGrant,
   openPortMessage,
+  openTerminalMessage,
   openThreadFrame,
   openThreadHistory,
   openThreadRecord,
   parseThreadDeletionsPage,
   verifyThreadDeleted,
   PAIR_TTL_MS,
+  RELAY_TRANSPORT_VERSION,
   readProjectSummaries,
   readRuntimeSummaries,
   readUsageSummary,
@@ -58,8 +61,11 @@ import {
   buildMeta,
   compareReadPosition,
   EMPTY_META_CURSOR,
+  type ForkSeedChoice,
+  readForkedFrom,
   equalMetaCursor,
   extendMetaCursor,
+  isTerminalEnvelopeId,
   fromB64u,
   genesisHash,
   HlcClock,
@@ -105,6 +111,8 @@ import {
   MAX_WEB_SITE_ARCHIVE_BYTES,
 } from "./artifact-bundle.ts";
 import { DevelopmentPorts } from "./development-ports.ts";
+import { DirectLink } from "./direct-link.ts";
+import { LiveTerminalTransport, type TerminalRouteState, type TerminalTarget } from "./live-terminal.ts";
 import { machineInviteCommand } from "./machine-onboarding.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import {
@@ -191,6 +199,7 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
+  ForkThreadInput,
   LimitResumeInput,
   UsageFilter,
   UsageLimitChoice,
@@ -208,11 +217,13 @@ import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
-import { noticeItem } from "./models/notices.ts";
+import { compactionItem, noticeItem } from "./models/notices.ts";
+import { opensTurn } from "./models/thread-fork.ts";
+import { commandFailure } from "./models/command-failure.ts";
 import { readRetryOffer } from "./models/task-offers.ts";
 import { readSubtaskMoves } from "./models/reassign.ts";
 import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
-import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
+import { daemonText, isRejectionCode, rejectionText, subtaskText, taskAttemptNumber, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -274,9 +285,13 @@ export interface WebLiveSessionOptions {
   requireExistingKeys?: boolean;
 }
 
+/** What a machine is called until its own name is here. */
+const UNNAMED_MACHINE = "电脑";
 const SETTING_WAITING_MESSAGES = "waiting_messages.v0";
 /** Stands in until the conversation's own title or its first message has been read. */
 const UNREAD_TITLE = "正在读取的会话";
+/** A thread that nobody has written to yet. */
+const EMPTY_TITLE = "新会话";
 const SETTING_DEVS_CACHE = "sync.devs.v0";
 const SETTING_DEVICE_PROFILE_REV = "device_profile_rev.v0";
 const SETTING_GRANTS_CACHE = "sync.grants.v0";
@@ -633,6 +648,8 @@ function recordBodyToTimelineItem(
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
         ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...(typeof body.run === "string" ? { run: body.run } : {}),
+        ...(opensTurn(body.item, body.status, data) ? { opensTurn: true as const } : {}),
         ...messageAttachments(data.attachments),
         ts,
       };
@@ -858,8 +875,7 @@ function recordBodyToTimelineItem(
       const machineEntry = targetMachineId ? ctx?.machinesMap?.get(targetMachineId) : undefined;
       const taskRuntimeId = normalizeLiveRuntimeId(target.runtime ?? data.runtime);
       const phase = parseSubtaskPhase(data.phase);
-      const attemptNumMatch = attemptId?.match(/\.a(\d+)$/);
-      const attemptNum = attemptNumMatch ? Number(attemptNumMatch[1]) : undefined;
+      const attemptNum = taskAttemptNumber(attemptId);
       const dependsOn = Array.isArray(data.dependsOn)
         ? (data.dependsOn as unknown[]).filter((d): d is string => typeof d === "string")
         : undefined;
@@ -875,17 +891,17 @@ function recordBodyToTimelineItem(
             ? data.summary
             : taskId,
         ...(targetMachineId ? { machineId: targetMachineId } : {}),
-        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ?? machineName),
+        machine: machineEntry?.name ?? (typeof data.machineName === "string" ? data.machineName : targetMachineId ? UNNAMED_MACHINE : machineName),
         ...(machineEntry ? { machineOnline: machineEntry.online } : {}),
         runtime: runtimeMeta(taskRuntimeId).label,
         ...(typeof data.mode === "string" ? { permissionMode: normalizeLiveMode(data.mode) } : {}),
         state: taskState,
         ...(phase ? { phase } : {}),
-        ...(currentAction ? { currentAction: daemonText(currentAction, nameOf) } : {}),
+        ...(currentAction ? { currentAction: subtaskText(taskState, currentAction, nameOf) } : {}),
         ...(dependsOn && dependsOn.length > 0 ? { dependsOn } : {}),
         ...(typeof data.blockingReason === "string" ? { blockingReason: data.blockingReason } : {}),
-        ...(errorDetail ? { errorDetail: daemonReason(errorDetail, nameOf) } : {}),
-        ...(resultSummary ? { resultSummary } : {}),
+        ...(errorDetail ? { errorDetail: subtaskText(taskState, errorDetail, nameOf) } : {}),
+        ...(resultSummary ? { resultSummary: subtaskText(taskState, resultSummary, nameOf) } : {}),
         ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
@@ -893,7 +909,7 @@ function recordBodyToTimelineItem(
         ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: retry !== undefined } : {}),
         ...(retry ? { retryOffer: retry } : {}),
         ...(moves ? { moves } : {}),
-        summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
+        summary: subtaskText(taskState, firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
       };
@@ -978,6 +994,7 @@ function recordBodyToTimelineItem(
         artifactKind: d.artifactKind,
         version: d.version,
         bytes: d.bytes,
+        ...(d.files !== undefined ? { files: d.files } : {}),
         mime,
         state: "active",
         ts: d.updatedAt,
@@ -990,6 +1007,8 @@ function recordBodyToTimelineItem(
     case "notice":
     case "error":
       return noticeItem(body.kind, body.item, data, ts, nameOf);
+    case "compaction":
+      return compactionItem(body.item, body.status, data, ts);
     default:
       return null;
   }
@@ -1001,18 +1020,20 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "taskAttempt" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
   const other = (id: unknown) => (typeof id === "string" && id.trim() && id.trim() !== threadId ? id.trim() : undefined);
   const nested = header.parent && typeof header.parent === "object" ? (header.parent as Record<string, unknown>).thread : undefined;
   const parentThreadId = other(header.parentThread) ?? other(nested);
+  const attempt = taskAttemptNumber(header.attempt ?? (nested === undefined ? undefined : (header.parent as Record<string, unknown>).attempt));
   const homeThreadId = other(header.home);
   const continues = other(header.continues);
   return {
     ...(parentThreadId ? { parentThreadId } : {}),
     ...(typeof header.task === "string" ? { taskId: header.task } : {}),
+    ...(attempt ? { taskAttempt: attempt } : {}),
     ...(homeThreadId ? { homeThreadId } : {}),
     ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
@@ -1063,13 +1084,30 @@ export class WebLiveSession implements BosunDataSource {
   private readonly keyrings = new Map<string, Keyring>();
   private readonly openedKeyMaterials = new Map<string, CommittedKey>();
   private readonly onlineDevices = new Set<string>();
-  private separateLiveRelay = false;
+  private readonly link: DirectLink;
   private readonly ports = new DevelopmentPorts((machineId, id, body) => {
     try {
-      return Boolean(this.device) && this.sendRawWire(buildPortMessage(this.list, this.device!, machineId, body, id));
+      return Boolean(this.device) && this.link.send(buildPortMessage(this.list, this.device!, machineId, body, id));
     } catch {
       return false;
     }
+  });
+  readonly terminals = new LiveTerminalTransport({
+    resolve: ({ threadId, machineId, instance }) => {
+      if (this.link.issue) throw new ProtocolError(this.link.issue, "这台服务器没有可用的实时连接");
+      const target = this.terminalTarget(threadId, instance);
+      return target?.machine === machineId && this.terminalRoute(target) !== "stale" ? target : undefined;
+    },
+    current: target => this.terminalRoute(target),
+    send: (to, id, body, admitted) => {
+      try {
+        return Boolean(this.device) && this.link.send(buildTerminalMessage(this.list, this.device!, to, body, id), body.expiresAt, admitted);
+      } catch {
+        return false;
+      }
+    },
+    cancel: (_, ids) => this.link.cancel(ids),
+    open: async message => openTerminalMessage(message, this.list, this.device!),
   });
   private hasPresenceRoster = false;
   /** When this session answered sign-ins. */
@@ -1242,6 +1280,17 @@ export class WebLiveSession implements BosunDataSource {
     this.fetchImpl = options.fetchImpl;
     this.s3ClientFactory = options.s3ClientFactory;
     this.allowInsecureLoopback = options.allowInsecureLoopback ?? true;
+    this.link = new DirectLink({
+      account: this.accountId,
+      accountUrl: this.socketUrl,
+      allowInsecureLoopback: this.allowInsecureLoopback,
+      openSocket: this.openSocket,
+      device: () => this.device,
+      ready: () => this.online,
+      write: text => this.sendRawWire(text),
+      onMessage: message => this.receiveDirect(message),
+      onChange: () => this.terminals.recheck(true),
+    });
     this.commandAckTimeoutMs = options.commandAckTimeoutMs ?? 15_000;
     this.pushAckTimeoutMs = options.pushAckTimeoutMs ?? 5_000;
     this.requireExistingKeys = options.requireExistingKeys ?? false;
@@ -1360,6 +1409,8 @@ export class WebLiveSession implements BosunDataSource {
       this.reconnectTimer = null;
     }
     this.blobs.disconnect();
+    this.link.disconnected();
+    this.terminals.stop();
     if (this.socket) {
       try {
         this.socket.close(1000, "auth_rejected");
@@ -1402,6 +1453,8 @@ export class WebLiveSession implements BosunDataSource {
       this.reconnectTimer = null;
     }
     this.blobs.disconnect();
+    this.link.disconnected();
+    this.terminals.stop();
     if (this.socket) {
       try {
         this.socket.close(1000, "client_closed");
@@ -1685,6 +1738,7 @@ export class WebLiveSession implements BosunDataSource {
       this.mover.scheduleRecovery();
       this.projectContexts.schedule();
     }
+    if (event.type === "threads" || event.type === "machines") this.terminals.recheck(event.type === "machines");
     for (const listener of this.listeners) {
       try {
         listener(event);
@@ -1869,7 +1923,9 @@ export class WebLiveSession implements BosunDataSource {
 
     ws.onopen = () => {
       if (this.socket !== ws || !this.device) return;
-      this.sendWire({ v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device });
+      this.sendWire({
+        v: 0, t: "hello", mode: "device", account: this.accountId, device: this.device.device, relayTransportVersion: RELAY_TRANSPORT_VERSION,
+      });
     };
     ws.onmessage = event => {
       if (this.socket !== ws) return;
@@ -1897,7 +1953,9 @@ export class WebLiveSession implements BosunDataSource {
       this.hasPresenceRoster = false;
       this.pendingSetting?.settle(new ProtocolError("offline", "连接中断"));
       this.blobs.disconnect();
+      this.link.disconnected();
       this.ports.disconnected();
+      this.terminals.disconnect();
       this.followedThreads.clear();
       this.activeMetaSubs.clear();
       this.lastDevsAfter = null;
@@ -1989,19 +2047,25 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
 
-    if (type === "device_direct" && this.device) {
-      try {
-        this.ports.receive(openPortMessage(msg, this.list, this.device));
-      } catch {
-        // Not a message for the ports, or one that doesn't verify.
-      }
+    if (type === "device_direct") {
+      this.receiveDirect(msg);
+      return;
+    }
+
+    if (type === "mailbox_end") {
+      this.link.drained();
+      return;
+    }
+
+    if (type === "relay_token") {
+      this.link.receiveToken(msg);
       return;
     }
 
     if (type === "error") {
       const code = typeof msg.code === "string" ? msg.code : "error";
       if (code === "direct_unavailable" && typeof msg.id === "string") {
-        this.ports.undelivered(msg.id);
+        this.receiveDirect(msg);
         return;
       }
       if (typeof msg.id === "string") {
@@ -2043,7 +2107,6 @@ export class WebLiveSession implements BosunDataSource {
     }
 
     if (type === "welcome") {
-      this.separateLiveRelay = msg.relayTransport === true;
       this.reconnectAttempt = 0;
       this.pushWireTainted = false;
       this.devsSynced = false;
@@ -2088,6 +2151,7 @@ export class WebLiveSession implements BosunDataSource {
       if (this.deviceId) {
         this.onlineDevices.add(this.deviceId);
       }
+      this.link.welcomed(msg);
       this.setState("connected");
       this.emit({ type: "devices" });
       this.settleAuthOk();
@@ -2566,7 +2630,7 @@ export class WebLiveSession implements BosunDataSource {
     const snap = this.threadsMap.get(threadId);
     if (!snap) return;
     snap.summary.location.machineRemoved = true;
-    if (snap.summary.location.machineName === snap.summary.location.machineId) {
+    if (snap.summary.location.machineName === UNNAMED_MACHINE) {
       snap.summary.location.machineName = "已移除的机器";
     }
     // Nobody is left to answer an approval or a question.
@@ -2740,7 +2804,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
-      const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
+      const previousName = this.machinesMap.get(machine.id)?.name ?? UNNAMED_MACHINE;
       this.machinesMap.set(machine.id, machine);
       this.emit({ type: "machines" });
       if (machine.name !== previousName) this.renameMachineInThreads(machine.id, previousName, machine.name);
@@ -3806,7 +3870,7 @@ export class WebLiveSession implements BosunDataSource {
         title: UNREAD_TITLE,
         location: {
           machineId,
-          machineName: this.machinesMap.get(machineId)?.name ?? machineId,
+          machineName: this.machinesMap.get(machineId)?.name ?? UNNAMED_MACHINE,
           runtimeId: "claude",
           runtime: "Claude Code",
           project: "项目",
@@ -3988,6 +4052,8 @@ export class WebLiveSession implements BosunDataSource {
       snap.summary.title = d.title;
     }
     Object.assign(snap.summary, readThreadIdentity(threadId, d));
+    const forkedFrom = readForkedFrom(body, threadId, writerId);
+    if (forkedFrom) snap.summary.forkedFrom = forkedFrom;
     let nextRuntimeId = prevRuntimeId;
     if (typeof d.runtime === "string") {
       const rtId = normalizeLiveRuntimeId(d.runtime);
@@ -4128,8 +4194,8 @@ export class WebLiveSession implements BosunDataSource {
       }
       if (this.projectQueuedMessage(snap, body)) return;
       const text = (body.data as Record<string, unknown> | undefined)?.text;
-      if (snap.summary.title === UNREAD_TITLE && typeof text === "string") {
-        snap.summary.title = titleFromMessage(text) || UNREAD_TITLE;
+      if ((snap.summary.title === UNREAD_TITLE || snap.summary.title === EMPTY_TITLE) && typeof text === "string") {
+        snap.summary.title = titleFromMessage(text) || snap.summary.title;
       }
     }
     if (body.kind === "workspace" || body.kind === "workspace_attachment") {
@@ -5032,10 +5098,10 @@ export class WebLiveSession implements BosunDataSource {
           ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
           ...(keepsBrief && brief ? { brief: { rev: 0, text: brief.text, by: brief.by, ts: Date.now() } } : {}),
           ...(input.home && input.ticket ? { ticketId: input.ticket } : {}),
-          title: input.title || titleFromMessage(input.text) || "新会话",
+          title: input.title || titleFromMessage(input.text) || EMPTY_TITLE,
           location: {
             machineId: input.machineId,
-            machineName: machine?.name ?? input.machineId,
+            machineName: machine?.name ?? UNNAMED_MACHINE,
             runtimeId: input.runtimeId,
             runtime: runtimeMeta(input.runtimeId).label,
             project: isScratch ? "临时会话" : (projectObj?.name ?? input.projectId!),
@@ -5090,6 +5156,62 @@ export class WebLiveSession implements BosunDataSource {
     }
     if (!keepsBrief) closeTicket();
     return descriptor.thread;
+  }
+
+  /** Forks whose answer never came, by what they start from. */
+  private readonly unansweredForks = new Map<string, ReturnType<typeof newThread>>();
+
+  async forkThread({ threadId, item, mode, workspace }: ForkThreadInput): Promise<ThreadId> {
+    const source = this.threadsMap.get(threadId);
+    const verified = this.verifiedThreadHeaders.get(threadId);
+    const writer = this.writerOf(threadId);
+    if (!source || !verified || verified.writer !== writer) throw new ProtocolError("closed", rejectionText("closed"));
+    const key = `${threadId}\n${item}`;
+    const descriptor = this.unansweredForks.get(key) ?? newThread(this.accountId, writer);
+    this.unansweredForks.set(key, descriptor);
+    try {
+      await this.signDispatchAndAwaitAck(writer, {
+        op: "thread_fork",
+        thread: descriptor.thread,
+        nonce: descriptor.nonce,
+        sourceThread: threadId,
+        item,
+        expectedRuntimeEpoch: verified.runtimeEpoch,
+        method: "context",
+        mode,
+        ...(verified.runtimeId === "agy" ? { profile: "agy_native_default" } : {}),
+        workspace,
+      }, descriptor.thread);
+    } catch (err) {
+      if (commandFailure(err).kind !== "unknown") this.unansweredForks.delete(key);
+      throw err;
+    }
+    this.unansweredForks.delete(key);
+    if (!this.threadsMap.has(descriptor.thread)) {
+      const place = source.summary.location;
+      const fork = this.emptySnapshot(descriptor.thread, writer);
+      fork.summary.title = EMPTY_TITLE;
+      fork.summary.updatedAt = Date.now();
+      fork.summary.location = {
+        ...place,
+        branch: workspace === "worktree" ? `bosun/${descriptor.thread}` : this.machinesMap.get(writer)?.projects.find(p => p.id === place.projectId)?.branch ?? "main",
+        workspaceMode: workspace === "worktree" ? "worktree" : "main",
+        permissionMode: mode,
+      };
+      this.threadsMap.set(descriptor.thread, fork);
+    } else if (this.threadsMap.get(descriptor.thread)!.summary.title === UNREAD_TITLE) {
+      this.threadsMap.get(descriptor.thread)!.summary.title = EMPTY_TITLE;
+    }
+    this.emit({ type: "threads" });
+    if (!this.activeMetaSubs.has(descriptor.thread) || this.blockedThreads.has(descriptor.thread)) {
+      // The thread is there, whether or not this device can read it yet.
+      await this.followThread(descriptor.thread).catch(() => {});
+    }
+    return descriptor.thread;
+  }
+
+  async settleFork(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void> {
+    await this.signDispatchAndAwaitAck(this.writerOf(threadId), { op: "thread_fork_seed_settle", thread: threadId, item, attempt, choice }, threadId);
   }
 
   async linkThread(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void> {
@@ -5384,6 +5506,10 @@ export class WebLiveSession implements BosunDataSource {
     return this.machineChanges.setDevelopmentPorts(machineId, enabled);
   }
 
+  setTerminalsAllowed(machineId: MachineId, allowed: boolean): Promise<void> {
+    return this.machineChanges.setTerminalsAllowed(machineId, allowed);
+  }
+
   setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
     return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
   }
@@ -5403,9 +5529,56 @@ export class WebLiveSession implements BosunDataSource {
     return machine;
   }
 
-  /** A service with a separate live relay (§11.12) forwards nothing here, and this client doesn't know that relay. */
   get reachesDevelopmentServers(): boolean {
-    return !this.separateLiveRelay;
+    return this.link.issue === undefined;
+  }
+
+  /** A message that came straight from a machine, or the notice that one could not be handed over. */
+  private receiveDirect(message: Record<string, unknown>): void {
+    if (message.t === "error") {
+      if (message.code !== "direct_unavailable" || typeof message.id !== "string") return;
+      this.ports.undelivered(message.id);
+      this.terminals.unavailable(message.id);
+      return;
+    }
+    if (message.t !== "device_direct" || !this.device) return;
+    if (isTerminalEnvelopeId((message.cmd as { id?: unknown } | undefined)?.id)) {
+      // A message that doesn't verify is dropped.
+      void this.terminals.receive(message).catch(() => {});
+      return;
+    }
+    try {
+      this.ports.receive(openPortMessage(message, this.list, this.device));
+    } catch {
+      // Not a message for the ports, or one that doesn't verify.
+    }
+  }
+
+  private terminalTarget(threadId: ThreadId, instance: string): TerminalTarget | undefined {
+    const thread = this.threadsMap.get(threadId)?.summary;
+    const project = thread?.location.projectId;
+    if (!thread || !project || thread.location.machineRemoved || isThreadHandedOver(thread)) return undefined;
+    const epoch = Math.max(this.headOf(threadId).cursor.epoch, this.threadLatestPos.get(threadId)?.epoch ?? 0);
+    return { thread: threadId, machine: thread.location.machineId, project, epoch, instance };
+  }
+
+  /** Whether a terminal still belongs to its thread and to the service that runs on its machine, and has a way there. */
+  private terminalRoute(terminal: TerminalTarget): TerminalRouteState {
+    const target = this.terminalTarget(terminal.thread, terminal.instance);
+    const machine = this.machinesMap.get(terminal.machine);
+    if (!target || target.machine !== terminal.machine || target.project !== terminal.project || target.epoch !== terminal.epoch ||
+        !machine || machine.terminalInstance !== terminal.instance || !machine.projects.some(({ id }) => id === terminal.project)) return "stale";
+    try {
+      this.list.requireOpen();
+      this.list.requireActive(this.device!.device, "client");
+      this.list.requireActive(terminal.machine, "machine");
+    } catch {
+      return "stale";
+    }
+    if (!this.online) return { offline: "relay" };
+    if (!machine.online) return { offline: "presence" };
+    if (!this.link.reaches(terminal.machine)) return { offline: "direct_route" };
+    return this.devsSynced ? "current" : "syncing";
   }
 
   private serversOf(threadId: ThreadId): { machineId: MachineId; threadId: ThreadId } {

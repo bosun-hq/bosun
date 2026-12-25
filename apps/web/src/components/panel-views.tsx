@@ -12,14 +12,17 @@ import {
 } from "@bosun/client-core";
 import { usePanelOpeners } from "../state/panel-openers.ts";
 import type { PanelKind, PanelTab } from "../state/right-panel.ts";
+import type { Terminals } from "../state/terminals.ts";
 import { ArtifactKindGlyph } from "./ArtifactPreviewPane.tsx";
 import { canBrowseFiles, pathInProject } from "../files/paths.ts";
+import { BrowserPanel, canShowServers } from "./BrowserPanel.tsx";
 import { DiffView, type DiffLayout } from "./DiffView.tsx";
 import { FilePanel } from "./FilePanel.tsx";
 import { ActionButton } from "./kit.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 import { RuntimeLogo } from "./RuntimeLogo.tsx";
+import { TerminalUnavailable, TerminalView } from "./TerminalPanel.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
 
@@ -34,13 +37,14 @@ export interface PanelContext {
   onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
   onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
   onOpenArtifactExternal?: (threadId: ThreadId, artifactId: string) => Promise<void> | void;
+  terminals?: Terminals;
 }
 
 /**
  * A view fills the panel under its tabs and scrolls by itself. `tab` is a new object each time something asks for the view,
  * so an effect on it runs again when the same file is asked for twice.
  */
-export type PanelViewProps<K extends PanelKind> = PanelContext & { tab: Extract<PanelTab, { kind: K }> };
+export type PanelViewProps<K extends PanelKind> = PanelContext & { tab: Extract<PanelTab, { kind: K }>; onClose: () => void };
 
 /** A view that 打开面板 can open. */
 export interface PanelView<K extends PanelKind = PanelKind> {
@@ -255,10 +259,40 @@ function ArtifactsPanel({ snapshot, openTabs, onOpenArtifact, onOpenArtifactExte
   );
 }
 
+function TerminalTab({ terminals, snapshot, onClose }: PanelViewProps<"terminal">) {
+  const tabs = terminals?.of(snapshot.summary);
+  return tabs
+    ? <TerminalView tabs={tabs} onClose={onClose} />
+    : <div className="terminal terminal--empty"><TerminalUnavailable terminals={terminals} snapshot={snapshot} /></div>;
+}
+
+function BrowserTab({ source, snapshot, tab }: PanelViewProps<"browser">) {
+  const { openServer } = usePanelOpeners();
+  return <BrowserPanel source={source} thread={snapshot.summary} tab={tab} onPick={port => openServer?.(snapshot.summary.id, port)} />;
+}
+
 const view = <K extends PanelKind>(entry: PanelView<K>) => entry as unknown as PanelView;
 
 /** The views of 打开面板, in its order. A new view is one more entry. */
 export const PANEL_VIEWS: readonly PanelView[] = [
+  view({
+    kind: "browser",
+    label: "浏览器",
+    icon: "globe",
+    shortcut: "b",
+    available: ({ source, snapshot }) => canShowServers(source, snapshot.summary),
+    open: ({ snapshot }) => ({ kind: "browser", threadId: snapshot.summary.id }),
+    View: BrowserTab,
+  }),
+  view({
+    kind: "terminal",
+    label: "终端",
+    icon: "terminal-prompt",
+    shortcut: "t",
+    available: ({ terminals, snapshot }) => terminals?.offered(snapshot.summary) ?? false,
+    open: () => ({ kind: "terminal" }),
+    View: TerminalTab,
+  }),
   view({
     kind: "files",
     label: "文件",

@@ -67,6 +67,7 @@ import { LeftCopiesNotice } from "../components/LeftCopiesNotice.tsx";
 import { SignInPoster } from "../components/SignInPoster.tsx";
 import { mobileShell } from "../mobile/shell.ts";
 import { useKeyHandover } from "../state/key-handover.ts";
+import { HandoverCode } from "../components/AccountHandover.tsx";
 import { usePreferences } from "../state/preferences.tsx";
 
 export interface WebAuthServices {
@@ -1421,7 +1422,7 @@ export function SignInScreen({
   }, [step, oauth, desktopBridge]);
 
   // A device that is new to the account gets its keys from one that is there, without anyone's help.
-  const { state: handover, retry: retryHandover } = useKeyHandover(
+  const { state: handover, code: handoverCode, retry: retryHandover } = useKeyHandover(
     step === "existing-account" && existingCtx ? existingCtx.accountId : null,
     {
       online: async () => {
@@ -1436,12 +1437,12 @@ export function SignInScreen({
         }
         return lookup.sponsorOnline || lookup.sponsorReachable;
       },
-      join: async signal => {
+      join: async (signal, onCode) => {
         if (!existingCtx) return;
         const { accountId, email: accountEmail } = existingCtx;
         const validated = validateRelayUrl(urlInput, allowLoopback);
         if (desktopBridge) {
-          await desktopBridge.joinDesktopAccount({ serviceUrl: validated.httpOrigin, accountId, email: accountEmail });
+          await desktopBridge.joinDesktopAccount({ serviceUrl: validated.httpOrigin, accountId, email: accountEmail }, onCode);
           if (!signal.aborted) onDesktopAuthenticated?.(desktopBridge);
           return;
         }
@@ -1451,6 +1452,7 @@ export function SignInScreen({
         if (await enterAsKnownDevice(client, accountId, accountEmail)) return;
         const device = await accountDeviceFor(recoverySync, client.socketUrl, accountId);
         const joining = await client.startSecondaryPairing({ accountId, device, recoverySync, signal });
+        onCode(joining.code);
         const result = await joining.waitForCompletion();
         signal.throwIfAborted();
         await enterWithDevice(client, accountId, accountEmail, device, result.list.entries);
@@ -1891,7 +1893,9 @@ export function SignInScreen({
                       )}
                       <div className="bosun-signin__device-text">
                         <span className="bosun-signin__device-title">
-                          {handover === "waiting"
+                          {handoverCode
+                            ? "在你的另一台设备上点允许"
+                            : handover === "waiting"
                             ? "正在等你的其他设备上线"
                             : handover === "retrying"
                               ? "还没连上，会自动再试"
@@ -1900,7 +1904,9 @@ export function SignInScreen({
                                 : "马上就好"}
                         </span>
                         <span className="bosun-signin__device-sub">
-                          {handover === "waiting" || handover === "retrying"
+                          {handoverCode
+                            ? <HandoverCode code={handoverCode} />
+                            : handover === "waiting" || handover === "retrying"
                             ? "打开一台登录过这个账号的电脑、手机或网页，这里会自动继续。"
                             : handover === "expired"
                               ? "请重新登录。"

@@ -11,6 +11,9 @@ use LocalMachineReconcileOutcome as Outcome;
 const READY_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a computer that joined may take to come online for the account.
 const ONLINE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How often a daemon that gives no answer is asked again, each time for two seconds, before it is restarted.
+const SILENT_TRIES: u32 = 4;
+const LOOK_EVERY: Duration = Duration::from_secs(30);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(super) fn local_error(code: &str) -> EngineError {
@@ -171,6 +174,17 @@ impl ClientEngine {
 
     /// The same, and it ends only when the computer is there for the account, or with the reason why not.
     pub(super) async fn connect_local_machine(&self) -> Result<Outcome, EngineError> {
+        #[cfg(unix)]
+        {
+            let local_only = {
+                let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                matches!(d.state.auth_state, AuthState::LocalOnly).then(|| LocalDaemon::of(&d))
+            };
+            if let Some(daemon) = local_only {
+                Box::pin(self.restart_for_local_use(daemon)).await?;
+                return Ok(Outcome::Skipped);
+            }
+        }
         // The app may be looking at the daemon by itself just now, or still be connecting after the sign-in.
         let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
         let outcome = loop {
@@ -211,6 +225,101 @@ impl ClientEngine {
             Ok(())
         });
         if online { Ok(outcome) } else { Err(local_error("local_not_online")) }
+    }
+
+    /// Stops the daemon of this computer if it is there and gives no answer, also not after a while. Whether it did.
+    #[cfg(unix)]
+    async fn stop_if_silent(&self, daemon: &LocalDaemon) -> Result<bool, EngineError> {
+        for _ in 0..=SILENT_TRIES {
+            let asked = daemon.clone();
+            if !blocking(move || Ok(asked.inspect().silent)).await? {
+                return Ok(false);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+        let _ = self.mutate(|d| {
+            push_toast(
+                &mut d.state,
+                NoticeTone::Info,
+                "后台服务没有反应，正在重新启动".into(),
+                Some("正在进行的回复可能会中断，会话和任务都不会丢。".into()),
+            );
+            Ok(())
+        });
+        self.local_machine_step(LocalMachineStep::Starting);
+        let home = daemon.home.clone();
+        blocking(move || {
+            editor::stop_silent_daemon(home.as_deref()).map_err(|err| {
+                tracing::warn!(%err, "the daemon that gives no answer could not be stopped");
+                "local_service_failed"
+            })
+        })
+        .await?;
+        Ok(true)
+    }
+
+    /// The same for an app that is used without an account, which connects again by itself.
+    #[cfg(unix)]
+    async fn restart_for_local_use(&self, daemon: LocalDaemon) -> Result<(), EngineError> {
+        let result = match self.stop_if_silent(&daemon).await {
+            Ok(_) => {
+                blocking(move || match daemon.inspect().socket_path {
+                    Some(_) => Ok(()),
+                    None => {
+                        let child = daemon.start()?;
+                        daemon.wait(child, |new| new.socket_path.is_some()).map(|_| ())
+                    }
+                })
+                .await
+            }
+            Err(err) => Err(err),
+        };
+        let _ = self.mutate(|d| {
+            if let Some(local) = d.state.settings.local_machine.as_mut() {
+                local.step = None;
+            }
+            Ok(())
+        });
+        result
+    }
+
+    /// While the app is open: a daemon that is there and gives no answer is restarted. One that the person
+    /// stopped is left alone.
+    pub async fn watch_local_machine(&self) {
+        #[cfg(unix)]
+        loop {
+            tokio::time::sleep(LOOK_EVERY).await;
+            let (daemon, local_only) = {
+                let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                let local_only = matches!(d.state.auth_state, AuthState::LocalOnly);
+                if d.local_machine_reconcile_in_flight || !(local_only || d.state.machines.iter().any(|m| m.is_local)) {
+                    continue;
+                }
+                (LocalDaemon::of(&d), local_only)
+            };
+            // One that is about to end gives no answer for a moment either, and is not to be started again.
+            let restarted = match self.stop_if_silent(&daemon).await {
+                Ok(false) => continue,
+                Ok(true) if !local_only => self.reconcile_local_machine_and_offer(false).await.map(|_| ()),
+                Ok(true) => self.restart_for_local_use(daemon).await,
+                Err(err) => Err(err),
+            };
+            if let Err(err) = restarted {
+                let _ = self.mutate(|d| {
+                    if let Some(local) = d.state.settings.local_machine.as_mut() {
+                        local.step = None;
+                    }
+                    push_dedup_local_machine_notice(
+                        d,
+                        &err.to_string(),
+                        NoticeTone::Warning,
+                        "后台服务没能重新启动".into(),
+                        Some("可以到“设置 → 机器与服务”里重试。".into()),
+                    );
+                    Ok(())
+                });
+            }
+        }
     }
 
     fn local_machine_step(&self, step: LocalMachineStep) {
@@ -344,7 +453,10 @@ impl ClientEngine {
                 Ok(())
             });
         };
-        let (outdated, mut status) = inspect().await?;
+        let (mut outdated, mut status) = inspect().await?;
+        if status.silent && Box::pin(self.stop_if_silent(&target.daemon)).await? {
+            (outdated, status) = inspect().await?;
+        }
         set_running(status.running);
         let mut found = target.classify(&status);
         if let Found::Foreign(outcome) = found {

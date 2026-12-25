@@ -22,6 +22,9 @@ const kept = new Map<string, FileContent>();
 /** The files belong to the account's threads, so they go when it signs out. */
 export const clearFilePreviews = (): void => kept.clear();
 
+export const filePreviewBytes = (): number =>
+  [...kept.values()].reduce((sum, { text, blob }) => sum + (blob?.size ?? 0) + (text?.length ?? 0), 0);
+
 export const previewKind = (path: string): PreviewKind =>
   /\.(?:png|jpe?g|gif|webp)$/i.test(path) ? "image" : /\.pdf$/i.test(path) ? "pdf" : "text";
 

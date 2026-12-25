@@ -5,11 +5,12 @@ import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, NativeImportReport, RuntimeSummary, UsageSummary } from "@bosun/identity";
 import type { MachineTools } from "./machine-tools.ts";
+import type { TerminalTransport } from "./terminal.ts";
 import type { EditorPort } from "./editors.ts";
 import type { NativeHistoryPort } from "./native-history-consent.ts";
 import type { UserS3StoragePort } from "./s3-storage.ts";
 import type { McpServerSummary } from "./models/mcp-inventory.ts";
-import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, HandoffPreview, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, TaskClientCommand, TerminalPolicySnapshot, PermissionCaps, UsageConsentState, UsageSourceReport, WorkspaceAttachmentView, WorkspaceCleanupAfter, WorkspaceView } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -28,7 +29,8 @@ import type {
   WebhookBindingRecord,
   WebhookIngestOutcomeRecord,
 } from "./automation.ts";
-import type { ContextEdit } from "@bosun/protocol";
+import type { ContextEdit, ForkedFrom, ForkSeedChoice } from "@bosun/protocol";
+import type { ForkNotice } from "./models/thread-fork.ts";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
@@ -157,6 +159,8 @@ export interface Machine {
   supportsProjectClone?: boolean;
   /** The machine can hand a thread over to another machine, and take one over. */
   supportsThreadMove?: boolean;
+  /** The machine can start a new thread from a message of one of its threads. */
+  supportsFork?: boolean;
   /** What the machine does with tasks from other machines. */
   taskPolicy?: MachineTaskPolicy;
   /** What the machine does with tasks that its own threads start in their project. Older ones don't say. */
@@ -165,6 +169,10 @@ export interface Machine {
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
   developmentPorts?: DevelopmentPortsState;
+  /** Names the terminal service that runs there now. Absent when the machine offers no terminals. */
+  terminalInstance?: string;
+  /** Whether the user's devices may open terminals there. */
+  terminalPolicy?: TerminalPolicySnapshot;
   /** Whether the machine looks for new versions of its agents' CLIs. */
   runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
   /** How Claude Code and Codex are paid for there: a subscription or an API key. */
@@ -246,6 +254,8 @@ export interface ThreadSummary {
   parentThreadId?: ThreadId;
   /** The task this thread runs. A task that no thread asked for has no parent. */
   taskId?: string;
+  /** Which attempt of that task it runs, from 1. */
+  taskAttempt?: number;
   /** `project` marks a session made to be the main chat of its project. */
   role?: "project";
   /** The main chat of the project that the user opened this Thread in. */
@@ -292,6 +302,8 @@ export interface ThreadSummary {
   title: string;
   location: ThreadLocation;
   runtimeEpoch?: number;
+  /** The message of another thread that this one goes on from, as its machine wrote it. */
+  forkedFrom?: ForkedFrom;
   updatedAt: number;
   badge: ThreadBadge;
   unread: number;
@@ -342,6 +354,14 @@ export interface LimitResumeInput {
   enabled: boolean;
   now?: boolean;
   end?: boolean;
+}
+
+export interface ForkThreadInput {
+  threadId: ThreadId;
+  /** The message to go on from. */
+  item: string;
+  mode: PermissionMode;
+  workspace: "shared" | "worktree";
 }
 
 /** What the account wants to happen at a usage limit. */
@@ -434,6 +454,9 @@ export interface UserItem {
   from?: string;
   /** Set when the message is the outcome of a subtask, not something the user wrote. */
   subtaskResult?: { taskId: string; failed: boolean };
+  run?: string;
+  /** The person wrote it, and its run began with it. */
+  opensTurn?: true;
 }
 
 export interface AssistantItem {
@@ -759,6 +782,8 @@ export interface ArtifactItem {
   artifactKind: "html" | "site" | "markdown" | "text" | "image";
   version: number;
   bytes: number;
+  /** How many files a site has. */
+  files?: number;
   mime: string;
   state: "active" | "deleted";
   previewHtml?: string;
@@ -779,10 +804,17 @@ export interface NoticeItem {
   tone: "danger" | "warning" | "info" | "neutral";
   title: string;
   body: string;
+  /** The program's own words, when `body` explains them. */
+  detail?: string;
+  /** The agent that ran then. The thread can have another one now. */
+  runtime?: RuntimeLabel;
   /** One line without a card: something that only happened. */
   quiet?: boolean;
+  /** It still goes on. */
+  busy?: boolean;
   /** What the daemon calls it. */
   code?: string;
+  fork?: ForkNotice;
   /** The usage limit that stopped a run. */
   limit?: { run: string; account: string; window: UsageLimitWindow; resetAt: number | null; message?: string };
   ts: number;
@@ -1209,6 +1241,10 @@ export interface BosunDataSource {
 
   /** Throws `ThreadCreatedError` when the thread was created and only its first message failed. */
   createThread(input: CreateThreadInput): Promise<ThreadId>;
+  /** Starts a new thread from a message of another one. Asking again after no answer goes on with the same request. */
+  forkThread?(input: ForkThreadInput): Promise<ThreadId>;
+  /** What to do when nobody can tell whether the first turn of a fork got the excerpt. */
+  settleFork?(threadId: ThreadId, item: string, attempt: string, choice: ForkSeedChoice): Promise<void>;
   /** Opens the home folder of a machine, or moves on from a page it returned. A page expires after a few minutes. */
   browseFolders?(machineId: MachineId, navigation?: FolderNavigation): Promise<ProjectFolders>;
   /** Registers the folder a page shows. Returns its project ID, also when it was registered before. */
@@ -1263,12 +1299,15 @@ export interface BosunDataSource {
   /** Changes one part of the machine's rules for tasks from other machines. Fails when they changed meanwhile. */
   setTaskPolicy?(machineId: MachineId, edit: TaskPolicyEdit): Promise<void>;
   setDevelopmentPorts?(machineId: MachineId, enabled: boolean): Promise<void>;
+  setTerminalsAllowed?(machineId: MachineId, allowed: boolean): Promise<void>;
+  /** Opens terminals on the machine of a thread. */
+  readonly terminals?: TerminalTransport | undefined;
   /** False when the service has no way for this client to talk to a machine directly. */
   readonly reachesDevelopmentServers?: boolean;
-  developmentServers?(threadId: ThreadId): Promise<DevelopmentServer[]>;
+  readonly developmentServers?: ((threadId: ThreadId) => Promise<DevelopmentServer[]>) | undefined;
   /** Reads the start page of a server on another computer once. */
-  readDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<DevelopmentServerPage>;
-  stopDevelopmentServer?(threadId: ThreadId, server: DevelopmentServer): Promise<void>;
+  readonly readDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<DevelopmentServerPage>) | undefined;
+  readonly stopDevelopmentServer?: ((threadId: ThreadId, server: DevelopmentServer) => Promise<void>) | undefined;
   /** The uncommitted changes in the thread's folder, read from the machine now. */
   workspaceChanges?(threadId: ThreadId): Promise<WorkspaceChanges>;
   workspaceDiff?(threadId: ThreadId, file: WorkspaceChange): Promise<WorkspaceFileDiff>;

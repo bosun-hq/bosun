@@ -343,12 +343,13 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
     expect(within(screen.getByTestId("desktop-split-pane")).getByText("Web Push 协议校验报告.html")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("split-pane-add"));
     fireEvent.click(screen.getByTestId("launcher:subtasks"));
+    // 5. A subtask that has no session yet stays on the parent and says why.
+    expect(within(leftWorkspace).queryByTestId("task-open:itm_sub_offline_long")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("split-subtask-open:itm_sub_offline_long"));
+    expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("离线");
     fireEvent.click(screen.getByTestId("split-subtask-open:itm_sub_2"));
     expect(screen.getByTestId("subtask-right-pane")).toHaveAttribute("data-child-thread", "thr_sub_cors_check");
 
-    // 5. Clicking offline/unlinked subtask (`itm_sub_offline_long`) stays on parent with honest inline notice!
-    fireEvent.click(screen.getByTestId("task-open:itm_sub_offline_long"));
-    expect(screen.getByTestId("subtask-unavailable-notice")).toHaveTextContent("离线");
     expect((within(leftWorkspace).getByTestId("composer-input") as HTMLTextAreaElement).value).toBe("父会话未发送草稿");
 
     // 6. Switching to another parent (`thr_kv_cache`) isolates right-split state (no child bleed from `thr_web_push`)!
@@ -599,7 +600,7 @@ describe("P0 & P1 Automation Center, Multi-Desktop Split Panes, and Browser Shar
 
     // 3. Audit all sibling card headings across every demo thread (approval, plan, question, secret, subtask)
     const leftWorkspace = screen.getByTestId("desktop-workspace-card");
-    expect(within(leftWorkspace).getByTestId("task-meta:itm_sub_offline_long")).toHaveTextContent("build-arm-02");
+    expect(within(leftWorkspace).getByTestId("subtask:itm_sub_offline_long")).toHaveTextContent("build-arm-02");
 
     let checkedApprovals = 0;
     let checkedPlans = 0;

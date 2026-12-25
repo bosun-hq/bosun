@@ -1846,14 +1846,14 @@ struct OutboundEntry {
     retry_at_ms: Option<i64>,
 }
 
-struct PeerOutboundQueue {
+pub(crate) struct PeerOutboundQueue {
     entries: VecDeque<OutboundEntry>,
     pending_ids: HashSet<String>,
     bytes: usize,
 }
 
 impl PeerOutboundQueue {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             entries: VecDeque::new(),
             pending_ids: HashSet::new(),
@@ -1861,7 +1861,7 @@ impl PeerOutboundQueue {
         }
     }
 
-    fn enqueue(
+    pub(crate) fn enqueue(
         &mut self,
         id: String,
         text: String,
@@ -1891,7 +1891,7 @@ impl PeerOutboundQueue {
         true
     }
 
-    fn clear(&mut self, global_bytes: &mut usize) {
+    pub(crate) fn clear(&mut self, global_bytes: &mut usize) {
         *global_bytes = global_bytes.saturating_sub(self.bytes);
         self.bytes = 0;
         self.pending_ids.clear();
@@ -1900,7 +1900,7 @@ impl PeerOutboundQueue {
 
     /// Returns the text to write right now if the head entry is ready to send.
     /// Returns `Err(())` if the head entry has expired and the queue was cleared.
-    fn next_to_send(&mut self, now_ms: i64, global_bytes: &mut usize) -> Result<Option<String>, ()> {
+    pub(crate) fn next_to_send(&mut self, now_ms: i64, global_bytes: &mut usize) -> Result<Option<String>, ()> {
         let Some(head) = self.entries.front_mut() else {
             return Ok(None);
         };
@@ -1926,7 +1926,7 @@ impl PeerOutboundQueue {
     }
 
     /// Returns the next wakeup timestamp (ms) for either an in-flight deadline or a busy retry.
-    fn next_timer_ms(&self) -> Option<i64> {
+    pub(crate) fn next_timer_ms(&self) -> Option<i64> {
         let head = self.entries.front()?;
         if head.waiting {
             Some(head.deadline_ms)
@@ -1937,7 +1937,7 @@ impl PeerOutboundQueue {
 
     /// Handles a `forwarded` or `error` (`busy` or fatal) reply from the peer.
     /// Returns `true` if the frame was consumed by the outbound queue.
-    fn handle_reply(
+    pub(crate) fn handle_reply(
         &mut self,
         msg: &Value,
         now_ms: i64,
@@ -2211,7 +2211,7 @@ async fn bind_direct_tcp(address: &DirectAddress) -> io::Result<TcpListener> {
 // DirectLanManager & Private TLS 1.3 + WebSocket Listener
 // ---------------------------------------------------------------------------
 
-fn system_now_ms() -> i64 {
+pub(crate) fn system_now_ms() -> i64 {
     Utc::now().timestamp_millis()
 }
 

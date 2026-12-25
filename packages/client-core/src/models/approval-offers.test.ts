@@ -23,5 +23,5 @@ test("a rule for the project or the machine is one approval with that scope", ()
 test("a source that lists no scopes keeps the session", () => {
   expect(offeredScopes({} as ApprovalItem)).toEqual(["session"]);
   expect(offeredScopes({ onceOnly: true } as ApprovalItem)).toEqual([]);
-  expect(offeredScopes({ onceOnly: true, scopes: ["machine"] } as ApprovalItem)).toEqual(["machine"]);
+  expect(offeredScopes({ onceOnly: true, scopes: ["machine"] } as unknown as ApprovalItem)).toEqual(["machine"]);
 });

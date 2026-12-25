@@ -191,6 +191,8 @@ export interface FirstDevicePrepared {
 }
 
 export interface SecondaryPairingHandle {
+  /** The digits that both sides show. Only an earlier version of the app asks its person to compare them. */
+  readonly code: string;
   expiresAt: number;
   device: DeviceIdentity;
   /** Resolves once the account lists this device and its active account key can be read. */
@@ -1409,8 +1411,8 @@ export class WebAccountClient {
       throw err;
     }
 
-    let answered!: () => void;
-    const answer = new Promise<void>(resolve => {
+    let answered!: (code: string) => void;
+    const answer = new Promise<string>(resolve => {
       answered = resolve;
     });
 
@@ -1435,10 +1437,10 @@ export class WebAccountClient {
         claimed.add(id);
         return true;
       },
-      onSas: () => answered(),
+      onSas: code => answered(code),
       // A device from before the one-step exchange waits for this side to agree.
-      compareSas: () => {
-        answered();
+      compareSas: code => {
+        answered(code);
         return true;
       },
       fetchList: async (expectedAccount, abortSignal, endpoint) => {
@@ -1490,9 +1492,9 @@ export class WebAccountClient {
     });
     done.catch(() => {});
 
-    await Promise.race([
+    const code = await Promise.race([
       answer,
-      done.then(() => {
+      done.then((): never => {
         throw new ProtocolError("pairing_failed", "配对流程提前结束");
       }),
     ]);
@@ -1500,6 +1502,7 @@ export class WebAccountClient {
     return {
       expiresAt,
       device,
+      code,
       waitForCompletion: () => done,
       cancel() {
         controller.abort();

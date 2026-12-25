@@ -117,6 +117,15 @@ it("finishes a sign-in by itself beside the local workspace, without asking for 
   await waitFor(() => expect(kinds(calls)).toContain("startDevicePairing"));
   expect(document.body.textContent).not.toContain("654321");
 
+  // A device with an earlier version still asks its person, so this one says where to agree and to what.
+  act(() => report({ pending: { ...bridge.pendingAccount()!, joining: true, code: "654321" } }));
+  await act(() => vi.advanceTimersByTimeAsync(3_000));
+  expect(document.body.textContent).not.toContain("654321");
+  fireEvent.click(screen.getByText("正在完成登录…"));
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  expect(screen.getByTestId("handover-code")).toHaveTextContent("654321");
+  fireEvent.click(screen.getByLabelText("关闭"));
+
   // The device went away in the middle: the next try comes without a click.
   act(() => report({ pending: { ...bridge.pendingAccount()!, joining: false } }));
   await screen.findByText("还没连上你的账号，会自动再试");

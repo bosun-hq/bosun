@@ -8,6 +8,9 @@ import {
   type ThreadSummary,
 } from "@bosun/client-core";
 import { ActionButton, Bullets, Button, Modal, Spinner } from "./kit.tsx";
+import { useStoredState } from "./useStoredState.ts";
+
+const isKeys = (value: unknown): value is string[] => Array.isArray(value) && value.every(key => typeof key === "string");
 
 /** Goes on with another agent in a thread that a usage limit stopped. */
 export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary | undefined, queued: number) {
@@ -18,6 +21,8 @@ export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary 
   /** The thread that has nothing left to run after its switch. */
   const [idle, setIdle] = useState<string>();
   const [sending, setSending] = useState(false);
+  /** What the person has read about, by machine and runtime. It is told once. */
+  const [told, setTold] = useStoredState<string[]>("bosun.runtime-facts-read", [], isKeys);
   const machines = source.machines();
   const here = thread && machines.find(({ id }) => id === thread.location.machineId);
 
@@ -27,6 +32,7 @@ export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary 
     setError(undefined);
     try {
       await source.setThreadModel(thread!.id, asked!, thread!.usagePause?.pauseId);
+      if (facts && !told.includes(factsKey)) setTold([...told, factsKey]);
       if (queued === 0) setIdle(thread!.id);
       close();
     } catch {
@@ -45,7 +51,9 @@ export function useRuntimeSwitch(source: BosunDataSource, thread: ThreadSummary 
     }
   };
 
-  const facts = asked && here ? runtimeSetup(asked.runtimeId).profile?.(here.name, here.runtimes.find(({ id }) => id === asked.runtimeId)?.relaysQuestions) : undefined;
+  const factsKey = `${here?.id}:${asked?.runtimeId}`;
+  const known = told.includes(factsKey) || source.threads().some(({ location }) => location.machineId === here?.id && location.runtimeId === asked?.runtimeId);
+  const facts = asked && here && !known ? runtimeSetup(asked.runtimeId).profile?.(here.name, here.runtimes.find(({ id }) => id === asked.runtimeId)?.relaysQuestions) : undefined;
   const dialogs = thread && here && (
     <>
       {listed && (

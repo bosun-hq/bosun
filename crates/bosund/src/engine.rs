@@ -568,10 +568,12 @@ pub async fn start_daemon(
     );
     let term_policy = TerminalPolicyState::load(&paths.home);
     let sink_direct_lan = Arc::clone(&direct_lan);
+    let account_door = Arc::new(crate::account_door::AccountDoor::default());
+    let sink_door = Arc::clone(&account_door);
     let sink_bridge = Arc::clone(&direct_bridge);
     let sink_local_fallback = direct_local_tx;
     let term_sink: TerminalFrameSink = Arc::new(move |frame| {
-        if sink_direct_lan.send_to_peer(&frame.to_device, &frame.json) {
+        if sink_direct_lan.send_to_peer(&frame.to_device, &frame.json) || sink_door.send_direct(&frame.to_device, &frame.json) {
             true
         } else if sink_bridge.route_outbound_direct(&frame.json).is_ok() {
             true
@@ -621,7 +623,7 @@ pub async fn start_daemon(
         terminal_device_list,
         account_list: Mutex::new(None),
         account_copies: Default::default(),
-        account_door: Default::default(),
+        account_door,
         kept: Default::default(),
         thread_keys: Default::default(),
         artifacts: Arc::clone(&artifacts),
@@ -7357,6 +7359,8 @@ pub(crate) struct EngineSession {
     pub(crate) list: DeviceList,
     pub(crate) account_keys: HashMap<String, [u8; 32]>,
     pub(crate) last_disc_seq: u64,
+    /// The account key that the last inventory of this machine was sealed with.
+    pub(crate) published_key: Option<String>,
     pub(crate) relay_tx: mpsc::UnboundedSender<String>,
     pub(crate) disable_background_probes: bool,
     pub(crate) runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
@@ -7395,6 +7399,12 @@ fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>)
 }
 
 impl EngineSession {
+    /// Whether the account changed its key since this machine published its inventory, as it does when a
+    /// device is removed.
+    fn key_changed_since_publication(&self) -> bool {
+        self.published_key.is_some() && self.active_account_key().is_some_and(|(id, _)| self.published_key != Some(id))
+    }
+
     pub(crate) fn active_account_key(&self) -> Option<(String, [u8; 32])> {
         let allow_legacy = self.route == DirectRouteTarget::Local;
         if let Some(kid) = self.list.account_key_for_publication(allow_legacy) {
@@ -7680,6 +7690,7 @@ impl EngineSession {
         };
         if let Some(raw) = fit_inventory(&mut inventory, |inv| seal(inv, self.last_disc_seq)) {
             self.send_raw_envelope(shared, raw);
+            self.published_key = Some(key_id.clone());
             if let Some(ref dl) = extras.direct_lan {
                 shared.direct_lan.on_disc_advertised(self.last_disc_seq, dl);
             }
@@ -8338,6 +8349,7 @@ fn activate_remote_session(
         list,
         account_keys: HashMap::new(),
         last_disc_seq: 0,
+        published_key: None,
         relay_tx: remote_tx,
         disable_background_probes,
         runtime_probe_override,
@@ -8774,15 +8786,11 @@ async fn run_in_process_engine(
                     }
                     DirectLanEvent::InboundDirect { value, .. } => {
                         let active_sess = remote_session.as_ref().unwrap_or(&session);
-                        shared.sync_terminal_device_list(&active_sess.list);
-                        if crate::ports::receive(&shared, &value, crate::ports::Route::Private) {
-                            continue;
-                        }
                         engine_dispatch::handle_device_direct_message(
                             active_sess,
                             &shared,
                             &value,
-                            DirectRouteTarget::Remote,
+                            crate::ports::Route::Private,
                         )
                         .await;
                     }
@@ -8790,11 +8798,8 @@ async fn run_in_process_engine(
                         if let Some(ports) = shared.ports.get() {
                             ports.connection_changed(Some(&peer_device), crate::ports::Route::Private);
                         }
-                        if lost
-                            && !shared.direct_bridge.is_peer_online_local(&peer_device)
-                            && !shared.direct_bridge.is_peer_online_remote(&peer_device)
-                        {
-                            shared.terminals.peer_offline(&peer_device);
+                        if lost {
+                            app_offline(&shared, &peer_device);
                         }
                     }
                 }
@@ -9032,6 +9037,10 @@ async fn run_in_process_engine(
                                 {
                                     remote_sync.published_since_welcome =
                                         rs.publish_discovery(&shared, true).await;
+                                } else if remote_sync.ready_to_publish() && rs.key_changed_since_publication() {
+                                    rs.publish_discovery(&shared, false).await;
+                                    // What other machines published under this key before it was here.
+                                    rs.send_json(&json!({ "v": 0, "t": "discs", "account": rs.account }));
                                 }
                             }
                         }
@@ -9044,12 +9053,14 @@ async fn run_in_process_engine(
                     }
                 }
             }
-            command = crate::account_door::next_command(&mut door) => {
+            message = crate::account_door::next_message(&mut door) => {
                 match &mut remote_session {
+                    Some(rs) if message["t"] != "cmd" => handle_door_message(rs, &shared, &message).await,
+                    None if message["t"] != "cmd" => {}
                     Some(rs) if remote_sync.can_dispatch() => {
-                        handle_inbound_message(rs, &shared, &queue_engine, &command, DirectRouteTarget::Remote).await;
+                        handle_inbound_message(rs, &shared, &queue_engine, &message, DirectRouteTarget::Remote).await;
                     }
-                    _ => remote_sync.direct_cmds.push(command),
+                    _ => remote_sync.direct_cmds.push(message),
                 }
             }
             maybe_line = relay_rx.recv() => {
@@ -9074,6 +9085,8 @@ async fn run_in_process_engine(
                 }
                 if !published_initial && !had_key && session.active_account_key().is_some() {
                     published_initial = session.publish_discovery(&shared, true).await;
+                } else if published_initial && session.key_changed_since_publication() {
+                    session.publish_discovery(&shared, false).await;
                 }
             }
         }
@@ -9482,6 +9495,7 @@ async fn bootstrap_in_process_session(
             list,
             account_keys,
             last_disc_seq,
+            published_key: None,
             relay_tx,
             disable_background_probes,
             runtime_probe_override,
@@ -9671,8 +9685,12 @@ fn apply_peer_discovery_raw(
         return;
     };
     let mut guard = shared.peer_inventories.lock().unwrap();
+    let active = list.active_account_key();
     let accept = match guard.get(&env.author) {
-        Some(prev) => prev.account != env.account || prev.key != env.key || env.seq > prev.seq,
+        Some(prev) if prev.account == env.account && prev.key != env.key => {
+            active == Some(env.key.as_str()) || active != Some(prev.key.as_str())
+        }
+        Some(prev) => prev.account != env.account || env.seq > prev.seq,
         None => true,
     };
     if accept {
@@ -10855,6 +10873,25 @@ pub(crate) fn spawn_background_runtime_probes(shared: Arc<EngineShared>, manual:
 // Inbound Message & Encrypted Command Dispatch
 // ---------------------------------------------------------------------------
 
+/// A live message of an app on this computer, or news about its connection (`account_door`).
+async fn handle_door_message(session: &EngineSession, shared: &Arc<EngineShared>, msg: &Value) {
+    if msg["t"] == "device_direct" {
+        return engine_dispatch::handle_device_direct_message(session, shared, msg, crate::ports::Route::Door).await;
+    }
+    crate::ports::observe(shared, msg, crate::ports::Route::Door);
+    if let (Some(device), Some(false)) = (msg["device"].as_str(), msg["online"].as_bool()) {
+        app_offline(shared, device);
+    }
+}
+
+/// `device` lost a connection. Its terminals wait for it unless it has another one.
+fn app_offline(shared: &EngineShared, device: &str) {
+    let bridge = &shared.direct_bridge;
+    if !bridge.is_peer_online_local(device) && !bridge.is_peer_online_remote(device) && !shared.account_door.has(device) {
+        shared.terminals.peer_offline(device);
+    }
+}
+
 async fn handle_inbound_message(
     session: &mut EngineSession,
     shared: &Arc<EngineShared>,
@@ -10926,7 +10963,7 @@ async fn handle_inbound_message(
             commands::on_mailbox_answer(shared, source, msg);
         }
         "device_direct" => {
-            engine_dispatch::handle_device_direct_message(session, shared, msg, source).await;
+            engine_dispatch::handle_device_direct_message(session, shared, msg, source.into()).await;
         }
         "welcome" | "presence" | "direct_presence" => {
             shared.direct_bridge.observe_presence(source, msg);
@@ -10939,11 +10976,7 @@ async fn handle_inbound_message(
                     msg.get("device").and_then(Value::as_str),
                     msg.get("online").and_then(Value::as_bool),
                 ) {
-                    if !shared.direct_bridge.is_peer_online_local(dev)
-                        && !shared.direct_bridge.is_peer_online_remote(dev)
-                    {
-                        shared.terminals.peer_offline(dev);
-                    }
+                    app_offline(shared, dev);
                 }
             }
         }
@@ -13119,6 +13152,8 @@ pub(crate) mod tests {
     async fn encrypted_client_rpc_parity_ops_and_closed_replies_roundtrip() {
         let tmp = tempdir().unwrap();
         let daemon = start_test_daemon(tmp.path()).await;
+        // The task below must still be there when it is cancelled.
+        daemon.shared.config.lock().unwrap().task_policy_default_decision = Some("ask".into());
         let (mut client, bundle, _list) = bootstrap_and_auth_client(&daemon).await;
 
         client
@@ -15809,6 +15844,7 @@ done
             list,
             account_keys: HashMap::new(),
             last_disc_seq: 0,
+            published_key: None,
             relay_tx,
             disable_background_probes: true,
             runtime_probe_override: None,

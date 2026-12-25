@@ -1,6 +1,6 @@
 // One account with its devices, behind a relay in memory, for tests of `WebLiveSession`.
 import { expect } from "bun:test";
-import { sealBlob, sha256 } from "@bosun/crypto";
+import { issueRelayAccessToken, sealBlob, sha256 } from "@bosun/crypto";
 import {
   accountKey,
   addEntry,
@@ -114,9 +114,21 @@ export async function createAccountHarness() {
         case "hello":
           return this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: "ws://127.0.0.1:49997", at: Date.now() });
         case "auth":
-          this.push({ v: 0, t: "welcome", device: this.device.device, online: [this.device.device, machine.device], threadDelete: true });
+          this.push({
+            v: 0, t: "welcome", device: this.device.device, online: [this.device.device, machine.device], threadDelete: true,
+            ...(h.liveRelay && { relayTransport: true, relayOrigin: h.liveRelay, minRelayTransportVersion: 1 }),
+          });
           for (const envelope of mailbox.values()) if (envelope.to === this.device.device) this.push(envelope);
-          return;
+          return this.push({ v: 0, t: "mailbox_end", count: 0 });
+        case "relay_token_request": {
+          const at = Math.floor(Date.now() / 1000);
+          return this.push({ v: 0, t: "relay_token", token: issueRelayAccessToken({
+            iss: "http://127.0.0.1:49997", aud: h.liveRelay!, account: keys.account, device: this.device.device, role: this.device.role,
+            pub: b64u(this.device.sign.publicKey), iat: at, exp: at + 120,
+          }, "test", new Uint8Array(32).fill(1)) });
+        }
+        case "device_direct":
+          return h.onDirect?.(msg, this);
         case "ack":
           mailbox.delete(String(msg.id));
           return;
@@ -191,6 +203,27 @@ export async function createAccountHarness() {
     }
   }
 
+  /** The separate relay for live messages. */
+  class LiveRelaySocket extends RelaySocket {
+    constructor(device: DeviceIdentity) {
+      super(device);
+      sockets.delete(this);
+    }
+
+    override push(payload: Wire) {
+      queueMicrotask(() => super.push(payload));
+    }
+
+    override send(raw: string) {
+      const msg = JSON.parse(raw) as Wire;
+      received.push({ from: this.device.device, msg });
+      if (msg.t === "hello") this.push({ v: 0, t: "challenge", nonce: b64u(new Uint8Array(32).fill(7)), relay: h.liveRelay, at: Date.now() });
+      else if (msg.t === "auth") this.push({ v: 0, t: "welcome" });
+      else if (msg.t === "direct_flow") this.push({ v: 0, t: "error", code: "unsupported_on_relay" });
+      else if (msg.t === "device_direct") h.onDirect?.(msg, this);
+    }
+  }
+
   const broadcast = (payload: Wire) => {
     for (const socket of [...sockets]) socket.push(payload);
   };
@@ -202,6 +235,9 @@ export async function createAccountHarness() {
     machine,
     received,
     delivered,
+    /** The account service names this separate relay for live messages. */
+    liveRelay: undefined as string | undefined,
+    onDirect: undefined as ((msg: Wire, socket: { push(payload: Wire): void }) => void) | undefined,
     blobs,
     /** A relay that wants an epoch in every subscription, so that a device reads the whole history. */
     needsEpoch: false,
@@ -408,7 +444,7 @@ export async function createAccountHarness() {
         keyStore,
         localStore,
         allowInsecureLoopback: true,
-        openSocket: () => new RelaySocket(device) as unknown as WebSocket,
+        openSocket: url => new (h.liveRelay && url.startsWith(h.liveRelay) ? LiveRelaySocket : RelaySocket)(device) as unknown as WebSocket,
         fetchImpl: async input => {
           const ciphertext = blobs.get(new URL(String(input)).pathname.slice(1));
           return new Response(ciphertext ? new Uint8Array(ciphertext) : null, { status: ciphertext ? 200 : 404 });

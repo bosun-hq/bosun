@@ -125,6 +125,7 @@ export function reassignRows(offer: ReassignOffer, machines: readonly Machine[])
     if (!visibleMachineRuntimes(machine).some(({ id }) => id === runtime.id)) {
       return { ...row, disabled: runtimeBlock(runtime, machine.name) ?? "该机器现在不能使用这个运行时" };
     }
+    if (runtime.id === "agy" && offer.mode === "read_only") return { ...row, disabled: "Antigravity 不能只读运行，这个子任务只允许读" };
     if (!project) return { ...row, disabled: "该机器上没有这个项目" };
     const to = { target: machine.id, project: project.id, runtime: runtime.id };
     const action = reassignAction(base, to, runtime.models?.find(model => model.default)?.id);

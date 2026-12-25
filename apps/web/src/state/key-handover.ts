@@ -3,6 +3,8 @@ import { AccountHttpError, isNoSponsorError } from "@bosun/client-core";
 
 export const HANDOVER_POLL_MS = 5_000;
 const SLOW_MS = 15_000;
+/** A current device hands the keys over sooner. One with an earlier version waits for its person to compare the digits. */
+const CODE_MS = 4_000;
 /** After a try that failed. The account service takes five an hour. */
 const RETRY_MS = [10_000, 60_000, 5 * 60_000] as const;
 
@@ -11,7 +13,7 @@ export interface KeyHandover {
   /** Whether one of them is there. */
   online(): Promise<boolean>;
   /** Resolves once this device is in the account. */
-  join(signal: AbortSignal): Promise<void>;
+  join(signal: AbortSignal, onCode: (code: string) => void): Promise<void>;
 }
 
 /**
@@ -24,14 +26,16 @@ const ended = (err: unknown) =>
   (err instanceof AccountHttpError && err.status === 401) || (err as { code?: string } | null)?.code === "account_changed";
 
 /** Runs by itself until the device is in. `account` starts it over when it changes; null stops it. */
-export function useKeyHandover(account: string | null, handover: KeyHandover): { state: HandoverState; retry: () => void } {
+export function useKeyHandover(account: string | null, handover: KeyHandover): { state: HandoverState; code: string | null; retry: () => void } {
   const [state, setState] = useState<HandoverState>("checking");
+  const [code, setCode] = useState<string | null>(null);
   const latest = useRef(handover);
   latest.current = handover;
   const wake = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     setState("checking");
+    setCode(null);
     if (account === null) return;
     const controller = new AbortController();
     const { signal } = controller;
@@ -55,10 +59,16 @@ export function useKeyHandover(account: string | null, handover: KeyHandover): {
             setState("joining");
             // Nobody took it: the device that was there is asleep, for example.
             const slow = window.setTimeout(() => !signal.aborted && setState("waiting"), SLOW_MS);
+            let showCode: number | undefined;
             try {
-              await latest.current.join(signal);
+              await latest.current.join(signal, digits => {
+                window.clearTimeout(showCode);
+                showCode = window.setTimeout(() => !signal.aborted && setCode(digits), CODE_MS);
+              });
             } finally {
               window.clearTimeout(slow);
+              window.clearTimeout(showCode);
+              if (!signal.aborted) setCode(null);
             }
             return;
           }
@@ -85,5 +95,5 @@ export function useKeyHandover(account: string | null, handover: KeyHandover): {
     };
   }, [account]);
 
-  return { state, retry: useCallback(() => wake.current?.(), []) };
+  return { state, code, retry: useCallback(() => wake.current?.(), []) };
 }

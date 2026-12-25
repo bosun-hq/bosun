@@ -23,7 +23,7 @@ use bosun_client_core::editor::{
     EditorError, LocalOpenRequest, discover_editors, native_history, open_remote_editor, open_via_local_daemon, save_custom_editor,
 };
 use bosun_client_core::{
-    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectoryAction,
+    ActionOutcome, ApprovalDecision, ClientAction, ClientEngine, CreateThreadRequest, DirectEvent, DirectRequest, DirectoryAction,
     EngineError, PendingAttachment, PlanDecision, QuestionAnswer, QuestionReply, RelayError,
     ScheduleWakeInput, SecretDelivery, ShownThreads, SuccessorRequest, TaskChange, ThemeMode, ThreadMovePhase,
 };
@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use zeroize::Zeroizing;
 
 use crate::page_storage::PageStorage;
@@ -596,6 +596,7 @@ async fn serve_html_entry(
         "nativeHistory": true,
         "editors": true,
         "storage": true,
+        "directMessages": true,
         "version": env!("CARGO_PKG_VERSION"),
         "build": bundle_build(),
     }))
@@ -755,6 +756,7 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
     stream.flush().await?;
 
     let mut watch_rx = ctx.engine.subscribe_watch();
+    let mut direct = ctx.engine.subscribe_direct();
     let mut look_now = ctx.look_now.subscribe();
     let mut view = WindowView::default();
     stream.write_all(next_window_message(ctx, &mut view).as_bytes()).await?;
@@ -764,43 +766,74 @@ async fn handle_sse_stream(stream: &mut TcpStream, ctx: &HostContext) -> Result<
     keepalive.tick().await;
 
     let mut looked_at = tokio::time::Instant::now();
+    let mut is_stale = false;
     loop {
-        tokio::select! {
-            changed = async {
-                tokio::select! {
-                    asked = look_now.changed() => asked.is_ok(),
-                    changed = watch_rx.changed() => {
-                        // More may come until then, and an answer to an action does not wait for it.
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(looked_at + LOOK_INTERVAL) => {}
-                            _ = look_now.changed() => {}
-                        }
-                        changed.is_ok()
-                    }
-                }
-            } => {
-                if !changed {
+        // More may come until then, and an answer to an action does not wait for it.
+        let look = tokio::select! {
+            asked = look_now.changed() => {
+                if asked.is_err() {
                     break;
                 }
-                looked_at = tokio::time::Instant::now();
-                let _ = watch_rx.borrow_and_update();
-                let chunk = next_window_message(ctx, &mut view);
-                if stream.write_all(chunk.as_bytes()).await.is_err() {
+                true
+            }
+            changed = watch_rx.changed(), if !is_stale => {
+                if changed.is_err() {
                     break;
                 }
-                if stream.flush().await.is_err() {
+                is_stale = true;
+                false
+            }
+            _ = tokio::time::sleep_until(looked_at + LOOK_INTERVAL), if is_stale => true,
+            event = direct.recv() => {
+                let Some(chunk) = direct_message(event, &mut direct) else {
+                    break;
+                };
+                if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
                     break;
                 }
+                false
             }
             _ = keepalive.tick() => {
                 if stream.write_all(b": keepalive\n\n").await.is_err() {
                     break;
                 }
                 let _ = stream.flush().await;
+                false
             }
+        };
+        if !look {
+            continue;
+        }
+        is_stale = false;
+        looked_at = tokio::time::Instant::now();
+        let _ = watch_rx.borrow_and_update();
+        let chunk = next_window_message(ctx, &mut view);
+        if stream.write_all(chunk.as_bytes()).await.is_err() || stream.flush().await.is_err() {
+            break;
         }
     }
     Ok(())
+}
+
+/// Every live message that waits, in one piece. A window that is too far behind loses some, and its
+/// terminals notice the gap.
+fn direct_message(
+    first: Result<DirectEvent, broadcast::error::RecvError>,
+    waiting: &mut broadcast::Receiver<DirectEvent>,
+) -> Option<String> {
+    let mut events = match first {
+        Ok(event) => vec![event],
+        Err(broadcast::error::RecvError::Lagged(_)) => Vec::new(),
+        Err(broadcast::error::RecvError::Closed) => return None,
+    };
+    while events.len() < 64
+        && let Ok(event) = waiting.try_recv()
+    {
+        events.push(event);
+    }
+    let mut chunk = format!("event: direct\ndata: {}\n\n", json!({ "direct": events }));
+    push_out(&mut chunk);
+    Some(chunk)
 }
 
 #[derive(Debug, Deserialize)]
@@ -987,6 +1020,10 @@ enum DesktopBridgeAction {
         #[serde(rename = "threadId")]
         thread_id: String,
         change: TaskChange,
+    },
+    /// Live messages for machines, in this order.
+    SendDirect {
+        messages: Vec<DirectRequest>,
     },
     SetProjectContext {
         #[serde(rename = "threadId")]
@@ -1230,6 +1267,8 @@ enum DesktopBridgeAction {
     SignOut,
     DeleteAccountCopies,
     ResumeLimit(bosun_client_core::LimitResume),
+    ForkThread(bosun_client_core::ThreadFork),
+    SettleFork(bosun_client_core::ForkSettlement),
     MoveSubtask {
         command: bosun_client_core::SubtaskMove,
     },
@@ -2010,6 +2049,8 @@ async fn handle_bridge_action(
         DesktopBridgeAction::SwitchStorage { enabled } => ClientAction::SwitchStorage { enabled },
         DesktopBridgeAction::DeleteStorage => ClientAction::DeleteStorage,
         DesktopBridgeAction::ResumeLimit(resume) => ClientAction::ResumeLimit(resume),
+        DesktopBridgeAction::ForkThread(fork) => ClientAction::ForkThread(fork),
+        DesktopBridgeAction::SettleFork(settlement) => ClientAction::SettleFork(settlement),
         DesktopBridgeAction::MoveSubtask { command } => ClientAction::MoveSubtask(command),
         DesktopBridgeAction::AnswerAccountSwitch { accept } => ClientAction::AnswerAccountSwitch { accept },
         DesktopBridgeAction::DeleteAccountCopies => ClientAction::DeleteAccountCopies,
@@ -2036,6 +2077,11 @@ async fn handle_bridge_action(
                 .replace_account_setting(&account_id, &key, &previous, value)
                 .map(|replaced| json!({ "kind": "accountSettingReplaced", "replaced": replaced }));
             return write_account_setting_outcome(stream, outcome).await;
+        }
+        DesktopBridgeAction::SendDirect { messages } => {
+            let undelivered = ctx.engine.send_direct(messages).await;
+            let answer = json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": undelivered } });
+            return write_json_response(stream, 200, "OK", &answer).await;
         }
         DesktopBridgeAction::NativeHistory => return write_native_history(stream, None).await,
         DesktopBridgeAction::SetNativeHistory { account_id, device, enabled } => {
@@ -2574,6 +2620,11 @@ mod tests {
             assert_eq!(status, 200, "{answer}");
             let answer: Value = serde_json::from_str(&answer).unwrap();
             assert!(answer.get("snapshot").is_none());
+            // The demo has no machine to reach.
+            let direct = json!({ "kind": "sendDirect", "messages": [{ "to": "dev_a", "id": "pty_a", "body": { "op": "terminal_open" } }] });
+            let (_, _, sent) = raw_http(addr, &act(direct)).await;
+            let sent: Value = serde_json::from_str(&sent).unwrap();
+            assert_eq!(sent, json!({ "ok": true, "outcome": { "kind": "directSent", "undelivered": ["pty_a"] } }));
             let mut seen = Vec::new();
             loop {
                 let message = next(&mut events).await;

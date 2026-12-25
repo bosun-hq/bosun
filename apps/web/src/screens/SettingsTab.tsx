@@ -15,6 +15,7 @@ import {
   type UsageChartStyle,
 } from "@bosun/client-core";
 import { Icon } from "../components/Icon.tsx";
+import { RestartService } from "../settings/ThisComputer.tsx";
 import { ActionButton, Button, ErrorLine, Spinner, Toggle } from "../components/kit.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RuntimeTile } from "../components/RuntimeLogo.tsx";
@@ -141,6 +142,8 @@ export function MachineScreen({ source, machine, onBack, onOpenRuntime }: {
           {[machine.isLocal && "本机", presence(machine), machine.lastSeen].filter(Boolean).join(" · ")}
         </p>
       </div>
+
+      {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
 
       <Group label="可用运行时" testId="machine-runtimes-section" note="运行时启停与用量来源请在该电脑的桌面端设置中管理。">
         {runtimes.map(rt => {

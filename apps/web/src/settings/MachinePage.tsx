@@ -5,6 +5,7 @@ import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
 import { MachinePermissions } from "../components/MachinePermissions.tsx";
 import { RemoveDialog, RenameDialog, useRemovals } from "./device-dialogs.tsx";
+import { RestartService } from "./ThisComputer.tsx";
 import { Row, Section, StateDot } from "./parts.tsx";
 import { useMachineRoster } from "../state/machine-roster.ts";
 import "../styles/settings.css";
@@ -45,6 +46,7 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
       )}
     </header>
     {old && <OldMachine old={old} onRestore={() => restore(machine.id)} />}
+    {machine.isLocal && !machine.online && !machine.presenceUnknown && <RestartService source={source} />}
     <WorkspaceCleanup key={machine.id} source={source} machine={machine} />
     <MachinePermissions source={source} machine={machine} />
     {(canHide || source.removeDevice) && <div className="set-divided">

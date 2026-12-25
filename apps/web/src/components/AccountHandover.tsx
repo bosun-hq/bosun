@@ -8,6 +8,8 @@ import { ActionButton } from "./kit.tsx";
 export interface AccountHandover {
   account: PendingAccount;
   state: HandoverState;
+  /** There while an earlier version of the app on another device asks its person to compare it. */
+  code?: string | null;
   forget: () => Promise<void>;
   /** There when an earlier build of the app left a sign-in that the person can release. */
   unlock?: () => Promise<void>;
@@ -23,21 +25,29 @@ export function useAccountHandover(bridge: DesktopBridgeDataSource | null): Acco
         const found = await bridge!.checkDesktopSponsors();
         return found.sponsorOnline || found.sponsorReachable;
       },
-      join: async () => {
+      join: async (_signal: AbortSignal, onCode: (code: string) => void) => {
         const target = bridge!.pendingAccount();
-        if (target?.active) await bridge!.joinDesktopAccount(target);
+        if (target?.active) await bridge!.joinDesktopAccount(target, onCode);
       },
     }),
     [bridge],
   );
-  const { state } = useKeyHandover(active?.accountId ?? null, handover);
+  const { state, code } = useKeyHandover(active?.accountId ?? null, handover);
   if (!bridge || !account) return null;
   return {
     account,
     state: active ? state : "expired",
+    code,
     forget: () => bridge.forgetPendingAccount(),
     ...(active && bridge.earlierSignInLocked?.() ? { unlock: () => bridge.unlockEarlierSignIn() } : {}),
   };
+}
+
+/** For a device with an earlier version, which still asks. Current ones let this one in by themselves. */
+export function HandoverCode({ code }: { code: string }) {
+  return <span data-testid="handover-code">
+    那台设备上是旧版 Bosun，会弹出确认。看到 <b style={{ fontVariantNumeric: "tabular-nums" }}>{code}</b> 后点允许，这里会自动继续。更新那台设备后就不会再问。
+  </span>;
 }
 
 export function accountHandoverSummary(state: HandoverState): string {
@@ -62,7 +72,7 @@ export function AccountHandoverDialog({
   onSignIn: () => void;
   onClose: () => void;
 }) {
-  const { account, state } = handover;
+  const { account, state, code } = handover;
   const [leaving, setLeaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   useEffect(() => {
@@ -125,10 +135,11 @@ export function AccountHandoverDialog({
         ) : (
           <p role="status" className="bosun-account-dialog__wait" data-testid="account-handover-state">
             <Loader2 size={14} strokeWidth={2} className="bosun-spin" aria-hidden="true" />
-            <span>{accountHandoverSummary(state)}</span>
+            <span>{code ? "在你的另一台设备上点允许" : accountHandoverSummary(state)}</span>
           </p>
         )}
-        {(state === "waiting" || state === "retrying") && (
+        {code && <p><HandoverCode code={code} /></p>}
+        {!code && (state === "waiting" || state === "retrying") && (
           <p>打开一台登录过这个账号的电脑、手机或网页，这里就会自动完成。现在可以先继续用这台电脑。</p>
         )}
         <p className="bosun-account-dialog__note">完成之前，这里的会话只在这台电脑上。</p>

@@ -53,6 +53,9 @@ fn main() {
         // Starting the daemon takes a moment, and the window does not wait for it.
         bridge.resume_local_use();
     }
+    if !config.offline && !config.demo {
+        bridge.watch_local_machine();
+    }
 
     #[cfg(target_os = "macos")]
     let web_host = {

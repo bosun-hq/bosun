@@ -135,3 +135,53 @@ it("offers no opener outside of the panel's window", () => {
   render(<Probe />);
   expect(seen).toHaveBeenCalledWith({});
 });
+
+describe("浏览器", () => {
+  const show = async (prepare: (source: DemoDataSource) => void = () => {}) => {
+    setViewport(1440);
+    const source = new DemoDataSource();
+    source.machines().find(({ id }) => id === source.thread("thr_kv_cache")!.summary.location.machineId)!.developmentPorts = { enabled: true };
+    prepare(source);
+    render(<App initialSource={source} />);
+    fireEvent.click(screen.getByTestId("thread-row:thr_kv_cache"));
+    return source;
+  };
+
+  it("shows the page of a server from the list, and of another one", async () => {
+    await show();
+    fireEvent.click(within(await screen.findByTestId("thread-server:6006")).getByText("预览"));
+    expect(await within(pane()).findByTitle(":6006 的首页")).toHaveAttribute("sandbox", "");
+    fireEvent.change(within(pane()).getByLabelText("服务"), { target: { value: "8000" } });
+    expect(await within(pane()).findByTitle(":8000 的首页")).toBeInTheDocument();
+    expect(screen.getAllByTestId(/^split-pane-tab:/)).toHaveLength(1);
+  });
+
+  it("opens from the launcher with the first server, reads again, and says when the server ended", async () => {
+    let servers = [{ port: 3000, process: { pid: 7, name: "vite" } }];
+    const read = vi.fn(async () => ({ path: "/", status: 200, html: true, text: "<p>你好</p>" }));
+    await show(source => {
+      source.developmentServers = async () => servers;
+      source.readDevelopmentServer = read;
+    });
+    fireEvent.click(screen.getByTestId("toggle-split"));
+    fireEvent.keyDown(document.body, { key: "b" });
+    expect(await within(pane()).findByTitle(":3000 的首页")).toBeInTheDocument();
+    expect(within(pane()).getByTestId("browser-panel")).toHaveTextContent("localhost:3000 · vite");
+    fireEvent.click(within(pane()).getByRole("button", { name: "重新读取" }));
+    await within(pane()).findByTitle(":3000 的首页");
+    expect(read).toHaveBeenCalledTimes(2);
+    servers = [];
+    fireEvent.click(screen.getByTestId("split-pane-tab-close:browser"));
+    fireEvent.click(screen.getByTestId("toggle-split"));
+    fireEvent.keyDown(document.body, { key: "b" });
+    expect(await within(pane()).findByText(/本线程没有正在运行的服务/)).toBeInTheDocument();
+  });
+
+  it("is not offered while the machine keeps its servers to itself", async () => {
+    await show(source => {
+      source.machines().find(({ id }) => id === source.thread("thr_kv_cache")!.summary.location.machineId)!.developmentPorts = { enabled: false };
+    });
+    fireEvent.click(screen.getByTestId("toggle-split"));
+    expect(screen.queryByTestId("launcher:browser")).toBeNull();
+  });
+});

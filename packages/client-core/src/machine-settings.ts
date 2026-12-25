@@ -1,13 +1,16 @@
 import { readNativeImportReport } from "@bosun/identity";
 import type { RuntimeUpdateChecksSnapshot } from "@bosun/protocol";
 import {
+  isTerminalHandle,
   ProtocolError,
   readDevelopmentPorts,
   readMachineSettings,
   readRuntimeBilling,
   readPermissionCaps,
   readRuntimeUpdateChecks,
+  readTerminalPolicy,
   readWorkspaceCleanup,
+  TERMINAL_POLICY_SET,
   type PermissionCaps,
 } from "@bosun/protocol";
 import { withUsageAllowed } from "./models/usage-history.ts";
@@ -25,7 +28,7 @@ export type MachineReport = Pick<Machine,
   | "runtimeUpdateChecks" | "runtimeBilling" | "runtimePreferencesRevision" | "labelRevision" | "daemonVersion"
   | "usageSources" | "managesUsageSources" | "nativeImportConsent" | "nativeImport" | "workspaceCleanup" | "workspaceBytes" | "supportsWorkspaceList"
   | "supportsScratchDirectories" | "supportsProjectRemoval" | "supportsThreadDeletion" | "mcpServers" | "modeCaps"
-  | "runsSubtasks" | "runsSubtaskProfiles" | "sshHost" | "homeDirectory">;
+  | "runsSubtasks" | "runsSubtaskProfiles" | "terminalInstance" | "terminalPolicy" | "sshHost" | "homeDirectory">;
 
 const SSH_HOST = /^(?:[a-z\d_][a-z\d_.-]*@)?[a-z\d_][a-z\d_.-]*$/i;
 
@@ -36,6 +39,8 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
   const runtimeUpdateChecks = readRuntimeUpdateChecks(inventory.runtimeUpdateChecks);
   const runtimeBilling = readRuntimeBilling(inventory.runtimeBilling);
   const ownTaskDecision = (["accept", "ask", "reject"] as const).find(decision => decision === inventory.ownTaskDecision);
+  const terminalPolicy = readTerminalPolicy(inventory.terminalPolicy);
+  const terminalsOff = terminalPolicy && (terminalPolicy.localOverride ?? terminalPolicy.mode) === "disabled";
   const usageImport = (["idle", "running", "complete", "failed"] as const).find(state => state === inventory.usageImport);
   const cleanup = readWorkspaceCleanup(inventory.workspaceCleanup);
   const mcpServers = readMcpServerSummaries(inventory.mcpServers);
@@ -50,6 +55,8 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(ownTaskDecision && { ownTaskDecision }),
     ...(inventory.taskPolicyPeerReset === true && { supportsTaskPolicyReset: true }),
     ...(developmentPorts && { developmentPorts }),
+    ...(isTerminalHandle(inventory.terminalInstance) && !terminalsOff && { terminalInstance: inventory.terminalInstance }),
+    ...(terminalPolicy && { terminalPolicy }),
     ...(usageImport && { usageImport }),
     ...(runtimeUpdateChecks && { runtimeUpdateChecks }),
     ...(runtimeBilling && { runtimeBilling }),
@@ -64,6 +71,7 @@ export function readMachineReport(inventory: Readonly<Record<string, unknown>>):
     ...(inventory.scratchDirectoryManagement === true && { supportsScratchDirectories: true }),
     ...(inventory.projectRemoval === true && { supportsProjectRemoval: true }),
     ...(inventory.threadDeletion === true && { supportsThreadDeletion: true }),
+    ...(inventory.threadFork === true && { supportsFork: true }),
     ...(inventory.taskOrchestrationV1 === true && { runsSubtasks: true }),
     ...(inventory.taskProfileChildren === true && { runsSubtaskProfiles: true }),
     ...(mcpServers && { mcpServers }),
@@ -134,6 +142,10 @@ export class MachineChanges {
   async setDevelopmentPorts(id: MachineId, enabled: boolean): Promise<void> {
     this.online(id);
     await this.send(id, { op: "development_ports_set", enabled });
+  }
+
+  async setTerminalsAllowed(id: MachineId, allowed: boolean): Promise<void> {
+    await this.change(id, this.online(id).terminalPolicy?.revision, { op: TERMINAL_POLICY_SET, mode: allowed ? "account" : "disabled" });
   }
 }
 

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Monitor, Plus, Server } from "lucide-react";
 import {
   formatRelativeTime,
+  canRetrySubtask,
   retryCount,
   type BosunDataSource,
   type SubtaskItem,
@@ -113,11 +114,7 @@ export function SharedTaskActions({ task, source, answeredInChild = false, onOpe
   const offline = source.connection() !== "connected";
   const targetOffline = task.machineOnline === false;
   const canStop = !offline && (task.state === "running" || task.state === "queued");
-  const canRetry =
-    !offline &&
-    Boolean(source.retrySubtask) &&
-    (task.state === "failed" || task.state === "not_started" || task.state === "cancelled") &&
-    task.canRetry !== false;
+  const canRetry = !offline && canRetrySubtask(source, task);
 
   const runAction = async (name: string, fn: () => Promise<void>) => {
     if (inFlight.current) return;

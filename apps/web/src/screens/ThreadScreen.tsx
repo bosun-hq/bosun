@@ -12,7 +12,8 @@ import {
   type DraftQuote,
   dispatchTargets,
   workspaceKind,
-  daemonText,
+  taskEndText,
+  type TaskEndText,
   formatBytes,
   isMachineOffline,
   formatClock,
@@ -31,6 +32,7 @@ import {
   runStage,
   runStageText,
   type ThreadSummary,
+  forkMachine, forkOrigin, forkPoints, provenFork,
 } from "@bosun/client-core";
 import { ApprovalBatchBar, ApprovalReviewControl } from "../components/ApprovalControls.tsx";
 import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/AutomationPanels.tsx";
@@ -39,6 +41,8 @@ import { FileChangesCard, TurnFiles } from "../components/FileChanges.tsx";
 import { AssistantMessage, TaskResult, UserMessage } from "../components/Messages.tsx";
 import { GeneratedImage } from "../components/GeneratedImage.tsx";
 import { ThinkingLine, ThoughtLine, ToolRunRow } from "../components/ToolCalls.tsx";
+import { ForkedCard, ForkLines, ForkUncertainCard } from "../components/Fork.tsx";
+import { useThreadActions } from "../components/ThreadActions.tsx";
 import { Notice, Warnings } from "../components/Notices.tsx";
 import { filterToolSteps, settleStops, switchesInPlace, timelineRows, turnAnswers, type TimelineRow } from "../timeline/work.ts";
 import { PromptNav } from "../components/PromptNav.tsx";
@@ -86,10 +90,10 @@ function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserI
  * The text of a message. The result of a subtask that never ran is written for the agent, in English, and so are the few
  * words of one that was stopped.
  */
-function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): string {
+function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): TaskEndText {
   const task = subtaskResult && subtaskOf(items, subtaskResult);
-  if (task && (task.state === "declined" || task.state === "not_started")) return task.summary;
-  return subtaskResult?.failed ? daemonText(md) : md;
+  if (task && (task.state === "declined" || task.state === "not_started")) return { text: task.summary };
+  return subtaskResult?.failed ? taskEndText(md) : { text: md };
 }
 
 function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<UserItem["subtaskResult"]>): string {
@@ -125,6 +129,7 @@ export function ThreadScreen({
   canClosePane = false,
   availableThreads,
   activeRightArtifactId,
+  activeRightChildId,
   parentBreadcrumb,
   onFocusPane,
   onClosePane,
@@ -164,6 +169,7 @@ export function ThreadScreen({
   canClosePane?: boolean;
   availableThreads?: readonly ThreadSummary[];
   activeRightArtifactId?: string | null;
+  activeRightChildId?: ThreadId | null;
   parentBreadcrumb?: { title: string; onBackToParent: () => void };
   onFocusPane?: () => void;
   onClosePane?: () => void;
@@ -313,11 +319,14 @@ export function ThreadScreen({
     return () => document.removeEventListener("visibilitychange", read);
   }, [source, threadId, unread]);
 
+  const threadActions = useThreadActions();
   const { sending, track } = useSendingMessages(threadId, snapshot);
   const [ownQuotes, setOwnQuotes] = useState<DraftQuote[]>([]);
   const [focusOnQuote, setFocusOnQuote] = useState(0);
   const quotes = keptQuotes ?? ownQuotes;
   const setQuotes = onQuotesChange ?? setOwnQuotes;
+  /** The subtask that the next message goes to. */
+  const [replyTo, setReplyTo] = useState<string>();
   const preparing = usePreparing(snapshot);
   const limits = useLimitStrip(source, snapshot?.summary, machine, snapshot?.queued.length ?? 0);
   const runtimeSwitch = useRuntimeSwitch(source, snapshot?.summary, snapshot?.queued.length ?? 0);
@@ -582,22 +591,43 @@ export function ThreadScreen({
     return notesTo === "parent" ? post(text) : sendWithDiffNotes(threadId, text, post);
   };
 
+  const replyTask = items.find((item): item is SubtaskItem => item.kind === "subtask" && item.id === replyTo);
+  const reply = replyTask && (async (text: string, files: readonly PendingAttachment[]) => {
+    if (files.length > 0) throw new Error("回复子任务时不能带附件，请先移除附件。");
+    await source.replyToSubtask(replyTask.id, text);
+    setReplyTo(undefined);
+  });
+
+  const canFork = canSend && threadActions !== null && source.forkThread !== undefined && forkMachine(summary, source.machines()) !== undefined;
+  const points = canFork ? forkPoints(items, summary.running) : undefined;
+  const forkFrom = (itemId: string) => (points?.has(itemId)
+    ? (item: string, restart: boolean) => threadActions!.fork({ thread: summary, item, restart })
+    : undefined);
+  const origin = summary.forkedFrom && forkOrigin(summary, source.threads());
+  const forkHeader = origin && {
+    title: origin.title,
+    chip: origin.chip,
+    open: origin.source && onOpenThread ? () => onOpenThread(origin.source!.id, origin.anchor) : undefined,
+  };
+
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {
       case "user":
         if (item.subtaskResult) {
           const task = subtaskOf(items, item.subtaskResult);
+          const said = userText(items, item);
           return (
             <TaskResult
               item={item}
-              md={userText(items, item)}
+              md={said.text}
+              {...(said.original ? { original: said.original } : {})}
               title={subtaskResultTitle(items, item.subtaskResult)}
               {...(task ? { task } : {})}
               {...(onOpenThread ? { onOpenThread: openTaskThread } : {})}
             />
           );
         }
-        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} />;
+        return <UserMessage item={item} last={item.id === lastMessage} onQuote={quote} onFork={forkFrom(item.id)} />;
 
       case "assistant": {
         const live = !!item.streaming && summary.running;
@@ -609,6 +639,7 @@ export function ThreadScreen({
             open={live || (item.id === answers.tail && summary.running)}
             last={item.id === lastMessage}
             onQuote={quote}
+            onFork={forkFrom(item.id)}
             {...(chat.executionLocation && item.id === answers.tail ? { meta: `${summary.location.machineName} · ${item.runtime ?? summary.location.runtime}` } : {})}
             {...(item.streaming && offline ? { warning: "联系不上，可能还在继续" } : {})}
           />
@@ -685,6 +716,8 @@ export function ThreadScreen({
             onOpenTarget={openTaskTarget}
             onOpenThread={openTaskThread}
             {...(onOpenSubtask ? { onOpenSubtask } : {})}
+            besideId={activeRightChildId}
+            onReply={canSend ? task => { setReplyTo(task.id); setFocusOnQuote(n => n + 1); } : undefined}
           />
         );
       }
@@ -708,10 +741,22 @@ export function ThreadScreen({
           <ThreadResultCard md={item.md} ts={item.ts} />
         );
 
-      case "notice":
+      case "notice": {
         if (item.limit) return <LimitNotice item={item} source={source} thread={summary} />;
         if (item.code === "limit_resumed") return <LimitDivider item={item} />;
+        const fork = provenFork(item.fork, summary.forkedFrom);
+        if (fork?.code === "thread_forked") return <ForkedCard item={item} fork={fork} header={forkHeader} />;
+        if (fork?.code === "fork_seed_uncertain") {
+          return (
+            <ForkUncertainCard
+              item={item}
+              settled={items.some(entry => entry.kind === "notice" && entry.fork?.code === "fork_seed_settled" && entry.fork.attempt === fork.attempt)}
+              onSettle={canFork && source.settleFork ? choice => source.settleFork!(threadId, fork.item, fork.attempt, choice) : undefined}
+            />
+          );
+        }
         return <Notice item={item} working={summary.running} />;
+      }
 
       case "drawing":
         return <GeneratedImage row={item} />;
@@ -905,6 +950,8 @@ export function ThreadScreen({
         onOpenParent: onOpenThread && (() => onOpenThread(noteParent)),
       }} />}
 
+      <ForkLines header={forkHeader} reattach={items.some(item => item.kind === "user") ? undefined : threadActions?.reattach(threadId)} />
+
       {movedOrMoving ? (
         <ThreadMoveNotice
           source={source}
@@ -933,7 +980,7 @@ export function ThreadScreen({
         desktop={desktop}
         files={projectFiles}
         subtask={Boolean(summary.parentThreadId)}
-        sendsFiles={Boolean(source.sendsFiles)}
+        sendsFiles={Boolean(source.sendsFiles) && !replyTask}
         pendingApprovalCount={pendingApprovals.length}
         {...(chat.executionLocation
           ? {
@@ -979,12 +1026,14 @@ export function ThreadScreen({
         }}
         onModeChange={modeRequest.send}
         clearsAtOnce
+        replyTo={replyTask && { runtime: replyTask.runtime, label: `回复子任务 · ${replyTask.machine} · ${replyTask.runtime}`, onRemove: () => setReplyTo(undefined) }}
         onSend={(text, attachments) => {
+          if (reply) return reply(text, attachments);
           goToNewest();
           return deliver(text, attachments, full => source.sendMessage(threadId, full, attachments));
         }}
-        onSteer={(text, attachments) => deliver(text, attachments, full => source.steer(threadId, full, attachments))}
-        onQueue={(text, attachments) => deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
+        onSteer={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.steer(threadId, full, attachments))}
+        onQueue={(text, attachments) => reply ? reply(text, attachments) : deliver(text, attachments, full => source.queueMessage(threadId, full, attachments))}
         onInterrupt={() => source.interrupt(threadId)}
         {...(onNewThread ? { onNewThread } : {})}
         {...(onToggleTerminal ? { onToggleTerminal } : {})}

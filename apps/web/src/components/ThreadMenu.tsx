@@ -1,5 +1,5 @@
 import React, { useRef, useState } from "react";
-import { threadMarkdown, type ThreadSummary } from "@bosun/client-core";
+import { forkMachine, forkPoints, threadMarkdown, type ThreadSummary } from "@bosun/client-core";
 import { ChevronDown, MoreHorizontal } from "lucide-react";
 import { shortcutHint } from "../state/shortcuts.ts";
 import { Menu, type MenuEntry, type MenuItems } from "./Menu.tsx";
@@ -75,6 +75,7 @@ export function useThreadMenu({ thread, onFindInThread, onMove, onLink }: {
     const pending = actions?.pending(id);
     const disabled = pending !== undefined || source?.connection() !== "connected";
     const items = source?.thread(id)?.items ?? [];
+    const forkFrom = source?.forkThread && editable && forkMachine(thread, source.machines()) ? [...forkPoints(items, thread.running).keys()].at(-1) : undefined;
     const mark = thread.workStatus?.value;
     const taskStatus = threadTaskStatus(thread, source?.subtasks().filter(subtask => subtask.parentThreadId === id));
 
@@ -104,6 +105,7 @@ export function useThreadMenu({ thread, onFindInThread, onMove, onLink }: {
       "rule",
       source?.setThreadTitle !== undefined && editable && !thread.imported
         && { id: "thread-rename-btn", label: "重命名", disabled, onSelect: () => actions!.rename(thread) },
+      forkFrom !== undefined && { id: "thread-fork-btn", label: "从此会话分叉", onSelect: () => actions!.fork({ thread, item: forkFrom, restart: false }) },
       onLink && { id: "thread-link-btn", label: "关联线程", onSelect: () => onLink() },
       onMove && { id: "thread-move-btn", label: "换台机器继续", onSelect: () => onMove() },
       "rule",

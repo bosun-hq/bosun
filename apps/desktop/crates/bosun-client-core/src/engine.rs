@@ -2,6 +2,7 @@
 //! and Live (`ClientEngine::new_live(...)`) modes with reactive `broadcast` + `watch` streams.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::pin::Pin;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -83,7 +84,7 @@ use crate::state::{
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
-    RunUsageView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    RunUsageView, TurnView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
@@ -92,6 +93,7 @@ mod account_rows;
 mod account_settings;
 mod device_profiles;
 mod device_removal;
+mod direct;
 mod ended_threads;
 mod follow_ups;
 mod local_machine;
@@ -104,6 +106,7 @@ mod snapshots;
 mod thread_changes;
 mod user_storage;
 
+pub use direct::{DirectEvent, DirectRequest};
 pub use machine_invite::MachineInviteStage;
 pub use thread_changes::{ShownThreads, ThreadChange, ThreadChanges};
 
@@ -342,6 +345,30 @@ pub struct LimitResume {
     pub now: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<bool>,
+}
+
+/// A new thread that goes on from a message of another one (protocol, *Thread fork*).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadFork {
+    /// The thread to fork.
+    pub thread: String,
+    pub item: String,
+    /// The same one again when the last answer never came.
+    pub nonce: String,
+    pub mode: PermissionMode,
+    /// `shared` or `worktree`.
+    pub workspace: String,
+}
+
+/// What the user decided about an excerpt that may not have arrived.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkSettlement {
+    pub thread: String,
+    pub item: String,
+    pub attempt: String,
+    /// `resend` or `without`.
+    pub choice: String,
 }
 
 /// A command about the current attempt of a subtask (protocol §8.8), signed as it is. Its thread is the parent.
@@ -687,6 +714,8 @@ pub enum ClientAction {
     DeleteAccountCopies,
     /// Changes whether work paused at a usage limit goes on by itself, continues it now, or ends the pause.
     ResumeLimit(LimitResume),
+    ForkThread(ThreadFork),
+    SettleFork(ForkSettlement),
     MoveSubtask(SubtaskMove),
     /// What the account wants to happen at a usage limit. A field that is absent stays as it is.
     SetUsageLimitChoice { on_limit: Option<String>, subtasks: Option<bool> },
@@ -1048,6 +1077,8 @@ impl std::fmt::Debug for ClientAction {
             Self::SwitchStorage { enabled } => f.debug_struct("SwitchStorage").field("enabled", enabled).finish(),
             Self::DeleteStorage => f.write_str("DeleteStorage"),
             Self::ResumeLimit(resume) => f.debug_tuple("ResumeLimit").field(resume).finish(),
+            Self::ForkThread(fork) => f.debug_tuple("ForkThread").field(fork).finish(),
+            Self::SettleFork(settlement) => f.debug_tuple("SettleFork").field(settlement).finish(),
             Self::MoveSubtask(command) => f.debug_tuple("MoveSubtask").field(command).finish(),
             Self::DeleteAccountCopies => f.write_str("DeleteAccountCopies"),
             Self::FinishAgentSetup => f.write_str("FinishAgentSetup"),
@@ -1629,6 +1660,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: active.title.clone(),
             artifact_kind: active.kind,
             entry: active.entry.clone(),
+            files: active.files,
             byte_len: active.bytes,
             preview_url: kept_preview_url.filter(|_| unchanged),
             version,
@@ -1646,6 +1678,7 @@ fn apply_artifact_record(d: &mut EngineData, thread_id: &str, record: ArtifactRe
             title: title.clone(),
             artifact_kind: *kind,
             entry: None,
+            files: None,
             byte_len: 0,
             preview_url: None,
             version,
@@ -2279,6 +2312,7 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    direct: broadcast::Sender<DirectEvent>,
     /// Held while this device removes another or changes the account key after a removal.
     device_removal: Arc<tokio::sync::Mutex<()>>,
     /// Held while this computer is taken out of an account.
@@ -2304,6 +2338,7 @@ impl ClientEngine {
 
         let inner = EngineInner {
             leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
             data: Mutex::new(EngineData {
                 mode: EngineMode::Demo,
                 state: world.state,
@@ -2805,6 +2840,7 @@ impl ClientEngine {
         Ok(Self {
             inner: Arc::new(EngineInner {
                 leaving: Default::default(),
+            direct: broadcast::Sender::new(DIRECT_EVENTS),
                 data: Mutex::new(engine_data),
                 store: Mutex::new(Some(store)),
                 credentials: config.credentials,
@@ -3315,6 +3351,7 @@ impl ClientEngine {
                     service_url: http_origin.clone(),
                     active: true,
                     joining: false,
+                    code: None,
                 }))?;
                 return Ok(ActionOutcome::EnrollmentRequired {
                     account_id: existing.account_id,
@@ -3609,7 +3646,15 @@ impl ClientEngine {
     }
 
     /// Dispatches a `ClientAction` and broadcasts any state transitions.
-    pub async fn dispatch(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
+    pub fn dispatch(
+        &self,
+        action: ClientAction,
+    ) -> Pin<Box<dyn Future<Output = Result<ActionOutcome, EngineError>> + Send + '_>> {
+        // Its state is large: on the heap it does not fill the stack of whoever waits for it.
+        Box::pin(self.carry_out(action))
+    }
+
+    async fn carry_out(&self, action: ClientAction) -> Result<ActionOutcome, EngineError> {
         match action {
             ClientAction::SelectThread { thread_id } => {
                 let mut outbound_meta_raw: Vec<(RelayHandle, String)> = Vec::new();
@@ -3942,6 +3987,7 @@ impl ClientEngine {
                         text: format!("Steered active run: {text}"),
                         ts_ms: ts,
                         data: None,
+                        compaction: None,
                     });
                     detail.summary.updated_at_ms = ts;
                     sync_selected_if_matches(d, &thread_id);
@@ -4157,6 +4203,7 @@ impl ClientEngine {
                             text: "Interrupt requested".into(),
                             ts_ms: now_ms(),
                             data: Some(json!({ "code": "interrupt_requested" })),
+                            compaction: None,
                         });
                     }
                     recompute_attention(&mut d.state, &d.thread_details);
@@ -4474,6 +4521,7 @@ impl ClientEngine {
                         changed_files: vec![],
                         item_runtimes: Default::default(),
                         item_runs: Default::default(),
+                turns: Default::default(),
                         attachment_refs: Default::default(),
                         run_runtimes: Default::default(),
                     };
@@ -5481,6 +5529,7 @@ impl ClientEngine {
                         ),
                         ts_ms: now_ms(),
                         data: None,
+                        compaction: None,
                     });
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
@@ -5842,8 +5891,10 @@ impl ClientEngine {
                         sub.blocking_reason = Some(format!("{} is offline", sub.machine_name));
                         return Ok(ActionOutcome::Ok);
                     }
-                    sub.attempt = sub.attempt.saturating_add(1);
-                    sub.attempt_id = Some(format!("{subtask_id}.a{}", sub.attempt));
+                    // The card of the new attempt can arrive before the answer to the command.
+                    if !sub.next_attempt(&attempt_id) {
+                        return Ok(ActionOutcome::Ok);
+                    }
                     sub.status = SubtaskStatus::Running;
                     sub.phase = "building".into();
                     sub.current_action = format!("正在进行第 {} 次尝试", sub.attempt);
@@ -6483,7 +6534,7 @@ impl ClientEngine {
                             )
                             .is_err()
                             {
-                                engine.set_joining(false);
+                                engine.set_joining(None);
                                 let _ = engine.mutate(|d| {
                                     push_toast(
                                         &mut d.state,
@@ -6512,7 +6563,7 @@ impl ClientEngine {
                 }
 
                 let answer = sas_rx.await;
-                self.set_joining(matches!(answer, Ok(Ok(_))));
+                self.set_joining(answer.as_ref().ok().and_then(|a| a.as_ref().ok()).map(|prompt| prompt.sas.clone()));
                 match answer {
                     Ok(Ok(prompt)) => Ok(ActionOutcome::PairingStarted {
                         pairing_id: prompt.pairing_id,
@@ -6547,7 +6598,7 @@ impl ClientEngine {
                     active.handle.abort();
                 }
                 drop(guard);
-                self.set_joining(false);
+                self.set_joining(None);
                 Ok(ActionOutcome::Ok)
             }
 
@@ -6639,6 +6690,21 @@ impl ClientEngine {
                 }
                 let (_, result) = self.send_live_command_within(&resume.machine_id, &payload, false, MOVE_TIMEOUT).await?;
                 Ok(ActionOutcome::LimitResumed { goes_on: result["disposition"] == "dispatched" || result["run"].is_string() })
+            }
+            ClientAction::ForkThread(fork) => {
+                let thread_id = self.fork_thread(&fork).await?;
+                Ok(ActionOutcome::ThreadCreated { thread_id })
+            }
+            ClientAction::SettleFork(settlement) => {
+                let mut payload = serde_json::to_value(&settlement).map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+                payload["op"] = json!("thread_fork_seed_settle");
+                let machine = {
+                    let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                    let detail = d.thread_details.get(&settlement.thread);
+                    detail.ok_or_else(|| EngineError::ThreadNotFound(settlement.thread.clone()))?.summary.machine_id.clone()
+                };
+                self.send_live_command_and_await_ack(&machine, &payload).await?;
+                Ok(ActionOutcome::Ok)
             }
             ClientAction::MoveSubtask(command) => {
                 let machine = {
@@ -8482,6 +8548,104 @@ impl ClientEngine {
             .await
     }
 
+    async fn fork_thread(&self, fork: &ThreadFork) -> Result<String, EngineError> {
+        let (account_id, source, header, relay_handle) = {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let detail = d.thread_details.get(&fork.thread).ok_or_else(|| EngineError::ThreadNotFound(fork.thread.clone()))?;
+            let account_id = match &d.state.auth_state {
+                AuthState::SignedIn { account_id, .. } => Some(account_id.clone()),
+                // The daemon derives the thread id from the account of the local connection.
+                _ => d.local_direct_account_id.clone(),
+            };
+            (account_id, detail.summary.clone(), d.verified_thread_headers.get(&fork.thread).cloned(), d.relay_handle.clone())
+        };
+        let machine = source.machine_id.clone();
+        let (Some(account_id), Some(header)) = (account_id, header.filter(|header| header.writer_id == machine)) else {
+            return Err(EngineError::CommandRejected("closed".into()));
+        };
+        let thread_id = bosun_crypto::thread_id_of(&account_id, &machine, &fork.nonce)
+            .map_err(|e| EngineError::InvalidInput(e.to_string()))?;
+        let mut body = json!({
+            "op": "thread_fork",
+            "thread": thread_id,
+            "nonce": fork.nonce,
+            "sourceThread": fork.thread,
+            "item": fork.item,
+            "expectedRuntimeEpoch": header.runtime_epoch,
+            "method": "context",
+            "mode": permission_mode_wire_str(fork.mode),
+            "workspace": fork.workspace,
+        });
+        if header.runtime == RuntimeId::Agy {
+            body["profile"] = json!("agy_native_default");
+        }
+        self.send_live_command_and_await_ack(&machine, &body).await?;
+
+        let worktree = fork.workspace == "worktree";
+        self.mutate(|d| {
+            // Its records can come before the answer.
+            if d.thread_details.contains_key(&thread_id) {
+                update_thread_summary(d, &thread_id, |summary| {
+                    if summary.title == UNREAD_TITLE {
+                        summary.title = EMPTY_TITLE.to_owned();
+                    }
+                });
+                return Ok(());
+            }
+            let checkout = d.state.projects.iter().find(|p| Some(&p.id) == source.project_id.as_ref());
+            let summary = ThreadSummaryView {
+                id: thread_id.clone(),
+                title: EMPTY_TITLE.to_owned(),
+                runtime_epoch: 0,
+                permission_mode: fork.mode,
+                workspace_mode: if worktree { WorkspaceMode::Worktree } else { WorkspaceMode::MainDir },
+                branch: if worktree { Some(format!("bosun/{thread_id}")) } else { checkout.and_then(|p| p.branch.clone()) },
+                work_status: WorkStatus::InProgress,
+                badge: ThreadBadge::Done,
+                unread_count: 0,
+                pending_attention_count: 0,
+                pinned: false,
+                archived: false,
+                preview: String::new(),
+                updated_at_ms: now_ms(),
+                project: ThreadProjectView::default(),
+                ..source
+            };
+            d.state.threads.insert(0, summary.clone());
+            d.thread_details.insert(
+                thread_id.clone(),
+                ThreadDetailView {
+                    summary,
+                    timeline: vec![],
+                    streaming_text: None,
+                    streaming_reasoning: None,
+                    is_running: false,
+                    is_starting: false,
+                    queued_messages: vec![],
+                    context_used_tokens: 0,
+                    context_limit_tokens: 200_000,
+                    run_usage: vec![],
+                    changed_files: vec![],
+                    item_runtimes: Default::default(),
+                    item_runs: Default::default(),
+                    turns: Default::default(),
+                    attachment_refs: Default::default(),
+                    run_runtimes: Default::default(),
+                },
+            );
+            Ok(())
+        })?;
+        if let Some(relay) = relay_handle {
+            let meta_resume = {
+                let mut d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+                d.subscribed_threads.insert(thread_id.clone());
+                prepare_meta_resume_for_thread(&mut d, &thread_id)
+            };
+            let _ = relay.subscribe_thread_with_meta(thread_id.clone(), 0, 0, meta_resume).await;
+        }
+        Ok(thread_id)
+    }
+
     async fn set_thread_meta(
         &self,
         thread_id: &str,
@@ -9029,6 +9193,11 @@ impl ClientEngine {
     /// `from` is the connection that the event came from. One that was replaced, for example by a sign-in to
     /// another server, can still report that it failed. That says nothing about the connection in use.
     fn handle_relay_event(&self, from: &RelayHandle, event: RelayEvent) {
+        if let RelayEvent::Message(message) = &event
+            && self.take_direct(from, message)
+        {
+            return;
+        }
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
@@ -10655,8 +10824,11 @@ fn stored_thread_from_summary(summary: &ThreadSummaryView) -> StoredThread {
             "role": summary.project.role,
             "home": summary.project.home_thread_id,
             "parentThread": summary.project.parent_thread_id,
+            "task": summary.project.task_id,
+            "attempt": summary.project.task_id.as_ref().zip(summary.project.task_attempt).map(|(task, attempt)| format!("{task}.a{attempt}")),
             "createdAt": summary.project.created_at_ms,
             "continues": summary.project.continues,
+            "forkedFrom": summary.project.forked_from,
             "ticket": summary.project.ticket_id,
         }),
         unread: i64::from(summary.unread_count),
@@ -11188,7 +11360,11 @@ fn apply_verified_meta_update(
 
 /// The `title` metadata value, or the title from the thread's record when there is none.
 /// Stands in until the thread's own title or its first message has been read.
+/// What a machine is called until its own name is here.
+const UNNAMED_MACHINE: &str = "电脑";
 const UNREAD_TITLE: &str = "正在读取的会话";
+/// A thread that nobody has written to yet.
+const EMPTY_TITLE: &str = "新会话";
 
 /// Title of a thread that was never named. Every client derives the same one from the first message.
 fn title_from_message(text: &str) -> String {
@@ -11201,12 +11377,12 @@ fn title_unnamed_thread(d: &mut EngineData, thread_id: &str, first_message: &str
         return;
     }
     if let Some(detail) = d.thread_details.get_mut(thread_id)
-        && detail.summary.title == UNREAD_TITLE
+        && [UNREAD_TITLE, EMPTY_TITLE].contains(&detail.summary.title.as_str())
     {
         detail.summary.title = title.clone();
     }
     if let Some(sum) = d.state.threads.iter_mut().find(|t| t.id == thread_id)
-        && sum.title == UNREAD_TITLE
+        && [UNREAD_TITLE, EMPTY_TITLE].contains(&sum.title.as_str())
     {
         sum.title = title;
     }
@@ -11655,7 +11831,7 @@ fn restore_verified_state_from_store(
                     .and_then(Value::as_str)
                     .map(str::to_owned)
             })
-            .unwrap_or_else(|| writer_id.clone());
+            .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
         let rt = stored
             .header
             .get("runtime")
@@ -11755,6 +11931,7 @@ fn restore_verified_state_from_store(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                turns: Default::default(),
                 attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
@@ -11955,12 +12132,22 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     let home = other_thread("/home");
     let continues = other_thread("/continues");
     let ticket = other_thread("/ticket");
+    let task = other_thread("/task").or_else(|| other_thread("/parent/task"));
+    let attempt = other_thread("/attempt")
+        .or_else(|| other_thread("/parent/attempt"))
+        .and_then(|id| id.rsplit_once(".a")?.1.parse().ok());
     let project = &mut summary.project;
     project.parent_thread_id = parent.or(project.parent_thread_id.take());
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
+    project.task_id = task.or(project.task_id.take());
+    project.task_attempt = attempt.or(project.task_attempt);
     project.ticket_id = ticket.or(project.ticket_id.take());
     project.imported |= header.get("importedFrom").is_some();
+    let own = header.get("machine").is_none_or(|machine| machine == summary.machine_id.as_str());
+    if own && !["continuedFrom", "importedFrom", "parent"].iter().any(|field| header.get(field).is_some()) {
+        project.forked_from = header.get("forkedFrom").filter(|origin| origin.is_object()).cloned().or(project.forked_from.take());
+    }
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -11968,6 +12155,9 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
         project.created_at_ms = Some(created);
     }
 }
+
+/// Live messages that wait for a window. One that is further behind misses the oldest.
+const DIRECT_EVENTS: usize = 1024;
 
 /// What a user may change or list on a machine from its settings, each a signed command of its own.
 const MACHINE_OPS: &[&str] = &[
@@ -11977,6 +12167,7 @@ const MACHINE_OPS: &[&str] = &[
     "machine_task_policy_set",
     "runtime_update_checks_set",
     "development_ports_set",
+    "terminal_policy_set",
     "machine_usage_source_add",
     "machine_usage_source_refresh",
     "machine_usage_source_remove",
@@ -12000,6 +12191,8 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "runtimeUpdateChecks",
     "runtimeBilling",
     "developmentPorts",
+    "terminalInstance",
+    "terminalPolicy",
     "ownTaskDecision",
     "taskPolicyPeerReset",
     "taskOrchestrationV1",
@@ -12010,6 +12203,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "scratchDirectoryManagement",
     "projectRemoval",
     "threadDeletion",
+    "threadFork",
     "nativeImport",
     "mcpServers",
     "permissionCaps",
@@ -12095,6 +12289,8 @@ fn apply_verified_record_body(
     // Some of the kinds below take `data` with them.
     let runtime = data.get("runtime").and_then(Value::as_str).and_then(parse_wire_runtime_id);
     let attachments = data["attachments"].as_array().cloned();
+    // The user wrote the message, and its run began with it.
+    let mut opens_turn = false;
 
     let machine_name = d
         .state
@@ -12102,7 +12298,7 @@ fn apply_verified_record_body(
         .iter()
         .find(|m| m.id == writer_id)
         .map(|m| m.name.clone())
-        .unwrap_or_else(|| writer_id.to_owned());
+        .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
 
     if !d.thread_details.contains_key(thread_id) {
         let initial_rt = data
@@ -12166,6 +12362,7 @@ fn apply_verified_record_body(
                 changed_files: vec![],
                 item_runtimes: Default::default(),
                 item_runs: Default::default(),
+                turns: Default::default(),
                 attachment_refs: Default::default(),
                 run_runtimes: Default::default(),
             },
@@ -12677,7 +12874,7 @@ fn apply_verified_record_body(
                 .iter()
                 .find(|m| m.id == target_machine)
                 .map(|m| m.name.clone())
-                .unwrap_or_else(|| target_machine.clone());
+                .unwrap_or_else(|| UNNAMED_MACHINE.to_owned());
             let target_online = d
                 .state
                 .machines
@@ -13161,6 +13358,11 @@ fn apply_verified_record_body(
             }
         }
         "user_message" => {
+            opens_turn = status == "completed"
+                && data["origin"] == "user"
+                && (data["delivery"] == "new" || data["delivery"] == "queue")
+                && data.get("via").is_none()
+                && !item_id.starts_with("itm_task_result_");
             let text = data
                 .get("text")
                 .or_else(|| data.get("markdown"))
@@ -13388,7 +13590,8 @@ fn apply_verified_record_body(
                     tone: NoticeTone::Info,
                     text: String::new(),
                     ts_ms: data["endedAt"].as_i64().unwrap_or(ts),
-                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "failure": data["failure"] })),
+                    data: Some(json!({ "code": "usage_limited", "item": item_id, "status": status, "runtime": data["runtime"], "failure": data["failure"] })),
+                    compaction: None,
                 };
                 match detail.timeline.iter_mut().find(|item| item.id() == view.id()) {
                     Some(slot) => *slot = view,
@@ -13483,6 +13686,7 @@ fn apply_verified_record_body(
                 text,
                 ts_ms: ts,
                 data: Some(data),
+                compaction: None,
             };
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
@@ -13492,11 +13696,30 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "compaction" => {
+            let view = TimelineItemView::Notice {
+                id: item_id.clone(),
+                tone: NoticeTone::Info,
+                text: String::new(),
+                ts_ms: ts,
+                data: Some(data),
+                compaction: Some(status.to_owned()),
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                match detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    Some(slot) => *slot = view,
+                    None => detail.timeline.push(view),
+                }
+            }
+        }
         _ => {}
     }
 
     if let Some(detail) = d.thread_details.get_mut(thread_id) {
         let run = body.get("run").and_then(Value::as_str);
+        if let (Some(run), "user_message" | "assistant_message") = (run, kind) {
+            detail.turns.insert(item_id.clone(), TurnView { run: run.to_owned(), opens: opens_turn });
+        }
         detail.attribute_record(kind, &item_id, run, runtime);
         match attachments {
             Some(files) => detail.attachment_refs.insert(item_id, files),

@@ -41,6 +41,12 @@ impl RuntimeBridge {
             .spawn(async move { engine.resume_local_use().await });
     }
 
+    /// Keeps the daemon of this computer answering while the app is open.
+    pub fn watch_local_machine(&self) {
+        let engine = self.engine.clone();
+        self.runtime.spawn(async move { engine.watch_local_machine().await });
+    }
+
     /// Spawns an `AppState` watch-channel forwarder that feeds an `async_channel::Receiver<AppState>`
     /// consumable directly inside `cx.spawn(...)` on the GPUI foreground thread.
     pub fn subscribe_state(&self) -> async_channel::Receiver<AppState> {

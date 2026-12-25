@@ -186,6 +186,25 @@ export function TaskAsks({
   );
 }
 
+/** The conversations of the attempts before the current one. */
+export function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
+  const [open, setOpen] = useState(false);
+  const attempts = task.earlierAttempts ?? [];
+  if (attempts.length === 0) return null;
+  return (
+    <div className="bosun-task-attempts" data-testid={`task-attempts:${task.id}`}>
+      <button type="button" className="msg-more" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {open ? "收起之前的尝试" : `之前的 ${attempts.length} 次尝试`}
+      </button>
+      {open && attempts.map(({ threadId, attempt }, index) => (
+        <button key={threadId} type="button" className="msg-more" data-testid={`task-attempt:${threadId}`} onClick={() => onOpenThread(threadId)}>
+          第 {attempt ?? index + 1} 次尝试
+        </button>
+      ))}
+    </div>
+  );
+}
+
 /** One task: its status, what it is doing now, its pull requests, and what it asks the user. */
 export function TaskRow({
   task,
@@ -258,6 +277,7 @@ export function TaskRow({
       </div>
 
       <TaskAsks task={task} source={source} onOpenTarget={onOpenTarget} onOpenThread={onOpenThread} {...(onOpenSubtask ? { onOpenSubtask } : {})} />
+      <EarlierAttempts task={task} onOpenThread={onOpenThread} />
       {groups && <TaskMarks task={task} source={source} groups={groups} />}
     </div>
   );

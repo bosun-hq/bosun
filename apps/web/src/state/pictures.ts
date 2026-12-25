@@ -45,12 +45,21 @@ async function inTurn<T>(work: () => Promise<T>): Promise<T> {
   }
 }
 
+/** How much memory the pictures take, with and without those that something draws. */
+export function pictureBytes(): { all: number; unused: number } {
+  let all = 0, unused = 0;
+  for (const { picture, users } of kept.values()) {
+    all += picture.blob.size;
+    if (!users) unused += picture.blob.size;
+  }
+  return { all, unused };
+}
+
 /** Lets go of the pictures that nothing draws, the ones that were read first before the others. */
-function trim(): void {
-  let bytes = 0;
-  for (const { picture } of kept.values()) bytes += picture.blob.size;
+export function trimPictures(keep = KEEP_BYTES): void {
+  let bytes = pictureBytes().all;
   for (const [key, entry] of kept) {
-    if (bytes <= KEEP_BYTES) return;
+    if (bytes <= keep) return;
     if (entry.users) continue;
     kept.delete(key);
     URL.revokeObjectURL(entry.picture.url);
@@ -121,7 +130,7 @@ export function usePicture(place: RefObject<HTMLElement | null>, key: string, na
       held = entry;
       entry.users++;
       setState({ key, phase: "ready", picture: entry.picture });
-      trim();
+      trimPictures();
     };
     const known = kept.get(key);
     if (known) show(known);
