@@ -12,6 +12,7 @@ import {
   type DeviceRosterItem,
   type Machine,
 } from "@bosun/client-core";
+import { NEW_DEVICE_NOTICE_MS } from "./components/AccountDevices.tsx";
 import { App } from "./App.tsx";
 import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
 import { MobileComposer } from "./components/MobileComposer.tsx";
@@ -1252,8 +1253,8 @@ describe("Bosun Mobile Web PWA", () => {
 
     // 1. What was there before is no news. A device that signs in from now on is.
     expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
-    const join = (device: string, name: string) => {
-      roster.push({ device, name, role: "client", platform: "macOS", addedAt: Date.now(), current: false, online: true, securityCode: [] });
+    const join = (device: string, name: string, role: "client" | "machine" = "client") => {
+      roster.push({ device, name, role, platform: "macOS", addedAt: Date.now(), current: false, online: true, securityCode: [] });
       act(() => {
         for (const fn of listeners) fn();
       });
@@ -1262,6 +1263,20 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("new-device-notice")).toHaveTextContent("Mac mini · macOS");
     fireEvent.click(screen.getByTestId("new-device-ok"));
     expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    // The background service of the same computer is no second notice of its own.
+    join("dev_app", "MacBook");
+    join("dev_service", "MacBook", "machine");
+    expect(screen.getAllByTestId("new-device-notice")).toHaveLength(1);
+    expect(screen.getByTestId("new-device-notice")).toHaveTextContent("有一台电脑加入了你的账号");
+    fireEvent.click(screen.getByTestId("new-device-ok"));
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    // It goes away by itself, and the account page lists the device.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    join("dev_later", "iPad");
+    expect(screen.getByTestId("new-device-notice")).toHaveTextContent("iPad");
+    act(() => vi.advanceTimersByTime(NEW_DEVICE_NOTICE_MS));
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    vi.useRealTimers();
     join("dev_stranger", "Unknown Mac");
     const stranger = within(screen.getByTestId("new-device-notice"));
     fireEvent.click(stranger.getByTestId("new-device-remove"));

@@ -103,6 +103,8 @@ import {
 import { clearPictures } from "./state/pictures.ts";
 import { clearRecentFiles } from "./state/recent-files.ts";
 import { clearDiffNotes, moveDiffNotes, openDiffNotes, threadsWithDiffNotes } from "./state/diff-notes.ts";
+import { OpeningThreads } from "./components/Loading.tsx";
+import { useDefaultThread } from "./state/default-thread.ts";
 import { isShortcut, type ShortcutId } from "./state/shortcuts.ts";
 import { useWindowStatus } from "./state/useWindowStatus.ts";
 import { PreferencesProvider, usePreferences } from "./state/preferences.tsx";
@@ -506,6 +508,7 @@ function BosunShell({
     : "";
   const workspaceAccountKey = activeIdentityKey || (isNativeLocal ? "native_local" : "anon");
   const workspace = useWorkspaceLayout(workspaceAccountKey);
+  const defaultThread = useDefaultThread(auth.status === "authenticated" ? auth.source : null);
 
   const resetTransientUi = useCallback(() => {
     setStartOnMachineId(undefined);
@@ -1895,8 +1898,7 @@ function BosunShell({
 
     const threads = source.threads();
     const topLevelThreads = threads.filter(t => !t.parentThreadId);
-    const defaultThreadId =
-      topLevelThreads.find(t => !t.archived)?.id ?? topLevelThreads[0]?.id ?? threads[0]?.id ?? null;
+    const defaultThreadId = defaultThread.id;
     const activeDesktop = workspace.activeDesktop;
     const focusedPane = workspace.focusedPane;
     const isMultiPane = activeDesktop.panes.length > 1;
@@ -1937,7 +1939,7 @@ function BosunShell({
     // Details of the chat take the place of the list.
     const fitsBeside = Boolean(openHome?.chat) && !isMultiPane && !splitOpen && mainW >= PROJECT_BESIDE_MIN_WIDTH;
     const beside = fitsBeside && !besideHidden;
-    const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject);
+    const showsNewThread = desktopRoute === "new" || (desktopRoute === "threads" && !effectiveThreadId && !emptyProject && !defaultThread.waiting);
     const detailsBeside = !beside && !isMultiPane && !splitOpen && detailsFitBeside(mainW);
     const showsDetails = desktopRoute === "threads" && detailsOpen && Boolean(activeSnapshot);
     const usageStacked = usageToolbarLayout(mainW, sidebarOpen) === "stacked";
@@ -2173,6 +2175,8 @@ function BosunShell({
               )}
 
               {desktopRoute === "threads" && emptyProject && renderProjectStart(emptyProject)}
+
+              {desktopRoute === "threads" && !effectiveThreadId && !emptyProject && defaultThread.waiting && <OpeningThreads />}
 
               {showsNewThread && (
                 <NewThreadScreen

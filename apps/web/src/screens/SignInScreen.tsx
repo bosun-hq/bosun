@@ -1908,7 +1908,7 @@ export function SignInScreen({
                         </span>
                       </div>
                     </div>
-                    {handover !== "expired" && (unlocking || desktopBridge?.earlierSignInLocked()) && (
+                    {handover !== "expired" && (unlocking || desktopBridge?.earlierSignInLocked?.()) && (
                       <>
                         <div className="bosun-signin__rule" />
                         <div className="bosun-signin__actions">

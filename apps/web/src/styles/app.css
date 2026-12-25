@@ -7741,16 +7741,9 @@ button.bosun-details__row:hover {
   pointer-events: none;
 }
 
-/* Beside the notifications, which cover it on a phone while they show. */
+/* The notifications cover it while they show. */
 .bosun-notify-banners--device {
   z-index: 60;
-}
-
-@media (min-width: 900px) {
-  .bosun-notify-banners--device {
-    right: 50%;
-    transform: translateX(50%);
-  }
 }
 
 .bosun-notify-banner__error {

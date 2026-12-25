@@ -28,7 +28,7 @@ function save(accountId: string, seen: Seen): void {
 }
 
 /** Devices that got into the account since this one is in it, until the person has seen them. */
-export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterItem[]; acknowledge: (device: string) => void } {
+export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterItem[]; acknowledge: (devices: readonly string[]) => void } {
   const accountId = source.mode === "live" ? source.accountId : undefined;
   const roster = source.devices();
   const synced = roster.some(d => d.current);
@@ -57,12 +57,12 @@ export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterI
   }, [accountId, roster, seen, local]);
 
   const acknowledge = useCallback(
-    (device: string) => {
+    (added: readonly string[]) => {
       if (!accountId) return;
       setSeen(prev => {
         if (prev?.accountId !== accountId) return prev;
         // Another window may have added to it.
-        const devices = new Set([...prev.seen.devices, ...(load(accountId)?.devices ?? []), device]);
+        const devices = new Set([...prev.seen.devices, ...(load(accountId)?.devices ?? []), ...added]);
         const next = { ...prev.seen, devices: [...devices] };
         save(accountId, next);
         return { accountId, seen: next };
@@ -71,4 +71,17 @@ export function useNewDevices(source: BosunDataSource): { devices: DeviceRosterI
     [accountId],
   );
   return { devices, acknowledge };
+}
+
+/** The app and the background service of one computer join one after the other. */
+const SAME_COMPUTER_MS = 10 * 60_000;
+
+/** The first of the new devices, with the other entry of the same computer when there is one. */
+export function newComputer(fresh: readonly DeviceRosterItem[], roster: readonly DeviceRosterItem[], unnamed: string): DeviceRosterItem[] {
+  const [first] = fresh;
+  if (!first) return [];
+  const partner = first.name === unnamed ? undefined : roster.find(d =>
+    d.device !== first.device && d.role !== first.role && d.revokedAt === undefined && !d.current
+    && d.name === first.name && Math.abs(d.addedAt - first.addedAt) <= SAME_COMPUTER_MS);
+  return partner ? [first, partner] : [first];
 }
