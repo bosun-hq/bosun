@@ -921,6 +921,14 @@ enum DesktopBridgeAction {
         runtime_id: String,
         enabled: bool,
     },
+    ChangeMachine {
+        #[serde(rename = "machineId")]
+        machine_id: String,
+        command: Value,
+    },
+    RemoveDevice {
+        device: String,
+    },
     SetThemeMode {
         mode: String,
     },
@@ -961,6 +969,10 @@ enum DesktopBridgeAction {
     },
     #[serde(rename = "pollOAuthSignIn")]
     PollOAuthSignIn,
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     #[serde(rename = "reopenOAuthSignIn")]
     ReopenOAuthSignIn,
     #[serde(rename = "cancelOAuthSignIn")]
@@ -1573,6 +1585,10 @@ async fn handle_bridge_action(
                 enabled,
             }
         }
+        DesktopBridgeAction::ChangeMachine { machine_id, command } => {
+            ClientAction::ChangeMachine { machine_id, command }
+        }
+        DesktopBridgeAction::RemoveDevice { device } => ClientAction::RemoveDevice { device_id: device },
         DesktopBridgeAction::SetThemeMode { mode } => {
             let parsed_mode = match mode.as_str() {
                 "dark" => ThemeMode::Dark,
@@ -1620,6 +1636,7 @@ async fn handle_bridge_action(
             provider,
         },
         DesktopBridgeAction::PollOAuthSignIn => ClientAction::PollOAuthSignIn,
+        DesktopBridgeAction::LoginMethods { operation, body } => ClientAction::LoginMethods { operation, body },
         DesktopBridgeAction::ReopenOAuthSignIn => ClientAction::ReopenOAuthSignIn,
         DesktopBridgeAction::CancelOAuthSignIn => ClientAction::CancelOAuthSignIn,
         DesktopBridgeAction::RecoverAccountWithCode {
@@ -1908,6 +1925,9 @@ async fn handle_bridge_action(
                     "expiresAtMs": expires_at_ms,
                 }),
                 ActionOutcome::OAuthPending => json!({ "kind": "oauthPending" }),
+                ActionOutcome::LoginMethods { status, body, retry_after } => json!({
+                    "kind": "loginMethods", "status": status, "body": body, "retryAfter": retry_after,
+                }),
             };
             let payload = ActionResponsePayload {
                 ok: true,
@@ -2085,6 +2105,8 @@ fn content_type_for(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",
         Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
         _ => "application/octet-stream",
     }
 }

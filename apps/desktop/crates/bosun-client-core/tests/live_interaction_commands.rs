@@ -280,6 +280,7 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
                                 "request": format!("apr_live_{n}"),
                                 "bind": format!("bind_apr_{n}"),
                                 "type": "command",
+                                "profile": if n == 1 { json!("agy_native_default") } else { Value::Null },
                                 "tool": "Bash",
                                 // Codex records a shell line as an object and argv as an array.
                                 "command": if n == 1 {
@@ -331,7 +332,8 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
                 "approve" => {
                     let request = body["request"].as_str().unwrap_or_default().to_owned();
                     let expected_bind = request.replace("apr_live_", "bind_apr_");
-                    if body["bind"] != expected_bind.as_str() {
+                    let profile = if request == "apr_live_1" { json!("agy_native_default") } else { Value::Null };
+                    if body["bind"] != expected_bind.as_str() || body["profile"] != profile {
                         rejected("bind_mismatch")
                     } else if !resolved.insert(request) {
                         rejected("already_resolved")
@@ -627,8 +629,10 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
         assert_eq!(approvals[0]["request"], "apr_live_1");
         assert_eq!(approvals[0]["bind"], "bind_apr_1");
         assert_eq!(approvals[0]["decision"], "approve_once");
+        assert_eq!(approvals[0]["profile"], "agy_native_default");
         assert_eq!(approvals[1]["request"], "apr_live_2");
         assert_eq!(approvals[1]["decision"], "decline");
+        assert!(approvals[1].get("profile").is_none());
     }
 
     // 6. Cold restart: the FULL persisted timeline is restored (more than one 200-row page),

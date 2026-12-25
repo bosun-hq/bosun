@@ -5,12 +5,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bosun_client_core::{
-    ClientAction, ClientEngine, LiveEngineConfig, MemoryCredentialStore, ThreadDetailView,
+    ClientAction, ClientEngine, EngineError, LiveEngineConfig, MemoryCredentialStore, ThreadDetailView,
 };
 use bosun_crypto::{b64u, canonical_bytes, genesis_hash, random_bytes, seal_blob, thread_id_of};
 use bosun_protocol::{
     CommittedKey, DeviceIdentity, DeviceList, DeviceRole, Hlc, MetaUpdate, RecordBody, build_meta,
-    build_record, build_thread_grant, commit_thread_key, create_device,
+    build_record, build_revoke_entry, build_thread_grant, commit_thread_key, create_device,
     create_local_identity_bundle,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -46,6 +46,8 @@ struct Relay {
     objects: HashMap<String, Vec<u8>>,
     /// Every `sub`, as `(epoch, after)`.
     subs: Vec<(Option<u64>, Option<u64>)>,
+    /// Refuses this many entries for the device list, as if another device had been faster.
+    refuses_devs: usize,
     /// Answers a `sub` without a position with an error.
     refuses_latest: bool,
 }
@@ -236,6 +238,16 @@ impl Harness {
         wait_until(item, || self.shows(engine, item)).await;
     }
 
+    fn list(&self) -> DeviceList {
+        DeviceList::verify(&self.account, &self.relay.lock().unwrap().devs, None).unwrap()
+    }
+
+    /// Who got the account key `key`.
+    fn granted(&self, key: &str) -> Vec<Value> {
+        let relay = self.relay.lock().unwrap();
+        relay.grants.iter().filter(|g| g["key"] == key && g["scope"] == self.account).map(|g| g["to"].clone()).collect()
+    }
+
     fn take_subs(&self) -> Vec<(Option<u64>, Option<u64>)> {
         std::mem::take(&mut self.relay.lock().unwrap().subs)
     }
@@ -385,11 +397,12 @@ async fn serve(
         let mut pushed = push.subscribe();
         tokio::spawn(async move {
             let mut ws = accept_async(stream).await.unwrap();
-            let _ = ws.next().await;
+            let Some(Ok(Message::Text(hello))) = ws.next().await else { return };
+            let hello: Value = serde_json::from_str(&hello).unwrap();
             let challenge = json!({ "v": 0, "t": "challenge", "nonce": b64u(&random_bytes::<32>()), "relay": "relay.local.test", "at": START });
             let _ = ws.send(Message::Text(challenge.to_string().into())).await;
             let _ = ws.next().await;
-            let welcome = json!({ "v": 0, "t": "welcome", "device": "dev", "online": [], "threadDelete": true });
+            let welcome = json!({ "v": 0, "t": "welcome", "device": hello["device"], "online": [], "threadDelete": true });
             let _ = ws.send(Message::Text(welcome.to_string().into())).await;
             let mut live = false;
             loop {
@@ -419,6 +432,18 @@ async fn serve(
                         Some("grants") => {
                             out.extend(relay.grants.iter().skip(msg["after"].as_u64().unwrap() as usize).cloned());
                             out.push(json!({ "v": 0, "t": "grants_end", "next": relay.grants.len(), "more": false }));
+                        }
+                        Some("dev") if relay.refuses_devs > 0 => {
+                            relay.refuses_devs -= 1;
+                            out.push(json!({ "v": 0, "t": "error", "code": "seq_conflict" }));
+                        }
+                        Some("dev") => {
+                            out.push(json!({ "v": 0, "t": "dev_appended", "account": account, "seq": msg["seq"] }));
+                            relay.devs.push(msg);
+                        }
+                        Some("grant") => {
+                            out.push(json!({ "v": 0, "t": "granted", "scope": msg["scope"], "key": msg["key"], "to": msg["to"] }));
+                            relay.grants.push(msg);
                         }
                         Some("discs") => out.push(json!({ "v": 0, "t": "discs_end", "account": account, "next": "", "more": false })),
                         Some("sub") => {
@@ -655,4 +680,85 @@ async fn a_restart_after_a_snapshot_shows_the_same_and_goes_on_from_there() {
     settle().await;
     pretty_eq(&h.view(&again)["detail"], &h.view(&full)["detail"]);
     assert_eq!(h.take_subs(), [(Some(1), Some(4))]);
+}
+
+async fn remove(engine: &ClientEngine, device: &str) -> Result<(), String> {
+    match engine.dispatch(ClientAction::RemoveDevice { device_id: device.into() }).await {
+        Ok(_) => Ok(()),
+        Err(EngineError::CommandRejected(code)) => Err(code),
+        Err(other) => panic!("{other:?}"),
+    }
+}
+
+/// Removes the machine once the thread has been read. Until then the removal is refused.
+async fn remove_machine(h: &Harness, engine: &ClientEngine) {
+    for _ in 0..100 {
+        match remove(engine, &h.machine.device).await {
+            Err(code) if code == "cutoff_unrepresentable" => tokio::time::sleep(Duration::from_millis(20)).await,
+            done => return done.unwrap(),
+        }
+    }
+    panic!("the thread was never read");
+}
+
+#[tokio::test]
+async fn a_removed_machine_keeps_its_verified_history_and_gets_no_new_key() {
+    let mut h = Harness::new().await;
+    h.say("a1", "before");
+    h.say("a2", "last");
+    let end = h.prev;
+    let engine = h.connect("a").await;
+    h.shown(&engine, "a2").await;
+    // Another device changes the list at the same moment.
+    h.relay.lock().unwrap().refuses_devs = 1;
+    remove_machine(&h, &engine).await;
+
+    let list = h.list();
+    assert!(!list.is_active(&h.machine.device));
+    let cutoff = list.cutoff(&h.machine.device, &h.thread).unwrap();
+    assert_eq!((cutoff.epoch, cutoff.seq, &cutoff.hash), (0, 2, &b64u(&end)));
+    assert_eq!(cutoff.keys.len(), 1);
+    assert!(!list.account_key_publication_suspended());
+    assert_eq!(list.active_account_key(), Some("k2"));
+    let to = h.granted("k2");
+    assert!(to.contains(&json!(h.desktop.device)) && to.contains(&json!(h.account)) && to.len() == 2, "{to:?}");
+    let shown = engine.verified_devices();
+    assert!(shown.iter().any(|d| d["device"] == json!(h.machine.device) && d["revokedAt"].is_u64()));
+
+    h.say("a3", "from the stolen key");
+    settle().await;
+    assert!(h.shows(&engine, "a2") && !h.shows(&engine, "a3"));
+    // A device that never saw the thread reads the same history.
+    let other = h.connect("b").await;
+    h.shown(&other, "a2").await;
+    assert!(!h.shows(&other, "a3"));
+    assert_eq!(remove(&engine, &h.machine.device).await, Ok(()), "it is already gone");
+    assert_eq!(h.list().entries().len(), list.entries().len());
+}
+
+#[tokio::test]
+async fn a_removal_is_refused_without_a_connection_or_a_known_target() {
+    let mut h = Harness::new().await;
+    h.say("a1", "before");
+    let offline = h.open("a");
+    assert_eq!(remove(&offline, &h.machine.device).await, Err("unavailable".into()));
+    let engine = h.connect("b").await;
+    h.shown(&engine, "a1").await;
+    assert_eq!(remove(&engine, "dev_unknown").await, Err("unknown_device".into()));
+    assert_eq!(remove(&engine, &h.desktop.device).await, Err("not_target".into()));
+    assert!(h.list().is_active(&h.machine.device));
+}
+
+#[tokio::test]
+async fn a_removal_that_was_cut_short_gets_its_new_key_at_the_next_connection() {
+    let h = Harness::new().await;
+    let revoke = build_revoke_entry(
+        &h.list(), &h.desktop.device, &h.desktop.sign_seed, &h.machine.device, START as u64, Vec::new(),
+    )
+    .unwrap();
+    h.relay.lock().unwrap().devs.push(revoke);
+    assert!(h.list().account_key_publication_suspended());
+    let _engine = h.connect("a").await;
+    wait_until("a new account key", || h.list().active_account_key() == Some("k2")).await;
+    assert_eq!(h.granted("k2").len(), 2);
 }

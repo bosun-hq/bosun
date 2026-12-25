@@ -9,12 +9,15 @@ import {
   parseMetaCheckpoint, verifyMetaCheckpointSignature, MessageBudget, RateWindow, type MetaCheckpoint, type MetaStreamCursor, type RelayAuthMode, type RelayChallenge,
 } from "@bosun/protocol";
 import { isIP } from "node:net";
+import { CoordinationError, type AccountView, type BusEvent, type BusHandler, type Cluster, type Entry } from "@bosun/cluster";
 import type { ServerWebSocket } from "bun";
 import { InProcessActorHost, type ActorHost } from "./actor.ts";
 import { LOGIN_METHODS_PATH, parseBootstrapEmail, relayAccount, relayAccounts, type AccountOptions } from "./accounts.ts";
 import { AccountSettingsRelay, PgAccountSettingsRelay } from "./account-settings.ts";
 import { applyCorsHeaders, corsPreflightResponse, normalizeWebOrigins } from "./cors.ts";
-import { Pairings } from "./pair.ts";
+import { localJoinAnnouncements, sharedJoinAnnouncements, type JoinAnnouncement } from "./join-announcements.ts";
+import { Pairings, type PairHooks } from "./pair.ts";
+import { SharedPairings } from "./shared-pair.ts";
 import {
   BETTER_UPLOAD_COMMIT_PATH, BETTER_UPLOAD_DOWNLOAD_PATH, BETTER_UPLOAD_PATH,
   BLOB_OPERATIONS, BLOB_UPLOAD_PATH, MAX_BLOB_UPLOAD_BYTES, BlobService,
@@ -72,6 +75,8 @@ export interface RelayOptions {
   heartbeatIntervalMs?: number;
   heartbeatTimeoutMs?: number;
   checkpointIntervalMs?: number;
+  /** How long `stop` keeps serving after readiness fails, so that load balancers can move new work elsewhere. */
+  shutdownDelayMs?: number;
   blobs?: Omit<BlobOptions, "now" | "active" | "managed">;
   /** Accounts explicitly enabled after the service, writer and clients are compatible. */
   threadDeletionAccounts?: ReadonlySet<string>;
@@ -102,6 +107,39 @@ interface Authentication {
   recoveryGeneration?: number;
   verifying?: true;
 }
+/** Connects this process to the other replicas. `attach` starts the delivery of their events. */
+export interface RelayCluster {
+  cluster: Cluster;
+  attach(target: BusHandler & { peer(from: string, body: string): void; membership(held: boolean): void }): void;
+}
+
+/** What replicas know about each other's sockets. */
+interface SocketEntry { device: string; mode: "device" | "recovery"; ready: boolean }
+
+/** Changes that the replica which made them has already delivered to its own sockets. The others deliver them to theirs. */
+type RemoteEvent =
+  | { t: "live"; thread: string; text: string; rec?: { epoch: number; seq: number } }
+  | { t: "meta"; thread: string; text: string; at?: MetaStreamCursor; compacted: boolean }
+  | { t: "meta_upgrade"; thread: string }
+  | { t: "command"; to: string; n: number; text: string }
+  | { t: "deletion"; row: DeletionRow }
+  | { t: "device"; text: string; revoked?: string; revokedMachine: boolean }
+  | { t: "discovery" | "setting"; text: string }
+  | { t: "grant"; to: string; text: string }
+  | { t: "rotated"; envelope: string }
+  | { t: "join"; notice: JoinAnnouncement }
+  | { t: "disabled" }
+  | { t: "push_targets" }
+  | { t: "push_superseded"; device: string; ordinal: number }
+  | { t: "expired"; items: { id: string; sender: string; recipient: string }[] }
+  | { t: "support_request"; text: string; devices: string[] }
+  | { t: "support_response"; text: string };
+type DirectMessage =
+  | { p: "direct"; id: string; account: string; connection: string; raw: string }
+  | { p: "direct_result"; id: string; ok: boolean };
+
+interface ThreadHead { epoch: number; seq: number; hash: Uint8Array; writer: string }
+
 interface MailboxAdmission {
   readonly account: string | undefined;
   readonly device: string;
@@ -113,6 +151,8 @@ interface Conn {
   account?: string;
   mode?: "dev" | "device" | "recovery" | "pair";
   deviceOrdinal?: number;
+  /** Registration with the other replicas. */
+  registration?: { connection: string; gen: number };
   pushWriterSuperseded?: boolean;
   challenge?: Authentication;
   openingRecovery?: true;
@@ -121,6 +161,8 @@ interface Conn {
   ip: string;
   relay: string;
   subs: Map<string, Sub>;
+  /** The last record or frame of each thread that this socket sent and that is still being handled. */
+  threadWork: Map<string, Promise<unknown>>;
   accounts: Map<string, { devs?: true; discs?: true; accts?: true }>;
   deletionReplay?: { id: string; next: number; live: boolean };
   closing: boolean;
@@ -146,6 +188,7 @@ const SEVEN_DAYS = 7 * 24 * 3600 * 1000;
 const MAILBOX_CHUNK = 8;
 const MIB = 1024 * 1024;
 const CHALLENGE_TTL_MS = 30_000;
+const DIRECT_ANSWER_MS = 5_000;
 
 const nonNegInt = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
 
@@ -161,11 +204,16 @@ export function startRelay(opts: RelayOptions) {
 
 export function serveRelay(
   opts: RelayOptions, store: Store | PgStore,
-  withStartupFence?: (initialize: () => Promise<void>) => Promise<void>,
+  withStartupFence?: (initialize: () => Promise<void>, stopped: () => boolean) => Promise<void>,
   // The fixture can enable disposable accounts that are allocated after startup.
   pendingDeletionFixture?: "loopback-fixture",
   recoveryServingLease = false,
+  shared?: RelayCluster,
 ) {
+  const cluster = shared?.cluster;
+  if (cluster && (opts.devToken || !(store instanceof PgStore))) {
+    throw new Error("Several replicas require PostgreSQL and cannot use the development token");
+  }
   if (opts.origin !== undefined) {
     const origin = new URL(opts.origin);
     const secure = origin.protocol === "wss:" || (origin.protocol === "ws:" && isRelayLoopback(origin.hostname));
@@ -227,18 +275,30 @@ export function serveRelay(
   }
   const settings = store instanceof PgStore ? new PgAccountSettingsRelay(store.db)
     : new AccountSettingsRelay(store.db, sqliteListOf);
-  const actors = opts.actors ?? new InProcessActorHost();
+  const localActors = new InProcessActorHost();
+  const actors: ActorHost = opts.actors ?? (cluster ? {
+    run: (key, fn) => key.startsWith("acc:") ? cluster.actors.run(key.slice(4), fn) : localActors.run(key, fn),
+  } : localActors);
   const now = opts.now ?? Date.now;
-  const rotation = new RotationPersistence(store, opts.recoveryCheckpointPath);
-  const recoveryLimits = new RecoveryRateLimits(now);
+  const rotation = new RotationPersistence(store, opts.recoveryCheckpointPath, cluster !== undefined);
+  const recoveryLimits = new RecoveryRateLimits(now, cluster);
   const recoverySupport = new RecoverySupportCollections<WS>();
   const direct = opts.relayTransport;
   const relayKeys = direct && new RelayPublicKeys(direct.kid, direct.signingKey, direct.publicKeys);
-  const tokenDeviceBudget = new RateWindow(6);
-  const tokenIpBudget = new RateWindow(240);
+  /** Admits `limit` events a minute for each key, counted over all replicas. */
+  const requestWindow = (name: string, limit: number): (key: string) => boolean | Promise<boolean> => {
+    if (cluster) {
+      const window = cluster.window(name, limit);
+      return async key => await window.take(key) === 0;
+    }
+    const window = new RateWindow(limit);
+    return key => window.take(key, performance.now());
+  };
+  const tokenDeviceBudget = requestWindow("relay-token-device", 6);
+  const tokenIpBudget = requestWindow("relay-token-ip", 240);
   // A daemon polls every 30 s. Leave room for reconnects and arrival jitter.
-  const keyDeviceBudget = new RateWindow(4);
-  const keyIpBudget = new RateWindow(240);
+  const keyDeviceBudget = requestWindow("relay-key-device", 4);
+  const keyIpBudget = requestWindow("relay-key-ip", 240);
   const ttl = opts.mailboxTtlMs ?? SEVEN_DAYS;
   const pageSize = opts.pageSize ?? PAGE;
   const metaLimits = { ...META_LIMITS, ...opts.metaLimits };
@@ -251,7 +311,8 @@ export function serveRelay(
     { perSecond: opts.messagesPerSecond ?? 1000, burst: opts.messageBurst ?? 2000 },
     { perSecond: opts.accountMessagesPerSecond ?? 250, burst: opts.accountMessageBurst ?? 500 },
   );
-  const maxPendingMessages = opts.maxPendingMessages ?? 32;
+  // A machine that reconnects sends its whole outbox at once. Below its size the machine would never get past this.
+  const maxPendingMessages = opts.maxPendingMessages ?? 256;
   const maxPendingBytes = opts.maxPendingBytes ?? 4 * MIB;
   const maxSubscriptions = opts.maxSubscriptions ?? 256;
   const helloTimeoutMs = opts.helloTimeoutMs ?? 5000;
@@ -273,10 +334,17 @@ export function serveRelay(
   const discoverySubscribers = new Map<string, Set<WS>>();
   const settingsSubs = new Map<string, Set<WS>>(); // account -> signed devices that requested account settings
   const lists = new Map<string, DeviceList>(); // cache of recently used verified device lists
-  const threadWriterCache = new Map<string, string>(); // single-node SQLite cache: account/thread -> active writer
+  /**
+   * What the last turns of an account with sockets here read from the store, so that a streamed reply does not wait for
+   * queries. Everything that changes it runs in a turn of the account and calls `forget`, here and on other replicas.
+   */
+  interface Known { enabled?: true; list?: DeviceList; heads: Map<string, ThreadHead> }
+  const known = new Map<string, Known>();
   const connections = new Set<WS>();
   const writes = new Set<Promise<unknown>>();
+  const directAnswers = new Map<string, (ok: boolean) => void>();
   let accepting = true;
+  let draining = false;
   let closingStore = false;
   let authenticated = 0;
   let devConnections = 0;
@@ -284,11 +352,19 @@ export function serveRelay(
   const deviceKey = (account: string | undefined, device: string) => `${account ?? ""}/${device}`;
   const socketsFor = (account: string | undefined, device: string) => devices.get(deviceKey(account, device)) ?? [];
   const socketsForAccount = (account: string | undefined) => accountSockets.get(account ?? "") ?? [];
-  const cacheThreadWriter = (account: string, thread: string, writer: string) => {
-    const key = `${account}/${thread}`;
-    threadWriterCache.delete(key);
-    threadWriterCache.set(key, writer);
-    if (threadWriterCache.size > 4096) threadWriterCache.delete(threadWriterCache.keys().next().value!);
+  /** Nothing outside a turn: only there have the events of other replicas been handled. */
+  const knownIn = (account: string): Known | undefined => {
+    if (!accountSockets.has(account) || (cluster && !cluster.actors.holds(account))) return;
+    let state = known.get(account);
+    if (!state) known.set(account, state = { heads: new Map() });
+    return state;
+  };
+  const forget = (account: string) => { known.delete(account); };
+  const rememberHead = (state: Known | undefined, thread: string, head: ThreadHead) => {
+    if (!state) return;
+    state.heads.delete(thread);
+    state.heads.set(thread, head);
+    if (state.heads.size > 256) state.heads.delete(state.heads.keys().next().value!);
   };
   const flushDrainWaiters = (ws: WS) => {
     const waiters = ws.data.drainWaiters;
@@ -331,18 +407,17 @@ export function serveRelay(
   const isOpen = (ws: WS) => ws.readyState === 1 && !ws.data.closing;
   const canRead = (ws: WS) => accepting && isOpen(ws);
   const blobs = opts.blobs && new BlobService(store.db, {
-    ...opts.blobs, now, managed: threadDeletion,
+    ...opts.blobs, now, managed: threadDeletion, replicated: cluster !== undefined,
     async active({ account, device }) {
       return accepting && (await relayAccount(store, account))?.disabled === 0 && (await listOf(account)).isActive(device);
     },
   });
-  const uploadNonces = new DeviceHttpAuthNonceCache();
-  const uploadDeviceBudget = new RateWindow(120);
-  const uploadIpBudget = new RateWindow(600);
+  const uploadNonces = new DeviceHttpAuthNonceCache(undefined, undefined, cluster);
+  const uploadDeviceBudget = requestWindow("upload-device", 120);
+  const uploadIpBudget = requestWindow("upload-ip", 600);
   const authenticateUploadDevice = (ip: string): DeviceHttpAuthenticator => async (req, rawBody, path) => {
     if (!blobs || !accepting) return { ok: false, status: 401, code: "unauthorized" };
-    const atPerf = performance.now();
-    if (!uploadIpBudget.take(ip, atPerf)) return { ok: false, status: 429, code: "rate_limited" };
+    if (!await uploadIpBudget(ip)) return { ok: false, status: 429, code: "rate_limited" };
     return verifyDeviceHttpAuth({
       header: req.headers.get("authorization"),
       method: req.method,
@@ -368,7 +443,7 @@ export function serveRelay(
             ok: true,
             publicKey: member.sign,
             onVerified: async () => {
-              if (!uploadDeviceBudget.take(deviceKey(account, device), performance.now())) {
+              if (!await uploadDeviceBudget(deviceKey(account, device))) {
                 return { ok: false, status: 429, code: "rate_limited" } as const;
               }
               await retainThreadDeletion(account);
@@ -436,9 +511,11 @@ export function serveRelay(
   }
 
   const send = (ws: WS, msg: unknown): void => { must(ws, JSON.stringify(msg)); };
-  const presence = (account: string | undefined, device: string, online: boolean) => {
-    const at = now();
-    if (account) void trackWrite(Promise.resolve(store.setLastSeen(account, device, at))).catch(() => { stats.handler_errors_total++; });
+  const saveLastSeen = (account: string, device: string, at: number) => {
+    void trackWrite(Promise.resolve(store.setLastSeen(account, device, at))).catch(() => { stats.handler_errors_total++; });
+  };
+  const presence = (account: string | undefined, device: string, online: boolean, at = now()) => {
+    if (account) saveLastSeen(account, device, at);
     const text = JSON.stringify({ v: 0, t: "presence", device, online, lastSeen: at });
     for (const ws of socketsForAccount(account)) {
       if (!isOpen(ws)) continue;
@@ -483,6 +560,151 @@ export function serveRelay(
       });
     }
   }
+  // ---- other replicas ----
+
+  /** True when another replica has a socket of the account, or when this one cannot tell. */
+  function hasRemoteSockets(account: string): boolean {
+    const view = cluster!.bus.view(account);
+    if (!view) return true;
+    for (const { instance } of view.values()) if (instance !== cluster!.instance) return true;
+    return false;
+  }
+
+  /** Lets the other replicas deliver a change to their sockets. Call it inside the account turn, after the commit. */
+  function publish(account: string | undefined, event: RemoteEvent) {
+    if (cluster && account && hasRemoteSockets(account)) void cluster.bus.publish(account, JSON.stringify(event));
+  }
+
+  const socketEntry = ({ meta }: Entry) => JSON.parse(meta) as SocketEntry;
+
+  /** Sockets of one device on all replicas. */
+  function registered(view: AccountView, device: string) {
+    return [...view].flatMap(([connection, entry]) => {
+      const socket = socketEntry(entry);
+      return socket.device === device && socket.mode === "device" ? [{ ...socket, connection, instance: entry.instance }] : [];
+    });
+  }
+  const accountView = async (account: string) => cluster!.bus.view(account) ?? await cluster!.bus.read(account);
+
+  /**
+   * Registers a socket before it is admitted, so that events which follow its first read reach it. Runs in the account
+   * turn. False if the socket closed in the meantime.
+   */
+  async function register(ws: WS, account: string, device: string, mode: "device" | "recovery"): Promise<boolean> {
+    if (!cluster) return true;
+    const connection = crypto.randomUUID();
+    await cluster.bus.join(account);
+    let claimed: { gen: number } | undefined;
+    try {
+      const entry: SocketEntry = { device, mode, ready: false };
+      claimed = await cluster.bus.claim(account, connection, JSON.stringify(entry));
+    } finally {
+      if (!claimed) cluster.bus.leave(account);
+    }
+    if (!claimed) return false;
+    ws.data.registration = { connection, gen: claimed.gen };
+    if (isOpen(ws) && connections.has(ws)) return true;
+    // The close handler can have run before there was anything to remove.
+    if (!connections.has(ws)) unregister(ws, account);
+    return false;
+  }
+
+  function unregister(ws: WS, account: string) {
+    const { registration } = ws.data;
+    if (!cluster || !registration) return;
+    delete ws.data.registration;
+    void trackWrite(cluster.bus.release(account, registration.connection, registration.gen)
+      .finally(() => cluster.bus.leave(account)));
+  }
+
+  /** A record or metadata event that does not follow the socket's position means that this replica missed something. */
+  const missed = (ws: WS) => closeSocket(ws, 1012, "resync");
+
+  async function onRemoteEvent(account: string, event: RemoteEvent): Promise<void> {
+    const scope = (thread: string) => `thr:${account}/${thread}`;
+    switch (event.t) {
+      case "live":
+        if (event.rec) known.get(account)?.heads.delete(event.thread);
+        for (const [socket, state] of subscribers.get(scope(event.thread)) ?? []) {
+          if (!state.live) continue;
+          const { rec } = event;
+          if (rec) {
+            if (rec.epoch < state.epoch || (rec.epoch === state.epoch && rec.seq <= state.after)) continue;
+            if (rec.epoch === state.epoch ? rec.seq !== state.after + 1 : rec.epoch !== state.epoch + 1 || rec.seq !== 1) {
+              missed(socket);
+              continue;
+            }
+          }
+          if (must(socket, event.text) === "dropped") continue;
+          if (rec) { state.epoch = rec.epoch; state.after = rec.seq; }
+        }
+        return;
+      case "meta": return deliverMeta(scope(event.thread), event.thread, event.text, event.at, event.compacted);
+      case "meta_upgrade": return requireMetadataUpgrades(scope(event.thread), event.thread);
+      case "command": return deliverCommand(account, event.to, event.n, event.text);
+      case "deletion": return deliverDeletion(account, event.row, await listOf(account));
+      case "device": return deliverDevice(account, event);
+      case "discovery": return broadcastAccount(account, event.text, undefined, "discs");
+      case "setting":
+        for (const socket of settingsSubs.get(account) ?? []) must(socket, event.text);
+        return;
+      case "grant":
+        for (const socket of socketsFor(account, event.to)) must(socket, event.text);
+        return;
+      case "rotated": return deliverRotation(account, event.envelope);
+      case "join":
+        for (const socket of await sponsorSockets(account, event.notice.device)) must(socket, JSON.stringify(event.notice));
+        return;
+      case "disabled": return closeAccount(account);
+      case "push_targets": return announcePushTargets(account, await listOf(account));
+      case "push_superseded": return supersedePushWriters(account, event.device, event.ordinal);
+      case "expired": return deliverExpired(account, event.items);
+      case "support_request": return deliverSupportRequest(account, event.text, event.devices);
+      case "support_response": return deliverSupportResponse(account, event.text);
+    }
+  }
+
+  function onBusEvent(account: string, event: BusEvent, view: AccountView): void | Promise<void> {
+    if (event.kind === "message") {
+      if (event.from !== cluster!.instance) return onRemoteEvent(account, JSON.parse(event.body) as RemoteEvent);
+      return;
+    }
+    const { device, mode } = socketEntry(event.entry);
+    if (mode !== "device" || event.kind === "set") return;
+    if (event.kind === "up") presence(account, device, true);
+    else if (!registered(view, device).length) presence(account, device, false);
+  }
+
+  function onPeerMessage(from: string, body: string) {
+    const message = JSON.parse(body) as DirectMessage | { p: "pair" };
+    if (message.p === "pair") return void sharedPair?.receive(from, body);
+    if (message.p === "direct_result") {
+      directAnswers.get(message.id)?.(message.ok);
+      return;
+    }
+    const { id, account, connection, raw } = message;
+    const socket = [...socketsForAccount(account)].find(item => item.data.registration?.connection === connection);
+    const ok = socket?.data.mailbox?.ready === true && isOpen(socket) &&
+      forwardDirect(socket.getBufferedAmount(), raw.length, () => must(socket, raw));
+    void cluster!.send(from, JSON.stringify({ p: "direct_result", id, ok } satisfies DirectMessage)).catch(() => {});
+  }
+
+  shared?.attach({
+    event: onBusEvent,
+    // The device resumes from its own cursors on a new connection, which reads PostgreSQL.
+    resync(account) {
+      forget(account);
+      for (const ws of [...socketsForAccount(account)]) closeSocket(ws, 1012, "resync");
+    },
+    peer: onPeerMessage,
+    membership(held) {
+      // Other replicas may already treat these devices as offline, and would not tell this one about new data.
+      if (held) return;
+      known.clear();
+      for (const ws of connections) closeSocket(ws, 1012, "coordination lost");
+    },
+  });
+
   /** Live fanout: only to subscribers that finished catch-up, so nobody sees a record before earlier ones. */
   const live = (thread: string, except: WS, text: string, rec?: { epoch: number; seq: number }) => {
     for (const [sub, state] of subscribers.get(threadKey(except, thread)) ?? []) {
@@ -490,6 +712,7 @@ export function serveRelay(
       if (must(sub, text) === "dropped") continue;
       if (rec) { state.epoch = rec.epoch; state.after = rec.seq; }
     }
+    publish(except.data.account, { t: "live", thread, text, ...(rec && { rec: { epoch: rec.epoch, seq: rec.seq } }) });
   };
 
   function metaPageEnd(thread: string, id: string, after: MetaStreamCursor, next: MetaStreamCursor, head: MetaStreamCursor, count: number) {
@@ -506,8 +729,7 @@ export function serveRelay(
     send(ws, { v: 0, t: "error", code: "meta_upgrade_required", thread });
   }
 
-  async function resetBehindBase(ws: WS, account: string, thread: string, resume: MetaResume) {
-    const checkpoint = await store.metadata.checkpoint(account, thread);
+  function resetBehindBase(ws: WS, thread: string, resume: MetaResume, checkpoint: MetaCheckpoint | null | undefined) {
     if (!checkpoint || resume.cursor.seq >= checkpoint.base.seq) return false;
     if (resume.compact) resetMetadata(ws, thread, resume.id, checkpoint);
     else requireMetadataUpgrade(ws, thread);
@@ -515,11 +737,12 @@ export function serveRelay(
   }
 
   async function sendMetaPage(ws: WS, account: string, thread: string, resume: MetaResume): Promise<void> {
-    if (await resetBehindBase(ws, account, thread, resume)) return;
     const after = resume.cursor;
-    const head = await store.metadata.head(account, thread);
+    const [checkpoint, head, page] = await Promise.all([store.metadata.checkpoint(account, thread),
+      store.metadata.head(account, thread), store.metadata.page(account, thread, after.seq)]);
+    if (resetBehindBase(ws, thread, resume, checkpoint)) return;
     let next = after, bytes = 0, count = 0;
-    for (const row of await store.metadata.page(account, thread, after.seq)) {
+    for (const row of page) {
       bytes += Buffer.byteLength(row.envelope, "utf8");
       if (bytes > META_PAGE_BYTES) break;
       const sent = must(ws, row.envelope);
@@ -531,10 +754,25 @@ export function serveRelay(
     if (must(ws, metaPageEnd(thread, resume.id, after, next, head, count)) !== "dropped") resume.awaiting = next;
   }
 
+  function requireMetadataUpgrades(scope: string, thread: string) {
+    for (const [reader, sub] of subscribers.get(scope) ?? []) {
+      if (sub.meta || (sub.resume && !sub.resume.compact)) requireMetadataUpgrade(reader, thread);
+    }
+  }
+
   function fanoutMeta(publisher: WS, thread: string, text: string, at: MetaStreamCursor | undefined, compacted: boolean): void {
-    for (const [peer, sub] of subscribers.get(threadKey(publisher, thread)) ?? []) {
+    deliverMeta(threadKey(publisher, thread), thread, text, at, compacted, publisher);
+    publish(publisher.data.account, { t: "meta", thread, text, ...(at && { at }), compacted });
+  }
+
+  function deliverMeta(scope: string, thread: string, text: string, at: MetaStreamCursor | undefined, compacted: boolean, publisher?: WS): void {
+    for (const [peer, sub] of subscribers.get(scope) ?? []) {
       if (!sub.live) continue;
       const { resume } = sub;
+      if (!publisher && resume && at) {
+        if (at.seq <= resume.cursor.seq) continue;
+        if (at.seq !== resume.cursor.seq + 1) { missed(peer); continue; }
+      }
       if (!resume) {
         if (!compacted && peer !== publisher) must(peer, text);
       } else if (at && must(peer, text) !== "dropped" &&
@@ -580,6 +818,11 @@ export function serveRelay(
         if (items.length === MAILBOX_CHUNK) return "more";
         if (must(ws, JSON.stringify({ v: 0, t: "mailbox_end", count })) === "dropped") return "closed";
         mailbox.ready = true;
+        const { registration } = ws.data;
+        if (cluster && account && registration) {
+          const entry: SocketEntry = { device, mode: "device", ready: true };
+          await cluster.bus.update(account, registration.connection, registration.gen, JSON.stringify(entry));
+        }
         return "done";
       });
       if (step === "closed" || step === "done") return;
@@ -606,13 +849,19 @@ export function serveRelay(
       if (result === "mailbox_full") return send(ws, { v: 0, t: "error", code: "mailbox_full", id: cmd.id, to: cmd.to });
       send(ws, { v: 0, t: "queued", id: cmd.id, ...(account ? { to: cmd.to } : {}), duplicate: result !== "queued", ...(result === "revoked" ? { revoked: true } : {}) });
       if (n === undefined) return;
-      // A socket still draining gets this command in FIFO order.
-      const targets = [...socketsFor(account, cmd.to)].filter(s => s.data.mailbox?.ready && isOpen(s));
-      if (!targets.length) return;
-      const delivered = await store.markDelivered([n], now());
-      if (delivered && !delivered.has(n)) return;
-      for (const s of targets) must(s, text);
+      publish(account, { t: "command", to: cmd.to, n, text });
+      await deliverCommand(account, cmd.to, n, text);
     });
+  }
+
+  async function deliverCommand(account: string | undefined, to: string, n: number, text: string) {
+    // A socket still draining gets this command in FIFO order.
+    const targets = [...socketsFor(account, to)].filter(s => s.data.mailbox?.ready && isOpen(s));
+    if (!targets.length) return;
+    // Not marked: revoked or acknowledged since then, possibly through another replica.
+    const delivered = await store.markDelivered([n], now());
+    if (delivered && !delivered.has(n)) return;
+    for (const s of targets) must(s, text);
   }
 
   async function onDeviceDirect(ws: WS, msg: Record<string, unknown>, raw: string) {
@@ -639,10 +888,35 @@ export function serveRelay(
     } catch {
       return unavailable();
     }
+    const view = cluster?.bus.view(account);
+    const remote = view && registered(view, cmd.to).filter(socket => socket.instance !== cluster!.instance);
     const recipients = [...socketsFor(account, cmd.to)].filter(socket => socket.data.mode === "device" && isOpen(socket));
+    if (remote?.length) {
+      const target = remote[0]!;
+      if (recipients.length || remote.length !== 1 || !target.ready) return unavailable();
+      return forwardRemoteDirect(ws, target, { account, raw }, unavailable);
+    }
     const recipient = recipients[0];
     if (recipients.length !== 1 || !recipient?.data.mailbox?.ready ||
         !forwardDirect(recipient.getBufferedAmount(), raw.length, () => must(recipient, raw))) unavailable();
+  }
+
+  /** The other replica answers after it has put the frame in the recipient's bounded queue, or refused it. */
+  function forwardRemoteDirect(ws: WS, target: { instance: string; connection: string }, frame: { account: string; raw: string }, unavailable: () => void) {
+    if (directAnswers.size >= 1024) return unavailable();
+    const id = crypto.randomUUID();
+    const timer = setTimeout(() => {
+      directAnswers.delete(id);
+      // The frame may have arrived. A disconnect tells the sender that the outcome is unknown; an error would invite a retry.
+      closeSocket(ws, 1013, "direct outcome unknown");
+    }, DIRECT_ANSWER_MS);
+    const settle = (ok: boolean) => {
+      clearTimeout(timer);
+      if (directAnswers.delete(id) && !ok && isOpen(ws)) unavailable();
+    };
+    directAnswers.set(id, settle);
+    cluster!.send(target.instance, JSON.stringify({ p: "direct", id, connection: target.connection, ...frame } satisfies DirectMessage))
+      .then(listening => { if (!listening) settle(false); }, () => { /* Unknown: the timer decides. */ });
   }
 
   // ---- terminal thread deletion (§7.1) ----
@@ -658,9 +932,14 @@ export function serveRelay(
     must(ws, JSON.stringify({ v: 0, t: "error", code: "thread_deleted" }));
   }
 
-  function publishDeletion(ws: WS, account: string, row: DeletionRow, list: DeviceList) {
+  function publishDeletion(account: string, row: DeletionRow, list: DeviceList) {
+    deliverDeletion(account, row, list);
+    publish(account, { t: "deletion", row: { position: row.position, digest: row.digest, marker: row.marker, state: row.state } });
+  }
+
+  function deliverDeletion(account: string, row: DeletionRow, list: DeviceList) {
     const entry = readDeletionMarker(row.marker);
-    threadWriterCache.delete(`${account}/${entry.thread}`);
+    forget(account);
     for (const peer of socketsForAccount(account)) {
       const sub = peer.data.deletionReplay;
       if (!sub?.live || !canRead(peer) ||
@@ -675,7 +954,7 @@ export function serveRelay(
       };
       if (must(peer, JSON.stringify(page)) !== "dropped") sub.next = row.position;
     }
-    for (const peer of subscribers.get(threadKey(ws, entry.thread))?.keys() ?? []) {
+    for (const peer of subscribers.get(`thr:${account}/${entry.thread}`)?.keys() ?? []) {
       unwatchThread(peer, entry.thread);
       sendDeletedThread(peer, row, list);
     }
@@ -693,10 +972,10 @@ export function serveRelay(
           const install = () => store.deletions.install(account, device, msg, raw);
           const { row, inserted } = await (blobs ? blobs.serialize(account, install) : install());
           const marker = readDeletionMarker(row.marker);
-          // Evict cached writer immediately on deletion commit before any awaits or replay checks.
-          threadWriterCache.delete(`${account}/${marker.thread}`);
+          // Before any awaits or replay checks.
+          forget(account);
           // Stop old readers and publish the committed marker in the account actor, even if the writer disconnected.
-          if (inserted) publishDeletion(ws, account, row, await listOf(account));
+          if (inserted) publishDeletion(account, row, await listOf(account));
           must(ws, JSON.stringify(deletionReply(marker.thread, row)));
           if (inserted) schedulePurge();
         } else if (msg.t === "thread_delete_status") {
@@ -721,19 +1000,32 @@ export function serveRelay(
 
   // ---- thread log (§3, §7) ----
 
+  /** The thread's head, or its deletion. Reads that do not depend on each other share a round trip to the database. */
+  async function readThread(account: string | undefined, thread: string) {
+    const state = account ? knownIn(account) : undefined;
+    const cached = state?.heads.get(thread);
+    if (cached) return { head: cached };
+    const [deleted, head] = await Promise.all([account ? store.deletions.lookup(account, thread) : undefined, store.head(thread, account)]);
+    if (deleted) return { deleted };
+    if (head) rememberHead(state, thread, head);
+    return { head: head ?? undefined };
+  }
+
   async function onRecord(ws: WS, msg: Record<string, unknown>, raw: string) {
     let v;
     try { v = validated(raw, msg, parseRecord); } catch (e) { return send(ws, { v: 0, t: "rejected", code: errorCode(e) }); }
     const { env: rec, text } = v;
     if (rec.author !== ws.data.device) return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "author_mismatch" });
     const account = ws.data.account;
-    await runWrite(threadActor(ws, rec.thread), async () => {
+    await followThread(ws, rec.thread, runWrite(threadActor(ws, rec.thread), async () => {
       if (!await canWrite(ws)) return;
-      if (account && await store.deletions.lookup(account, rec.thread)) {
-        return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "thread_deleted" });
-      }
-      const head = await store.head(rec.thread, account);
-      const reject = (code: string) => send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code, head: headInfo(head) });
+      const { deleted, head } = await readThread(account, rec.thread);
+      if (deleted) return send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code: "thread_deleted" });
+      const state = account ? knownIn(account) : undefined;
+      const reject = (code: string) => {
+        state?.heads.delete(rec.thread);
+        send(ws, { v: 0, t: "rejected", thread: rec.thread, epoch: rec.epoch, seq: rec.seq, code, head: headInfo(head) });
+      };
       if (!head) {
         if (account) {
           const pin = await store.genesisGrant(account, rec.thread);
@@ -767,10 +1059,13 @@ export function serveRelay(
         }
       }
       const hash = recordHash(headerOf(rec), fromB64u(rec.ct), fromB64u(rec.sig));
+      // Forgotten first, because a failed append can still have been committed.
+      state?.heads.delete(rec.thread);
       await store.append(rec.thread, rec.epoch, rec.seq, hash, rec.author, text, now(), account);
+      rememberHead(state, rec.thread, { epoch: rec.epoch, seq: rec.seq, hash, writer: rec.author });
       send(ws, { v: 0, t: "appended", thread: rec.thread, epoch: rec.epoch, seq: rec.seq });
       live(rec.thread, ws, text, rec);
-    });
+    }));
   }
 
   /**
@@ -796,13 +1091,12 @@ export function serveRelay(
       }
       const done = await actors.run(key, async () => {
         if (!current()) return true;
-        const deleted = account && await store.deletions.lookup(account, thread);
+        const { deleted, head: stored } = await readThread(account, thread);
         if (deleted && account) {
           unwatchThread(ws, thread);
           sendDeletedThread(ws, deleted, await listOf(account));
           return true;
         }
-        const stored = await store.head(thread, account);
         // A client may follow a verified thread grant before the writer commits genesis.
         const writer = stored?.writer ?? (account ? await store.threadGrantWriter(account, thread) : undefined);
         if (account && !writer) {
@@ -863,12 +1157,13 @@ export function serveRelay(
   async function prepareSub(ws: WS, msg: Record<string, unknown>, thread: string) {
     if (!canRead(ws)) return;
     const { account, device, mode } = ws.data;
-    const deleted = account && await store.deletions.lookup(account, thread);
+    const [{ deleted, head }, checkpoint] = await Promise.all([
+      readThread(account, thread), account ? store.metadata.checkpoint(account, thread) : undefined,
+    ]);
     if (deleted && account) {
       unwatchThread(ws, thread);
       return sendDeletedThread(ws, deleted, await listOf(account));
     }
-    const checkpoint = account && await store.metadata.checkpoint(account, thread);
     let resume: MetaResume | undefined;
     if (msg.metaResume !== undefined) {
       const request = msg.metaResume as Record<string, unknown> | null;
@@ -896,7 +1191,6 @@ export function serveRelay(
     // An explicit cursor always keeps its original catch-up semantics.
     let epoch = (msg.epoch as number | undefined) ?? 0;
     if (msg.epoch === undefined && msg.after === undefined) {
-      const head = await store.head(thread, ws.data.account);
       const list = head && ws.data.account ? await listOf(ws.data.account) : undefined;
       epoch = head && list?.get(head.writer)?.revokedSeq !== undefined
         ? list.cutoff(head.writer, thread)?.epoch ?? 0 : head?.epoch ?? 0;
@@ -921,7 +1215,8 @@ export function serveRelay(
     catch { return send(ws, { v: 0, t: "error", code: "invalid", thread }); }
     const catchRecords = await actors.run(threadActor(ws, thread), async () => {
       if (!canRead(ws)) return;
-      if (await store.deletions.lookup(account, thread)) return send(ws, { v: 0, t: "error", code: "thread_deleted", thread });
+      const { deleted, head } = await readThread(account, thread);
+      if (deleted) return send(ws, { v: 0, t: "error", code: "thread_deleted", thread });
       const sub = ws.data.subs.get(thread);
       const resume = sub?.resume;
       if (!sub || sub.live || !resume?.awaiting || resume.id !== id || !equalMetaCursor(resume.awaiting, next)) {
@@ -930,14 +1225,14 @@ export function serveRelay(
       }
       delete resume.awaiting;
       resume.cursor = next;
-      const head = await store.head(thread, account);
       if (head && (await listOf(account)).get(head.writer)?.revokedSeq !== undefined) {
         unwatchThread(ws, thread);
         return;
       }
       if (head && (head.epoch !== sub.epoch || head.seq !== sub.after)) return sub;
-      if (await resetBehindBase(ws, account, thread, resume)) return;
-      if (!equalMetaCursor(next, await store.metadata.head(account, thread))) {
+      const [checkpoint, metaHead] = await Promise.all([store.metadata.checkpoint(account, thread), store.metadata.head(account, thread)]);
+      if (resetBehindBase(ws, thread, resume, checkpoint)) return;
+      if (!equalMetaCursor(next, metaHead)) {
         await sendMetaPage(ws, account, thread, resume);
         return;
       }
@@ -1064,9 +1359,8 @@ export function serveRelay(
       const result = await blobs.installMetadataCheckpoint(checkpoint, metaLimits.checkpointAccountBytes);
       if (result !== "stored" && result !== "duplicate") return reject(result);
       if (result === "stored") {
-        for (const [reader, sub] of subscribers.get(threadKey(ws, thread)) ?? []) {
-          if (sub.meta || (sub.resume && !sub.resume.compact)) requireMetadataUpgrade(reader, thread);
-        }
+        requireMetadataUpgrades(threadKey(ws, thread), thread);
+        publish(account, { t: "meta_upgrade", thread });
         void trackWrite(blobs.collect()).catch(() => { stats.handler_errors_total++; });
       }
       send(ws, { v: 0, t: "meta_checkpoint_stored", thread, base });
@@ -1079,20 +1373,54 @@ export function serveRelay(
     const { env, text } = v;
     if (env.author !== ws.data.device) return send(ws, { v: 0, t: "error", code: "author_mismatch", thread: env.thread });
     const { account } = ws.data;
+    if (account && store instanceof PgStore) {
+      // Most frames need nothing from the store. They only wait for what this socket sent before in the thread: behind
+      // every other turn of the account a streamed reply would come in jerks. A deletion or revocation has emptied
+      // `known`, or closed the readers' subscriptions, before a later frame could reach them.
+      const { threadWork } = ws.data;
+      if (threadWork.has(env.thread)) {
+        const prior = threadWork.get(env.thread)!;
+        const turn = prior.then(() => { if (!passFrame(ws, account, env, text)) return frameTurn(ws, env, text); });
+        return followThread(ws, env.thread, turn);
+      }
+      if (passFrame(ws, account, env, text)) return;
+    }
+    await followThread(ws, env.thread, frameTurn(ws, env, text));
+  }
+
+  /** Lets later frames of this socket wait for `work`. */
+  async function followThread(ws: WS, thread: string, work: Promise<unknown>): Promise<void> {
+    const { threadWork } = ws.data;
+    const settled = work.catch(() => {});
+    threadWork.set(thread, settled);
+    try { await work; } finally { if (threadWork.get(thread) === settled) threadWork.delete(thread); }
+  }
+
+  /** Sends a frame at once if the last turns showed that its author may write. */
+  function passFrame(ws: WS, account: string, env: { thread: string; author: string }, text: string): boolean {
+    if (!canRead(ws)) return true;
+    const state = known.get(account);
+    const writer = state?.heads.get(env.thread)?.writer;
+    const list = store instanceof PgStore && !cluster ? lists.get(account) : state?.list;
+    if (!state?.enabled || !list || !writer || ws.data.mode !== "device" || (cluster && !cluster.held())) return false;
+    if (!list.isActive(writer) || !list.isActive(env.author)) return false;
+    if (env.author !== writer && list.get(env.author)?.role === "machine") return false;
+    live(env.thread, ws, text);
+    return true;
+  }
+
+  function frameTurn(ws: WS, env: { thread: string; author: string }, text: string): Promise<void> {
+    const { account } = ws.data;
     // Serialize ephemeral fanout with terminal admission, just like durable record/meta fanout.
-    await actors.run(threadActor(ws, env.thread), async () => {
+    return actors.run(threadActor(ws, env.thread), async () => {
       if (!canRead(ws)) return;
       if (account) {
         const reject = (code: string) => send(ws, { v: 0, t: "error", code, thread: env.thread });
         if (!await canWrite(ws)) return;
-        let writer = store instanceof Store ? threadWriterCache.get(`${account}/${env.thread}`) : undefined;
-        if (writer === undefined) {
-          if (await store.deletions.lookup(account, env.thread)) return reject("thread_deleted");
-          const head = await store.head(env.thread, account);
-          if (!head) return reject("wrong_account");
-          writer = head.writer;
-          if (store instanceof Store) cacheThreadWriter(account, env.thread, writer);
-        }
+        const { deleted, head } = await readThread(account, env.thread);
+        if (deleted) return reject("thread_deleted");
+        if (!head) return reject("wrong_account");
+        const { writer } = head;
         const list = await listOf(account);
         if (!list.isActive(writer)) return reject("revoked_device");
         const author = list.requireActive(env.author);
@@ -1122,10 +1450,33 @@ export function serveRelay(
 
   async function listOf(account: string): Promise<DeviceList> {
     if (store instanceof Store) return sqliteListOf(account);
+    if (cluster) {
+      const state = knownIn(account);
+      if (state?.list) return cacheList(account, state.list);
+      const list = await currentListOf(account, store);
+      if (state) state.list = list;
+      return list;
+    }
     const cached = lists.get(account);
     if (cached) return cacheList(account, cached);
     const entries = await store.devEntries(account);
     return cacheList(account, lists.get(account) ?? buildList(account, entries));
+  }
+
+  /** Another replica can append at any time. The cached prefix is verified already, so only the rows after it are checked. */
+  async function currentListOf(account: string, store: PgStore): Promise<DeviceList> {
+    const cached = lists.get(account);
+    const { head } = cached ?? {};
+    if (cached && head) {
+      const [last, ...added] = await store.devEntries(account, head.seq - 1);
+      if (last?.seq === head.seq && b64u(entryHash(JSON.parse(last.envelope))) === b64u(head.hash)) {
+        if (!added.length) return cacheList(account, cached);
+        const list = cached.clone();
+        for (const row of added) list.append(JSON.parse(row.envelope));
+        return cacheList(account, list);
+      }
+    }
+    return cacheList(account, buildList(account, await store.devEntries(account)));
   }
 
   function cacheList(account: string, list: DeviceList): DeviceList {
@@ -1138,7 +1489,12 @@ export function serveRelay(
   async function canWrite(ws: WS): Promise<boolean> {
     const { account, device, mode } = ws.data;
     if (mode === "dev") return true;
-    if (!account || (await relayAccount(store, account))?.disabled !== 0) return false;
+    if (!account) return false;
+    const state = knownIn(account);
+    if (!state?.enabled) {
+      if ((await relayAccount(store, account))?.disabled !== 0) return false;
+      if (state) state.enabled = true;
+    }
     const list = await listOf(account);
     if (mode === "recovery") {
       if (ws.data.recoveryGeneration === list.recoveryGeneration) return true;
@@ -1152,10 +1508,10 @@ export function serveRelay(
   const devHead = (h: { seq: number; hash: Uint8Array } | null) => {
     return h ? { seq: h.seq, hash: Buffer.from(h.hash).toString("base64url") } : null;
   };
-  function broadcastAccount(account: string, text: string, writer: WS, kind: "devs" | "discs") {
+  function broadcastAccount(account: string, text: string, writer: WS | undefined, kind: "devs" | "discs") {
     const subscribers = kind === "devs" ? deviceListSubscribers : discoverySubscribers;
     for (const socket of subscribers.get(account) ?? []) {
-      if (socket !== writer && (writer.data.mode === "dev" ? socket.data.mode === "dev" : socket.data.mode !== "dev") &&
+      if (socket !== writer && (writer?.data.mode === "dev" ? socket.data.mode === "dev" : socket.data.mode !== "dev") &&
           (kind !== "discs" || socket.data.mode !== "recovery")) must(socket, text);
     }
   }
@@ -1258,28 +1614,41 @@ export function serveRelay(
             store.devAppend(env.account, env.seq, entryHash(env), text, now());
             return revoked ? store.expireDevice(env.account, revoked, now()) : [];
           })();
-      } catch (e) { lists.delete(env.account); throw e; }
+      } catch (e) { lists.delete(env.account); forget(env.account); throw e; }
       cacheList(env.account, list);
       recoverySupport.clearAccount(env.account);
       send(ws, { v: 0, t: "dev_appended", account: env.account, seq: env.seq });
       const revokedMachine = revoked !== undefined && list.get(revoked)?.role === "machine";
-      if (revoked) {
-        for (const socket of socketsFor(env.account, revoked)) {
-          closeSocket(socket, 4403, "revoked", revokedMachine ? text : undefined);
-        }
-      }
-      broadcastAccount(env.account, text, ws, "devs");
+      const change = { t: "device" as const, text, ...(revoked && { revoked }), revokedMachine };
+      if (ws.data.mode !== "dev") publish(env.account, change);
+      await deliverDevice(env.account, change, ws);
       if (ws.data.mode === "recovery" && env.op === "add" && push) {
         await push.notifyAccountClients(env.account, list, "account_recovery", env.device).catch(() => { stats.handler_errors_total++; });
       }
       if (revoked) {
         if (push) await push.revoke(env.account, revoked).catch(() => { stats.handler_errors_total++; });
-        if (revokedMachine) await releaseRevokedLiveSubscriptions(env.account, revoked);
-        for (const { sender, id, recipient } of expired) {
-          for (const socket of socketsFor(env.account, sender)) send(socket, { v: 0, t: "expired", id, to: recipient });
-        }
+        if (expired.length) publish(env.account, { t: "expired", items: expired.map(({ id, sender, recipient }) => ({ id, sender, recipient })) });
+        deliverExpired(env.account, expired);
       }
     });
+  }
+
+  async function deliverDevice(account: string, { text, revoked, revokedMachine }: Extract<RemoteEvent, { t: "device" }>, writer?: WS) {
+    forget(account);
+    if (!writer) recoverySupport.clearAccount(account);
+    if (revoked) {
+      for (const socket of socketsFor(account, revoked)) {
+        closeSocket(socket, 4403, "revoked", revokedMachine ? text : undefined);
+      }
+    }
+    broadcastAccount(account, text, writer, "devs");
+    if (revoked && revokedMachine) await releaseRevokedLiveSubscriptions(account, revoked);
+  }
+
+  function deliverExpired(account: string | undefined, items: readonly { id: string; sender: string; recipient: string }[]) {
+    for (const { id, sender, recipient } of items) {
+      for (const socket of socketsFor(account, sender)) send(socket, { v: 0, t: "expired", id, ...(account ? { to: recipient } : {}) });
+    }
   }
 
   /** `devs {account, after}`: one page of entries after `after`, then `devs_end {more, head}`. Watching starts at the last page. */
@@ -1327,6 +1696,7 @@ export function serveRelay(
       if (await store.discPut(env.account, env.author, env.seq, text, now()) === false) return reject("stale");
       send(ws, { v: 0, t: "disc_stored", account: env.account, author: env.author, seq: env.seq });
       broadcastAccount(env.account, text, ws, "discs");
+      publish(ws.data.account, { t: "discovery", text });
     });
   }
 
@@ -1368,9 +1738,9 @@ export function serveRelay(
       }
       const { envelope: { author, key, slot, rev }, cursor, status } = result;
       send(ws, { v: 0, t: "acct_stored", account, author, key, slot, rev, cursor, duplicate: status === "duplicate" });
-      if (status === "stored") for (const socket of settingsSubs.get(account) ?? []) {
-        if (socket !== ws) must(socket, result.text);
-      }
+      if (status !== "stored") return;
+      for (const socket of settingsSubs.get(account) ?? []) if (socket !== ws) must(socket, result.text);
+      publish(account, { t: "setting", text: result.text });
     });
   }
 
@@ -1416,21 +1786,25 @@ export function serveRelay(
         if (ws.data.account && env.to !== env.account) list.requireActive(env.to);
       } catch (e) { return send(ws, { v: 0, t: "rejected", ...ref, code: errorCode(e) }); }
       const threadKey = !isAccountId(env.scope);
-      if (threadKey && await store.deletions.lookup(env.account, env.scope)) {
-        return send(ws, { v: 0, t: "rejected", ...ref, code: "thread_deleted" });
-      }
       const selfPin = ws.data.account && threadKey && env.key === "k1" && env.author === env.writer && env.to === env.writer;
       if (selfPin && env.fromEpoch !== 0) return send(ws, { v: 0, t: "rejected", ...ref, code: "invalid" });
-      const result = await store.grantWithCommit(env.account, env.scope, env.key, env.to, env.author, text, now(),
-        threadKey ? env.commit : undefined,
-        selfPin ? { writer: env.writer, tnonce: env.tnonce, commit: env.commit } : undefined,
-        env.recoveryGeneration);
+      let result;
+      try {
+        result = await store.grantWithCommit(env.account, env.scope, env.key, env.to, env.author, text, now(),
+          threadKey ? env.commit : undefined,
+          selfPin ? { writer: env.writer, tnonce: env.tnonce, commit: env.commit } : undefined,
+          env.recoveryGeneration);
+      } catch (error) {
+        if (error instanceof ProtocolError) return send(ws, { v: 0, t: "rejected", ...ref, code: error.code });
+        throw error;
+      }
       if (result === "key_conflict" || result === "stale_recovery_generation") {
         return send(ws, { v: 0, t: "rejected", ...ref, code: result });
       }
       send(ws, { v: 0, t: "granted", ...ref, duplicate: result === "duplicate" });
       if (result === "stored" && (ws.data.account || !isAccountId(env.to))) {
         for (const socket of socketsFor(ws.data.account, env.to)) if (socket !== ws) must(socket, text);
+        publish(ws.data.account, { t: "grant", to: env.to, text });
       }
     });
   }
@@ -1473,61 +1847,39 @@ export function serveRelay(
   }
 
   const pairLimit = Math.max(2, Math.floor(maxConnections / 4));
-  type PendingAnnouncement = {
-    v: 0; t: "join_announce"; rv: string; device: string; role: "client" | "machine"; expiresAt: number;
+  const pairHooks: PairHooks<WS> = {
+    send, forward: must, close: closeSocket,
+    ended(rv) { void trackWrite(Promise.resolve(announcements.dropByRv(rv))).catch(() => { stats.handler_errors_total++; }); },
   };
-  const pendingAnnouncements = new Map<string, PendingAnnouncement[]>();
-  const pendingRvToAccount = new Map<string, string>();
-  const MAX_PENDING_ANNOUNCEMENTS_PER_ACCOUNT = 3;
+  const sharedPair = cluster && new SharedPairings<WS>(cluster, store, now, pairLimit, helloTimeoutMs, pairHooks);
+  const pair = sharedPair ?? new Pairings<WS>(store, now, pairLimit, helloTimeoutMs, send, must, closeSocket, rv => { void announcements.dropByRv(rv); });
+  const announcements = cluster
+    ? sharedJoinAnnouncements(cluster, now, (rv, expiresAt) => pair.announcementStatus(rv, expiresAt))
+    : localJoinAnnouncements(now, (rv, expiresAt) => pair.announcementStatus(rv, expiresAt));
 
-  function dropPendingAnnouncementByRv(rv: string) {
-    const account = pendingRvToAccount.get(rv);
-    if (!account) return;
-    pendingRvToAccount.delete(rv);
-    const list = pendingAnnouncements.get(account);
-    if (!list) return;
-    const next = list.filter(item => item.rv !== rv);
-    if (next.length === 0) pendingAnnouncements.delete(account);
-    else if (next.length !== list.length) pendingAnnouncements.set(account, next);
-  }
-
-  function livePendingAnnouncements(account: string): PendingAnnouncement[] {
-    const list = pendingAnnouncements.get(account);
-    if (!list) return [];
-    const at = now();
-    const kept: PendingAnnouncement[] = [];
-    for (const item of list) {
-      if (item.expiresAt > at && pair.announcementStatus(item.rv, item.expiresAt) === undefined) kept.push(item);
-      else pendingRvToAccount.delete(item.rv);
-    }
-    if (kept.length === 0) pendingAnnouncements.delete(account);
-    else if (kept.length !== list.length) pendingAnnouncements.set(account, kept);
-    return kept;
-  }
-
-  function enqueuePendingAnnouncement(account: string, notice: PendingAnnouncement) {
-    if (pair.announcementStatus(notice.rv, notice.expiresAt) !== undefined) return;
-    const kept = livePendingAnnouncements(account).filter(item => item.rv !== notice.rv);
-    kept.push(notice);
-    while (kept.length > MAX_PENDING_ANNOUNCEMENTS_PER_ACCOUNT) {
-      const dropped = kept.shift();
-      if (dropped) pendingRvToAccount.delete(dropped.rv);
-    }
-    pendingAnnouncements.set(account, kept);
-    pendingRvToAccount.set(notice.rv, account);
-  }
-
-  function sweepPendingAnnouncements() {
-    for (const account of [...pendingAnnouncements.keys()]) livePendingAnnouncements(account);
-  }
-
-  const pair = new Pairings<WS>(store, now, pairLimit, helloTimeoutMs, send, must, closeSocket, dropPendingAnnouncementByRv);
   const sponsorSockets = async (account: string, except?: string) => (await listOf(account)).active("client").flatMap(member =>
     member.device === except ? [] : [...socketsFor(account, member.device)]
       .filter(ws => ws.data.mode === "device" && isOpen(ws)));
+  async function sponsorOnline(account: string, except?: string): Promise<boolean> {
+    if (!cluster) return (await sponsorSockets(account, except)).length > 0;
+    const [list, view] = [await listOf(account), await accountView(account)];
+    return list.active("client").some(member => member.device !== except && registered(view, member.device).length > 0);
+  }
+
+  function deliverRotation(account: string, envelope: string) {
+    forget(account);
+    recoverySupport.clearAccount(account);
+    for (const peer of socketsFor(account, account)) {
+      send(peer, { v: 0, t: "error", code: "stale_recovery_generation" });
+      closeSocket(peer, 4401, "stale recovery generation");
+    }
+    for (const peer of deviceListSubscribers.get(account) ?? []) {
+      if (peer.data.mode === "device") must(peer, envelope);
+    }
+  }
 
   async function rotateRecovery(req: Request, ip: string, webSession: () => Promise<{ userId: string; createdAt: number } | null>) {
-    const ipRetry = recoveryLimits.take("rotate", "ip", ip);
+    const ipRetry = await recoveryLimits.take("rotate", "ip", ip);
     if (ipRetry !== undefined) return recoveryError("rate_limited", 429, ipRetry, now());
     const body = await readRecoveryBody(req);
     if (body instanceof Response) return body;
@@ -1539,7 +1891,7 @@ export function serveRelay(
     } catch (error) { return recoveryError(errorCode(error), 400); }
     const { account } = entry;
     if (!await relayAccount(store, account)) return recoveryError("unauthorized", 401);
-    const retry = recoveryLimits.take("rotate", "account", account);
+    const retry = await recoveryLimits.take("rotate", "account", account);
     if (retry !== undefined) return recoveryError("rate_limited", 429, retry, now());
     const envelope = canonicalize(entry);
     const hash = entryHash(entry);
@@ -1583,26 +1935,21 @@ export function serveRelay(
       catch {
         // The independent witness can be ahead after an ambiguous database commit.
         // Prevent further operations until a guarded startup verifies both copies.
-        void stop().catch(() => {});
+        // With several replicas the witness itself refuses any other rotation of this account.
+        if (!cluster) void stop().catch(() => {});
         return recoveryError("unavailable", 503);
       }
       if (outcome !== "stored") return recoveryError(outcome, outcome === "disabled" ? 403 : 409);
       cacheList(account, updated);
       await accounts?.pruneVaults(account, updated.recoveryGeneration).catch(() => { stats.handler_errors_total++; });
-      recoverySupport.clearAccount(account);
-      for (const peer of socketsFor(account, account)) {
-        send(peer, { v: 0, t: "error", code: "stale_recovery_generation" });
-        closeSocket(peer, 4401, "stale recovery generation");
-      }
-      for (const peer of deviceListSubscribers.get(account) ?? []) {
-        if (peer.data.mode === "device") must(peer, envelope);
-      }
+      deliverRotation(account, envelope);
+      publish(account, { t: "rotated", envelope });
       return receipt(false);
     });
   }
 
   async function abortRecovery(req: Request, ip: string) {
-    const ipRetry = recoveryLimits.take("abort", "ip", ip);
+    const ipRetry = await recoveryLimits.take("abort", "ip", ip);
     if (ipRetry !== undefined) return recoveryError("rate_limited", 429, ipRetry, now());
     const body = await readRecoveryAbortBody(req);
     if (body instanceof Response) return body;
@@ -1614,7 +1961,7 @@ export function serveRelay(
     const { entry } = abort;
     const { account } = entry;
     if (!await relayAccount(store, account)) return recoveryError("unauthorized", 401);
-    const retry = recoveryLimits.take("abort", "account", account);
+    const retry = await recoveryLimits.take("abort", "account", account);
     if (retry !== undefined) return recoveryError("rate_limited", 429, retry, now());
     const envelope = canonicalize(entry);
     const hash = entryHash(entry);
@@ -1631,7 +1978,8 @@ export function serveRelay(
       catch {
         // The independent witness can be ahead after an ambiguous database write.
         // Prevent further operations until a guarded startup verifies both copies.
-        void stop().catch(() => {});
+        // With several replicas the witness itself refuses any other rotation of this account.
+        if (!cluster) void stop().catch(() => {});
         return recoveryError("unavailable", 503);
       }
       return Response.json(outcome, { headers: { "Cache-Control": "no-store" } });
@@ -1643,6 +1991,7 @@ export function serveRelay(
     ...(webOrigins.length > 0 && { webOrigins }),
   }, {
     listOf, now,
+    ...(cluster && { cluster }),
     ...(webPushPublicKey && { webPushPublicKey }),
     withAccount: (account, fn) => runWrite(`acc:${account}`, fn),
     recovery: {
@@ -1651,26 +2000,26 @@ export function serveRelay(
       rotate: rotateRecovery,
       abort: abortRecovery,
     },
-    sponsorOnline: async account => (await sponsorSockets(account)).length > 0,
+    sponsorOnline: account => sponsorOnline(account),
     sponsorReachable: async account => {
-      if ((await sponsorSockets(account)).length > 0) return true;
+      if (await sponsorOnline(account)) return true;
       if (!push) return false;
       const list = await listOf(account);
       return push.hasNotificationTargets(account, list);
     },
     async announce(account, notice, claim) {
-      const room = pair.announcementStatus(notice.rv, notice.expiresAt);
+      const room = await pair.announcementStatus(notice.rv, notice.expiresAt);
       if (room) return room;
-      const peers = await sponsorSockets(account, notice.device);
+      const online = await sponsorOnline(account, notice.device);
       const list = await listOf(account);
       const hasPushTargets = push ? await push.hasNotificationTargets(account, list, notice.device) : false;
-      if (!peers.length && !hasPushTargets) return "no_sponsor";
+      if (!online && !hasPushTargets) return "no_sponsor";
       const rejected = await claim();
       if (rejected) return rejected;
-      if (pair.announcementStatus(notice.rv, notice.expiresAt) !== undefined) return "expired";
-      enqueuePendingAnnouncement(account, notice);
-      const text = JSON.stringify(notice);
-      for (const ws of peers) must(ws, text);
+      if (await pair.announcementStatus(notice.rv, notice.expiresAt) !== undefined) return "expired";
+      await announcements.enqueue(account, notice);
+      for (const ws of await sponsorSockets(account, notice.device)) must(ws, JSON.stringify(notice));
+      publish(account, { t: "join", notice });
       if (push && hasPushTargets) {
         const activePush = push;
         await withPushAccount(account, ({ enabled, list: currentList }) => {
@@ -1678,23 +2027,24 @@ export function serveRelay(
         });
       }
     },
-    online: (account, device) => [...socketsFor(account, device)].some(isOpen),
+    online: async (account, device) => cluster ? registered(await accountView(account), device).length > 0
+      : [...socketsFor(account, device)].some(isOpen),
     async notifyReset(account) {
       try { await push?.notifyAccountClients(account, await listOf(account), "account_recovery"); }
       catch { stats.handler_errors_total++; }
     },
-    disable(account) {
-      for (const item of pendingAnnouncements.get(account) ?? []) pendingRvToAccount.delete(item.rv);
-      pendingAnnouncements.delete(account);
-      recoverySupport.clearAccount(account);
-      for (const key of threadWriterCache.keys()) {
-        if (key.startsWith(`${account}/`)) threadWriterCache.delete(key);
-      }
-      for (const ws of [...socketsForAccount(account)]) {
-        closeSocket(ws, 4403, "disabled");
-      }
+    async disable(account) {
+      // Close the sockets first. They must not depend on the shared state being reachable.
+      publish(account, { t: "disabled" });
+      closeAccount(account);
+      await announcements.clear(account);
     },
   }) : undefined;
+  function closeAccount(account: string) {
+    recoverySupport.clearAccount(account);
+    forget(account);
+    for (const ws of [...socketsForAccount(account)]) closeSocket(ws, 4403, "disabled");
+  }
   function withPushAccount<T>(account: string, fn: (state: { enabled: boolean; list: DeviceList }) => T | Promise<T>) {
     return runWrite(`acc:${account}`, async () => {
       const registered = await relayAccount(store, account);
@@ -1715,7 +2065,7 @@ export function serveRelay(
     if (opts.push && pushAnyEnabled) {
       push = new RelayPush(store, opts.push, now, withPushAccount, work => {
         void trackWrite(work).catch(() => { stats.handler_errors_total++; });
-      }, opts.allowLoopbackWebPush);
+      }, opts.allowLoopbackWebPush ?? false, cluster);
       await push.ready;
     }
   }
@@ -1729,7 +2079,7 @@ export function serveRelay(
     ws.data.mode = mode;
     if (mode === "recovery") ws.data.recoveryGeneration = recoveryGeneration ?? 0;
     if (mode !== "recovery") ws.data.mailbox = { account, device, relayTransportVersion, ready: false };
-    if (mode === "device") ws.data.deviceOrdinal = ++deviceOrdinal;
+    if (mode === "device") ws.data.deviceOrdinal = ws.data.registration?.gen ?? ++deviceOrdinal;
     deferHeartbeat(ws);
     authenticated++;
     if (mode === "dev") devConnections++;
@@ -1742,6 +2092,11 @@ export function serveRelay(
     const online = new Set<string>();
     if (mode !== "recovery") for (const socket of socketsForAccount(account)) {
       if (socket.data.mode === mode && isOpen(socket)) online.add(socket.data.device!);
+    }
+    const view = mode === "device" && account ? cluster?.bus.view(account) : undefined;
+    for (const entry of view?.values() ?? []) {
+      const socket = socketEntry(entry);
+      if (socket.mode === "device") online.add(socket.device);
     }
     const direct = opts.relayTransport;
     const advertisePush = role === "machine" ? pushAnyEnabled : Boolean(pushCaps?.apns);
@@ -1759,11 +2114,13 @@ export function serveRelay(
       ...(account && threadDeletion(account) && { threadDelete: true }),
       ...(direct && { relayTransport: true, relayOrigin: direct.origin, minRelayTransportVersion: 1 }),
     }) });
-    if (mode !== "recovery") presence(account, device, true);
+    // Registration has told every socket but this one, which was not admitted yet.
+    if (cluster && mode === "device") send(ws, { v: 0, t: "presence", device, online: true, lastSeen: now() });
+    else if (mode !== "recovery") presence(account, device, true);
     if (mode === "device" && account) {
-      void listOf(account).then(list => {
+      void listOf(account).then(async list => {
         if (!isOpen(ws) || !list.isActive(device) || list.get(device)?.role !== "client") return;
-        for (const notice of livePendingAnnouncements(account)) {
+        for (const notice of await announcements.live(account)) {
           if (notice.device !== device) must(ws, JSON.stringify(notice));
         }
       }).catch(() => {});
@@ -1780,9 +2137,9 @@ export function serveRelay(
 
   async function openRecoveryChallenge(ws: WS, msg: Record<string, unknown>, invalid: (code: string) => void) {
     const { account, device } = msg;
-    const ipRetry = recoveryLimits.take("handshake", "ip", ws.data.ip);
+    const ipRetry = await recoveryLimits.take("handshake", "ip", ws.data.ip);
     if (ipRetry !== undefined) {
-      const accountRetry = isAccountId(account) ? recoveryLimits.check("handshake", "account", account) : undefined;
+      const accountRetry = isAccountId(account) ? await recoveryLimits.check("handshake", "account", account) : undefined;
       return recoveryRateError(ws, Math.max(ipRetry, accountRetry ?? 0), true);
     }
     const hasCapability = Object.hasOwn(msg, "recoveryRotationV1");
@@ -1796,7 +2153,7 @@ export function serveRelay(
       if (!canRead(ws) || ws.data.challenge || !ws.data.openingRecovery) return;
       const registered = await relayAccount(store, account);
       if (registered) {
-        const retry = recoveryLimits.take("handshake", "account", account);
+        const retry = await recoveryLimits.take("handshake", "account", account);
         if (retry !== undefined) return recoveryRateError(ws, retry, true);
       }
       if (!registered && (versioned || rotation.available)) return invalid("recovery_upgrade_required");
@@ -1816,11 +2173,13 @@ export function serveRelay(
       const { account, device, mode, value, recoveryGeneration } = challenge;
       const rotated = mode === "recovery" && recoveryGeneration !== undefined && recoveryGeneration > 0;
       if (mode === "recovery") {
-        const ipRetry = recoveryLimits.take("handshake", "ip", ws.data.ip);
+        const ipRetry = await recoveryLimits.take("handshake", "ip", ws.data.ip);
         if (ipRetry !== undefined) {
-          return recoveryRateError(ws, Math.max(ipRetry, recoveryLimits.check("handshake", "account", account) ?? 0), true);
+          return recoveryRateError(ws, Math.max(ipRetry, (await recoveryLimits.check("handshake", "account", account)) ?? 0), true);
         }
       }
+      // Not a failed sign-in: older web clients can send a command while their signature is still being checked.
+      if (challenge.verifying && msg.t !== "auth") return closeSocket(ws, 1013, "not ready");
       if (challenge.verifying || performance.now() >= ws.data.helloBy) return invalid("unauthorized");
       // Claim the socket before awaiting its account actor or database. The challenge
       // still identifies the only handshake that can admit this connection.
@@ -1832,7 +2191,7 @@ export function serveRelay(
         const registered = await relayAccount(store, account);
         if (!registered) return invalid("unauthorized");
         if (mode === "recovery") {
-          const retry = recoveryLimits.take("handshake", "account", account);
+          const retry = await recoveryLimits.take("handshake", "account", account);
           if (retry !== undefined) return recoveryRateError(ws, retry, true);
           if (rotated ? !validGeneration(msg.generation) || Object.keys(msg).length !== 4
             : Object.hasOwn(msg, "generation") || Object.keys(msg).length !== 3) return invalid("recovery_upgrade_required");
@@ -1857,6 +2216,7 @@ export function serveRelay(
         if (mode === "device" && current()) await retainThreadDeletion(account);
         if (!current()) return;
         if (performance.now() >= ws.data.helloBy) return invalid("unauthorized");
+        if (!await register(ws, account, device, mode === "recovery" ? mode : "device") || !current()) return;
         return welcome(ws, device, mode, account, challenge.relayTransportVersion, recoveryGeneration, role);
       });
       if (enrolled && mode === "device") return drain(ws);
@@ -1905,8 +2265,7 @@ export function serveRelay(
     const keyRequest = msg.t === "relay_keys_request";
     const deviceBudget = keyRequest ? keyDeviceBudget : tokenDeviceBudget;
     const ipBudget = keyRequest ? keyIpBudget : tokenIpBudget;
-    const at = performance.now();
-    if (!deviceBudget.take(deviceKey(account, device), at) || !ipBudget.take(ip, at)) return error("rate_limited");
+    if (!await deviceBudget(deviceKey(account, device)) || !await ipBudget(ip)) return error("rate_limited");
     const current = () => canRead(ws) && ws.data.mailbox === mailbox && mailbox.ready;
     await actors.run(`acc:${account}`, async () => {
       if (!current()) return;
@@ -1930,15 +2289,15 @@ export function serveRelay(
     const { account, device, mode, ip } = ws.data;
     const kind = msg.t === "recovery_rotation_support_request" ? "request" : "response";
     const fail = (code: string) => send(ws, { v: 0, t: "error", code });
-    const limit = recoveryLimits.take(kind, "ip", ip);
+    const limit = await recoveryLimits.take(kind, "ip", ip);
     if (limit !== undefined) {
-      const accountRetry = account === undefined ? undefined : recoveryLimits.check(kind, "account", account);
+      const accountRetry = account === undefined ? undefined : await recoveryLimits.check(kind, "account", account);
       return recoveryRateError(ws, Math.max(limit, accountRetry ?? 0), false);
     }
     if (bytes > 2048) return fail("too_large");
     if (!rotation.available) return fail("recovery_upgrade_required");
     if (mode !== "device" || !account || !device) return fail("unauthorized");
-    const retry = recoveryLimits.take(kind, "account", account);
+    const retry = await recoveryLimits.take(kind, "account", account);
     if (retry !== undefined) return recoveryRateError(ws, retry, false);
     if (JSON.stringify(msg) !== text) return fail("invalid");
     await actors.run(`acc:${account}`, async () => {
@@ -1953,23 +2312,65 @@ export function serveRelay(
           if (active.length > MAX_RECOVERY_SUPPORT) return fail("support_limit");
           const identities = active.map(member => member.device);
           if (!recoverySupport.start(request, ws, identities, at)) return;
+          const elsewhere: string[] = [];
           for (const id of identities) {
-            const peers = [...socketsFor(account, id)].filter(peer => peer.data.mode === "device" && isOpen(peer));
-            const target = id === device ? ws : peers.find(peer => peer.data.mailbox?.ready) ?? peers[0];
+            const target = id === device ? ws : supportSocket(account, id);
             if (target) must(target, text);
+            else elsewhere.push(id);
           }
+          if (elsewhere.length) publish(account, { t: "support_request", text, devices: elsewhere });
           return;
         }
         if (Object.keys(msg).length !== 3) return fail("invalid");
         const support = parseRecoveryRotationSupport(msg.support);
         if (support.account !== account || support.device !== device) return fail("unauthorized");
         const collection = recoverySupport.get(account, support.client, support.nonce, at);
-        if (!collection || !canRead(collection.requester) || !collection.waiting.has(device)) return;
+        if (!collection) return publish(account, { t: "support_response", text });
+        if (!canRead(collection.requester) || !collection.waiting.has(device)) return;
         verifyRecoveryRotationSupport(list, support, collection.request, at);
         collection.waiting.delete(device);
         must(collection.requester, text);
       } catch (error) { fail(errorCode(error)); }
     });
+  }
+
+  function supportSocket(account: string, device: string) {
+    const peers = [...socketsFor(account, device)].filter(peer => peer.data.mode === "device" && isOpen(peer));
+    return peers.find(peer => peer.data.mailbox?.ready) ?? peers[0];
+  }
+
+  function deliverSupportRequest(account: string, text: string, devices: string[]) {
+    const view = cluster!.bus.view(account)!;
+    for (const id of devices) {
+      // A device can have sockets on several replicas. All of them pick the same one.
+      const sockets = registered(view, id);
+      if ((sockets.find(socket => socket.ready) ?? sockets[0])?.instance !== cluster!.instance) continue;
+      const target = supportSocket(account, id);
+      if (target) must(target, text);
+    }
+  }
+
+  async function deliverSupportResponse(account: string, text: string) {
+    const support = parseRecoveryRotationSupport((JSON.parse(text) as { support: unknown }).support);
+    const at = now();
+    const collection = recoverySupport.get(account, support.client, support.nonce, at);
+    if (!collection || !canRead(collection.requester) || !collection.waiting.has(support.device)) return;
+    // The other replica checked the sender. The signature is checked where the request is known.
+    try { verifyRecoveryRotationSupport(await listOf(account), support, collection.request, at); } catch { return; }
+    if (collection.waiting.delete(support.device)) must(collection.requester, text);
+  }
+
+  /** Only a successful registration supersedes older signed sockets of the same device. They may still use other operations. */
+  function supersedePushWriters(account: string, device: string, ordinal: number) {
+    for (const socket of socketsFor(account, device)) {
+      if (socket.data.deviceOrdinal !== undefined && socket.data.deviceOrdinal < ordinal) socket.data.pushWriterSuperseded = true;
+    }
+  }
+
+  function announcePushTargets(account: string, list: DeviceList) {
+    for (const machine of list.active("machine")) {
+      for (const socket of socketsFor(account, machine.device)) send(socket, { v: 0, t: "push_targets_changed" });
+    }
   }
 
   async function dispatch(ws: WS, text: string, bytes: number): Promise<void> {
@@ -2026,18 +2427,12 @@ export function serveRelay(
         const reply = await activePush.handle(device, state, msg);
         if (!reply) return;
         if (reply.t === "push_registered" && "changed" in reply) {
-          // Only a successful registration supersedes older signed sockets of the same
-          // device. They may still use other operations, even after the newer socket closes.
-          for (const socket of socketsFor(account, device)) {
-            if (socket.data.deviceOrdinal !== undefined && socket.data.deviceOrdinal < ws.data.deviceOrdinal!) {
-              socket.data.pushWriterSuperseded = true;
-            }
-          }
+          supersedePushWriters(account, device, ws.data.deviceOrdinal!);
+          publish(account, { t: "push_superseded", device, ordinal: ws.data.deviceOrdinal! });
           send(ws, { v: 0, t: "push_registered" });
-          if (reply.changed) for (const machine of state.list.active("machine")) {
-            for (const socket of socketsFor(account, machine.device)) {
-              send(socket, { v: 0, t: "push_targets_changed" });
-            }
+          if (reply.changed) {
+            announcePushTargets(account, state.list);
+            publish(account, { t: "push_targets" });
           }
         } else send(ws, reply);
       });
@@ -2090,23 +2485,37 @@ export function serveRelay(
   }
 
   const unavailable = () => new Response("unavailable", { status: 503 });
+  const retryLater = () => new Response("unavailable", { status: 503, headers: { "Retry-After": "2", "Cache-Control": "no-store" } });
+  const failure = (error: unknown) => {
+    stats.handler_errors_total++;
+    return error instanceof CoordinationError ? retryLater() : new Response("relay operation failed", { status: 500 });
+  };
+  const coordinated = () => !cluster || cluster.held();
+  function health(path: string) {
+    // Liveness only says that the process answers. A restart does not help while a dependency is down.
+    if (path === "/health/live") return new Response("ok", { headers: { "Cache-Control": "no-store" } });
+    if (!initialized || !accepting || draining || !coordinated()) return unavailable();
+    return new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
+      headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
+        ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
+        ...(opts.accountAuth.sendEmail && { [stagingEmailHeader]: "resend" }) },
+    } : undefined);
+  }
   const server = Bun.serve<Conn, never>({
     port: opts.port ?? 0,
     ...(opts.hostname !== undefined && { hostname: opts.hostname }),
     ...(blobs && { maxRequestBodySize: MAX_BLOB_UPLOAD_BYTES }),
-    error() {
-      stats.handler_errors_total++;
-      return new Response("relay operation failed", { status: 500 });
-    },
+    error: failure,
     fetch(req, srv) {
       const url = new URL(req.url);
+      if (url.pathname === "/health/live" || url.pathname === "/health/ready") return health(url.pathname);
       if (!initialized) return unavailable();
       const clientIp = () => {
         const forwarded = opts.pairIpHeader ? req.headers.get(opts.pairIpHeader) : null;
         return forwarded && isIP(forwarded) ? forwarded : srv.requestIP(req)?.address ?? "";
       };
       if (url.pathname === "/ws") {
-        if (!accepting) return unavailable();
+        if (!accepting || !coordinated()) return unavailable();
         if (corsEnabled) {
           const reqOrigin = req.headers.get("Origin");
           if (reqOrigin !== null && !allowedWsOrigins.has(reqOrigin) && reqOrigin !== url.origin) {
@@ -2120,7 +2529,7 @@ export function serveRelay(
         const data: Conn = {
           ip: clientIp(),
           relay: opts.origin ?? url.origin.replace(/^http/, "ws"),
-          subs: new Map(), accounts: new Map(), closing: false,
+          subs: new Map(), threadWork: new Map(), accounts: new Map(), closing: false,
           pendingMessages: 0, pendingBytes: 0, helloBy: performance.now() + helloTimeoutMs, nextPing: 0,
         };
         if (srv.upgrade(req, { data })) return;
@@ -2163,11 +2572,7 @@ export function serveRelay(
           }
           return trackWrite(blobs.handleBetterUploadDownload(req, authenticateUploadDevice(clientIp())));
         }
-        if (url.pathname === "/health") return accepting ? new Response("ok", opts.accountAuth?.stagingFixedOtp ? {
-          headers: { [stagingOtpHeader]: "1", "Cache-Control": "no-store",
-            ...(opts.accountAuth.testerOtp && { [stagingTestersHeader]: "2" }),
-            ...(opts.accountAuth.sendEmail && { [stagingEmailHeader]: "resend" }) },
-        } : undefined) : unavailable();
+        if (url.pathname === "/health") return health(url.pathname);
         if (url.pathname === "/metrics") {
           if (opts.metrics === false) return new Response(null, { status: 404 });
           const metrics = { websocket_connections: connections.size, authenticated_connections: authenticated, ...stats };
@@ -2180,10 +2585,7 @@ export function serveRelay(
         }
         if (accounts && url.pathname === RECOVERY_ROTATE_ABORT_PATH) {
           if (closingStore) return unavailable();
-          return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(() => {
-            stats.handler_errors_total++;
-            return new Response("relay operation failed", { status: 500 });
-          });
+          return trackWrite(accounts.fetch(req, url.pathname, clientIp())).catch(failure);
         }
         if (accounts && (url.pathname.startsWith("/api/auth/") || url.pathname === "/v0/accounts" || url.pathname === "/v0/accounts/reset" ||
             url.pathname === "/v0/accounts/vault" || url.pathname.startsWith("/v0/accounts/vault/") ||
@@ -2194,10 +2596,7 @@ export function serveRelay(
             url.pathname === "/v0/join-announcements" || url.pathname.startsWith("/v0/machine-sign-in/") ||
             url.pathname === RECOVERY_ROTATE_PATH)) {
           if (!accepting) return unavailable();
-          return accounts.fetch(req, url.pathname, clientIp()).catch(() => {
-            stats.handler_errors_total++;
-            return new Response("relay operation failed", { status: 500 });
-          });
+          return accounts.fetch(req, url.pathname, clientIp()).catch(failure);
         }
         return new Response("bosun-api\n");
       };
@@ -2247,9 +2646,10 @@ export function serveRelay(
           const text = String(raw);
           opts.observeFrame?.("received", text);
           await trackWrite(dispatch(ws, text, bytes));
-        } catch {
+        } catch (error) {
           stats.handler_errors_total++;
-          closeSocket(ws, 1011, "relay operation failed");
+          if (error instanceof CoordinationError) closeSocket(ws, 1013, "coordination unavailable");
+          else closeSocket(ws, 1011, "relay operation failed");
         } finally {
           ws.data.pendingMessages--;
           ws.data.pendingBytes -= bytes;
@@ -2271,19 +2671,26 @@ export function serveRelay(
         ws.data.accounts.clear();
         const { device, account, mode } = ws.data;
         if (account && mode === "device") recoverySupport.disconnected(account, ws);
+        const registeredAccount = account ?? ws.data.challenge?.account;
+        if (registeredAccount) unregister(ws, registeredAccount);
         if (!device) return;
         authenticated--;
         if (mode === "dev") devConnections--;
         const accKey = account ?? "";
         const accSet = accountSockets.get(accKey);
         accSet?.delete(ws);
-        if (accSet?.size === 0) accountSockets.delete(accKey);
+        if (accSet?.size === 0) {
+          accountSockets.delete(accKey);
+          forget(accKey);
+        }
         const key = deviceKey(account, device);
         const set = devices.get(key);
         set?.delete(ws);
         if (!set?.size) {
           devices.delete(key);
-          if (mode !== "recovery") presence(account, device, false);
+          // With several replicas the registry decides, because the device can have a socket elsewhere.
+          if (cluster && account && mode === "device") saveLastSeen(account, device, now());
+          else if (mode !== "recovery") presence(account, device, false);
         }
 
       },
@@ -2292,7 +2699,7 @@ export function serveRelay(
 
   // Binding can fail independently of storage. Do it before guarded startup,
   // and expose neither HTTP work nor WebSocket upgrades until it completes.
-  const ready = (withStartupFence ? withStartupFence(initialize) : initialize()).then(() => {
+  const ready = (withStartupFence ? withStartupFence(initialize, () => !accepting) : initialize()).then(() => {
     initialized = true;
     if (accepting) schedulePurge();
   });
@@ -2338,16 +2745,20 @@ export function serveRelay(
   const pushSweeper = pushAnyEnabled ? setInterval(() => {
     const activePush = push;
     if (!activePush || !initialized || !accepting) return;
-    for (const account of activePush.accounts()) {
-      if (pushSweeps.has(account)) continue;
-      pushSweeps.add(account);
-      void withPushAccount(account, state => activePush.sweep(state))
-        .catch(() => { stats.handler_errors_total++; })
-        .finally(() => { pushSweeps.delete(account); });
-    }
+    void trackWrite((async () => {
+      for (const account of await activePush.accounts()) {
+        if (pushSweeps.has(account)) continue;
+        pushSweeps.add(account);
+        void withPushAccount(account, state => activePush.sweep(state))
+          .catch(() => { stats.handler_errors_total++; })
+          .finally(() => { pushSweeps.delete(account); });
+      }
+    })()).catch(() => { stats.handler_errors_total++; });
   }, 5_000) : undefined;
 
   async function sweep() {
+    // One replica is enough. If it stops halfway, the next period continues.
+    if (cluster && !await cluster.turn("sweep", 60_000).catch(() => false)) return;
     schedulePurge();
     if (push && initialized) void trackWrite(push.prune()).catch(() => { stats.handler_errors_total++; });
     if (blobs) {
@@ -2356,9 +2767,11 @@ export function serveRelay(
     try {
       const at = now();
       await pair.prune(at);
-      sweepPendingAnnouncements();
-      for (const { id, sender, recipient, account } of await store.expired(at)) {
-        for (const ws of socketsFor(account || undefined, sender)) send(ws, { v: 0, t: "expired", id, ...(account ? { to: recipient } : {}) });
+      await announcements.sweep();
+      for (const { account, id, sender, recipient } of await store.expired(at)) {
+        const items = [{ id, sender, recipient }];
+        deliverExpired(account || undefined, items);
+        publish(account || undefined, { t: "expired", items });
       }
     } catch {
       stats.handler_errors_total++;
@@ -2381,14 +2794,24 @@ export function serveRelay(
   let stopping: Promise<void> | undefined;
   function stop(): Promise<void> {
     if (stopping) return stopping;
-    accepting = false;
-    blobs?.stop();
-    purge.stop();
-    clearInterval(heartbeat);
-    clearInterval(sweeper);
-    clearInterval(pushSweeper);
-    clearInterval(checkpointer);
+    draining = true;
+    const shutDown = () => {
+      accepting = false;
+      blobs?.stop();
+      purge.stop();
+      clearInterval(heartbeat);
+      clearInterval(sweeper);
+      clearInterval(pushSweeper);
+      clearInterval(checkpointer);
+    };
+    const delay = initialized ? opts.shutdownDelayMs ?? 0 : 0;
+    if (!delay) shutDown();
     stopping = (async () => {
+      if (delay) {
+        // Readiness already fails. Requests that still arrive through a load balancer are served as usual.
+        await Bun.sleep(delay);
+        shutDown();
+      }
       // All actor writes are registered synchronously on admission. Catch-up and mailbox replay
       // check accepting before each batch, so they can stop and resume from the client cursor.
       while (writes.size) await Promise.allSettled(writes);

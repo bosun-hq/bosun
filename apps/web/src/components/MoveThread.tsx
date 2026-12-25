@@ -9,8 +9,7 @@ import {
   projectRemote,
   runtimeCatalogs,
   runtimeMeta,
-  runtimeModeCap,
-  strictestMode,
+  startingMode,
   successorOf,
   type BosunDataSource,
   type Machine,
@@ -236,7 +235,7 @@ export function MoveThreadDialog({
       runtimeId: catalog.runtimeId,
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
-      permissionMode: strictestMode(permissionMode, runtimeModeCap(target.machine, catalog.runtimeId)),
+      permissionMode: startingMode(target.machine, catalog.runtimeId, permissionMode),
     }));
   };
 

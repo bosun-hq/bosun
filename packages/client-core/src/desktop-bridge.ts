@@ -3,6 +3,7 @@ import {
   LIMIT_WINDOWS,
   readDiscoveredProjects,
   readRuntimeQuotaError,
+  readRuntimeSummaries,
   readUsageSummary,
   type RuntimeLimitSummary,
   type RuntimeQuotaGroup,
@@ -22,6 +23,7 @@ import {
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
+import { MachineChanges, readMachineReport } from "./machine-settings.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
 import { formatClock } from "./models/format.ts";
 import {
@@ -34,7 +36,9 @@ import {
 } from "./models/diff-parser.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { readThreadMove } from "./models/thread-chain.ts";
+import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readWorkspaceChanges, readWorkspaceDiff } from "./models/workspace-changes.ts";
+import { removalOutcome } from "./device-removal.ts";
 import { decodeTree, projectFile, type FileNode, type ProjectFile } from "./models/project-files.ts";
 import {
   ThreadCreatedError,
@@ -48,8 +52,9 @@ import {
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
 import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
-import { daemonReason, daemonText, noticeText, rejectionText } from "./models/daemon-text.ts";
 import { localMachineErrorText } from "./models/local-machine-text.ts";
+import { noticeItem } from "./models/notices.ts";
+import { daemonReason, daemonText, rejectionText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -61,7 +66,8 @@ import {
 import { quotaFailures } from "./models/quota-error.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
-import { followUpReply, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, readSubtaskResult, sendFollowUpReply } from "./models/thread-messages.ts";
+import { formatDuration, toolRunOf } from "./models/tool-runs.ts";
 import type {
   ApprovalDecision,
   ApprovalItem,
@@ -73,6 +79,7 @@ import type {
   ConnectionState,
   CreateThreadInput,
   DataEvent,
+  DeviceRemovalOutcome,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -112,6 +119,7 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
+import { loginMethodsOf, loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 
 export interface DesktopBridgeConfig {
   readonly baseUrl: string;
@@ -229,6 +237,8 @@ interface RustRuntimeStatus {
   quotaError?: unknown;
   loginProbeFailed?: boolean;
   apiKeyAuth?: boolean;
+  /** `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them. */
+  reported?: Record<string, unknown>;
   models?: RustRuntimeModel[];
 }
 
@@ -250,7 +260,22 @@ interface RustMachineView {
   discovered?: unknown;
   usage?: unknown;
   workspaceCleanup?: string | null;
+  /** The settings of the machine, as its daemon sent them. */
+  reported?: Record<string, unknown>;
   runtimes: RustRuntimeStatus[];
+}
+
+/** Read as on the web, from the row the daemon sent. */
+function readRuntimeReport(rt: RustRuntimeStatus, at: number): Partial<Pick<RuntimeSummary, "accountCount" | "privacy" | "update" | "buildState" | "relaysQuestions">> {
+  if (!rt.reported) return {};
+  const row = { ...rt.reported, id: rt.id, version: rt.version, login: rt.loggedIn ? "logged_in" : rt.loginProbeFailed ? "unknown" : "logged_out" };
+  const read = readRuntimeSummaries([row], at)?.[0];
+  if (!read) return {};
+  const { accountCount, privacy, update, buildState, relaysQuestions } = read;
+  return {
+    accountCount, ...(privacy && { privacy }), ...(update && { update }), ...(buildState && { buildState }),
+    ...(relaysQuestions && { relaysQuestions }),
+  };
 }
 
 interface RustProjectView {
@@ -332,6 +357,7 @@ interface RustThreadDetail {
   queuedMessages: { id: string; text: string; queuedAtMs: number }[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
 }
 
@@ -1103,6 +1129,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         disabledRuntimes,
         ...(parsedUsage ? { usage: parsedUsage } : {}),
         ...(workspaceCleanup ? { workspaceCleanup } : {}),
+        ...readMachineReport(m.reported ?? {}),
         supportsWorktree: true,
         supportsScratch: true,
         ...(m.supportsProjectChat ? { supportsProjectChat: true } : {}),
@@ -1115,6 +1142,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         projects: mProjects,
         runtimes: m.runtimes.filter(rt => rt.installed !== false).map(rt => {
           const rtId = normalizeRuntimeId(rt.id);
+          const reported = readRuntimeReport(rt, m.lastSeenMs);
           // Prefer real structured limits/quotaGroups whenever the desktop host reports them.
           // When only scalar remainingFraction/limited is present, fall back to the original
           // `"unknown"` window with `resetAt: null` and a real timestamp — NEVER invent
@@ -1154,6 +1182,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             ...(rt.apiKeyAuth ? { apiKeyAuth: true as const } : {}),
             healthy: rt.healthy,
             accountCount: rt.loggedIn ? 1 : 0,
+            ...reported,
             limits,
             ...(parsedQuotaGroups ? { quotaGroups: parsedQuotaGroups } : {}),
             ...(quotaError ? { quotaError } : {}),
@@ -1383,6 +1412,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...readSubtaskResult(id, String(raw.text ?? "")),
           ts,
           from: "这台设备",
+          ...(raw.steer ? { steer: true } : {}),
+          ...messageAttachments(raw.files),
         });
       } else if (kind === "assistant_message") {
         items.push({
@@ -1400,8 +1431,12 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           summary: String(raw.summary ?? "思考过程"),
           text: String(raw.text ?? ""),
           durationMs: Number(raw.duration_ms ?? raw.durationMs ?? 0),
+          ...(raw.streaming ? { streaming: true } : {}),
           ts,
         });
+      } else if (kind === "tool_call" && raw.record && typeof raw.record === "object") {
+        const run = toolRunOf({ ...(raw.record as Pick<RecordBody, "kind" | "status" | "data">), item: id }, ts);
+        if (run) items.push(run);
       } else if (kind === "tool_call") {
         const statusRaw = String(raw.status ?? "completed").toLowerCase();
         const status = statusRaw === "failed" || statusRaw === "error"
@@ -1423,7 +1458,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
               title: String(raw.title ?? raw.tool ?? "执行"),
               ...(typeof raw.command === "string" ? { code: raw.command } : {}),
               ...(typeof raw.output === "string" ? { output: raw.output } : {}),
-              duration: ms > 0 ? `${(ms / 1000).toFixed(1)}s` : "0.1s",
+              duration: formatDuration(ms),
             },
           ],
         });
@@ -1466,7 +1501,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
                 ? raw.summary
                 : `${verbOf(diffObj.kind)} ${diffObj.path}`,
               code: diffObj.path,
-              duration: "0.2s",
+              duration: "",
               diff: diffObj,
             })),
           });
@@ -1739,17 +1774,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       } else if (kind === "thread_result") {
         items.push({ kind: "thread_result", id, md: String(raw.markdown ?? ""), ts });
       } else if (kind === "notice") {
-        const toneRaw = String(raw.tone ?? "info");
-        const tone = toneRaw === "error" ? "danger" : toneRaw === "warning" ? "warning" : toneRaw === "info" ? "info" : "neutral";
-        items.push({
-          kind: "notice",
-          id,
-          tone,
-          ...noticeText(tone === "danger" ? "error" : "notice", {
-            ...(raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>) : { [tone === "danger" ? "message" : "title"]: raw.text }),
-          }, this.machineNameOf),
-          ts,
-        });
+        const failed = raw.tone === "error";
+        const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
+          : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
+        const notice = noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
+        if (notice) items.push(notice);
       }
     }
 
@@ -1800,8 +1829,19 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         text: q.text,
         createdAt: q.queuedAtMs,
       })),
-      ...(typeof detail.contextUsedTokens === "number" ? { contextUsedTokens: detail.contextUsedTokens } : {}),
-      ...(typeof detail.contextLimitTokens === "number" ? { contextLimitTokens: detail.contextLimitTokens } : {}),
+      // Zero says that no run has reported how full its context is.
+      ...(detail.contextUsedTokens && detail.contextLimitTokens
+        ? { contextUsedTokens: detail.contextUsedTokens, contextLimitTokens: detail.contextLimitTokens }
+        : {}),
+      ...(detail.runUsage?.length
+        ? {
+            runUsage: detail.runUsage.map(({ tsMs, costMicros, ...run }) => ({
+              ...run,
+              ts: tsMs,
+              ...(costMicros != null ? { costUsd: costMicros / 1_000_000 } : {}),
+            })),
+          }
+        : {}),
       ...(mergedChangedFiles.length > 0 ? { changedFiles: mergedChangedFiles } : {}),
       ...(fileDiffs.length > 0 ? { fileDiffs } : {}),
     };
@@ -2107,6 +2147,40 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     };
   }
 
+  private known: { account: string; profile: AccountProfile } | undefined;
+  private readonly loginPort = loginMethodsPort({
+    request: async (operation, body) => {
+      const { status, body: reply } = await this.dispatchAction({ kind: "loginMethods", operation, body: body ?? null });
+      return { status: Number(status), body: reply };
+    },
+    email: () => this.account().email,
+    opensLinks: true,
+    close: () => void this.dispatchAction({ kind: "loginMethods", operation: "close" }).catch(() => {}),
+    seen: list => this.remember(profileOf(list)),
+  });
+
+  get loginMethods(): LoginMethodsPort | undefined {
+    return this.accountId && !this.isDemo() ? this.loginPort : undefined;
+  }
+
+  private remember(profile: AccountProfile): void {
+    if (!this.accountId) return;
+    this.known = { account: this.accountId, profile };
+    this.emit({ type: "devices" });
+  }
+
+  account(): AccountProfile {
+    const account = this.accountId;
+    if (account && !this.isDemo() && this.known?.account !== account) {
+      this.known = { account, profile: {} };
+      // The engine keeps the list it read when this device signed in.
+      void this.dispatchAction({ kind: "loginMethods", operation: "known" })
+        .then(reply => { if (reply.status === 200 && this.accountId === account) this.remember(profileOf(loginMethodsOf(reply.body))); })
+        .catch(() => {});
+    }
+    return { ...this.known?.profile, ...(this.email && { email: this.email }) };
+  }
+
   devices(): DeviceRosterItem[] {
     if (Array.isArray(this.snapshot?.devices) && (this.snapshot.devices.length > 0 || !this.isDemo())) {
       return this.snapshot.devices.map(d => ({ ...d }));
@@ -2167,10 +2241,6 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async finishAgentSetup(): Promise<void> {
     await this.dispatchAction({ kind: "finishAgentSetup" });
-  }
-
-  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
-    await this.dispatchAction({ kind: "setRuntimeEnabled", machineId, runtimeId: runtime, enabled });
   }
 
   /** Works on this computer without an account; starts its daemon if none runs. */
@@ -2625,6 +2695,41 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setThreadArchived(threadId: ThreadId, archived: boolean): Promise<void> {
     await this.dispatchAction({ kind: "setThreadArchived", threadId, archived });
+  }
+
+  private readonly machineChanges = new MachineChanges(
+    id => this.machines().find(machine => machine.id === id),
+    (machineId, command) => this.dispatchAction({ kind: "changeMachine", machineId, command }),
+  );
+
+  setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    return this.machineChanges.setTaskPolicy(machineId, edit);
+  }
+
+  setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setDevelopmentPorts(machineId, enabled);
+  }
+
+  setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  renameMachine(machineId: MachineId, name: string): Promise<void> {
+    return this.machineChanges.rename(machineId, name);
+  }
+
+  setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
+  }
+
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes);
+  }
+
+  /** Absent without an account: a local-only app and the demo have no list of devices to change. */
+  get removeDevice(): ((device: string) => Promise<DeviceRemovalOutcome>) | undefined {
+    if (!this.accountId || this.isDemo()) return undefined;
+    return device => removalOutcome(async () => void (await this.dispatchAction({ kind: "removeDevice", device })));
   }
 
   async setWorkspaceCleanup(machineId: MachineId, after: WorkspaceCleanupAfter): Promise<void> {

@@ -29,10 +29,25 @@ async function loadKeys(path: string) {
   }));
 }
 
+/** The URL can hold a password, so it normally comes from a mounted file. */
+async function loadRedisUrl(url: string | undefined, path: string | undefined) {
+  if (url !== undefined && path !== undefined) throw new Error("Set only one of BOSUN_RELAY_REDIS_URL and BOSUN_RELAY_REDIS_URL_FILE");
+  if (path === undefined) return url;
+  const text = await Bun.file(path).text().catch(() => "");
+  if (!text.trim()) throw new Error("Unable to read the mounted file configured by BOSUN_RELAY_REDIS_URL_FILE");
+  return text.trim();
+}
+
 const keys = await loadKeys(path).catch(() => { throw new Error("Unable to load live relay verification keys"); });
+const redisUrl = await loadRedisUrl(Bun.env.BOSUN_RELAY_REDIS_URL, Bun.env.BOSUN_RELAY_REDIS_URL_FILE);
+const shutdownDelay = Bun.env.BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS ?? (redisUrl ? "5" : "0");
+if (!/^\d{1,3}$/.test(shutdownDelay)) throw new Error("Invalid BOSUN_RELAY_SHUTDOWN_DELAY_SECONDS");
+const redisPrefix = Bun.env.BOSUN_RELAY_REDIS_PREFIX;
 const trustedIpHeader = Bun.env.BOSUN_TRUSTED_IP_HEADER;
 const relay = await startLiveRelay({ issuer, origin, keys, port: Number(Bun.env.PORT ?? 3000),
-  limits: limitsFromEnv(Bun.env), ...(trustedIpHeader && { trustedIpHeader }) });
+  limits: limitsFromEnv(Bun.env), shutdownDelayMs: Number(shutdownDelay) * 1000,
+  ...(redisUrl && { cluster: { url: redisUrl, ...(redisPrefix && { prefix: redisPrefix }) } }),
+  ...(trustedIpHeader && { trustedIpHeader }) });
 
 let reading = false;
 let stopped = false;

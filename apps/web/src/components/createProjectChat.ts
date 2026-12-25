@@ -1,4 +1,4 @@
-import { runtimeCatalogs, runtimeModeCap, strictestMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
+import { runtimeCatalogs, startingMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
 import { startingModel } from "../state/last-model.ts";
 
 /** Starts the main chat of a project without a message, with the model used last. */
@@ -16,7 +16,7 @@ export async function createProjectChat(
     runtimeId: choice.runtimeId,
     ...(choice.model ? { model: choice.model } : {}),
     ...(choice.effort ? { effort: choice.effort } : {}),
-    permissionMode: strictestMode("auto_edit", runtimeModeCap(machine, choice.runtimeId)),
+    permissionMode: startingMode(machine, choice.runtimeId),
     role: "project",
     title,
     text: "",

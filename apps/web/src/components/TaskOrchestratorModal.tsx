@@ -2,8 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   runtimeMeta,
-  runtimeModeCap,
-  strictestMode,
+  PERMISSION_MODE_META,
+  startingMode,
   visibleMachineRuntimes,
   type BosunDataSource,
   type Machine,
@@ -404,7 +404,7 @@ export function TaskOrchestratorModal({
     };
 
     const prompt = buildOrchestrationPrompt(plan);
-    const permissionMode = strictestMode("auto_edit", runtimeModeCap(liveLead, liveLeadRuntime.id));
+    const permissionMode = startingMode(liveLead, liveLeadRuntime.id);
 
     setSubmitting(true);
     setError(null);

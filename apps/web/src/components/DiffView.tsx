@@ -14,7 +14,12 @@ const lineLabel = (note: Pick<DiffNote, "lines">) => {
 };
 
 /** With `notesFor`, a person can write notes on the lines for that thread. */
-export function DiffView({ diff, notesFor }: { diff: UnifiedFileDiff; notesFor?: ThreadId }) {
+export function DiffView({ diff, notesFor, bare = false }: {
+  diff: UnifiedFileDiff;
+  notesFor?: ThreadId;
+  /** Only the lines, with their sign and without numbers, in a box that scrolls: for a card with a head of its own. */
+  bare?: boolean;
+}) {
   const saved = useDiffNotes(notesFor);
   // `anchor` is the line the selection started from.
   const [open, setOpen] = useState<{ note: DiffNote; anchor: number } | null>(null);
@@ -81,26 +86,28 @@ export function DiffView({ diff, notesFor }: { diff: UnifiedFileDiff; notesFor?:
   const firstLine = diff.lines.findIndex(line => line.type !== "hunk");
 
   return (
-    <div className="diff-box" data-testid={`diff:${diff.path}`}>
-      <div className="diff-box__head">
+    <div className="diff-box" data-bare={bare || undefined} data-testid={`diff:${diff.path}`}>
+      {!bare && <div className="diff-box__head">
         <span className="mono truncate" style={{ color: "var(--title)", fontWeight: 500 }}>
           {diff.path}
         </span>
         <span className="tabular" style={{ display: "inline-flex", gap: 6, flexShrink: 0 }}>
           <span style={{ color: "var(--diff-add-fg)" }}>+{diff.added}</span>
-          <span style={{ color: "var(--diff-del-fg)" }}>-{diff.removed}</span>
+          <span style={{ color: "var(--diff-del-fg)" }}>−{diff.removed}</span>
         </span>
-      </div>
-      <div className="diff-scroll" {...(notesFor ? { onKeyDown: moveFocus } : {})}>
+      </div>}
+      <div className="diff-scroll" {...(bare ? { tabIndex: 0, role: "group", "aria-label": `${diff.path} 的差异` } : {})} {...(notesFor ? { onKeyDown: moveFocus } : {})}>
         {diff.lines.map((line, idx) => {
           if (line.type === "hunk") {
+            // Its numbers mean nothing without the numbers of the lines.
+            if (bare && idx < firstLine) return null;
             return (
               <div key={idx} className="diff-line diff-line--hunk">
                 {line.text}
               </div>
             );
           }
-          const prefix = line.type === "add" ? "+" : line.type === "del" ? "-" : " ";
+          const sign = line.type === "add" ? "+" : line.type === "del" ? "−" : " ";
           const lineClass =
             line.type === "add"
               ? "diff-line diff-line--add"
@@ -112,12 +119,15 @@ export function DiffView({ diff, notesFor }: { diff: UnifiedFileDiff; notesFor?:
             : placed.some(({ note, at }) => note.id === editing?.id && idx >= at && idx < at + note.lines.length);
           const row = (
             <>
-              <span className="diff-gutter">{line.oldLine ?? ""}</span>
-              <span className="diff-gutter">{line.newLine ?? ""}</span>
-              <span className="diff-code">
-                {prefix}
-                {line.text}
-              </span>
+              {bare
+                ? <span className="diff-gutter diff-gutter--sign">{sign}</span>
+                : (
+                  <>
+                    <span className="diff-gutter">{line.oldLine ?? ""}</span>
+                    <span className="diff-gutter">{line.newLine ?? ""}</span>
+                  </>
+                )}
+              <span className="diff-code">{line.text}</span>
             </>
           );
           if (!notesFor) {

@@ -63,6 +63,9 @@ struct MockLocalDaemonState {
     disc_seq: u64,
     claude_remaining: f64,
     cleanup_after: String,
+    /// The agents turned off, and how often that changed.
+    disabled: Vec<String>,
+    runtime_revision: u64,
 }
 
 impl MockLocalDaemonState {
@@ -80,6 +83,8 @@ impl MockLocalDaemonState {
             disc_seq: 1,
             claude_remaining: 0.42,
             cleanup_after: "2h".into(),
+            disabled: Vec::new(),
+            runtime_revision: 1,
         }
     }
 
@@ -96,6 +101,7 @@ impl MockLocalDaemonState {
             "os": "macOS",
             "at": now,
             "workspaceCleanup": { "after": self.cleanup_after, "bytes": 0 },
+            "machineSettings": { "runtimePreferences": { "revision": self.runtime_revision, "disabled": self.disabled } },
             "runtimes": [
                 {
                     "id": "claude",
@@ -511,7 +517,22 @@ fn spawn_mock_local_relay(
                                             "disposition": "applied",
                                         })
                                     }
-                                    "runtime_refresh" | "machine_runtime_set" => {
+                                    "machine_runtime_set" if body["ifRevision"] == guard.runtime_revision => {
+                                        let runtime = body["runtime"].as_str().unwrap().to_owned();
+                                        guard.disabled.retain(|id| *id != runtime);
+                                        if body["enabled"] == false {
+                                            guard.disabled.push(runtime);
+                                        }
+                                        guard.runtime_revision += 1;
+                                        extra_disc = Some(guard.build_disc_envelope());
+                                        json!({
+                                            "op": "command_result",
+                                            "replyTo": env.id,
+                                            "outcome": "accepted",
+                                            "disposition": "applied",
+                                        })
+                                    }
+                                    "runtime_refresh" => {
                                         extra_disc = Some(guard.build_disc_envelope());
                                         json!({
                                             "op": "command_result",
@@ -699,6 +720,31 @@ async fn local_direct_mode_wake_crud_restart_readback_and_structured_quota_windo
         .expect("set workspace cleanup");
     assert_eq!(daemon_state.lock().unwrap().cleanup_after, "6h");
     assert_eq!(cleanup().as_deref(), Some("6h"));
+
+    // So does the switch of an agent, with the revision the user saw. An older revision is refused, and only
+    // settings can be sent as a setting.
+    let claude_on = || {
+        let st = engine1.state();
+        let machine = st.machines.iter().find(|m| m.id == daemon_device_id).unwrap();
+        machine.runtimes.iter().find(|r| r.id == RuntimeId::Claude).unwrap().enabled
+    };
+    let switch = |enabled| ClientAction::SetRuntimeEnabled {
+        machine_id: daemon_device_id.clone(),
+        runtime: RuntimeId::Claude,
+        enabled,
+    };
+    engine1.dispatch(switch(false)).await.expect("turn an agent off");
+    assert_eq!(daemon_state.lock().unwrap().disabled, ["claude"]);
+    assert!(!claude_on());
+    engine1.dispatch(switch(true)).await.expect("turn it on again");
+    assert!(daemon_state.lock().unwrap().disabled.is_empty());
+    assert!(claude_on());
+    let change = |command| ClientAction::ChangeMachine { machine_id: daemon_device_id.clone(), command };
+    let stale = json!({ "op": "machine_runtime_set", "runtime": "claude", "enabled": false, "ifRevision": 1 });
+    assert!(engine1.dispatch(change(stale)).await.is_err());
+    let other = json!({ "op": "wake_list" });
+    assert!(matches!(engine1.dispatch(change(other)).await, Err(EngineError::InvalidInput(_))));
+    assert!(claude_on());
 
     // Verify Track 2: Real Wake/Cron CRUD over local-relay.sock
     let created1 = match engine1

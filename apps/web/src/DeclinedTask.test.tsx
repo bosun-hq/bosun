@@ -46,7 +46,7 @@ it("shows the result message of a declined task in Chinese", () => {
       <ThreadScreen source={source} threadId={declined.parentThreadId} showBackButton={false} onBack={vi.fn()} onOpenMachineSettings={vi.fn()} />
     </PreferencesProvider>,
   );
-  const [first, second] = [...container.querySelectorAll(".user-bubble")];
+  const [first, second] = [...container.querySelectorAll('[data-testid^="task-result:"]')];
   expect(first).toHaveTextContent(SUMMARY);
   expect(first).not.toHaveTextContent("The user declined");
   expect(second).toHaveTextContent("Tests fail.");

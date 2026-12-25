@@ -4,6 +4,7 @@ use super::integrity::{is_known_edit, Breach, GrantIntegrity};
 use super::questions::{self, Questions};
 use super::silence::Silence;
 use super::*;
+use crate::approvals::RuleEffect;
 use crate::engine::late_tools::Finish;
 use crate::native_children::NativeChildren;
 use crate::runtimes::agent_group::AgentGroupGuard;
@@ -307,36 +308,12 @@ impl Link {
         self.rules_apply().then_some(Halt::Rules)
     }
 
-    /// The thread's mode as it is now, which can change while a turn runs.
-    fn mode(&self) -> PermissionMode {
-        guard(&self.hooks).interaction_ctx.as_ref().map_or(PermissionMode::ApprovalRequired, |ctx| self.mode_in(ctx))
-    }
-
-    fn mode_in(&self, ctx: &RuntimeInteractionCtx) -> PermissionMode {
+    /// Whether the thread's mode lets a call run without asking the person, by the rules the other runtimes
+    /// follow. Without `auto_edit` every request gets a card.
+    fn runs_by_mode(&self, ctx: &RuntimeInteractionCtx, action: &ApprovalPolicyAction) -> bool {
         let mode = ctx.permissions.thread_mode(&self.thread_id).unwrap_or(ctx.mode);
-        canonical_permission_mode(PermissionMode::strictest(mode, ctx.permissions.mode_cap()))
-    }
-
-    /// Whether the thread's mode allows what the CLI asks, by the policy that answers Claude too. In
-    /// `approval_required` the person sees every request.
-    async fn allowed_by_mode(
-        &self,
-        ctx: &RuntimeInteractionCtx,
-        root: &Path,
-        policy: &mut ApprovalPolicyAction,
-        merged: &Value,
-    ) -> bool {
-        let mode = self.mode_in(ctx);
-        if !matches!(mode, PermissionMode::AutoEdit | PermissionMode::FullAccess) {
-            return false;
-        }
-        let edits = matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create));
-        if edits {
-            // An edit of an unknown shape may touch more than the path it names.
-            policy.path_targets_unknown |= !is_known_edit(merged);
-            crate::runtimes::protected_paths::guard(policy, ctx, root, Some(user_home().join(".gemini"))).await;
-        }
-        ctx.permissions.decide(mode, policy, &self.policy_scope(ctx)) == crate::approvals::RuleEffect::Allow
+        PermissionMode::AutoEdit.within_cap(PermissionMode::strictest(mode, ctx.permissions.mode_cap()))
+            && ctx.permissions.evaluate(PermissionMode::AutoEdit, action, &self.policy_scope(ctx)) == RuleEffect::Allow
     }
 
     fn policy_scope(&self, ctx: &RuntimeInteractionCtx) -> PolicyEvalContext {
@@ -645,13 +622,20 @@ impl Link {
         }
     }
 
-    /// The CLI decides what it asks (§10.5), so a person who wants to be asked is told, once per turn, that
-    /// it did not.
+    /// Whether Bosun would have let the call run without asking.
+    fn would_run(&self, merged: &Value) -> bool {
+        let Some(ctx) = guard(&self.hooks).interaction_ctx.clone() else { return false };
+        let root = ctx.project_root.as_deref().unwrap_or(&self.cwd);
+        let (policy, ..) = build_acp_policy_and_binding(merged, &self.cwd, root, ctx.project_id.as_deref());
+        self.runs_by_mode(&ctx, &policy)
+    }
+
+    /// The CLI decides what it asks (§10.5), so the person is told, once per turn, that it did not.
     fn tell_unasked(&self, call_id: &str, merged: &Value) {
         if ended(merged) == Some(true)
             && matches!(merged["kind"].as_str(), Some("edit" | "delete" | "move" | "execute"))
             && !guard(&self.integrity).has_asked(call_id)
-            && self.mode() == PermissionMode::ApprovalRequired
+            && !self.would_run(merged)
             && !self.told_unasked.swap(true, Ordering::SeqCst)
         {
             self.warn(
@@ -869,15 +853,17 @@ impl Link {
             let bound = bound_action(&merged);
             let (mut policy, kind, label, action, summary, mut detail, exact_key) =
                 build_acp_policy_and_binding(&bound, &self.cwd, &root, ctx.project_id.as_deref());
-            if self.allowed_by_mode(&ctx, &root, &mut policy, &merged).await {
+            if matches!(policy.kind, Some(ActionKind::Edit | ActionKind::Create)) {
+                // An edit of an unknown shape may touch more than the path it names.
+                policy.path_targets_unknown |= !is_known_edit(&merged);
+                crate::runtimes::protected_paths::guard(&mut policy, &ctx, &root, Some(user_home().join(".gemini"))).await;
                 let now = guard(&self.tools).get(&tool).cloned();
                 if now.is_some_and(|now| bound_action(&now) != bound) {
                     continue;
                 }
-                if let Some(halt) = self.fence() {
-                    self.stop(halt).await;
-                }
-                self.answer(&tool, &id, &merged, Some((true, allow_once.as_str()))).await;
+            }
+            if self.runs_by_mode(&ctx, &policy) {
+                self.answer(&tool, &id, &merged, Some((true, &allow_once))).await;
                 return;
             }
 

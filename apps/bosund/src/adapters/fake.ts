@@ -8,6 +8,7 @@
 // - `lost`: like Codex losing the connection mid-handoff (#90): `ok: true`, no delivered `user_message`, the
 //   run fails, delivery is unknown;
 // - `die`: the runtime establishes its session, then its process dies: the run fails and the adapter closes;
+// - `stream N MS`: replies with N numbers, one every MS milliseconds;
 // - `big N`: replies with N two-byte characters;
 // - anything else: streams `echo: <text>` and completes.
 // Messages batched into one start are all delivered to that run; the first one decides what it does.
@@ -52,6 +53,8 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
   readonly delivered: UserInput[] = [];
   /** Item ids of every `startRun` call, delivered or not. */
   readonly starts: string[] = [];
+  /** When each part of a `stream` reply was written, by `performance.now()`. */
+  readonly streamed: number[] = [];
   closed = false;
 
   private run: Run | null = null;
@@ -145,7 +148,26 @@ export class FakeRuntimeAdapter implements RuntimeAdapter {
       this.finish(run, "completed");
       return;
     }
+    if (text.startsWith("stream ")) {
+      void this.stream(run, ...text.split(" ").slice(1).map(Number) as [number, number]);
+      return;
+    }
     this.reply(run, `echo: ${text}`);
+    this.finish(run, "completed");
+  }
+
+  private async stream(run: Run, count: number, everyMs: number): Promise<void> {
+    const item = this.newId("itm");
+    let text = "";
+    for (let idx = 0; idx < count && !run.finished; idx++) {
+      const word = `${idx} `;
+      text += word;
+      this.config.sink.frame({ kind: "delta", item, part: "text", idx, text: word });
+      this.streamed.push(performance.now());
+      await Bun.sleep(everyMs);
+    }
+    if (run.finished) return;
+    this.put(run, item, "assistant_message", "completed", { text, phase: "final" });
     this.finish(run, "completed");
   }
 

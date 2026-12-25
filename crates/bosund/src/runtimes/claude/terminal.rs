@@ -23,13 +23,17 @@ pub(super) async fn has_session_open(session: &str, executable: &Path, state: &P
     })
 }
 
-/// Whether surely no Claude Code runs, in any session: a terminal can switch sessions without a trace in
+/// Whether surely no Claude Code runs, in any session, apart from the ones Bosun started: a terminal can switch sessions without a trace in
 /// its arguments.
 pub(crate) async fn none_runs(executable: &Path) -> bool {
     let Ok(real) = std::fs::canonicalize(executable) else { return false };
-    let Some(processes) = ps("comm=").await.filter(|out| out.ends_with('\n')) else { return false };
+    let Some(processes) = ps("pid=,comm=").await.filter(|out| out.ends_with('\n')) else { return false };
     let names = [executable.file_name(), real.file_name()];
-    !processes.lines().any(|line| names.contains(&Path::new(line.trim()).file_name()))
+    !processes.lines().any(|line| {
+        let (pid, command) = line.trim().split_once(char::is_whitespace).unwrap_or(("", line));
+        names.contains(&Path::new(command.trim()).file_name())
+            && !pid.parse().is_ok_and(crate::agent_session::is_agent)
+    })
 }
 
 async fn ps(columns: &str) -> Option<String> {

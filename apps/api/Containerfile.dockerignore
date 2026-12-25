@@ -12,6 +12,10 @@
 !apps/api/drizzle/meta/
 !apps/api/drizzle/meta/_journal.json
 !packages/
+!packages/cluster/
+!packages/cluster/package.json
+!packages/cluster/src/
+!packages/cluster/src/**
 !packages/crypto/
 !packages/crypto/package.json
 !packages/crypto/src/

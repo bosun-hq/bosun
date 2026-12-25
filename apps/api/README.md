@@ -1,7 +1,7 @@
 # Bosun API service (`bosun-api`) operations
 
-`GET /health` returns `200 ok` once the store is open and `503` while shutdown
-drains admitted writes. `GET /` returns `200 bosun-api`. In loopback development,
+`GET /health` and `GET /health/ready` return `200 ok` once the store is open, and
+`503` while the service starts, shuts down or cannot reach a configured Redis. `GET /health/live` returns `200` as long as the process can answer. `GET /` returns `200 bosun-api`. In loopback development,
 `GET /metrics` serves aggregate process counters and gauges without labels.
 Neither mode sends telemetry.
 
@@ -34,10 +34,15 @@ ownership of its database objects so startup can apply versioned Drizzle
 migrations and create indexes in the target's `public` schema. Set
 `BOSUN_API_DATABASE_URL_FILE` to a mounted secret file containing the URL. Configure the connection to verify the server's
 certificate when using TLS and use the hostname covered by that certificate.
-Keep the account service at one replica and connect directly to PostgreSQL or use
-session pooling. The process holds a PostgreSQL advisory lock for its
-lifetime. Socket routing, subscriptions, and live pairing rendezvous are
-local to the account process.
+Without Redis, run exactly one replica. The process holds an exclusive PostgreSQL
+advisory lock for its lifetime, and a second one waits until it ends.
+
+To run several replicas, set `BOSUN_API_REDIS_URL_FILE` to a mounted file with
+the URL of the Redis they share. They then hold the lock together and share
+socket routing, subscriptions, pairing and limits. Behind PgBouncer in
+transaction mode, set `BOSUN_API_PG_POOL_MODE=transaction`. Read
+[Running several replicas](../../docs/high-availability.md) for the settings,
+updates, failures and the first change from a single instance.
 
 Production account sign-in also requires `BOSUN_API_ORIGIN` and
 `BETTER_AUTH_SECRET_FILE`. The sign-in and attachment options below list the
@@ -144,7 +149,7 @@ account's capability available.
    must include signed device-list history through the markers' checkpoints.
    Keep ingress fenced if the trusted export or required history is unavailable.
    A normal start without either setting assumes a current database.
-3. Startup takes exclusive PostgreSQL ownership and commits the terminal fences,
+3. Start one process for the restore. It takes exclusive PostgreSQL ownership and commits the terminal fences,
    database purge, exact pending object work and recovery receipt before binding
    the listener. A retry with the same export keeps durable cleanup progress.
    Keep the original object namespace and recovery-compatible bucket. Provide
@@ -165,7 +170,7 @@ account's capability available.
 | 32 incoming messages/second per pair socket, burst 32 | `1013 message rate limit` |
 | 250 admitted messages/second per account (or for the shared-token development namespace), burst 500 | `1013 message rate limit` |
 | 1,000 admitted messages/second across those namespaces, burst 2,000 | `1013 message rate limit` |
-| 32 pending handlers or 4 MiB of pending message payload per socket | `1013 pending message limit` |
+| 256 pending handlers or 4 MiB of pending message payload per socket | `1013 pending message limit` |
 | 256 thread and account subscriptions combined per socket | Scoped `subscription_limit` error with existing subscriptions still active |
 | 1 MiB inbound WebSocket message, or 2 MiB for device-authenticated `meta_publish` | WebSocket message rejected |
 | 4 MiB Bun send buffer threshold per socket | `1013 backpressure` if a required send is dropped |
@@ -332,7 +337,9 @@ The account service offers recovery-code rotation after verifying an independent
 checkpoint witness. Mount a private persistent directory owned by the account
 service. Keep it outside the PostgreSQL backup and restore boundary. The service
 needs write access to that directory for the witness's rollback journal. Use
-one serving writer under the existing PostgreSQL advisory lease.
+one serving writer under the existing PostgreSQL advisory lease, or replicas on
+one host that all mount this directory from its local disk. With replicas on
+several hosts, leave the witness unset. Rotation is then not offered.
 
 Create the witness once in a fresh deployment that has no recorded rotations.
 Run the repository's pinned Bun with the same user that will run the account

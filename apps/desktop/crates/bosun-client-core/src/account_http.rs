@@ -224,22 +224,14 @@ pub fn normalize_service_endpoints(raw: &str) -> Result<(String, String), Accoun
     Ok((http_origin, ws_url))
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PasskeyInfo {
-    pub id: String,
-    pub name: Option<String>,
-    pub created_at: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct LoginMethodsResponse {
-    pub email: Option<String>,
-    #[serde(default)]
-    pub passkeys: Vec<PasskeyInfo>,
-    #[serde(default)]
-    pub github: bool,
+/// An answer of the sign-in method routes. A refusal is an answer too: the page words it.
+#[derive(Clone)]
+pub struct LoginMethodsReply {
+    pub status: u16,
+    pub body: Value,
+    pub retry_after: Option<u64>,
+    /// The session cookie a fresh sign-in or a changed address came with.
+    pub session: Option<String>,
 }
 
 /// Stateless HTTP client for Bosun `apps/account` authentication and enrollment routes.
@@ -559,20 +551,40 @@ impl AccountHttpClient {
         Ok(())
     }
 
-    /// `GET /v0/account/login-methods`
-    pub async fn list_login_methods(
+    /// `/v0/account/login-methods{operation}`: `GET` without an operation, `POST` with one.
+    pub async fn login_methods(
         &self,
-        session_cookie: &str,
-    ) -> Result<LoginMethodsResponse, AccountHttpError> {
-        let url = self.endpoint("/v0/account/login-methods")?;
-        let resp = self
-            .http
-            .get(url)
-            .header(header::ACCEPT, "application/json")
-            .header(header::COOKIE, session_cookie)
-            .send()
-            .await?;
-        parse_json_response(resp).await
+        operation: &str,
+        session_cookie: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<LoginMethodsReply, AccountHttpError> {
+        let url = self.endpoint(&format!("/v0/account/login-methods{operation}"))?;
+        let mut request = if operation.is_empty() {
+            self.http.get(url)
+        } else {
+            self.http.post(url).json(body.unwrap_or(&json!({})))
+        }
+        .header(header::ACCEPT, "application/json")
+        .header(header::ORIGIN, &self.origin);
+        if let Some(cookie) = session_cookie {
+            request = request.header(header::COOKIE, cookie);
+        }
+        let resp = request.send().await?;
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()?.parse().ok());
+        let session = extract_session_cookie(resp.headers())
+            .filter(|c| resp.status().is_success() && c.contains("better-auth.session_token="));
+        let text = resp.text().await?;
+        Ok(LoginMethodsReply {
+            status,
+            // A server without these routes answers with something else than JSON.
+            body: serde_json::from_str(&text).unwrap_or(Value::Null),
+            retry_after,
+            session,
+        })
     }
 
     /// `POST /api/auth/sign-out`

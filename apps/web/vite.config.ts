@@ -271,7 +271,7 @@ export default defineConfig(({ command, mode }) => {
         output: {
           manualChunks: {
             vendor: ["react", "react-dom", "lucide-react"],
-            markdown: ["react-markdown", "remark-gfm", "remark-cjk-friendly", "highlight.js"],
+            markdown: ["react-markdown", "remark-gfm", "remark-cjk-friendly", "highlight.js", "lowlight", "katex"],
           },
         },
       },

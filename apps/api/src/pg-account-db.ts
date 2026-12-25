@@ -121,9 +121,17 @@ export function pgAccountDb(db: BunSQLDatabase, registration: Registration) {
       return (await db.select().from(accountKeyVaults)
         .where(and(eq(accountKeyVaults.account, accountId), eq(accountKeyVaults.slot, slot))).limit(1))[0] ?? null;
     },
-    async putVault(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number) {
-      await db.insert(accountKeyVaults).values({ account: accountId, slot, generation, envelope, updatedAt })
-        .onConflictDoUpdate({ target: [accountKeyVaults.account, accountKeyVaults.slot], set: { generation, envelope, updatedAt } });
+    /** Writes the slot only while it still holds `prior`. */
+    async putVault(accountId: string, slot: string, generation: number, envelope: string, updatedAt: number, prior: string | undefined) {
+      return db.transaction(async tx => {
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended('bosun:account:' || ${accountId}::text, 0))`);
+        const [current] = await tx.select({ envelope: accountKeyVaults.envelope }).from(accountKeyVaults)
+          .where(and(eq(accountKeyVaults.account, accountId), eq(accountKeyVaults.slot, slot))).limit(1);
+        if (current?.envelope !== prior) return false;
+        await tx.insert(accountKeyVaults).values({ account: accountId, slot, generation, envelope, updatedAt })
+          .onConflictDoUpdate({ target: [accountKeyVaults.account, accountKeyVaults.slot], set: { generation, envelope, updatedAt } });
+        return true;
+      });
     },
     async deleteVault(accountId: string, slot?: string) {
       if (slot) {

@@ -121,25 +121,31 @@ export function strictestMode(...modes: (PermissionMode | undefined)[]): Permiss
   return known.reduce((a, b) => (MODE_RANK[b] < MODE_RANK[a] ? b : a), "full_access" as PermissionMode);
 }
 
-export function permissionModesUpTo(ceiling: PermissionMode): PermissionMode[] {
+/** The modes a runtime offers up to `ceiling`. Antigravity can't be kept to reading. */
+export function permissionModesUpTo(ceiling: PermissionMode, runtime?: RuntimeId | RuntimeLabel): PermissionMode[] {
   const maxIndex = PERMISSION_MODE_ORDER.indexOf(ceiling);
-  if (maxIndex < 0) return ["read_only", "approval_required"];
-  return PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
+  const modes: PermissionMode[] = maxIndex < 0 ? ["read_only", "approval_required"] : PERMISSION_MODE_ORDER.slice(0, maxIndex + 1);
+  return runtime === "agy" || runtime === "Antigravity" ? modes.filter(mode => mode !== "read_only") : modes;
 }
 
-/** The widest mode a runtime may get on a machine. A daemon that names no modes for Antigravity only lets it ask. */
-export function runtimeModeCap(
+/** The widest mode `machine` runs `runtime` in. One that says nothing about Antigravity is older and runs it only with approval. */
+export function modeCeiling(
   machine: Pick<Machine, "permissionCap" | "permissionCaps"> | null | undefined,
-  runtimeId: RuntimeId,
-): PermissionMode | undefined {
-  return machine?.permissionCaps?.[runtimeId]
-    ?? (runtimeId === ANTIGRAVITY && machine ? "approval_required" : machine?.permissionCap);
+  runtime: RuntimeId,
+): PermissionMode {
+  const own = machine?.permissionCaps?.[runtime];
+  if (own) return own;
+  return runtime === "agy" ? "approval_required" : machine?.permissionCap ?? "full_access";
 }
 
-/** The modes a person can pick. Antigravity never asks for everything, so it can't be held to reading. */
-export function runtimeModes(runtime: RuntimeId | RuntimeLabel | undefined, ceiling: PermissionMode): PermissionMode[] {
-  const modes = permissionModesUpTo(ceiling);
-  return runtime === ANTIGRAVITY || runtime === "Antigravity" ? modes.filter(mode => mode !== "read_only") : modes;
+/** The mode a new thread of `runtime` gets on `machine` when `wanted` is asked for. */
+export function startingMode(
+  machine: Parameters<typeof modeCeiling>[0],
+  runtime: RuntimeId,
+  wanted: PermissionMode = "auto_edit",
+): PermissionMode {
+  const mode = strictestMode(wanted, modeCeiling(machine, runtime));
+  return runtime === "agy" && mode === "read_only" ? "approval_required" : mode;
 }
 
 export interface ExtendedRuntimeSummary extends RuntimeSummary {

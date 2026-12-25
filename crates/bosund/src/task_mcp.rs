@@ -42,7 +42,7 @@ use crate::protocol::{
 };
 use crate::runtimes::{new_interaction_id, TaskMcpEndpointConfig};
 use crate::thread_ops::{
-    normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
+    mode_cap_for_runtime, normalize_permission_mode, parse_model_effort, permission_mode_wire_str,
     profile_for_runtime, AttachmentMeta,
 };
 use crate::artifacts::{artifact_tool_catalog, ARTIFACT_TOOLS};
@@ -1815,6 +1815,18 @@ fn peer_mode_cap(inv: &Value) -> PermissionMode {
     cap
 }
 
+/// The widest mode a peer runs `runtime` in. One that says nothing about a profile runtime is older and
+/// runs it only with approval.
+fn peer_runtime_cap(inv: &Value, runtime: RuntimeId) -> PermissionMode {
+    if profile_for_runtime(runtime).is_none() {
+        return mode_cap_for_runtime(runtime);
+    }
+    inv["permissionCaps"][runtime.as_str()]["cap"]
+        .as_str()
+        .and_then(normalize_permission_mode)
+        .map_or(PermissionMode::ApprovalRequired, |cap| PermissionMode::strictest(cap, mode_cap_for_runtime(runtime)))
+}
+
 fn validate_remote_runtime_and_model(
     inv: &Value,
     runtime: RuntimeId,
@@ -1895,6 +1907,8 @@ pub(crate) struct ResolvedTarget {
     pub(crate) project_id: String,
     pub(crate) same_workspace: bool,
     pub(crate) cap: PermissionMode,
+    /// The widest mode the target runs the runtime in. A wider request is narrowed to it, not refused.
+    pub(crate) runtime_cap: PermissionMode,
     pub(crate) trusted: bool,
     pub(crate) has_peer_inventory: bool,
 }
@@ -1929,6 +1943,7 @@ impl<'a> TargetChecks<'a> {
         let account = shared.current_account_id();
         let profile = profile_for_runtime(runtime);
         let is_local = target == shared.identity.device;
+        let mut runtime_cap = mode_cap_for_runtime(runtime);
         let (project_id, same_workspace, cap, trusted, has_peer_inventory) =
             if is_local {
                 if self.local_reject {
@@ -1991,12 +2006,7 @@ impl<'a> TargetChecks<'a> {
                     shared.permissions.mode_cap(),
                     peer_mode_cap(&peer_inv.inventory),
                 );
-                // A daemon that names no modes for Antigravity takes only this one.
-                let cap = if runtime == RuntimeId::Agy && peer_inv.inventory.pointer("/permissionCaps/agy").is_none() {
-                    PermissionMode::strictest(cap, PermissionMode::ApprovalRequired)
-                } else {
-                    cap
-                };
+                runtime_cap = peer_runtime_cap(&peer_inv.inventory, runtime);
                 let trusted = peer_dec == "accept" || (rp.trusted_auto_accept && peer_dec != "ask");
                 (pid, false, cap, trusted, true)
             } else {
@@ -2030,9 +2040,10 @@ impl<'a> TargetChecks<'a> {
                 if !rp.projects.is_empty() && !rp.projects.iter().any(|p| p == project_raw) {
                     return Err(("unknown_project", "project ID is not registered on remote machine"));
                 }
+                runtime_cap = peer_runtime_cap(&Value::Null, runtime);
                 (project_raw.to_owned(), false, rp.cap, rp.trusted_auto_accept, false)
             };
-        Ok(ResolvedTarget { project_id, same_workspace, cap, trusted, has_peer_inventory })
+        Ok(ResolvedTarget { project_id, same_workspace, cap, runtime_cap, trusted, has_peer_inventory })
     }
 }
 
@@ -2158,6 +2169,7 @@ async fn handle_spawn_batch(
             project_id,
             same_workspace,
             cap: target_cap,
+            runtime_cap,
             trusted: target_trusted_auto_accept,
             has_peer_inventory,
         } = match checks.resolve(target, project_raw, runtime, model.as_deref()) {
@@ -2176,8 +2188,11 @@ async fn handle_spawn_batch(
         }
         let requested_mode = explicit_mode.unwrap_or(current_mode);
 
-        // Narrow child mode by live caller mode and target machine/peer cap.
-        let cap = PermissionMode::strictest(current_mode, target_cap);
+        // Narrow child mode by live caller mode, target machine/peer cap, and what the runtime offers there.
+        let cap = PermissionMode::strictest(
+            PermissionMode::strictest(current_mode, target_cap),
+            runtime_cap,
+        );
         let effective_mode = PermissionMode::strictest(requested_mode, cap);
 
         let choice = |key: &str| match obj.get(key) {
@@ -3079,7 +3094,7 @@ async fn handle_retry_task(
             }
             entry.effective_mode = mode;
         }
-        for cap in [current_mode, resolved.cap] {
+        for cap in [current_mode, resolved.cap, resolved.runtime_cap] {
             entry.effective_mode = PermissionMode::strictest(entry.effective_mode, cap);
         }
         entry.project_id = resolved.project_id;
@@ -3267,6 +3282,21 @@ mod tests {
         for expected in BOSUN_TASK_TOOLS {
             assert!(names.contains(expected), "missing tool {expected}");
         }
+    }
+
+    #[test]
+    fn a_peer_runs_antigravity_only_as_far_as_it_says() {
+        let caps = |cap: &str| json!({ "permissionCaps": { "agy": { "cap": cap }, "claude": { "cap": "full_access" } } });
+        for (inventory, cap) in [
+            (json!({}), PermissionMode::ApprovalRequired),
+            (json!({ "permissionCaps": { "claude": { "cap": "full_access" } } }), PermissionMode::ApprovalRequired),
+            (caps("auto_edit"), PermissionMode::AutoEdit),
+            (caps("full_access"), PermissionMode::AutoEdit),
+            (caps("approval_required"), PermissionMode::ApprovalRequired),
+        ] {
+            assert_eq!(peer_runtime_cap(&inventory, RuntimeId::Agy), cap, "{inventory}");
+        }
+        assert_eq!(peer_runtime_cap(&json!({}), RuntimeId::Claude), PermissionMode::FullAccess);
     }
 
     #[test]

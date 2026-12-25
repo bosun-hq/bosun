@@ -18,11 +18,10 @@ use crate::config::user_home;
 use crate::native_fork::is_uuid;
 use crate::native_history::claude_home;
 use crate::protocol::RuntimeId;
-use crate::runtimes::claude::terminal::none_runs;
+use crate::runtimes::claude::{signed_in_account, terminal::none_runs};
 use crate::runtimes::discovery::find_runtime_binary;
 use crate::service::uuid_v4;
 use crate::thread_move::RemoveFile;
-use crate::usage_history::read_local_active_accounts_from_disk_filtered;
 
 const MAX_FILES: usize = 50;
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -64,10 +63,6 @@ impl Local {
     }
 }
 
-fn account() -> Option<String> {
-    read_local_active_accounts_from_disk_filtered(Some(&[RuntimeId::Claude])).remove(&RuntimeId::Claude)
-}
-
 /// Checks that the session can be branched. The branch is made by the first turn.
 pub(crate) async fn prepare(import: &NativeImport, cwd: &Path) -> Option<String> {
     let local = Local::find()?;
@@ -77,7 +72,7 @@ pub(crate) async fn prepare(import: &NativeImport, cwd: &Path) -> Option<String>
         lines: import.through,
         digest: import.digest.clone(),
         state: local.state.clone(),
-        account: account(),
+        account: signed_in_account(),
         attempt: None,
     };
     let (_, files) = scan(&fork)?;
@@ -123,7 +118,7 @@ pub(crate) async fn branch(fork: &mut Fork, local: &Local, save: &impl Fn(&Fork)
 impl Fork {
     /// The source, when it is exactly the conversation that was imported and nobody works in it.
     async fn verify(&self, local: &Local, file: &Found) -> Option<Transcript> {
-        (local.state == self.state && account() == self.account).then_some(())?;
+        (local.state == self.state && signed_in_account() == self.account).then_some(())?;
         (file.changed <= SystemTime::now() - QUIET).then_some(())?;
         none_runs(&local.executable).await.then_some(())?;
         let source = read(file)?;
@@ -178,7 +173,7 @@ fn own_directory(path: &Path) -> Option<(u64, u64)> {
 }
 
 /// The name of Claude Code's directory for `cwd`. It counts in UTF-16, like JavaScript.
-fn project_key(cwd: &Path) -> Option<String> {
+pub(crate) fn project_key(cwd: &Path) -> Option<String> {
     let units: Vec<u16> = cwd.to_str()?.encode_utf16().collect();
     let plain = |unit: &u16| u8::try_from(*unit).ok().filter(u8::is_ascii_alphanumeric).map_or('-', char::from);
     let mut key: String = units.iter().map(plain).collect();

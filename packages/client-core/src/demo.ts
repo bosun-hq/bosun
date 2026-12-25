@@ -9,7 +9,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
-import { PERMISSION_MODE_META, runtimeMeta } from "./models/runtime-visibility.ts";
+import { PERMISSION_MODE_META, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { usageConsentRequests } from "./models/usage-history.ts";
 import type {
   BrowserShareSessionRecord,
@@ -63,6 +63,7 @@ import type {
   WaitingMessage,
   WebPushRegistrationPayload,
 } from "./types.ts";
+import { demoLoginMethods, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { applyContextEdits, diffContext } from "./models/context-edits.ts";
 import { EMPTY_PROJECT_CONTEXT, type ProjectContext } from "./models/project-context.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
@@ -333,7 +334,7 @@ export class DemoDataSource implements BosunDataSource {
         lastSeen: "刚刚",
         lastSeenAt: t - 12_000,
         workspaceCleanup: "24h",
-        permissionCaps: { claude: "full_access", codex: "full_access", agy: "full_access" },
+        permissionCaps: { agy: "auto_edit" },
         supportsWorktree: true,
         supportsScratch: true,
         supportsProjectChat: true,
@@ -1009,6 +1010,10 @@ export class DemoDataSource implements BosunDataSource {
       queued: [],
       contextUsedTokens: 21_400,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: [],
       items: [
         say("user", "itm_pm_u1", 64, "登录页在小屏上按钮被挡住了，修一下"),
@@ -1111,6 +1116,10 @@ export class DemoDataSource implements BosunDataSource {
       ],
       contextUsedTokens: 64_200,
       contextLimitTokens: 200_000,
+      runUsage: [
+        { id: "use_1", ts: t - 40 * MINUTE, input: 182_400, cachedInput: 141_000, output: 9_300, costUsd: 0.41 },
+        { id: "use_2", ts: t - 3 * MINUTE, input: 64_200, cachedInput: 51_800, output: 4_120, costUsd: 0.16 },
+      ],
       changedFiles: ["apps/push/src/webpush.ts", "apps/push/src/vapid.ts", "packages/identity/src/push.ts"],
       items: [
         {
@@ -1915,6 +1924,7 @@ export function deriveWebPushCekAndNonce(
     const snap = this.threadsMap.get(threadId);
     if (!snap) return undefined;
     return {
+      ...snap,
       summary: { ...snap.summary, location: { ...snap.summary.location }, waiting: [...snap.summary.waiting] },
       items: [...snap.items],
       queued: [...snap.queued],
@@ -2186,6 +2196,13 @@ export function deriveWebPushCekAndNonce(
         cacheSavingsAvailable: true,
       },
     };
+  }
+
+  private readonly login = demoLoginMethods(() => this.emit({ type: "devices" }));
+  readonly loginMethods: LoginMethodsPort = this.login.port;
+
+  account(): AccountProfile {
+    return profileOf(this.login.list());
   }
 
   devices(): DeviceRosterItem[] {
@@ -2668,7 +2685,7 @@ export function deriveWebPushCekAndNonce(
     const id = input.id?.thread ?? `thr_${ts.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const title = input.title || input.text.trim().split("\n")[0]?.slice(0, 48) || "新建对话";
 
-    const effectiveMode: PermissionMode = input.permissionMode ?? "auto_edit";
+    const effectiveMode = startingMode(machine, input.runtimeId, input.permissionMode);
 
     const snap: ThreadSnapshot = {
       summary: {
@@ -2833,6 +2850,20 @@ export function deriveWebPushCekAndNonce(
     const machine = this.machinesList.find(m => m.id === machineId);
     if (!machine?.taskPolicy) return;
     machine.taskPolicy = applyTaskPolicyEdit(machine.taskPolicy, edit);
+    this.emit({ type: "machines" });
+  }
+
+  async setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (!machine) return;
+    const others = (machine.disabledRuntimes ?? []).filter(id => id !== runtime);
+    machine.disabledRuntimes = enabled ? others : [...others, runtime];
+    this.emit({ type: "machines" });
+  }
+
+  async setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    const machine = this.machinesList.find(m => m.id === machineId);
+    if (machine?.runtimeUpdateChecks) machine.runtimeUpdateChecks = { ...machine.runtimeUpdateChecks, enabled };
     this.emit({ type: "machines" });
   }
 

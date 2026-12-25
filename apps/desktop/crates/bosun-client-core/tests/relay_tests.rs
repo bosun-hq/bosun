@@ -1009,14 +1009,16 @@ async fn live_verified_receive_path_plan_subtask_cap_and_reconnect_dedup() {
                     "healthy": true,
                     "version": "0.104.0",
                     "models": [{ "id": "gpt-5.3-codex", "label": "GPT-5.3 Codex", "default": true }]
-                }
+                },
+                { "id": "agy", "installed": true, "login": "logged_in", "healthy": true, "version": "1.6.4" }
             ],
             "projects": [
                 { "id": "prj_bosun", "name": "bosun", "path": "/Users/dev/bosun", "branch": "main" }
             ],
             "permissionCaps": {
                 "claude": { "cap": "approval_required", "modes": ["read_only", "approval_required"] },
-                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] }
+                "codex": { "cap": "auto_edit", "modes": ["read_only", "approval_required", "auto_edit"] },
+                "agy": { "cap": "auto_edit", "modes": ["approval_required", "auto_edit"] }
             },
             "machineSettings": {
                 "taskPolicy": { "cap": "auto_edit", "localCap": "auto_edit" }
@@ -1596,6 +1598,8 @@ async fn live_verified_receive_path_plan_subtask_cap_and_reconnect_dedup() {
         .find(|r| r.id == RuntimeId::Codex)
         .unwrap();
     assert_eq!(codex_rt.permission_cap, Some(PermissionMode::AutoEdit));
+    let agy_rt = studio.runtimes.iter().find(|r| r.id == RuntimeId::Agy).unwrap();
+    assert_eq!(agy_rt.permission_cap, Some(PermissionMode::AutoEdit));
     assert_eq!(st.projects.len(), 1);
     assert_eq!(st.projects[0].id, "prj_bosun");
 

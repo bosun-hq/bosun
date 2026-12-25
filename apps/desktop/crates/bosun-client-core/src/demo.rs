@@ -42,6 +42,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
+            reported: None,
             last_seen_ms: DEMO_BASE_TS,
             runtimes: vec![
                 RuntimeStatusView {
@@ -64,6 +65,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![
                         ModelOptionView {
                             id: "claude-sonnet-4-6".into(),
@@ -109,6 +111,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![
                         ModelOptionView {
                             id: "gpt-5.3-codex".into(),
@@ -145,7 +148,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     version: Some("1.4.2".into()),
                     status_detail: Some("Sign in required".into()),
                     default_model: Some("gemini-2.5-pro".into()),
-                    permission_cap: Some(PermissionMode::FullAccess),
+                    permission_cap: Some(PermissionMode::AutoEdit),
                     remaining_fraction: None,
                     limited: false,
                     observed_at_ms: None,
@@ -155,6 +158,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![ModelOptionView {
                         id: "gemini-2.5-pro".into(),
                         label: "Gemini 2.5 Pro".into(),
@@ -187,6 +191,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             permission_cap: Some(PermissionMode::AutoEdit),
             usage: None,
             workspace_cleanup: None,
+            reported: None,
             last_seen_ms: DEMO_BASE_TS - 12_000,
             runtimes: vec![
                 RuntimeStatusView {
@@ -209,6 +214,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![ModelOptionView {
                         id: "claude-sonnet-4-6".into(),
                         label: "Claude Sonnet 4.6".into(),
@@ -242,6 +248,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                     quota_error: None,
                     login_probe_failed: false,
                     api_key_auth: false,
+                    reported: None,
                     models: vec![],
                 },
             ],
@@ -314,6 +321,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_u1".into(),
                 text: "Port the native crypto, SQLCipher store, and loopback artifact host into `bosun-client-core` with zero `nsh-core` dependencies.".into(),
                 attachments: vec!["gpui-and-web-migration.md".into()],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 240_000,
             },
             TimelineItemView::Reasoning {
@@ -332,6 +341,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 output: Some("running 6 tests\ntest crypto_vectors_match_byte_for_byte ... ok\ntest result: ok. 6 passed; 0 failed".into()),
                 status: "completed".into(),
                 duration_ms: Some(2_310),
+                record: None,
                 ts_ms: DEMO_BASE_TS - 210_000,
             },
             TimelineItemView::FileEdit {
@@ -342,6 +352,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 diff: "@@ -182,6 +182,12 @@\n+pub fn open_in_system_browser(url: &str) -> Result<(), ArtifactHostError> {\n+    let validated = validate_browser_url(url)?;\n+    launch_os_browser(validated.as_str())\n+}\n".into(),
                 additions: 48,
                 deletions: 6,
+                moved_to: None,
+                truncated: false,
+                status: None,
                 ts_ms: DEMO_BASE_TS - 180_000,
             },
             TimelineItemView::AssistantMessage {
@@ -368,6 +381,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_apr1".into(),
                 request_id: "apr_cargo_test".into(),
                 bind: Some("bind_demo_apr1".into()),
+                profile: None,
                 tool: "bash".into(),
                 title: "Run workspace test suite".into(),
                 approval_type: Some("command".into()),
@@ -387,6 +401,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_apr2".into(),
                 request_id: "apr_clippy_check".into(),
                 bind: Some("bind_demo_apr2".into()),
+                profile: None,
                 tool: "bash".into(),
                 title: "Run clippy lints across desktop crates".into(),
                 approval_type: Some("command".into()),
@@ -500,6 +515,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         }],
         context_used_tokens: 72_513,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![
             "apps/desktop/Cargo.toml".into(),
             "apps/desktop/crates/bosun-crypto/src/primitives.rs".into(),
@@ -541,6 +557,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_m_u1".into(),
                 text: "Ensure the PWA composer handles 400KB paste promotion and safe-area bottom insets on iOS.".into(),
                 attachments: vec![],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 90_000,
             },
             TimelineItemView::AssistantMessage {
@@ -559,6 +577,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 41_200,
         context_limit_tokens: 272_000,
+        run_usage: vec![],
         changed_files: vec!["apps/web/src/components/Composer.tsx".into()],
     };
 
@@ -595,6 +614,8 @@ pub(crate) fn build_demo_world() -> DemoWorld {
                 id: "itm_s_u1".into(),
                 text: "Benchmark SQLCipher FTS5 trigram search and short CJK queries like 中文搜索.".into(),
                 attachments: vec![],
+                files: vec![],
+                steer: false,
                 ts_ms: DEMO_BASE_TS - 3_700_000,
             },
             TimelineItemView::AssistantMessage {
@@ -613,6 +634,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 18_900,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![],
     };
 
@@ -658,6 +680,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         queued_messages: vec![],
         context_used_tokens: 4_120,
         context_limit_tokens: 200_000,
+        run_usage: vec![],
         changed_files: vec![],
     };
 

@@ -17,9 +17,9 @@ export function runStage({ summary, items }: Pick<ThreadSnapshot, "summary" | "i
 
 export function runStageText(stage: RunStage, runtime: string): string {
   switch (stage) {
-    case "starting": return `正在启动 ${runtime}…`;
-    case "thinking": return "正在思考…";
-    case "tool": return "正在使用工具…";
-    case "replying": return "正在回复…";
+    case "starting": return `正在启动 ${runtime}`;
+    case "thinking": return "思考中";
+    case "tool": return "正在使用工具";
+    case "replying": return "正在回复";
   }
 }

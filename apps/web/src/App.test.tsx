@@ -87,28 +87,39 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
     expect(screen.queryByTestId("mode-sheet")).not.toBeInTheDocument();
 
-    const pickRuntime = (name: string) => {
-      fireEvent.click(screen.getByTestId("model-trigger"));
-      fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name }));
-      fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
-    };
-    pickRuntime("Antigravity");
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
+    // Antigravity starts in 自动编辑 too. It offers no 只读 and no 完全放行.
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
+    const agyModelBtn = within(screen.getByTestId("model-sheet"))
+      .getAllByTestId(/^model-option:/)[0]!;
+    fireEvent.click(agyModelBtn);
+    fireEvent.click(screen.getByLabelText("关闭"));
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("由 Antigravity 自己决定");
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    expect(screen.getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:approval_required", "mode-option:auto_edit", "mode-option:full_access",
+    expect(screen.getAllByTestId(/^mode-option:/).map(el => el.dataset.testid)).toEqual([
+      "mode-option:approval_required",
+      "mode-option:auto_edit",
     ]);
-    expect(document.body.textContent).not.toMatch(/agy_native_default|approval_required|原生配置/);
-    fireEvent.click(screen.getByTestId("mode-option:approval_required"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认");
-    fireEvent.click(screen.getByTestId("mode-trigger"));
-    fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
+    fireEvent.click(screen.getByLabelText("关闭"));
 
-    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Antigravity by itself" } });
+    // Switching back to Claude keeps 自动编辑
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
+    fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+
+    fireEvent.click(screen.getByTestId("model-trigger"));
+    fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
+    fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
+    fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Verify agy profile thread" } });
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {
-      const thread = demo.threads().find(t => t.title.includes("Antigravity by itself"));
-      expect(thread?.location).toMatchObject({ runtimeId: "agy", permissionMode: "auto_edit" });
+      const agyThread = demo.threads().find(t => t.title.includes("Verify agy profile thread"));
+      expect(agyThread?.location.runtimeId).toBe("agy");
+      expect(agyThread?.location.permissionMode).toBe("auto_edit");
     });
 
     demo.close();
@@ -124,8 +135,9 @@ describe("Bosun Mobile Web PWA", () => {
     // Orange sticky approval banner removed per original `apps/client/src/ui/ThreadView.tsx`
     expect(screen.queryByTestId("approval-jump-bar")).not.toBeInTheDocument();
 
-    // Failed tool step auto-expanded with exit code 1
-    expect(screen.getByText(/exit code 1/i)).toBeInTheDocument();
+    // The failed tool step is open
+    expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("退出码 1");
+    expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("AssertionError");
 
     // Consolidated approval card renders structured scopeSummary
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("合并范围确认");
@@ -324,17 +336,16 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Switch chart style to stacked in Settings -> Appearance, then return to Usage
     fireEvent.click(screen.getByTestId("tab:settings"));
-    fireEvent.click(screen.getByTestId("settings-row-appearance"));
-    const chartSeg = screen.getByTestId("chart-style-segments");
-    fireEvent.click(within(chartSeg).getByRole("tab", { name: "交互堆叠细柱" }));
+    fireEvent.click(screen.getByTestId("settings-chart-style"));
+    fireEvent.click(screen.getByTestId("settings-chart-style-sheet:stacked"));
+    expect(screen.getByTestId("settings-chart-style")).toHaveTextContent("交互堆叠细柱");
 
     // Also verify dark theme token switch
-    const themeSeg = screen.getByTestId("theme-segments");
-    fireEvent.click(within(themeSeg).getByRole("tab", { name: "深色" }));
+    fireEvent.click(screen.getByTestId("settings-theme"));
+    fireEvent.click(screen.getByTestId("settings-theme-sheet:dark"));
     expect(document.documentElement.dataset.theme).toBe("dark");
 
     // Return to Usage tab -> stacked chart should render
-    fireEvent.click(screen.getByLabelText("返回设置"));
     fireEvent.click(screen.getByTestId("tab:usage"));
     const usageSeg2 = screen.getByTestId("usage-view-segments");
     fireEvent.click(within(usageSeg2).getByRole("tab", { name: "费用" }));
@@ -366,6 +377,10 @@ describe("Bosun Mobile Web PWA", () => {
     expect(within(runtimesSection).queryByTestId("machine-runtime-row:grok")).not.toBeInTheDocument();
     expect(within(runtimesSection).queryByRole("switch")).not.toBeInTheDocument();
     expect(runtimesSection).toHaveTextContent("运行时启停与用量来源请在该电脑的桌面端设置中管理。");
+    fireEvent.click(within(runtimesSection).getByTestId("machine-runtime-row:claude"));
+    expect(screen.getByTestId("runtime-detail:claude")).toHaveTextContent("Claude Code");
+    fireEvent.click(screen.getByTestId("settings-back-btn"));
+    expect(screen.getByTestId("machine-screen")).toBeInTheDocument();
 
     // Open Notifications -> verify iOS Safari home screen guidance
     fireEvent.click(screen.getByLabelText("返回设置"));
@@ -653,14 +668,15 @@ describe("Bosun Mobile Web PWA", () => {
       "mode-option:full_access",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
-    // Antigravity can't be held to reading.
+    // Antigravity offers only the two modes it can run in
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("model-runtime:agy"));
     fireEvent.click(screen.getByTestId("model-option:gemini-2.5-pro"));
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(within(screen.getByTestId("mode-menu")).getAllByRole("menuitemradio").map(el => el.getAttribute("data-testid"))).toEqual([
-      "mode-option:approval_required", "mode-option:auto_edit", "mode-option:full_access",
+      "mode-option:approval_required",
+      "mode-option:auto_edit",
     ]);
     fireEvent.click(screen.getByTestId("mode-trigger"));
     // Switching draft machine to gpu-box-01 via machine sheet dialog leaves agy and restores Auto popover
@@ -926,7 +942,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.change(input, { target: { value: "插话：先跑回归测试" } });
     fireEvent.keyDown(input, { key: "Enter", metaKey: true, shiftKey: true });
     await waitFor(() => {
-      expect(screen.getByText("插话指令")).toBeInTheDocument();
+      expect(screen.getByText("插话")).toBeInTheDocument();
       expect(screen.getByText("插话：先跑回归测试")).toBeInTheDocument();
     });
 
@@ -1242,7 +1258,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("settings-nav:account"));
 
     expect(screen.getByTestId("settings-active-device:dev_web_current")).toHaveTextContent("在线");
-    expect(screen.getByTestId("settings-active-device:dev_client_unknown")).toHaveTextContent("已授权");
+    expect(screen.getByTestId("settings-active-device:dev_client_unknown")).not.toHaveTextContent("在线");
     expect(screen.getByTestId("settings-active-device:dev_client_unknown")).not.toHaveTextContent("离线");
     expect(screen.getByTestId("settings-active-device:dev_machine_offline")).toHaveTextContent("离线");
     expect(screen.queryByTestId("settings-active-device:dev_old_removed")).not.toBeInTheDocument();
@@ -3537,7 +3553,7 @@ describe("Bosun Mobile Web PWA", () => {
     const { unmount } = render(<App initialSource={source} />);
     try {
       // 1. Thread running indicator follows authoritative summary.running even when latest commentary is complete!
-      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在思考…");
+      expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("思考中");
 
       // Open right split pane: Files & Diff tab count includes BOTH fileDiffs (src/a.ts) AND extra changedFiles (assets/logo.bin) without duplicates!
       fireEvent.click(screen.getByTestId("toggle-split"));
@@ -3563,14 +3579,17 @@ describe("Bosun Mobile Web PWA", () => {
       // 3. Settings defaults to local machine, shows subtle 本机 tag, and Runtimes guides logged-out & absent providers!
       fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
       fireEvent.click(screen.getByTestId("settings-nav:machines"));
-      expect(screen.getByTestId("settings-local-machine-tag")).toHaveTextContent("本机");
+      expect(screen.getByTestId("settings-machine-status")).toHaveTextContent("本机");
       expect(screen.getByTestId(`settings-machine-local:${localSecond.id}`)).toHaveTextContent("本机");
 
       fireEvent.click(screen.getByTestId("settings-nav:runtimes"));
       // Logged-out Codex shows exact login command copy action
       expect(screen.getByTestId("settings-runtime-row:codex")).toHaveTextContent("未登录");
-      expect(screen.getByTestId("runtime-copy-signin:codex")).toHaveTextContent("codex login");
+      fireEvent.click(screen.getByTestId("settings-runtime:codex"));
+      expect(screen.getByTestId("runtime-detail:codex")).toHaveTextContent("codex login");
+      expect(screen.getByTestId("runtime-copy-signin:codex")).toHaveTextContent("复制");
       // Absent Claude & Antigravity show actionable install command / official docs
+      fireEvent.click(screen.getByTestId("settings-runtimes-missing"));
       expect(screen.getByTestId("settings-runtime-missing:claude")).toHaveTextContent("Claude Code");
       expect(screen.getByTestId("runtime-copy-install:claude")).toBeInTheDocument();
       expect(screen.getByTestId("settings-runtime-missing:agy")).toHaveTextContent("Antigravity");

@@ -1,7 +1,8 @@
+import type { AccountProfile, LoginMethodsPort } from "./login-methods.ts";
 import type { IncomingTask, IncomingTaskDecision, IncomingTaskOutcome } from "./models/incoming-tasks.ts";
 import type { WorkTaskPullRequest } from "./models/pull-requests.ts";
 import type { DiscoveredProject, RuntimeSummary, UsageSummary } from "@bosun/identity";
-import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
+import type { DevelopmentPortsState, FolderNavigation, MachineTaskPolicy, PermissionMode, ProjectFolders, RuntimeBillingSnapshot, RuntimeUpdateChecksSnapshot, UsageConsentState, WorkspaceCleanupAfter } from "@bosun/protocol";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import type {
   BrowserShareSessionRecord,
@@ -22,6 +23,7 @@ import type {
 } from "./automation.ts";
 import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
+import type { RunUsage } from "./models/run-usage.ts";
 import type { FileNode, ProjectFile } from "./models/project-files.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
@@ -124,6 +126,14 @@ export interface Machine {
   supportsTaskPolicyReset?: boolean;
   /** Whether the user's devices may see and open the servers that threads start there. */
   developmentPorts?: DevelopmentPortsState;
+  /** Whether the machine looks for new versions of its agents' CLIs. */
+  runtimeUpdateChecks?: RuntimeUpdateChecksSnapshot;
+  /** How Claude Code and Codex are paid for there: a subscription or an API key. */
+  runtimeBilling?: RuntimeBillingSnapshot;
+  /** What a change of `disabledRuntimes` or of `name` builds on. Without it the machine takes no such change. */
+  runtimePreferencesRevision?: number;
+  labelRevision?: number;
+  daemonVersion?: string;
   /** Directories the machine's agents used lately that are not registered. */
   discovered?: DiscoveredProject[];
 }
@@ -289,6 +299,10 @@ export interface UnifiedFileDiff {
   added: number;
   removed: number;
   lines: DiffLine[];
+  /** The new path of a file that was renamed. */
+  movedTo?: string;
+  /** The machine recorded only the start of the diff, so the counts are not the whole. */
+  truncated?: boolean;
 }
 
 /** A file that differs from the last commit in the folder a thread works in, whoever changed it. */
@@ -338,7 +352,10 @@ export interface ReasoningItem {
   id: string;
   summary: string;
   text: string;
+  /** 0 when the machine did not say. */
   durationMs: number;
+  /** The text still arrives. */
+  streaming?: boolean;
   ts: number;
 }
 
@@ -353,7 +370,37 @@ export interface ToolStep {
   duration: string;
   exitCode?: number;
   output?: string;
+  /** The record holds only the start of the output. */
+  outputTruncated?: boolean;
   diff?: UnifiedFileDiff;
+  /** How the row of a command or tool reads. Without it the row shows `title`. */
+  call?: ToolCallText;
+}
+
+/** What a command or tool did, for counting a run of them: "读取 3 个文件、运行 2 个命令". */
+export type ToolCallKind =
+  | "read" | "edit" | "shell" | "search" | "list" | "web" | "agent" | "todo" | "mcp" | "step" | "other";
+
+/** The words of one command or tool. Everything that comes from the agent or a page is one plain, cut line. */
+export interface ToolCallText {
+  kind: ToolCallKind;
+  /** The app a browser or computer step drives. */
+  app?: "browser" | "computer";
+  /** The whole line of a tool without a verb: "docs.find", or what a step did. */
+  summary: string;
+  /** A built-in tool reads as a verb and its target: "读取" and "README.md". */
+  verb?: string;
+  target?: string;
+  /** What the agent said a command does. */
+  description?: string;
+  /** Short arguments behind the line: " · q: 1". */
+  after?: string;
+  /** Arguments as rows, for the opened row. */
+  args?: [string, string][];
+  /** The full path of the file a tool worked on. */
+  path?: string;
+  /** A search that ran well and found nothing. */
+  noMatches?: true;
 }
 
 export interface ToolRunItem {
@@ -409,6 +456,8 @@ export interface ApprovalItem {
   id: string;
   requestId: string;
   bindDigest: string;
+  /** The execution profile an approval consents to. The machine refuses one that does not name it. */
+  profile?: string;
   type: ApprovalType;
   who: string;
   cwd: string;
@@ -605,7 +654,10 @@ export interface NoticeItem {
   tone: "danger" | "warning" | "info" | "neutral";
   title: string;
   body: string;
+  /** One line without a card: something that only happened. */
   quiet?: boolean;
+  /** What the daemon calls it. */
+  code?: string;
   ts: number;
 }
 
@@ -637,6 +689,8 @@ export interface ThreadSnapshot {
   queued: QueuedMessage[];
   contextUsedTokens?: number;
   contextLimitTokens?: number;
+  /** What each run used, oldest first. */
+  runUsage?: RunUsage[];
   changedFiles?: string[];
   fileDiffs?: UnifiedFileDiff[];
 }
@@ -771,6 +825,12 @@ export interface DeviceRosterItem {
   securityCode: string[];
 }
 
+/**
+ * What a signed removal came to. Only the device list turns a device into a removed one, so `done` still waits for it. `uncertain`:
+ * no answer, and the removal may have been recorded.
+ */
+export type DeviceRemovalOutcome = { kind: "done" } | { kind: "uncertain" } | { kind: "refused"; text: string; retry: boolean };
+
 export interface PendingDeviceJoin {
   id: string;
   device: string;
@@ -893,6 +953,13 @@ export interface BosunDataSource {
   decideIncomingTask?(id: string, decision: IncomingTaskDecision, remember: boolean): Promise<IncomingTaskOutcome>;
   usage(filter: UsageFilter): UsageSnapshot;
   devices(): DeviceRosterItem[];
+  /** What this client knows about the person who signed in. */
+  account?(): AccountProfile;
+  /** Lists and changes the ways to sign in. Absent where nobody signed in. */
+  readonly loginMethods?: LoginMethodsPort | undefined;
+  renameMachine?(machineId: MachineId, name: string): Promise<void>;
+  /** Signs a device out of the account for good. */
+  removeDevice?: ((device: string) => Promise<DeviceRemovalOutcome>) | undefined;
   pendingDeviceJoins?(): PendingDeviceJoin[];
   respondDeviceJoin?(id: string, approve: boolean): Promise<void>;
   /** Set in the desktop app while this computer could run tasks for the account and does not yet. */
@@ -999,6 +1066,9 @@ export interface BosunDataSource {
   /** Lets a machine read the history and quota of these agents, on top of those it may read already. */
   allowUsage?(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void>;
   refreshRuntimes?(machineId: MachineId): Promise<void>;
+  /** Switches an agent on or off on a machine, for every device of the account. */
+  setRuntimeEnabled?(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void>;
+  setRuntimeUpdateChecks?(machineId: MachineId, enabled: boolean): Promise<void>;
   getWebPushCapability?(): { supported: boolean; vapidPublicKey?: string };
   getRegisteredWebPush?(): WebPushRegistrationPayload | null;
   isWebPushSessionStale?(): boolean;

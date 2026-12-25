@@ -103,6 +103,11 @@ async function expireDevice(db: Db, account: string, device: string, now: number
     .returning({ id: mailbox.id, sender: mailbox.sender, recipient: mailbox.recipient });
 }
 
+const mailboxBytes = sql<number>`coalesce(sum(case when current_setting('server_encoding') = 'UTF8'
+  then octet_length(${mailbox.envelope}) else octet_length(convert_to(${mailbox.envelope}, 'UTF8')) end), 0)`;
+const undelivered = (account: string, recipient: string, now: number) => and(eq(mailbox.account, account),
+  eq(mailbox.recipient, recipient), gt(mailbox.expiresAt, now), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt));
+
 export class PgStore {
   constructor(readonly db: BunSQLDatabase, readonly close = async () => {}) {}
 
@@ -221,13 +226,27 @@ export class PgStore {
   async append(thread: string, epoch: number, seq: number, hash: Uint8Array, writer: string, envelope: string, now: number, account = "") {
     await this.db.transaction(async tx => {
       await lockAccount(tx, account);
-      await requireLiveThread(tx, account, thread);
-      const advanced = await tx.insert(heads).values({ account, thread, epoch, seq, hash, writer }).onConflictDoUpdate({
-        target: [heads.account, heads.thread], set: { epoch, seq, hash },
-        setWhere: sql`${heads.writer} = excluded.writer AND (${heads.epoch}, ${heads.seq}) < (excluded.epoch, excluded.seq)`,
-      }).returning({ seq: heads.seq });
-      if (!advanced.length) throw new Error("relay record head changed");
-      await tx.insert(records).values({ account, thread, epoch, seq, hash, envelope, receivedAt: now });
+      // One statement, because the reader of a streamed reply waits for every round trip. It is separate from the lock:
+      // its snapshot must be newer, to see a deletion that committed while this transaction waited.
+      const [result] = await tx.execute<{ deleted: boolean; stored: boolean }>(sql`
+        WITH deleted AS (
+          SELECT 1 FROM ${threadDeletionJournal}
+          WHERE ${account} <> '' AND ${threadDeletionJournal.account} = ${account} AND ${threadDeletionJournal.thread} = ${thread}
+        ), advanced AS (
+          INSERT INTO ${heads} (account, thread, epoch, seq, hash, writer)
+          SELECT ${account}, ${thread}, ${epoch}::bigint, ${seq}::bigint, ${hash}::bytea, ${writer}
+          WHERE NOT EXISTS (SELECT 1 FROM deleted)
+          ON CONFLICT (account, thread) DO UPDATE SET epoch = excluded.epoch, seq = excluded.seq, hash = excluded.hash
+          WHERE ${heads.writer} = excluded.writer AND (${heads.epoch}, ${heads.seq}) < (excluded.epoch, excluded.seq)
+          RETURNING 1
+        ), stored AS (
+          INSERT INTO ${records} (account, thread, epoch, seq, hash, envelope, received_at)
+          SELECT ${account}, ${thread}, ${epoch}::bigint, ${seq}::bigint, ${hash}::bytea, ${envelope}, ${now}::bigint FROM advanced
+          RETURNING 1
+        )
+        SELECT EXISTS (SELECT 1 FROM deleted) AS deleted, EXISTS (SELECT 1 FROM stored) AS stored`);
+      if (result?.deleted) throw new ProtocolError("thread_deleted", "Thread is terminal");
+      if (!result?.stored) throw new Error("relay record head changed");
     });
   }
 
@@ -237,26 +256,35 @@ export class PgStore {
       .orderBy(asc(records.seq)).limit(limit);
   }
 
-  enqueue(account: string, id: string, recipient: string, sender: string, envelope: string, now: number, ttlMs: number): Promise<{ result: EnqueueResult; n?: number }> {
+  async enqueue(account: string, id: string, recipient: string, sender: string, envelope: string, now: number, ttlMs: number): Promise<{ result: EnqueueResult; n?: number }> {
+    if (account) {
+      // Almost every command is new and fits. One statement stores it, because a person waits for it. The unique key
+      // refuses a duplicate. The transaction below finds out why nothing was stored.
+      const [created] = await this.db.execute<{ n: number }>(sql`
+        INSERT INTO ${mailbox} (account, id, recipient, sender, envelope, created_at, expires_at)
+        SELECT ${account}, ${id}, ${recipient}, ${sender}, ${envelope}, ${now}::bigint, ${now + ttlMs}::bigint
+        WHERE (SELECT count(*) < ${MAILBOX_MAX_COUNT} AND ${mailboxBytes} + ${Buffer.byteLength(envelope)} <= ${MAILBOX_MAX_BYTES}
+          FROM ${mailbox} WHERE ${undelivered(account, recipient, now)})
+        ON CONFLICT DO NOTHING RETURNING n`);
+      if (created) return { result: "queued", n: Number(created.n) };
+    }
     return this.db.transaction(async tx => {
       await lockAccount(tx, account);
-      const [row] = await tx.select({ revokedAt: mailbox.revokedAt }).from(mailbox)
-        .where(and(eq(mailbox.account, account), eq(mailbox.id, id),
-          account ? and(eq(mailbox.recipient, recipient), eq(mailbox.sender, sender)) : undefined)).limit(1);
-      if (row) return { result: row.revokedAt === null ? "duplicate" : "revoked" };
+      const sameId = and(eq(mailbox.account, account), eq(mailbox.id, id),
+        account ? and(eq(mailbox.recipient, recipient), eq(mailbox.sender, sender)) : undefined);
       const [usage] = await tx.select({
+        revoked: sql<boolean | null>`(SELECT ${mailbox.revokedAt} IS NOT NULL FROM ${mailbox} WHERE ${sameId} LIMIT 1)`,
         count: sql<number>`count(*)`.mapWith(Number),
-        bytes: sql<number>`coalesce(sum(case when current_setting('server_encoding') = 'UTF8'
-          then octet_length(${mailbox.envelope}) else octet_length(convert_to(${mailbox.envelope}, 'UTF8')) end), 0)`.mapWith(Number),
-      }).from(mailbox).where(and(eq(mailbox.account, account), eq(mailbox.recipient, recipient),
-        gt(mailbox.expiresAt, now), isNull(mailbox.ackedAt), isNull(mailbox.revokedAt)));
+        bytes: mailboxBytes.mapWith(Number),
+      }).from(mailbox).where(undelivered(account, recipient, now));
+      if (usage!.revoked !== null) return { result: usage!.revoked ? "revoked" : "duplicate" };
       if (usage!.count >= MAILBOX_MAX_COUNT || usage!.bytes + Buffer.byteLength(envelope) > MAILBOX_MAX_BYTES) {
         return { result: "mailbox_full" };
       }
       const [created] = await tx.insert(mailbox).values({ account, id, recipient, sender, envelope, createdAt: now, expiresAt: now + ttlMs })
         .returning({ n: mailbox.n });
       return { result: "queued", n: created!.n };
-    }, { isolationLevel: "read committed" });
+    });
   }
 
   pending(recipient: string, now: number, account = "", afterN = 0, limit = -1) {
@@ -501,9 +529,9 @@ export class PgStore {
         return "stale_recovery_generation" as const;
       }
       if (commit !== undefined) {
-        await tx.insert(keyCommits).values({ scope, key, commitHash: commit }).onConflictDoNothing();
-        const [row] = await tx.select({ commit: keyCommits.commitHash }).from(keyCommits)
-          .where(and(eq(keyCommits.scope, scope), eq(keyCommits.key, key))).limit(1);
+        const [row] = await tx.insert(keyCommits).values({ scope, key, commitHash: commit })
+          .onConflictDoUpdate({ target: [keyCommits.scope, keyCommits.key], set: { commitHash: sql`${keyCommits.commitHash}` } })
+          .returning({ commit: keyCommits.commitHash });
         if (row?.commit !== commit) return "key_conflict" as const;
       }
       const [row] = await tx.insert(grants).values({

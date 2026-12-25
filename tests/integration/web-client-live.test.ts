@@ -722,7 +722,7 @@ describe("Live Loopback E2E: Mobile Web PWA (@bosun/client-core) <-> Account Rel
         text: "Start auto scratch run",
       });
 
-      // 6e. Antigravity (agy) thread creation respects ThreadCreate.validate_profile even if caller passes auto_edit!
+      // 6e. A machine that says nothing about Antigravity in `permissionCaps` runs it only with approval.
       const agyCreatePromise = webSession.createThread({
         machineId: machineDevice.device,
         workspaceMode: "scratch",

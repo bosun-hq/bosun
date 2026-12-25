@@ -52,6 +52,8 @@ struct MockServerState {
     /// Whether a signed-in device can approve a new one.
     sponsor_online: bool,
     session_expired: bool,
+    /// `(path, Cookie)` of every sign-in method request.
+    login_method_calls: Vec<(String, Option<String>)>,
 }
 
 enum MockOAuthResult {
@@ -187,6 +189,25 @@ async fn start_mock_account_relay(
                     ("POST", "/api/auth/sign-out") => {
                         state.lock().unwrap().sign_out_calls += 1;
                         ("200 OK", "", json!({ "success": true }).to_string())
+                    }
+                    (_, path) if path.starts_with("/v0/account/login-methods") => {
+                        let mut st = state.lock().unwrap();
+                        st.login_method_calls.push((path.to_owned(), cookie_header.clone()));
+                        let list = json!({ "account": st.account_id, "email": { "address": "new@example.test" }, "github": [] });
+                        match path.trim_start_matches("/v0/account/login-methods") {
+                            "/reauth/email/finish" => (
+                                "204 No Content",
+                                "Set-Cookie: better-auth.session_token=settings_tok; Path=/; HttpOnly\r\n",
+                                String::new(),
+                            ),
+                            "/github/link" => (
+                                "200 OK",
+                                "",
+                                json!({ "url": format!("{http_origin}/v0/auth/oauth/link?ticket=t") }).to_string(),
+                            ),
+                            "/github/unlink" => ("409 Conflict", "", json!({ "error": "last_method" }).to_string()),
+                            _ => ("200 OK", "", list.to_string()),
+                        }
                     }
                     ("GET", "/v0/auth/providers") => match state.lock().unwrap().auth_providers.clone() {
                         Some(providers) => ("200 OK", "", providers.to_string()),
@@ -1012,6 +1033,13 @@ async fn oauth_sign_in_polls_until_authorized_then_completes_like_email_sign_in(
         AuthState::SignedIn { account_id, .. } => assert_eq!(account_id, bound_account_id),
         other => panic!("expected SignedIn, got {other:?}"),
     }
+    // The session of the sign-in is ended behind the scenes, after one look at the sign-in methods.
+    for _ in 0..200 {
+        if server_state.lock().unwrap().sign_out_calls > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     {
         let st = server_state.lock().unwrap();
         assert_eq!(st.post_accounts_calls, 1, "fresh account binds its first device exactly once");
@@ -1380,4 +1408,63 @@ async fn a_join_request_nobody_can_approve_says_so_and_a_later_check_finds_the_d
     assert!(!pending.active, "its session does not");
     engine.dispatch(ClientAction::ForgetPendingAccount).await.unwrap();
     assert!(restart(engine).state().settings.pending_account.is_none());
+}
+
+#[tokio::test]
+async fn sign_in_methods_use_their_own_session_and_open_links_in_the_browser() {
+    let server_state = Arc::new(Mutex::new(MockServerState {
+        auth_providers: Some(json!({ "email": true, "github": true })),
+        ..MockServerState::default()
+    }));
+    let (http_origin, ws_url, server_handle) = start_mock_account_relay(server_state.clone()).await;
+    let (engine, opened, _temp_dir) = oauth_test_engine(&http_origin, &ws_url);
+    let ask = async |operation: &str, body: Value| {
+        engine.dispatch(ClientAction::LoginMethods { operation: operation.into(), body: Some(body) }).await
+    };
+    assert!(ask("", json!({})).await.is_err(), "nobody is signed in");
+
+    start_oauth(&engine, &http_origin, "github").await;
+    let (_, oauth_state) = parse_start_url(opened.lock().unwrap().last().unwrap(), &http_origin);
+    server_state
+        .lock()
+        .unwrap()
+        .oauth_results
+        .insert(oauth_state, MockOAuthResult::Ok { user_id: "user", email: "old@example.test" });
+    engine.dispatch(ClientAction::PollOAuthSignIn).await.expect("signs in");
+    let account = server_state.lock().unwrap().account_id.clone().unwrap();
+    for _ in 0..200 {
+        if server_state.lock().unwrap().sign_out_calls > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    match ask("known", json!({})).await.unwrap() {
+        ActionOutcome::LoginMethods { status: 200, body, .. } => assert_eq!(body["account"], account.as_str()),
+        other => panic!("the list read at sign-in is kept, got {other:?}"),
+    }
+
+    ask("/reauth/email/finish", json!({ "email": "old@example.test", "otp": "123456" })).await.unwrap();
+    match ask("/github/unlink", json!({ "id": "x" })).await.unwrap() {
+        ActionOutcome::LoginMethods { status: 409, body, .. } => assert_eq!(body["error"], "last_method"),
+        other => panic!("a refusal is an answer, got {other:?}"),
+    }
+    let before = opened.lock().unwrap().len();
+    ask("/github/link", json!({})).await.unwrap();
+    assert_eq!(opened.lock().unwrap()[before..], [format!("{http_origin}/v0/auth/oauth/link?ticket=t")]);
+    ask("/email/finish", json!({ "email": "new@example.test", "otp": "123456" })).await.unwrap();
+    match engine.state().auth_state {
+        AuthState::SignedIn { email, .. } => assert_eq!(email, "new@example.test"),
+        other => panic!("expected SignedIn, got {other:?}"),
+    }
+    assert!(ask("/../../accounts", json!({})).await.is_err(), "only known requests go out");
+    ask("close", json!({})).await.unwrap();
+
+    let st = server_state.lock().unwrap();
+    assert_eq!(st.sign_out_calls, 2);
+    let session = Some("better-auth.session_token=settings_tok".to_owned());
+    for (path, cookie) in &st.login_method_calls[1..] {
+        assert_eq!(cookie, &if path.contains("/reauth/") { None } else { session.clone() }, "{path}");
+    }
+    drop(st);
+    server_handle.abort();
 }

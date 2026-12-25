@@ -109,6 +109,7 @@ import {
 } from "./sidebar-model.ts";
 import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
 import { useStoredState } from "./useStoredState.ts";
+import { shortcutHint } from "../state/shortcuts.ts";
 import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 
 declare global {
@@ -294,7 +295,7 @@ export function ThreadMenuButton({
             >
               <Search size={14} strokeWidth={1.8} />
               <span style={{ flex: 1 }}>在会话中查找</span>
-              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>⌘F</span>
+              <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>{shortcutHint("find")}</span>
             </button>
           )}
           {onMarkRead && thread.unread > 0 && (
@@ -1085,9 +1086,9 @@ export function DesktopSidebar({
         <button
           type="button"
           className="bosun-chrome-icon-btn bosun-chrome-icon-btn--active"
-          aria-label="隐藏侧边栏 ⌘B"
+          aria-label={`隐藏侧边栏 ${shortcutHint("sidebar")}`}
           aria-pressed
-          title="隐藏侧边栏 (⌘B)"
+          title={`隐藏侧边栏 (${shortcutHint("sidebar")})`}
           data-testid="sidebar-collapse-btn"
           onClick={onCollapse}
         >
@@ -1123,13 +1124,13 @@ export function DesktopSidebar({
           type="button"
           className="bosun-new-thread-pill"
           data-testid="new-thread-btn"
-          aria-label="新线程 ⌘N"
-          title="新线程 (⌘N)"
+          aria-label={`新线程 ${shortcutHint("new-thread")}`}
+          title={`新线程 (${shortcutHint("new-thread")})`}
           onClick={onNewThread}
         >
           <SquarePen size={14} strokeWidth={1.8} style={{ color: "var(--title)", flexShrink: 0 }} />
           <span className="truncate" style={{ flex: 1, textAlign: "left" }}>新线程</span>
-          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>⌘N</span>
+          <span className="mono" style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{shortcutHint("new-thread")}</span>
         </button>
         <button
           type="button"
@@ -1144,13 +1145,13 @@ export function DesktopSidebar({
         <button
           type="button"
           className="bosun-sidebar-k-btn"
-          aria-label="搜索线程、消息和命令 ⌘K"
-          title="搜索线程、消息和命令 (⌘K)"
+          aria-label={`搜索线程、消息和命令 ${shortcutHint("search")}`}
+          title={`搜索线程、消息和命令 (${shortcutHint("search")})`}
           data-testid="desktop-search-btn"
           onClick={onOpenSearch}
         >
           <Search size={12} strokeWidth={1.8} />
-          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>⌘K</span>
+          <span className="mono" style={{ fontSize: 11, fontWeight: 500 }}>{shortcutHint("search")}</span>
         </button>
       </div>
 
@@ -1556,8 +1557,8 @@ export function DesktopSidebar({
           <button
             type="button"
             className={`bosun-chrome-icon-btn${activeRoute === "settings" ? " bosun-chrome-icon-btn--active" : ""}`}
-            aria-label="设置 ⌘,"
-            title="设置 (⌘,)"
+            aria-label={`设置 ${shortcutHint("settings")}`}
+            title={`设置 (${shortcutHint("settings")})`}
             data-testid="sidebar-settings-btn"
             onClick={() => onNavigate("settings")}
           >
@@ -1812,130 +1813,6 @@ export function DesktopTopBar({
         </div>
       ) : null}
     </header>
-  );
-}
-
-// ---- Floating DetailsPopover (`apps/client/src/ui/DetailsPanel.tsx`) ----
-
-export function DetailsPopover({
-  snapshot,
-  machine,
-  subtasks,
-  onClose,
-  onOpenMachineSettings,
-  onOpenSubtask,
-}: {
-  snapshot: ThreadSnapshot;
-  machine: Machine | null;
-  subtasks: readonly SubtaskItem[];
-  onClose: () => void;
-  onOpenMachineSettings: (machineId?: string) => void;
-  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
-}) {
-  const { summary } = snapshot;
-  const context = threadContext(snapshot, machine);
-  const pct = context ? Math.min(100, Math.round((context.used / context.size) * 100)) : 0;
-  const filledCells = Math.round((pct / 100) * 40);
-
-  return (
-    <div className="bosun-details-popover" data-testid="details-popover">
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
-        <span style={{ fontSize: 13, fontWeight: 600, color: "var(--title)" }}>线程详情</span>
-        <button type="button" className="bosun-chrome-icon-btn" aria-label="关闭详情" onClick={onClose}>
-          <X size={14} strokeWidth={1.8} />
-        </button>
-      </div>
-
-      <div style={{ display: "flex", flexDirection: "column", gap: 10, fontSize: 12.5 }}>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>机器</span>
-          <button
-            type="button"
-            style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--title)", fontWeight: 500 }}
-            onClick={() => onOpenMachineSettings(summary.location.machineId)}
-          >
-            <span className="status-dot" style={{ background: machine?.online ? "var(--success)" : "var(--helper)" }} />
-            <span>{summary.location.machineName}</span>
-          </button>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>运行时</span>
-          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--title)" }}>
-            <RuntimeLogo runtime={summary.location.runtime} size={13} />
-            <span>{summary.location.runtime}</span>
-          </span>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>模型</span>
-          <span className="mono truncate" style={{ maxWidth: 180, color: "var(--title)" }}>
-            {summary.location.model || "默认"}
-          </span>
-        </div>
-        <div className="bosun-details-row">
-          <span style={{ color: "var(--description)" }}>工作区</span>
-          <span className="mono truncate" style={{ maxWidth: 180, color: "var(--subtitle)" }}>
-            {summary.location.branch}
-          </span>
-        </div>
-
-        {context && <div data-testid="details-context" style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-          <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 6 }}>
-            <span style={{ color: "var(--description)" }}>上下文窗口</span>
-            <span className="mono tabular" style={{ color: "var(--title)" }}>
-              {Math.round(context.used / 1000)}k / {Math.round(context.size / 1000)}k ({pct}%)
-            </span>
-          </div>
-          <div className="bosun-context-grid" aria-label={`上下文使用率 ${pct}%`}>
-            {Array.from({ length: 40 }, (_, i) => (
-              <span
-                key={i}
-                className={`bosun-context-cell${i < filledCells ? " bosun-context-cell--used" : ""}`}
-              />
-            ))}
-          </div>
-        </div>}
-
-        {(snapshot.changedFiles?.length ?? 0) > 0 && (
-          <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-            <div style={{ color: "var(--description)", marginBottom: 4 }}>
-              变更文件 ({snapshot.changedFiles!.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 3 }}>
-              {snapshot.changedFiles!.slice(0, 6).map(f => (
-                <span key={f} className="mono truncate" style={{ fontSize: 11.5, color: "var(--subtitle)" }}>
-                  {f}
-                </span>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {subtasks.length > 0 && (
-          <div style={{ borderTop: "1px solid var(--hairline)", paddingTop: 10 }}>
-            <div style={{ color: "var(--description)", marginBottom: 4 }}>
-              关联子任务 ({subtasks.length})
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-              {subtasks.slice(0, 4).map(sub => (
-                <button
-                  key={sub.id}
-                  type="button"
-                  data-testid={`details-subtask:${sub.id}`}
-                  className="bosun-details-subtask-btn"
-                  onClick={() => {
-                    onClose();
-                    onOpenSubtask?.(snapshot.summary.id, sub);
-                  }}
-                >
-                  <span className="truncate" style={{ color: "var(--body)", flex: 1, textAlign: "left" }}>{sub.title}</span>
-                  <span style={{ fontSize: 11, color: "var(--description)", flexShrink: 0 }}>{subtaskStateLabel(sub.state)}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-      </div>
-    </div>
   );
 }
 

@@ -298,6 +298,69 @@ test("GitHub sign-in does not re-establish a removed link by matching the verifi
   }
 });
 
+test("linking GitHub goes through a page that names the account, also when the addresses differ", async () => {
+  const auth = testAccountAuth();
+  const origin = auth.options.origin;
+  const store = new Store(":memory:");
+  const relay = serveRelay({ dbPath: ":memory:", hostname: "127.0.0.1",
+    accountAuth: { ...auth.options, github: { clientId: "fixture", clientSecret: "fixture" } } }, store);
+  const { request, bind, call } = enrolled(relay, origin);
+  const other = "other@example.test";
+  const realFetch = globalThis.fetch;
+  const mockFetch = (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const url = input instanceof Request ? input.url : String(input);
+    if (url === "https://github.com/login/oauth/access_token") return Promise.resolve(Response.json({ access_token: "fixture", token_type: "bearer" }));
+    if (url === "https://api.github.com/user") return Promise.resolve(Response.json({ id: 1, login: "fixture", email: other }));
+    if (url === "https://api.github.com/user/emails") return Promise.resolve(Response.json([{ email: other, verified: true, primary: true }]));
+    return realFetch(input, init);
+  };
+  const fetchFixture = spyOn(globalThis, "fetch").mockImplementation(Object.assign(mockFetch, { preconnect: realFetch.preconnect }));
+  try {
+    await relay.ready;
+    const cookie = sessionCookie(await emailSignIn(request, auth.sent, "me@example.test"));
+    await bind(cookie);
+    const start = async () => new URL((await (await call("/github/link", cookie, {})).json() as { url: string }).url);
+    const page = (url: URL) => request(url.pathname + url.search, undefined, { redirect: "manual" });
+    const answer = (url: URL, decision: string, from = origin) => request(url.pathname, undefined, {
+      method: "POST", redirect: "manual", headers: { Origin: from, "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ ticket: url.searchParams.get("ticket")!, decision }),
+    });
+
+    expect((await call("/google/link", cookie, {})).status).toBe(503);
+    const cancelled = await start();
+    expect(await (await page(cancelled)).text()).toContain("me@example.test");
+    expect((await answer(cancelled, "allow", "https://evil.example")).status).toBe(403);
+    expect(await (await answer(cancelled, "cancel")).text()).toContain("没有关联");
+    expect(await (await answer(cancelled, "allow")).text()).toContain("已经失效");
+
+    const link = await start();
+    const shown = await page(link);
+    expect(shown.headers.get("Content-Security-Policy")).toContain("form-action 'self' https://github.com;");
+    const gone = await answer(link, "allow");
+    expect(gone.status).toBe(303);
+    const provider = new URL(gone.headers.get("Location")!);
+    expect(provider.origin).toBe("https://github.com");
+    const back = await request("/api/auth/callback/github?" + new URLSearchParams({ state: provider.searchParams.get("state")!, code: "fixture" }), undefined, {
+      headers: { Cookie: gone.headers.getSetCookie().map(value => value.split(";", 1)[0]).join("; ") }, redirect: "manual",
+    });
+    expect(back.headers.get("Location")).toBe(origin + "/v0/auth/oauth/linked?provider=github");
+    // The browser that did this is not signed in by it.
+    expect(back.headers.getSetCookie().some(value => /^better-auth\.session_token=[^;]/.test(value))).toBeFalse();
+    const methods = await (await call("", cookie)).json() as { github: { id: string }[] };
+    expect(methods).toMatchObject({ google: [], canLink: { github: true, google: false }, email: { address: "me@example.test" } });
+    expect(methods.github).toHaveLength(1);
+
+    // Unlinked, then linked again on purpose.
+    expect((await call("/github/unlink", cookie, { id: methods.github[0]!.id })).status).toBe(200);
+    const again = await start();
+    const second = new URL((await answer(again, "allow")).headers.get("Location")!);
+    expect(second.searchParams.get("state")).not.toBe(provider.searchParams.get("state"));
+  } finally {
+    fetchFixture.mockRestore();
+    await relay.stop();
+  }
+});
+
 test.skipIf(!testPostgresUrl)("only one of two concurrent removals succeeds with no usable email (PostgreSQL)", async () => {
   const database = await testPostgresDatabase(testPostgresUrl!);
   try { await assertLastMethod(await testPostgresStore(database.url)); }

@@ -7,9 +7,8 @@ import {
   lastMachineOf,
   projectRemote,
   runtimeCatalogs,
-  runtimeModeCap,
-  runtimeModes,
-  strictestMode,
+  modeCeiling,
+  startingMode,
   type BosunDataSource,
   type Machine,
   type ModelChoice,
@@ -20,7 +19,8 @@ import {
   type WorkspaceMode,
 } from "@bosun/client-core";
 import { AddRepositoryDialog, canAddRepository, canCloneOn } from "../components/AddRepositoryDialog.tsx";
-import { keepFirstMessage, RunStageLine, SendingBubble } from "../components/SendingMessages.tsx";
+import { keepFirstMessage, SendingBubble } from "../components/SendingMessages.tsx";
+import { ThinkingLine } from "../components/ToolCalls.tsx";
 import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
@@ -226,12 +226,9 @@ export function NewThreadScreen({
   const remote = projectRemote(members, allMachines);
 
   const activeRuntimeId = effectiveChoice?.runtimeId ?? "claude";
-  const machineCap = runtimeModeCap(activeMachine, activeRuntimeId);
-  // A mode picked for another runtime may not exist for this one.
-  const effectivePermissionMode = strictestMode(
-    runtimeModes(activeRuntimeId, "full_access").includes(permissionMode) ? permissionMode : "auto_edit",
-    machineCap,
-  );
+  const isNativeProfileRuntime = effectiveChoice?.runtimeId === "agy";
+  const machineCap = modeCeiling(activeMachine, activeRuntimeId);
+  const effectivePermissionMode = startingMode(activeMachine, activeRuntimeId, permissionMode);
 
   const [starting, setStarting] = useState<{ text: string; files: number } | null>(null);
   const handleCreate = async (text: string, attachments: PendingAttachment[]) => {
@@ -403,7 +400,7 @@ export function NewThreadScreen({
     <div className="scroll-body">
       <div className={desktop ? "timeline timeline--desktop" : "timeline"}>
         <SendingBubble text={starting.text} files={starting.files} />
-        <RunStageLine text="正在创建会话…" />
+        <ThinkingLine label="正在创建会话" />
       </div>
     </div>
   );
@@ -431,7 +428,7 @@ export function NewThreadScreen({
               machine={activeMachine}
               modelChoice={effectiveChoice}
               permissionMode={effectivePermissionMode}
-              {...(machineCap ? { permissionCeiling: machineCap } : {})}
+              permissionCeiling={machineCap}
               desktop
               tallInput
               autoFocusOnMount
@@ -748,7 +745,7 @@ export function NewThreadScreen({
         machine={activeMachine}
         modelChoice={effectiveChoice}
         permissionMode={effectivePermissionMode}
-        {...(machineCap ? { permissionCeiling: machineCap } : {})}
+        permissionCeiling={machineCap}
         desktop={false}
         sendsFiles={Boolean(source.sendsFiles)}
         autoFocusOnMount

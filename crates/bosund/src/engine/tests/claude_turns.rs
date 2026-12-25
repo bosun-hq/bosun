@@ -129,3 +129,33 @@ result u1 done "$(id "$prompt")""#).await;
     assert_eq!(f.of_kind("tool_call").pop().unwrap().status, "declined");
     f.daemon.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_follow_up_uses_the_running_cli_until_the_thread_needs_another_one() {
+    let mut f = Fixture::claude("full_access", r#"echo $* >> "$dir/starts"
+folder="$CLAUDE_CONFIG_DIR/projects/$(pwd -P | sed 's/[^A-Za-z0-9]/-/g')"; mkdir -p "$folder"
+while IFS= read -r prompt; do
+  case "$prompt" in *'"type":"user"'*)
+    echo '{"type":"assistant","entrypoint":"bosun"}' >> "$folder/s1.jsonl"
+    say '{"type":"system","subtype":"init","session_id":"s1","model":"m"}'
+    result "u$(id "$prompt")" done "$(id "$prompt")" ;;
+  esac
+done"#).await;
+    let starts = |f: &Fixture| -> Vec<String> {
+        std::fs::read_to_string(f.tmp.path().join("starts")).unwrap().lines().map(str::to_owned).collect()
+    };
+    for count in 1..=3 {
+        f.send("go").await;
+        assert_eq!(f.ended(count).await.status, "completed");
+    }
+    assert_eq!(starts(&f).len(), 1);
+    let thread = f.thread.clone();
+    let changed = f.command(json!({ "op": "thread_settings", "thread": thread, "effort": "high" })).await;
+    assert_eq!(changed["outcome"], "accepted", "{changed}");
+    f.send("go").await;
+    assert_eq!(f.ended(4).await.status, "completed");
+    let starts = starts(&f);
+    assert_eq!(starts.len(), 2);
+    assert!(starts[1].contains("--effort high") && starts[1].ends_with("--resume s1"), "{}", starts[1]);
+    f.daemon.shutdown().await;
+}

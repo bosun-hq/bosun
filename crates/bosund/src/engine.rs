@@ -119,7 +119,7 @@ use crate::terminal::{
 use crate::thread_limit::{self, Limits};
 use crate::thread_ops::{
     FailureClass, RunFailure, PROJECT_CHAT_ROLE, build_thread_genesis_record, build_tool_call_record, build_tool_result_record,
-    parse_model_effort,
+    mode_cap_for_runtime, parse_model_effort,
     profile_for_runtime, ArtifactStore, AttachmentMeta, BlobReference, ThreadGenesisInput,
     ThreadParent, ToolCallRecordInput, ToolResultRecordInput,
 };
@@ -3332,7 +3332,10 @@ pub(crate) fn provision_child_thread_for_subtask(
         }
     }
 
-    let effective_mode = shared.permissions.set_thread_mode(input.child_thread, input.mode);
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(input.runtime), shared.permissions.mode_cap());
+    let effective_mode = shared
+        .permissions
+        .set_thread_mode(input.child_thread, PermissionMode::strictest(input.mode, target_cap));
     let profile = profile_for_runtime(input.runtime).map(str::to_owned);
     let parsed_effort = input
         .effort
@@ -5248,7 +5251,7 @@ impl EngineTurnDispatcher {
                 binary_override: None,
                 native_session_id,
             };
-            if !adapter.is_alive().await {
+            if continued.is_err() || !adapter.goes_on(&session_config(saved_sid.clone())).await {
                 if saved_sid.is_none() && handoff.is_none() {
                     handoff = recovered_context();
                 }
@@ -12799,8 +12802,7 @@ pub(crate) mod tests {
         assert!(inv["directLan"]["endpoints"].is_array());
         assert!(inv["permissionCaps"]["claude"].is_object());
         assert!(inv["permissionCaps"]["codex"].is_object());
-        // Antigravity must NOT advertise Bosun permissionModes.
-        assert_eq!(inv["permissionCaps"]["agy"]["modes"][0], "approval_required");
+        assert_eq!(inv["permissionCaps"]["agy"]["modes"], json!(["approval_required", "auto_edit"]));
         assert!(inv["mcpServers"].is_array());
         assert!(inv["workspaceCleanup"]["after"].is_string());
         assert!(inv["workspaceCleanup"]["bytes"].is_u64());
@@ -14049,6 +14051,7 @@ pub(crate) mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn e2e_claude_and_agy_reasoning_finalize_once_around_a_tool_call() {
+        use scripted::Scripted;
         use crate::runtimes::{agy::AgyAcpAdapter, claude::ClaudeAdapter, RuntimeAdapter};
         use std::os::unix::fs::PermissionsExt;
 
@@ -14092,14 +14095,15 @@ while IFS= read -r line; do
   esac
 done
 "#;
+        let path = |runtime: RuntimeId| dir.path().join(runtime.as_str());
         let fixtures: [(Arc<dyn RuntimeAdapter>, &str); 2] = [
-            (Arc::new(ClaudeAdapter::new()), claude_script),
-            (Arc::new(AgyAcpAdapter::new(true)), agy_script),
+            (Arc::new(Scripted { inner: ClaudeAdapter::new(), script: path(RuntimeId::Claude) }), claude_script),
+            (Arc::new(Scripted { inner: AgyAcpAdapter::new(true), script: path(RuntimeId::Agy) }), agy_script),
         ];
         let mut observed = Vec::new();
         for (adapter, script) in fixtures {
+            let stub = path(adapter.runtime_id());
             let runtime = adapter.runtime_id().as_str();
-            let stub = dir.path().join(runtime);
             std::fs::write(&stub, script).unwrap();
             std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
             let nonce = b64u(&random_bytes::<16>());
@@ -14110,14 +14114,6 @@ done
                     "project": project.id, "runtime": runtime, "mode": "auto" }),
             ).await;
             assert_eq!(created["outcome"], "accepted");
-            adapter.start_or_resume(RuntimeSessionConfig {
-                thread_id: thread.clone(),
-                cwd: project_dir.clone(),
-                mode: PermissionMode::Auto,
-                model: None,
-                binary_override: Some(stub),
-                native_session_id: None,
-            }).await.unwrap();
             daemon.supervisor.register(&thread, adapter, None).await;
             let sent = call_client_cmd(
                 &mut client, &bundle, &daemon, &format!("send_{runtime}"),
@@ -14439,7 +14435,7 @@ done
         assert_eq!(settings_notice.data["model"], "gpt-6.3-astra");
         assert_eq!(settings_notice.data["effort"], "high");
 
-        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` keeps the thread's mode.
+        // 3. Fix 2: `thread_runtime_switch` from `codex` (`full_access`) -> `agy` MUST narrow mode to `auto_edit`!
         let switch_reply_id = send_cmd(
             &mut client,
             "cmd_qa_switch_agy",
@@ -14464,20 +14460,21 @@ done
         .unwrap();
         assert_eq!(switch_res["outcome"], "accepted");
 
+        // Verify in-memory ThreadRuntimeState AND PermissionPolicyStore both narrowed to AutoEdit!
         assert_eq!(
             daemon.shared.threads.lock().unwrap()[&thread_id].mode,
-            PermissionMode::FullAccess
+            PermissionMode::AutoEdit
         );
         assert_eq!(
             daemon.permissions.thread_mode(&thread_id),
-            Some(PermissionMode::FullAccess)
+            Some(PermissionMode::AutoEdit)
         );
         let switch_header = daemon.shared.threads.lock().unwrap()[&thread_id]
             .last_header
             .clone()
             .unwrap();
         assert_eq!(switch_header.data["runtime"], "agy");
-        assert_eq!(switch_header.data["mode"], "full_access");
+        assert_eq!(switch_header.data["mode"], "auto_edit");
         let events = &daemon.shared.events;
         let stored = events.get_thread(&thread_id).unwrap().unwrap();
         assert_eq!(stored.runtime, RuntimeId::Agy);

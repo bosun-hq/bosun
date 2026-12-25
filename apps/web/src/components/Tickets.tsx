@@ -11,8 +11,7 @@ import {
   MAX_TICKET_TITLE,
   newTicketId,
   runtimeCatalogs,
-  runtimeModeCap,
-  strictestMode,
+  startingMode,
   type BosunDataSource,
   type CreateThreadInput,
   type Machine,
@@ -99,7 +98,7 @@ export function ticketStart(source: BosunDataSource, home: ProjectHome, choice: 
         runtimeId: catalog.runtimeId,
         ...(picked.model ? { model: picked.model } : {}),
         ...(picked.effort ? { effort: picked.effort } : {}),
-        permissionMode: strictestMode("auto_edit", runtimeModeCap(machine, catalog.runtimeId)),
+        permissionMode: startingMode(machine, catalog.runtimeId),
       },
     }),
   };

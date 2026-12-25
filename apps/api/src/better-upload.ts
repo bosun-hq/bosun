@@ -11,7 +11,9 @@ import {
   isBlobId,
   parseDeviceHttpAuthHeader,
 } from "@bosun/crypto";
+import type { Cluster } from "@bosun/cluster";
 import { b64u, fromB64u } from "@bosun/protocol";
+import { claimNonce } from "./shared-state.ts";
 
 export { BETTER_UPLOAD_ATTACHMENTS_ROUTE, BETTER_UPLOAD_PATH, BETTER_UPLOAD_ROUTE };
 export const BETTER_UPLOAD_COMMIT_PATH = "/v0/upload/commit";
@@ -115,7 +117,16 @@ export function createBetterUploadS3Client(config: BetterUploadS3Config): Better
 export class DeviceHttpAuthNonceCache {
   private readonly seen = new Map<string, number>();
 
-  constructor(private readonly ttlMs = DEVICE_AUTH_NONCE_TTL_MS, private readonly maxEntries = DEVICE_AUTH_MAX_NONCES) {}
+  constructor(private readonly ttlMs = DEVICE_AUTH_NONCE_TTL_MS, private readonly maxEntries = DEVICE_AUTH_MAX_NONCES,
+    private readonly cluster?: Cluster) {}
+
+  /** Records a nonce once. False if this or, in a cluster, any other replica has recorded it before. */
+  claim(key: string, nowMs: number): boolean | Promise<boolean> {
+    if (this.cluster) return claimNonce(this.cluster, "upload", key, this.ttlMs);
+    if (this.has(key, nowMs)) return false;
+    this.record(key, nowMs);
+    return true;
+  }
 
   has(key: string, nowMs: number): boolean {
     const expires = this.seen.get(key);
@@ -180,11 +191,10 @@ export async function verifyDeviceHttpAuth(params: {
     valid = false;
   }
   if (!valid) return { ok: false, status: 401, code: "unauthorized" };
-  // Re-check replay right before recording to close concurrent replay windows.
-  if (params.nonces.has(nonceKey, params.now)) {
+  // Check and record in one step to close concurrent replay windows.
+  if (!await params.nonces.claim(nonceKey, params.now)) {
     return { ok: false, status: 401, code: "unauthorized" };
   }
-  params.nonces.record(nonceKey, params.now);
   const post = await looked.onVerified?.();
   if (post && !post.ok) return post;
   return { ok: true, member: { account: parsed.account, device: parsed.device } };

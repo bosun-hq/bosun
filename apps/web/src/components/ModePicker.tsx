@@ -5,7 +5,7 @@ import {
   modeConfirmationCopy,
   modeMenuDescription,
   PERMISSION_MODE_META,
-  runtimeModes,
+  permissionModesUpTo,
   strictestMode,
   type PermissionMode,
   type RuntimeId,
@@ -104,14 +104,17 @@ export function ModePicker({
       }
     };
     document.addEventListener("mousedown", onPointerDown);
+    // A menu opened from the keyboard has no mouse press, but it still replaces this one.
+    document.addEventListener("click", onPointerDown, true);
     document.addEventListener("keydown", onKeyDown);
     return () => {
       document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("click", onPointerDown, true);
       document.removeEventListener("keydown", onKeyDown);
     };
   }, [open, isNarrow]);
 
-  const options = useMemo(() => runtimeModes(runtime, ceiling), [runtime, ceiling]);
+  const options = useMemo(() => permissionModesUpTo(ceiling, runtime), [ceiling, runtime]);
   const shown = strictestMode(value, ceiling);
 
   const apply = (mode: PermissionMode) => {
@@ -238,7 +241,7 @@ export function ModePicker({
         aria-label={`权限模式：${pillLabel}`}
         aria-expanded={open}
         aria-haspopup="menu"
-        title={modeMenuDescription(shown, runtime)}
+        title={PERMISSION_MODE_META[shown].label}
         className={`bosun-mode-pill${compact ? " bosun-mode-pill--compact" : ""}${open ? " bosun-mode-pill--open" : ""}`}
         onClick={() => {
           setFailed(false);
@@ -265,22 +268,22 @@ export function ModePicker({
           className={`bosun-mode-popover${placement.below ? " bosun-mode-popover--below" : ""}`}
           style={{ maxHeight: placement.maxHeight }}
         >
-              {options.map(renderDesktopMenuRow)}
-              {MODE_RANK[ceiling] < MODE_RANK.full_access && (
-                <div className="bosun-mode-popover__foot">
-                  这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
-                </div>
-              )}
-              {pendingApprovalCount > 0 && (
-                <div className="bosun-mode-popover__foot" style={{ color: "var(--warning-fg)" }}>
-                  切换仅对后续操作生效，已在等待的 {pendingApprovalCount} 条仍需处理
-                </div>
-              )}
-              {failed && (
-                <div className="bosun-mode-popover__foot" style={{ color: "var(--danger)" }}>
-                  无法切换模式，当前模式未改变。
-                </div>
-              )}
+          {options.map(renderDesktopMenuRow)}
+          {MODE_RANK[ceiling] < MODE_RANK.full_access && (
+            <div className="bosun-mode-popover__foot">
+              这台机器最高允许：{PERMISSION_MODE_META[ceiling].shortLabel}
+            </div>
+          )}
+          {pendingApprovalCount > 0 && (
+            <div className="bosun-mode-popover__foot" style={{ color: "var(--warning-fg)" }}>
+              切换仅对后续操作生效，已在等待的 {pendingApprovalCount} 条仍需处理
+            </div>
+          )}
+          {failed && (
+            <div className="bosun-mode-popover__foot" style={{ color: "var(--danger)" }}>
+              无法切换模式，当前模式未改变。
+            </div>
+          )}
         </div>
       )}
 

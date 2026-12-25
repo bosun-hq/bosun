@@ -357,6 +357,20 @@ pub const fn profile_for_runtime(runtime: RuntimeId) -> Option<&'static str> {
     }
 }
 
+/// The widest mode `runtime` runs in. Antigravity has no way to run without asking under its profile.
+pub const fn mode_cap_for_runtime(runtime: RuntimeId) -> PermissionMode {
+    match profile_for_runtime(runtime) {
+        Some(_) => PermissionMode::AutoEdit,
+        None => PermissionMode::FullAccess,
+    }
+}
+
+/// Whether a thread of `runtime` can be set to `mode`. A profile runtime can't be kept to reading.
+pub fn runtime_offers_mode(runtime: RuntimeId, mode: PermissionMode) -> bool {
+    profile_for_runtime(runtime).is_none()
+        || matches!(mode, PermissionMode::ApprovalRequired | PermissionMode::AutoEdit | PermissionMode::Auto)
+}
+
 /// Maps a V1 profile ID back to its owning runtime.
 pub fn runtime_for_profile(profile: &str) -> Option<RuntimeId> {
     match profile {
@@ -1025,11 +1039,11 @@ impl ParsedThreadCreate {
             }
             Some(expected) => {
                 if self.profile.as_deref() != Some(expected)
-                    || self.mode == PermissionMode::ReadOnly
+                    || !runtime_offers_mode(self.runtime, self.mode)
                 {
                     return Err(ThreadOpError::new(
                         "unsupported_setting",
-                        "profile runtime requires its profile and a mode that is not read_only",
+                        "profile runtime requires its profile and approval_required or auto_edit mode",
                     ));
                 }
                 Ok(Some(expected))
@@ -6025,6 +6039,21 @@ mod tests {
     // --- 1. ParsedQueueEdit ---
 
     #[test]
+    fn accepts_an_attachment_as_the_clients_send_it() {
+        let case: Value = serde_json::from_str(include_str!(
+            "../../../packages/client-core/src/models/message-attachment.case.json"
+        ))
+        .unwrap();
+        let parsed = parse_attachment_metas(std::slice::from_ref(&case)).unwrap();
+        assert_eq!((parsed[0].id.as_str(), parsed[0].size), ("att_1", 12));
+        for key in ["id", "name", "mime", "size", "blob", "fileKey"] {
+            let mut incomplete = case.clone();
+            incomplete.as_object_mut().unwrap().remove(key);
+            assert!(parse_attachment_metas(&[incomplete]).is_err(), "{key}");
+        }
+    }
+
+    #[test]
     fn queue_edit_parses_real_client_wire_format_and_legacy_format() {
         // Real client wire format: cancel
         let cancel = ParsedQueueEdit::parse(&json!({
@@ -6280,7 +6309,23 @@ mod tests {
         );
         assert_eq!(att.validate_profile().unwrap(), Some(AGY_NATIVE_PROFILE_ID));
 
-        // It never asks for everything, so it can't be held to reading.
+        // Agy starts in `auto_edit` like the others, also when no mode is named.
+        for (mode, runs) in [(json!(null), true), (json!("auto_edit"), true), (json!("read_only"), false)] {
+            let created = ParsedThreadCreate::parse(&json!({
+                "op": "thread_create",
+                "thread": SAMPLE_THREAD,
+                "nonce": "abc123",
+                "project": SAMPLE_PROJECT,
+                "runtime": "agy",
+                "profile": AGY_NATIVE_PROFILE_ID,
+                "mode": mode,
+            }))
+            .unwrap();
+            assert_eq!(created.validate_profile().is_ok(), runs, "{mode}");
+            assert!(!runs || created.mode == PermissionMode::AutoEdit);
+        }
+
+        // A mode Agy does not offer fails profile admission with `unsupported_setting`
         let bad_agy = ParsedThreadCreate::parse(&json!({
             "op": "thread_create",
             "thread": SAMPLE_THREAD,

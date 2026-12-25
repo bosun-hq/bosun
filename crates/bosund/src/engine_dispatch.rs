@@ -65,7 +65,8 @@ use crate::thread_ops::{
     build_runtime_switch_record, build_task_command_accepted_reply,
     build_task_command_rejected_reply, build_thread_delete_accepted_reply,
     build_thread_delete_rejected_reply, build_thread_genesis_record, is_client_task_cancellation,
-    model_effort_wire_str, parse_model_effort, permission_mode_wire_str, profile_for_runtime,
+    model_effort_wire_str, parse_model_effort, mode_cap_for_runtime, permission_mode_wire_str,
+    profile_for_runtime, runtime_offers_mode,
     ParsedArtifactDelete, ParsedArtifactReply, ParsedInterrupt, ParsedLimitResume,
     ParsedQueueEdit, ParsedSend, ParsedSessionRestart, ParsedTaskAbandon, ParsedTaskAck,
     ParsedTaskCancel, ParsedTaskHandoffPreview, ParsedTaskReassign, ParsedTaskReopen,
@@ -1509,6 +1510,7 @@ async fn handle_interrupt(
     }
 
     let active = shared.threads.lock().unwrap().get(&thread).and_then(|st| st.active_run.clone());
+    let running = active.is_some();
     if let Some(run) = active {
         // A stop meant for a run that has ended must not stop the next one.
         if named.is_some_and(|named| named != run) {
@@ -1527,7 +1529,8 @@ async fn handle_interrupt(
     let mut had_live_adapter = false;
     if let Some((adapter, _)) = shared.supervisor.get_adapter(&thread).await {
         if adapter.is_alive().await {
-            had_live_adapter = true;
+            // The process of an idle thread has no turn whose items it could still end.
+            had_live_adapter = running;
             let _ = adapter.interrupt().await;
             if force {
                 let _ = adapter.shutdown().await;
@@ -1672,8 +1675,7 @@ async fn handle_thread_settings(
                 return session.send_rejected(shared, sender, cmd_id, "stale_runtime");
             }
         }
-        // Antigravity never asks for everything, so it can't be held to reading.
-        if parsed_mode == Some(PermissionMode::ReadOnly) && profile_for_runtime(st.runtime).is_some() {
+        if parsed_mode.is_some_and(|mode| !runtime_offers_mode(st.runtime, mode)) {
             return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
         }
         let before = RunSettings::of(st);
@@ -1814,7 +1816,8 @@ async fn handle_thread_runtime_switch(
 
     let new_epoch = current_epoch + 1;
     let now_ms = Utc::now().timestamp_millis();
-    let narrowed_mode = PermissionMode::strictest(current_mode, shared.permissions.mode_cap());
+    let target_cap = PermissionMode::strictest(mode_cap_for_runtime(parsed.runtime), shared.permissions.mode_cap());
+    let narrowed_mode = PermissionMode::strictest(current_mode, target_cap);
     let parsed_effort = parsed
         .effort
         .as_deref()
@@ -2876,14 +2879,22 @@ async fn handle_permission_command(
         return session.send_rejected(shared, sender, cmd_id, "unsupported_setting");
     }
 
-    let res = shared.permissions.handle_command(
-        body,
-        &sender.device,
-        cmd_id,
-        &extra_mcp_rules,
-        |tid| thread_exists(shared, tid),
-        |_tid| false,
-    );
+    let runtime = body["thread"].as_str().and_then(|tid| shared.threads.lock().unwrap().get(tid).map(|st| st.runtime));
+    let mode = body["mode"].as_str().and_then(crate::thread_ops::parse_permission_mode_command);
+    let refused = body["op"] == "permission_mode_set"
+        && runtime.zip(mode).is_some_and(|(runtime, mode)| !runtime_offers_mode(runtime, mode));
+    let res = if refused {
+        Err("unsupported_setting")
+    } else {
+        shared.permissions.handle_command(
+            body,
+            &sender.device,
+            cmd_id,
+            &extra_mcp_rules,
+            |tid| thread_exists(shared, tid),
+            |_tid| false,
+        )
+    };
 
     // The list also shows the rules of MCP servers, which are kept apart.
     let res = match (res, body["rule"].as_str()) {
@@ -3381,6 +3392,8 @@ async fn handle_machine_runtime_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    // The other relay sessions of this machine publish it too.
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3453,6 +3466,7 @@ async fn handle_machine_usage_consent_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -3611,6 +3625,7 @@ async fn handle_machine_task_policy_set(
     }
 
     let _ = session.publish_discovery(shared, false).await;
+    shared.discovery_notify.notify_one();
     session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
 }
 
@@ -4141,13 +4156,15 @@ fn handle_canonical_task_spawn(
     }
 
     let expected_profile = profile_for_runtime(runtime);
-    let cap = PermissionMode::strictest(
+    let mut cap = PermissionMode::strictest(
         cfg.task_approval_cap.unwrap_or(PermissionMode::Auto),
         shared.permissions.mode_cap(),
     );
     if expected_profile.is_some() || profile.is_some() {
+        cap = PermissionMode::strictest(cap, mode_cap_for_runtime(runtime));
         if expected_profile != profile.as_deref()
-            || PermissionMode::strictest(requested_mode, cap) == PermissionMode::ReadOnly
+            || !runtime_offers_mode(runtime, requested_mode)
+            || cap == PermissionMode::ReadOnly
         {
             return record_refusal_and_ack("runtime_not_allowed", runtime);
         }

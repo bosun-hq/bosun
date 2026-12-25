@@ -96,6 +96,9 @@ pub struct RuntimeStatusView {
     pub login_probe_failed: bool,
     #[serde(default)]
     pub api_key_auth: bool,
+    /// `RUNTIME_REPORT_KEYS` of the runtime, as the daemon sent them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<serde_json::Value>,
     pub models: Vec<ModelOptionView>,
 }
 
@@ -155,6 +158,9 @@ pub struct MachineView {
     /// How long finished worktrees are kept (`off`, `1h`, `2h`, `6h`, `24h`), as the machine reports it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_cleanup: Option<String>,
+    /// The machine's own settings with their revisions, as the daemon sent them (`MACHINE_REPORT_KEYS`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported: Option<serde_json::Value>,
     pub runtimes: Vec<RuntimeStatusView>,
     pub last_seen_ms: i64,
 }
@@ -474,6 +480,12 @@ pub enum TimelineItemView {
         id: String,
         text: String,
         attachments: Vec<String>,
+        /// `id`, `name`, `size` and `mime` of what was sent along.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        files: Vec<serde_json::Value>,
+        /// It went into the turn that was already running.
+        #[serde(default)]
+        steer: bool,
         ts_ms: i64,
     },
     AssistantMessage {
@@ -501,6 +513,9 @@ pub enum TimelineItemView {
         output: Option<String>,
         status: String,
         duration_ms: Option<u64>,
+        /// `kind`, `status` and `data` of the signed record, with long texts cut. The page words the row from it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<serde_json::Value>,
         ts_ms: i64,
     },
     FileEdit {
@@ -512,6 +527,15 @@ pub enum TimelineItemView {
         diff: String,
         additions: u32,
         deletions: u32,
+        /// The new path of a renamed file.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+        /// The machine recorded only the start of the diff.
+        #[serde(default)]
+        truncated: bool,
+        /// The record's status. Absent on a change that was made.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
         ts_ms: i64,
     },
     ApprovalRequest {
@@ -519,6 +543,9 @@ pub enum TimelineItemView {
         request_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bind: Option<String>,
+        /// The execution profile an approval consents to. The machine refuses one that does not name it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
         tool: String,
         /// The daemon's `data.type` (`kind` is the serde tag of this enum).
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -752,6 +779,22 @@ pub struct ThreadDetailView {
     pub context_used_tokens: u64,
     pub context_limit_tokens: u64,
     pub changed_files: Vec<String>,
+    /// What each run used, oldest first.
+    #[serde(default)]
+    pub run_usage: Vec<RunUsageView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunUsageView {
+    pub id: String,
+    pub ts_ms: i64,
+    /// All input tokens. `cached_input` is the part of them that was read from the cache.
+    pub input: u64,
+    pub cached_input: u64,
+    pub output: u64,
+    /// Millionths of a US dollar. Absent when the agent reports no cost.
+    pub cost_micros: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

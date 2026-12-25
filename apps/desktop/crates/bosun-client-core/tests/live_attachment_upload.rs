@@ -631,7 +631,20 @@ async fn run_attachment_flow(thread_scoped: bool) {
         ("build.log", "text/plain", &log_bytes),
         ("shot.png", "image/png", &png_bytes),
     ]) {
+        assert_eq!(reference["id"], format!("att_{name}"));
         assert_eq!(reference["name"], name);
+        // The daemon's own test reads this file with the parser that refuses an incomplete entry.
+        let accepted: Value = serde_json::from_str(include_str!(
+            "../../../../../packages/client-core/src/models/message-attachment.case.json"
+        ))
+        .unwrap();
+        for (key, value) in accepted.as_object().unwrap().iter().filter(|(key, _)| *key != "_") {
+            assert_eq!(
+                std::mem::discriminant(&reference[key]),
+                std::mem::discriminant(value),
+                "{key}"
+            );
+        }
         assert_eq!(reference["mime"], mime);
         assert_eq!(reference["size"], plain.len());
         let parsed: BlobReference = serde_json::from_value(json!({

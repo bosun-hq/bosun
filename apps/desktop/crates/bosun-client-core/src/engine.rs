@@ -82,15 +82,17 @@ use crate::state::{
     QuestionAnswer, QuestionReply, QueuedMessageView, QuotaBarView, RuntimeStatusView, SearchHit,
     LocalMachineOffer, PendingAccountView, SecretDelivery, SecretRequestStatus, SettingsView, SubtaskStatus, SubtaskView, ThemeMode,
     ThreadBadge, ThreadDetailView, ThreadMoveState, ThreadMoveView, ThreadProjectView,
-    ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
+    RunUsageView, ThreadResultView, ThreadSummaryView, TimelineItemView, ToastMessage, UsageChartStyle,
     UsageSnapshotView, WakeJobView, visible_runtimes,
 };
 
 mod account_settings;
 mod device_profiles;
+mod device_removal;
 mod ended_threads;
 mod follow_ups;
 mod local_use;
+mod login_methods;
 mod machine_invite;
 mod snapshots;
 
@@ -443,6 +445,15 @@ pub enum ClientAction {
         runtime: RuntimeId,
         enabled: bool,
     },
+    /// Changes one of a machine's own settings. `command` is one of `MACHINE_SETTING_OPS`, complete with its revision.
+    ChangeMachine {
+        machine_id: String,
+        command: Value,
+    },
+    /// Takes a device or a machine off the account for good. It loses access to everything written later.
+    RemoveDevice {
+        device_id: String,
+    },
     CompleteOnboarding,
     SetThemeMode(ThemeMode),
     SetUsageChartStyle(UsageChartStyle),
@@ -507,6 +518,11 @@ pub enum ClientAction {
     },
     /// Asks the account service once whether the pending browser sign-in has finished.
     PollOAuthSignIn,
+    /// One request about the account's sign-in methods; see `engine/login_methods.rs`.
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     /// Opens the browser again on the pending attempt's start URL.
     ReopenOAuthSignIn,
     /// Drops the pending attempt (idempotent).
@@ -817,6 +833,15 @@ impl std::fmt::Debug for ClientAction {
                 .field("runtime", runtime)
                 .field("enabled", enabled)
                 .finish(),
+            Self::ChangeMachine { machine_id, command } => f
+                .debug_struct("ChangeMachine")
+                .field("machine_id", machine_id)
+                .field("op", &command["op"])
+                .finish(),
+            Self::RemoveDevice { device_id } => f
+                .debug_struct("RemoveDevice")
+                .field("device_id", device_id)
+                .finish(),
             Self::CompleteOnboarding => f.write_str("CompleteOnboarding"),
             Self::SetThemeMode(m) => f.debug_tuple("SetThemeMode").field(m).finish(),
             Self::SetUsageChartStyle(s) => f.debug_tuple("SetUsageChartStyle").field(s).finish(),
@@ -887,6 +912,9 @@ impl std::fmt::Debug for ClientAction {
                 .field("provider", provider)
                 .finish(),
             Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::LoginMethods { operation, .. } => {
+                f.debug_struct("LoginMethods").field("operation", operation).finish_non_exhaustive()
+            }
             Self::ReopenOAuthSignIn => f.write_str("ReopenOAuthSignIn"),
             Self::CancelOAuthSignIn => f.write_str("CancelOAuthSignIn"),
             Self::RecoverAccountWithCode {
@@ -1094,6 +1122,12 @@ pub enum ActionOutcome {
     },
     /// The user has not finished authorizing in the browser yet; poll again.
     OAuthPending,
+    /// The account service's answer about sign-in methods.
+    LoginMethods {
+        status: u16,
+        body: Value,
+        retry_after: Option<u64>,
+    },
     LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
@@ -1913,6 +1947,8 @@ struct EngineData {
     pending_records: Vec<(String, Value)>,
     /// Thread IDs subscribed on the current Relay socket connection (cleared on reconnect).
     subscribed_threads: HashSet<String>,
+    /// The subscribed threads whose stored records have all arrived.
+    caught_up_threads: HashSet<String>,
     /// Latest verified `(epoch, seq, hash, frame_key)` applied per thread for chain verification & incremental resume.
     thread_record_heads: HashMap<String, (u64, u64, [u8; 32], String)>,
     /// Highest incoming message/card record position per thread for deterministic unread calculation.
@@ -1968,6 +2004,8 @@ struct EngineData {
     device_profiles: device_profiles::DeviceProfiles,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
+    /// The HTTP session that changes sign-in methods. Lives in memory only.
+    login_methods_session: Option<Zeroizing<String>>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
@@ -2059,6 +2097,8 @@ struct EngineInner {
     oauth_returned: Arc<Notify>,
     tx: broadcast::Sender<AppState>,
     watch_tx: watch::Sender<AppState>,
+    /// Held while this device removes another or changes the account key after a removal.
+    device_removal: Arc<tokio::sync::Mutex<()>>,
 }
 
 /// Thread-safe, cheaply cloneable Bosun Desktop client engine for GPUI.
@@ -2105,6 +2145,7 @@ impl ClientEngine {
                 pending_discoveries: Vec::new(),
                 pending_records: Vec::new(),
                 subscribed_threads: HashSet::new(),
+                caught_up_threads: HashSet::new(),
                 thread_record_heads: HashMap::new(),
                 thread_latest_incoming_pos: HashMap::new(),
                 frame_replay: FrameReplayWindow::new(),
@@ -2133,6 +2174,7 @@ impl ClientEngine {
                 device_profiles: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
+                login_methods_session: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
                 machine_invite: None,
@@ -2162,6 +2204,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
             tx,
             watch_tx,
+            device_removal: Default::default(),
         };
         Self {
             inner: Arc::new(inner),
@@ -2493,6 +2536,7 @@ impl ClientEngine {
             pending_discoveries: Vec::new(),
             pending_records: Vec::new(),
             subscribed_threads: HashSet::new(),
+            caught_up_threads: HashSet::new(),
             thread_record_heads: HashMap::new(),
             thread_latest_incoming_pos: HashMap::new(),
             frame_replay: FrameReplayWindow::new(),
@@ -2521,6 +2565,7 @@ impl ClientEngine {
             device_profiles: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
+            login_methods_session: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
             machine_invite: None,
@@ -2567,6 +2612,7 @@ impl ClientEngine {
                 oauth_returned: Arc::default(),
                 tx,
                 watch_tx,
+                device_removal: Default::default(),
             }),
         })
     }
@@ -2717,6 +2763,7 @@ impl ClientEngine {
                 old.close();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             if d.mode == EngineMode::Live {
                 d.state.connection_state = ConnectionState::Disconnected;
             }
@@ -3051,7 +3098,6 @@ impl ClientEngine {
         };
 
         let active_device_id = device.device.clone();
-        let _ = client.sign_out(&session.session_cookie).await;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_account_session = None;
@@ -3097,6 +3143,7 @@ impl ClientEngine {
                 .credentials
                 .delete(&CredentialKey::FirstDeviceEnrollment)?;
         }
+        self.retire_sign_in_session(client.clone(), account_id.clone(), session.session_cookie);
         Ok(ActionOutcome::SignedIn {
             account_id,
             email: session.email,
@@ -3585,6 +3632,8 @@ impl ClientEngine {
                         id: msg_id.clone(),
                         text: text_owned.clone(),
                         attachments: att_names,
+                        files: vec![],
+                        steer: false,
                         ts_ms: ts,
                     });
                     detail.is_running = true;
@@ -3869,13 +3918,16 @@ impl ClientEngine {
                     }
                     d.thread_streams.remove(&thread_id);
                     d.active_run_items.remove(&thread_id);
-                    detail.timeline.push(TimelineItemView::Notice {
-                        id: format!("itm_int_{}", Uuid::new_v4().simple()),
-                        tone: NoticeTone::Warning,
-                        text: "你停止了这次运行".into(),
-                        ts_ms: now_ms(),
-                        data: None,
-                    });
+                    // The machine writes its own notice.
+                    if mode != EngineMode::Live {
+                        detail.timeline.push(TimelineItemView::Notice {
+                            id: format!("itm_int_{}", Uuid::new_v4().simple()),
+                            tone: NoticeTone::Info,
+                            text: "Interrupt requested".into(),
+                            ts_ms: now_ms(),
+                            data: Some(json!({ "code": "interrupt_requested" })),
+                        });
+                    }
                     recompute_attention(&mut d.state, &d.thread_details);
                     sync_selected_if_matches(d, &thread_id);
                     if !d.thread_details.values().any(|t| t.is_running) {
@@ -3955,9 +4007,14 @@ impl ClientEngine {
 
                 let is_scratch =
                     req.project_id.is_none() || req.workspace_mode == WorkspaceMode::Scratch;
-                let requested = canonical_permission_mode(req.permission_mode);
+                let requested = match canonical_permission_mode(req.permission_mode) {
+                    // Antigravity can't be kept to reading.
+                    PermissionMode::ReadOnly if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
+                    mode => mode,
+                };
                 let effective_mode = match machine_cap {
                     Some(cap) => PermissionMode::strictest(requested, cap),
+                    None if req.runtime == RuntimeId::Agy => PermissionMode::ApprovalRequired,
                     None => requested,
                 };
 
@@ -4162,6 +4219,7 @@ impl ClientEngine {
                         queued_messages: vec![],
                         context_used_tokens: 0,
                         context_limit_tokens: 200_000,
+                        run_usage: vec![],
                         changed_files: vec![],
                     };
 
@@ -4342,26 +4400,28 @@ impl ClientEngine {
                 decision,
                 feedback,
             } => {
-                let (mode, machine_id, bind_opt) = {
+                let (mode, machine_id, bind, profile) = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
                     let detail = d
                         .thread_details
                         .get(&thread_id)
                         .ok_or_else(|| EngineError::ThreadNotFound(thread_id.clone()))?;
-                    let bind = detail.timeline.iter().find_map(|item| {
+                    let signed = detail.timeline.iter().find_map(|item| {
                         if let TimelineItemView::ApprovalRequest {
                             request_id: rid,
                             bind,
+                            profile,
                             ..
                         } = item
                             && rid == &request_id
                         {
-                            bind.clone()
+                            Some((bind.clone().unwrap_or_default(), profile.clone()))
                         } else {
                             None
                         }
                     });
-                    (d.mode, detail.summary.machine_id.clone(), bind)
+                    let (bind, profile) = signed.unwrap_or_default();
+                    (d.mode, detail.summary.machine_id.clone(), bind, profile)
                 };
 
                 if mode == EngineMode::Live {
@@ -4375,9 +4435,12 @@ impl ClientEngine {
                         "thread": thread_id,
                         "request": request_id,
                         "decision": wire_decision,
-                        "bind": bind_opt.unwrap_or_default(),
+                        "bind": bind,
                         "scope": wire_scope,
                     });
+                    if let Some(profile) = profile {
+                        payload["profile"] = json!(profile);
+                    }
                     if let Some(fb) = feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         payload["feedback"] = json!(fb);
                     }
@@ -5663,23 +5726,29 @@ impl ClientEngine {
                 runtime,
                 enabled,
             } => {
-                // The daemon keeps the choice, so that every client and a restart follow it.
-                let live = {
+                let command = {
                     let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
-                    d.mode == EngineMode::Live
+                    let machine = d
+                        .state
+                        .machines
+                        .iter()
+                        .find(|m| m.id == machine_id)
+                        .ok_or_else(|| EngineError::MachineNotFound(machine_id.clone()))?;
+                    let mut command = json!({
+                        "op": "machine_runtime_set",
+                        "runtime": runtime.as_str(),
+                        "enabled": enabled,
+                        "expiresAt": now_ms() + MACHINE_SETTING_TTL_MS,
+                    });
+                    if let Some(revision) = machine.reported.as_ref()
+                        .and_then(|r| r.pointer("/machineSettings/runtimePreferences/revision"))
+                    {
+                        command["ifRevision"] = revision.clone();
+                    }
+                    (d.mode == EngineMode::Live).then_some(command)
                 };
-                if live {
-                    self.resolve_target_machines(Some(&machine_id))?;
-                    self.send_live_command_and_await_ack_opts(
-                        &machine_id,
-                        &json!({
-                            "op": "machine_runtime_set",
-                            "runtime": runtime,
-                            "enabled": enabled,
-                        }),
-                        false,
-                    )
-                    .await?;
+                if let Some(command) = command {
+                    self.change_machine(&machine_id, &command).await?;
                 }
                 self.mutate(|d| {
                     let machine = d
@@ -5697,6 +5766,13 @@ impl ClientEngine {
                     Ok(ActionOutcome::Ok)
                 })
             }
+
+            ClientAction::ChangeMachine { machine_id, command } => {
+                self.change_machine(&machine_id, &command).await?;
+                Ok(ActionOutcome::Ok)
+            }
+
+            ClientAction::RemoveDevice { device_id } => self.remove_device(&device_id).await,
 
             ClientAction::CompleteOnboarding => self.mutate(|d| {
                 d.state.onboarding_completed = true;
@@ -5907,6 +5983,8 @@ impl ClientEngine {
             } => self.start_oauth_sign_in(&service_url, &provider).await,
 
             ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
+
+            ClientAction::LoginMethods { operation, body } => self.login_methods(&operation, body).await,
 
             ClientAction::ReopenOAuthSignIn => {
                 let start_url = {
@@ -6397,6 +6475,7 @@ impl ClientEngine {
                 d.state.wake_jobs.clear();
             }
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             Ok((account_id, d.identity.clone(), d.dev_token.clone()))
         })?;
@@ -6477,6 +6556,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -7061,6 +7141,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_meta_subs.clear();
             d.state.settings.account_url = account_url.to_owned();
             d.state.settings.relay_url = relay_url.to_owned();
@@ -7137,6 +7218,7 @@ impl ClientEngine {
             d.pending_discoveries.clear();
             d.pending_records.clear();
             d.subscribed_threads.clear();
+            d.caught_up_threads.clear();
             d.thread_record_heads.clear();
             d.thread_latest_incoming_pos.clear();
             d.thread_streams.clear();
@@ -7160,6 +7242,7 @@ impl ClientEngine {
             d.relay_thread_delete = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
+            d.login_methods_session = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());
@@ -8116,7 +8199,7 @@ impl ClientEngine {
     }
 
     /// Seals and stores every attachment of one outgoing message and returns the references the
-    /// `send` command carries (`{ name, mime, blob, fileKey, size }`, the shape the TypeScript
+    /// `send` command carries (`{ id, name, mime, blob, fileKey, size }`, the shape the TypeScript
     /// client sends and `bosund` materializes). Fails as a whole: a message is never sent with
     /// some of its attachments missing.
     async fn upload_live_attachments(
@@ -8153,6 +8236,7 @@ impl ClientEngine {
             let bytes = Zeroizing::new(att.bytes.unwrap_or_default());
             let reference = self.upload_thread_blob(thread_id, &bytes).await?;
             let mut entry = json!({
+                "id": att.id,
                 "name": att.filename,
                 "mime": att.mime_type,
                 "blob": reference.blob,
@@ -8635,6 +8719,30 @@ impl ClientEngine {
         Ok(info)
     }
 
+    /// The command names what the user sees now, so it reaches only a machine that is online, and is never sent again.
+    async fn change_machine(&self, machine_id: &str, command: &Value) -> Result<(), EngineError> {
+        if !command["op"].as_str().is_some_and(|op| MACHINE_SETTING_OPS.contains(&op)) {
+            return Err(EngineError::InvalidInput("not a machine setting".into()));
+        }
+        {
+            let d = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
+            let machine = d
+                .state
+                .machines
+                .iter()
+                .find(|m| m.id == machine_id)
+                .ok_or_else(|| EngineError::MachineNotFound(machine_id.to_owned()))?;
+            if d.mode != EngineMode::Live {
+                return Err(EngineError::CommandRejected("unsupported_op".into()));
+            }
+            if !machine.online {
+                return Err(EngineError::CommandRejected("target_offline".into()));
+            }
+        }
+        self.send_live_command_and_await_ack_opts(machine_id, command, false).await?;
+        Ok(())
+    }
+
     async fn send_live_command_and_await_ack(
         &self,
         target_machine_id: &str,
@@ -9020,6 +9128,7 @@ impl ClientEngine {
         let mut outbound: Vec<(RelayHandle, OutboundSyncAction)> = Vec::new();
         let mut hydrate_local_wakes: Option<String> = None;
         let mut trigger_local_reconcile = false;
+        let mut finish_removal = None;
         let _ = self.mutate(|d| {
             retry_deferred_meta(d, &self.inner.store, false);
             match event {
@@ -9047,6 +9156,7 @@ impl ClientEngine {
                     d.devs_synced = false;
                     d.online_devices = online.into_iter().collect();
                     d.subscribed_threads.clear();
+                    d.caught_up_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_grants_after = None;
                     d.last_discs_after = None;
@@ -9092,6 +9202,7 @@ impl ClientEngine {
                     d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
                     d.subscribed_threads.clear();
+                    d.caught_up_threads.clear();
                     d.thread_meta_subs.clear();
                     d.last_devs_after = None;
                     d.last_grants_after = None;
@@ -9133,6 +9244,7 @@ impl ClientEngine {
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                             if d.devs_synced {
                                 ended_threads::follow_removed_writers(d, &mut outbound);
+                                finish_removal = device_removal::help_after(d, false);
                             }
                         }
                     }
@@ -9276,6 +9388,7 @@ impl ClientEngine {
                             retry_deferred_meta(d, &self.inner.store, true);
                             queue_thread_subscriptions(d, unlocked, &mut outbound);
                             device_profiles::settle(d, &self.inner.store, &mut outbound);
+                            finish_removal = device_removal::help_after(d, true);
                         }
                     }
                     RelayWireMessage::Discovery { envelope } => {
@@ -9342,6 +9455,9 @@ impl ClientEngine {
                         // When `more == false` and relay doesn't use `metaResume`, thread is live
                         // for outbound metadata publishing.
                         if !more {
+                            if d.subscribed_threads.contains(&thread) {
+                                d.caught_up_threads.insert(thread.clone());
+                            }
                             ended_threads::finish_read(d, &self.inner.store, &thread, &mut outbound);
                         }
                         snapshots::page_end(d, &thread, epoch, more, &mut outbound);
@@ -9643,6 +9759,9 @@ impl ClientEngine {
                 let _ = engine.refresh_wake_jobs_live(Some(target_machine)).await;
             });
         }
+        if let Some(delay) = finish_removal {
+            self.finish_removal_in(delay);
+        }
         if trigger_local_reconcile {
             let engine = self.clone();
             tokio::spawn(async move {
@@ -9760,6 +9879,7 @@ fn queue_thread_subscriptions(
             continue;
         }
         if thread_id.starts_with("thr_") && d.subscribed_threads.insert(thread_id.clone()) {
+            d.caught_up_threads.remove(&thread_id);
             if let Some(request) = snapshots::first_request(d, &thread_id) {
                 out.push((rh.clone(), request));
                 continue;
@@ -10090,20 +10210,12 @@ fn effective_cap_for(
     {
         return Some(rt_cap);
     }
-    unnamed_runtime_cap(runtime, d.machine_permission_caps.get(machine_id).copied())
-}
-
-/// The cap of a runtime the daemon names none for. An older daemon takes Antigravity only when it asks.
-fn unnamed_runtime_cap(
-    runtime: RuntimeId,
-    machine_cap: Option<PermissionMode>,
-) -> Option<PermissionMode> {
-    match (runtime, machine_cap) {
-        (RuntimeId::Agy, Some(cap)) => {
-            Some(PermissionMode::strictest(cap, PermissionMode::ApprovalRequired))
-        }
-        (_, cap) => cap,
+    let cap = d.machine_permission_caps.get(machine_id).copied();
+    // A machine that says nothing about Antigravity is older and runs it only with approval.
+    if runtime == RuntimeId::Agy {
+        return cap.map(|cap| PermissionMode::strictest(cap, PermissionMode::ApprovalRequired));
     }
+    cap
 }
 
 fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inventory: &Value) {
@@ -10317,10 +10429,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         .find(|m| m.is_default)
                         .or_else(|| models.first())
                         .map(|m| m.id.clone());
-                    let rt_cap = rt_caps
-                        .get(&rt_id)
-                        .copied()
-                        .or(unnamed_runtime_cap(rt_id, machine_cap));
+                    let rt_cap = effective_cap_for(d, machine_id, rt_id);
                     Some(RuntimeStatusView {
                         id: rt_id,
                         display_name: rt_id.metadata().display_name.to_owned(),
@@ -10341,6 +10450,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
                         quota_error: rt.get("quotaError").cloned(),
                         login_probe_failed,
                         api_key_auth,
+                        reported: report_of(rt, RUNTIME_REPORT_KEYS),
                         models,
                     })
                 })
@@ -10381,6 +10491,7 @@ fn apply_verified_discovery_inventory(d: &mut EngineData, machine_id: &str, inve
             .pointer("/workspaceCleanup/after")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        reported: report_of(inventory, MACHINE_REPORT_KEYS),
         runtimes,
         last_seen_ms,
     };
@@ -11772,6 +11883,7 @@ fn restore_verified_state_from_store(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -11980,6 +12092,38 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     }
 }
 
+/// The settings a user may change on a machine, each a signed command of its own.
+const MACHINE_SETTING_OPS: &[&str] = &[
+    "machine_runtime_set",
+    "machine_rename",
+    "machine_usage_consent_set",
+    "machine_task_policy_set",
+    "runtime_update_checks_set",
+    "development_ports_set",
+];
+const MACHINE_SETTING_TTL_MS: i64 = 30_000;
+
+/// What the clients read of a machine's inventory with the readers they share (`machine-settings.ts` in client-core).
+const MACHINE_REPORT_KEYS: &[&str] = &[
+    "machineSettings",
+    "runtimeUpdateChecks",
+    "runtimeBilling",
+    "developmentPorts",
+    "ownTaskDecision",
+    "taskPolicyPeerReset",
+    "usageImport",
+];
+
+const RUNTIME_REPORT_KEYS: &[&str] = &["accountCount", "privacy", "update", "buildState", "relaysQuestions"];
+
+fn report_of(source: &Value, keys: &[&str]) -> Option<Value> {
+    let found: serde_json::Map<String, Value> = keys
+        .iter()
+        .filter_map(|&key| Some((key.to_owned(), source.get(key)?.clone())))
+        .collect();
+    (!found.is_empty()).then_some(Value::Object(found))
+}
+
 /// The X25519 box public key of `machine_id`, taken from the verified device list (the machine
 /// must be an active device with the machine role) or, before a list exists, from the verified
 /// local-direct key map. Commands and secrets for a machine are only ever sealed to this key.
@@ -12111,6 +12255,7 @@ fn apply_verified_record_body(
                 queued_messages: vec![],
                 context_used_tokens: 0,
                 context_limit_tokens: 200_000,
+                run_usage: vec![],
                 changed_files: vec![],
             },
         );
@@ -12761,6 +12906,7 @@ fn apply_verified_record_body(
                 id: item_id.clone(),
                 request_id: request_id.clone(),
                 bind,
+                profile: data_text("profile"),
                 tool: data
                     .get("tool")
                     .or_else(|| data.get("type"))
@@ -12808,12 +12954,66 @@ fn apply_verified_record_body(
                 }
             }
         }
+        "usage" => {
+            let count = |path: &str| data.pointer(path).and_then(Value::as_u64);
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let (Some(used), Some(size)) = (count("/context/used"), count("/context/size"))
+                    && size > 0
+                    && detail.run_usage.last().is_none_or(|run| run.ts_ms <= ts)
+                {
+                    detail.context_used_tokens = used;
+                    detail.context_limit_tokens = size;
+                }
+                if count("/input").is_some() || count("/output").is_some() {
+                    detail.run_usage.retain(|run| run.id != item_id);
+                    detail.run_usage.push(RunUsageView {
+                        id: item_id.clone(),
+                        ts_ms: ts,
+                        input: count("/input").unwrap_or(0),
+                        cached_input: count("/cachedInput").unwrap_or(0),
+                        output: count("/output").unwrap_or(0),
+                        cost_micros: data["costUsd"]
+                            .as_f64()
+                            .filter(|cost| *cost >= 0.0)
+                            .map(|cost| (cost * 1_000_000.0).round() as u64),
+                    });
+                    detail.run_usage.sort_by_key(|run| run.ts_ms);
+                }
+            }
+        }
+        // A subagent and Bosun's own tools have cards of their own.
+        "command" | "tool_call"
+            if data["subagent"].is_null() && data["server"].as_str() != Some("bosun") =>
+        {
+            let command = approval_command_text(&data);
+            let tool = data["name"].as_str().unwrap_or(kind).to_owned();
+            let mut shown = data.clone();
+            let mut cut = false;
+            cut_long_texts(&mut shown, &mut cut);
+            if cut {
+                shown["outputTruncated"] = true.into();
+            }
+            let view = TimelineItemView::ToolCall {
+                id: item_id.clone(),
+                title: command.clone().unwrap_or_else(|| tool.clone()),
+                tool,
+                command,
+                output: None,
+                status: status.to_owned(),
+                duration_ms: data["durationMs"].as_u64(),
+                record: Some(serde_json::json!({ "kind": kind, "status": status, "data": shown })),
+                ts_ms: ts,
+            };
+            if let Some(detail) = d.thread_details.get_mut(thread_id) {
+                if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == item_id) {
+                    *slot = view;
+                } else {
+                    detail.timeline.push(view);
+                }
+            }
+        }
         "file_change" => {
             let changes = extract_file_change_entries(&data);
-            let is_failed = matches!(
-                status,
-                "failed" | "declined" | "cancelled" | "interrupted" | "error"
-            );
             if let Some(detail) = d.thread_details.get_mut(thread_id) {
                 let base_id = if item_id.is_empty() {
                     format!("itm_fc_{ts}")
@@ -12821,12 +13021,7 @@ fn apply_verified_record_body(
                     item_id.clone()
                 };
                 let prefix = format!("{base_id}::fc::");
-                if is_failed {
-                    detail.timeline.retain(|it| {
-                        let existing_id = it.id();
-                        existing_id != base_id && !existing_id.starts_with(&prefix)
-                    });
-                } else if !changes.is_empty() {
+                if !changes.is_empty() {
                     let next_ids: HashSet<String> = changes
                         .iter()
                         .map(|ch| {
@@ -12853,6 +13048,10 @@ fn apply_verified_record_body(
                         } else {
                             format!("{prefix}{}", ch.path)
                         };
+                        let raw = data["changes"]
+                            .as_array()
+                            .and_then(|all| all.iter().rfind(|raw| raw["path"].as_str().map(str::trim) == Some(&ch.path)))
+                            .unwrap_or(&Value::Null);
                         let action_label = match ch.kind.as_deref() {
                             Some("create" | "add") => "创建",
                             Some("delete" | "remove") => "删除",
@@ -12866,6 +13065,9 @@ fn apply_verified_record_body(
                             diff: ch.diff,
                             additions: ch.additions,
                             deletions: ch.deletions,
+                            moved_to: raw["movePath"].as_str().filter(|to| *to != ch.path).map(str::to_owned),
+                            truncated: raw["diffTruncated"] == true,
+                            status: (status != "completed").then(|| status.to_owned()),
                             ts_ms: ts,
                         };
                         if let Some(slot) = detail.timeline.iter_mut().find(|it| it.id() == entry_id) {
@@ -12880,8 +13082,9 @@ fn apply_verified_record_body(
                 let mut seen_paths = HashSet::new();
                 let mut next_changed = Vec::new();
                 for it in &detail.timeline {
-                    if let TimelineItemView::FileEdit { path, .. } = it
+                    if let TimelineItemView::FileEdit { path, status, .. } = it
                         && !path.is_empty()
+                        && status.as_deref().is_none_or(file_change_may_apply)
                         && seen_paths.insert(path.clone())
                     {
                         next_changed.push(path.clone());
@@ -13053,6 +13256,13 @@ fn apply_verified_record_body(
                     id: item_id.clone(),
                     text: text.clone(),
                     attachments: vec![],
+                    files: data["attachments"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|a| serde_json::json!({ "id": a["id"], "name": a["name"], "size": a["size"], "mime": a["mime"] }))
+                        .collect(),
+                    steer: data["delivery"] == "steer",
                     ts_ms: ts,
                 };
                 if let Some(detail) = d.thread_details.get_mut(thread_id) {
@@ -13656,7 +13866,27 @@ fn count_diff_stats(diff: &str) -> (u32, u32) {
     (add, del)
 }
 
-/// The command of an approval, recorded as a string, as an argv array or as `{ "shell": … }`.
+/// Whether the files of a change in this state count as changed.
+fn file_change_may_apply(status: &str) -> bool {
+    !matches!(status, "failed" | "declined" | "cancelled" | "interrupted" | "error")
+}
+
+/// Longest text of a command or tool the page gets. Every change sends the whole thread again.
+const TOOL_TEXT_BYTES: usize = 16 * 1024;
+
+fn cut_long_texts(value: &mut Value, cut: &mut bool) {
+    match value {
+        Value::String(text) if text.len() > TOOL_TEXT_BYTES => {
+            text.truncate(text.floor_char_boundary(TOOL_TEXT_BYTES));
+            *cut = true;
+        }
+        Value::Array(items) => items.iter_mut().for_each(|item| cut_long_texts(item, cut)),
+        Value::Object(fields) => fields.values_mut().for_each(|field| cut_long_texts(field, cut)),
+        _ => {}
+    }
+}
+
+/// The command of a record or an approval, written as a string, as an argv array or as `{ "shell": … }`.
 fn approval_command_text(data: &Value) -> Option<String> {
     let format = |value: &Value| -> Option<String> {
         let text = match value {

@@ -3642,6 +3642,16 @@ pub struct PermissionPolicyStore {
 }
 
 impl PermissionPolicyStore {
+    /// The resolved folder with the files that people attached to messages of this thread, if there is one.
+    pub fn attachments_dir(&self, thread: &str) -> Option<PathBuf> {
+        if thread.is_empty() || thread.contains(['/', '\\']) || thread.contains("..") {
+            return None;
+        }
+        let root = fs::canonicalize(self.path.parent()?.join("attachments")).ok()?;
+        let dir = fs::canonicalize(root.join(thread)).ok()?;
+        (dir.parent() == Some(root.as_path())).then_some(dir)
+    }
+
     /// Opens or creates `<bosun_home>/permission-policy.json`.
     pub fn open(
         bosun_home: &Path,
@@ -4168,6 +4178,7 @@ impl PermissionPolicyStore {
     /// Builds `permissionCaps` JSON for `DiscoveryEnvelope` (`apps/bosund/src/inventory/discovery.ts:697-710`),
     /// accepted by `readPermissionCaps` in `packages/protocol/src/permissions.ts:225-234`.
     ///
+    /// A machine that names no `agy` here runs it only with `approval_required`.
     pub fn permission_caps_for_runtimes(&self, runtimes: &[RuntimeId]) -> Value {
         let cap = canonical_permission_mode(self.mode_cap());
         let cap_rank = canonical_mode_rank(cap);
@@ -4218,19 +4229,25 @@ impl PermissionPolicyStore {
                         }),
                     );
                 }
-                // It never asks for everything, so it can't be read only, and every approval is for one action.
-                RuntimeId::Agy if cap != PermissionMode::ReadOnly => {
+                // Antigravity can't be kept to reading, and each of its requests is answered once.
+                RuntimeId::Agy if cap == PermissionMode::ReadOnly => {}
+                RuntimeId::Agy => {
+                    let cap = PermissionMode::strictest(cap, crate::thread_ops::mode_cap_for_runtime(*rt));
+                    let modes: Vec<&str> = [PermissionMode::ApprovalRequired, PermissionMode::AutoEdit]
+                        .into_iter()
+                        .filter(|mode| mode.within_cap(cap))
+                        .map(permission_mode_str)
+                        .collect();
                     caps_map.insert(
                         "agy".into(),
                         json!({
-                            "modes": modes[1..],
+                            "modes": modes,
                             "scopes": [ApprovalScope::Once.as_str()],
                             "rules": false,
-                            "cap": cap_wire,
+                            "cap": permission_mode_str(cap),
                         }),
                     );
                 }
-                RuntimeId::Agy => {}
             }
         }
         Value::Object(caps_map)
@@ -6077,12 +6094,7 @@ mod tests {
         assert_eq!(caps["codex"]["rules"], false);
         assert_eq!(
             caps["agy"],
-            json!({
-                "modes": ["approval_required", "auto_edit", "full_access"],
-                "scopes": ["once"],
-                "rules": false,
-                "cap": "full_access",
-            })
+            json!({ "modes": ["approval_required", "auto_edit"], "scopes": ["once"], "rules": false, "cap": "auto_edit" })
         );
         assert_eq!(caps["claude"]["cap"], "full_access");
     }
@@ -6777,8 +6789,13 @@ enabled = false
             json!(["read_only", "approval_required", "auto_edit"])
         );
         assert_eq!(caps_auto["agy"]["modes"], json!(["approval_required", "auto_edit"]));
-        store_auto.set_mode_cap(PermissionMode::ReadOnly);
-        assert!(store_auto.permission_caps_for_runtimes(&RuntimeId::ALL).get("agy").is_none());
+        for (cap, agy) in [
+            (PermissionMode::ApprovalRequired, json!(["approval_required"])),
+            (PermissionMode::ReadOnly, Value::Null),
+        ] {
+            let store = PermissionPolicyStore::open(dir.path(), "dev_host", cap).unwrap();
+            assert_eq!(store.permission_caps_for_runtimes(&RuntimeId::ALL)["agy"]["modes"], agy);
+        }
 
         let store_full =
             PermissionPolicyStore::open(dir.path(), "dev_host", PermissionMode::FullAccess)

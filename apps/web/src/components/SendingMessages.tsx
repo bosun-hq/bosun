@@ -1,7 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { PendingAttachment, ThreadId, ThreadSnapshot } from "@bosun/client-core";
 import { MarkdownBody } from "./MarkdownBody.tsx";
-import { StatusDot } from "./Primitives.tsx";
 
 /** How long a delivered message may take to come back from its machine before it is no longer shown as sending. */
 const ECHO_MS = 10_000;
@@ -121,26 +120,6 @@ export function SendingBubble({ text, files, state = "正在发送…" }: { text
         {files > 0 && <div className="tabular" style={{ fontSize: 12, color: "var(--description)" }}>{files} 个附件</div>}
       </div>
       <span role="status" style={{ fontSize: 11, color: "var(--helper)" }}>{state}</span>
-    </div>
-  );
-}
-
-export function RunStageLine({ text }: { text: string }) {
-  return (
-    <div
-      data-testid="thread-running-indicator"
-      role="status"
-      style={{
-        display: "inline-flex",
-        alignItems: "center",
-        gap: 6,
-        fontSize: 12,
-        color: "var(--description)",
-        padding: "4px 2px",
-      }}
-    >
-      <StatusDot tone="info" pulse />
-      <span>{text}</span>
     </div>
   );
 }

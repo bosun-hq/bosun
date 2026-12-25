@@ -17,6 +17,7 @@ import {
   authenticateThreadMeta,
   buildCommand,
   buildPortMessage,
+  cutoffFor,
   DeviceList,
   isDeviceId,
   Keyring,
@@ -40,6 +41,7 @@ import {
   waitForPair,
   WebSocketRendezvous,
   type CommittedKey,
+  type CutoffItem,
   type DeviceIdentity,
   type PairRequest,
   type RendezvousLink,
@@ -106,10 +108,10 @@ import {
 import { formatRelativeTime } from "./models/format.ts";
 import { quotaFailures } from "./models/quota-error.ts";
 import { approvalDetails } from "./models/approval-details.ts";
-import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, runtimeModeCap, strictestMode } from "./models/runtime-visibility.ts";
+import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "./models/runtime-visibility.ts";
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { isUsageAllowed, usageHistory } from "./models/usage-history.ts";
-import { followUpReply, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
+import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
 import { forgetDiffNotes } from "./diff-note-store.ts";
 import { browserDeviceProfile } from "./device-profile.ts";
@@ -147,6 +149,7 @@ import type {
   DataEvent,
   DevelopmentServer,
   DevelopmentServerPage,
+  DeviceRemovalOutcome,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -182,7 +185,11 @@ import type {
   WorkspaceChanges,
   WorkspaceFileDiff,
 } from "./types.ts";
-import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
+import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
+import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
+import { MachineChanges, readMachineReport } from "./machine-settings.ts";
+import { noticeItem } from "./models/notices.ts";
+import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
   incomingTaskAttention,
@@ -193,6 +200,7 @@ import {
   type IncomingTaskDecision,
   type IncomingTaskOutcome,
 } from "./models/incoming-tasks.ts";
+import { readRunContext, readRunUsage, withRunUsage } from "./models/run-usage.ts";
 import { PULL_REQUEST_ITEM, readPullRequest } from "./models/pull-requests.ts";
 import type { TaskPolicyEdit } from "./models/task-policy.ts";
 import { readProjectContext, readThreadResult, type ProjectContext } from "./models/project-context.ts";
@@ -248,9 +256,20 @@ const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
 const SETTING_THREAD_MOVES = "thread_moves.v0";
+const REMOVAL_HELP_MS = 10_000;
+const SETTING_DEVICE_REMOVAL = "device_removal.v0";
 const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
 const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
+
+/** What the account page calls the device that shows it. */
+function thisClient(): { name: string; platform: string } {
+  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent ?? "";
+  const [name, platform] = /iPad/.test(agent) ? ["iPad", "iPadOS"] : /iPhone/.test(agent) ? ["iPhone", "iOS"]
+    : /Android/.test(agent) ? ["Android", "Android"] : /Mac OS X|Macintosh/.test(agent) ? ["Mac", "macOS"]
+    : /Windows/.test(agent) ? ["Windows", "Windows"] : /Linux/.test(agent) ? ["Linux 客户端", "Linux"] : ["这台设备", ""];
+  return { name: name!, platform: platform! };
+}
 
 interface StreamItemState {
   itemId: string;
@@ -577,6 +596,8 @@ function recordBodyToTimelineItem(
           body.item,
           typeof data.text === "string" ? data.text : typeof data.markdown === "string" ? data.markdown : "",
         ),
+        ...(data.delivery === "steer" ? { steer: true } : {}),
+        ...messageAttachments(data.attachments),
         ts,
       };
     case "assistant_message":
@@ -596,6 +617,7 @@ function recordBodyToTimelineItem(
         summary: "思考过程",
         text: typeof data.text === "string" ? data.text : "",
         durationMs: typeof data.durationMs === "number" ? data.durationMs : 0,
+        ...(body.status === "running" ? { streaming: true } : {}),
         ts,
       };
     case "file_change": {
@@ -672,6 +694,7 @@ function recordBodyToTimelineItem(
         id: body.item,
         requestId: typeof data.request === "string" ? data.request : body.item,
         bindDigest: typeof data.bind === "string" ? data.bind : "",
+        ...(typeof data.profile === "string" ? { profile: data.profile } : {}),
         type: approvalType,
         who: machineName,
         cwd: approvalCwd(data),
@@ -927,13 +950,7 @@ function recordBodyToTimelineItem(
     }
     case "notice":
     case "error":
-      return {
-        kind: "notice",
-        id: body.item,
-        tone: body.kind === "error" && data.willRetry !== true ? "danger" : "info",
-        ...noticeText(body.kind, data, nameOf),
-        ts,
-      };
+      return noticeItem(body.kind, body.item, data, ts, nameOf);
     default:
       return null;
   }
@@ -969,6 +986,7 @@ export class WebLiveSession implements BosunDataSource {
   readonly mode = "live" as const;
   readonly accountId: string;
   readonly relayUrl: string;
+  private readonly httpOrigin: string;
   deviceId: string | undefined;
 
   private readonly socketUrl: string;
@@ -1057,6 +1075,8 @@ export class WebLiveSession implements BosunDataSource {
   private readonly threadHeads = new Map<ThreadId, ThreadHead>();
   private readonly itemPositions = new Map<ThreadId, Map<string, ItemPosition>>();
   private readonly headerPositions = new Map<ThreadId, ReadPosition>();
+  /** When the run ended whose context reading a thread shows. */
+  private readonly contextReadAt = new Map<ThreadId, number>();
   private readonly recordTitles = new Map<ThreadId, string>();
   /** Threads whose next record does not open yet. They are fetched again after a grant or device-list entry. */
   private readonly blockedThreads = new Set<ThreadId>();
@@ -1159,6 +1179,7 @@ export class WebLiveSession implements BosunDataSource {
     const validated = validateRelayUrl(options.relayUrl, options.allowInsecureLoopback ?? true);
     this.relayUrl = options.relayUrl;
     this.socketUrl = validated.socketUrl;
+    this.httpOrigin = validated.httpOrigin;
     this.accountId = options.accountId;
     this.keyStore = options.keyStore;
     this.localStore = options.localStore;
@@ -1313,6 +1334,8 @@ export class WebLiveSession implements BosunDataSource {
     this.closed = true;
     this.mover.close();
     this.projectContexts.close();
+    this.removal?.close();
+    this.removal = undefined;
     this.settlePendingPush(false);
     this.rejectPendingCommands("会话已关闭");
     if (this.deferredMetaTimer) {
@@ -1543,6 +1566,34 @@ export class WebLiveSession implements BosunDataSource {
       activeRuntimes: RUNTIME_REGISTRY.map(r => r.label).filter(label => activeRuntimes.has(label)),
       limits: limits.sort((a, b) => Number(b.limited) - Number(a.limited) || (a.remainingPct ?? 100) - (b.remainingPct ?? 100)),
     };
+  }
+
+  private profile: AccountProfile | undefined;
+  readonly loginMethods: LoginMethodsPort = loginMethodsPort({
+    request: async (operation, body, signal) => {
+      const response = await (this.fetchImpl ?? fetch)(`${this.httpOrigin}/v0/account/login-methods${operation}`, {
+        method: operation ? "POST" : "GET",
+        credentials: "include",
+        ...(operation && {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(operation.startsWith("/reauth/") ? { ...body, account: this.accountId } : body ?? {}),
+        }),
+        ...(signal && { signal }),
+      });
+      return { status: response.status, body: await response.json().catch(() => null) };
+    },
+    email: () => this.profile?.email,
+    opensLinks: false,
+    seen: list => { this.profile = profileOf(list); this.emit({ type: "devices" }); },
+  });
+
+  account(): AccountProfile {
+    if (!this.profile) {
+      this.profile = {};
+      // The browser keeps the session it signed in with. Without one, the page asks for a code.
+      void this.loginMethods.list().catch(() => {});
+    }
+    return this.profile;
   }
 
   devices(): DeviceRosterItem[] {
@@ -1876,6 +1927,14 @@ export class WebLiveSession implements BosunDataSource {
     };
   }
 
+  /**
+   * The relay takes nothing but the signed answer on an open socket until it has welcomed the device, and answers
+   * anything else as a failed sign-in.
+   */
+  private get online(): boolean {
+    return this.state === "connected" && this.socket?.readyState === WebSocket.OPEN;
+  }
+
   private sendWire(message: Record<string, unknown>): boolean {
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify(message));
@@ -2069,6 +2128,8 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       if (this.devsSynced) await this.retryAfterListChange();
+      // The device that removed another one makes the next key. This one only helps when that does not happen.
+      if (this.grantsSynced && this.list.accountKeyPublicationSuspended) this.resumeRemoval(REMOVAL_HELP_MS);
       return;
     }
 
@@ -2153,6 +2214,7 @@ export class WebLiveSession implements BosunDataSource {
         this.grantsSynced = true;
         await this.settleDeviceProfiles();
         for (const threadId of [...this.blockedThreads]) await this.followThread(threadId);
+        this.resumeRemoval();
       }
       return;
     }
@@ -2596,9 +2658,7 @@ export class WebLiveSession implements BosunDataSource {
         : undefined;
       const permissionCap: PermissionMode | undefined = typeof policyCapStr === "string"
         ? normalizeLiveMode(policyCapStr)
-        : Object.values(permissionCaps)[0];
-      const settings = readMachineSettings(inv.machineSettings);
-      const taskPolicy = settings?.taskPolicy;
+        : permissionCaps.claude ?? permissionCaps.codex;
       const usage = readUsageSummary(invAny.usage, inv.at);
       const discovered = readDiscoveredProjects(inv.discovered) ?? [];
       const machine: Machine = {
@@ -2613,8 +2673,7 @@ export class WebLiveSession implements BosunDataSource {
         runtimes,
         ...(disabledRuntimes ? { disabledRuntimes } : {}),
         ...(usage ? { usage } : {}),
-        ...(settings?.usageConsent ? { usageConsent: settings.usageConsent } : {}),
-        ...(inv.usageImport ? { usageImport: inv.usageImport } : {}),
+        ...readMachineReport(invAny),
         projects,
         supportsWorktree: true,
         ...(inv.scratchThreads ? { supportsScratch: true } : {}),
@@ -2628,10 +2687,6 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
-        ...(taskPolicy ? { taskPolicy } : {}),
-        ...(inv.ownTaskDecision ? { ownTaskDecision: inv.ownTaskDecision } : {}),
-        ...(inv.taskPolicyPeerReset ? { supportsTaskPolicyReset: true } : {}),
-        ...(inv.developmentPorts ? { developmentPorts: inv.developmentPorts } : {}),
         ...(discovered.length > 0 ? { discovered } : {}),
       };
       const previousName = this.machinesMap.get(machine.id)?.name ?? machine.id;
@@ -2842,7 +2897,7 @@ export class WebLiveSession implements BosunDataSource {
    * or reconnected machines reflect their live online/runtime status immediately.
    */
   async refreshMachines(): Promise<void> {
-    if (this.closed || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (this.closed || !this.online) {
       throw new ProtocolError("disconnected", "未连接中继，暂无法刷新机器列表");
     }
     const after = this.list.head?.seq ?? 0;
@@ -3536,7 +3591,7 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private async flushPendingMetaForThread(threadId: ThreadId): Promise<void> {
-    if (!this.device || !this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+    if (!this.device || !this.online) return;
     const keyring = this.keyrings.get(threadId);
     if (!keyring) return;
     try {
@@ -3841,6 +3896,17 @@ export class WebLiveSession implements BosunDataSource {
     } else if (body.kind === THREAD_MOVED_KIND) {
       const move = readThreadMove(body.data, body.ts);
       if (move && this.admitItemPosition(threadId, body.item, pos, first)) snap.summary.move = move;
+    } else if (body.kind === "usage") {
+      if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
+      const run = readRunUsage(body);
+      if (run) snap.runUsage = withRunUsage(snap.runUsage ?? [], run);
+      const context = readRunContext(body);
+      const newest = this.contextReadAt.get(threadId);
+      if (context && (newest === undefined || body.ts >= newest)) {
+        this.contextReadAt.set(threadId, body.ts);
+        snap.contextUsedTokens = context.used;
+        snap.contextLimitTokens = context.size;
+      }
     } else if (body.item === PULL_REQUEST_ITEM && body.kind === "notice") {
       if (!this.admitItemPosition(threadId, body.item, pos, first)) return;
       const pullRequest = readPullRequest((body.data ?? {}) as Record<string, unknown>);
@@ -4362,6 +4428,7 @@ export class WebLiveSession implements BosunDataSource {
         const existing = snap.items.find(i => i.kind === "reasoning" && i.id === itemId);
         if (existing && existing.kind === "reasoning") {
           existing.text = assembled;
+          existing.streaming = true;
           existing.durationMs = Math.max(0, Date.now() - streamState.reasoning.startedAt);
         } else {
           snap.items.push({
@@ -4370,6 +4437,7 @@ export class WebLiveSession implements BosunDataSource {
             summary: "正在思考…",
             text: assembled,
             durationMs: 0,
+            streaming: true,
             ts: at,
           });
         }
@@ -4417,7 +4485,7 @@ export class WebLiveSession implements BosunDataSource {
     options?: { persistOutbox?: boolean; ackTimeoutMs?: number; file?: FileRequest; onSent?: () => void },
   ): Promise<{ envelope: CommandEnvelope; result: Record<string, unknown> }> {
     if (!this.device) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
-    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+    if (!this.online) {
       throw new ProtocolError("offline", rejectionText("offline"));
     }
     const persistOutbox = options?.persistOutbox !== false;
@@ -4603,6 +4671,7 @@ export class WebLiveSession implements BosunDataSource {
       bind: item?.bindDigest ?? "",
       decision,
       scope,
+      ...(item?.profile ? { profile: item.profile } : {}),
       ...(feedback ? { feedback } : {}),
     }, threadId);
     return {
@@ -4793,11 +4862,7 @@ export class WebLiveSession implements BosunDataSource {
   async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
     assertAttachmentsFit(input.attachments);
     const descriptor = input.id ?? newThread(this.accountId, input.machineId);
-    const wanted = input.permissionMode ?? "auto_edit";
-    // An older daemon refuses any other mode for Antigravity.
-    const mode = input.runtimeId === "agy"
-      ? strictestMode(wanted, runtimeModeCap(this.machinesMap.get(input.machineId), "agy"))
-      : wanted;
+    const mode = startingMode(this.machinesMap.get(input.machineId), input.runtimeId, input.permissionMode);
     const isScratch = !input.projectId || input.workspaceMode === "scratch";
     // A machine that does not hold the main chat cannot read the project's context, so the Thread takes a copy along.
     const home = input.home ? this.mover.chains().heads.find(t => t.id === input.home) : undefined;
@@ -5136,20 +5201,96 @@ export class WebLiveSession implements BosunDataSource {
     }, threadId);
   }
 
-  async setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
-    const machine = this.onlineMachine(machineId);
-    if (!machine.taskPolicy) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
-    await this.directoryCommand(machineId, {
-      op: "machine_task_policy_set",
-      patch: edit,
-      ifRevision: machine.taskPolicy.revision,
-      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
+  private removal: DeviceRemoval | undefined;
+
+  /** One worker per session, so that two removals never sign over each other. */
+  private deviceRemoval(device: DeviceIdentity): DeviceRemoval {
+    return this.removal ??= new DeviceRemoval({
+      account: this.accountId,
+      device,
+      trustedList: () => this.list,
+      connect: signal => new WebAccountClient({
+        relayUrl: this.socketUrl,
+        allowInsecureLoopback: this.allowInsecureLoopback,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        openSocket: this.openSocket,
+      }).openDeviceProvisioningSocket(this.accountId, device, signal),
+      loadJournal: () => this.localStore.getSetting(this.accountId, SETTING_DEVICE_REMOVAL),
+      saveJournal: journal => this.localStore.setSetting(this.accountId, SETTING_DEVICE_REMOVAL, journal),
+      cutoff: writer => this.removalCutoff(writer),
+      observe: entry => new Promise((resolve, reject) => this.enqueueInbound(async () => {
+        try {
+          if ((this.list.head?.seq ?? 0) < entry.seq) {
+            this.list.appendFromRelay(entry);
+            await this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
+            this.emit({ type: "devices" });
+            if (this.devsSynced) await this.retryAfterListChange();
+          }
+          resolve();
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error("device list"));
+        }
+      })),
     });
   }
 
-  async setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
-    this.onlineMachine(machineId);
-    await this.directoryCommand(machineId, { op: "development_ports_set", enabled });
+  private resumeRemoval(delay = 0): void {
+    if (this.closed || !this.device || !this.list.isActive(this.device.device)) return;
+    this.deviceRemoval(this.device).resumeIn(delay);
+  }
+
+  /** The end of each thread that a machine wrote, as far as this device verified it. Anything after it stops counting. */
+  private removalCutoff(writer: string): CutoffItem[] {
+    const cutoff: CutoffItem[] = [];
+    const unverified = () => new ProtocolError("cutoff_unrepresentable", "The verified thread head lacks a representable cutoff");
+    const threads = new Set([
+      ...[...this.keyrings].filter(([id, ring]) => id.startsWith("thr_") && ring.writer === writer).map(([id]) => id),
+      ...[...this.threadsMap].filter(([, snap]) => snap.summary.location.machineId === writer).map(([id]) => id),
+    ]);
+    for (const threadId of threads) {
+      if (this.deletedThreads.has(threadId)) continue;
+      if (this.catchingUp.has(threadId) || this.snapshotStarts.has(threadId)) throw unverified();
+      const { cursor, frameKey } = this.skippedFrom.get(threadId) ?? this.headOf(threadId);
+      if (!cursor.lastAppliedSeq) continue;
+      const keyring = this.keyrings.get(threadId);
+      if (keyring?.writer !== writer || !frameKey || !keyring.forRecord(frameKey, cursor.epoch)) throw unverified();
+      cutoff.push(cutoffFor(keyring, { epoch: cursor.epoch, seq: cursor.lastAppliedSeq, hash: cursor.headHash }));
+    }
+    return cutoff;
+  }
+
+  removeDevice(target: string): Promise<DeviceRemovalOutcome> {
+    return removalOutcome(async () => {
+      const { device } = this;
+      if (!device || !this.devsSynced || this.state !== "connected") throw new ProtocolError("unavailable", "not connected");
+      if (!this.list.isActive(device.device)) throw new ProtocolError("revoked_device", "this device was removed");
+      await this.deviceRemoval(device).remove(target);
+    });
+  }
+
+  private readonly machineChanges = new MachineChanges(
+    id => this.machinesMap.get(id),
+    (id, change) => this.directoryCommand(id, change),
+  );
+
+  setTaskPolicy(machineId: MachineId, edit: TaskPolicyEdit): Promise<void> {
+    return this.machineChanges.setTaskPolicy(machineId, edit);
+  }
+
+  setDevelopmentPorts(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setDevelopmentPorts(machineId, enabled);
+  }
+
+  setRuntimeEnabled(machineId: MachineId, runtime: RuntimeId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeEnabled(machineId, runtime, enabled);
+  }
+
+  renameMachine(machineId: MachineId, name: string): Promise<void> {
+    return this.machineChanges.rename(machineId, name);
+  }
+
+  setRuntimeUpdateChecks(machineId: MachineId, enabled: boolean): Promise<void> {
+    return this.machineChanges.setRuntimeUpdateChecks(machineId, enabled);
   }
 
   /** A command to an offline machine would wait in its mailbox and could apply long after it was given up on. */
@@ -5457,15 +5598,8 @@ export class WebLiveSession implements BosunDataSource {
     if (failed && results.every(result => result.status === "rejected")) throw failed.reason;
   }
 
-  async allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
-    const consent = this.onlineMachine(machineId).usageConsent;
-    if (!consent) throw new ProtocolError("unsupported_op", rejectionText("unsupported_op"));
-    await this.directoryCommand(machineId, {
-      op: "machine_usage_consent_set",
-      allowedRuntimes: [...new Set([...consent.allowedRuntimes, ...runtimes])],
-      ifRevision: consent.revision,
-      expiresAt: Date.now() + DIRECTORY_COMMAND_TTL_MS,
-    });
+  allowUsage(machineId: MachineId, runtimes: readonly RuntimeId[]): Promise<void> {
+    return this.machineChanges.allowUsage(machineId, runtimes);
   }
 
   async refreshRuntimes(machineId: MachineId): Promise<void> {
