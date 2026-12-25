@@ -128,6 +128,47 @@ export function rejectionText(code: string): string {
   return "这台机器没有接受这个操作，请重试。";
 }
 
+/** Why a task ended, where the general refusal says it badly or not at all. */
+const TASK_END_TEXT: Readonly<Record<string, string>> = {
+  cancelled: "已取消。",
+  stopped: "已停止。",
+  reassigned: "已经换成新的一次尝试。",
+  withdrawn: "任务已经撤回，没有运行。",
+  expired: "等待太久，任务已经过期，没有运行。",
+  start_breaker_open: "智能体连续三次没能启动，已停止自动重试。请在那台机器上确认它已安装并登录，再重试，或换一个智能体。",
+  breaker_open: "智能体连续三次没能启动，已停止自动重试。请在那台机器上确认它已安装并登录，再重试，或换一个智能体。",
+  runtime_unavailable: "智能体没能启动。请在那台机器上确认它已安装并登录，再重试。",
+  runtime_start_failed: "智能体没能启动。请在那台机器上确认它已安装并登录，再重试。",
+  native_start_refused: "智能体没能启动。请在那台机器上打开它看看是否正常，再重试。",
+  runtime_missing: "那台机器上没有安装这个智能体。请先安装，或换一个智能体。",
+  runtime_logged_out: "这个智能体在那台机器上还没有登录。请先登录，再重试。",
+  target_revoked: "那台机器已从账号中移除，任务没有完成。可以改派到别的机器。",
+  delivery_unconfirmed: "不确定任务有没有送到那台机器，没有自动重发。",
+  attachment_unavailable: "附件读取失败，任务没有完成。请检查连接后重试。",
+  history_unavailable: "之前的对话读取失败，任务没有完成。请重试。",
+};
+
+/** What the programs behind the agents say in English, and what the person can do about it. */
+const PROGRAM_ERRORS: readonly (readonly [RegExp, string])[] = [
+  [/\bnot logged in\b|\blogged out\b|please run \/login/i, "智能体还没有登录。请在那台机器上登录，再重试。"],
+  [/\bcould not start\b|\bfailed to start\b/i, TASK_END_TEXT.runtime_unavailable!],
+  [/\bstopped before the turn ended\b|\bdisconnected before\b/i, "和智能体的连接断开了，没有完成。请重试。"],
+  [/\breached the output token limit\b/i, "回复太长，超过了模型一次能写的长度。可以让它分几次完成。"],
+  [/^Claude (?:provider failed|returned an error result|reported an error)$/i, "模型服务没有正常回应。可以稍后重试，或换一个模型。"],
+  [/^Claude rejected the request$/i, "智能体没有接受这个请求。请检查所选的模型和设置，再重试。"],
+];
+
+/** An explanation for an error that a program wrote in English, when it is a known one. */
+export const programErrorText = (raw: string): string | undefined => PROGRAM_ERRORS.find(([pattern]) => pattern.test(raw))?.[1];
+
+/** A bare code, such as `runtime_unavailable`. */
+export const isBareCode = (value: string): boolean => /^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$/.test(value);
+/** Whether a text was written for the person, and not by a program in English. */
+export const isLocalText = (value: string): boolean => /\p{Script=Han}/u.test(value);
+
+const endCodeText = (code: string): string | undefined =>
+  (Object.hasOwn(TASK_END_TEXT, code) ? TASK_END_TEXT[code] : isRejectionCode(code) ? REJECTION_TEXT[code] : undefined);
+
 const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Waiting for target machine": "等待目标机器响应",
   "Waiting for target approval": "等待在目标机器上接受",
@@ -139,6 +180,14 @@ const EXACT_TEXT: Readonly<Record<string, string>> = {
   "Interrupted by a Bosun restart": "因 Bosun 重启而中断",
   "Run interrupted by user": "你停止了这次运行",
   "Interrupted during previous shutdown.": "因上次关闭而中断",
+  "Paused at its usage limit": "用量到了上限，已暂停",
+  "Target declined the incoming task request.": "那台机器拒绝了这个任务。",
+  "Target did not start task.": "任务没有启动。",
+  "Subtask cancelled.": "已取消。",
+  "Subtask did not complete.": "子任务没有完成。",
+  "Subtask completed.": "子任务已完成。",
+  "Subtask failed without output.": "子任务没有完成，也没有返回内容。",
+  "Task failed: three consecutive failed starts.": TASK_END_TEXT.start_breaker_open!,
   "Cancelled by user": "已由你取消",
   Cancelled: "已取消",
   cancelled: "已取消",
@@ -185,7 +234,7 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
   const impact = /^Dispatch (\d+) subtask\(s\) across (\d+) target machine\(s\)$/.exec(value);
   if (impact) return `向 ${impact[2]} 台机器派发 ${impact[1]} 个子任务`;
   const ended = /^Target ended task \((\w+)\): ([a-z_]+)$/.exec(value);
-  if (ended && isRejectionCode(ended[2]!)) return REJECTION_TEXT[ended[2]!]!;
+  if (ended) return daemonReason(ended[2]!, nameOf);
   const resumed = /^Resumed after answer from /.exec(value);
   if (resumed) return "收到回答后继续";
   const retrying = /^Retrying attempt \S+$/.exec(value);
@@ -202,14 +251,54 @@ export function daemonText(raw: string, nameOf: MachineNameOf = () => undefined)
 
 /** Why a task ended: a code the machine sent, or a text. */
 export function daemonReason(raw: string, nameOf?: MachineNameOf): string {
-  return isRejectionCode(raw.trim()) ? REJECTION_TEXT[raw.trim()]! : daemonText(raw, nameOf);
+  const value = raw.trim();
+  const known = endCodeText(value);
+  if (known) return known;
+  if (!isBareCode(value)) return daemonText(raw, nameOf);
+  console.warn("Bosun: a task ended with", value);
+  return "任务没有完成，可以重试。";
+}
+
+/** `text` is for the person. `original` is what the program wrote, when that says more than `text`. */
+export interface TaskEndText {
+  text: string;
+  original?: string;
+}
+
+/** What a task that ended without a result says. */
+export function taskEndText(raw: string, nameOf?: MachineNameOf): TaskEndText {
+  const value = raw.trim();
+  const wrapped = /^(?:Target ended task \(\w+\): |(?:Subtask failed on target|Target did not start task|Subtask cancelled) \()([\s\S]+?)\)?\.?$/.exec(value);
+  const said = wrapped?.[1] ?? value;
+  if (isBareCode(said) || endCodeText(said)) {
+    return { text: daemonReason(said, nameOf), ...(endCodeText(said) ? {} : { original: value }) };
+  }
+  if (wrapped && isLocalText(said)) return { text: said };
+  const text = daemonText(value, nameOf);
+  const known = isLocalText(text) || value.length > 500 ? undefined : programErrorText(value);
+  // Anything else can be the agent's own words.
+  return known ? { text: known, original: value } : { text };
+}
+
+/** One text of a subtask's card: what an agent says while it works, or why it ended. */
+export function subtaskText(state: SubtaskState, raw: string, nameOf?: MachineNameOf): string {
+  if (state === "done") return daemonText(raw, nameOf);
+  const ended = state === "failed" || state === "not_started" || state === "declined" || state === "cancelled";
+  return ended || isBareCode(raw.trim()) ? taskEndText(raw, nameOf).text : daemonText(raw, nameOf);
+}
+
+/** The number at the end of `<task>.a<number>`. */
+export function taskAttemptNumber(attempt: unknown): number | undefined {
+  const digits = typeof attempt === "string" ? /\.a(\d+)$/.exec(attempt)?.[1] : undefined;
+  return digits ? Number(digits) : undefined;
 }
 
 /** Why a task ended before it started, or undefined for a task in any other state. */
 export function unstartedText(state: SubtaskState, reason: unknown, nameOf?: MachineNameOf): string | undefined {
   const why = text(reason);
-  if (state === "declined") return isRejectionCode(why) ? daemonReason(why, nameOf) : "这个任务被拒绝了，没有运行。";
+  const known = endCodeText(why);
+  if (state === "declined") return known ?? "这个任务被拒绝了，没有运行。";
   if (state !== "not_started") return undefined;
-  if (isRejectionCode(why)) return daemonReason(why, nameOf);
-  return why ? `任务没有启动（${daemonText(why, nameOf)}）。` : "任务没有启动。";
+  if (known) return known;
+  return why && !isBareCode(why) ? `任务没有启动（${daemonText(why, nameOf)}）。` : "任务没有启动。";
 }

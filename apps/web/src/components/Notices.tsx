@@ -22,7 +22,19 @@ export function Notice({ item, working }: { item: NoticeItem; /** The run it was
       <div>
         <b>{over ? "运行时登录验证失败（重试已结束）" : item.title}</b>
         {item.body && <p>{over ? "请检查这台机器上的登录状态或代理凭据，重新登录后再发送。" : item.body}</p>}
+        {item.detail && <Original text={item.detail} />}
       </div>
+    </div>
+  );
+}
+
+/** What a program wrote itself, for whoever wants to look it up. */
+export function Original({ text }: { text: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="original">
+      <button type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "收起详情" : "详情"}</button>
+      {open && <pre>{text}</pre>}
     </div>
   );
 }

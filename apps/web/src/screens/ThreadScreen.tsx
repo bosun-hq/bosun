@@ -12,7 +12,8 @@ import {
   type DraftQuote,
   dispatchTargets,
   workspaceKind,
-  daemonText,
+  taskEndText,
+  type TaskEndText,
   formatBytes,
   isMachineOffline,
   formatClock,
@@ -88,10 +89,10 @@ function subtaskOf(items: readonly TimelineItem[], { taskId }: NonNullable<UserI
  * The text of a message. The result of a subtask that never ran is written for the agent, in English, and so are the few
  * words of one that was stopped.
  */
-function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): string {
+function userText(items: readonly TimelineItem[], { md, subtaskResult }: UserItem): TaskEndText {
   const task = subtaskResult && subtaskOf(items, subtaskResult);
-  if (task && (task.state === "declined" || task.state === "not_started")) return task.summary;
-  return subtaskResult?.failed ? daemonText(md) : md;
+  if (task && (task.state === "declined" || task.state === "not_started")) return { text: task.summary };
+  return subtaskResult?.failed ? taskEndText(md) : { text: md };
 }
 
 function subtaskResultTitle(items: readonly TimelineItem[], result: NonNullable<UserItem["subtaskResult"]>): string {
@@ -592,10 +593,12 @@ export function ThreadScreen({
       case "user":
         if (item.subtaskResult) {
           const task = subtaskOf(items, item.subtaskResult);
+          const said = userText(items, item);
           return (
             <TaskResult
               item={item}
-              md={userText(items, item)}
+              md={said.text}
+              {...(said.original ? { original: said.original } : {})}
               title={subtaskResultTitle(items, item.subtaskResult)}
               {...(task ? { task } : {})}
               {...(onOpenThread ? { onOpenThread: openTaskThread } : {})}

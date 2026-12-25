@@ -235,6 +235,11 @@ pub struct ThreadProjectView {
     /// The thread whose agent started this one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_thread_id: Option<String>,
+    /// The task this thread runs, and which attempt of it, from 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_attempt: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at_ms: Option<i64>,
     /// `{rev, goal, rules, decisions}` as the daemon recorded it. Only a main chat has one.
@@ -725,6 +730,8 @@ pub enum TimelineItemView {
         title: String,
         artifact_kind: ArtifactKind,
         entry: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        files: Option<u64>,
         byte_len: u64,
         preview_url: Option<String>,
         #[serde(default = "default_artifact_version")]
@@ -992,6 +999,18 @@ pub struct SubtaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offers: Option<serde_json::Value>,
     pub updated_at_ms: i64,
+}
+
+impl SubtaskView {
+    /// Counts the attempt that follows `replaced`, unless the card already shows a later one.
+    pub(crate) fn next_attempt(&mut self, replaced: &str) -> bool {
+        if self.attempt_id.as_ref().is_some_and(|now| now != replaced) {
+            return false;
+        }
+        self.attempt = self.attempt.saturating_add(1);
+        self.attempt_id = Some(format!("{}.a{}", self.id, self.attempt));
+        true
+    }
 }
 
 const fn default_true() -> bool {
@@ -1322,5 +1341,21 @@ impl AppState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod attempt_tests {
+    #[test]
+    fn a_retry_counts_its_attempt_once() {
+        let mut task = crate::demo::build_demo_world().state.subtasks.remove(0);
+        task.attempt = 1;
+        let first = format!("{}.a1", task.id);
+        task.attempt_id = Some(first.clone());
+        assert!(task.next_attempt(&first));
+        assert_eq!((task.attempt, task.attempt_id.clone()), (2, Some(format!("{}.a2", task.id))));
+        // The new card came before the answer to the command.
+        assert!(!task.next_attempt(&first));
+        assert_eq!(task.attempt, 2);
     }
 }
