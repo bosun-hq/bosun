@@ -14,6 +14,8 @@ import {
   stageAccountSetting,
   USER_S3_SETTING_FIELD,
   type AccountSettingEnvelope,
+  type AccountSettingField,
+  type AccountSettingValue,
 } from "@bosun/identity/account-settings";
 import { DeviceProfiles, sealDeviceProfile } from "@bosun/identity/device-profile";
 import {
@@ -93,6 +95,9 @@ import {
   type FolderNavigation,
   type ProjectFolders,
   validateWorkspaceRecordOwner,
+  parseHandoffPreview,
+  type HandoffPreview,
+  type TaskClientCommand,
 } from "@bosun/protocol";
 import {
   compileStaticSiteBundle,
@@ -182,7 +187,9 @@ import type {
   ThreadSummary,
   TimelineItem,
   ToolStep,
+  LimitResumeInput,
   UsageFilter,
+  UsageLimitChoice,
   UsageSnapshot,
   WebPushRegistrationPayload,
   CloneProjectInput,
@@ -197,6 +204,9 @@ import { MachineChanges, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { noticeItem } from "./models/notices.ts";
+import { readRetryOffer } from "./models/task-offers.ts";
+import { readSubtaskMoves } from "./models/reassign.ts";
+import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
 import { daemonReason, daemonText, isRejectionCode, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
@@ -829,6 +839,10 @@ function recordBodyToTimelineItem(
       const target = objectOf(data.target);
       const targetMachineId = firstText(target.machine, data.target, data.machine);
       const taskState = parseSubtaskState(data.state ?? body.status);
+      const usagePause = taskState === "paused" ? readAttemptPause(data.limit, attemptId, ts) : undefined;
+      const retry = readRetryOffer(data.retry);
+      const parentThreadId = ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : "");
+      const moves = readSubtaskMoves(data, parentThreadId);
       // The machine's own words for this are written for the agent, in English.
       const unstarted = unstartedText(taskState, data.reason, nameOf);
       const currentAction = unstarted ?? firstText(data.now, data.currentAction)
@@ -847,7 +861,7 @@ function recordBodyToTimelineItem(
       return {
         kind: "subtask",
         id: taskId,
-        parentThreadId: ctx?.threadId ?? (typeof data.parentThread === "string" ? data.parentThread : ""),
+        parentThreadId,
         parentThreadTitle: ctx?.threadTitle ?? "",
         ...(typeof data.childThread === "string" ? { childThreadId: data.childThread } : {}),
         title: typeof data.title === "string" && data.title
@@ -870,8 +884,10 @@ function recordBodyToTimelineItem(
         ...(pendingPrompt ? { pendingPrompt } : {}),
         ...(attemptNum !== undefined ? { attempt: attemptNum } : {}),
         ...(attemptId ? { attemptId } : {}),
-        ...(typeof data.retryAction === "string" ? { retryActionDigest: data.retryAction } : {}),
-        ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: true } : {}),
+        ...(usagePause ? { usagePause } : {}),
+        ...(taskState === "failed" || taskState === "not_started" || taskState === "cancelled" ? { canRetry: retry !== undefined } : {}),
+        ...(retry ? { retryOffer: retry } : {}),
+        ...(moves ? { moves } : {}),
         summary: daemonText(firstText(resultSummary, data.summary, data.text) ?? "", nameOf),
         updatedAt: typeof data.updatedAt === "number" ? data.updatedAt : ts,
         ts,
@@ -2229,6 +2245,8 @@ export class WebLiveSession implements BosunDataSource {
         await this.settleDeviceProfiles();
       }
       this.storage.refresh();
+      // Settings of the account show on pages that follow the devices.
+      if (this.deviceProfilesRead) this.emit({ type: "devices" });
       return;
     }
 
@@ -2696,6 +2714,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectContext ? { supportsProjectContext: true } : {}),
         ...(inv.projectContextEdits ? { supportsContextEdits: true } : {}),
         ...(inv.threadBrief ? { supportsThreadBrief: true } : {}),
+        ...(inv.pauseActions ? { supportsPauseActions: true } : {}),
         ...(inv.projectTickets ? { supportsProjectTickets: true } : {}),
         ...(inv.threadLinks ? { supportsThreadLinks: true } : {}),
         ...(inv.workspaceChanges ? { supportsWorkspaceChanges: true } : {}),
@@ -3871,6 +3890,13 @@ export class WebLiveSession implements BosunDataSource {
       this.projectThreadHeader(snap, body, writerId);
     } else if (body.kind === "run") {
       this.projectRun(snap, body, pos);
+      const notice = usageLimitNotice(body);
+      if (notice && this.admitItemPosition(threadId, notice.id, pos, first)) this.placeItem(snap, notice);
+    } else if (body.kind === "limit") {
+      const pause = readThreadPause(body);
+      if (pause === undefined || !this.admitItemPosition(threadId, body.item, pos, first)) return;
+      if (pause) snap.summary.usagePause = pause;
+      else delete snap.summary.usagePause;
     } else if (body.kind === "project_context") {
       const context = readProjectContext(body.data);
       // A replay must not put an older version back.
@@ -4861,19 +4887,27 @@ export class WebLiveSession implements BosunDataSource {
   async retrySubtask(subtaskId: string): Promise<void> {
     const task = this.subtasks().find(s => s.id === subtaskId);
     if (!task) throw new ProtocolError("unknown_task", "未找到对应子任务");
-    const attempt = task.attemptId ?? `${task.id}.a${task.attempt ?? 1}`;
-    const mode: PermissionMode = task.permissionMode ?? "auto_edit";
-    const action = task.retryActionDigest
-      ?? b64u(sha256(new TextEncoder().encode(`retry:${task.id}:${attempt}:${mode}`)));
+    if (!task.attemptId || !task.retryOffer) throw new ProtocolError("already_closed", rejectionText("already_closed"));
     await this.signDispatchAndAwaitAck(this.writerOf(task.parentThreadId), {
       op: "task_retry",
       thread: task.parentThreadId,
       task: task.id,
-      attempt,
-      action,
-      mode,
+      attempt: task.attemptId,
+      action: task.retryOffer.action,
+      mode: task.retryOffer.mode,
       origin: "user",
     }, task.parentThreadId);
+  }
+
+  async resumeLimit({ machineId, threadId, ...pause }: LimitResumeInput): Promise<boolean> {
+    const { result } = await this.signDispatchAndAwaitAck(machineId, { op: "limit_resume", thread: threadId, ...pause, origin: "user" }, threadId);
+    return result.disposition === "dispatched" || result.run !== undefined;
+  }
+
+  async moveSubtask(command: TaskClientCommand): Promise<HandoffPreview | undefined> {
+    const { result } = await this.signDispatchAndAwaitAck(this.writerOf(command.thread), { ...command }, command.thread,
+      { persistOutbox: command.op !== "task_handoff_preview" });
+    return command.op === "task_handoff_preview" ? parseHandoffPreview(result.handoff) : undefined;
   }
 
   async createThread(input: CreateThreadInput, ackTimeoutMs?: number): Promise<ThreadId> {
@@ -5172,7 +5206,7 @@ export class WebLiveSession implements BosunDataSource {
     this.emit({ type: "threads" });
   }
 
-  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice, pauseId?: string): Promise<void> {
     const writer = this.writerOf(threadId);
     const snap = this.threadsMap.get(threadId);
     const verified = this.verifiedThreadHeaders.get(threadId);
@@ -5197,6 +5231,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(choice.model ? { model: choice.model } : {}),
         ...(choice.effort ? { effort: choice.effort } : {}),
         ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+        ...(pauseId ? { pauseId } : {}),
       }, threadId);
       return;
     }
@@ -5414,7 +5449,33 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   /** Seals the setting for the account's devices, and waits until the relay has stored it. */
-  private async publishStorageSetting(value: UserS3StorageConfig | null, hlc: Hlc): Promise<void> {
+  usageLimitChoice(): UsageLimitChoice | undefined {
+    const settings = this.state === "connected" ? this.accountSettingsSub?.snapshot() : undefined;
+    return settings && {
+      onLimit: settings.get("settings.chat.usageLimit.onLimit")?.value === "auto" ? "auto" : "ask",
+      subtasks: settings.get("settings.chat.usageLimit.subtasks")?.value !== "off",
+    };
+  }
+
+  async setUsageLimitChoice({ onLimit, subtasks }: Partial<UsageLimitChoice>): Promise<void> {
+    if (onLimit !== undefined) await this.publishChoice("settings.chat.usageLimit.onLimit", onLimit);
+    if (subtasks !== undefined) await this.publishChoice("settings.chat.usageLimit.subtasks", subtasks ? "on" : "off");
+    this.emit({ type: "devices" });
+  }
+
+  private async publishChoice(field: AccountSettingField, value: string): Promise<void> {
+    const settings = this.accountSettingsSub?.snapshot();
+    if (!this.hlcClock || !settings) throw new ProtocolError("offline", "未连接账号服务");
+    const previous = settings.get(field);
+    if (previous) this.hlcClock.observe(previous.hlc);
+    await this.publishSetting(field, value, this.hlcClock.tick());
+  }
+
+  private publishStorageSetting(value: UserS3StorageConfig | null, hlc: Hlc): Promise<void> {
+    return this.publishSetting(USER_S3_SETTING_FIELD, value, hlc);
+  }
+
+  private async publishSetting(setting: AccountSettingField, value: AccountSettingValue, hlc: Hlc): Promise<void> {
     const accountKeys = this.keyrings.get(this.accountId);
     if (!this.device || !accountKeys || this.state !== "connected") throw new ProtocolError("offline", "未连接账号服务");
     if (this.pendingSetting) throw new ProtocolError("busy", "上一次修改还没有完成");
@@ -5428,7 +5489,7 @@ export class WebLiveSession implements BosunDataSource {
           previous => staged = stage(previous ?? undefined));
         return staged;
       },
-    }, this.device, USER_S3_SETTING_FIELD, { value, hlc });
+    }, this.device, setting, { value, hlc });
     const pending = { envelope, settle };
     this.pendingSetting = pending;
     const timer = setTimeout(() => settle(new ProtocolError("timeout", "账号服务没有确认")), SETTING_ACK_MS);

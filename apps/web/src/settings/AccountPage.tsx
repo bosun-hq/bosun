@@ -1,6 +1,6 @@
 import React, { useState } from "react";
 import {
-  maskEmail, shortDate, SOCIAL_NAMES, validateRelayUrl,
+  maskEmail, removalNote, shortDate, SOCIAL_NAMES, validateRelayUrl,
   type BosunDataSource, type ConnectionState, type DeviceRosterItem, type LoginMethod,
 } from "@bosun/client-core";
 import { Bullets, Button, ErrorLine, Field, Modal, MoreMenu, TextButton, type MenuEntry } from "../components/kit.tsx";
@@ -199,7 +199,7 @@ export function AccountPage({ source, onSignOut, onAddDevice, onOpenLoginMethods
         </Modal>
       )}
       {overlay?.kind === "remove" && (
-        <RemoveDialog name={overlay.device.name} machine={overlay.device.role === "machine"} onClose={close} onConfirm={() => void remove(overlay.device.device)} />
+        <RemoveDialog name={overlay.device.name} machine={overlay.device.role === "machine"} note={removalNote(source.subtasks(), overlay.device.device)} onClose={close} onConfirm={() => void remove(overlay.device.device)} />
       )}
       {overlay?.kind === "signout" && (
         <Modal id="settings-signout-dialog" title="退出登录？" onClose={close}

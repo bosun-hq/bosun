@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import type { BosunDataSource, Machine, WorkspaceCleanupAfter } from "@bosun/client-core";
+import { removalNote, type BosunDataSource, type Machine, type WorkspaceCleanupAfter } from "@bosun/client-core";
 import { ChoiceSelect, type ChoiceOption } from "../components/FormControls.tsx";
 import { Button, ErrorLine } from "../components/kit.tsx";
 import { Icon } from "../components/Icon.tsx";
@@ -52,7 +52,7 @@ export function MachinePage({ source, machine }: { source: BosunDataSource; mach
       </div>
     )}
     {dialog === "rename" && <RenameDialog name={machine.name} onClose={close} rename={name => source.renameMachine!(machine.id, name)} />}
-    {dialog === "remove" && <RemoveDialog machine name={machine.name} onClose={close} onConfirm={() => void remove(machine.id)} />}
+    {dialog === "remove" && <RemoveDialog machine note={removalNote(source.subtasks(), machine.id)} name={machine.name} onClose={close} onConfirm={() => void remove(machine.id)} />}
   </>;
 }
 

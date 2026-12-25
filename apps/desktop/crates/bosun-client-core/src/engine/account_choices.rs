@@ -1,0 +1,132 @@
+//! What the account wants to happen when work reaches a usage limit. Every client can change it, and each
+//! machine follows the newest change.
+
+use bosun_protocol::require_account_settings_write_key;
+
+use super::account_rows::{open, seal, Edit};
+use super::*;
+use crate::state::UsageLimitChoice;
+
+const ON_LIMIT: &str = "settings.chat.usageLimit.onLimit";
+/// Whether `ON_LIMIT` counts for subtasks too. It does when unset.
+const SUBTASKS: &str = "settings.chat.usageLimit.subtasks";
+const FIELDS: [&str; 2] = [ON_LIMIT, SUBTASKS];
+const SETTING_REVISIONS: &str = "account_choice_revs.v0";
+/// A clock further ahead than this does not count yet.
+const MAX_SKEW_MS: u64 = 5 * 60_000;
+
+#[derive(Default)]
+pub(super) struct AccountChoices {
+    /// The newest edit of each field by each client.
+    edits: HashMap<(&'static str, String), Edit>,
+}
+
+impl AccountChoices {
+    /// Reads a row that `device_profiles` verified.
+    pub(super) fn take(&mut self, raw: &Value, author: &str, key: &str, secret: &[u8; 32]) {
+        for field in FIELDS {
+            let Some(edit) = open(raw, author, key, field, secret) else { continue };
+            let known = self.edits.get(&(field, author.to_owned()));
+            if known.is_none_or(|known| known.at < edit.at) {
+                self.edits.insert((field, author.to_owned()), edit);
+            }
+        }
+    }
+
+    fn newest(&self, list: &DeviceList, field: &str, now: u64) -> Option<&Edit> {
+        self.edits
+            .iter()
+            .filter(|((name, author), edit)| {
+                *name == field && edit.at.0 <= now + MAX_SKEW_MS && list.require_active(author, Some(DeviceRole::Client)).is_ok()
+            })
+            .max_by(|((_, a), x), ((_, b), y)| (x.at, a).cmp(&(y.at, b)))
+            .map(|(_, edit)| edit)
+    }
+
+    pub(super) fn view(&self, list: &DeviceList) -> UsageLimitChoice {
+        let now = now_ms();
+        let value = |field: &str| self.newest(list, field, now).map(|edit| &edit.value);
+        UsageLimitChoice {
+            on_limit: if value(ON_LIMIT).is_some_and(|on| on == "auto") { "auto" } else { "ask" }.to_owned(),
+            subtasks: value(SUBTASKS).is_none_or(|on| on != "off"),
+        }
+    }
+}
+
+fn now_ms() -> u64 {
+    Utc::now().timestamp_millis().max(0) as u64
+}
+
+impl ClientEngine {
+    pub(super) async fn set_usage_limit_choice(&self, on_limit: Option<&str>, subtasks: Option<bool>) -> Result<(), EngineError> {
+        if on_limit.is_some_and(|on| !matches!(on, "ask" | "auto")) {
+            return Err(EngineError::InvalidInput("unsupported choice".into()));
+        }
+        let changes = [(ON_LIMIT, on_limit), (SUBTASKS, subtasks.map(|on| if on { "on" } else { "off" }))];
+        for (field, value) in changes {
+            if let Some(value) = value {
+                self.publish_choice(field, value).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn publish_choice(&self, field: &'static str, value: &str) -> Result<(), EngineError> {
+        let (relay, raw) = self.mutate(|d| {
+            let offline = || EngineError::CommandRejected("offline".into());
+            if d.state.connection_state != ConnectionState::Connected || d.state.settings.usage_limit.is_none() {
+                return Err(offline());
+            }
+            let list = d.device_list.as_ref().ok_or_else(offline)?;
+            let relay = d.relay_handle.clone().ok_or_else(offline)?;
+            let key = require_account_settings_write_key(list).map_err(|e| EngineError::CommandRejected(e.code().to_owned()))?.to_owned();
+            let secret = *d.keyring.as_ref().and_then(|keys| keys.account_key(&key)).ok_or_else(offline)?;
+            let account = list.account().to_owned();
+            // The revision is stored before it is sent, so it is never used twice.
+            let slot = format!("{key}/{field}");
+            let mut revisions = self.inner.store.lock().ok()
+                .and_then(|store| store.as_ref()?.get_setting(Some(&account), SETTING_REVISIONS).ok()?)
+                .filter(Value::is_object)
+                .unwrap_or_else(|| json!({}));
+            let rev = revisions[&slot].as_u64().unwrap_or(0) + 1;
+            revisions[&slot] = json!(rev);
+            persist_account_setting(&self.inner.store, &account, SETTING_REVISIONS, revisions);
+            let now = now_ms();
+            let before = d.account_choices.newest(list, field, now).map(|edit| edit.at);
+            let at = before.filter(|at| at.0 >= now).map_or((now, 0), |(wall, n)| (wall, n + 1));
+            let raw = seal(list, &d.identity, field, &Edit { value: json!(value), at }, (&key, &secret), rev)
+                .ok_or_else(|| EngineError::CommandRejected("denied".into()))?;
+            d.account_choices.take(&raw, &d.identity.device, &key, &secret);
+            d.state.settings.usage_limit = Some(d.account_choices.view(list));
+            Ok((relay, raw))
+        })?;
+        relay.submit_command_raw(raw).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bosun_protocol::create_local_identity_bundle;
+
+    #[test]
+    fn the_newest_change_of_an_active_client_counts() {
+        let (machine, client) = (create_device(DeviceRole::Machine), create_device(DeviceRole::Client));
+        let bundle = create_local_identity_bundle(&machine, Some(client.clone()), 1_765_300_000_000).unwrap();
+        let list = DeviceList::verify(&bundle.account, &bundle.entries, None).unwrap();
+        let key = ("k1", &bundle.account_key_secret);
+        let mut choices = AccountChoices::default();
+        let mut write = |field: &'static str, value: &str, wall, rev| {
+            let raw = seal(&list, &client, field, &Edit { value: json!(value), at: (wall, 0) }, key, rev).unwrap();
+            assert!(!raw.to_string().contains("usageLimit"));
+            choices.take(&raw, &client.device, key.0, key.1);
+            let UsageLimitChoice { on_limit, subtasks } = choices.view(&list);
+            (on_limit, subtasks)
+        };
+        assert_eq!(write(ON_LIMIT, "auto", 20, 1), ("auto".into(), true));
+        assert_eq!(write(ON_LIMIT, "ask", 10, 2), ("auto".into(), true), "an older edit that arrives late");
+        assert_eq!(write(SUBTASKS, "off", 30, 1), ("auto".into(), false));
+        assert_eq!(write(ON_LIMIT, "ask", now_ms() + 2 * MAX_SKEW_MS, 3), ("ask".into(), false), "a clock far ahead hides the client's older edit");
+    }
+}

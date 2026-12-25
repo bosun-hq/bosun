@@ -1692,6 +1692,11 @@ function BosunShell({
     setEmptyProjectKey(null);
     setTab(route);
   };
+  const openUsageLimits = () => {
+    setUsageTab("limits");
+    navigateDesktop("usage");
+    if (!isDesktop) setActiveThreadId(null);
+  };
 
   // ---- DESKTOP SHELL (`>= 900px`): exact port of original `apps/client/src/AppShell.tsx` ----
   const localMachineOffer = source.localMachineOffer?.();
@@ -2140,6 +2145,7 @@ function BosunShell({
                   onNewThread={openNewThread}
                   onToggleTerminal={() => setTerminalOpen(v => !v)}
                   onOpenMachineSettings={openMachineSettings}
+                  onOpenUsage={openUsageLimits}
                   onOpenProjectTool={openProjectTool}
                   onMoveThread={openMove}
                 />
@@ -2195,6 +2201,7 @@ function BosunShell({
                             onNewThread={openNewThread}
                             onToggleTerminal={() => setTerminalOpen(v => !v)}
                             onOpenMachineSettings={openMachineSettings}
+                            onOpenUsage={openUsageLimits}
                             onOpenProjectTool={openProjectTool}
                             onMoveThread={openMove}
                           />
@@ -2330,6 +2337,7 @@ function BosunShell({
                     onOpenSubtask={openSubtaskSplit}
                     onOpenArtifact={openArtifactPreview}
                     onOpenMachineSettings={openMachineSettings}
+                    onOpenUsage={openUsageLimits}
                     onOpenProjectTool={openProjectTool}
                   />
                 )}
@@ -2349,10 +2357,7 @@ function BosunShell({
             source={source}
             mainWidth={mainW}
             onJumpToAttention={item => openThread(item.threadId, item.itemId)}
-            onOpenUsage={() => {
-              setUsageTab("limits");
-              navigateDesktop("usage");
-            }}
+            onOpenUsage={openUsageLimits}
             onOpenTasks={() => navigateDesktop("tasks")}
             onOpenMachineSettings={openMachineSettings}
             onOpenConnectMachine={openConnectMachine}
@@ -2592,6 +2597,7 @@ function BosunShell({
                   onOpenSubtask={openSubtaskSplit}
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
+                  onOpenUsage={openUsageLimits}
                   onOpenProjectTool={openProjectTool}
                   {...(mobileLinkAction ? { onLinkThread: mobileLinkAction } : {})}
                   onMoveThread={openMove}

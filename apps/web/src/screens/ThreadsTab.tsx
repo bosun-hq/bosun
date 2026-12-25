@@ -18,6 +18,7 @@ import { SearchInput } from "../components/FormControls.tsx";
 import { EmptyState, StatusDot } from "../components/Primitives.tsx";
 import { RuntimeLogo } from "../components/RuntimeLogo.tsx";
 import { TaskStatusIcon } from "../components/TaskStatusIcon.tsx";
+import { ThreadLimitMark } from "../components/UsageLimits.tsx";
 
 /** What the user chose on the list. It outlives the list, which is gone while a session is open. */
 export interface ThreadListView {
@@ -98,6 +99,8 @@ function ListRow({ row, active, onOpen }: { row: Row; active: boolean; onOpen: (
               </>
             ) : thread?.running ? (
               <TaskStatusIcon status="running" size={14} />
+            ) : thread?.usagePause ? (
+              <ThreadLimitMark thread={thread} subtasks={[]} />
             ) : (
               thread && <span className="tabular">{formatRelativeTime(thread.updatedAt)}</span>
             )}

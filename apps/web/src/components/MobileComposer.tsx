@@ -99,7 +99,7 @@ function ActionSlot({
     mode === "steer"
       ? `插话 · 立即参考（${alternate} 排队）`
       : mode === "queue"
-        ? `排队 · 本轮后发（${alternate} 插话）`
+        ? hasAlternate ? `排队 · 本轮后发（${alternate} 插话）` : label
         : label;
 
   const clearTimer = () => {
@@ -214,6 +214,12 @@ export interface MobileComposerProps {
   onNewThread?: () => void;
   onToggleTerminal?: () => void;
   onOpenMachineSettings?: () => void;
+  /** Joined to the top edge of the box. */
+  strip?: React.ReactNode;
+  /** Shown in the box above the text. */
+  above?: React.ReactNode;
+  /** Set while the machine keeps every message for later. What waits is shown in the box. */
+  held?: { placeholder: string; queue: React.ReactNode } | undefined;
 }
 
 /**
@@ -261,6 +267,9 @@ export function MobileComposer({
   onNewThread,
   onToggleTerminal,
   onOpenMachineSettings,
+  strip,
+  above,
+  held,
 }: MobileComposerProps) {
   const { sendKey, duringRun } = usePreferences();
   const [internalText, setInternalText] = useState("");
@@ -462,6 +471,7 @@ export function MobileComposer({
   }, [menuStart, cursor, desktop, text]);
 
   const resolvedPlaceholder =
+    held?.placeholder ??
     placeholder ??
     composerPlaceholder({
       kind: desktop ? (inThread ? (subtask ? "subtask" : "thread") : "new") : inThread ? "mobile" : "mobile-new",
@@ -484,7 +494,7 @@ export function MobileComposer({
         : "queue";
 
   const alternateRunningAction: "queue" | "steer" | null =
-    running && onQueue && onSteer
+    running && !held && onQueue && onSteer
       ? primaryRunningAction === "queue"
         ? "steer"
         : "queue"
@@ -493,9 +503,11 @@ export function MobileComposer({
   const actionMode: ActionMode =
     running && !hasContent && onInterrupt
       ? "stop"
-      : !running
-        ? "send"
-        : primaryRunningAction;
+      : held
+        ? "queue"
+        : !running
+          ? "send"
+          : primaryRunningAction;
 
   const autoResize = (el: HTMLTextAreaElement | null) => {
     if (!el) return;
@@ -649,7 +661,9 @@ export function MobileComposer({
   };
 
   const handlePrimarySubmit = () => {
-    if (!running) {
+    if (held) {
+      void dispatch("queue");
+    } else if (!running) {
       void dispatch("send");
     } else {
       void dispatch(primaryRunningAction);
@@ -657,8 +671,8 @@ export function MobileComposer({
   };
 
   const handleAlternateSubmit = () => {
-    if (!running) {
-      void dispatch("send");
+    if (held || !running) {
+      handlePrimarySubmit();
     } else if (alternateRunningAction) {
       void dispatch(alternateRunningAction);
     } else {
@@ -747,6 +761,7 @@ export function MobileComposer({
             position={menuPosition}
           />
 
+          {strip}
           <div
             ref={boxRef}
             className={`${desktop ? "composer-box composer-box--desktop" : "composer-box"}${focused ? " composer-box--focused" : ""}${focusPulse ? " composer-box--focus-pulse" : ""}`}
@@ -754,6 +769,8 @@ export function MobileComposer({
             data-focused={focused ? "true" : "false"}
             data-focus-pulse={focusPulse ? "true" : "false"}
           >
+            {held?.queue}
+            {above}
             <AttachmentTray
               attachments={attachments}
               state={sending ? "sending" : sendError ? "failed" : "idle"}

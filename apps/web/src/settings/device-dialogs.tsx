@@ -22,7 +22,7 @@ export function useRemovals(source: BosunDataSource) {
 }
 
 /** Closes and starts the removal once the person confirms. */
-export function RemoveDialog({ name, machine, onConfirm, onClose }: { name: string; machine: boolean; onConfirm: () => void; onClose: () => void }) {
+export function RemoveDialog({ name, machine, note, onConfirm, onClose }: { name: string; machine: boolean; note?: string | undefined; onConfirm: () => void; onClose: () => void }) {
   return (
     <Modal id="settings-remove-dialog" title={`移除 ${name}？`} onClose={onClose}
       footer={request => <>
@@ -34,6 +34,7 @@ export function RemoveDialog({ name, machine, onConfirm, onClose }: { name: stri
         "它已经下载的旧内容不会被重新加密",
         machine ? "它写入的线程将变为只读" : undefined,
         "相关会话密钥会自动轮换",
+        note,
       ]} />
     </Modal>
   );

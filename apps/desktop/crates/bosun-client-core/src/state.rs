@@ -151,6 +151,9 @@ pub struct MachineView {
     /// The daemon keeps what a thread has to do apart from its messages.
     #[serde(default)]
     pub supports_thread_brief: bool,
+    /// The daemon ends a pause at a usage limit, switches the runtime at one, and reassigns paused subtasks.
+    #[serde(default)]
+    pub supports_pause_actions: bool,
     /// A main chat on this machine keeps work for later.
     #[serde(default)]
     pub supports_project_tickets: bool,
@@ -259,6 +262,9 @@ pub struct ThreadProjectView {
     /// `{kind, data}` of the last record about the working tree it uses, as its machine wrote it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_record: Option<serde_json::Value>,
+    /// `{run, status, data, ts}` of the newest `limit` record: `waiting` while the thread is paused at a usage limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<serde_json::Value>,
     /// The thread on another machine that this one says it carries on. It proves nothing by itself.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continues: Option<String>,
@@ -439,6 +445,8 @@ pub enum SubtaskStatus {
     Queued,
     Running,
     WaitingInput,
+    /// Its agent reached a usage limit.
+    Paused,
     Completed,
     Cancelled,
     Failed,
@@ -937,12 +945,13 @@ pub struct SubtaskView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub retry_action_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub can_retry: bool,
     pub latest_output: String,
+    /// What its machine recorded about running this task again or elsewhere, see `task_offers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offers: Option<serde_json::Value>,
     pub updated_at_ms: i64,
 }
 
@@ -1046,8 +1055,20 @@ pub struct SettingsView {
     /// A sign-in to another account waits until the person agrees that this computer leaves the old one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_switch: Option<AccountSwitchView>,
+    /// Absent until the settings of the account were read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_limit: Option<UsageLimitChoice>,
     pub default_workspace_mode: WorkspaceMode,
     pub default_permission_mode: PermissionMode,
+}
+
+/// What the account wants to happen when work reaches a usage limit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UsageLimitChoice {
+    /// `ask` or `auto`.
+    pub on_limit: String,
+    pub subtasks: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

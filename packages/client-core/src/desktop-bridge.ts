@@ -26,6 +26,9 @@ import {
   type RecordBody,
   type TicketMark,
   type WorkStatus,
+  parseHandoffPreview,
+  type HandoffPreview,
+  type TaskClientCommand,
 } from "@bosun/protocol";
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
@@ -64,6 +67,9 @@ import { AccountHttpError, type FetchLike } from "./web-account.ts";
 import { parseQuestionPrompts } from "./models/question-prompts.ts";
 import { localMachineErrorText } from "./models/local-machine-text.ts";
 import { noticeItem } from "./models/notices.ts";
+import { readRetryOffer } from "./models/task-offers.ts";
+import { readSubtaskMoves } from "./models/reassign.ts";
+import { readAttemptPause, readThreadPause, usageLimitNotice } from "./models/usage-limits.ts";
 import { daemonReason, daemonText, rejectionText } from "./models/daemon-text.ts";
 import {
   assertIncomingDecision,
@@ -119,6 +125,8 @@ import type {
   TimelineItem,
   UnifiedFileDiff,
   UsageBucket,
+  LimitResumeInput,
+  UsageLimitChoice,
   UsageModelRow,
   UsageRange,
   UsageSnapshot,
@@ -275,6 +283,7 @@ interface RustMachineView {
   supportsProjectFolders?: boolean;
   supportsProjectClone?: boolean;
   supportsThreadBrief?: boolean;
+  supportsPauseActions?: boolean;
   supportsProjectTickets?: boolean;
   supportsWorkspaceChanges?: boolean;
   supportsThreadMove?: boolean;
@@ -339,6 +348,7 @@ interface RustThreadSummary {
   movedTo?: string;
   localChanges?: boolean;
   workspaceRecord?: { kind: string; data: Record<string, unknown> };
+  limit?: Record<string, unknown>;
   projectContext?: unknown;
   brief?: Record<string, unknown> & { ts: number };
   briefBefore?: Record<string, unknown> & { ts: number };
@@ -371,6 +381,8 @@ interface RustSubtaskView {
   attemptId?: string | null;
   permissionMode?: string | null;
   canRetry?: boolean;
+  /** Parts of the task card, as its machine recorded them. */
+  offers?: Record<string, unknown> | null;
   latestOutput: string;
   updatedAtMs: number;
 }
@@ -457,6 +469,7 @@ interface RustAppState {
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
+    usageLimit?: UsageLimitChoice | null;
   };
   removedMachineIds?: string[];
   deletedThreadIds?: string[];
@@ -783,6 +796,8 @@ function mapSubtaskState(raw: string): SubtaskState {
       return "declined";
     case "not_started":
       return "not_started";
+    case "paused":
+      return "paused";
     default:
       return "running";
   }
@@ -1254,6 +1269,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ...(m.supportsProjectFolders ? { supportsProjectFolders: true } : {}),
         ...(m.supportsProjectClone ? { supportsProjectClone: true } : {}),
         ...(m.supportsThreadBrief ? { supportsThreadBrief: true } : {}),
+        ...(m.supportsPauseActions ? { supportsPauseActions: true } : {}),
         ...(m.supportsProjectTickets ? { supportsProjectTickets: true } : {}),
         ...(m.supportsWorkspaceChanges ? { supportsWorkspaceChanges: true } : {}),
         ...(m.supportsThreadMove ? { supportsThreadMove: true } : {}),
@@ -1382,6 +1398,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       : "";
     const projectContext = readProjectContext(t.projectContext);
     const brief = t.brief && readThreadBrief(t.brief, t.brief.ts);
+    const usagePause = t.limit && readThreadPause({ v: 0, item: "itm_limit", kind: "limit", ...t.limit });
     const briefBefore = t.briefBefore && readThreadBrief(t.briefBefore, t.briefBefore.ts);
     const tickets = (t.tickets ?? []).flatMap(ticket => readProjectTicket(ticket, ticket.ts) ?? []);
     const move = readThreadMove(t.move, validBridgeTimestamp((t.move as { at?: unknown } | undefined)?.at));
@@ -1398,6 +1415,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(projectContext ? { projectContext } : {}),
       ...(brief ? { brief } : {}),
       ...(briefBefore ? { briefBefore } : {}),
+      ...(usagePause ? { usagePause } : {}),
       ...(t.ticketId ? { ticketId: t.ticketId } : {}),
       ...(tickets.length > 0 ? { tickets } : {}),
       ...taskMetaOf(t.taskFields),
@@ -1493,6 +1511,11 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     const effectiveMode: PermissionMode = capMode && modeRank(rawMode) > modeRank(capMode)
       ? capMode
       : rawMode;
+    const state = mapSubtaskState(sub.status);
+    const usagePause = state === "paused"
+      ? readAttemptPause(sub.offers?.limit, sub.attemptId ?? undefined, Number(sub.offers?.ts ?? sub.updatedAtMs)) : undefined;
+    const retryOffer = readRetryOffer(sub.offers?.retry);
+    const moves = sub.offers ? readSubtaskMoves(sub.offers, sub.threadId) : undefined;
     return {
       kind: "subtask",
       id: sub.id,
@@ -1505,7 +1528,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       machineOnline: sub.machineOnline ?? true,
       runtime: runtimeMeta(rtId).label,
       permissionMode: effectiveMode,
-      state: mapSubtaskState(sub.status),
+      state,
+      ...(usagePause ? { usagePause } : {}),
       ...(phase ? { phase } : {}),
       ...(sub.currentAction ? { currentAction: daemonText(sub.currentAction, this.machineNameOf) } : {}),
       ...(sub.dependsOn && sub.dependsOn.length > 0 ? { dependsOn: sub.dependsOn } : {}),
@@ -1513,12 +1537,14 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         ? { progress: { completed: sub.progressCompleted ?? 0, total: sub.progressTotal } }
         : {}),
       ...(sub.blockingReason ? { blockingReason: sub.blockingReason } : {}),
-      ...(sub.blockingReason && mapSubtaskState(String(sub.status)) === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
+      ...(sub.blockingReason && state === "waiting_input" ? { pendingPrompt: sub.blockingReason } : {}),
       ...(sub.errorDetail ? { errorDetail: daemonReason(sub.errorDetail, this.machineNameOf) } : {}),
       ...(sub.resultSummary ? { resultSummary: sub.resultSummary } : {}),
       ...(sub.attempt ? { attempt: sub.attempt } : {}),
       ...(sub.attemptId ? { attemptId: sub.attemptId } : {}),
-      ...(sub.canRetry ? { canRetry: true } : {}),
+      ...(sub.canRetry || state === "failed" || state === "cancelled" ? { canRetry: Boolean(sub.canRetry) } : {}),
+      ...(retryOffer ? { retryOffer } : {}),
+      ...(moves ? { moves } : {}),
       summary: daemonText(sub.latestOutput ?? "", this.machineNameOf),
       updatedAt: sub.updatedAtMs,
       ts: sub.updatedAtMs,
@@ -1921,7 +1947,9 @@ export class DesktopBridgeDataSource implements BosunDataSource {
         const failed = raw.tone === "error";
         const data = raw.data && typeof raw.data === "object" ? (raw.data as Record<string, unknown>)
           : { [failed ? "message" : "title"]: raw.text, level: raw.tone };
-        const notice = noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
+        const notice = data.code === "usage_limited" && data.failure
+          ? usageLimitNotice({ item: String(data.item), status: "failed", data: { failure: data.failure, endedAt: ts }, ts })
+          : noticeItem(failed ? "error" : "notice", id, data, ts, this.machineNameOf);
         if (notice) items.push(notice);
       }
     }
@@ -2627,6 +2655,23 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     });
   }
 
+  async resumeLimit({ threadId, ...pause }: LimitResumeInput): Promise<boolean> {
+    return (await this.dispatchAction({ kind: "resumeLimit", thread: threadId, ...pause })).goesOn === true;
+  }
+
+  async moveSubtask(command: TaskClientCommand): Promise<HandoffPreview | undefined> {
+    const { handoff } = await this.dispatchAction({ kind: "moveSubtask", command });
+    return command.op === "task_handoff_preview" ? parseHandoffPreview(handoff) : undefined;
+  }
+
+  usageLimitChoice(): UsageLimitChoice | undefined {
+    return this.connection() === "connected" ? this.snapshot?.state.settings?.usageLimit ?? undefined : undefined;
+  }
+
+  async setUsageLimitChoice(change: Partial<UsageLimitChoice>): Promise<void> {
+    await this.dispatchAction({ kind: "setUsageLimitChoice", ...change });
+  }
+
   async openArtifactExternal(threadId: ThreadId, artifactId: string): Promise<void> {
     try {
       await this.dispatchAction({
@@ -2825,7 +2870,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
     await this.dispatchAction({ kind: "setProjectContext", threadId: chatId, context });
   }
 
-  async setThreadModel(threadId: ThreadId, choice: ModelChoice): Promise<void> {
+  async setThreadModel(threadId: ThreadId, choice: ModelChoice, pauseId?: string): Promise<void> {
     const existing = this.snapshot?.state.threads?.find(t => t.id === threadId);
     const expectedRuntimeEpoch =
       typeof existing?.runtimeEpoch === "number" ? existing.runtimeEpoch : undefined;
@@ -2837,6 +2882,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(choice.model ? { model: choice.model } : {}),
       ...(choice.effort ? { effort: choice.effort } : {}),
       ...(choice.fast !== undefined ? { fast: choice.fast } : {}),
+      ...(pauseId ? { pauseId } : {}),
     });
   }
 
