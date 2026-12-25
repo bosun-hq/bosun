@@ -50,12 +50,15 @@ pub enum CredentialKey {
     Notification,
     /// Host-owned keys such as the SQLCipher database key.
     Host(String),
+    /// The same credential for another profile of the app (`profiles.rs`), under a name of its own.
+    InProfile { key: Box<CredentialKey>, account: String },
 }
 
 impl CredentialKey {
     /// Logical service namespace matching the Bosun client convention.
     pub fn service(&self) -> &'static str {
         let (release, development, staging) = match self {
+            Self::InProfile { key, .. } => return key.service(),
             Self::DeviceSigning
             | Self::DeviceEncryption
             | Self::FirstDeviceEnrollment
@@ -135,6 +138,7 @@ impl CredentialKey {
             | Self::WebsitePublish(k) => k.as_str(),
             Self::Notification => "notification-key",
             Self::Host(k) => k.as_str(),
+            Self::InProfile { account, .. } => account,
         }
     }
 
@@ -145,7 +149,10 @@ impl CredentialKey {
 
     /// Whether this key is a host-only database or internal key.
     pub fn is_host(&self) -> bool {
-        matches!(self, Self::Host(_))
+        match self {
+            Self::InProfile { key, .. } => key.is_host(),
+            other => matches!(other, Self::Host(_)),
+        }
     }
 
     pub fn sqlcipher_key() -> Self {

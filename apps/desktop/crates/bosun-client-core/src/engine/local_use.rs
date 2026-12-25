@@ -77,6 +77,14 @@ impl ClientEngine {
         Ok(())
     }
 
+    /// The sign-in page tells it while this app runs.
+    pub(crate) fn say_that_sign_in_was_unreadable(&self) {
+        let _ = self.mutate(|d| {
+            d.state.settings.earlier_sign_in_unreadable = true;
+            Ok(())
+        });
+    }
+
     /// Starts the bundled daemon if none runs, and works with it directly.
     pub(super) async fn start_local_use(&self) -> Result<(), EngineError> {
         self.leave_refused_account().await?;

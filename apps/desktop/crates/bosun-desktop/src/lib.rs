@@ -8,6 +8,7 @@ pub mod components;
 pub mod config;
 mod page_storage;
 pub mod runtime_bridge;
+pub mod startup_problem;
 #[cfg(feature = "gui")]
 pub mod theme;
 #[cfg(feature = "gui")]

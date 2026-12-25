@@ -8,7 +8,7 @@ use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
     RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, init_desktop_engine,
-    resolve_web_dist_dir, webview,
+    resolve_web_dist_dir, startup_problem, webview,
 };
 use gpui::{
     App, AppContext, Bounds, Menu, MenuItem, OsAction, TaskExt, TitlebarOptions, WindowBounds,
@@ -26,11 +26,11 @@ fn main() {
         std::env::var("BOSUN_CLIENT_ACCOUNT_ID").ok(),
         std::env::var("BOSUN_CLIENT_CREDENTIAL_KEY_FILE").ok(),
     );
-    let (engine, should_auto_connect) = match init_desktop_engine(&config) {
-        Ok(res) => res,
-        Err(err) => {
-            eprintln!("Bosun Desktop failed to open local store or credentials: {err}");
-            std::process::exit(1);
+    let (engine, should_auto_connect) = loop {
+        match init_desktop_engine(&config) {
+            Ok(opened) => break opened,
+            Err(err) if startup_problem::ask_again(&startup_problem::explain(&err)) => {}
+            Err(_) => std::process::exit(1),
         }
     };
     let bridge = RuntimeBridge::new(engine.clone()).expect("failed to start Bosun Tokio runtime");
@@ -53,22 +53,21 @@ fn main() {
     #[cfg(target_os = "macos")]
     let web_host = {
         let Some(dist_dir) = resolve_web_dist_dir(config.web_dist_dir.as_deref()) else {
-            eprintln!(
-                "Bosun Desktop could not locate packaged Web UI assets (expected Contents/Resources/web-dist/index.html or --web-dist)."
-            );
+            // Expected at Contents/Resources/web-dist/index.html or --web-dist.
+            startup_problem::ask_again("这个 Bosun 不完整，缺少界面文件。请重新安装。");
             std::process::exit(1);
         };
-        match DesktopWebHost::start_with_data(&bridge, dist_dir, config.persistent_data_dir()) {
-            Ok(host) => {
-                if config.print_web_url {
-                    // A single-use link: the bare origin serves no bridge without it.
-                    println!("BOSUN_DESKTOP_WEB_URL={}", host.mint_bootstrap_url());
+        loop {
+            match DesktopWebHost::start_with_data(&bridge, dist_dir.clone(), config.persistent_data_dir()) {
+                Ok(host) => {
+                    if config.print_web_url {
+                        // A single-use link: the bare origin serves no bridge without it.
+                        println!("BOSUN_DESKTOP_WEB_URL={}", host.mint_bootstrap_url());
+                    }
+                    break Some(host);
                 }
-                Some(host)
-            }
-            Err(err) => {
-                eprintln!("Bosun Desktop failed to start local Web UI host: {err}");
-                std::process::exit(1);
+                Err(err) if startup_problem::ask_again(&format!("Bosun 的界面没有启动，可以重试。\n\n{err}")) => {}
+                Err(_) => std::process::exit(1),
             }
         }
     };

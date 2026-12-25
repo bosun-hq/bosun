@@ -2541,6 +2541,7 @@ impl ClientEngine {
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
                 local_machine: Some(local_machine::this_computer()),
+                earlier_sign_in_unreadable: false,
                 agent_setup_done: first_run.agent_setup_done,
                 account_switch: None,
                 pending_account: first_run.pending_account,
@@ -6326,12 +6327,7 @@ impl ClientEngine {
                                 });
                                 return;
                             }
-                            add_self_device(
-                                engine.inner.credentials.as_ref(),
-                                &bg_ws_url,
-                                &bg_account,
-                                &active_dev_id,
-                            );
+                            engine.replace_own_devices(&bg_ws_url, &bg_account, &active_dev_id).await;
                         }
                         Err(err) => {
                             engine.handover_failed(&bg_ws_url, &bg_account, &bg_device, &err);

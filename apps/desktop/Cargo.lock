@@ -762,6 +762,7 @@ dependencies = [
  "bosun-crypto",
  "bosun-protocol",
  "chrono",
+ "core-foundation",
  "futures-util",
  "gpui",
  "gpui-component",

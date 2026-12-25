@@ -1143,7 +1143,7 @@ fn build_claude_policy_and_binding(
                     || c.lexical
                         .as_deref()
                         .is_some_and(|p| p.split('/').any(denied_project_component))
-            });
+            }) || crate::runtimes::risky_command::is_credential_file(&project_root.join(raw_path));
             // The person gave this conversation the file by attaching it, so reading it needs no question.
             let attached = matches!(tool_name, "Read" | "Grep") && attachments.is_some_and(|dir| is_file_in(raw_path, dir));
             let outside = !attached && cls.as_ref().is_some_and(|c| c.outside_project);

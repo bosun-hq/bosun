@@ -7,7 +7,7 @@ use bosun_client_core::bosun_protocol::{PermissionMode, RuntimeId, WorkspaceMode
 use bosun_client_core::{
     AppState, AuthState, ClientEngine, CredentialStore, EncryptedFileCredentialStore, EngineError,
     LiveEngineConfig, MachineView, OsCredentialStore, RuntimeStatusView, ThemeMode,
-    default_data_directory, normalize_service_endpoints, visible_runtimes,
+    default_data_directory, normalize_service_endpoints, profiles::open_readable_profile, visible_runtimes,
 };
 
 /// Top-level route displayed in the Bosun Desktop window.
@@ -460,7 +460,7 @@ impl LaunchConfig {
 /// - Uses the real OS credential store (`OsCredentialStore`), or `EncryptedFileCredentialStore`
 ///   when `--credential-key-file` is explicitly provided for isolated profiles.
 /// - Never falls back silently to in-memory storage or wipes user data on store/credential/account
-///   errors.
+///   errors. Data that this build can't read stays where it is, and the person signs in again.
 pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool), EngineError> {
     if config.demo {
         return Ok((ClientEngine::new_demo(), false));
@@ -486,19 +486,17 @@ pub fn init_desktop_engine(config: &LaunchConfig) -> Result<(ClientEngine, bool)
         }
         None => (default_live.relay_url, default_live.account_url),
     };
-    let live_cfg = LiveEngineConfig {
+    let engine = open_readable_profile(&data_dir, credentials, |data_dir, credentials| LiveEngineConfig {
         data_dir: Some(data_dir),
         credentials,
-        relay_url,
-        account_url,
+        relay_url: relay_url.clone(),
+        account_url: account_url.clone(),
         account_id: config.account_id.clone(),
         email: config.email.clone(),
         device_identity: None,
         dev_token: None,
         ..LiveEngineConfig::default()
-    };
-
-    let engine = ClientEngine::new_live(live_cfg)?;
+    })?;
     let st = engine.state();
     let should_auto_connect = !config.offline
         && matches!(st.auth_state, AuthState::SignedIn { .. })

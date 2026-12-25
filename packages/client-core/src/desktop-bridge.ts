@@ -453,6 +453,7 @@ interface RustAppState {
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
     localMachine?: LocalMachineInfo;
+    earlierSignInUnreadable?: boolean;
     agentSetupDone?: boolean;
     pendingAccount?: PendingAccount | null;
     accountSwitch?: AccountSwitch;
@@ -3065,6 +3066,13 @@ export class DesktopBridgeDataSource implements BosunDataSource {
   async reconnect(): Promise<void> {
     if (this._authStateKind !== "signed_in" || !this.relayUrl || this.connection() === "connected") return;
     await this.connectDesktopRelay(this.relayUrl);
+  }
+
+  /** What the sign-in page says to someone who was signed in before the app was updated. */
+  signInNotice(): string | null {
+    return this.snapshot?.state.settings?.earlierSignInUnreadable
+      ? "这个版本读不到之前的登录信息，请重新登录。原来的数据没有删除，对话会从账号和这台电脑上取回。"
+      : null;
   }
 
   /** Why the server takes this device no more. The app has stopped connecting by then. */
