@@ -18,7 +18,7 @@ use tokio::process::Command;
 use crate::config::user_home;
 use crate::protocol::{AgyBuildState, LoginState, RuntimeId, RuntimeSummary};
 use crate::runtimes::agy::{
-    agy_version_is_supported, filter_current_quota_groups, AGY_DISABLE_AUTO_UPDATE_ENV,
+    agy_version_is_supported, is_canonical_version, filter_current_quota_groups, AGY_DISABLE_AUTO_UPDATE_ENV,
 };
 use crate::runtimes::claude::claude_launch_env;
 use crate::runtimes::scrubbed_base_env;
@@ -103,7 +103,8 @@ pub async fn probe_one(
         RuntimeId::Agy => {
             if let Some(ref v) = version {
                 if !agy_version_is_supported(v) {
-                    build_state = Some(AgyBuildState::Outdated);
+                    // One that can't be read is not known to be old.
+                    build_state = is_canonical_version(v).then_some(AgyBuildState::Outdated);
                     healthy = false;
                 }
             }

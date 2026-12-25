@@ -136,6 +136,8 @@ impl GrantIntegrity {
         call.outstanding = None;
         let edit = call.card.take().and_then(|(_, edit)| edit);
         if allowed {
+            // The call as it was shown: an update may have carried a field as null, which changes nothing.
+            apply(&mut call.merged, merged);
             call.grant =
                 Some(Grant { fields: exact_fields(merged), edit, consumed: false, accepted: None });
             call.refused_in_window = false;
