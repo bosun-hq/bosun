@@ -16,6 +16,7 @@ import {
   authenticateThreadMeta,
   buildCommand,
   buildPortMessage,
+  cutoffFor,
   DeviceList,
   isDeviceId,
   Keyring,
@@ -39,6 +40,7 @@ import {
   waitForPair,
   WebSocketRendezvous,
   type CommittedKey,
+  type CutoffItem,
   type DeviceIdentity,
   type PairRequest,
   type RendezvousLink,
@@ -145,6 +147,7 @@ import type {
   DataEvent,
   DevelopmentServer,
   DevelopmentServerPage,
+  DeviceRemovalOutcome,
   DeviceRosterItem,
   Machine,
   MachineId,
@@ -181,6 +184,7 @@ import type {
   WorkspaceFileDiff,
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
+import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
 import { MachineChanges, readMachineReport } from "./machine-settings.ts";
 import { daemonReason, daemonText, isRejectionCode, noticeText, rejectionText, unstartedText, type MachineNameOf } from "./models/daemon-text.ts";
 import {
@@ -248,9 +252,20 @@ const SETTING_GRANTS_CACHE = "sync.grants.v0";
 const SETTING_DELETIONS = "sync.deletions.v0";
 const SETTING_GRANT_CURSOR = "sync.grant_cursor.v0";
 const SETTING_THREAD_MOVES = "thread_moves.v0";
+const REMOVAL_HELP_MS = 10_000;
+const SETTING_DEVICE_REMOVAL = "device_removal.v0";
 const SETTING_PENDING_META = "sync.pending_meta.v0";
 const metaCursorSettingKey = (threadId: ThreadId) => `meta.cursor.v0:${threadId}`;
 const metaStateSettingKey = (threadId: ThreadId) => `meta.state.v0:${threadId}`;
+
+/** What the account page calls the device that shows it. */
+function thisClient(): { name: string; platform: string } {
+  const agent = typeof navigator === "undefined" ? "" : navigator.userAgent ?? "";
+  const [name, platform] = /iPad/.test(agent) ? ["iPad", "iPadOS"] : /iPhone/.test(agent) ? ["iPhone", "iOS"]
+    : /Android/.test(agent) ? ["Android", "Android"] : /Mac OS X|Macintosh/.test(agent) ? ["Mac", "macOS"]
+    : /Windows/.test(agent) ? ["Windows", "Windows"] : /Linux/.test(agent) ? ["Linux 客户端", "Linux"] : ["这台设备", ""];
+  return { name: name!, platform: platform! };
+}
 
 interface StreamItemState {
   itemId: string;
@@ -1315,6 +1330,8 @@ export class WebLiveSession implements BosunDataSource {
     this.closed = true;
     this.mover.close();
     this.projectContexts.close();
+    this.removal?.close();
+    this.removal = undefined;
     this.settlePendingPush(false);
     this.rejectPendingCommands("会话已关闭");
     if (this.deferredMetaTimer) {
@@ -1594,9 +1611,9 @@ export class WebLiveSession implements BosunDataSource {
               : undefined;
         out.set(entry.device, {
           device: entry.device,
-          name: machine?.name ?? (isCurrent ? "当前 Web 设备" : entry.role === "machine" ? "运行机器" : "客户端设备"),
+          name: machine?.name ?? (isCurrent ? thisClient().name : `${entry.role === "machine" ? "机器" : "客户端"} ${entry.device.slice(-4)}`),
           role: entry.role,
-          platform: machine?.os ?? (isCurrent ? "Web" : "Client"),
+          platform: machine?.os ?? (isCurrent ? thisClient().platform : ""),
           addedAt: entry.at,
           current: isCurrent,
           ...(online !== undefined ? { online } : {}),
@@ -2098,6 +2115,8 @@ export class WebLiveSession implements BosunDataSource {
         return;
       }
       if (this.devsSynced) await this.retryAfterListChange();
+      // The device that removed another one makes the next key. This one only helps when that does not happen.
+      if (this.grantsSynced && this.list.accountKeyPublicationSuspended) this.resumeRemoval(REMOVAL_HELP_MS);
       return;
     }
 
@@ -2180,6 +2199,7 @@ export class WebLiveSession implements BosunDataSource {
         // Every key is here now. Threads still waiting pass over the records that do not open.
         this.grantsSynced = true;
         for (const threadId of [...this.blockedThreads]) await this.followThread(threadId);
+        this.resumeRemoval();
       }
       return;
     }
@@ -5132,6 +5152,73 @@ export class WebLiveSession implements BosunDataSource {
       thread: threadId,
       mode,
     }, threadId);
+  }
+
+  private removal: DeviceRemoval | undefined;
+
+  /** One worker per session, so that two removals never sign over each other. */
+  private deviceRemoval(device: DeviceIdentity): DeviceRemoval {
+    return this.removal ??= new DeviceRemoval({
+      account: this.accountId,
+      device,
+      trustedList: () => this.list,
+      connect: signal => new WebAccountClient({
+        relayUrl: this.socketUrl,
+        allowInsecureLoopback: this.allowInsecureLoopback,
+        ...(this.fetchImpl ? { fetchImpl: this.fetchImpl } : {}),
+        openSocket: this.openSocket,
+      }).openDeviceProvisioningSocket(this.accountId, device, signal),
+      loadJournal: () => this.localStore.getSetting(this.accountId, SETTING_DEVICE_REMOVAL),
+      saveJournal: journal => this.localStore.setSetting(this.accountId, SETTING_DEVICE_REMOVAL, journal),
+      cutoff: writer => this.removalCutoff(writer),
+      observe: entry => new Promise((resolve, reject) => this.enqueueInbound(async () => {
+        try {
+          if ((this.list.head?.seq ?? 0) < entry.seq) {
+            this.list.appendFromRelay(entry);
+            await this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
+            this.emit({ type: "devices" });
+            if (this.devsSynced) await this.retryAfterListChange();
+          }
+          resolve();
+        } catch (error) {
+          reject(error instanceof Error ? error : new Error("device list"));
+        }
+      })),
+    });
+  }
+
+  private resumeRemoval(delay = 0): void {
+    if (this.closed || !this.device || !this.list.isActive(this.device.device)) return;
+    this.deviceRemoval(this.device).resumeIn(delay);
+  }
+
+  /** The end of each thread that a machine wrote, as far as this device verified it. Anything after it stops counting. */
+  private removalCutoff(writer: string): CutoffItem[] {
+    const cutoff: CutoffItem[] = [];
+    const unverified = () => new ProtocolError("cutoff_unrepresentable", "The verified thread head lacks a representable cutoff");
+    const threads = new Set([
+      ...[...this.keyrings].filter(([id, ring]) => id.startsWith("thr_") && ring.writer === writer).map(([id]) => id),
+      ...[...this.threadsMap].filter(([, snap]) => snap.summary.location.machineId === writer).map(([id]) => id),
+    ]);
+    for (const threadId of threads) {
+      if (this.deletedThreads.has(threadId)) continue;
+      if (this.catchingUp.has(threadId) || this.snapshotStarts.has(threadId)) throw unverified();
+      const { cursor, frameKey } = this.skippedFrom.get(threadId) ?? this.headOf(threadId);
+      if (!cursor.lastAppliedSeq) continue;
+      const keyring = this.keyrings.get(threadId);
+      if (keyring?.writer !== writer || !frameKey || !keyring.forRecord(frameKey, cursor.epoch)) throw unverified();
+      cutoff.push(cutoffFor(keyring, { epoch: cursor.epoch, seq: cursor.lastAppliedSeq, hash: cursor.headHash }));
+    }
+    return cutoff;
+  }
+
+  removeDevice(target: string): Promise<DeviceRemovalOutcome> {
+    return removalOutcome(async () => {
+      const { device } = this;
+      if (!device || !this.devsSynced || this.state !== "connected") throw new ProtocolError("unavailable", "not connected");
+      if (!this.list.isActive(device.device)) throw new ProtocolError("revoked_device", "this device was removed");
+      await this.deviceRemoval(device).remove(target);
+    });
   }
 
   private readonly machineChanges = new MachineChanges(
