@@ -48,8 +48,7 @@ import {
   MemoryLocalStore,
   PASTE_TEXT_LIMIT,
   permissionModesUpTo,
-  runtimeModeCap,
-  runtimeModes,
+  modeCeiling,
   processPastedText,
   runtimeCatalogs,
   saveDeviceKeys,
@@ -544,11 +543,11 @@ describe("DemoDataSource & DesktopBridgeDataSource", () => {
 
     // Plan review strictly enforces thread permission ceiling & accepts inline step edits + decision forks
     expect(permissionModesUpTo("auto_edit")).toEqual(["read_only", "approval_required", "auto_edit"]);
-    expect(runtimeModes("agy", "auto_edit")).toEqual(["approval_required", "auto_edit"]);
-    expect(runtimeModeCap({ permissionCap: "full_access", permissionCaps: { agy: "auto_edit" } }, "agy")).toBe("auto_edit");
+    expect(permissionModesUpTo("auto_edit", "agy")).toEqual(["approval_required", "auto_edit"]);
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { agy: "auto_edit" } }, "agy")).toBe("auto_edit");
     // A daemon that names no modes for Antigravity only lets it ask.
-    expect(runtimeModeCap({ permissionCap: "full_access", permissionCaps: { claude: "full_access" } }, "agy")).toBe("approval_required");
-    expect(runtimeModeCap({ permissionCap: "full_access" }, "codex")).toBe("full_access");
+    expect(modeCeiling({ permissionCap: "full_access", permissionCaps: { claude: "full_access" } }, "agy")).toBe("approval_required");
+    expect(modeCeiling({ permissionCap: "full_access" }, "codex")).toBe("full_access");
     await expect(
       demo.reviewPlan("thr_kv_cache", "itm_kv_plan1", { start: true, mode: "full_access" }),
     ).rejects.toThrow(/权限上限/);

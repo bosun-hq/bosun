@@ -634,8 +634,7 @@ pub fn start_bundled_bosun_daemon(
     if let Some(sock_dir) = socket_dir {
         cmd.env("BOSUN_LOCAL_SOCKET_DIR", sock_dir);
     }
-    // Never weaken codesign peer verification for compiled binaries! Only allow unsigned peers when
-    // launching an uncompiled `.ts` script directly under `bun` in isolated dev/test harnesses.
+    // Only the TypeScript daemon, which tests start directly under `bun`, still asks for a signature.
     if is_ts_script {
         cmd.env("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER", "1");
     }

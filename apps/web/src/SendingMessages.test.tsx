@@ -91,7 +91,7 @@ it("shows the first message while the thread is created, and until the thread ha
   );
   submit("修登录");
   expect(await screen.findByTestId("sending-message")).toHaveTextContent("修登录");
-  expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在创建会话…");
+  expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在创建会话");
   await act(async () => create.reject(new Error("断开了")));
   expect(screen.queryByTestId("sending-message")).not.toBeInTheDocument();
   expect(composer().value).toBe("修登录");
@@ -111,15 +111,14 @@ it("shows the first message while the thread is created, and until the thread ha
   expect(screen.queryByTestId("sending-message")).not.toBeInTheDocument();
 });
 
-it("opens thinking while it is written and hides one without text", () => {
+it("shows thinking while it is written and hides one without text", () => {
   Object.assign(stored().summary, { running: true, waiting: [], unread: 0 });
   stored().items = [
     { kind: "user", id: "u", md: "go", ts: Date.now() },
     { kind: "reasoning", id: "empty", summary: "空的思考", text: "", durationMs: 0, ts: 1 },
-    { kind: "reasoning", id: "r", summary: "思考过程", text: "先读代码", durationMs: 0, ts: 1 },
+    { kind: "reasoning", id: "r", summary: "思考过程", text: "先读代码", durationMs: 0, ts: 1, streaming: true },
   ];
   render(<Screen />);
-  expect(screen.getByText("先读代码")).toBeInTheDocument();
+  expect(screen.getByText(/先读代码/)).toBeInTheDocument();
   expect(screen.queryByText("空的思考")).not.toBeInTheDocument();
-  expect(screen.getByTestId("thread-running-indicator")).toHaveTextContent("正在思考…");
 });

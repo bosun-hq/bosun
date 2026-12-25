@@ -32,7 +32,8 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
       connectionState: { kind: core.auth.kind === "signed_out" ? "disconnected" : "connected" },
       authState: core.auth,
       machines: core.machine
-        ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes }]
+        ? [{ id: NEW_MAC, name: "Mac mini", platform: "macOS", online: true, isLocal: true, lastSeenMs: Date.now(), runtimes: core.runtimes,
+            reported: { machineSettings: { daemonVersion: "0.1.0", registeredProjects: 0, labelRevision: 1, runtimePreferences: { disabled: [], revision: 1 } } } }]
         : [],
       projects: [],
       threads: [],
@@ -76,9 +77,11 @@ export function firstRunBridge(start: { signsIn?: "needs_approval"; localError?:
       case "finishAgentSetup":
         core.setupDone = true;
         return { kind: "ok" };
-      case "setRuntimeEnabled":
-        core.runtimes = core.runtimes.map(rt => (rt.id === action.runtimeId ? { ...rt, enabled: Boolean(action.enabled) } : rt));
+      case "changeMachine": {
+        const { runtime, enabled } = action.command as { runtime: string; enabled: boolean };
+        core.runtimes = core.runtimes.map(rt => (rt.id === runtime ? { ...rt, enabled } : rt));
         return { kind: "ok" };
+      }
       case "createThread":
         return { kind: "threadCreated", threadId: "thr_first" };
       case "authProviders":

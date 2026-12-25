@@ -228,6 +228,8 @@ export function DesktopSettingsPage({
     machines.find(m => m.isLocal) ??
     machines[0];
   const loginMethods = currentPage === "account" && showLoginMethods ? source.loginMethods : undefined;
+  const thisComputer = machines.find(m => m.isLocal);
+  const localPending = localMachinePending(source);
   const compact = windowWidth < 768;
   const pageTitle = NAVIGATION.find(item => item.id === currentPage)?.label ?? "设置";
   const subTabs = SUB_TABS[currentPage] ?? [];
@@ -600,8 +602,8 @@ export function DesktopSettingsPage({
             {/* ---- 3. 机器与服务 (`MachinePage.tsx`) ---- */}
             {currentPage === "machines" && (
               <div data-testid="settings-machine-page" className="bosun-settings-body">
-                {localMachinePending(source) && <ThisComputer source={source} machine={machines.find(m => m.isLocal)} />}
-                {!activeMachine ? (
+                {localPending && <ThisComputer source={source} machine={thisComputer} />}
+                {!activeMachine ? !localPending && (
                   <SettingSection title="连接机器">
                     <div
                       data-testid="settings-machines-empty-guide"
@@ -611,7 +613,7 @@ export function DesktopSettingsPage({
                         还没有已连接的机器
                       </div>
                       <div style={{ fontSize: 12.5, lineHeight: 1.6, color: "var(--description)" }}>
-                        点击下方按钮获取支持 Linux / macOS 的安装命令与单次有效配对指令，完成安全验证码核对后即可开始运行任务。
+                        智能体在你自己的 Mac 或 Linux 机器上工作。点“连接机器”，按提示在那台机器上运行一条命令即可。
                       </div>
                       {onOpenConnectMachine && (
                         <button
@@ -626,7 +628,7 @@ export function DesktopSettingsPage({
                       )}
                     </div>
                   </SettingSection>
-                ) : <MachinePage source={source} machine={activeMachine} />}
+                ) : !(localPending && activeMachine === thisComputer) && <MachinePage source={source} machine={activeMachine} />}
               </div>
             )}
 

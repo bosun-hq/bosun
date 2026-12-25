@@ -10424,9 +10424,7 @@ A desktop app running on the same host as its bundled `bosund` MAY operate witho
 - Both sides MUST enforce:
   1. **Directory and inode pinning**: verify directory mode `0700`, socket mode `0600`, same UID ownership, and identical `(dev, ino)` before and after `connect(2)`.
   2. **Kernel peer UID check**: macOS `getpeereid` / Linux `SO_PEERCRED` MUST match `getuid()`.
-  3. **Peer executable and instance authentication**:
-     - Signed macOS bundles MUST verify peer PID (`LOCAL_PEERPID`), executable path (`proc_pidpath`), and Apple code-signing identity belonging to the same `.app` bundle and TeamIdentifier.
-     - Unsigned development builds MUST use an inherited one-time socketpair or capability file descriptor created at spawn time; credentials MUST NOT be passed in `argv` or environment variables.
+  3. **No check of the program**: any process of the same user may connect, whatever signed it, so that builds of one's own and self-hosted setups work. What a peer may do follows from the device key it proves in the next step. Credentials MUST NOT be passed in `argv` or environment variables.
   4. **Protocol challenge-response**: after OS-level checks succeed, the socket executes the standard `hello` → `challenge` → `auth` → `welcome` exchange (§11.10) bound to a synthetic local endpoint URI (`unix://local-relay/<instanceId>`), verifying both devices against the signed `DeviceList`.
 - Framing: UTF-8 newline-delimited JSON (`\n`), max frame size matching §11.13 (`MAX_ENVELOPE_BYTES` / `MAX_DIRECT_BYTES`).
 - **Dual-path preference and deduplication**: when signed in to a remote account, the client prefers the same-host Unix socket for its local `bosund` even while the remote relay is offline. Both client and `bosund` deduplicate identical records by `(thread, epoch, seq)` and identical commands/results by `(from, id)`.

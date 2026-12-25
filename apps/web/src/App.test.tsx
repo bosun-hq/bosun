@@ -87,15 +87,14 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("mode-option:auto_edit"));
     expect(screen.queryByTestId("mode-sheet")).not.toBeInTheDocument();
 
-    // Antigravity starts in 自动编辑 too. It offers no 只读 and no 完全放行.
+    // Antigravity starts in 自动 too. It offers no 只读 and no 完全放行.
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     const agyModelBtn = within(screen.getByTestId("model-sheet"))
       .getAllByTestId(/^model-option:/)[0]!;
     fireEvent.click(agyModelBtn);
     fireEvent.click(screen.getByLabelText("关闭"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
-    expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("由 Antigravity 自己决定");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getAllByTestId(/^mode-option:/).map(el => el.dataset.testid)).toEqual([
       "mode-option:approval_required",
@@ -103,12 +102,12 @@ describe("Bosun Mobile Web PWA", () => {
     ]);
     fireEvent.click(screen.getByLabelText("关闭"));
 
-    // Switching back to Claude keeps 自动编辑
+    // Switching back to Claude keeps 自动
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
     fireEvent.click(screen.getByLabelText("关闭"));
-    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
+    expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动");
 
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));

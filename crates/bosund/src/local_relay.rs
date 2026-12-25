@@ -2,8 +2,7 @@
 //!
 //! Speaks the exact Bosun v0 relay protocol without opening any TCP port or touching the network
 //! (protocol §11.15). Enforces `0700` socket dir, `0600` socket file, inode pinning, same-UID
-//! kernel peer credentials, macOS Apple codesign + TeamIdentifier + channel identifier verification
-//! (with bounded 60s LRU cache), Ed25519 challenge-response against the signed `DeviceList`, and
+//! kernel peer credentials, Ed25519 challenge-response against the signed `DeviceList`, and
 //! `daemonInstanceId` fencing.
 
 use chrono::Utc;
@@ -57,8 +56,6 @@ pub const ACCTS_PAGE_SIZE: usize = 64;
 pub const BLOB_TICKET_TTL_MS: i64 = 5 * 60_000;
 pub const BLOB_TICKET_SWEEP_SECS: u64 = 60;
 pub const SQLITE_WAL_CHECKPOINT_SECS: u64 = 300;
-pub const PEER_CODESIGN_CACHE_TTL_MS: i64 = 60_000;
-pub const PEER_CODESIGN_CACHE_MAX: usize = 128;
 
 const MAX_BLOB_BYTES: usize = 64 * 1024 * 1024;
 
@@ -418,117 +415,9 @@ pub fn read_local_peer_credentials(stream: &UnixStream) -> Result<(u32, i32), Lo
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProcessIdentity {
-    pub exe: PathBuf,
-    pub started_at: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalPeerInfo {
     pub uid: u32,
     pub pid: i32,
-    pub identity: Option<ProcessIdentity>,
-}
-
-#[cfg(target_os = "macos")]
-const PROC_PIDPATHINFO_MAXSIZE: usize = 4096;
-
-#[cfg(target_os = "macos")]
-extern "C" {
-    fn proc_pidpath(
-        pid: libc::c_int,
-        buffer: *mut libc::c_void,
-        buffersize: u32,
-    ) -> libc::c_int;
-}
-
-#[cfg(target_os = "macos")]
-fn darwin_pid_executable(pid: i32) -> Option<PathBuf> {
-    let mut buf = [0u8; PROC_PIDPATHINFO_MAXSIZE];
-    let len = unsafe { proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
-    if len <= 0 || len as usize >= buf.len() {
-        return None;
-    }
-    let text = std::str::from_utf8(&buf[..len as usize]).ok()?;
-    let path = PathBuf::from(text);
-    path.is_absolute().then_some(path)
-}
-
-/// Resolves executable path and start-time fingerprint of `pid` (preventing PID reuse spoofing).
-#[cfg(target_os = "macos")]
-pub async fn read_process_identity(pid: i32) -> Option<ProcessIdentity> {
-    let exe = darwin_pid_executable(pid)?;
-    // Query `PROC_PIDTBSDINFO` directly via syscall (~5µs) instead of spawning `/bin/ps` (~15ms).
-    if pid > 0 {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-        let rc = unsafe {
-            libc::proc_pidinfo(
-                pid as libc::c_int,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
-                size,
-            )
-        };
-        if rc == size && info.pbi_start_tvsec > 0 {
-            return Some(ProcessIdentity {
-                exe,
-                started_at: format!("{}:{}", info.pbi_start_tvsec, info.pbi_start_tvusec),
-            });
-        }
-    }
-    let out = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::process::Command::new("/bin/ps")
-            .args(["-o", "lstart=", "-p", &pid.to_string()])
-            .env_clear()
-            .env("PATH", "/bin:/usr/bin")
-            .env("LC_ALL", "C")
-            .env("TZ", "UTC")
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let started_at = String::from_utf8_lossy(&out.stdout)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    if started_at.is_empty() {
-        return None;
-    }
-    Some(ProcessIdentity { exe, started_at })
-}
-
-#[cfg(target_os = "linux")]
-pub async fn read_process_identity(pid: i32) -> Option<ProcessIdentity> {
-    let link = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    let exe = link
-        .to_str()
-        .map(|s| PathBuf::from(s.trim_end_matches(" (deleted)")))
-        .unwrap_or(link);
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rfind(')')?.checked_add(2)?;
-    let fields: Vec<&str> = stat.get(after_comm..)?.split(' ').collect();
-    let starttime = *fields.get(19)?;
-    if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id")
-        .ok()?
-        .trim()
-        .to_owned();
-    if boot_id.is_empty() {
-        return None;
-    }
-    Some(ProcessIdentity {
-        exe,
-        started_at: format!("{boot_id}:{starttime}"),
-    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,275 +426,14 @@ pub enum RelayChannel {
     Staging,
 }
 
-impl RelayChannel {
-    pub fn allowed_identifiers(self) -> &'static [&'static str] {
-        match self {
-            RelayChannel::Staging => &["dev.bosun.client.staging", "dev.bosun.bosund.staging"],
-            RelayChannel::Production => &["dev.bosun.client", "dev.bosun.bosund"],
-        }
-    }
-}
-
 pub type PeerVerifierFn =
     Arc<dyn Fn(LocalPeerInfo) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
-#[cfg(target_os = "macos")]
-fn is_valid_team_id(team: &str) -> bool {
-    team.len() == 10
-        && team
-            .bytes()
-            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-}
-
-#[cfg(target_os = "macos")]
-async fn read_codesign_info(exe: &Path) -> Option<(Option<String>, Option<String>, bool)> {
-    let res = tokio::time::timeout(
-        Duration::from_secs(3),
-        tokio::process::Command::new("/usr/bin/codesign")
-            .args(["--display", "--verbose=4", "--"])
-            .arg(exe)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    let Some(code) = res.status.code() else {
-        return Some((None, None, false));
-    };
-    if code != 0 {
-        return Some((None, None, true));
-    }
-    let combined = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&res.stdout),
-        String::from_utf8_lossy(&res.stderr)
-    );
-    let mut identifier = None;
-    let mut team_id = None;
-    for line in combined.lines() {
-        if let Some(v) = line.strip_prefix("Identifier=") {
-            identifier = Some(v.trim().to_owned());
-        } else if let Some(v) = line.strip_prefix("TeamIdentifier=") {
-            let t = v.trim();
-            if is_valid_team_id(t) {
-                team_id = Some(t.to_owned());
-            }
-        }
-    }
-    Some((identifier, team_id, true))
-}
-
-#[cfg(target_os = "macos")]
-#[derive(Debug, Clone)]
-struct CodesignCacheEntry {
-    key: (i32, String, PathBuf),
-    allowed: bool,
-    expires_at: i64,
-}
-
-/// Both platforms verify the peer executable. Only macOS caches code signatures.
-pub struct DefaultLocalPeerVerifier {
-    #[cfg(target_os = "macos")]
-    channel: RelayChannel,
-    #[cfg(target_os = "macos")]
-    allow_unsigned_dev: bool,
-    own_uid: u32,
-    #[cfg(target_os = "macos")]
-    own_exe: Option<PathBuf>,
-    #[cfg(target_os = "macos")]
-    cache_ttl_ms: i64,
-    #[cfg(target_os = "macos")]
-    cache_max_entries: usize,
-    #[cfg(target_os = "macos")]
-    now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    #[cfg(target_os = "macos")]
-    team_id_cache: Mutex<Option<Option<String>>>,
-    #[cfg(target_os = "macos")]
-    verified_cache: Mutex<VecDeque<CodesignCacheEntry>>,
-}
-
-impl DefaultLocalPeerVerifier {
-    pub fn new(
-        channel: RelayChannel,
-        allow_unsigned_dev: bool,
-        expected_team_id: Option<String>,
-        now: Arc<dyn Fn() -> i64 + Send + Sync>,
-    ) -> Arc<Self> {
-        #[cfg(not(target_os = "macos"))]
-        let _ = (channel, allow_unsigned_dev, expected_team_id, now);
-        Arc::new(Self {
-            #[cfg(target_os = "macos")]
-            channel,
-            #[cfg(target_os = "macos")]
-            allow_unsigned_dev,
-            own_uid: current_uid(),
-            #[cfg(target_os = "macos")]
-            own_exe: std::env::current_exe().ok(),
-            #[cfg(target_os = "macos")]
-            cache_ttl_ms: PEER_CODESIGN_CACHE_TTL_MS,
-            #[cfg(target_os = "macos")]
-            cache_max_entries: PEER_CODESIGN_CACHE_MAX,
-            #[cfg(target_os = "macos")]
-            now,
-            #[cfg(target_os = "macos")]
-            team_id_cache: Mutex::new(expected_team_id.map(Some)),
-            #[cfg(target_os = "macos")]
-            verified_cache: Mutex::new(VecDeque::new()),
-        })
-    }
-
-    pub fn into_fn(self: Arc<Self>) -> PeerVerifierFn {
-        Arc::new(move |peer| {
-            let verifier = Arc::clone(&self);
-            Box::pin(async move { verifier.verify(&peer).await })
-        })
-    }
-
-    #[cfg(target_os = "macos")]
-    fn cache_get(&self, key: &(i32, String, PathBuf), now: i64) -> Option<bool> {
-        if self.cache_ttl_ms <= 0 || self.cache_max_entries == 0 {
-            return None;
-        }
-        let mut cache = self.verified_cache.lock().unwrap();
-        if let Some(pos) = cache.iter().position(|e| &e.key == key) {
-            let entry = cache.remove(pos).unwrap();
-            if entry.expires_at > now {
-                let allowed = entry.allowed;
-                cache.push_back(entry);
-                return Some(allowed);
-            }
-        }
-        None
-    }
-
-    #[cfg(target_os = "macos")]
-    fn cache_put(&self, key: (i32, String, PathBuf), allowed: bool, now: i64) {
-        if self.cache_ttl_ms <= 0 || self.cache_max_entries == 0 {
-            return;
-        }
-        let mut cache = self.verified_cache.lock().unwrap();
-        cache.retain(|e| e.key != key && e.expires_at > now);
-        while cache.len() >= self.cache_max_entries {
-            cache.pop_front();
-        }
-        cache.push_back(CodesignCacheEntry {
-            key,
-            allowed,
-            expires_at: now + self.cache_ttl_ms,
-        });
-    }
-
-    fn check_unsigned_file(&self, exe: &Path) -> bool {
-        let Ok(meta) = fs::symlink_metadata(exe) else {
-            return false;
-        };
-        meta.is_file()
-            && (meta.uid() == self.own_uid || meta.uid() == 0)
-            && (meta.mode() & 0o022) == 0
-    }
-
-    pub async fn verify(&self, peer: &LocalPeerInfo) -> bool {
-        if peer.uid != self.own_uid || peer.pid <= 0 {
-            return false;
-        }
-        let Some(identity) = &peer.identity else {
-            return false;
-        };
-        if !identity.exe.exists() {
-            return false;
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            let cached_team = { self.team_id_cache.lock().unwrap().clone() };
-            let expected_team = match cached_team {
-                Some(t) => t,
-                None => {
-                    let discovered = match &self.own_exe {
-                        Some(p) if p.exists() => {
-                            read_codesign_info(p).await.and_then(|(_, team, _)| team)
-                        }
-                        _ => None,
-                    };
-                    *self.team_id_cache.lock().unwrap() = Some(discovered.clone());
-                    discovered
-                }
-            };
-
-            let Some(team_id) = expected_team else {
-                if !self.allow_unsigned_dev {
-                    return false;
-                }
-                return self.check_unsigned_file(&identity.exe);
-            };
-
-            let canonical = identity
-                .exe
-                .canonicalize()
-                .unwrap_or_else(|_| identity.exe.clone());
-            let cache_key = if !identity.started_at.is_empty() {
-                Some((peer.pid, identity.started_at.clone(), canonical.clone()))
-            } else {
-                None
-            };
-            if let Some(ref key) = cache_key {
-                if let Some(hit) = self.cache_get(key, (self.now)()) {
-                    return hit;
-                }
-            }
-
-            let verify_out = tokio::time::timeout(
-                Duration::from_secs(3),
-                tokio::process::Command::new("/usr/bin/codesign")
-                    .args(["--verify", "--strict", "--"])
-                    .arg(&canonical)
-                    .env_clear()
-                    .env("PATH", "/usr/bin:/bin")
-                    .env("LC_ALL", "C")
-                    .output(),
-            )
-            .await;
-            let Ok(Ok(verify_res)) = verify_out else {
-                return false;
-            };
-            let Some(exit_code) = verify_res.status.code() else {
-                return false;
-            };
-            if exit_code != 0 {
-                if let Some(key) = cache_key {
-                    self.cache_put(key, false, (self.now)());
-                }
-                return false;
-            }
-            let Some((peer_id, peer_team, cacheable)) = read_codesign_info(&canonical).await else {
-                return false;
-            };
-            if !cacheable {
-                return false;
-            }
-            let allowed = peer_team.as_deref() == Some(team_id.as_str())
-                && peer_id
-                    .as_deref()
-                    .is_some_and(|id| self.channel.allowed_identifiers().contains(&id));
-            if let Some(key) = cache_key {
-                self.cache_put(key, allowed, (self.now)());
-            }
-            return allowed;
-        }
-
-        #[cfg(target_os = "linux")]
-        {
-            return self.check_unsigned_file(&identity.exe);
-        }
-
-        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        {
-            false
-        }
-    }
+/// Accepts any process of the user who runs the daemon. Which program it is does not matter, so a
+/// signed app, a build of one's own and a self-hosted setup all work.
+pub fn same_user_verifier() -> PeerVerifierFn {
+    let own_uid = current_uid();
+    Arc::new(move |peer| Box::pin(async move { peer.uid == own_uid }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1216,8 +844,6 @@ pub struct LocalRelayOptions {
     pub build: u64,
     pub commit: Option<String>,
     pub channel: RelayChannel,
-    pub allow_unsigned_dev: bool,
-    pub expected_team_id: Option<String>,
     pub now: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     pub is_paired: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub reserve_bootstrap: Option<Arc<dyn Fn() -> Option<BootstrapGuard> + Send + Sync>>,
@@ -1237,8 +863,6 @@ impl LocalRelayOptions {
             build: 0,
             commit: crate::BUILD_COMMIT.map(str::to_owned),
             channel: RelayChannel::Staging,
-            allow_unsigned_dev: true,
-            expected_team_id: None,
             now: None,
             is_paired: None,
             reserve_bootstrap: None,
@@ -1499,15 +1123,7 @@ impl LocalRelayBroker {
         Self::migrate_schema(&db)?;
         Self::reconcile_attached_local_state(&db)?;
 
-        let verify_peer = opts.verify_peer.unwrap_or_else(|| {
-            DefaultLocalPeerVerifier::new(
-                opts.channel,
-                opts.allow_unsigned_dev,
-                opts.expected_team_id,
-                Arc::clone(&now),
-            )
-            .into_fn()
-        });
+        let verify_peer = opts.verify_peer.unwrap_or_else(same_user_verifier);
 
         Ok(Arc::new(Self {
             daemon_instance_id,
@@ -2128,8 +1744,7 @@ impl LocalRelayBroker {
         if verify_same_socket_inode(socket_path, inode).is_err() {
             return false;
         }
-        let identity = read_process_identity(pid).await;
-        let allowed = (self.verify_peer)(LocalPeerInfo { uid, pid, identity }).await;
+        let allowed = (self.verify_peer)(LocalPeerInfo { uid, pid }).await;
         if !allowed {
             warn!("local relay rejected unverified peer pid={pid}");
         }

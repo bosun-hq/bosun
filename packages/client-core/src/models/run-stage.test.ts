@@ -27,5 +27,5 @@ test("the stage of a run follows its records and its live text", async () => {
   await stage("replying");
   h.publish({ item: "run_1", kind: "run", status: "completed", data: {} });
   await until(() => !snapshot().summary.running);
-  expect(runStageText("starting", "Codex")).toBe("正在启动 Codex…");
+  expect(runStageText("starting", "Codex")).toBe("正在启动 Codex");
 });

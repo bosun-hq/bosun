@@ -28,14 +28,15 @@ it("goes from the sign-in page to a first conversation on this computer without 
   fireEvent.click(screen.getByTestId("signin-use-locally-btn"));
   const page = await screen.findByTestId("agent-setup-page");
   expect(page).toHaveTextContent("Codex");
+  fireEvent.click(screen.getByTestId("settings-runtime:claude"));
   expect(screen.getByTestId("runtime-copy-signin:claude")).toBeInTheDocument();
   expect(screen.getByTestId("runtime-docs:agy")).toBeInTheDocument();
 
-  fireEvent.click(screen.getByTestId("agent-setup-refresh"));
+  fireEvent.click(screen.getByTestId("settings-refresh-runtimes"));
   await waitFor(() => expect(kinds(calls)).toContain("refreshRuntimes"));
   fireEvent.click(screen.getByTestId("runtime-enabled:codex"));
   await waitFor(() => expect(screen.getByTestId("agent-setup-start")).toHaveTextContent("跳过"));
-  expect(calls.at(-1)).toMatchObject({ kind: "setRuntimeEnabled", machineId: NEW_MAC, runtimeId: "codex", enabled: false });
+  expect(calls.at(-1)).toMatchObject({ kind: "changeMachine", machineId: NEW_MAC, command: { op: "machine_runtime_set", runtime: "codex", enabled: false } });
   fireEvent.click(screen.getByTestId("runtime-enabled:codex"));
   await waitFor(() => expect(screen.getByTestId("agent-setup-start")).toHaveTextContent("开始使用"));
 
@@ -75,11 +76,7 @@ it("lets a sign-in wait for another device beside the local workspace, then asks
 
   const banner = await screen.findByTestId("account-approval-banner");
   expect(banner).toHaveTextContent("在已登录的设备上点一次");
-  fireEvent.click(screen.getByLabelText("先不显示"));
-  expect(screen.queryByTestId("account-approval-banner")).not.toBeInTheDocument();
-  fireEvent.click(screen.getByTestId("sidebar-settings-btn"));
-  fireEvent.click(screen.getByTestId("settings-nav:account"));
-  fireEvent.click(screen.getByTestId("settings-account-approval"));
+  fireEvent.click(screen.getByText(/在已登录的设备上点一次/));
   expect(screen.getByTestId("account-approval-dialog")).toHaveTextContent("只留在这台电脑上");
 
   // Nobody is there yet. The request goes out by itself once a device is.

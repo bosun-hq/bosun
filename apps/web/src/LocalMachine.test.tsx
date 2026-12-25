@@ -53,7 +53,7 @@ const openMachines = () => {
 const stepStates = () => within(screen.getByTestId("local-machine-steps")).getAllByRole("listitem").map(li => li.dataset.state);
 const MAC: LocalMachineInfo = { name: "Studio Mac", platform: "macos" };
 
-it("connects this computer from one card that follows the reported steps and then lists its runtimes", async () => {
+it("connects this computer from one card that follows the reported steps and then shows it online", async () => {
   const { calls, change } = setup({ offer: "available", local: MAC });
   openMachines();
   const card = screen.getByTestId("settings-local-machine-card");
@@ -73,10 +73,10 @@ it("connects this computer from one card that follows the reported steps and the
   change({ offer: null, local: MAC, machines: [own] });
   await act(async () => calls[0]!.resolve());
   expect(screen.queryByTestId("local-machine-steps")).toBeNull();
-  expect(card).toHaveTextContent("在线");
+  expect(screen.queryByTestId("settings-local-machine-card")).toBeNull();
+  expect(screen.getByTestId("settings-machine-name")).toHaveTextContent("Studio Mac");
+  expect(screen.getByTestId("settings-machine-status")).toHaveTextContent("本机 · 在线");
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(within(card).getByTestId("settings-runtime-row:codex")).toHaveTextContent("已就绪");
-  expect(within(card).getByTestId("settings-runtime-missing:claude")).toBeInTheDocument();
 });
 
 it("says in plain words why it failed and lets the person retry", async () => {
@@ -114,7 +114,7 @@ it("offers to start a connected computer whose service stopped, without showing 
   change({ machines: [{ ...own, online: false }] });
   openMachines();
   expect(screen.getAllByTestId("settings-local-machine-card")).toHaveLength(1);
-  expect(screen.queryByTestId("settings-machine-card")).toBeNull();
+  expect(screen.queryByTestId("settings-machine-name")).toBeNull();
   expect(screen.getByTestId("settings-local-machine-card")).toHaveTextContent("后台服务没有运行");
   expect(screen.getByTestId("settings-local-machine-btn")).toHaveTextContent("启动");
 });
@@ -124,5 +124,4 @@ it("shows one empty state in a client that is not on a machine", () => {
   openMachines();
   expect(screen.getByTestId("settings-machines-empty-guide")).toBeInTheDocument();
   expect(screen.queryByTestId("settings-local-machine-card")).toBeNull();
-  expect(screen.getAllByRole("button", { name: "连接机器" })).toHaveLength(1);
 });

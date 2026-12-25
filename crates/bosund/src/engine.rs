@@ -63,7 +63,7 @@ use crate::identity_ext::{
 };
 use crate::local_pairing::{commit_join, ensure_local_identity, LocalPairing};
 use crate::local_relay::{
-    DefaultLocalPeerVerifier, InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
+    InProcessRelayClient, LocalRelayBroker, LocalRelayOptions,
     RelayChannel, LOCAL_RELAY_SOCKET,
 };
 use crate::orchestration::{
@@ -202,8 +202,6 @@ pub struct DaemonRunOptions {
     pub disable_background_probes: bool,
     /// Optional explicit channel override (`Staging` vs `Production`).
     pub channel_override: Option<RelayChannel>,
-    /// Allow unsigned dev peer over `local-relay.sock` (overrides `BOSUN_ALLOW_UNSIGNED_LOCAL_PEER`).
-    pub allow_unsigned_dev_override: Option<bool>,
     /// Optional deterministic runtime discovery override for hermetic integration tests.
     pub runtime_probe_override: Option<Vec<DiscoveredRuntime>>,
     /// Optional interval override in milliseconds for the bounded Wake / Watch automation tick.
@@ -461,9 +459,6 @@ pub async fn start_daemon(
             RelayChannel::Production
         }
     });
-    let allow_unsigned_dev = opts
-        .allow_unsigned_dev_override
-        .unwrap_or_else(|| env::var("BOSUN_ALLOW_UNSIGNED_LOCAL_PEER").as_deref() == Ok("1"));
     let disable_local_relay =
         opts.disable_local_relay || env::var("BOSUN_DISABLE_LOCAL_RELAY").as_deref() == Ok("1");
 
@@ -846,14 +841,6 @@ pub async fn start_daemon(
     let (broker, local_socket_path, local_relay_handle) = if !disable_local_relay {
         let now_fn: Arc<dyn Fn() -> i64 + Send + Sync> =
             Arc::new(|| Utc::now().timestamp_millis());
-        let verify_peer = DefaultLocalPeerVerifier::new(
-            channel,
-            allow_unsigned_dev,
-            None,
-            Arc::clone(&now_fn),
-        )
-        .into_fn();
-
         let shutdown_cb = shutdown_tx.clone();
         let notify_cb = Arc::clone(&identity_notify);
 
@@ -899,9 +886,7 @@ pub async fn start_daemon(
         broker_opts.build = build;
         broker_opts.commit = crate::BUILD_COMMIT.map(str::to_owned);
         broker_opts.channel = channel;
-        broker_opts.allow_unsigned_dev = allow_unsigned_dev;
         broker_opts.now = Some(now_fn);
-        broker_opts.verify_peer = Some(verify_peer);
         broker_opts.on_shutdown_request = Some(Arc::new(move || {
             let _ = shutdown_cb.send(true);
         }));
@@ -11726,7 +11711,6 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
@@ -13323,7 +13307,6 @@ pub(crate) mod tests {
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             test_adapter_factory: Some(make_recording_adapter_factory(Arc::default())),
             ..Default::default()
@@ -19223,7 +19206,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             local_socket_dir_override: Some(sock_dir.path().to_path_buf()),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
@@ -21625,7 +21607,6 @@ done
             disable_local_ipc: true,
             disable_background_probes: true,
             channel_override: Some(RelayChannel::Staging),
-            allow_unsigned_dev_override: Some(true),
             runtime_probe_override: Some(fixture_v1_runtimes()),
             ..Default::default()
         };
@@ -24681,7 +24662,6 @@ done
                     disable_local_ipc: true,
                     disable_background_probes: true,
                     channel_override: Some(RelayChannel::Staging),
-                    allow_unsigned_dev_override: Some(true),
                     runtime_probe_override: Some(fixture_v1_runtimes()),
                     test_adapter_factory: Some(make_recording_adapter_factory(Arc::clone(&turns))),
                     ..Default::default()

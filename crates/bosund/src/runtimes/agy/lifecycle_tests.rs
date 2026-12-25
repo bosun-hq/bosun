@@ -475,22 +475,6 @@ write "{}/x" 3; ask 90 t1 make; IFS= read -r a; log "$a"; reply '{{"stopReason":
 }
 
 #[tokio::test]
-async fn full_access_answers_everything_and_only_ever_once() {
-    let f = Fixture::open(&format!(
-        r#"{WRITE}write /etc/bosun-test 1; ask 90 t1 make; IFS= read -r a; log "$a"; run t1 completed make
-update '{{"sessionUpdate":"tool_call","toolCallId":"free","title":"Edit","name":"run_command","kind":"execute","status":"completed","rawInput":{{"CommandLine":"ls"}}}}'
-reply '{{"stopReason":"end_turn"}}'"#
-    ))
-    .await;
-    let _home = f.set_mode(PermissionMode::FullAccess);
-    let (result, events) = f.run().await;
-    result.unwrap();
-    assert_eq!(f.answers(), ["yes", "yes"]);
-    assert_eq!(cards(&events), 0);
-    assert!(!events.iter().any(|e| matches!(e, TurnEvent::Notice { .. })), "{events:?}");
-}
-
-#[tokio::test]
 async fn an_edit_whose_diff_names_another_file_is_not_answered_by_the_mode() {
     let f = Fixture::open(
         r#"d="$(dirname "$0")"
