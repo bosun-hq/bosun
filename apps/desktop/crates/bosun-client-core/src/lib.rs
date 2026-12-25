@@ -22,8 +22,8 @@ pub mod state;
 // Top-level ergonomic re-exports for `bosun-desktop` (GPUI) consumers.
 pub use account_http::{
     AccountHttpClient, AccountHttpError, AccountProfile, AccountSession, AuthProviders,
-    FALLBACK_SERVICE_ORIGIN, LoginMethodsResponse, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
-    OAuthProvider, PasskeyInfo, default_service_endpoints, normalize_service_endpoints,
+    FALLBACK_SERVICE_ORIGIN, LoginMethodsReply, NATIVE_OAUTH_TTL_MS, OAuthPollOutcome,
+    OAuthProvider, default_service_endpoints, normalize_service_endpoints,
     oauth_state_from_poll_secret, resolve_default_service_endpoints,
 };
 pub use artifact_host::{

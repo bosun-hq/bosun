@@ -87,6 +87,7 @@ use crate::state::{
 mod account_settings;
 mod ended_threads;
 mod follow_ups;
+mod login_methods;
 mod machine_invite;
 mod snapshots;
 
@@ -461,6 +462,11 @@ pub enum ClientAction {
     },
     /// Asks the account service once whether the pending browser sign-in has finished.
     PollOAuthSignIn,
+    /// One request about the account's sign-in methods; see `engine/login_methods.rs`.
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     /// Opens the browser again on the pending attempt's start URL.
     ReopenOAuthSignIn,
     /// Drops the pending attempt (idempotent).
@@ -836,6 +842,9 @@ impl std::fmt::Debug for ClientAction {
                 .field("provider", provider)
                 .finish(),
             Self::PollOAuthSignIn => f.write_str("PollOAuthSignIn"),
+            Self::LoginMethods { operation, .. } => {
+                f.debug_struct("LoginMethods").field("operation", operation).finish_non_exhaustive()
+            }
             Self::ReopenOAuthSignIn => f.write_str("ReopenOAuthSignIn"),
             Self::CancelOAuthSignIn => f.write_str("CancelOAuthSignIn"),
             Self::RecoverAccountWithCode {
@@ -1031,6 +1040,12 @@ pub enum ActionOutcome {
     },
     /// The user has not finished authorizing in the browser yet; poll again.
     OAuthPending,
+    /// The account service's answer about sign-in methods.
+    LoginMethods {
+        status: u16,
+        body: Value,
+        retry_after: Option<u64>,
+    },
     LocalMachineReconciled(LocalMachineReconcileOutcome),
     WakeJob(WakeJobView),
     WakeJobs(Vec<WakeJobView>),
@@ -1904,6 +1919,8 @@ struct EngineData {
     pending_account_session: Option<PendingAccountSession>,
     /// The single in-progress browser OAuth sign-in, if any.
     pending_oauth: Option<PendingOAuthSignIn>,
+    /// The HTTP session that changes sign-in methods. Lives in memory only.
+    login_methods_session: Option<Zeroizing<String>>,
     /// Active outgoing secondary-device pairing task (Mac as Joiner).
     active_pairing_join: Option<ActivePairingJoin>,
     /// Active incoming device-approval decision responders (Mac as Sponsor).
@@ -2068,6 +2085,7 @@ impl ClientEngine {
                 snapshots: Default::default(),
                 pending_account_session: None,
                 pending_oauth: None,
+                login_methods_session: None,
                 active_pairing_join: None,
                 pending_join_responders: HashMap::new(),
                 machine_invite: None,
@@ -2451,6 +2469,7 @@ impl ClientEngine {
             snapshots: Default::default(),
             pending_account_session: None,
             pending_oauth: None,
+            login_methods_session: None,
             active_pairing_join: None,
             pending_join_responders: HashMap::new(),
             machine_invite: None,
@@ -2984,7 +3003,6 @@ impl ClientEngine {
         };
 
         let active_device_id = device.device.clone();
-        let _ = client.sign_out(&session.session_cookie).await;
         {
             let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
             guard.pending_account_session = None;
@@ -3030,6 +3048,7 @@ impl ClientEngine {
                 .credentials
                 .delete(&CredentialKey::FirstDeviceEnrollment)?;
         }
+        self.retire_sign_in_session(client.clone(), account_id.clone(), session.session_cookie);
         Ok(ActionOutcome::SignedIn {
             account_id,
             email: session.email,
@@ -5762,6 +5781,8 @@ impl ClientEngine {
 
             ClientAction::PollOAuthSignIn => self.poll_oauth_sign_in().await,
 
+            ClientAction::LoginMethods { operation, body } => self.login_methods(&operation, body).await,
+
             ClientAction::ReopenOAuthSignIn => {
                 let start_url = {
                     let mut guard = self.inner.data.lock().unwrap_or_else(|e| e.into_inner());
@@ -6952,6 +6973,7 @@ impl ClientEngine {
             d.relay_thread_delete = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
+            d.login_methods_session = None;
             if let Some(mut active) = d.active_pairing_join.take() {
                 if let Some(cancel) = active.cancel_tx.take() {
                     let _ = cancel.send(());

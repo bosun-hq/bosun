@@ -961,6 +961,10 @@ enum DesktopBridgeAction {
     },
     #[serde(rename = "pollOAuthSignIn")]
     PollOAuthSignIn,
+    LoginMethods {
+        operation: String,
+        body: Option<Value>,
+    },
     #[serde(rename = "reopenOAuthSignIn")]
     ReopenOAuthSignIn,
     #[serde(rename = "cancelOAuthSignIn")]
@@ -1621,6 +1625,7 @@ async fn handle_bridge_action(
             provider,
         },
         DesktopBridgeAction::PollOAuthSignIn => ClientAction::PollOAuthSignIn,
+        DesktopBridgeAction::LoginMethods { operation, body } => ClientAction::LoginMethods { operation, body },
         DesktopBridgeAction::ReopenOAuthSignIn => ClientAction::ReopenOAuthSignIn,
         DesktopBridgeAction::CancelOAuthSignIn => ClientAction::CancelOAuthSignIn,
         DesktopBridgeAction::RecoverAccountWithCode {
@@ -1879,6 +1884,9 @@ async fn handle_bridge_action(
                     "expiresAtMs": expires_at_ms,
                 }),
                 ActionOutcome::OAuthPending => json!({ "kind": "oauthPending" }),
+                ActionOutcome::LoginMethods { status, body, retry_after } => json!({
+                    "kind": "loginMethods", "status": status, "body": body, "retryAfter": retry_after,
+                }),
             };
             let payload = ActionResponsePayload {
                 ok: true,
