@@ -645,6 +645,16 @@ async fn live_answers_batch_approvals_and_messages_reach_the_daemon_without_loca
     let kept = (json!("Export CSV"), json!(2), Some(json!({ "done": true, "group": "v2" })), Some(json!("v2")), Some(json!("done")));
     wait_until("the ticket and its marks", || shown(&engine) == kept).await;
 
+    // What is typed here is a field of this device, until it is taken back.
+    let drafts = |engine: &ClientEngine| {
+        let project = engine.state().threads.into_iter().find(|t| t.id == thread_id).unwrap().project;
+        project.task_fields.iter().filter(|(name, _)| name.starts_with("draft:")).map(|(_, f)| f["value"]["text"].clone()).collect::<Vec<_>>()
+    };
+    engine.dispatch(change(TaskChange::Draft { text: Some("half a message".into()) })).await.unwrap();
+    assert_eq!(drafts(&engine), [json!("half a message")]);
+    engine.dispatch(change(TaskChange::Draft { text: None })).await.unwrap();
+    assert!(drafts(&engine).is_empty());
+
     // The receipt shows a ticket at once; a restart needs its record.
     wait_until("the record of the ticket", || {
         engine.state().threads.iter().flat_map(|t| &t.project.tickets).any(|t| t["ts"] == 4_002)

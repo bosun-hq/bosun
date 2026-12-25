@@ -14,6 +14,7 @@ export const TOOL_DISPLAYS: readonly { id: ToolDisplayPreference; label: string 
 export const SUBTASK_REPLIES: readonly { id: SubtaskReplyTarget; label: string }[] = [
   { id: "child", label: "子任务" }, { id: "parent", label: "主线程" },
 ];
+export const DRAFT_SYNC_NOTE = "在 iPhone 上打了一半的消息，打开 Mac 后会出现在同一个输入框里，并标出来自哪台设备。两台设备都要打开这一项。";
 const ANNOUNCEMENTS: readonly { value: AnnouncePreference; label: string }[] = [
   { value: "status", label: "仅状态" }, { value: "messages", label: "状态和消息" }, { value: "off", label: "关闭" },
 ];
@@ -23,6 +24,11 @@ export function ChatPage({ source }: { source: BosunDataSource }) {
   const { sendKey, duringRun, setDuringRun, chat, setChat } = usePreferences();
   return (
     <div data-testid="settings-chat-page" className="bosun-settings-body">
+      <Section title="输入框">
+        <Row label="跨设备同步草稿" detail={DRAFT_SYNC_NOTE} last>
+          <Toggle testId="chat-setting:syncDrafts" label="跨设备同步草稿" checked={chat.syncDrafts} onChange={syncDrafts => setChat({ syncDrafts })} />
+        </Row>
+      </Section>
       <Section title="回复生成中再发消息">
         <Row label="默认行为"
           detail={`插话会让当前回复立刻参考新消息；排队会等这轮结束再发。按 ${shortcutHint("alternate-send", { modEnter: sendKey === "mod_enter" })} 对单条消息用另一种。`}>
