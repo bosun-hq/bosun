@@ -3566,6 +3566,7 @@ fn collect_agy_db_files(root: &Path, out: &mut Vec<PathBuf>) {
 /// Computes `(cutoff_mtime_ns, stamp_mtime_ns, stamp_size)` for any usage source file.
 /// For Antigravity `.db` files, mixes the optional `-wal` sidecar's `(mtime, size)` into the
 /// cache stamp so WAL appends and checkpoints immediately invalidate that single DB's cache entry.
+/// Raise the version in the stamp when `.db` files must be read again but session logs need not.
 fn usage_source_file_stamp(runtime: RuntimeId, path: &Path) -> Option<(i128, i128, u64)> {
     let (mtime_ns, size) = file_mtime_size(path)?;
     if runtime != RuntimeId::Agy {
@@ -3580,7 +3581,7 @@ fn usage_source_file_stamp(runtime: RuntimeId, path: &Path) -> Option<(i128, i12
         None => (0u8, 0i128, 0u64),
     };
     let digest = sha256_parts(&[
-        b"bosun.agy.db.stamp.v1\0",
+        b"bosun.agy.db.stamp.v2\0",
         &mtime_ns.to_le_bytes(),
         &size.to_le_bytes(),
         &[wal_present],
@@ -3701,6 +3702,14 @@ fn encode_sqlite_file_uri(path: &Path, has_wal: bool) -> String {
     }
     uri.push_str(if has_wal { "?mode=ro" } else { "?immutable=1" });
     uri
+}
+
+/// Antigravity splits the output into 9 = thinking and 10 = visible response. A split that does not
+/// add up to the output is from another layout, so it is not used.
+fn agy_reasoning_tokens(usage: &ProtoFields<'_>, output: u64) -> u64 {
+    let thinking = usage.number(9).unwrap_or(0);
+    let response = usage.number(10).unwrap_or(0);
+    if thinking.checked_add(response) == Some(output) { thinking } else { 0 }
 }
 
 /// Strictly read-only scanner for one Antigravity conversation SQLite database.
@@ -3841,11 +3850,11 @@ fn scan_agy_conversation_db(path: &Path) -> Option<(Vec<UsageEvent>, u64)> {
                     continue;
                 };
                 // `steps.metadata` field 9: 2 = uncached prompt tokens, 3 = output (includes
-                // reasoning), 5 = cache read (additional to uncached input), 10 = reasoning.
+                // reasoning), 5 = cache read (additional to uncached input).
                 let input = usage_fields.number(2).unwrap_or(0);
                 let output = usage_fields.number(3).unwrap_or(0);
                 let cache_read = usage_fields.number(5).unwrap_or(0);
-                let reasoning = usage_fields.number(10).unwrap_or(0);
+                let reasoning = agy_reasoning_tokens(&usage_fields, output);
                 if input.saturating_add(output).saturating_add(cache_read) == 0 {
                     continue;
                 }
@@ -9795,7 +9804,8 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         }
         pb_bytes(7, req_id.as_bytes(), &mut usage_msg);
         if reasoning > 0 {
-            pb_num(10, reasoning, &mut usage_msg);
+            pb_num(9, reasoning, &mut usage_msg);
+            pb_num(10, output - reasoning, &mut usage_msg);
         }
         let mut step = Vec::new();
         pb_bytes(1, &ts_msg, &mut step);
@@ -9963,6 +9973,104 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert!(mb_days.iter().any(|m| m.model == "claude-opus-5-5-high"));
         assert!(mb_days.iter().any(|m| m.model == "gemini-4-carbon"));
         drop(conn);
+    }
+
+    #[test]
+    fn agy_reasoning_is_the_thinking_part_of_an_output_that_adds_up() {
+        let cases: &[(&[(u32, u64)], u64, u64)] = &[
+            // Counters of real requests.
+            (&[(9, 48), (10, 3)], 51, 48),
+            (&[(9, 26), (10, 3)], 29, 26),
+            (&[(9, 147), (10, 132)], 279, 147),
+            // Zero and missing are the same on the wire.
+            (&[(10, 23)], 23, 0),
+            (&[(9, 23)], 23, 23),
+            (&[], 30, 0),
+            // Another layout.
+            (&[(10, 21)], 23, 0),
+            (&[(9, 400), (10, 3)], 29, 0),
+            (&[(9, u64::MAX), (10, 30)], 29, 0),
+        ];
+        for (fields, output, reasoning) in cases {
+            let mut blob = Vec::new();
+            for (key, value) in *fields {
+                pb_num(*key, *value, &mut blob);
+            }
+            let usage = decode_proto_fields(&blob).unwrap();
+            assert_eq!(agy_reasoning_tokens(&usage, *output), *reasoning, "{fields:?} of {output}");
+        }
+    }
+
+    #[test]
+    fn agy_history_matches_live_turns_and_rebuilds_what_an_older_version_cached() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("sess-two-turns.db");
+        let first = parse_rfc3339_ms("2026-12-14T10:00:00Z").unwrap();
+        let second = parse_rfc3339_ms("2026-12-14T10:05:00Z").unwrap();
+        let conn = SqliteConnection::open(&db_path).unwrap();
+        conn.execute_batch("CREATE TABLE steps (metadata BLOB); CREATE TABLE gen_metadata (data BLOB);").unwrap();
+        for (ts, request, input, output, thinking) in [(first, "req_1", 15_781, 51, 48), (second, "req_2", 17_008, 29, 26)] {
+            conn.execute("INSERT INTO gen_metadata VALUES (?1)", [build_agy_gen_metadata_blob(request, "gemini-4-neon")]).unwrap();
+            let step = build_agy_step_blob((ts / 1000) as u64, request, input, output, 0, thinking);
+            conn.execute("INSERT INTO steps VALUES (?1)", [step]).unwrap();
+        }
+        drop(conn);
+
+        let live = |ts_ms, input_tokens, output_tokens| RecordedTurnUsage {
+            runtime: RuntimeId::Agy,
+            thread_id: "thr".into(),
+            native_session_id: Some("sess-two-turns".into()),
+            model: Some("gemini-4-neon".into()),
+            ts_ms,
+            input_tokens,
+            output_tokens,
+            cached_tokens: 0,
+            cache_write_tokens: 0,
+            input_includes_cached: true,
+        };
+        let turns = [live(first - 2_000, 15_781, 51), live(second - 2_000, 17_008, 29)];
+        let roots = |found: bool| UsageScanRoots {
+            claude_projects: vec![],
+            codex_sessions: vec![],
+            agy_conversations: if found { vec![dir.path().to_path_buf()] } else { vec![] },
+        };
+        let store_path = dir.path().join("usage.sqlite");
+        let scan = |found: bool, store: &UsageStore| {
+            let now = parse_rfc3339_ms("2026-12-14T10:30:00Z").unwrap();
+            let scan = scan_v1_local_usage_cached(&roots(found), &turns, now, DayZone::Utc, &[], store);
+            assert_eq!(scan.local_history.rows.len(), 1);
+            let row = scan.local_history.rows[0].clone();
+            assert_eq!((row.input, row.cache_read, row.cache_write, row.output, row.requests), (32_789, 0, 0, 80, 2));
+            assert_eq!(row.input + row.output, 32_869);
+            (row, scan.stats)
+        };
+
+        let store = UsageStore::open(&store_path).unwrap();
+        let (row, _) = scan(true, &store);
+        assert_eq!(row.reasoning, 74);
+        let (live_only, _) = scan(false, &UsageStore::open_in_memory().unwrap());
+        assert!((live_only.cost_usd - row.cost_usd).abs() < 1e-9);
+
+        // What the version before cached: its own stamp, and the visible response as reasoning.
+        let (mtime, size) = file_mtime_size(&db_path).unwrap();
+        let digest = sha256_parts(&[
+            b"bosun.agy.db.stamp.v1\0", &mtime.to_le_bytes(), &size.to_le_bytes(),
+            &[0], &0i128.to_le_bytes(), &0u64.to_le_bytes(),
+        ]);
+        let old_mtime = i64::from_le_bytes(digest[0..8].try_into().unwrap());
+        let old_size = u64::from_le_bytes(digest[8..16].try_into().unwrap()) & (i64::MAX as u64);
+        let mut old = String::new();
+        store.for_each_usage_file_cache(|_, _, _, summary| old = summary.replace("\"reasoning\":74", "\"reasoning\":6")).unwrap();
+        assert!(old.contains("\"reasoning\":6"));
+        let path = db_path.to_string_lossy().into_owned();
+        let zone_key = day_zone_cache_key(DayZone::Utc);
+        store.upsert_usage_file_cache_batch(&[(path, RuntimeId::Agy, old_mtime, old_size, &zone_key, old)]).unwrap();
+
+        let (row, stats) = scan(true, &store);
+        assert_eq!((row.reasoning, stats.parsed_files), (74, 1));
+        drop(store);
+        let (row, stats) = scan(true, &UsageStore::open(&store_path).unwrap());
+        assert_eq!((row.reasoning, stats.parsed_files, stats.cached_files), (74, 0, 1));
     }
 
     fn claude_message(id: &str, session: &str, output: u64) -> String {
