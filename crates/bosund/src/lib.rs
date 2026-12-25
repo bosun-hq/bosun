@@ -123,5 +123,6 @@ pub mod tool_images;
 pub mod upgrade;
 mod uplink;
 pub mod usage_history;
+mod watchdog;
 pub mod wake;
 pub mod workspace_bundle;

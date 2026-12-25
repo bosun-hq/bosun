@@ -372,6 +372,7 @@ pub async fn run_daemon(
     let running = start_daemon(paths, opts)
         .await
         .map_err(|e| -> Box<dyn std::error::Error> { e })?;
+    crate::watchdog::start();
     let rx = running.shutdown_rx.clone();
     wait_for_shutdown_signal(rx).await;
     std::thread::spawn(|| {
@@ -1069,7 +1070,10 @@ pub async fn start_daemon(
         let r_status_tx = remote_status_tx;
         let init_remote_acc = initial_remote_account;
         Some(tokio::spawn(async move {
-            run_in_process_engine(
+            // Ends with this task.
+            let mut locks = tokio::task::JoinSet::new();
+            locks.spawn(crate::watchdog::watched("a lock", Arc::clone(&engine_shared).try_locks()));
+            let engine = run_in_process_engine(
                 engine_shared,
                 engine_broker,
                 engine_queue,
@@ -1083,8 +1087,8 @@ pub async fn start_daemon(
                 r_in_tx,
                 r_status_tx,
                 direct_lan_rx,
-            )
-            .await;
+            );
+            crate::watchdog::watched("the engine", engine).await;
         }))
     } else {
         None
@@ -1633,6 +1637,57 @@ pub(crate) struct EngineShared {
 }
 
 impl EngineShared {
+    /// Takes each lock for a moment. One that is never given back stops this, which the watchdog sees.
+    async fn try_locks(self: Arc<Self>) {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(self.config.lock());
+            drop(self.peer_answers.lock());
+            drop(self.orchestrator.lock());
+            drop(self.threads.lock());
+            drop(self.relay_tx.lock());
+            drop(self.account_list.lock());
+            drop(self.folder_browser.lock());
+            drop(self.workspace_cleanup.lock());
+            drop(self.cached_worktrees_bytes.lock());
+            drop(self.context_usages.lock());
+            drop(self.local_broker.lock());
+            drop(self.account_joining.lock());
+            drop(self.blob_backend.lock());
+            drop(self.s3_setting_hlc.lock());
+            drop(self.remote_relay.lock());
+            drop(self.remote_relay_tx.lock());
+            drop(self.remote_relay_url.lock());
+            drop(self.remote_live_relay_url.lock());
+            drop(self.usage_import_status.lock());
+            drop(self.agy_probe_state.lock());
+            drop(self.runtime_sign_in.lock());
+            drop(self.runtime_watch.lock());
+            drop(self.usage_last_scanned_at.lock());
+            drop(self.cached_local_usage.lock());
+            drop(self.cached_live_limits.lock());
+            drop(self.quota_clock.lock());
+            drop(self.cached_active_accounts.lock());
+            drop(self.cached_runtime_turn_usage.lock());
+            drop(self.cached_discovered_projects.lock());
+            drop(self.upgraded_account.lock());
+            drop(self.queue_engine.lock());
+            drop(self.task_mcp.lock());
+            drop(self.cached_runtimes.lock());
+            drop(self.peer_inventories.lock());
+            drop(self.session_account.lock());
+            drop(self.delivered_task_results.lock());
+            drop(self.confirmed_task_result_deliveries.lock());
+            drop(self.task_status_consumed_results.lock());
+            drop(self.incoming_tasks_threads.lock());
+            drop(self.incoming_target_tasks.lock());
+            drop(self.remote_spawn_commands.lock());
+            drop(self.stopped_runs.lock());
+            drop(self.terminal_device_list.lock());
+            drop(self.pending_task_status_receipts.lock());
+        }
+    }
+
     fn project_folders(&self) -> Vec<PathBuf> {
         self.projects.list().into_iter().map(|project| PathBuf::from(project.path)).chain([self.paths.home.clone()]).collect()
     }

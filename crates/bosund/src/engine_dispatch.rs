@@ -4018,13 +4018,8 @@ fn handle_canonical_task_spawn(
     };
 
     // Idempotent replay or conflict check on `attempt`.
-    if let Some(existing) = shared
-        .incoming_target_tasks
-        .lock()
-        .unwrap()
-        .get(attempt)
-        .cloned()
-    {
+    let known = shared.incoming_target_tasks.lock().unwrap().get(attempt).cloned();
+    if let Some(existing) = known {
         if existing.source == sender.device
             && existing.task == task
             && (existing.workspace != workspace || existing.base != base)
