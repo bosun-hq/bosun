@@ -7,8 +7,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Columns2,
-  ExternalLink,
-  FileCode2,
   Filter,
   Folder,
   FolderPlus,
@@ -18,8 +16,6 @@ import {
   Layers,
   ListTodo,
   Lock,
-  Maximize2,
-  Minimize2,
   Monitor,
   PanelBottom,
   PanelLeft,
@@ -37,21 +33,14 @@ import {
 import {
   buildWorkTasks,
   workTaskInput,
-  isNotStarted,
   type ProjectHome,
   type ProjectHomes,
   buildPopoverQuotaView,
-  formatBytes,
-  formatRelativeTime,
-  isThreadHandedOver,
   PERMISSION_MODE_META,
   runtimeShort,
   quotaFailures,
   statusReadings,
-  threadContext,
-  threadUsage,
   usageConsentRequests,
-  type ArtifactItem,
   type AttentionItem,
   type BosunDataSource,
   type Machine,
@@ -64,16 +53,12 @@ import {
   type ThreadSnapshot,
   type ThreadSummary,
   type ToolRunItem,
-  type UnifiedFileDiff,
 } from "@bosun/client-core";
-import { DiffView } from "./DiffView.tsx";
-import { WorkspaceChangesSection } from "./WorkspaceChanges.tsx";
-import { ArtifactKindGlyph, ArtifactPreviewPane } from "./ArtifactPreviewPane.tsx";
 import { ThreadMenuButton } from "./ThreadMenu.tsx";
 import { ThreadListState, useLoadPhase } from "./Loading.tsx";
 import { useThreadActions } from "./ThreadActions.tsx";
 import { SearchInput } from "./FormControls.tsx";
-import { SegmentedControl, type SegmentedItem } from "./Primitives.tsx";
+import { SegmentedControl } from "./Primitives.tsx";
 import { RuntimeLogo, RuntimeTile, type TileStatus } from "./RuntimeLogo.tsx";
 import {
   QuotaDetail,
@@ -107,7 +92,6 @@ import {
 import { ProjectGroupEntry, projectActivity, ProjectRow } from "./ProjectNav.tsx";
 import { useStoredState } from "./useStoredState.ts";
 import { shortcutHint } from "../state/shortcuts.ts";
-import { subtaskStateLabel } from "./OrchestrationMapView.tsx";
 import { ActionButton } from "./kit.tsx";
 
 declare global {
@@ -378,9 +362,7 @@ export function DesktopSidebar({
   );
   const onlineMachines = machines.filter(m => m.online).length;
 
-  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)
-    // A task that nobody started is no conversation yet. It is in its project's list.
-    && (!isNotStarted(t) || (activeRoute === "threads" && t.id === activeThreadId))), [threads, homes, activeRoute, activeThreadId]);
+  const activeThreads = useMemo(() => threads.filter(t => !t.archived && !t.parentThreadId && !homes.ofChat(t.id)), [threads, homes]);
   const archivedThreads = useMemo(() => threads.filter(t => t.archived && !t.parentThreadId), [threads]);
   const archivedShown = archivedOpen || (activeRoute === "threads" && archivedThreads.some(t => t.id === activeThreadId));
 
@@ -1376,6 +1358,7 @@ export function DesktopTopBar({
             </span>
             {!projectName && <span style={{ color: "var(--helper)", flexShrink: 0 }}>/</span>}
             <ThreadMenuButton
+              key={thread.id}
               thread={thread}
               triggerVariant="title"
               onFindInThread={onFindInThread}
@@ -1409,6 +1392,7 @@ export function DesktopTopBar({
         <div className="bosun-topbar__right" data-testid="desktop-topbar-actions">
           {activeRoute === "threads" && thread && (
             <ThreadMenuButton
+              key={thread.id}
               thread={thread}
               triggerVariant="bar"
               onFindInThread={onFindInThread}
@@ -1550,434 +1534,6 @@ export function TerminalDock({
         )}
       </div>
     </div>
-  );
-}
-
-// ---- Docked Right SplitPane (`apps/client/src/ui/SplitPane.tsx`) ----
-
-export interface RightSplitChildTab {
-  threadId: ThreadId;
-  subtaskId: string;
-  title: string;
-  runtime: RuntimeLabel;
-}
-
-export interface RightSplitArtifactTab {
-  artifactId: string;
-  threadId: ThreadId;
-  title: string;
-  artifactKind: ArtifactItem["artifactKind"];
-}
-
-export function DesktopSplitPane({
-  source,
-  snapshot,
-  subtasks,
-  activeTab: controlledTab,
-  onActiveTabChange,
-  childTabs = [],
-  artifactTabs = [],
-  theme = "light",
-  revealSeq,
-  onCloseChildTab,
-  onCloseArtifactTab,
-  onOpenSubtask,
-  onOpenArtifact,
-  resolveArtifact,
-  artifactLoadState,
-  onRetryArtifactLoad,
-  renderChildPane,
-  onClose,
-  onOpenArtifactExternal,
-}: {
-  /** Without it, only the edits that the thread recorded are listed. */
-  source?: BosunDataSource;
-  snapshot: ThreadSnapshot;
-  subtasks: readonly SubtaskItem[];
-  activeTab?: string;
-  onActiveTabChange?: (tabId: string) => void;
-  childTabs?: readonly RightSplitChildTab[];
-  artifactTabs?: readonly RightSplitArtifactTab[];
-  theme?: "light" | "dark";
-  revealSeq?: number;
-  onCloseChildTab?: (childThreadId: ThreadId) => void;
-  onCloseArtifactTab?: (artifactId: string) => void;
-  onOpenSubtask?: (parentThreadId: ThreadId, subtask: SubtaskItem) => void;
-  onOpenArtifact?: (threadId: ThreadId, artifactId: string) => void;
-  resolveArtifact?: (tab: RightSplitArtifactTab) => ArtifactItem | undefined;
-  artifactLoadState?: (threadId: ThreadId, artifactId: string) => { loading: boolean; error: string | null };
-  onRetryArtifactLoad?: (threadId: ThreadId, artifactId: string) => void;
-  renderChildPane?: (child: RightSplitChildTab) => React.ReactNode;
-  onClose: () => void;
-  onOpenArtifactExternal?: (threadId: ThreadId, artifactId: string) => Promise<void> | void;
-}) {
-  const [uncontrolledTab, setUncontrolledTab] = useState<string>("files");
-  const [expanded, setExpanded] = useState(false);
-
-  const activeTab = controlledTab ?? uncontrolledTab;
-  const setActiveTab = (next: string) => {
-    if (onActiveTabChange) onActiveTabChange(next);
-    else setUncontrolledTab(next);
-  };
-
-  const diffs = useMemo<UnifiedFileDiff[]>(() => {
-    const byPath = new Map<string, UnifiedFileDiff>();
-    for (const d of snapshot.fileDiffs ?? []) {
-      if (!d.path) continue;
-      byPath.delete(d.path);
-      byPath.set(d.path, d);
-    }
-    if (byPath.size === 0) {
-      for (const item of snapshot.items) {
-        if (item.kind === "tool_run") {
-          for (const step of item.steps) {
-            if (!step.diff?.path || step.status === "failed" || step.status === "interrupted") continue;
-            byPath.delete(step.diff.path);
-            byPath.set(step.diff.path, step.diff);
-          }
-        } else if (item.kind === "approval" && item.state === "pending" && item.diffs) {
-          for (const d of item.diffs) {
-            if (!d.path) continue;
-            byPath.delete(d.path);
-            byPath.set(d.path, d);
-          }
-        }
-      }
-    }
-    return [...byPath.values()];
-  }, [snapshot, snapshot.fileDiffs, snapshot.changedFiles, snapshot.items]);
-
-  const extraChangedFiles = useMemo(() => {
-    const diffPaths = new Set(diffs.map(d => d.path));
-    return (snapshot.changedFiles ?? []).filter(p => p && !diffPaths.has(p));
-  }, [diffs, snapshot.changedFiles]);
-
-  const canNote = !isThreadHandedOver(snapshot.summary) && !snapshot.summary.location.machineRemoved;
-  const totalChangedCount = diffs.length + extraChangedFiles.length;
-
-  const artifacts = useMemo<ArtifactItem[]>(
-    () => snapshot.items.filter((i): i is ArtifactItem => i.kind === "artifact"),
-    [snapshot.items],
-  );
-
-  const tabItems = useMemo<SegmentedItem<string>[]>(() => {
-    const items: SegmentedItem<string>[] = [
-      {
-        id: "files",
-        label: "文件与 Diff",
-        leading: <FileCode2 size={12} strokeWidth={1.8} aria-hidden="true" />,
-        ...(totalChangedCount > 0 ? { count: totalChangedCount } : {}),
-        testId: "split-pane-tab:files",
-      },
-      {
-        id: "subtasks",
-        label: "子任务",
-        leading: <GitBranch size={12} strokeWidth={1.8} aria-hidden="true" />,
-        ...(subtasks.length > 0 ? { count: subtasks.length } : {}),
-        testId: "split-pane-tab:subtasks",
-      },
-    ];
-    if (artifacts.length > 0) {
-      items.push({
-        id: "artifacts",
-        label: "产物",
-        count: artifacts.length,
-        testId: "split-pane-tab:artifacts",
-      });
-    }
-    for (const child of childTabs) {
-      const shortTitle = child.title.length > 14 ? `${child.title.slice(0, 14)}…` : child.title;
-      items.push({
-        id: `child:${child.threadId}`,
-        label: shortTitle,
-        leading: <RuntimeLogo runtime={child.runtime} size={12} />,
-        testId: `split-pane-tab:child:${child.threadId}`,
-      });
-    }
-    for (const art of artifactTabs) {
-      const shortTitle = art.title.length > 14 ? `${art.title.slice(0, 14)}…` : art.title;
-      items.push({
-        id: `artifact:${art.artifactId}`,
-        label: shortTitle,
-        leading: <ArtifactKindGlyph kind={art.artifactKind} size={12} />,
-        testId: `split-pane-tab:artifact:${art.artifactId}`,
-      });
-    }
-    return items;
-  }, [totalChangedCount, subtasks.length, artifacts.length, childTabs, artifactTabs]);
-
-  const activeChild = useMemo(() => {
-    if (!activeTab.startsWith("child:")) return null;
-    const targetId = activeTab.slice(6);
-    return childTabs.find(c => c.threadId === targetId) ?? null;
-  }, [activeTab, childTabs]);
-
-  const activeArtifactTab = useMemo(() => {
-    if (!activeTab.startsWith("artifact:")) return null;
-    const targetId = activeTab.slice(9);
-    return artifactTabs.find(a => a.artifactId === targetId) ?? null;
-  }, [activeTab, artifactTabs]);
-
-  const effectiveTab = useMemo(() => {
-    if (activeTab === "artifacts" && artifacts.length === 0) return "files";
-    if (activeTab.startsWith("child:") && !activeChild) return "files";
-    if (activeTab.startsWith("artifact:") && !activeArtifactTab) return "files";
-    return activeTab;
-  }, [activeTab, artifacts.length, activeChild, activeArtifactTab]);
-
-  useEffect(() => {
-    if (effectiveTab !== activeTab) {
-      setActiveTab(effectiveTab);
-    }
-  }, [effectiveTab, activeTab]);
-
-  const showingChild = Boolean(activeChild && effectiveTab === `child:${activeChild.threadId}`);
-  const showingArtifact = Boolean(activeArtifactTab && effectiveTab === `artifact:${activeArtifactTab.artifactId}`);
-
-  const resolvedActiveArtifact = useMemo(() => {
-    if (!activeArtifactTab) return undefined;
-    if (resolveArtifact) return resolveArtifact(activeArtifactTab);
-    if (activeArtifactTab.threadId !== snapshot.summary.id) return undefined;
-    return artifacts.find(a => a.id === activeArtifactTab.artifactId);
-  }, [activeArtifactTab, resolveArtifact, snapshot.summary.id, artifacts]);
-
-  return (
-    <section
-      className={`bosun-split-pane${showingChild ? " bosun-split-pane--child" : ""}${showingArtifact ? " bosun-split-pane--artifact" : ""}${expanded ? " bosun-split-pane--wide" : ""}`}
-      data-testid="desktop-split-pane"
-    >
-      <div className="bosun-split-pane__head">
-        <SegmentedControl<string>
-          role="tablist"
-          size="xs"
-          scrollable
-          {...(revealSeq !== undefined ? { revealKey: revealSeq } : {})}
-          label="右侧分栏视图"
-          testId="split-pane-tabs"
-          value={effectiveTab}
-          onChange={setActiveTab}
-          items={tabItems}
-        />
-        <div style={{ display: "inline-flex", gap: 2, flexShrink: 0 }}>
-          <button
-            type="button"
-            className="bosun-chrome-icon-btn"
-            aria-label={expanded ? "还原分栏宽度" : "加宽分栏"}
-            onClick={() => setExpanded(v => !v)}
-          >
-            {expanded ? <Minimize2 size={14} strokeWidth={1.8} /> : <Maximize2 size={14} strokeWidth={1.8} />}
-          </button>
-          <button
-            type="button"
-            className="bosun-chrome-icon-btn"
-            data-testid="split-pane-close-btn"
-            aria-label="关闭分栏"
-            onClick={onClose}
-          >
-            <X size={14} strokeWidth={1.8} />
-          </button>
-        </div>
-      </div>
-
-      {showingChild && activeChild ? (
-        <div className="bosun-split-pane__child-host" data-testid="subtask-right-pane" data-child-thread={activeChild.threadId}>
-          <div className="bosun-split-breadcrumb" data-testid="subtask-right-breadcrumb">
-            <div className="bosun-split-breadcrumb__trail">
-              <span className="truncate bosun-split-breadcrumb__parent">{snapshot.summary.title}</span>
-              <span className="bosun-split-breadcrumb__sep" aria-hidden="true">›</span>
-              <RuntimeLogo runtime={activeChild.runtime} size={13} />
-              <span className="truncate bosun-split-breadcrumb__child">{activeChild.title}</span>
-            </div>
-            {onCloseChildTab && (
-              <button
-                type="button"
-                className="bosun-split-breadcrumb__close"
-                data-testid="subtask-right-close"
-                aria-label="关闭子会话并返回父会话"
-                onClick={() => onCloseChildTab(activeChild.threadId)}
-              >
-                关闭子会话
-              </button>
-            )}
-          </div>
-          <div className="bosun-split-pane__child-thread">
-            {renderChildPane ? renderChildPane(activeChild) : null}
-          </div>
-        </div>
-      ) : showingArtifact && activeArtifactTab ? (
-        <div
-          className="bosun-split-pane__artifact-host"
-          data-testid="artifact-right-pane"
-          data-artifact-thread={activeArtifactTab.threadId}
-        >
-          <ArtifactPreviewPane
-            item={resolvedActiveArtifact}
-            fallbackTitle={activeArtifactTab.title}
-            theme={theme}
-            loading={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).loading ?? false}
-            loadError={artifactLoadState?.(activeArtifactTab.threadId, activeArtifactTab.artifactId).error ?? null}
-            {...(onRetryArtifactLoad
-              ? {
-                  onRetryLoad: () =>
-                    onRetryArtifactLoad(activeArtifactTab.threadId, activeArtifactTab.artifactId),
-                }
-              : {})}
-            onClose={() =>
-              onCloseArtifactTab ? onCloseArtifactTab(activeArtifactTab.artifactId) : onClose()
-            }
-            {...(onOpenArtifactExternal && resolvedActiveArtifact?.state === "active"
-              ? {
-                  onOpenExternal: () =>
-                    onOpenArtifactExternal(activeArtifactTab.threadId, activeArtifactTab.artifactId),
-                }
-              : {})}
-          />
-        </div>
-      ) : (
-        <div className="bosun-split-pane__body">
-          {effectiveTab === "files" && (
-            totalChangedCount > 0 ? (
-              <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                {diffs.map(d => (
-                  <DiffView key={d.path} diff={d} {...(canNote ? { notesFor: snapshot.summary.id } : {})} />
-                ))}
-                {extraChangedFiles.length > 0 && (
-                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    {extraChangedFiles.map(path => (
-                      <div
-                        key={path}
-                        data-testid={`split-changed-file:${path}`}
-                        className="mono"
-                        style={{ fontSize: 12, padding: "6px 8px", borderRadius: 8, background: "var(--fill-weak)" }}
-                      >
-                        {path}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-                本线程还没有用编辑工具改过文件。
-              </div>
-            )
-          )}
-
-          {effectiveTab === "files" && source && (
-            <WorkspaceChangesSection key={snapshot.summary.id} source={source} thread={snapshot.summary} />
-          )}
-
-          {effectiveTab === "subtasks" && (
-            subtasks.length === 0 ? (
-              <div style={{ fontSize: 13, color: "var(--description)", padding: 12 }}>
-                本线程尚无派发子任务。
-              </div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-                {subtasks.map(sub => {
-                  const isOpenChild = Boolean(sub.childThreadId && childTabs.some(c => c.threadId === sub.childThreadId));
-                  return (
-                    <button
-                      key={sub.id}
-                      type="button"
-                      data-testid={`split-subtask-open:${sub.id}`}
-                      className={`bosun-split-subtask-row${isOpenChild ? " bosun-split-subtask-row--open" : ""}`}
-                      onClick={() => onOpenSubtask?.(snapshot.summary.id, sub)}
-                    >
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%" }}>
-                        <span style={{ display: "inline-flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                          <RuntimeLogo runtime={sub.runtime} size={13} />
-                          <span className="truncate" style={{ fontSize: 13, fontWeight: 500, color: "var(--title)" }}>
-                            {sub.title}
-                          </span>
-                        </span>
-                        <span className="badge badge--neutral">{subtaskStateLabel(sub.state)}</span>
-                      </div>
-                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, width: "100%", marginTop: 4 }}>
-                        <span className="truncate" style={{ fontSize: 12, color: "var(--description)" }}>
-                          {sub.machine} · {sub.runtime}
-                        </span>
-                        <span style={{ fontSize: 11.5, color: sub.childThreadId ? "var(--info-fg)" : "var(--helper)", flexShrink: 0 }}>
-                          {isOpenChild ? "已在右侧打开" : sub.childThreadId ? "打开子会话" : "暂未同步"}
-                        </span>
-                      </div>
-                      {sub.summary && (
-                        <div style={{ fontSize: 12, color: "var(--subtitle)", marginTop: 4, textAlign: "left" }}>
-                          {sub.summary}
-                        </div>
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )
-          )}
-
-          {effectiveTab === "artifacts" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-              {artifacts.map(art => {
-                if (art.state === "deleted") {
-                  return (
-                    <div
-                      key={art.id}
-                      data-testid={`split-artifact-deleted:${art.id}`}
-                      className="bosun-split-artifact-row bosun-split-artifact-row--deleted"
-                    >
-                      <span className="bosun-split-artifact-row__glyph">
-                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
-                      </span>
-                      <div className="bosun-split-artifact-row__info">
-                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
-                        <div className="bosun-split-artifact-row__meta">已删除</div>
-                      </div>
-                    </div>
-                  );
-                }
-                const isOpenArtifact = artifactTabs.some(t => t.artifactId === art.id);
-                return (
-                  <div
-                    key={art.id}
-                    className={`bosun-split-artifact-row${isOpenArtifact ? " bosun-split-artifact-row--open" : ""}`}
-                  >
-                    <button
-                      type="button"
-                      data-testid={`split-artifact-open:${art.id}`}
-                      className="bosun-split-artifact-row__main"
-                      onClick={() => onOpenArtifact?.(snapshot.summary.id, art.id)}
-                    >
-                      <span className="bosun-split-artifact-row__glyph">
-                        <ArtifactKindGlyph kind={art.artifactKind} size={14} />
-                      </span>
-                      <div className="bosun-split-artifact-row__info">
-                        <div className="truncate bosun-split-artifact-row__title">{art.title}</div>
-                        <div className="tabular bosun-split-artifact-row__meta">
-                          v{art.version} · {formatBytes(art.bytes)} · {art.artifactKind.toUpperCase()}
-                        </div>
-                      </div>
-                      <span className="bosun-split-artifact-row__status">
-                        {isOpenArtifact ? "已在右侧打开" : "预览"}
-                      </span>
-                    </button>
-                    {onOpenArtifactExternal && (
-                      <ActionButton
-                        type="button"
-                        data-testid={`split-artifact-external:${art.id}`}
-                        className="bosun-chrome-icon-btn"
-                        aria-label={`在系统浏览器打开 ${art.title}`}
-                        title="在系统浏览器打开"
-                        onClick={() => onOpenArtifactExternal(snapshot.summary.id, art.id)}
-                      >
-                        <ExternalLink size={13} strokeWidth={1.8} />
-                      </ActionButton>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
-      )}
-    </section>
   );
 }
 

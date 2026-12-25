@@ -7,7 +7,7 @@
 use bosun_client_core::{AuthState, ClientAction};
 use bosun_desktop::{
     BosunApp, CopyAction, CutAction, DesktopWebHost, LaunchConfig, PasteAction, QuitAppAction,
-    RedoAction, RuntimeBridge, SelectAllAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
+    RedoAction, RuntimeBridge, SelectAllAction, SwitchModelAction, UndoAction, bind_global_keys, hand_over, init_desktop_engine,
     resolve_web_dist_dir, startup_problem, webview,
     window_place::{self, Rect, WindowPlace},
 };
@@ -117,6 +117,7 @@ fn main() {
         cx.on_action(|_: &SelectAllAction, _| {
             webview::dispatch_edit_action(webview::EditAction::SelectAll);
         });
+        cx.on_action(|_: &SwitchModelAction, _| webview::press_command_period());
         cx.set_menus(vec![
             Menu {
                 name: "Bosun".into(),
@@ -134,6 +135,11 @@ fn main() {
                     MenuItem::os_action("Paste", PasteAction, OsAction::Paste),
                     MenuItem::os_action("Select All", SelectAllAction, OsAction::SelectAll),
                 ],
+                disabled: false,
+            },
+            Menu {
+                name: "Chat".into(),
+                items: vec![MenuItem::action("Switch Model", SwitchModelAction)],
                 disabled: false,
             },
         ]);

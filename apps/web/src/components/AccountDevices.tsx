@@ -1,8 +1,8 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, MonitorSmartphone } from "lucide-react";
 import { removalNote, type BosunDataSource, type DeviceRosterItem } from "@bosun/client-core";
 import { RemoveDialog, useRemovals } from "../settings/device-dialogs.tsx";
-import { useNewDevices } from "../state/new-devices.ts";
+import { newComputer, useNewDevices } from "../state/new-devices.ts";
 import { ActionButton } from "./kit.tsx";
 
 export const UNNAMED = "未命名设备";
@@ -56,18 +56,42 @@ export function OldDevices({ count, children }: { count: number; children: React
   );
 }
 
-/** Tells the person that a device got into the account, since nobody had to agree to it. */
+/** Long enough to read, and it is on the account page afterwards. */
+export const NEW_DEVICE_NOTICE_MS = 12_000;
+
+/** Tells the person that a device got into the account, since nobody had to agree to it. One notice for each computer. */
 export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
   const { devices, acknowledge } = useNewDevices(source);
   const { removalOf, remove } = useRemovals(source);
   const [asking, setAsking] = useState(false);
-  const device = devices[0];
+  const [held, setHeld] = useState(false);
+  const roster = source.devices();
+  const entries = newComputer(devices, roster, UNNAMED);
+  const device = entries.find(d => d.role === "machine") ?? entries[0];
+  const ids = entries.map(d => d.device).join(" ");
+  const removal = entries.map(d => removalOf(d.device)).find(Boolean);
+  const waits = Boolean(ids) && !asking && !held && !removal;
+  useEffect(() => {
+    if (!waits) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Only the time in which somebody could read it counts.
+    const start = () => {
+      clearTimeout(timer);
+      if (document.visibilityState === "visible") timer = setTimeout(() => acknowledge(ids.split(" ")), NEW_DEVICE_NOTICE_MS);
+    };
+    start();
+    document.addEventListener("visibilitychange", start);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", start);
+    };
+  }, [waits, ids, acknowledge]);
   if (!device) return null;
-  const removal = removalOf(device.device);
-  const removing = removal?.state === "pending";
+  const removing = entries.some(d => removalOf(d.device)?.state === "pending");
   const name = device.name === UNNAMED ? "" : [device.name, device.platform].filter(Boolean).join(" · ");
   return (
-    <div className="bosun-notify-banners bosun-notify-banners--device" role="region" aria-label="新设备" aria-live="polite" data-testid="new-device-notice">
+    <div className="bosun-notify-banners bosun-notify-banners--device" role="region" aria-label="新设备" aria-live="polite" data-testid="new-device-notice"
+      onPointerEnter={() => setHeld(true)} onPointerLeave={() => setHeld(false)}>
       <div className="bosun-notify-banner" key={device.device}>
         <div className="bosun-notify-banner__head">
           <div className="bosun-notify-banner__icon">
@@ -89,7 +113,7 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
             className="btn btn--primary btn--sm"
             data-testid="new-device-ok"
             disabled={removing}
-            onClick={() => acknowledge(device.device)}
+            onClick={() => acknowledge(entries.map(d => d.device))}
           >
             是我的
           </button>
@@ -113,7 +137,7 @@ export function NewDeviceNotice({ source }: { source: BosunDataSource }) {
           machine={device.role === "machine"}
           note={removalNote(source.subtasks(), device.device)}
           onClose={() => setAsking(false)}
-          onConfirm={() => void remove(device.device)}
+          onConfirm={() => entries.forEach(d => void remove(d.device))}
         />
       )}
     </div>

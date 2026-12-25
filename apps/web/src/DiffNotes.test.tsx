@@ -4,7 +4,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { DemoDataSource, MemoryDeviceKeyStore, MemoryLocalStore, loadDiffNotes, readPullRequest, type DiffLine, type DiffNote, type ThreadSnapshot, type WebLocalStore } from "@bosun/client-core";
 import { App } from "./App.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
-import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
+import { RightPanel } from "./components/RightPanel.tsx";
+import { CLOSED_PANEL, openTab } from "./state/right-panel.ts";
 import { clearDiffNotes, diffNotesOf, moveDiffNotes, openDiffNotes, removeDiffNote, saveDiffNote, sendWithDiffNotes } from "./state/diff-notes.ts";
 import { PreferencesProvider } from "./state/preferences.tsx";
 
@@ -139,7 +140,7 @@ it("shows, edits and removes the same notes in the review pane and above the com
   render(
     <>
       <Screen />
-      <DesktopSplitPane snapshot={{ ...snapshot, fileDiffs: [{ path: "src/a.ts", kind: "update", added: 2, removed: 1, lines }] }} subtasks={[]} onClose={vi.fn()} />
+      <RightPanel layout={openTab(CLOSED_PANEL, { kind: "diff", threadId: snapshot.summary.id })} snapshot={{ ...snapshot, fileDiffs: [{ path: "src/a.ts", kind: "update", added: 2, removed: 1, lines }] }} subtasks={[]} onChange={vi.fn()} />
     </>,
   );
   const inPane = within(screen.getByTestId("desktop-split-pane"));

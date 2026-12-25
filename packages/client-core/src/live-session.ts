@@ -3321,7 +3321,9 @@ export class WebLiveSession implements BosunDataSource {
   }
 
   private syncThreadStatus(threadId: ThreadId, snap: ThreadSnapshot): boolean {
-    const nextRunning = !snap.summary.location.machineRemoved && this.computeThreadRunning(threadId);
+    // Records on their way tell of runs that ended long ago, so the thread keeps its state until the last one is here.
+    const nextRunning = !snap.summary.location.machineRemoved
+      && (this.catchingUp.has(threadId) ? snap.summary.running : this.computeThreadRunning(threadId));
     const nextBadge: ThreadBadge = snap.summary.waiting.length > 0
       ? "waiting_approval"
       : nextRunning

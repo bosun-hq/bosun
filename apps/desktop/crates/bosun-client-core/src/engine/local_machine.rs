@@ -363,6 +363,10 @@ impl ClientEngine {
                 d.local_machine_device_id = Some(id.clone());
                 Ok(())
             })?;
+            // It joined through an earlier version or the command line, which left no answer. That is a yes.
+            if self.local_machine_allowed().is_none() {
+                self.set_local_machine_allowed(true);
+            }
         }
         // A new daemon ends the work of the old one, so that waits for the next start of the app.
         let replace = outdated && !status.device_id.as_ref().is_some_and(|id| self.has_running_threads(id));

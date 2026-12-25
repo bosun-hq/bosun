@@ -2,21 +2,25 @@ import React, { useEffect, useRef, useState } from "react";
 import { dispatchMachineDetail, firstEnabledIndex, nextEnabledIndex, type DispatchChoice, type DispatchMachine } from "@bosun/client-core";
 import { Icon } from "./Icon.tsx";
 
+/** Leaves the model to the machine that runs the task. */
+const DEFAULT_MODEL = "";
+
 interface Row { id: string; testId: string; name: string; reason: string | undefined; detail?: string | undefined }
 
-const EMPTY = { machine: "这个账号里没有另一台机器。", runtime: "这台机器没有报告运行器。", project: "这台机器没有已登记的项目。" };
-const ICON = { machine: "server", runtime: "terminal-prompt", project: "folder" };
+const EMPTY = { machine: "这个账号里没有另一台机器。", runtime: "这台机器没有报告运行器。", model: "", project: "这台机器没有已登记的项目。" };
+const ICON = { machine: "server", runtime: "terminal-prompt", model: "settings", project: "folder" };
 
 /**
- * Picks a machine, one of its agents and one of its projects. The text field keeps the focus, so it hands its keys to `onKey`.
+ * Picks a machine, one of its agents, a model of it and one of its projects. The text field keeps the focus, so it hands its keys to `onKey`.
  */
 export function useDispatchPicker(targets: readonly DispatchMachine[], onPick: (choice: DispatchChoice) => void) {
-  const [picked, setPicked] = useState<{ machine?: string; runtime?: string }>();
+  const [picked, setPicked] = useState<{ machine?: string; runtime?: string; model?: string }>();
   const [highlight, setHighlight] = useState(0);
   // Read again on each render: a machine that goes away while this is open is greyed in place.
   const machine = targets.find(target => target.id === picked?.machine);
   const runtime = machine?.runtimes.find(row => row.id === picked?.runtime);
-  const step: keyof typeof EMPTY = !picked?.machine ? "machine" : !picked.runtime ? "runtime" : "project";
+  const step: keyof typeof EMPTY = !picked?.machine ? "machine" : !picked.runtime ? "runtime"
+    : runtime?.models.length && picked.model === undefined ? "model" : "project";
   const rows: Row[] = step === "machine"
     ? targets.map(target => ({
         id: target.id, testId: `dispatch-machine:${target.id}`, name: target.name, reason: target.disabledReason, detail: dispatchMachineDetail(target),
@@ -25,6 +29,13 @@ export function useDispatchPicker(targets: readonly DispatchMachine[], onPick: (
       ? machine?.runtimes.map(row => ({
           id: row.id, testId: `dispatch-runtime:${row.id}`, name: row.name, reason: machine.disabledReason ?? row.disabledReason, detail: row.note,
         })) ?? []
+      : step === "model"
+        ? [
+            { id: DEFAULT_MODEL, testId: "dispatch-model:default", name: "默认模型", reason: machine?.disabledReason ?? runtime?.disabledReason, detail: runtime?.models.find(row => row.default)?.name },
+            ...runtime!.models.map(row => ({
+              id: row.id, testId: `dispatch-model:${row.id}`, name: row.name, reason: machine?.disabledReason ?? runtime?.disabledReason,
+            })),
+          ]
       : machine?.projects.map(row => ({
           id: row.id, testId: `dispatch-project:${row.id}`, name: row.name, reason: machine.disabledReason ?? runtime?.disabledReason ?? row.disabledReason,
         })) ?? [];
@@ -33,14 +44,18 @@ export function useDispatchPicker(targets: readonly DispatchMachine[], onPick: (
   useEffect(() => setHighlight(first), [step, first]);
 
   const close = () => setPicked(undefined);
-  const back = () => setPicked(step === "project" ? { machine: picked!.machine! } : {});
+  const model = runtime?.models.find(row => row.id === picked?.model);
+  const back = () => setPicked(step === "runtime" ? {}
+    : step === "project" && runtime?.models.length ? { machine: picked!.machine!, runtime: picked!.runtime! }
+    : { machine: picked!.machine! });
   const accept = (row: Row | undefined) => {
     if (!row || row.reason !== undefined) return;
     if (step === "machine") setPicked({ machine: row.id });
     else if (step === "runtime") setPicked({ machine: picked!.machine!, runtime: row.id });
+    else if (step === "model") setPicked({ machine: picked!.machine!, runtime: picked!.runtime!, model: row.id });
     else if (machine && runtime) {
       close();
-      onPick({ machine, runtime, project: row });
+      onPick({ machine, runtime, model, project: machine.projects.find(project => project.id === row.id)! });
     }
   };
 
@@ -48,7 +63,7 @@ export function useDispatchPicker(targets: readonly DispatchMachine[], onPick: (
     isOpen: picked !== undefined,
     open: () => setPicked({}),
     close, back, accept, step, rows, highlight, setHighlight,
-    crumb: step === "machine" ? "" : [machine?.name, runtime?.name].filter(Boolean).join(" · "),
+    crumb: step === "machine" ? "" : [machine?.name, runtime?.name, step === "project" && model?.name].filter(Boolean).join(" · "),
     /** Whether the key was for the menu. */
     onKey: (event: React.KeyboardEvent): boolean => {
       if (!picked) return false;

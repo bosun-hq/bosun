@@ -3256,6 +3256,7 @@ async fn handle_quota_or_runtime_refresh(
         spawn_background_runtime_probes(Arc::clone(shared), true);
         return session.send_accepted(shared, sender, cmd_id, "applied", Map::new());
     }
+    crate::engine::count_usage_soon(shared);
     let shared = Arc::clone(shared);
     let sender = sender.clone();
     let cmd_id = cmd_id.to_owned();

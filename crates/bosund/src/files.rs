@@ -1382,6 +1382,21 @@ fn collect_codex_session_files(sessions_dir: &Path, cutoff_ms: i64) -> Vec<(Path
     found
 }
 
+/// macOS asks the person before a program reads these folders. Nothing may touch them until the person picks a
+/// project there, because nobody could know why the question comes.
+fn system_asks_first(home: &Path, path: &Path) -> bool {
+    path.starts_with("/Volumes")
+        || ["Desktop", "Documents", "Downloads", "Library/Mobile Documents"].iter().any(|dir| path.starts_with(home.join(dir)))
+}
+
+/// Whether a folder that an agent worked in may be shown, without a question from the system.
+pub(crate) fn may_show_folder(path: &Path, home: &Path, bosun_home: &Path) -> bool {
+    if cfg!(target_os = "macos") && system_asks_first(home, path) {
+        return !denied_candidate_path(path);
+    }
+    validate_project_path(path, home, bosun_home).is_ok()
+}
+
 /// Scans `~/.claude/projects` and `~/.codex/sessions` (read-only, V1 runtimes only) for recent
 /// project directories matching `packages/identity/src/discovery.ts:readDiscoveredProjects`.
 ///
@@ -1461,17 +1476,28 @@ pub fn discover_project_candidates_with_secret(
     let mut primary_cache: HashMap<PathBuf, bool> = HashMap::new();
 
     for (cwd, runtime, mtime) in sessions {
-        let Ok(validated) = validate_project_path(Path::new(&cwd), &real_home, &bosun_home) else {
-            continue;
+        // Known from the log alone. Adding it reads the folder and says so when it is no project.
+        let unread = cfg!(target_os = "macos") && system_asks_first(&real_home, Path::new(&cwd));
+        let validated = if unread {
+            if projects.list().iter().any(|project| path_within(Path::new(&cwd), Path::new(&project.path))) {
+                continue;
+            }
+            PathBuf::from(&cwd)
+        } else {
+            let Ok(validated) = validate_project_path(Path::new(&cwd), &real_home, &bosun_home) else {
+                continue;
+            };
+            validated
         };
         if ignore_roots.iter().any(|root| path_within(&validated, root)) {
             continue;
         }
 
-        let git_info = git_cache
-            .entry(validated.clone())
-            .or_insert_with(|| probe_git_info(&validated))
-            .clone();
+        let git_info = if unread {
+            None
+        } else {
+            git_cache.entry(validated.clone()).or_insert_with(|| probe_git_info(&validated)).clone()
+        };
 
         let (final_path, remote, branch) = match git_info {
             Some((repo_root, remote, branch)) => {
@@ -1628,6 +1654,13 @@ pub fn handle_project_add_candidate(
 
     let validated = validate_project_path(&target_path, &effective_home, &bosun_home)
         .map_err(|_| "not_readable")?;
+    // A folder that was not read before may be inside of the repository.
+    let validated = match probe_git_info(&validated) {
+        Some((root, ..)) if is_primary_git_checkout(&root) => {
+            validate_project_path(&root, &effective_home, &bosun_home).unwrap_or(validated)
+        }
+        _ => validated,
+    };
     let (entry, duplicate) = projects
         .add_path(&validated, Some("discovered"))
         .map_err(|_| "not_readable")?;
@@ -5027,6 +5060,17 @@ mod tests {
                 ),
                 Err("not_readable")
             );
+        }
+    }
+
+    #[test]
+    fn folders_that_macos_guards_are_told_apart() {
+        let home = Path::new("/Users/me");
+        for path in ["/Users/me/Desktop/app", "/Users/me/Documents", "/Users/me/Downloads/x/y", "/Volumes/Disk/app"] {
+            assert!(system_asks_first(home, Path::new(path)), "{path}");
+        }
+        for path in ["/Users/me/code/Desktop", "/Users/me/Desktop2/app", "/Users/other/Desktop/app", "/Users/me"] {
+            assert!(!system_asks_first(home, Path::new(path)), "{path}");
         }
     }
 

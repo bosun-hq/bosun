@@ -27,12 +27,18 @@ import {
   type BrowserShareScope,
   type BrowserShareSessionRecord,
   type MachineId,
+  type BrowserActionKind,
+  type DeliveryWatchRecord,
+  type PlanItemStage,
   type PlanLifecycleRecord,
   type ThreadId,
+  type ThreadSummary,
   type WakeAction,
   type WakeJobRecord,
   type WakeKind,
+  type WebhookDeliveryRecord,
 } from "@bosun/client-core";
+import { ChoiceSelect } from "./FormControls.tsx";
 import { SegmentedControl } from "./Primitives.tsx";
 import { ActionForm, ActionButton } from "./kit.tsx";
 
@@ -424,7 +430,7 @@ export function ThreadWakeBar({
                   </span>
                 ) : (
                   <span className="bosun-wake-strip__when mono" data-testid="thread-wake-datetime">
-                    {primary.cronExpr ? `cron ${primary.cronExpr}` : primary.kind}
+                    {primary.cronExpr ? `周期 ${primary.cronExpr}` : WAKE_KIND_LABEL[primary.kind] ?? primary.kind}
                   </span>
                 )}
                 <span className="bosun-wake-strip__tz mono" data-testid="thread-wake-timezone">
@@ -526,7 +532,7 @@ export function ThreadWakeBar({
                       <span className={`badge badge--${badge.tone}`}>{badge.label}</span>
                       <span className="bosun-wake-strip__item-title">{job.title}</span>
                       <span className="bosun-wake-strip__item-when tabular">
-                        {parts ? `${parts.dateTimeLabel} · ${tz} · ${parts.relativeLabel}` : `${job.cronExpr ?? job.kind} · ${tz}`}
+                        {parts ? `${parts.dateTimeLabel} · ${tz} · ${parts.relativeLabel}` : `${job.cronExpr ?? WAKE_KIND_LABEL[job.kind] ?? job.kind} · ${tz}`}
                       </span>
                     </div>
                     <div className="bosun-wake-strip__item-actions">
@@ -593,6 +599,57 @@ const PLAN_STATUS_META: Record<
   cancelled: { label: "已取消", tone: "danger" },
 };
 
+const STAGE_LABEL: Record<PlanItemStage, string> = {
+  backlog: "未开始",
+  planning: "规划中",
+  in_progress: "进行中",
+  waiting_ci: "等 CI",
+  waiting_user: "等你处理",
+  done: "已完成",
+  failed: "失败",
+  cancelled: "已取消",
+};
+
+const WATCH_META: Record<DeliveryWatchRecord["state"], { label: string; tone: "info" | "success" | "danger" | "neutral" }> = {
+  watching: { label: "观测中", tone: "info" },
+  rate_limited: { label: "稍后再查", tone: "info" },
+  passed: { label: "已通过", tone: "success" },
+  failed: { label: "失败", tone: "danger" },
+  timed_out: { label: "超时", tone: "danger" },
+  cancelled: { label: "已取消", tone: "neutral" },
+};
+
+const PR_LABEL = { open: "打开", merged: "已合并", closed: "已关闭" } as const;
+
+const WAKE_KIND_LABEL: Record<WakeKind, string> = {
+  at: "指定时间",
+  delay: "延迟唤醒",
+  next_check: "下次复检",
+  cron: "周期",
+  ci_wait: "等 CI",
+};
+
+const DELIVERY_LABEL: Record<WebhookDeliveryRecord["status"], string> = { accepted: "已接受", duplicate: "重复", rejected: "已拒绝" };
+
+const BROWSER_ACTION_LABEL: Record<BrowserActionKind, string> = {
+  inspect_dom: "查看页面结构",
+  read_text: "读取文字",
+  screenshot: "截图",
+  read_console: "读取控制台",
+  click: "点击",
+  type_text: "输入文字",
+  submit_form: "提交表单",
+  navigate: "打开网址",
+  read_cookies: "读取 Cookie",
+  read_storage: "读取本地存储",
+  access_profile: "读取个人配置",
+  password_input: "输入密码",
+  payment_submit: "提交支付",
+};
+
+/** Why a share stopped, when a person or the clock did it. */
+const stoppedReason = (reason?: string) => (!reason ? "已过期" : /^[a-z_]+$/.test(reason) ? "手动停止" : reason);
+
 export function PlanAndDeliveryPanel({
   source,
   onOpenThread,
@@ -633,7 +690,7 @@ export function PlanAndDeliveryPanel({
       {!automationAvailable && (
         <div className="bosun-auto-policy-note" data-testid="plan-delivery-unavailable">
           <ShieldOff size={16} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-          <span>当前连接模式暂未开放计划生命周期、子任务决策与外部观测操作接口（如本地桌面桥接模式）；已同步数据仅作只读展示，不会显示无响应按钮。</span>
+          <span>这里只能查看已同步的计划、决定和检查，暂时不能操作。</span>
         </div>
       )}
       {errorText && (
@@ -645,12 +702,12 @@ export function PlanAndDeliveryPanel({
       {/* 1. Complete Plan Lifecycle */}
       <section className="bosun-auto-section">
         <div className="bosun-auto-section__head">
-          <span className="bosun-auto-section__title">计划生命周期</span>
+          <span className="bosun-auto-section__title">计划</span>
           <span className="bosun-auto-count tabular">{plans.length}</span>
         </div>
 
         {plans.length === 0 ? (
-          <div className="bosun-task-group__empty">暂无进行中的结构化计划。</div>
+          <div className="bosun-task-group__empty">还没有计划。</div>
         ) : (
           <div className="bosun-auto-cards">
             {plans.map(plan => {
@@ -659,13 +716,13 @@ export function PlanAndDeliveryPanel({
               return (
                 <article key={plan.id} className="surface-card bosun-auto-card" data-testid={`plan-card:${plan.id}`}>
                   <div className="bosun-auto-card__head">
-                    <div style={{ minWidth: 0, flex: 1 }}>
+                    <div className="bosun-auto-card__text">
                       <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                         <span className={`badge badge--${meta.tone}`} data-testid={`plan-status:${plan.id}`}>
                           {meta.label}
                         </span>
                         <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>
-                          rev {plan.revision} · 已确认 {plan.confirmedExecutions} 次
+                          第 {plan.revision} 版 · 已确认 {plan.confirmedExecutions} 次
                         </span>
                       </div>
                       {isEditing ? (
@@ -735,11 +792,11 @@ export function PlanAndDeliveryPanel({
                           </div>
                           <div style={{ fontSize: 12, color: "var(--description)", marginTop: 2 }}>
                             {step.progress}
-                            {step.dependsOn.length > 0 ? ` · 依赖 ${step.dependsOn.join(", ")}` : ""}
+                            {step.dependsOn.length > 0 ? ` · 依赖${step.dependsOn.map(id => { const at = plan.items.findIndex(i => i.id === id); return at < 0 ? id : `第 ${at + 1} 步`; }).join("、")}` : ""}
                           </div>
                         </div>
-                        <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>
-                          {step.stage}
+                        <span style={{ flex: "none", fontSize: 12, color: "var(--description)" }}>
+                          {STAGE_LABEL[step.stage] ?? step.stage}
                         </span>
                       </div>
                     ))}
@@ -758,7 +815,7 @@ export function PlanAndDeliveryPanel({
                         >
                           <GitPullRequest size={12} />
                           <span>
-                            {pr.repo} #{pr.number} ({pr.state})
+                            {pr.repo} #{pr.number} · {PR_LABEL[pr.state] ?? pr.state}
                           </span>
                           {pr.commitSha && <span className="mono">{pr.commitSha.slice(0, 7)}</span>}
                         </a>
@@ -795,7 +852,7 @@ export function PlanAndDeliveryPanel({
                               }
                             >
                               <CheckCircle2 size={13} />
-                              <span>确认执行 (Auto)</span>
+                              <span>确认执行</span>
                             </ActionButton>
                           )}
                           {source.updatePlanLifecycle && (
@@ -896,18 +953,18 @@ export function PlanAndDeliveryPanel({
       {/* 2. Parent Agent Child Decision Resolution & Escalation */}
       <section className="bosun-auto-section">
         <div className="bosun-auto-section__head">
-          <span className="bosun-auto-section__title">父 Agent 子任务决策</span>
+          <span className="bosun-auto-section__title">子任务的决定</span>
           <span className="bosun-auto-count tabular">{decisions.length}</span>
         </div>
 
         {decisions.length === 0 ? (
-          <div className="bosun-task-group__empty">暂无子任务决策记录。</div>
+          <div className="bosun-task-group__empty">还没有子任务的决定。</div>
         ) : (
           <div className="bosun-auto-cards">
             {decisions.map(dec => (
               <article key={dec.id} className="surface-card bosun-auto-card" data-testid={`decision-card:${dec.id}`}>
                 <div className="bosun-auto-card__head">
-                  <div style={{ flex: 1, minWidth: 0 }}>
+                  <div className="bosun-auto-card__text">
                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       {dec.state === "resolved_by_parent" ? (
                         <span className="badge badge--success">父 Agent 已自动处理</span>
@@ -917,11 +974,6 @@ export function PlanAndDeliveryPanel({
                         <span className="badge badge--info">你已批准</span>
                       ) : (
                         <span className="badge badge--danger">你已拒绝</span>
-                      )}
-                      {dec.policyBasis && (
-                        <span className="mono" style={{ fontSize: 11, color: "var(--helper)" }}>
-                          {dec.policyBasis}
-                        </span>
                       )}
                     </div>
                     <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)", marginTop: 6 }}>
@@ -943,7 +995,7 @@ export function PlanAndDeliveryPanel({
                     className="btn btn--secondary btn--sm"
                     onClick={() => onOpenThread(dec.parentThreadId)}
                   >
-                    父会话
+                    打开父会话
                   </button>
                 </div>
 
@@ -984,29 +1036,22 @@ export function PlanAndDeliveryPanel({
       {/* 3. CI / PR / Deployment Observation Watches */}
       <section className="bosun-auto-section">
         <div className="bosun-auto-section__head">
-          <span className="bosun-auto-section__title">CI / PR / 部署自动观测</span>
+          <span className="bosun-auto-section__title">CI、PR 和部署</span>
           <span className="bosun-auto-count tabular">{watches.length}</span>
         </div>
 
         {watches.length === 0 ? (
-          <div className="bosun-task-group__empty">暂无外部检查观测任务。</div>
+          <div className="bosun-task-group__empty">还没有在观测的检查。</div>
         ) : (
           <div className="bosun-auto-cards">
             {watches.map(w => {
-              const tone =
-                w.state === "watching" || w.state === "rate_limited"
-                  ? "info"
-                  : w.state === "passed"
-                    ? "success"
-                    : w.state === "failed" || w.state === "timed_out"
-                      ? "danger"
-                      : "neutral";
+              const { label, tone } = WATCH_META[w.state] ?? { label: w.state, tone: "neutral" };
               return (
                 <article key={w.id} className="surface-card bosun-auto-card" data-testid={`watch-card:${w.id}`}>
                   <div className="bosun-auto-card__head">
-                    <div style={{ flex: 1, minWidth: 0 }}>
+                    <div className="bosun-auto-card__text">
                       <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span className={`badge badge--${tone}`}>{w.state}</span>
+                        <span className={`badge badge--${tone}`}>{label}</span>
                         <span className="badge badge--neutral" data-testid={`watch-readonly:${w.id}`}>
                           <Eye size={11} />
                           <span>只读观测 · 不自动合并/发布</span>
@@ -1030,7 +1075,7 @@ export function PlanAndDeliveryPanel({
                         </div>
                       )}
                     </div>
-                    <div style={{ display: "flex", gap: 6 }}>
+                    <div className="bosun-auto-card__buttons">
                       {w.logUrl && (
                         <a
                           href={w.logUrl}
@@ -1069,6 +1114,9 @@ export function PlanAndDeliveryPanel({
 // P0 (1) Wake Timers + P1 (5) Cron & Authenticated Webhooks
 // ---------------------------------------------------------------------------
 
+const HOST_ZONE = new Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+const ZONES = [...new Set([HOST_ZONE, "Asia/Shanghai", "UTC", "America/Los_Angeles"])];
+
 export function WakeAndWebhookPanel({
   source,
   onOpenThread,
@@ -1090,7 +1138,7 @@ export function WakeAndWebhookPanel({
   const [wakeKind, setWakeKind] = useState<WakeKind>("delay");
   const [wakeAction, setWakeAction] = useState<WakeAction>("notify_only");
   const [wakeContinuationPrompt, setWakeContinuationPrompt] = useState("");
-  const [wakeTz, setWakeTz] = useState("Asia/Shanghai");
+  const [wakeTz, setWakeTz] = useState(HOST_ZONE);
   const [wakeDelayMin, setWakeDelayMin] = useState("10");
   const [wakeCron, setWakeCron] = useState("0 9 * * 1-5");
   const [wakeThreadId, setWakeThreadId] = useState<string>(threads[0]?.id ?? "");
@@ -1125,11 +1173,11 @@ export function WakeAndWebhookPanel({
       return;
     }
     if (!source.scheduleWake) {
-      setFormError("当前连接暂不支持创建定时唤醒计划（需要在线中继会话与已升级守护进程）。");
+      setFormError("当前连接暂不支持创建定时唤醒计划，请先升级机器上的 Bosun。");
       return;
     }
     if (wakeAction === "continue_thread" && !wakeContinuationPrompt.trim()) {
-      setFormError("选择「授权自动续跑」时，必须填写到期后要注入会话的续跑指令。");
+      setFormError("选择「自动续跑」时，必须填写到期后要注入会话的续跑指令。");
       return;
     }
     try {
@@ -1160,7 +1208,7 @@ export function WakeAndWebhookPanel({
       return;
     }
     if (!source.createWebhook) {
-      setFormError("当前连接暂不支持创建 Webhook 触发器（需要在线中继会话与已升级守护进程）。");
+      setFormError("当前连接暂不支持创建 Webhook 触发器，请先升级机器上的 Bosun。");
       return;
     }
     if (whSecret.trim().length < 16) {
@@ -1191,7 +1239,7 @@ export function WakeAndWebhookPanel({
       {(!wakeSupported || !webhookSupported) && (
         <div className="bosun-auto-policy-note" data-testid="wake-webhook-unavailable">
           <ShieldOff size={16} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-          <span>当前连接模式暂未启用定时唤醒与 Webhook 写入接口，提交后不会假成功。</span>
+          <span>这里只能查看，暂时不能新建全部类型的计划或 Webhook。</span>
         </div>
       )}
       {formError && (
@@ -1204,7 +1252,7 @@ export function WakeAndWebhookPanel({
       <section className="bosun-auto-section">
         <div className="bosun-auto-section__head">
           <span className="bosun-auto-section__title">
-            <CalendarClock size={14} strokeWidth={1.8} aria-hidden="true" /> 定时唤醒与 Cron 计划
+            <CalendarClock size={14} strokeWidth={1.8} aria-hidden="true" /> 定时唤醒
           </span>
           <span className="bosun-auto-count tabular">{jobs.length}</span>
         </div>
@@ -1216,7 +1264,7 @@ export function WakeAndWebhookPanel({
                 type="text"
                 className="field"
                 data-testid="wake-title-input"
-                placeholder="唤醒任务标题（如：10 分钟后复检 CI 状态）"
+                placeholder="标题，例如“10 分钟后复检 CI”"
                 value={wakeTitle}
                 onChange={e => setWakeTitle(e.target.value)}
               />
@@ -1232,7 +1280,7 @@ export function WakeAndWebhookPanel({
                   items={[
                     { id: "delay", label: "延迟唤醒", testId: "wake-kind-delay" },
                     { id: "next_check", label: "下次复检", testId: "wake-kind-next_check" },
-                    { id: "cron", label: "Cron 周期", testId: "wake-kind-cron" },
+                    { id: "cron", label: "周期", testId: "wake-kind-cron" },
                   ]}
                 />
                 <SegmentedControl<WakeAction>
@@ -1247,8 +1295,8 @@ export function WakeAndWebhookPanel({
                     setFormError(null);
                   }}
                   items={[
-                    { id: "notify_only", label: "仅提醒通知", testId: "wake-action-notify_only" },
-                    { id: "continue_thread", label: "授权自动续跑", testId: "wake-action-continue_thread" },
+                    { id: "notify_only", label: "仅提醒", testId: "wake-action-notify_only" },
+                    { id: "continue_thread", label: "自动续跑", testId: "wake-action-continue_thread" },
                   ]}
                 />
               </div>
@@ -1280,40 +1328,28 @@ export function WakeAndWebhookPanel({
                   onChange={e => setWakeCron(e.target.value)}
                 />
               ) : (
-                <input
-                  type="number"
-                  min={1}
-                  className="field"
-                  data-testid="wake-delay-input"
-                  placeholder="延迟分钟数"
-                  value={wakeDelayMin}
-                  onChange={e => setWakeDelayMin(e.target.value)}
-                />
+                <label className="bosun-auto-delay">
+                  <input
+                    type="number"
+                    min={1}
+                    className="field"
+                    data-testid="wake-delay-input"
+                    value={wakeDelayMin}
+                    onChange={e => setWakeDelayMin(e.target.value)}
+                  />
+                  分钟后
+                </label>
               )}
               <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
-                {["Asia/Shanghai", "UTC", "America/Los_Angeles"].map(tz => (
-                  <button
-                    key={tz}
-                    type="button"
-                    className={`bosun-pill-btn mono${wakeTz === tz ? " bosun-pill-btn--active" : ""}`}
-                    onClick={() => setWakeTz(tz)}
-                  >
-                    {tz}
-                  </button>
-                ))}
-                {threads.length > 1 && (
-                  <button
-                    type="button"
-                    className="bosun-pill-btn"
-                    onClick={() => {
-                      const idx = threads.findIndex(t => t.id === selectedThread?.id);
-                      const next = threads[(idx + 1) % threads.length];
-                      if (next) setWakeThreadId(next.id);
-                    }}
-                  >
-                    会话：{selectedThread?.title.slice(0, 14) ?? "—"}
-                  </button>
-                )}
+                <ChoiceSelect
+                  ariaLabel="时区"
+                  testId="wake-timezone"
+                  align="start"
+                  value={wakeTz}
+                  options={ZONES.map(zone => ({ value: zone, label: zone }))}
+                  onChange={setWakeTz}
+                />
+                <ThreadChoice threads={threads} value={selectedThread?.id} testId="wake-thread" onChange={setWakeThreadId} />
                 <ActionButton
                   type="submit"
                   className="btn btn--primary btn--sm"
@@ -1329,7 +1365,7 @@ export function WakeAndWebhookPanel({
         ) : (
           <div className="bosun-auto-policy-note" data-testid="wake-unavailable-notice">
             <ShieldOff size={15} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-            <span>当前连接暂不支持创建定时唤醒与 Cron 计划，请连接本地守护进程或在线中继会话。</span>
+            <span>这里暂时不能新建定时唤醒。</span>
           </div>
         )}
 
@@ -1347,7 +1383,7 @@ export function WakeAndWebhookPanel({
             return (
               <article key={job.id} className="surface-card bosun-auto-card bosun-wake-card" data-testid={`wake-card:${job.id}`}>
                 <div className="bosun-auto-card__head">
-                  <div className="bosun-wake-card__content" data-testid={`wake-content:${job.id}`}>
+                  <div className="bosun-auto-card__text bosun-wake-card__content" data-testid={`wake-content:${job.id}`}>
                     <div className="bosun-wake-card__badges">
                       <span className={`badge badge--${tone}`} data-testid={`wake-state:${job.id}`}>
                         {job.state === "waiting_online"
@@ -1373,7 +1409,7 @@ export function WakeAndWebhookPanel({
                         {(job.action ?? "notify_only") === "continue_thread" ? "自动续跑" : "仅提醒"}
                       </span>
                       <span className="mono bosun-wake-card__schedule">
-                        {job.cronExpr ? `cron ${job.cronExpr}` : job.kind} · {job.timezone}
+                        {job.cronExpr ? `周期 ${job.cronExpr}` : WAKE_KIND_LABEL[job.kind] ?? job.kind} · {job.timezone}
                       </span>
                     </div>
                     <div className="bosun-wake-card__title">
@@ -1388,7 +1424,7 @@ export function WakeAndWebhookPanel({
                       </div>
                     )}
                     <div className="bosun-wake-card__meta">
-                      目标机器：{machineName} · 离线策略：恢复在线合并补跑一次
+                      {machineName} · 离线时会在上线后补跑一次
                       {job.state !== "completed" &&
                       job.state !== "cancelled" &&
                       job.state !== "exhausted" &&
@@ -1399,9 +1435,9 @@ export function WakeAndWebhookPanel({
                           : ""}
                     </div>
                   </div>
-                  <div className="bosun-wake-card__actions" data-testid={`wake-actions:${job.id}`}>
+                  <div className="bosun-auto-card__buttons bosun-wake-card__actions" data-testid={`wake-actions:${job.id}`}>
                     <button type="button" className="btn btn--secondary btn--sm" onClick={() => onOpenThread(job.threadId)}>
-                      会话
+                      打开会话
                     </button>
                     {(job.state === "scheduled" || job.state === "waiting_online") && source.pauseWake ? (
                       <ActionButton
@@ -1463,7 +1499,7 @@ export function WakeAndWebhookPanel({
       <section className="bosun-auto-section">
         <div className="bosun-auto-section__head">
           <span className="bosun-auto-section__title">
-            <Webhook size={14} strokeWidth={1.8} aria-hidden="true" /> 验签 Webhook 触发器
+            <Webhook size={14} strokeWidth={1.8} aria-hidden="true" /> Webhook
           </span>
           <span className="bosun-auto-count tabular">{webhooks.length}</span>
         </div>
@@ -1475,7 +1511,7 @@ export function WakeAndWebhookPanel({
                 type="text"
                 className="field"
                 data-testid="webhook-name-input"
-                placeholder="Webhook 名称（如：Staging 部署回调）"
+                placeholder="名称，例如“部署回调”"
                 value={whName}
                 onChange={e => setWhName(e.target.value)}
               />
@@ -1483,7 +1519,7 @@ export function WakeAndWebhookPanel({
                 type="password"
                 className="field"
                 data-testid="webhook-secret-input"
-                placeholder="HMAC-SHA256 验签密钥（至少 16 位）"
+                placeholder="签名密钥，至少 16 位"
                 value={whSecret}
                 onChange={e => setWhSecret(e.target.value)}
               />
@@ -1522,7 +1558,7 @@ export function WakeAndWebhookPanel({
         ) : (
           <div className="bosun-auto-policy-note" data-testid="webhook-unavailable-notice">
             <ShieldOff size={15} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-            <span>当前连接暂不支持创建与管理 Webhook 触发器（桌面本地桥接暂未开放该写入接口，请在在线中继 Web 会话中使用）。</span>
+            <span>这里暂时不能新建 Webhook，请在网页版里操作。</span>
           </div>
         )}
 
@@ -1530,13 +1566,13 @@ export function WakeAndWebhookPanel({
           {webhooks.map(wh => (
             <article key={wh.id} className="surface-card bosun-auto-card" data-testid={`webhook-card:${wh.id}`}>
               <div className="bosun-auto-card__head">
-                <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="bosun-auto-card__text">
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className={`badge badge--${wh.paused ? "neutral" : "success"}`}>
-                      {wh.paused ? "已暂停" : "已启用 · HMAC-SHA256"}
+                      {wh.paused ? "已暂停" : "已启用"}
                     </span>
                     <span className="mono" style={{ fontSize: 11.5, color: "var(--helper)" }}>
-                      限流 {wh.rateLimitPerMin}/min · 事件 {wh.allowedEvents.join(", ")}
+                      每分钟最多 {wh.rateLimitPerMin} 次 · 事件 {wh.allowedEvents.join("、")}
                     </span>
                   </div>
                   <div style={{ fontSize: 13.5, fontWeight: 600, color: "var(--title)", marginTop: 5 }}>
@@ -1546,13 +1582,13 @@ export function WakeAndWebhookPanel({
                     <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
                       {wh.recentDeliveries.slice(0, 2).map((d, idx) => (
                         <div key={`${d.deliveryId}:${idx}`} style={{ fontSize: 11.5, color: "var(--description)" }}>
-                          <span className="mono">{d.status}</span> · {d.eventType} · {d.summary}
+                          {DELIVERY_LABEL[d.status] ?? d.status} · {d.eventType} · {d.summary}
                         </div>
                       ))}
                     </div>
                   )}
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div className="bosun-auto-card__buttons">
                   {source.setWebhookPaused && (
                     <ActionButton
                       type="button"
@@ -1591,6 +1627,21 @@ export function WakeAndWebhookPanel({
   );
 }
 
+/** Names the conversation that a schedule or a share belongs to. */
+function ThreadChoice({ threads, value, testId, onChange }: {
+  threads: readonly ThreadSummary[];
+  value: ThreadId | undefined;
+  testId: string;
+  onChange: (id: ThreadId) => void;
+}) {
+  if (threads.length < 2 || !value) return null;
+  return (
+    <span className="bosun-auto-thread">
+      <ChoiceSelect ariaLabel="会话" testId={testId} align="start" value={value} options={threads.map(t => ({ value: t.id, label: t.title }))} onChange={onChange} />
+    </span>
+  );
+}
+
 // ---------------------------------------------------------------------------
 // P1 (8): Explicit Scoped, Revocable Browser Sharing
 // ---------------------------------------------------------------------------
@@ -1615,7 +1666,8 @@ export function BrowserSharePanel({
   const [ttlMin, setTtlMin] = useState(30);
   const [errorText, setErrorText] = useState<string | null>(null);
 
-  const defaultThread = threads[0];
+  const [threadId, setThreadId] = useState<string>();
+  const defaultThread = threads.find(t => t.id === threadId) ?? threads[0];
 
   const handleCreate = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -1625,7 +1677,7 @@ export function BrowserSharePanel({
       return;
     }
     if (!source.createBrowserShare) {
-      setErrorText("当前连接暂不支持创建浏览器共享会话（需要在线中继会话与已升级守护进程）。");
+      setErrorText("当前连接暂不支持创建浏览器共享会话，请先升级机器上的 Bosun。");
       return;
     }
     try {
@@ -1650,7 +1702,7 @@ export function BrowserSharePanel({
       <div className="bosun-auto-policy-note">
         <ShieldCheck size={16} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--info-fg)" }} />
         <span>
-          浏览器共享仅限用户显式选择的来源与标签页，须通过受控浏览器标签页桥接执行（未连接桥接时默认失败关闭，不会向页面 URL 直接发起 HTTP 请求）；支持自动过期与一键撤销，严禁读取 Cookie、本地存储、个人配置、密码输入与支付提交。
+          只共享你指定的站点和标签页，到期自动停止，也可以随时停止。Agent 不能读取 Cookie、本地存储和个人配置，也不能输入密码或提交支付。
         </span>
       </div>
       {errorText && (
@@ -1661,7 +1713,7 @@ export function BrowserSharePanel({
       {!shareSupported ? (
         <div className="bosun-auto-policy-note" data-testid="browser-share-unavailable-notice">
           <ShieldOff size={16} strokeWidth={1.8} aria-hidden="true" style={{ flexShrink: 0, color: "var(--description)" }} />
-          <span>当前连接模式暂不支持发起或管理浏览器共享会话（桌面本地桥接暂未开放该接口，请在在线中继 Web 会话中使用）。</span>
+          <span>这里暂时不能共享浏览器，请在网页版里操作。</span>
         </div>
       ) : (
         <ActionForm className="surface-card bosun-auto-form" data-testid="browser-share-form" onSubmit={handleCreate}>
@@ -1730,6 +1782,7 @@ export function BrowserSharePanel({
                   </button>
                 ))}
               </div>
+              <ThreadChoice threads={threads} value={defaultThread?.id} testId="browser-share-thread" onChange={setThreadId} />
               <ActionButton
                 type="submit"
                 className="btn btn--primary btn--sm"
@@ -1737,7 +1790,7 @@ export function BrowserSharePanel({
                 disabled={!defaultThread}
               >
                 <Globe size={13} />
-                <span>开启作用域共享</span>
+                <span>开始共享</span>
               </ActionButton>
             </div>
           </div>
@@ -1750,7 +1803,7 @@ export function BrowserSharePanel({
           return (
             <article key={share.id} className="surface-card bosun-auto-card" data-testid={`browser-share-card:${share.id}`}>
               <div className="bosun-auto-card__head">
-                <div style={{ flex: 1, minWidth: 0 }}>
+                <div className="bosun-auto-card__text">
                   <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                     <span className={`badge badge--${active ? (share.scope === "operate" ? "warning" : "success") : "neutral"}`}>
                       {active ? (share.scope === "operate" ? "共享中 · 允许操作" : "共享中 · 只读") : "已停止"}
@@ -1767,21 +1820,21 @@ export function BrowserSharePanel({
                     <Clock size={11} style={{ display: "inline", verticalAlign: "-1px", marginRight: 4 }} />
                     {active
                       ? `将于 ${new Date(share.expiresAtMs).toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" })} 自动失效`
-                      : `已撤销（${share.revokeReason ?? "已过期"}）`}
+                      : `已停止（${stoppedReason(share.revokeReason)}）`}
                   </div>
                   {share.auditLog.length > 0 && (
                     <div style={{ marginTop: 6, display: "flex", flexDirection: "column", gap: 3 }}>
                       {share.auditLog.slice(-3).map((ev, idx) => (
                         <div key={idx} style={{ fontSize: 11.5, color: ev.allowed ? "var(--description)" : "var(--danger-fg)" }}>
-                          {ev.allowed ? "允许" : "拦截"} · <span className="mono">{ev.action}</span> · {ev.reason}
+                          {ev.allowed ? "允许" : "拦截"} · {BROWSER_ACTION_LABEL[ev.action] ?? ev.action} · {ev.reason}
                         </div>
                       ))}
                     </div>
                   )}
                 </div>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div className="bosun-auto-card__buttons">
                   <button type="button" className="btn btn--secondary btn--sm" onClick={() => onOpenThread(share.threadId)}>
-                    会话
+                    打开会话
                   </button>
                   {active && source.revokeBrowserShare && (
                     <ActionButton

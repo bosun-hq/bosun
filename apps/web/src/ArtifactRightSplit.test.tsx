@@ -161,7 +161,7 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       expect(externalCalls).toEqual([]);
 
       const rightPane = screen.getByTestId("desktop-split-pane");
-      expect(rightPane.className).toContain("bosun-split-pane--artifact");
+      expect(rightPane).toHaveAttribute("data-view", "artifact");
       expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
       expect(screen.getByTestId("artifact-pane-title")).toHaveTextContent("Web Push 协议校验报告.html");
 
@@ -194,13 +194,16 @@ describe("HTML Artifact Right SplitPane Preview & Security", () => {
       ).toBe("子会话草稿不可丢失");
 
       // 2. Artifact list path: open `产物` tab and click row -> switches right SplitPane back to HTML preview
-      fireEvent.click(screen.getByTestId("split-pane-tab:artifacts"));
+      fireEvent.click(screen.getByTestId("split-pane-add"));
+      fireEvent.click(screen.getByTestId("launcher:artifacts"));
       fireEvent.click(screen.getByTestId("split-artifact-open:itm_art_1"));
       expect(screen.getByTestId("artifact-right-pane")).toBeInTheDocument();
 
-      // Closing the artifact tab returns cleanly to the remaining child tab
+      // Closing the artifact tab moves to its neighbour, and the child tab is still there
       fireEvent.click(screen.getByTestId("artifact-pane-close"));
       expect(screen.queryByTestId("artifact-right-pane")).not.toBeInTheDocument();
+      expect(screen.getByTestId("split-pane-tab:artifacts")).toHaveAttribute("aria-selected", "true");
+      fireEvent.click(screen.getByTestId("split-pane-tab:child:thr_sub_sw_verify"));
       expect(screen.getByTestId("subtask-right-pane")).toBeInTheDocument();
 
       // 3. Search (`⌘K`) path: switch to Artifacts tab -> selected row shows inline preview (`预览产物`), clicking activates right SplitPane preview

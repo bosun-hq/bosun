@@ -12,8 +12,8 @@ import {
   type DeviceRosterItem,
   type Machine,
 } from "@bosun/client-core";
+import { NEW_DEVICE_NOTICE_MS } from "./components/AccountDevices.tsx";
 import { App } from "./App.tsx";
-import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
 import { MobileComposer } from "./components/MobileComposer.tsx";
 import { MobileDockNav, SegmentedControl } from "./components/Primitives.tsx";
 import { PlanReviewCard } from "./components/TimelineCards.tsx";
@@ -1252,8 +1252,8 @@ describe("Bosun Mobile Web PWA", () => {
 
     // 1. What was there before is no news. A device that signs in from now on is.
     expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
-    const join = (device: string, name: string) => {
-      roster.push({ device, name, role: "client", platform: "macOS", addedAt: Date.now(), current: false, online: true, securityCode: [] });
+    const join = (device: string, name: string, role: "client" | "machine" = "client") => {
+      roster.push({ device, name, role, platform: "macOS", addedAt: Date.now(), current: false, online: true, securityCode: [] });
       act(() => {
         for (const fn of listeners) fn();
       });
@@ -1262,6 +1262,20 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("new-device-notice")).toHaveTextContent("Mac mini · macOS");
     fireEvent.click(screen.getByTestId("new-device-ok"));
     expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    // The background service of the same computer is no second notice of its own.
+    join("dev_app", "MacBook");
+    join("dev_service", "MacBook", "machine");
+    expect(screen.getAllByTestId("new-device-notice")).toHaveLength(1);
+    expect(screen.getByTestId("new-device-notice")).toHaveTextContent("有一台电脑加入了你的账号");
+    fireEvent.click(screen.getByTestId("new-device-ok"));
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    // It goes away by itself, and the account page lists the device.
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    join("dev_later", "iPad");
+    expect(screen.getByTestId("new-device-notice")).toHaveTextContent("iPad");
+    act(() => vi.advanceTimersByTime(NEW_DEVICE_NOTICE_MS));
+    expect(screen.queryByTestId("new-device-notice")).not.toBeInTheDocument();
+    vi.useRealTimers();
     join("dev_stranger", "Unknown Mac");
     const stranger = within(screen.getByTestId("new-device-notice"));
     fireEvent.click(stranger.getByTestId("new-device-remove"));
@@ -3323,88 +3337,6 @@ describe("Bosun Mobile Web PWA", () => {
     }
   });
 
-  it("uses shared capsule SegmentedControl in DesktopSplitPane with keyboard navigation, actions, and artifact fallback", () => {
-    setDesktopViewport();
-    const demo = new DemoDataSource();
-    const withArtifact = demo.thread("thr_web_push")!;
-    expect(withArtifact.items.some(i => i.kind === "artifact")).toBe(true);
-    const subtasks = demo.subtasks().filter(s => s.parentThreadId === "thr_web_push");
-    let closed = 0;
-    let previewedArtifact = "";
-    let openedArtifact = "";
-
-    const { rerender, unmount } = render(
-      <DesktopSplitPane
-        snapshot={withArtifact}
-        subtasks={subtasks}
-        onClose={() => {
-          closed += 1;
-        }}
-        onOpenArtifact={(tid, aid) => {
-          previewedArtifact = `${tid}:${aid}`;
-        }}
-        onOpenArtifactExternal={(tid, aid) => {
-          openedArtifact = `${tid}:${aid}`;
-        }}
-      />,
-    );
-
-    const pane = screen.getByTestId("desktop-split-pane");
-    // Uses shared SegmentedControl (`xs` capsule rail + gliding indicator), zero bespoke `.bosun-split-tab`!
-    const tablist = screen.getByTestId("split-pane-tabs");
-    expect(tablist).toHaveClass("segmented", "segmented--xs");
-    expect(tablist.closest(".segmented-scroll-wrap")).not.toBeNull();
-    expect(pane.querySelector(".bosun-split-tab")).toBeNull();
-    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
-    expect(screen.getByTestId("split-pane-tab:files")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("split-pane-tab:files").querySelector("svg")).not.toBeNull();
-    expect(screen.getByTestId("split-pane-tab:subtasks").querySelector("svg")).not.toBeNull();
-    expect(screen.getByTestId("split-pane-tab:artifacts")).toBeInTheDocument();
-
-    // Keyboard navigation advances through files -> subtasks -> artifacts
-    fireEvent.keyDown(tablist, { key: "ArrowRight" });
-    expect(screen.getByTestId("split-pane-tab:subtasks")).toHaveAttribute("aria-selected", "true");
-    fireEvent.keyDown(tablist, { key: "End" });
-    expect(screen.getByTestId("split-pane-tab:artifacts")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-active-id", "artifacts");
-
-    // Default row click opens right-pane preview; explicit external button opens system browser
-    fireEvent.click(screen.getByTestId("split-artifact-open:itm_art_1"));
-    expect(previewedArtifact).toBe("thr_web_push:itm_art_1");
-    expect(openedArtifact).toBe("");
-    fireEvent.click(screen.getByTestId("split-artifact-external:itm_art_1"));
-    expect(openedArtifact).toBe("thr_web_push:itm_art_1");
-
-    // When artifacts vanish on snapshot update while `"artifacts"` is active, selection falls back cleanly to `"files"`!
-    const withoutArtifacts = {
-      ...withArtifact,
-      items: withArtifact.items.filter(i => i.kind !== "artifact"),
-    };
-    rerender(
-      <DesktopSplitPane
-        snapshot={withoutArtifacts}
-        subtasks={subtasks}
-        onClose={() => {
-          closed += 1;
-        }}
-      />,
-    );
-    expect(screen.queryByTestId("split-pane-tab:artifacts")).not.toBeInTheDocument();
-    expect(screen.getByTestId("split-pane-tab:files")).toHaveAttribute("aria-selected", "true");
-    expect(screen.getByTestId("split-pane-tabs:indicator")).toHaveAttribute("data-active-id", "files");
-
-    // Expand width & close buttons remain intact
-    fireEvent.click(screen.getByRole("button", { name: "加宽分栏" }));
-    expect(pane).toHaveClass("bosun-split-pane--wide");
-    fireEvent.click(screen.getByRole("button", { name: "还原分栏宽度" }));
-    expect(pane).not.toHaveClass("bosun-split-pane--wide");
-    fireEvent.click(screen.getByRole("button", { name: "关闭分栏" }));
-    expect(closed).toBe(1);
-
-    unmount();
-    demo.close();
-  });
-
   it("renders all four 320px/375px recent-thread examples scannably without orphan wrapping or source fragmentation in light and dark", () => {
     const base = new DemoDataSource();
     const now = Date.now();
@@ -3589,7 +3521,8 @@ describe("Bosun Mobile Web PWA", () => {
 
       // Open right split pane: Files & Diff tab count includes BOTH fileDiffs (src/a.ts) AND extra changedFiles (assets/logo.bin) without duplicates!
       fireEvent.click(screen.getByTestId("toggle-split"));
-      expect(screen.getByTestId("split-pane-tab:files")).toHaveTextContent("2");
+      fireEvent.click(screen.getByTestId("launcher:diff"));
+      expect(screen.getByTestId("split-pane-tab:diff")).toHaveTextContent("2");
       expect(screen.getByTestId("split-changed-file:assets/logo.bin")).toHaveTextContent("assets/logo.bin");
 
       // Authoritative run completion clears the live running indicator immediately!

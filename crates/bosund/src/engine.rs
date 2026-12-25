@@ -7115,7 +7115,7 @@ impl EngineTurnDispatcher {
                 forwarder.await.unwrap_or((false, false, String::new()));
             self.shared.seed_turn_ended(thread_id, &res);
             crate::context_usage::turn_ended(&self.shared, thread_id, run_started_at);
-            count_usage_after_turn(&self.shared);
+            count_usage_soon(&self.shared);
             prune_pending_task_status_receipts_for_run(&self.shared, thread_id, &run_id);
             if let Some(mat) = materialized {
                 mat.cleanup();
@@ -10310,8 +10310,9 @@ pub(crate) async fn ensure_usage_history_scanned(
 }
 
 /// Counts what a turn used, however it ended, without showing the import banner. Agents write the end
-/// of their logs a moment after they answer, and turns that end together share one scan.
-fn count_usage_after_turn(shared: &Arc<EngineShared>) {
+/// of their logs a moment after they answer, and turns that end together share one scan. A refresh that
+/// someone asked for counts what agents did outside of Bosun.
+pub(crate) fn count_usage_soon(shared: &Arc<EngineShared>) {
     if shared.disable_background_probes || shared.usage_scan_due.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return;
     }

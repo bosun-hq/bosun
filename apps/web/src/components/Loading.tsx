@@ -28,6 +28,11 @@ export function SkeletonRows({ testId, label }: { testId: string; label: string 
   );
 }
 
+/** The main area on a first sign-in, until it is known which thread is the newest. */
+export function OpeningThreads() {
+  return useLoadPhase(true) === "idle" ? null : <SkeletonRows testId="opening-threads" label="正在读取线程…" />;
+}
+
 /** What stands where the threads go while there are none: that they are on their way, that they could not be read, or `empty`. */
 export function ThreadListState({ source, empty = null }: { source: BosunDataSource; empty?: ReactNode }) {
   const connection = source.connection();

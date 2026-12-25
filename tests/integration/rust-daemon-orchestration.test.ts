@@ -660,10 +660,10 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
     return card;
   };
 
-  describe("a task that a client starts under the default policy", () => {
+  describe("a task that a client starts on a machine that asks first", () => {
     let source: typeof t.source, parent: string;
     const start = async () => {
-      t = await twoMachines();
+      t = await twoMachines({ source: { taskPolicyDefaultDecision: "ask" } });
       ({ source } = t);
       source.start();
       parent = await source.createThread();
@@ -767,6 +767,17 @@ describe.skipIf(!hasRustDaemon)("Rust daemon", () => {
         .toMatchObject({ outcome: "rejected", reason: "unsupported_target" });
     }, 60_000);
   });
+
+  test("a task that a client starts runs at once when nobody has set the machine to ask", async () => {
+    t = await twoMachines();
+    const { source } = t;
+    source.start();
+    const parentThread = await source.createThread();
+    expect(await source.client.call({ op: "task_spawn", runtime: "codex", taskId: "tsk_direct", attemptId: "tsk_direct.a1", parentThread, prompt: "direct work" }))
+      .toMatchObject({ outcome: "accepted" });
+    await settled(parentThread, "tsk_direct", "done");
+    expect(source.prompts()).toContain("direct work");
+  }, 60_000);
 
   test("a child reads the file behind a passage until it changes", async () => {
     t = await twoMachines();

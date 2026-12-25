@@ -198,17 +198,18 @@ export function ProjectScreen({
     </button>
   );
 
+  const iconOnly = beside || !desktop;
   const newTicketButton = source.saveTicket && (
     <button
       type="button"
       data-testid="project-new-ticket"
-      className={beside ? "bosun-icon-btn" : "btn btn--secondary btn--sm"}
+      className={iconOnly ? "bosun-icon-btn" : "btn btn--secondary btn--sm"}
       aria-haspopup="dialog"
-      {...(beside ? { "aria-label": "记到待做", title: "记到待做" } : {})}
+      {...(iconOnly ? { "aria-label": "记到待做", title: "记到待做" } : {})}
       onClick={() => setTicketOpen(true)}
     >
       <ListPlus size={16} strokeWidth={1.8} aria-hidden="true" />
-      {!beside && <span>记到待做</span>}
+      {!iconOnly && <span>记到待做</span>}
     </button>
   );
 

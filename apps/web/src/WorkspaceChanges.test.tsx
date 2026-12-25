@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { DemoDataSource, readWorkspaceDiff, type ThreadSnapshot, type WorkspaceChange, type WorkspaceChanges } from "@bosun/client-core";
-import { DesktopSplitPane } from "./components/DesktopChrome.tsx";
+import { RightPanel } from "./components/RightPanel.tsx";
+import { CLOSED_PANEL, openTab } from "./state/right-panel.ts";
 
 let source: DemoDataSource;
 let snapshot: ThreadSnapshot;
@@ -17,7 +18,7 @@ const setup = (machine: { supportsWorkspaceChanges?: boolean; online?: boolean }
   Object.assign(source, { workspaceChanges: list, workspaceDiff: diff });
 };
 const pane = (running = true) => (
-  <DesktopSplitPane source={source} snapshot={{ ...snapshot, summary: { ...snapshot.summary, running } }} subtasks={[]} onClose={vi.fn()} />
+  <RightPanel layout={openTab(CLOSED_PANEL, { kind: "diff", threadId: snapshot.summary.id })} source={source} snapshot={{ ...snapshot, summary: { ...snapshot.summary, running } }} subtasks={[]} onChange={vi.fn()} />
 );
 
 beforeEach(() => {
