@@ -1200,6 +1200,11 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
     if (returns !== "ask" && returns !== "app" && !(/^[1-9]\d{3,4}$/.test(returns) && Number(returns) >= 1024 && Number(returns) <= 65535)) {
       return reject("invalid", 400);
     }
+    // On a phone any installed app can listen on a port, and on Android it can also claim `bosun:`, so those starts confirm.
+    // iOS names the app that receives a `bosun:` link before it opens the sheet.
+    const agent = req.headers.get("User-Agent") ?? "";
+    const phone = /iPhone|iPad|Android/.test(agent);
+    const direct = returns === "app" ? !agent.includes("Android") : !phone;
     const provider = params.get("provider");
     const state = params.get("state") ?? "";
     if (!/^[A-Za-z0-9_-]{16,128}$/.test(state)) return reject("invalid", 400);
@@ -1224,7 +1229,7 @@ export function relayAccounts(store: Store | PgStore, options: AccountOptions, s
       if (typeof body?.url === "string") target = body.url;
     }
     if (!target) return reject("unavailable", 502);
-    outHeaders.append("Set-Cookie", oauthStartCookie(state, returns as OAuthReturn));
+    outHeaders.append("Set-Cookie", oauthStartCookie(state, direct ? returns as OAuthReturn : "ask"));
     outHeaders.set("Location", target);
     return new Response(null, { status: 302, headers: outHeaders });
   }

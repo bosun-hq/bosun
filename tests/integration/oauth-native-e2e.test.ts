@@ -344,7 +344,8 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
         const secret = new Uint8Array(32).fill(fill);
         const state = createHash("sha256").update("bosun/oauth-state/v1").update(secret).digest("base64url");
         const poll = () => realFetch(`${origin}/v0/auth/oauth/poll`, { method: "POST", headers: json, body: JSON.stringify({ pollSecret: Buffer.from(secret).toString("base64url") }) });
-        const start = (more = "") => realFetch(`${origin}/v0/auth/oauth/start?provider=github&state=${state}${more}`, { redirect: "manual" });
+        const start = (more = "", agent = "Macintosh") =>
+          realFetch(`${origin}/v0/auth/oauth/start?provider=github&state=${state}${more}`, { headers: { "User-Agent": agent }, redirect: "manual" });
         const complete = (cookie: string, decision?: string, from = origin) => realFetch(`${origin}/v0/auth/oauth/complete${decision ? "" : `?state=${state}`}`, decision
           ? { method: "POST", headers: { Cookie: cookie, Origin: from, "Content-Type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ state, decision }).toString() }
           : { headers: { Cookie: cookie }, redirect: "manual" });
@@ -392,6 +393,14 @@ describe("Native OAuth (GitHub/Google), same-email linking and email-verified re
         expect((await redeem(code, Buffer.from(new Uint8Array(32).fill(99)).toString("base64url"))).status).toBe(400);
         expect((await redeem(code, secret)).status).toBe(200);
         expect((await redeem(code, secret)).status).toBe(400);
+      }
+      // Any phone app can listen on a port, and on Android claim the link, so those starts still ask.
+      for (const [fill, returns, agent, status] of [
+        [12, "app", "iPhone", 303], [13, "45123", "iPhone", 200], [14, "app", "Android", 200], [15, "45123", "Android", 200],
+      ] as const) {
+        const phone = attempt(fill);
+        const start = await phone.start(`&return=${returns}`, agent);
+        expect((await phone.complete(`${session}; ${cookiePairs(start).join("; ")}`)).status).toBe(status);
       }
       // The return is signed into the start cookie, so it cannot be changed on the way back.
       const tampered = attempt(9);

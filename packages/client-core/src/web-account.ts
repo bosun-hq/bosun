@@ -465,7 +465,10 @@ export class WebAccountClient {
       method: "POST",
       body: JSON.stringify({ provider, callbackURL: callbackUrl, errorCallbackURL: errorUrl, disableRedirect: true }),
     });
-    if (typeof started?.url !== "string") throw new AccountHttpError("http_error", "oauth_failed", 502);
+    // The caller navigates to this, and a custom server chose it: a `javascript:` URL would run in this app's origin.
+    if (typeof started?.url !== "string" || !/^https:\/\//i.test(started.url)) {
+      throw new AccountHttpError("http_error", "oauth_failed", 502);
+    }
     return started.url;
   }
 

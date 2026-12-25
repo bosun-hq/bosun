@@ -120,18 +120,22 @@ const OAUTH_RETURN_KEY = "bosun:oauth-return";
 interface OAuthReturn {
   provider: OAuthProvider;
   relayUrl: string;
+  /** Repeated in the return address, so that going Back does not count as having signed in. */
+  attempt: string;
   failed: boolean;
 }
 
 /** Reads and clears the marker, so a reload or a second tab never repeats the sign-in. */
 function takeOAuthReturn(): OAuthReturn | null {
   if (typeof window === "undefined") return null;
-  const failed = new URLSearchParams(window.location.search).get("signin") === "failed";
-  if (failed) window.history.replaceState(window.history.state, "", window.location.pathname);
   try {
+    const signin = new URLSearchParams(window.location.search).get("signin");
+    if (signin) window.history.replaceState(window.history.state, "", window.location.origin + window.location.pathname);
+    const failed = signin === "failed";
     const stored = JSON.parse(window.sessionStorage.getItem(OAUTH_RETURN_KEY) ?? "null") as Omit<OAuthReturn, "failed"> | null;
     window.sessionStorage.removeItem(OAUTH_RETURN_KEY);
-    return stored?.relayUrl && stored.provider in OAUTH_PROVIDER_LABEL ? { ...stored, failed } : null;
+    if (!stored?.relayUrl || !(stored.provider in OAUTH_PROVIDER_LABEL)) return null;
+    return failed || (signin && signin === stored.attempt) ? { ...stored, failed } : null;
   } catch {
     return null;
   }
@@ -1333,8 +1337,10 @@ export function SignInScreen({
       setBusy(true);
       try {
         const home = window.location.origin + window.location.pathname;
-        const target = await webClientFor(validated.socketUrl).startOAuthRedirect(provider, home, `${home}?signin=failed`);
-        window.sessionStorage.setItem(OAUTH_RETURN_KEY, JSON.stringify({ provider, relayUrl: validated.socketUrl }));
+        const attempt = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
+        const target = await webClientFor(validated.socketUrl)
+          .startOAuthRedirect(provider, `${home}?signin=${attempt}`, `${home}?signin=failed`);
+        window.sessionStorage.setItem(OAUTH_RETURN_KEY, JSON.stringify({ provider, relayUrl: validated.socketUrl, attempt }));
         (authServices?.navigate ?? (url => window.location.assign(url)))(target);
       } catch (err) {
         setErrorMsg(oauthErrorMessage(err, provider));
@@ -1379,8 +1385,7 @@ export function SignInScreen({
       try {
         const client = webClientFor(relayUrl);
         verifiedEmail = await client.lookupSessionEmail();
-        // Without a session the person came back before authorizing, which needs no message.
-        if (!verifiedEmail) return;
+        if (!verifiedEmail) throw new Error("oauth_failed");
         setEmail(verifiedEmail);
         lookup = await client.lookupAccount();
         await completeVerifiedWebSignIn(client, relayUrl, verifiedEmail, lookup);
