@@ -33,7 +33,8 @@ import {
 import type { ScheduleWakeInput, WakeJobRecord } from "./automation.ts";
 import { DesktopAccountSettings } from "./desktop-account-settings.ts";
 import { inviteMachineOnDesktop } from "./desktop-machine-invite.ts";
-import { MachineChanges, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport, type MachineChange } from "./machine-settings.ts";
+import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import type { AccountSettingsStore } from "./indexeddb-local-store.ts";
@@ -355,6 +356,7 @@ interface RustThreadSummary {
   briefBefore?: Record<string, unknown> & { ts: number };
   ticketId?: string;
   tickets?: (Record<string, unknown> & { ts: number })[];
+  imported?: boolean;
   taskFields?: Record<string, { value: unknown; at: number }>;
   result?: { summary: string; ts: number };
 }
@@ -465,6 +467,7 @@ interface RustAppState {
     relayUrl?: string;
     accountUrl?: string;
     localMachineOffer?: LocalMachineOffer;
+    threadDeletion?: boolean;
     localMachine?: LocalMachineInfo;
     earlierSignInUnreadable?: boolean;
     agentSetupDone?: boolean;
@@ -1426,6 +1429,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       ...(t.ticketId ? { ticketId: t.ticketId } : {}),
       ...(tickets.length > 0 ? { tickets } : {}),
       ...taskMetaOf(t.taskFields),
+      ...(t.imported ? { imported: true } : {}),
       ...(result ? { result } : {}),
       ...(t.role === "project" ? { role: "project" as const } : {}),
       ...(typeof t.createdAtMs === "number" ? { createdAt: t.createdAtMs } : {}),
@@ -2810,6 +2814,24 @@ export class DesktopBridgeDataSource implements BosunDataSource {
 
   async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
     await this.dispatchAction({ kind: "setThreadTitle", threadId, title });
+  }
+
+  async setThreadTicketKey(threadId: ThreadId, key: string | null): Promise<void> {
+    await this.changeTask(threadId, { type: "ticketKey", key });
+  }
+
+  private machineOf(threadId: ThreadId): Machine | undefined {
+    const id = this.threads().find(thread => thread.id === threadId)?.location.machineId;
+    return this.machines().find(machine => machine.id === id);
+  }
+
+  canDeleteThread(threadId: ThreadId): boolean {
+    return this.snapshot?.state.settings?.threadDeletion === true && this.machineOf(threadId)?.supportsThreadDeletion === true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    const machine = reachableMachine(this.machineOf(threadId));
+    checkThreadDeleted(await this.changeMachine(machine.id, threadDeleteCommand(threadId)), threadId);
   }
 
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {

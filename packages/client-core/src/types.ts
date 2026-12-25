@@ -110,6 +110,7 @@ export interface Machine {
   /** The machine lists the folders of its threads without a project, and deletes them. */
   supportsScratchDirectories?: boolean;
   supportsProjectRemoval?: boolean;
+  supportsThreadDeletion?: boolean;
   /** URLs the machine asks for usage figures, and what they last said. */
   usageSources?: readonly UsageSourceReport[];
   /** The machine takes a refresh or removal of one of them. */
@@ -260,6 +261,10 @@ export interface ThreadSummary {
   brief?: ThreadBrief;
   /** The version of the brief that the current one replaced. */
   briefBefore?: ThreadBrief;
+  /** A copy of a conversation that another program wrote. */
+  imported?: boolean;
+  /** The key of the task in an issue tracker, as the person set it. `null` shows none, whatever the title or the branch says. */
+  ticketKey?: string | null;
   /** The ticket that this Thread was started from. */
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
@@ -1039,6 +1044,8 @@ export interface BosunDataSource {
   machines(): Machine[];
   threads(): ThreadSummary[];
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
+  /** Whether the list of threads is still on its way after a connection. */
+  threadsLoading?(): boolean;
   /** Whether the thread was deleted for good, here or on another device. */
   isThreadDeleted?(threadId: ThreadId): boolean;
   /** Whether messages of the thread are still being fetched, or could not be read on this device. */
@@ -1142,6 +1149,12 @@ export interface BosunDataSource {
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
   /** Names a thread on every device. */
   setThreadTitle?(threadId: ThreadId, title: string): Promise<void>;
+  /** `null` takes the key away. */
+  setThreadTicketKey?(threadId: ThreadId, key: string | null): Promise<void>;
+  /** Whether the server and the machine of the thread can delete it for good. */
+  canDeleteThread?(threadId: ThreadId): boolean;
+  /** Deletes the thread for good, on every device. Resolves only once its machine said that it is gone. */
+  deleteThread?(threadId: ThreadId): Promise<void>;
   /** Says how far a task is, on every device. `null` leaves it to what its thread does. See `setTaskDone`. */
   setThreadWorkStatus?(threadId: ThreadId, status: WorkStatus | null): Promise<void>;
   /** Puts a task into one of the person's own groups, or takes it out. See `setTaskGroup`. */

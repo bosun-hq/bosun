@@ -265,6 +265,8 @@ pub enum TaskChange {
     /// `None` leaves the state to what the thread does.
     WorkStatus { value: Option<WorkStatus> },
     Group { name: Option<String> },
+    /// The key of the task in an issue tracker. `None` also hides the one that the title or the branch names.
+    TicketKey { key: Option<String> },
     /// On a main chat, about one of its tickets.
     TicketMark { ticket: String, done: bool, group: Option<String> },
     /// Adds a ticket (`rev` 0) or changes one.
@@ -2658,6 +2660,7 @@ impl ClientEngine {
                 installed_editors,
                 local_daemon_running: local_status.running,
                 local_machine_offer: None,
+                thread_deletion: false,
                 local_machine: Some(local_machine::this_computer()),
                 earlier_sign_in_unreadable: false,
                 agent_setup_done: first_run.agent_setup_done,
@@ -7517,6 +7520,7 @@ impl ClientEngine {
             d.pending_cmd_acks.clear();
             d.pending_blob_exchanges.clear();
             d.relay_thread_delete = false;
+            d.state.settings.thread_deletion = false;
             d.pending_account_session = None;
             d.pending_oauth = None;
             d.login_methods_session = None;
@@ -8475,6 +8479,7 @@ impl ClientEngine {
         let command = match change {
             TaskChange::WorkStatus { value } => return self.set_thread_meta(thread_id, "workStatus", json!(value)).await,
             TaskChange::Group { name } => return self.set_thread_meta(thread_id, "group", json!(group(name))).await,
+            TaskChange::TicketKey { key } => return self.set_thread_meta(thread_id, "ticket", json!(key)).await,
             TaskChange::TicketMark { ticket, done, group: name } => {
                 let mark = json!({ "done": done, "group": group(name) });
                 return self.set_thread_meta(thread_id, &format!("{TICKET_MARK}{ticket}"), mark).await;
@@ -9007,6 +9012,7 @@ impl ClientEngine {
                     d.state.connection_state = ConnectionState::Connected;
                     d.relay_supports_meta_resume = meta_resume;
                     d.relay_thread_delete = thread_delete;
+                    d.state.settings.thread_deletion = thread_delete;
                     // Replies to exchanges of the previous socket can never arrive.
                     d.pending_blob_exchanges.clear();
                     d.devs_synced = false;
@@ -11008,8 +11014,8 @@ const TICKET_MARK: &str = "ticketMark:";
 fn task_fields_of(ms: &MetaState) -> Map<String, Value> {
     ms.fields
         .iter()
-        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group") || name.starts_with(TICKET_MARK))
-        .filter(|(_, (value, _))| !value.is_null())
+        .filter(|(name, _)| matches!(name.as_str(), "workStatus" | "group" | "ticket") || name.starts_with(TICKET_MARK))
+        .filter(|(name, (value, _))| !value.is_null() || *name == "ticket")
         .map(|(name, (value, hlc))| (name.clone(), json!({ "value": value, "at": hlc.wall })))
         .collect()
 }
@@ -11907,6 +11913,7 @@ fn read_thread_identity(summary: &mut ThreadSummaryView, header: &Value) {
     project.home_thread_id = home.or(project.home_thread_id.take());
     project.continues = continues.or(project.continues.take());
     project.ticket_id = ticket.or(project.ticket_id.take());
+    project.imported |= header.get("importedFrom").is_some();
     if header.get("role").and_then(Value::as_str) == Some("project") {
         project.role = Some("project".into());
     }
@@ -11936,6 +11943,7 @@ const MACHINE_OPS: &[&str] = &[
     "workspace_action",
     "scratch_list",
     "scratch_remove",
+    "thread_delete",
 ];
 const MACHINE_SETTING_TTL_MS: i64 = 30_000;
 
@@ -11954,6 +11962,7 @@ const MACHINE_REPORT_KEYS: &[&str] = &[
     "workspaceAttach",
     "scratchDirectoryManagement",
     "projectRemoval",
+    "threadDeletion",
     "nativeImport",
     "mcpServers",
     "permissionCaps",

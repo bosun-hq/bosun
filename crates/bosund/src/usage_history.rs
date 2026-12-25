@@ -38,7 +38,7 @@ use crate::protocol::{
     RuntimeQuotaWindow,
 };
 use crate::quota::QuotaErrorReason;
-use crate::runtimes::catalog::normalize_claude_models;
+use crate::runtimes::catalog::read_claude_models;
 use crate::runtimes::claude::claude_launch_env;
 use crate::service::{atomic_write_private, create_private_dir, uuid_v4};
 use crate::store::{PersistedTurnUsage, UsageStore, USAGE_CACHE_READ_AGAIN};
@@ -2001,7 +2001,7 @@ async fn probe_claude_usage_inner(
                     init_models = resp
                         .get("models")
                         .and_then(Value::as_array)
-                        .and_then(|arr| normalize_claude_models(arr));
+                        .and_then(|rows| read_claude_models(rows.clone(), None));
                 }
                 init_done = true;
             }
@@ -9520,7 +9520,7 @@ mod tests {
             r#"#!/bin/sh
 printf '%s\n' "$@" > "{}"
 read line1
-echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_init","subtype":"success","response":{{"account":{{"email":"dev@example.com","apiProvider":"firstParty","subscriptionType":"max","accountUuid":"uuid-probe-1"}}}}}}}}'
+echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_init","subtype":"success","response":{{"account":{{"email":"dev@example.com","apiProvider":"firstParty","subscriptionType":"max","accountUuid":"uuid-probe-1"}},"models":[{{"value":"opus","resolvedModel":"claude-opus-5-5","displayName":"Opus"}},{{"value":"sonnet","resolvedModel":"claude-sonnet-5-5","displayName":"Sonnet"}}]}}}}}}'
 read line2
 echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","subtype":"success","response":{{"subscription_type":"max","rate_limits_available":true,"rate_limits":{{"five_hour":{{"utilization":100,"resets_at":"2099-01-01T05:00:00Z","status":"allowed"}},"seven_day":{{"utilization":40,"resets_at":"2099-01-07T00:00:00Z"}},"seven_day_opus":{{"utilization":75,"resets_at":"2099-01-07T00:00:00Z"}}}}}}}}}}'
 "#,
@@ -9547,6 +9547,9 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
         assert!(recorded_args.iter().any(|a| a == "{\"disableAllHooks\":true}"));
         assert!(recorded_args.iter().any(|a| a == "--no-session-persistence"));
         assert!(recorded_args.iter().any(|a| a == "--strict-mcp-config"));
+        // The list that comes with the usage has the same models as the one asked for alone.
+        let models: Vec<_> = res.models.iter().flatten().map(|model| model.id.as_str()).collect();
+        assert_eq!(models, ["opus", "claude-opus-5-6", "sonnet", "claude-sonnet-5-6"]);
         assert!(res.rate_limits_available);
         assert_eq!(res.plan.as_deref(), Some("max"));
         assert_eq!(res.account_email.as_deref(), Some("dev@example.com"));

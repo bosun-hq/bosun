@@ -64,6 +64,7 @@ export * from "./machine-settings.ts";
 export * from "./machine-tools.ts";
 export * from "./models/command-failure.ts";
 export * from "./models/project-removal.ts";
+export * from "./models/thread-actions.ts";
 export * from "./models/scratch.ts";
 export * from "./models/permission-rules.ts";
 export * from "./models/mcp-inventory.ts";

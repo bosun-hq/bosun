@@ -247,6 +247,9 @@ pub struct ThreadProjectView {
     pub brief: Option<serde_json::Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub brief_before: Option<serde_json::Value>,
+    /// A copy of a conversation that another program wrote.
+    #[serde(default)]
+    pub imported: bool,
     /// The ticket that this thread was started from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ticket_id: Option<String>,
@@ -1043,6 +1046,9 @@ pub struct SettingsView {
     /// Set while this computer could run tasks for the account and does not yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine_offer: Option<LocalMachineOffer>,
+    /// The server can delete a thread for good.
+    #[serde(default)]
+    pub thread_deletion: bool,
     /// The computer that this app runs on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_machine: Option<LocalMachineView>,

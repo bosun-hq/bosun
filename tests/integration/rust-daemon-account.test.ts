@@ -739,7 +739,7 @@ esac
     await until(() => client.items(thread).length > 0, 5000, "header");
     const header = client.items(thread)[0]!;
     expect(projectedContinuation(header, thread as never, machine.device as never)).toEqual({ continuedFrom: { threadId: sourceThread, method: "context" } } as never);
-    expect(header.data.mode).toBe("approval_required");
+    expect(header.data.mode).toBe("auto_edit");
 
     await daemon.send(client, thread, "which door");
     await client.waitFor(thread, body => body.kind === "assistant_message" && body.status === "completed", "reply", 15_000);

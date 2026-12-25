@@ -952,6 +952,7 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             installed_editors: vec![EditorId::Cursor, EditorId::VsCode, EditorId::Zed],
             local_daemon_running: true,
             local_machine_offer: None,
+            thread_deletion: false,
             local_machine: None,
             earlier_sign_in_unreadable: false,
             agent_setup_done: true,

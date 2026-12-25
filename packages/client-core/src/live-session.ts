@@ -122,6 +122,7 @@ import { isRuntimeSignedIn, RUNTIME_REGISTRY, runtimeMeta, startingMode } from "
 import { extractRuntimeQuotaGroups } from "./models/quota-view-model.ts";
 import { followUpReply, messageAttachments, parseQuestionAnswer, readSubtaskResult, sendFollowUpReply, settleFollowUps } from "./models/thread-messages.ts";
 import { answerChildApproval } from "./child-approval.ts";
+import { checkThreadDeleted, threadDeleteCommand } from "./models/thread-actions.ts";
 import { applyTaskMeta, type TaskMetaBody } from "./models/task-marks.ts";
 import { usageSnapshot } from "./models/usage-snapshot.ts";
 import { toolRunOf } from "./models/tool-runs.ts";
@@ -201,7 +202,7 @@ import type {
 } from "./types.ts";
 import { loginMethodsPort, profileOf, type AccountProfile, type LoginMethodsPort } from "./login-methods.ts";
 import { DeviceRemoval, removalOutcome } from "./device-removal.ts";
-import { MachineChanges, readMachineReport } from "./machine-settings.ts";
+import { MachineChanges, reachableMachine, readMachineReport } from "./machine-settings.ts";
 import { MachineTools } from "./machine-tools.ts";
 import { readThreadWorkspace } from "./models/workspace-chip.ts";
 import { noticeItem } from "./models/notices.ts";
@@ -1000,7 +1001,7 @@ function recordBodyToTimelineItem(
  * protocol (`hello`/challenge-auth, `devs_get`, `grants`, `disc`, thread `sub`/`rec`/`frm`,
  * signed `cmd` envelopes, encrypted blob transfer, and `push_register_web`).
  */
-type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
+type ThreadIdentity = Pick<ThreadSummary, "role" | "createdAt" | "imported" | "homeThreadId" | "ticketId" | "parentThreadId" | "taskId" | "continues">;
 
 /** The parts of a thread header that never change after the thread was created. */
 function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>): ThreadIdentity {
@@ -1016,6 +1017,7 @@ function readThreadIdentity(threadId: ThreadId, header: Record<string, unknown>)
     ...(typeof header.ticket === "string" ? { ticketId: header.ticket } : {}),
     ...(continues ? { continues } : {}),
     ...(header.role === "project" ? { role: "project" as const } : {}),
+    ...(Object.hasOwn(header, "importedFrom") ? { imported: true } : {}),
     ...(typeof header.createdAt === "number" && Number.isSafeInteger(header.createdAt) ? { createdAt: header.createdAt } : {}),
   };
 }
@@ -1462,6 +1464,10 @@ export class WebLiveSession implements BosunDataSource {
       this.listed = { heads, threads };
     }
     return this.listed.threads;
+  }
+
+  threadsLoading(): boolean {
+    return !this.grantsSynced || this.catchingUp.size > 0;
   }
 
   isThreadDeleted(threadId: ThreadId): boolean {
@@ -3686,6 +3692,21 @@ export class WebLiveSession implements BosunDataSource {
   async setThreadTitle(threadId: ThreadId, title: string): Promise<void> {
     if (!this.device || !this.hlcClock) throw new ProtocolError("not_ready", "设备密钥尚未就绪");
     await this.applyAndPublishMeta(threadId, { field: "title", value: title, hlc: this.hlcClock.tick() });
+  }
+
+  async setThreadTicketKey(threadId: ThreadId, value: string | null): Promise<void> {
+    await this.publishTaskMeta(threadId, { field: "ticket", value });
+  }
+
+  canDeleteThread(threadId: ThreadId): boolean {
+    const machine = this.threadsMap.get(threadId)?.summary.location.machineId;
+    return this.threadDeleteSupported && machine !== undefined && this.machinesMap.get(machine)?.supportsThreadDeletion === true;
+  }
+
+  async deleteThread(threadId: ThreadId): Promise<void> {
+    const machine = this.writerOf(threadId);
+    reachableMachine(this.machinesMap.get(machine));
+    checkThreadDeleted(await this.directoryCommand(machine, threadDeleteCommand(threadId)), threadId);
   }
 
   async setThreadWorkStatus(threadId: ThreadId, value: WorkStatus | null): Promise<void> {

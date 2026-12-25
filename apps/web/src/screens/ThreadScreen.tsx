@@ -532,7 +532,11 @@ export function ThreadScreen({
   /** Sends with the notes on the diff, and shows the message until the thread has it. */
   const deliver = (text: string, attachments: PendingAttachment[], send: (full: string) => Promise<void>) =>
     sendWithDiffNotes(threadId, text, full =>
-      track(full, attachments, () => sendKept(threadId, full, attachments.map(a => a.name), () => send(full))));
+      track(full, attachments, async () => {
+        await sendKept(threadId, full, attachments.map(a => a.name), () => send(full));
+        // The mark was about the work before this message.
+        if (summary.workStatus) void source.setThreadWorkStatus?.(threadId, null).catch(() => {});
+      }));
 
   const rowContent = (item: TimelineRow): React.ReactNode => {
     switch (item.kind) {

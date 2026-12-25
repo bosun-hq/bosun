@@ -1268,7 +1268,7 @@ pub(crate) fn handle_list_targets(shared: &EngineShared) -> Value {
         (
             name,
             cfg.runtimes_off(),
-            cfg.trusted_auto_accept,
+            cfg.accepts_account_tasks(),
         )
     };
     let projects: Vec<Value> = shared

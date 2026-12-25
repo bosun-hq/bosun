@@ -102,7 +102,7 @@ test("a question's skip reason is looked up safely too", () => {
   expect(skipped("expired")?.note).toBe("提问已过期，没有收到回答。");
 });
 
-test("interrupt_requested is the quiet line 已请求停止, from every adapter's record", () => {
+test("interrupt_requested is the quiet line 已停止, from every adapter's record", () => {
   // The record each adapter writes (claude, codex, dsh and the fake adapter): level info, English text.
   for (const [index, data] of [
     { level: "info", code: "interrupt_requested", text: "Interrupt requested" },
@@ -110,11 +110,11 @@ test("interrupt_requested is the quiet line 已请求停止, from every adapter'
     { level: "info", code: "interrupt_requested", text: "Interrupt requested", unrelated: "x" },
   ].entries()) {
     const row = notice(`itm_i${index}`, data);
-    expect(row).toEqual({ kind: "notice", id: `itm_i${index}`, tone: "neutral", icon: "stop", title: "已请求停止", body: "", quiet: true });
+    expect(row).toEqual({ kind: "notice", id: `itm_i${index}`, tone: "neutral", icon: "stop", title: "已停止", body: "", quiet: true });
   }
   expect(presentNotice({ code: "interrupt_requested", level: "info", text: "Interrupt requested" })).toMatchObject({ form: "line", title: "已请求停止" });
   // Whatever text it carries, the English is not shown.
-  expect(notice("itm_i9", { level: "info", code: "interrupt_requested", text: "something else" })?.title).toBe("已请求停止");
+  expect(notice("itm_i9", { level: "info", code: "interrupt_requested", text: "something else" })?.title).toBe("已停止");
 });
 
 test("quiet lines and cards: progress is a line, a stopped or failed run and a needed action are cards", () => {
@@ -192,7 +192,7 @@ test("raw text is plain, one line and bounded; odd codes and data never crash or
 });
 
 test("what echoes a notice (search text) is the same Chinese line, title then body", () => {
-  expect(noticeLineText(presentNotice({ code: "interrupt_requested", text: "Interrupt requested" }))).toBe("已请求停止");
+  expect(noticeLineText(presentNotice({ code: "interrupt_requested", text: "Interrupt requested" }))).toBe("已停止");
   expect(noticeLineText(presentNotice({ code: "server_restarted", text: "bosund restarted; the run was cancelled." }))).toBe("守护进程已重启 · 进行中的运行已停止。");
   expect(noticeLineText(presentNotice({ code: "settings_changed" }))).toBe("");
 });
