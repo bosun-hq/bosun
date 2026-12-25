@@ -2071,7 +2071,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn agy_usage_and_acp_stub_subprocesses_verify_env_and_resume() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let now_secs = 1_734_000_000i64;
         let payload = sample_agy_usage_json(now_secs, 0, 0, 0.80, 3600);
@@ -2116,8 +2115,7 @@ exit 1
 "#,
             payload.replace('\'', "'\\''")
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         // 1. Live `agy usage --json` subprocess test + SQLite persistence
         let usage = UsageStore::open_in_memory().unwrap();
@@ -2215,7 +2213,6 @@ exit 1
     #[tokio::test]
     async fn agy_acp_interactive_permission_elicitation_tools_and_thought_level() {
         use crate::approvals::{InteractionBroker, PermissionPolicyStore};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2301,8 +2298,7 @@ done
 "#,
             edit = edit_path.display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -2441,7 +2437,6 @@ done
     #[tokio::test]
     async fn agy_acp_decline_permission_and_elicitation_form() {
         use crate::approvals::{InteractionBroker, PermissionPolicyStore};
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
@@ -2477,8 +2472,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -2599,14 +2593,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&stub, perms).unwrap();
-        }
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = AgyAcpAdapter::new(true);
         let sid = adapter
@@ -2786,7 +2773,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn manual_agy_probe_failure_does_not_burn_cooldown_and_immediate_retry_succeeds() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let usage = UsageStore::open_in_memory().unwrap();
         let now_secs = 1_734_000_000i64;
@@ -2810,10 +2796,7 @@ exit 0
             flag = flag.display(),
             payload = payload.replace('\'', "'\\''"),
         );
-        std::fs::write(&stub, script).unwrap();
-        let mut perms = std::fs::metadata(&stub).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&stub, perms).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         // Attempt 1 (manual): transient CLI failure MUST NOT record manual cooldown!
         let first = fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(now_ms)).await;
@@ -2844,7 +2827,6 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn every_failed_reading_keeps_the_last_numbers_and_says_why() {
-        use std::os::unix::fs::PermissionsExt;
         use QuotaErrorReason::*;
         let dir = tempfile::tempdir().unwrap();
         let usage = UsageStore::open_in_memory().unwrap();
@@ -2879,13 +2861,11 @@ exit 0
         for (i, (script, expected)) in cases.into_iter().enumerate() {
             at += 1_000;
             let stub = dir.path().join(format!("agy{i}"));
-            std::fs::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
-            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&stub, format!("#!/bin/sh\n{script}\n")).unwrap();
             check(fetch_agy_quota(&stub, "1.5.25", &usage, true, Some(at)).await, expected, at);
         }
         let silent = dir.path().join("silent");
-        std::fs::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
-        std::fs::set_permissions(&silent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&silent, "#!/bin/sh\nexec sleep 30\n").unwrap();
         let (reason, _) = run_agy_usage(&silent, Duration::from_millis(200)).await.unwrap_err();
         assert_eq!(reason, Timeout);
         check(fetch_agy_quota(Path::new("/nonexistent/agy"), "1.5.25", &usage, true, Some(at + 1)).await, Failed, at + 1);

@@ -2,7 +2,6 @@ use super::*;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use crate::runtimes::SessionLoss;
 use crate::thread_ops::RunFailure;
-use std::os::unix::fs::PermissionsExt;
 
 mod acp;
 mod auto;
@@ -38,8 +37,7 @@ impl Fixture {
     fn new(cases: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("agy");
-        std::fs::write(&stub, format!("{HELPERS}{cases}\n  esac\ndone\n")).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, format!("{HELPERS}{cases}\n  esac\ndone\n")).unwrap();
         let permissions =
             Arc::new(PermissionPolicyStore::open(dir.path(), "dev", PermissionMode::FullAccess).unwrap());
         let broker = Arc::new(InteractionBroker::new("dev", Some(Arc::clone(&permissions))));

@@ -121,7 +121,6 @@ impl Watch {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn a_new_cli_an_update_and_a_sign_in_are_noticed_at_the_next_check() {
@@ -141,8 +140,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let install = |text: &str| {
             let new = bin.join("agy.new");
-            std::fs::write(&new, text).unwrap();
-            std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_program::write(&new, text).unwrap();
             std::fs::rename(&new, bin.join("agy")).unwrap();
         };
         if find_runtime_binary(RuntimeId::Agy, home).is_none() {

@@ -5,7 +5,6 @@ use super::*;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
 use crate::native_fork_claude::project_key;
 use crate::protocol::ModelEffort;
-use std::os::unix::fs::PermissionsExt;
 
 const CLI: &str = r#"#!/bin/sh
 here="$(dirname "$0")"
@@ -42,8 +41,7 @@ impl Thread {
     async fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("claude");
-        std::fs::write(&stub, CLI).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, CLI).unwrap();
         let folder = project_key(&std::fs::canonicalize(dir.path()).unwrap()).unwrap();
         std::fs::write(dir.path().join("folder"), &folder).unwrap();
         std::fs::create_dir_all(dir.path().join("state/projects").join(folder)).unwrap();

@@ -3354,7 +3354,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_app_server_adapter_idle_release_and_thread_resume() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex.sh");
         let script = r#"#!/bin/sh
@@ -3381,8 +3380,7 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = CodexAdapter::new();
         let tid = adapter
@@ -3431,7 +3429,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_interactive_approvals_questions_tools_effort_fast_and_attachments() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-interactive.sh");
@@ -3504,8 +3501,7 @@ done
             cwd = dir.path().display(),
             target = edit_target.display(),
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3748,7 +3744,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_send_turn_propagates_live_mode_override_and_auto_approves_mid_turn() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let home = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-live-mode.sh");
@@ -3795,8 +3790,7 @@ done
 "#,
             cwd = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let store = Arc::new(
             PermissionPolicyStore::open(home.path(), "dev_host", PermissionMode::FullAccess)
@@ -3869,7 +3863,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_v0177_textless_reasoning_summary_auto_multisegment_and_failed_readonly_command() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let stub = dir.path().join("fake-codex-v0177.sh");
         let script = format!(
@@ -3915,8 +3908,7 @@ done
 "#,
             cwd = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let adapter = CodexAdapter::new();
         adapter
@@ -3994,7 +3986,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_injects_bosun_mcp_and_routes_elicitation_through_signed_broker() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let log_file = dir.path().join("codex-rpc.log");
         let stub = dir.path().join("fake-codex-mcp");
@@ -4038,8 +4029,7 @@ done
             log = log_file.display(),
             gate_dir = dir.path().display()
         );
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let broker = Arc::new(InteractionBroker::new("dev_host", None));
         let perms = Arc::new(
@@ -4218,7 +4208,6 @@ done
     #[cfg(unix)]
     #[tokio::test]
     async fn codex_external_mcp_approval_binds_live_item_and_is_explicit_once() {
-        use std::os::unix::fs::PermissionsExt;
 
         const THREAD: &str = "thr_external_mcp";
         const NATIVE: &str = "codex_native_external";
@@ -4500,8 +4489,7 @@ while IFS= read -r line; do
   esac
 done
 "#));
-        std::fs::write(&stub, script).unwrap();
-        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_program::write(&stub, script).unwrap();
 
         let perms = Arc::new(
             PermissionPolicyStore::open(dir.path(), "dev_host", PermissionMode::FullAccess)

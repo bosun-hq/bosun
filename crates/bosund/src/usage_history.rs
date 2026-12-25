@@ -9422,23 +9422,9 @@ mod tests {
         assert_eq!(parse_http1_response(huge_body.as_bytes()).unwrap_err(), "响应过大");
     }
 
-    /// Another test that starts a process at the wrong moment holds a script open for writing a little longer,
-    /// and Linux does not run a file that is.
-    #[cfg(unix)]
-    fn runnable(script: &Path) {
-        for _ in 0..200 {
-            let run = std::process::Command::new(script).stdin(std::process::Stdio::null()).output();
-            if !run.is_err_and(|err| err.kind() == std::io::ErrorKind::ExecutableFileBusy) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn claude_quota_binds_only_a_fresh_verified_login_without_cli_uuid() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let config = dir.path().join(".claude.json");
         let binary = dir.path().join("fixture");
@@ -9463,11 +9449,9 @@ mod tests {
                     }
                 }
             }});
-            fs::write(&binary, format!(
+            crate::test_program::write(&binary, format!(
                 "#!/bin/sh\nread init\necho '{init}'\nread usage || exit 0\n{after_init}\necho '{usage}'\n"
             )).unwrap();
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
-            runnable(&binary);
         };
 
         configure(cli.clone(), ":");
@@ -9511,7 +9495,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_claude_usage_speaks_control_request_initialize_and_get_usage() {
-        use std::os::unix::fs::PermissionsExt;
 
         let dir = tempdir().unwrap();
         let mock_claude = dir.path().join("mock-claude");
@@ -9526,9 +9509,7 @@ echo '{{"type":"control_response","response":{{"request_id":"bosun_usage_get","s
 "#,
             argv_file.display()
         );
-        fs::write(&mock_claude, script).unwrap();
-        fs::set_permissions(&mock_claude, fs::Permissions::from_mode(0o755)).unwrap();
-        runnable(&mock_claude);
+        crate::test_program::write(&mock_claude, script).unwrap();
 
         let res = probe_claude_usage(&mock_claude, Some("DEV@example.com"), 5)
             .await

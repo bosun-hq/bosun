@@ -2,7 +2,6 @@
 
 use super::*;
 use crate::approvals::{InteractionBroker, PermissionPolicyStore};
-use std::os::unix::fs::PermissionsExt;
 
 /// Answers the handshake, and runs `cases` (shell `case` arms on `$line`, with `$id`) first.
 fn fake(dir: &Path, cases: &str) -> RuntimeSessionConfig {
@@ -27,8 +26,7 @@ done
 echo closed >> trace
 "#
     );
-    std::fs::write(&stub, script).unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_program::write(&stub, script).unwrap();
     RuntimeSessionConfig {
         thread_id: "thr_1".to_owned(),
         cwd: dir.to_path_buf(),
