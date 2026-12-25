@@ -2068,6 +2068,7 @@ function BosunShell({
                   detailsShown={showsDetails}
                   findOpen={findOpen}
                   activeRightArtifactId={activeRightArtifactId}
+                  activeRightChildId={activeRightChildId}
                   {...paneDraftProps(focusedPane.id, effectiveThreadId)}
                   onCloseFind={() => setFindOpen(false)}
                   onBack={() => setActiveThreadId(null)}
@@ -2115,6 +2116,7 @@ function BosunShell({
                             detailsShown={showsDetails && paneFocused}
                             findOpen={findOpen && paneFocused}
                             activeRightArtifactId={paneFocused ? activeRightArtifactId : null}
+                            activeRightChildId={paneFocused ? activeRightChildId : null}
                             {...paneDraftProps(pane.id, paneThreadId)}
                             paneId={pane.id}
                             paneFocused={paneFocused}
@@ -2253,6 +2255,7 @@ function BosunShell({
                     secondary
                     focusSeq={rightChildFocusSeq}
                     activeRightArtifactId={activeRightArtifactId}
+                    activeRightChildId={activeRightChildId}
                     {...paneDraftProps("right-split", child.threadId)}
                     onBack={() => changePanel(activeSnapshot.summary.id, cur => closeTab(cur, `child:${child.threadId}`))}
                     onOpenThread={id => openThread(id)}

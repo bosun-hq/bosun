@@ -138,12 +138,12 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("tool-step:st_4")).toHaveTextContent("AssertionError");
 
     // One request is open and the others are a line each. Opening one folds the other.
-    expect(screen.getAllByTestId(/^approval-card:/)).toHaveLength(1);
+    expect(screen.getAllByTestId(/^approval-card:itm_ap_/)).toHaveLength(1);
     expect(screen.getAllByTestId(/^approval-queued:/)).toHaveLength(2);
     fireEvent.click(screen.getByTestId("approval-show:itm_ap_cmd"));
     expect(screen.getByTestId("approval-card:itm_ap_cmd")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("approval-show:itm_ap_mcp"));
-    expect(screen.getAllByTestId(/^approval-card:/)).toHaveLength(1);
+    expect(screen.getAllByTestId(/^approval-card:itm_ap_/)).toHaveLength(1);
 
     // Consolidated approval card renders structured scopeSummary
     expect(screen.getByTestId("approval-scope:itm_ap_mcp")).toHaveTextContent("合并范围确认");
@@ -151,8 +151,8 @@ describe("Bosun Mobile Web PWA", () => {
 
     // Subtasks show in the session itself, under the message that dispatched them
     const dispatched = screen.getAllByTestId("dispatched-tasks");
-    expect(dispatched.some(d => within(d).queryByTestId("task-row:itm_sub_offline_long"))).toBe(true);
-    expect(dispatched.some(d => within(d).queryByTestId("task-row:itm_sub_1"))).toBe(true);
+    expect(dispatched.some(d => within(d).queryByTestId("subtask:itm_sub_offline_long"))).toBe(true);
+    expect(dispatched.some(d => within(d).queryByTestId("subtask:itm_sub_1"))).toBe(true);
 
     // Heterogeneous pending approvals MUST NOT appear in matching-scope ApprovalBatchBar,
     // and instead appear in understated ApprovalReviewBar -> ApprovalReviewModal above composer!

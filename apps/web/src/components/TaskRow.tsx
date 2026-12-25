@@ -187,7 +187,7 @@ export function TaskAsks({
 }
 
 /** The conversations of the attempts before the current one. */
-function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
+export function EarlierAttempts({ task, onOpenThread }: { task: WorkTask; onOpenThread: (threadId: ThreadId) => void }) {
   const [open, setOpen] = useState(false);
   const attempts = task.earlierAttempts ?? [];
   if (attempts.length === 0) return null;
