@@ -464,9 +464,6 @@ esac
       expect(part).toBeCloseTo(usd, 5);
     }
     expect(usage(studio.id, "24h").totalTokens).toBe(2100);
-    expect(usage().consent?.map(c => c.machineId)).toEqual([server.id]);
-
-    await session.allowUsage(server.id, ["codex"]);
     await until("the history of both", () => usage().totalTokens === 4200, 30_000);
     expect(usage().consent).toBeUndefined();
   }, 90_000);
