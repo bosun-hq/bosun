@@ -694,8 +694,18 @@ fn add_newer_claude_models(rows: &mut Vec<Value>) {
     }
 }
 
+/// The models to offer from the ones that a Claude Code listed in its `initialize` answer. Every reader of that list
+/// goes through here. `settings` is the answer to `get_settings`, where the reader asked for it.
+pub fn read_claude_models(mut rows: Vec<Value>, settings: Option<&Value>) -> Option<Vec<RuntimeModel>> {
+    add_newer_claude_models(&mut rows);
+    if let Some(settings) = settings {
+        super::effort_caps::apply(&mut rows, settings);
+    }
+    normalize_claude_models(&rows)
+}
+
 /// Normalizes Claude SDK `initialize` `response.models` into `RuntimeModel`s.
-pub fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
+fn normalize_claude_models(rows: &[Value]) -> Option<Vec<RuntimeModel>> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
@@ -866,16 +876,10 @@ async fn probe_claude_models_inner(binary: &Path) -> Option<Vec<RuntimeModel>> {
             break;
         }
     }
-    if let Some(models) = raw_models.as_mut() {
-        add_newer_claude_models(models);
-        if let Some(settings) = &settings {
-            super::effort_caps::apply(models, settings);
-        }
-    }
 
     let _ = child.kill().await;
     let _ = child.wait().await;
-    raw_models.as_deref().and_then(normalize_claude_models)
+    raw_models.and_then(|models| read_claude_models(models, settings.as_ref()))
 }
 
 // ---------------------------------------------------------------------------
@@ -1325,15 +1329,14 @@ done
             add_newer_claude_models(&mut rows);
             rows.iter().map(|row| row["value"].as_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
-        let mut old = vec![
+        let old = vec![
             row("default", "claude-opus-5-5"), row("opus", "claude-opus-5-5"), row("fable", "claude-fable-5-2"),
             row("sonnet", "claude-sonnet-5-5-20261101"), row("claude-opus-4-8", "claude-opus-4-8"),
         ];
         assert_eq!(ids(old.clone()), [
             "default", "opus", "claude-opus-5-6", "fable", "sonnet", "claude-sonnet-5-6", "claude-opus-4-8",
         ]);
-        add_newer_claude_models(&mut old);
-        let models = normalize_claude_models(&old).unwrap();
+        let models = read_claude_models(old, None).unwrap();
         let opus = models.iter().find(|model| model.id == "claude-opus-5-6").unwrap();
         assert_eq!(opus.label, "Opus 5.6");
         assert_eq!(opus.efforts, Some(vec![ModelEffort::Low, ModelEffort::High]));
