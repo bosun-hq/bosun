@@ -29,7 +29,7 @@ it("shows a declined task as declined, without a check and without a retry", () 
   render(<Both />);
   for (const row of screen.getAllByTestId(`task-row:${declined.id}`)) {
     expect(within(row).getByTestId(`task-status:${declined.id}`)).toHaveTextContent("已拒绝");
-    const icon = within(row).getByRole("img", { name: "已结束，没有完成" });
+    const icon = within(row).getByRole("img", { name: "没有完成" });
     expect(icon.querySelector(".bosun-task-icon__check")).toBeNull();
     expect(within(row).queryByText(/重试/)).toBeNull();
   }

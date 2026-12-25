@@ -871,6 +871,50 @@ describe("records of a project", () => {
   });
 });
 
+test("what an agent wrote keeps its name after the thread switches to another one, live and after a restart", async () => {
+  const h = await createLiveHarness();
+  const ts = Date.now();
+  const header = (runtime: string, runtimeEpoch: number) => ({
+    item: "itm_thread", kind: "thread", status: "completed", ts: ts + runtimeEpoch * 10,
+    data: { title: "主线程", machine: h.machineId, runtime, runtimeEpoch, mode: "auto_edit", project: null },
+  });
+  const turn = (run: string, runtime: string, at: number) => [
+    { item: run, kind: "run", run, status: "completed", ts: ts + at, data: { runtime } },
+    { item: `ans_${run}`, kind: "assistant_message", run, status: "completed", ts: ts + at + 1, data: { markdown: runtime } },
+    {
+      item: `ask_${run}`, kind: "question", run, status: "completed", ts: ts + at + 2,
+      data: { request: `ask_${run}`, questions: [{ id: "q", question: "继续？", options: [{ label: "是" }] }] },
+    },
+  ];
+  h.seal(header("claude", 0));
+  for (const body of turn("run_1", "claude", 1)) h.seal(body);
+  const names = (session: ReturnType<typeof h.createSession>) =>
+    Object.fromEntries((session.thread(h.threadId)?.items ?? []).flatMap(i => (i.kind === "assistant" || i.kind === "question" ? [[i.id, i.runtime]] : [])));
+  const check = async (session: ReturnType<typeof h.createSession>) => {
+    await h.waitUntil(() => "ask_run_2" in names(session));
+    expect(session.thread(h.threadId)!.summary.location.runtime).toBe("Codex");
+    expect(names(session)).toEqual({ ans_run_1: "Claude Code", ask_run_1: "Claude Code", ans_run_2: "Codex", ask_run_2: "Codex" });
+  };
+
+  const session = h.createSession();
+  try {
+    await session.start();
+    await h.waitUntil(() => "ask_run_1" in names(session));
+    h.pushLive(h.seal(header("codex", 1)));
+    for (const body of turn("run_2", "codex", 11)) h.pushLive(h.seal(body));
+    await check(session);
+  } finally {
+    session.close();
+  }
+  const restored = h.createSession();
+  try {
+    await restored.start();
+    await check(restored);
+  } finally {
+    restored.close();
+  }
+});
+
 test("a task that never ran says so in the user's language, from its state and not from the text for the agent", async () => {
   const h = await createLiveHarness();
   const ts = Date.now();

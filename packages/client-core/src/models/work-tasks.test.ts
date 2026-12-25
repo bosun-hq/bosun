@@ -189,7 +189,7 @@ describe("buildWorkTasks", () => {
     expect(tasks.get("root")).toMatchObject({ status: "running", requests: [] });
   });
 
-  it("maps every session to one of the five states", () => {
+  it("maps every session to a state", () => {
     const status = (extra: Partial<ThreadSummary>) => tasksById({ threads: [thread("root", extra)] }).get("root")!.status;
     expect(status({ waiting: ["question"] })).toBe("needs_you");
     expect(status({ running: true, badge: "running" })).toBe("running");
@@ -205,9 +205,8 @@ describe("buildWorkTasks", () => {
     expect(task({ state: "paused" })).toMatchObject({ status: "running", note: "已暂停" });
     expect(task({ state: "running", machineOnline: false })).toMatchObject({ status: "running" });
     expect(task({ state: "done" }).status).toBe("done");
-    expect(task({ state: "done" }).unfinished).toBeUndefined();
-    expect(task({ state: "cancelled" })).toMatchObject({ status: "done", note: "已取消", unfinished: true });
-    expect(task({ state: "declined" })).toMatchObject({ status: "done", note: "已拒绝", unfinished: true });
+    expect(task({ state: "cancelled" })).toMatchObject({ status: "ended", note: "已取消" });
+    expect(task({ state: "declined" })).toMatchObject({ status: "ended", note: "已拒绝" });
     expect(task({ state: "not_started", errorDetail: "过期了" })).toMatchObject({ status: "needs_you", note: "没有启动", latest: "过期了" });
   });
 
@@ -215,7 +214,7 @@ describe("buildWorkTasks", () => {
     const task = (updatedAt: number) =>
       tasksById({ threads: [thread("root", { updatedAt })], subtasks: [subtask("s", { parentThreadId: "root", state: "failed", updatedAt: 200 })] }).get("s")!;
     expect(task(200)).toMatchObject({ status: "needs_you", note: "失败" });
-    expect(task(300)).toMatchObject({ status: "done", note: "失败", unfinished: true });
+    expect(task(300)).toMatchObject({ status: "ended", note: "失败" });
   });
 
   it("treats a pending check as running, and a failed one as waiting for the user until the session moves on", () => {

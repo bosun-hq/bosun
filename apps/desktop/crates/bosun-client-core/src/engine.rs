@@ -4292,6 +4292,9 @@ impl ClientEngine {
                         context_limit_tokens: 200_000,
                         run_usage: vec![],
                         changed_files: vec![],
+                        item_runtimes: Default::default(),
+                        item_runs: Default::default(),
+                        run_runtimes: Default::default(),
                     };
 
                     if !d.state.threads.iter().any(|t| t.id == thread_id) {
@@ -12107,6 +12110,9 @@ fn restore_verified_state_from_store(
                 context_limit_tokens: 200_000,
                 run_usage: vec![],
                 changed_files: vec![],
+                item_runtimes: Default::default(),
+                item_runs: Default::default(),
+                run_runtimes: Default::default(),
             },
         );
 
@@ -12434,6 +12440,9 @@ fn apply_verified_record_body(
     let ts = body.get("ts").and_then(Value::as_i64).unwrap_or_else(now_ms);
     let data = body.get("data").cloned().unwrap_or_else(|| json!({}));
 
+    // Some of the kinds below take `data` with them.
+    let runtime = data.get("runtime").and_then(Value::as_str).and_then(parse_wire_runtime_id);
+
     let machine_name = d
         .state
         .machines
@@ -12502,6 +12511,9 @@ fn apply_verified_record_body(
                 context_limit_tokens: 200_000,
                 run_usage: vec![],
                 changed_files: vec![],
+                item_runtimes: Default::default(),
+                item_runs: Default::default(),
+                run_runtimes: Default::default(),
             },
         );
         if listed && d.state.selected_thread_id.is_none() {
@@ -13802,6 +13814,10 @@ fn apply_verified_record_body(
         _ => {}
     }
 
+    if let Some(detail) = d.thread_details.get_mut(thread_id) {
+        let run = body.get("run").and_then(Value::as_str);
+        detail.attribute_record(kind, &item_id, run, runtime);
+    }
     recompute_attention(&mut d.state, &d.thread_details);
     sync_selected_if_matches(d, thread_id);
 }

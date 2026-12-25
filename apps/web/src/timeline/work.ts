@@ -121,6 +121,22 @@ export function settleStops(items: readonly TimelineItem[], working: boolean): r
 }
 
 /**
+ * Puts the note about a switch of agents above the turn that the new agent answered first. The machine writes it when that
+ * turn is over, because only then it knows that the new agent has the conversation.
+ */
+export function switchesInPlace(items: readonly TimelineItem[]): readonly TimelineItem[] {
+  const isSwitch = (item: TimelineItem) => item.kind === "notice" && item.code === "runtime_handoff";
+  if (!items.some(isSwitch)) return items;
+  const out: TimelineItem[] = [];
+  for (const item of items) {
+    const turn = isSwitch(item) ? out.findLastIndex(startsTurn) : -1;
+    if (turn < 0) out.push(item);
+    else out.splice(turn, 0, item);
+  }
+  return out;
+}
+
+/**
  * The rows of a thread. Commands, tools and thoughts that follow each other are one row, and so are file changes. A row has
  * the ID of the first thing in it, so it stays the same row while it grows. `working` is whether the thread has a turn that
  * runs: what says "running" anywhere else never said how it ended.

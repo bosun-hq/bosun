@@ -374,6 +374,8 @@ interface RustThreadDetail {
   contextLimitTokens?: number;
   runUsage?: { id: string; tsMs: number; input: number; cachedInput: number; output: number; costMicros?: number | null }[];
   changedFiles?: string[];
+  /** The agents of the items that the thread's current agent did not write. */
+  itemRuntimes?: Record<string, string>;
 }
 
 interface RustAppState {
@@ -1505,6 +1507,8 @@ export class DesktopBridgeDataSource implements BosunDataSource {
       const kind = String(raw.kind ?? "");
       const id = String(raw.id ?? "");
       const ts = Number(raw.ts_ms ?? raw.tsMs ?? Date.now());
+      const earlier = detail.itemRuntimes?.[id];
+      const runtime = earlier === undefined ? summary.location.runtime : runtimeMeta(normalizeRuntimeId(earlier)).label;
       if (kind === "user_message") {
         items.push({
           kind: "user",
@@ -1522,6 +1526,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           md: String(raw.markdown ?? ""),
           streaming: Boolean(raw.streaming),
           ...(raw.interrupted ? { interrupted: true } : {}),
+          runtime,
           ts,
         });
       } else if (kind === "reasoning") {
@@ -1648,7 +1653,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           ...(typeof raw.profile === "string" && raw.profile ? { profile: raw.profile } : {}),
           ...(raw.once_only === true ? { onceOnly: true } : {}),
           type: approvalType,
-          who: `${summary.location.runtime} · ${summary.location.machineName}`,
+          who: `${runtime} · ${summary.location.machineName}`,
           cwd: typeof raw.cwd === "string" ? raw.cwd : "",
           command,
           ...(raw.command_complete === true && raw.approval_type === "command" && raw.command === command
@@ -1688,7 +1693,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "question",
           id: requestId,
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           state: raw.skipped ? "skipped" : raw.answered || this.replyIsOnItsWay(threadId, raw) ? "answered" : "waiting",
           ...(raw.follow_up === true ? { followUp: true as const } : {}),
           questions: signedQuestions.length > 0 ? signedQuestions : [
@@ -1761,7 +1766,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
             ? { planHash: String(raw.plan_hash ?? raw.planHash) }
             : {}),
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           title: String(raw.title ?? "执行计划"),
           steps,
           ...(rawDecisions && rawDecisions.length > 0 ? { decisions: rawDecisions } : {}),
@@ -1795,7 +1800,7 @@ export class DesktopBridgeDataSource implements BosunDataSource {
           kind: "secret",
           id: requestId,
           machine: summary.location.machineName,
-          runtime: summary.location.runtime,
+          runtime,
           label: String(raw.env_name ?? raw.envName ?? "SECRET"),
           reason: String(raw.description ?? ""),
           ...(typeof url === "string" && url ? { url } : {}),

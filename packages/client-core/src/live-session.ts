@@ -313,6 +313,10 @@ interface ThreadRunState {
   latestRunPos: ReadPosition | null;
   /** Fallback for streams that emit assistant frames/records without `kind: "run"` records. */
   untrackedStreaming: boolean;
+  /** The agent that each run used. */
+  runtimes: Map<string, RuntimeLabel>;
+  /** The run that each item belongs to. */
+  itemRuns: Map<string, string>;
 }
 
 function isActiveRunStatus(status: string | undefined): boolean {
@@ -3301,7 +3305,7 @@ export class WebLiveSession implements BosunDataSource {
   private runStateOf(threadId: ThreadId): ThreadRunState {
     let rs = this.threadRuns.get(threadId);
     if (!rs) {
-      rs = { runs: new Map(), latestRunId: null, latestRunPos: null, untrackedStreaming: false };
+      rs = { runs: new Map(), latestRunId: null, latestRunPos: null, untrackedStreaming: false, runtimes: new Map(), itemRuns: new Map() };
       this.threadRuns.set(threadId, rs);
     }
     return rs;
@@ -4021,8 +4025,24 @@ export class WebLiveSession implements BosunDataSource {
     }
   }
 
+  /** Names the agent whose run an item belongs to, which is not the thread's current one after a switch. */
+  private attributeItem(threadId: ThreadId, item: TimelineItem): void {
+    const state = this.runStateOf(threadId);
+    const run = state.itemRuns.get(item.id);
+    const runtime = run === undefined ? undefined : state.runtimes.get(run);
+    if (runtime && (item.kind === "assistant" || item.kind === "question" || item.kind === "plan_review" || item.kind === "secret")) {
+      item.runtime = runtime;
+    }
+  }
+
   private projectRun(snap: ThreadSnapshot, body: RecordBody, pos: ReadPosition): void {
     const threadId = snap.summary.id;
+    const { runtimes } = this.runStateOf(threadId);
+    if (typeof body.data?.runtime === "string" && !runtimes.has(body.item)) {
+      runtimes.set(body.item, runtimeMeta(normalizeLiveRuntimeId(body.data.runtime)).label);
+      // A replay can bring a run after its items.
+      for (const item of snap.items) this.attributeItem(threadId, item);
+    }
     const streamState = this.streamStateOf(threadId);
     const known = this.threadRuns.get(threadId)?.runs.get(body.item);
     if (known && compareReadPosition(pos, known.pos) < 0) return;
@@ -4103,6 +4123,8 @@ export class WebLiveSession implements BosunDataSource {
       ...(snap.summary.location.path ? { projectPath: snap.summary.location.path } : {}),
     });
     if (mapped) {
+      if (typeof body.run === "string") this.runStateOf(threadId).itemRuns.set(mapped.id, body.run);
+      this.attributeItem(threadId, mapped);
       if (!this.admitItemPosition(threadId, mapped.id, pos, first)) {
         // The newer version stays, but its place can move up once its first record is known.
         const shown = snap.items.find(entry => entry.id === mapped.id);

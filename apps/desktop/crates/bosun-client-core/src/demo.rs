@@ -528,6 +528,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
             "apps/desktop/crates/bosun-protocol/src/identity.rs".into(),
             "apps/desktop/crates/bosun-client-core/src/engine.rs".into(),
         ],
+        item_runtimes: Default::default(),
+        item_runs: Default::default(),
+        run_runtimes: Default::default(),
     };
 
     let thr2_summary = ThreadSummaryView {
@@ -585,6 +588,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         context_limit_tokens: 272_000,
         run_usage: vec![],
         changed_files: vec!["apps/web/src/components/Composer.tsx".into()],
+        item_runtimes: Default::default(),
+        item_runs: Default::default(),
+        run_runtimes: Default::default(),
     };
 
     let thr3_summary = ThreadSummaryView {
@@ -642,6 +648,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         context_limit_tokens: 200_000,
         run_usage: vec![],
         changed_files: vec![],
+        item_runtimes: Default::default(),
+        item_runs: Default::default(),
+        run_runtimes: Default::default(),
     };
 
     let thr4_summary = ThreadSummaryView {
@@ -688,6 +697,9 @@ pub(crate) fn build_demo_world() -> DemoWorld {
         context_limit_tokens: 200_000,
         run_usage: vec![],
         changed_files: vec![],
+        item_runtimes: Default::default(),
+        item_runs: Default::default(),
+        run_runtimes: Default::default(),
     };
 
     let subtasks = vec![

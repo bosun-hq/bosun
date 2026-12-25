@@ -125,6 +125,10 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         context_limit_tokens,
         changed_files,
         run_usage,
+        item_runtimes,
+        // The window never gets these.
+        item_runs: _,
+        run_runtimes: _,
     } = detail;
     ThreadDetailView {
         summary: summary.clone(),
@@ -138,6 +142,9 @@ fn without_timeline(detail: &ThreadDetailView) -> ThreadDetailView {
         context_limit_tokens: *context_limit_tokens,
         changed_files: changed_files.clone(),
         run_usage: run_usage.clone(),
+        item_runtimes: item_runtimes.clone(),
+        item_runs: HashMap::new(),
+        run_runtimes: HashMap::new(),
     }
 }
 

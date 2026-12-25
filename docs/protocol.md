@@ -6143,9 +6143,8 @@ attempt runs on and drops any profile an earlier attempt carried.
   its inherited ceiling, the requested `mode` or the target cap is
   `read_only`, the source refuses with `unsupported_target`; a wider one
   is narrowed to `approval_required`.
-- **Source consent.** The mode of an `auto_edit` or `full_access` caller is
-  the consent, so no approval is raised. For any other caller the spawn
-  approval is always raised for a profile attempt. Its action `input`
+- **Source consent.** The spawn approval is always raised for a profile
+  attempt, whatever the caller's mode and also on its own machine. Its action `input`
   includes `profile`, and the `approval_request` carries the same
   `profile` beside the action. A signed `approve` must carry `profile`
   equal to it; a missing or different value is `bind_mismatch`, and so is
