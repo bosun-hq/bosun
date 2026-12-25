@@ -11103,6 +11103,8 @@ async fn handle_local_ipc_request(
                     if target_machine != dev {
                         return LocalIpcResponse::err("unsupported_target");
                     }
+                    let (clean_model, clean_effort) =
+                        shared.subtask_settings(&parent_tid, &target_machine, rt, clean_model, clean_effort);
                     let parsed_mode = mode
                         .as_deref()
                         .and_then(|s| parse_permission_mode_strict(s).ok())

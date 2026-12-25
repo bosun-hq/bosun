@@ -83,7 +83,49 @@ impl RunSettings {
     }
 }
 
+/// What a subtask runs with that names no model, from its `parent` on the same runtime. It must not fail where
+/// the default model would have run, so a model that is not offered, or that lacks the asked `effort`, is left out.
+fn inherited(parent: RunSettings, effort: Option<String>, models: &[RuntimeModel]) -> (Option<String>, Option<String>) {
+    let Some(model) = parent.model.as_ref() else {
+        return (None, effort.or_else(|| parent.effort_str()));
+    };
+    let entry = models.iter().find(|entry| entry.id == *model);
+    let has_effort = |effort: &str| {
+        let offered = entry.and_then(|entry| entry.efforts.as_ref());
+        models.is_empty() || offered.is_some_and(|all| all.iter().any(|one| model_effort_wire_str(*one) == effort))
+    };
+    let offered = models.is_empty() || entry.is_some();
+    if !offered || effort.as_deref().is_some_and(|effort| !has_effort(effort)) {
+        return (None, effort);
+    }
+    let effort = effort.or_else(|| parent.effort_str().filter(|effort| has_effort(effort)));
+    (parent.model, effort)
+}
+
 impl EngineShared {
+    /// The model and effort of a new subtask of `parent`. Without a model of its own it takes those of its
+    /// parent, if it runs on the same machine and runtime.
+    pub(crate) fn subtask_settings(
+        &self,
+        parent: &str,
+        target: &str,
+        runtime: RuntimeId,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if model.is_some() || target != self.identity.device {
+            return (model, effort);
+        }
+        let parent = {
+            let threads = self.threads.lock().unwrap();
+            threads.get(parent).filter(|state| state.runtime == runtime).map(RunSettings::of)
+        };
+        match parent {
+            Some(parent) => inherited(parent, effort, &self.models_of(runtime)),
+            None => (None, effort),
+        }
+    }
+
     /// The models that `runtime` offers, or none while they are unknown.
     pub(crate) fn models_of(&self, runtime: RuntimeId) -> Vec<RuntimeModel> {
         let runtimes = self.cached_runtimes.lock().unwrap();
@@ -124,5 +166,24 @@ mod tests {
         let new = RunSettings::default();
         assert_eq!(new.patched(&json!({}), &models()).unwrap(), settings("big", ModelEffort::High, false));
         assert_eq!(big.patched(&json!({ "model": "other" }), &[]).unwrap(), settings("other", ModelEffort::High, true));
+    }
+
+    #[test]
+    fn a_subtask_takes_from_its_parent_only_what_can_run() {
+        let own = |effort: &str| Some(effort.to_owned());
+        let taken = |parent: &RunSettings, effort, models: &[RuntimeModel]| {
+            let (model, effort) = inherited(parent.clone(), effort, models);
+            (model.unwrap_or_default(), effort.unwrap_or_default())
+        };
+        let pair = |model: &str, effort: &str| (model.to_owned(), effort.to_owned());
+        let small = settings("small", ModelEffort::Low, false);
+        assert_eq!(taken(&small, None, &models()), pair("small", "low"));
+        assert_eq!(taken(&settings("big", ModelEffort::High, true), own("low"), &models()), pair("big", "low"));
+        // The asked effort counts more than the parent's model.
+        assert_eq!(taken(&small, own("high"), &models()), pair("", "high"));
+        assert_eq!(taken(&settings("small", ModelEffort::Max, false), None, &models()), pair("small", ""));
+        assert_eq!(taken(&settings("gone", ModelEffort::Low, false), None, &models()), pair("", ""));
+        assert_eq!(taken(&settings("gone", ModelEffort::Low, false), None, &[]), pair("gone", "low"));
+        assert_eq!(taken(&RunSettings { effort: Some(ModelEffort::Low), ..Default::default() }, None, &models()), pair("", "low"));
     }
 }
