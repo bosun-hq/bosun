@@ -3740,7 +3740,8 @@ export class WebLiveSession implements BosunDataSource {
       return;
     }
     // Bosun's own upkeep is not something that happened in the thread.
-    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context";
+    const upkeep = body.kind === "workspace" || body.kind === "workspace_attachment" || body.kind === "project_context"
+      || (body.kind === "notice" && body.data.code === "worktree_cleaned");
     if (!upkeep) snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
@@ -4764,7 +4765,11 @@ export class WebLiveSession implements BosunDataSource {
     });
 
     // The new Thread names the ticket, so this is only for the main chat's agent. A machine that is off reads it later.
-    if (input.home && input.ticket) void this.closeTicket(input.home, input.ticket, descriptor.thread).catch(() => {});
+    const closeTicket = () => {
+      if (input.home && input.ticket) void this.closeTicket(input.home, input.ticket, descriptor.thread).catch(() => {});
+    };
+    // Without a brief on the machine, only the first message carries the text. Until it is sent, the ticket is its only copy.
+    if (keepsBrief) closeTicket();
 
     const machine = this.machinesMap.get(input.machineId);
     const projectObj = input.projectId ? machine?.projects.find(p => p.id === input.projectId) : undefined;
@@ -4816,8 +4821,14 @@ export class WebLiveSession implements BosunDataSource {
         await this.sendMessage(descriptor.thread, text, input.attachments);
       }
     } catch (err) {
+      const created = this.threadsMap.get(descriptor.thread)?.summary;
+      if (!keepsBrief && created?.ticketId) {
+        delete created.ticketId;
+        this.emit({ type: "threads" });
+      }
       throw new ThreadCreatedError(descriptor.thread, err);
     }
+    if (!keepsBrief) closeTicket();
     return descriptor.thread;
   }
 

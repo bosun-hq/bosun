@@ -50,4 +50,29 @@ describe.each([["desktop", true], ["phone", false]] as const)("usage page on %s"
     expect(screen.getByTestId("usage-capability-notes")).toHaveTextContent("还没有上报历史用量");
     expect(screen.queryByText("US$0.00")).toBeNull();
   });
+
+  it("shows no zero cost for an agent whose usage has no price", () => {
+    const source = new DemoDataSource();
+    const usage = source.usage.bind(source);
+    source.usage = (filter: UsageFilter) => {
+      const data = usage(filter);
+      return {
+        ...data, activeRuntimes: ["Codex", "Claude Code"],
+        buckets: [
+          { key: "2026-12-24", label: "12/24", byRuntimeCost: {}, byRuntimeTokens: { Codex: 10 } },
+          { key: "2026-12-25", label: "12/25", byRuntimeCost: { "Claude Code": 3 }, byRuntimeTokens: { Codex: 10, "Claude Code": 5 } },
+        ],
+      };
+    };
+    show(source, desktop);
+    expect(screen.getByLabelText("Codex 12/24 —")).toBeInTheDocument();
+    expect(screen.getByLabelText("Claude Code 12/24 US$0.00")).toBeInTheDocument();
+    expect(screen.getByLabelText("Claude Code 12/25 US$3.00")).toBeInTheDocument();
+    if (desktop) {
+      fireEvent.click(screen.getByTestId("usage-detail:day"));
+      expect(screen.getByTestId("usage-detail:row:2026-12-24")).toHaveTextContent("—");
+      expect(screen.getByTestId("usage-detail:row:2026-12-25")).toHaveTextContent("US$3.00");
+    }
+    expect(screen.queryByText("US$0.00")).toBeNull();
+  });
 });

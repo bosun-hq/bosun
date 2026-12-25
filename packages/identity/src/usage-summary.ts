@@ -44,6 +44,8 @@ export interface UsageModelBucket {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** The row's part of the cost of its bucket, null without a price. Older writers leave it out. */
+  costUsd?: number | null;
 }
 
 export interface UsageModelBreakdown {
@@ -250,8 +252,12 @@ function readModelBuckets<Key extends "day" | "hour", Start extends string | num
     seen.add(id);
     balance.input -= input;
     balance.output -= output;
+    const { costUsd } = row;
+    const validCost = costUsd === null ||
+      typeof costUsd === "number" && Number.isFinite(costUsd) && costUsd >= 0 && costUsd <= 1e12;
     const parsed = {
       ...{ [key]: start } as Record<Key, Start>, runtime, account, model, input, output, cacheRead, cacheWrite,
+      ...(validCost && { costUsd }),
     };
     if (prior && (parsed[key] > prior[key] || (parsed[key] === prior[key] && compareUsageModelBuckets(prior, parsed) >= 0))) return undefined;
     outputRows.push(parsed);

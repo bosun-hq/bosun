@@ -1,14 +1,14 @@
-import { buildModelChoice, runtimeCatalogs, strictestMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
+import { runtimeCatalogs, strictestMode, type BosunDataSource, type Machine, type ThreadId } from "@bosun/client-core";
+import { startingModel } from "../state/last-model.ts";
 
-/** Starts the main chat of a project without a message, with the first runtime of `machine`. */
+/** Starts the main chat of a project without a message, with the model used last. */
 export async function createProjectChat(
   source: BosunDataSource,
   machine: Machine,
   { projectId, title }: { projectId?: string; title: string },
 ): Promise<ThreadId> {
-  const catalog = runtimeCatalogs(machine)[0];
-  if (!catalog) throw new Error(`${machine.name} 上没有可用的运行时。`);
-  const choice = buildModelChoice(catalog);
+  const choice = startingModel(runtimeCatalogs(machine));
+  if (!choice) throw new Error(`${machine.name} 上没有可用的运行时。`);
   const cap = machine.permissionCaps?.[choice.runtimeId] ?? machine.permissionCap;
   return source.createThread({
     machineId: machine.id,

@@ -480,6 +480,20 @@ describe("TaskOrchestratorModal in a project", () => {
   });
 });
 
+describe("the list on a phone", () => {
+  it("shows the code that the search looks for, and narrows to one machine", () => {
+    setWidth(390);
+    render(<App initialSource={demo} />);
+    fireEvent.click(screen.getByTestId("tab:tasks"));
+    expect(screen.getByTestId("task-meta:thr_web_push")).toHaveTextContent(taskCode("thr_web_push"));
+    fireEvent.click(screen.getByTestId("tasks-machine-filter-btn"));
+    fireEvent.click(screen.getByTestId("tasks-machine-filter:dev_gpu_box_01"));
+    expect(screen.getByTestId("tasks-machine-filter-btn")).toHaveTextContent(demo.machines().find(m => m.id === "dev_gpu_box_01")!.name);
+    expect(screen.getByTestId("task-row:thr_kv_cache")).toBeInTheDocument();
+    expect(screen.queryByTestId("task-row:thr_web_push")).not.toBeInTheDocument();
+  });
+});
+
 describe("requests in the list", () => {
   it("approves a command without opening the Thread", async () => {
     setWidth(1440);

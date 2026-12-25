@@ -15,7 +15,7 @@ use crate::task_store;
 use crate::upgrade::DirectRouteTarget;
 
 /// As long as the relay keeps an undelivered command.
-const KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+pub(crate) const KEEP_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 
 #[derive(Serialize, Deserialize)]
 struct Outgoing {

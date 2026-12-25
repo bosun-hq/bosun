@@ -36,4 +36,6 @@ test("commands that follow each other share a card, and empty thinking does not 
   expect(shown.map(i => i.kind)).toEqual(["tool_run", "reasoning", "tool_run"]);
   expect(shown[0]).toMatchObject({ id: "a", summary: "执行了 2 步", steps: [{ status: "ok" }, { status: "running" }] });
   expect(groupToolRuns(items, false)[0]).toMatchObject({ steps: [{ status: "ok" }, { status: "interrupted" }] });
+  // The items themselves stay as they are.
+  expect(items[0]).toEqual(command("a", "ls"));
 });

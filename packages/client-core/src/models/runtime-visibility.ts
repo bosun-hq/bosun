@@ -203,9 +203,9 @@ export function tightestWindow(
     .map(windows => windows.filter(w => runtimeLimitIsCurrent(w, now) && (w.limited || w.remaining !== null)))
     .filter(windows => windows.length > 0);
   if (!groups.length) return null;
-  const left = groups.flat().flatMap(w => (w.remaining === null ? [] : [w.remaining]));
-  const limited = groups.every(windows => windows.some(w => w.limited));
-  return { remaining: limited || !left.length ? 0 : Math.min(...left), limited };
+  const open = groups.filter(windows => !windows.some(w => w.limited));
+  if (!open.length) return { remaining: 0, limited: true };
+  return { remaining: Math.min(...open.flat().map(w => w.remaining ?? 0)), limited: false };
 }
 
 export function runtimeCatalogs(

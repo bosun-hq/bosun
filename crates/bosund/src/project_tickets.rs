@@ -114,7 +114,7 @@ fn record(ticket: &Ticket) -> RecordBody {
 }
 
 fn all(shared: &EngineShared, chat: &str) -> Result<BTreeMap<String, Ticket>, StoreError> {
-    let tickets = shared.events.records_of_kind(chat, TICKET_KIND)?.into_iter().filter_map(|raw| {
+    let tickets = shared.events.items_of_kind(chat, TICKET_KIND)?.into_iter().filter_map(|raw| {
         let body: RecordBody = serde_json::from_str(&raw).ok()?;
         let ticket: Ticket = serde_json::from_value(body.data).ok()?;
         Some((ticket.id.clone(), ticket))
@@ -136,6 +136,7 @@ fn save(
     chat: &str,
     change: impl FnOnce(&BTreeMap<String, Ticket>) -> Result<Ticket, SaveError>,
 ) -> Result<Ticket, SaveError> {
+    let _ = shared.events.index_items(chat);
     let mut threads = shared.threads.lock().unwrap();
     let state = threads.get_mut(chat).filter(|state| state.is_project_chat()).ok_or(SaveError::Unavailable)?;
     let mut tickets = all(shared, chat).map_err(|_| SaveError::Unavailable)?;

@@ -136,6 +136,63 @@ describe("tickets for later", () => {
     expect(screen.queryByTestId(`ticket:${TICKET}`)).not.toBeInTheDocument();
   });
 
+  const type = (id: string, value: string) => fireEvent.change(screen.getByTestId(id), { target: { value } });
+  const ticket = (id = TICKET) => thread(CHAT).tickets!.find(t => t.id === id)!;
+
+  it("warn before a draft replaces what was written elsewhere", async () => {
+    openTasks();
+    const open = () => fireEvent.click(screen.getByTestId(`ticket-open:${TICKET}`));
+    const elsewhere = (text: string) => act(() => demo.saveTicket(CHAT, { ...ticket(), text }));
+    open();
+    await elsewhere("第一次改");
+    // Nothing was typed, so the window follows.
+    expect(screen.getByTestId("ticket-text")).toHaveValue("第一次改");
+    expect(screen.getByTestId("ticket-save")).toBeDisabled();
+    type("ticket-text", "我写的");
+    fireEvent.click(screen.getByRole("button", { name: "关闭" }));
+    await elsewhere("第二次改");
+    open();
+    expect(screen.getByTestId("ticket-text")).toHaveValue("我写的");
+    expect(screen.getByTestId("ticket-dialog")).toHaveTextContent("刚在别处改过，保存后会以你写的为准");
+    fireEvent.click(screen.getByTestId("ticket-save"));
+    await waitFor(() => expect(screen.queryByTestId("ticket-dialog")).not.toBeInTheDocument());
+    expect(ticket().text).toBe("我写的");
+    open();
+    expect(screen.getByTestId("ticket-dialog")).not.toHaveTextContent("刚在别处改过");
+  });
+
+  it.each([false, true])("can be saved again when the answer to the first save got lost (changed since: %s)", async changed => {
+    openTasks();
+    const real = demo.saveTicket.bind(demo);
+    const save = vi.spyOn(demo, "saveTicket").mockImplementationOnce(async (...args) => {
+      await real(...args);
+      throw new Error("中继断开");
+    });
+    fireEvent.click(screen.getByTestId("project-new-ticket"));
+    type("ticket-title", "支持导出");
+    fireEvent.click(screen.getByTestId("ticket-save"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("中继断开");
+    if (changed) type("ticket-title", "支持导出 CSV");
+    expect(screen.getByTestId("ticket-dialog")).not.toHaveTextContent("刚在别处改过");
+    fireEvent.click(screen.getByTestId("ticket-save"));
+    await waitFor(() => expect(screen.queryByTestId("ticket-dialog")).not.toBeInTheDocument());
+    expect(save).toHaveBeenCalledTimes(changed ? 2 : 1);
+    expect(thread(CHAT).tickets!.filter(t => t.title.startsWith("支持导出")).map(t => t.title)).toEqual([changed ? "支持导出 CSV" : "支持导出"]);
+  });
+
+  it.each([true, false])("give back what the first message carried when it fails (machine keeps briefs: %s)", async keeps => {
+    vi.spyOn(demo, "machines").mockReturnValue(demo.machines().map(m => ({ ...m, supportsThreadBrief: keeps })));
+    vi.spyOn(demo, "createThread").mockImplementationOnce(async input => {
+      const threadId = await DemoDataSource.prototype.createThread.call(demo, { ...input, text: "" });
+      throw Object.assign(new Error("中继断开"), { threadId });
+    });
+    openTasks();
+    const { title, text } = ticket();
+    fireEvent.click(screen.getByTestId(`ticket-start:${TICKET}`));
+    await screen.findByTestId("thread-screen");
+    await waitFor(() => expect(screen.getByTestId("composer-input")).toHaveValue(keeps ? title : `${title}\n\n${text}`));
+  });
+
   it("start on the machine and agent that the user picks", async () => {
     const create = vi.spyOn(demo, "createThread");
     openTasks();

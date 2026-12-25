@@ -49,6 +49,9 @@ pub(crate) const PROJECT_DECISIONS: &str = "project_decisions";
 /// Decision from another machine that a main chat here has received, keyed by decision.
 pub(crate) const PROJECT_DECIDED: &str = "project_decided";
 
+/// Where a thread went on whose rest here was deleted after its move, keyed by thread.
+pub(crate) const MOVED_AWAY: &str = "moved_away";
+
 /// What is known about the Threads that a thread is linked to, keyed by thread.
 pub(crate) const LINKED_THREADS: &str = "linked_threads";
 /// What a thread's native session was told about them.

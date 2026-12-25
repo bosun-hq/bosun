@@ -1,6 +1,5 @@
 use super::*;
 use chrono::Utc;
-use std::os::unix::fs::PermissionsExt;
 use tempfile::tempdir;
 
 struct World {

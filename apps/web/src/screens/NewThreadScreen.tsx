@@ -1,7 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { ArrowLeft, ChevronDown, ChevronRight, Folder, GitBranch, Laptop, Link2 } from "lucide-react";
 import {
-  buildModelChoice,
   buildProjectHomes,
   defaultMachine,
   isMachineOffline,
@@ -22,6 +21,7 @@ import { MobileComposer } from "../components/MobileComposer.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { linkableThreads, LinkThreadsDialog } from "../components/ThreadLinks.tsx";
+import { rememberModel, startingModel } from "../state/last-model.ts";
 
 /** The first line of what the user asked for names the Thread. */
 export function threadTitle(text: string, attachments: readonly PendingAttachment[] = []): string {
@@ -163,8 +163,12 @@ export function NewThreadScreen({
     if (customChoice && catalogs.some(c => c.runtimeId === customChoice.runtimeId)) {
       return customChoice;
     }
-    return catalogs[0] ? buildModelChoice(catalogs[0]) : null;
+    return startingModel(catalogs);
   }, [customChoice, catalogs]);
+  const pickModel = (choice: ModelChoice) => {
+    setCustomChoice(choice);
+    rememberModel(choice);
+  };
 
   const [machineSheetOpen, setMachineSheetOpen] = useState(false);
   const [projectSheetOpen, setProjectSheetOpen] = useState(false);
@@ -224,6 +228,7 @@ export function NewThreadScreen({
     if (!activeMachine || !effectiveChoice) return;
     if (workspaceMode !== "scratch" && !activeProject) return;
     onCreateState?.("creating");
+    rememberModel(effectiveChoice);
     const id = await source.createThread({
       machineId: activeMachine.id,
       ...(workspaceMode !== "scratch" && activeProject ? { projectId: activeProject.id } : {}),
@@ -415,7 +420,7 @@ export function NewThreadScreen({
               {...(onDraftChange ? { onDraftChange } : {})}
               {...(attachments !== undefined ? { attachments } : {})}
               {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-              onModelChange={setCustomChoice}
+              onModelChange={pickModel}
               onModeChange={setPermissionMode}
               onSend={handleCreate}
               {...(activeMachine
@@ -746,7 +751,7 @@ export function NewThreadScreen({
         {...(onDraftChange ? { onDraftChange } : {})}
         {...(attachments !== undefined ? { attachments } : {})}
         {...(onAttachmentsChange ? { onAttachmentsChange } : {})}
-        onModelChange={setCustomChoice}
+        onModelChange={pickModel}
         onModeChange={setPermissionMode}
         onSend={handleCreate}
         {...(activeMachine

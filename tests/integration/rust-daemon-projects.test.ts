@@ -460,6 +460,7 @@ esac
       capabilities: { historyAvailable: true, costAvailable: true },
     });
     expect(usage(studio.id).totalCostUsd).toBeGreaterThan(0);
+    expect(usage(studio.id).models[0]!.costUsd).toBeCloseTo(usage(studio.id).totalCostUsd, 5);
     expect(usage(studio.id, "24h").totalTokens).toBe(2100);
     expect(usage().consent?.map(c => c.machineId)).toEqual([server.id]);
 
