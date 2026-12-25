@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "types": ["bun"], "noEmit": true, "allowImportingTsExtensions": true },
+  "include": ["src/**/*.ts"]
+}
