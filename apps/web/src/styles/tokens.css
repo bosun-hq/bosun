@@ -115,6 +115,7 @@
   --terminal-dim: #a0a6b3;
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
+  --thinking-hot: #f56138;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.04);
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.02);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.06), 0 0 1px rgba(0, 0, 0, 0.1);
@@ -235,6 +236,7 @@
   --terminal-dim: #a0a6b3;
   --terminal-fill: #ffffff1a;
   --terminal-line: #ffffff14;
+  --thinking-hot: #f56138;
   --shadow-default: 0 1px 3px rgba(0, 0, 0, 0.2);
   --shadow-card: 0 2px 8px rgba(0, 0, 0, 0.18);
   --shadow-popover: 0 12px 24px -4px rgba(0, 0, 0, 0.32), 0 0 1px rgba(255, 255, 255, 0.08);

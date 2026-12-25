@@ -99,6 +99,7 @@ describe("Bosun Mobile Web PWA", () => {
     const agyModelBtn = within(screen.getByTestId("model-sheet"))
       .getAllByTestId(/^model-option:/)[0]!;
     fireEvent.click(agyModelBtn);
+    fireEvent.click(screen.getByLabelText("关闭"));
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("需确认 · 原生");
     expect(screen.getByTestId("agy-native-profile-notice")).toHaveTextContent("agy_native_default");
     fireEvent.click(screen.getByTestId("mode-trigger"));
@@ -110,12 +111,14 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Claude" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
     expect(screen.getByTestId("mode-trigger")).toHaveTextContent("自动编辑");
 
     // Switch back to Antigravity and create thread -> passes `approval_required` (never `auto_edit`)
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(within(screen.getByTestId("model-sheet-runtimes")).getByRole("tab", { name: "Antigravity" }));
     fireEvent.click(within(screen.getByTestId("model-sheet")).getAllByTestId(/^model-option:/)[0]!);
+    fireEvent.click(screen.getByLabelText("关闭"));
     fireEvent.change(screen.getByTestId("composer-input"), { target: { value: "Verify agy profile thread" } });
     fireEvent.click(screen.getByTestId("send-btn"));
     await waitFor(() => {
@@ -675,6 +678,7 @@ describe("Bosun Mobile Web PWA", () => {
     fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("model-runtime:agy"));
     fireEvent.click(screen.getByTestId("model-option:gemini-2.5-pro"));
+    fireEvent.click(screen.getByTestId("model-trigger"));
     fireEvent.click(screen.getByTestId("mode-trigger"));
     expect(screen.getByTestId("mode-native-profile-lock")).toHaveTextContent("agy_native_default");
     expect(screen.queryByTestId("mode-option:auto_edit")).not.toBeInTheDocument();
@@ -699,14 +703,13 @@ describe("Bosun Mobile Web PWA", () => {
     const modelPicker = screen.getByTestId("model-picker");
     expect(within(modelPicker).getByTestId("model-logo:claude")).toBeInTheDocument();
     expect(within(modelPicker).getByTestId("model-option:claude-sonnet-4-6")).toHaveAttribute("aria-selected", "true");
-    // Sonnet 4.6 supports fastOutput -> `快速` checkbox visible
+    // Sonnet 4.6 supports fastOutput -> `快速输出` switch visible
     expect(within(modelPicker).getByTestId("model-fast")).toBeInTheDocument();
-    // Switch to Opus 4.6 (fastOutput = false) -> `快速` checkbox MUST disappear!
+    // Switch to Opus 4.6 (fastOutput = false) -> `快速输出` MUST disappear, with the picker still open
     fireEvent.click(within(modelPicker).getByTestId("model-option:claude-opus-4-6"));
     await waitFor(() => {
-      expect(screen.queryByTestId("model-picker")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("model-fast")).not.toBeInTheDocument();
     });
-    fireEvent.click(screen.getByTestId("model-trigger"));
     expect(screen.queryByTestId("model-fast")).not.toBeInTheDocument();
     expect(screen.getByTestId("model-option:claude-opus-4-6")).toHaveAttribute("aria-selected", "true");
     fireEvent.click(screen.getByTestId("model-trigger"));
@@ -2973,12 +2976,12 @@ describe("Bosun Mobile Web PWA", () => {
     expect(screen.getByTestId("palette-tabs:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.keyDown(window, { key: "Escape" });
 
-    // New Thread desktop workspace rail + ModelPicker provider/effort rails share the same gliding indicator
+    // New Thread desktop workspace rail + ModelPicker provider rail share the same gliding indicator
     fireEvent.click(screen.getByTestId("new-thread-btn"));
     expect(screen.getByTestId("workspace-mode-segments:indicator")).toHaveAttribute("data-gliding-indicator", "true");
     fireEvent.click(screen.getByTestId("model-trigger"));
     expect(screen.getByTestId("model-sheet-runtimes:indicator")).toHaveAttribute("data-gliding-indicator", "true");
-    expect(screen.getByTestId("model-sheet-effort:indicator")).toHaveAttribute("data-gliding-indicator", "true");
+    expect(screen.getByTestId("model-sheet-effort")).toHaveAttribute("role", "slider");
     fireEvent.keyDown(window, { key: "Escape" });
 
     // Project sections, and the `总览` / `编排图` switch on the map

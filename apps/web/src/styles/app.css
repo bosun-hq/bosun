@@ -5873,6 +5873,13 @@ a:focus-visible,
 
 .bosun-model-popover .bosun-model-content {
   min-height: 0;
+  /* Only a very low window needs this: elsewhere the list gives way first. */
+  overflow-y: auto;
+}
+
+.bosun-model-popover .bosun-model-list {
+  flex: 0 1 auto;
+  min-height: 88px;
 }
 
 .bosun-model-popover .bosun-model-content > :not(.bosun-model-list) {
@@ -5980,7 +5987,7 @@ a:focus-visible,
   flex-direction: column;
   gap: 2px;
   padding: 6px 8px;
-  max-height: clamp(88px, calc(100vh - 395px), 240px);
+  max-height: 240px;
   overflow-y: auto;
 }
 
@@ -6046,60 +6053,140 @@ a:focus-visible,
   padding: 10px 8px;
 }
 
-.bosun-model-foot {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 10px 12px;
+/* The thinking level: Bosun's own control, drawn by ThinkingLevel.tsx */
+.bosun-think {
+  position: relative;
+  flex-shrink: 0;
+  height: 142px;
   border-top: 1px solid var(--hairline);
+  overflow: hidden;
 }
 
-.bosun-model-foot--mobile {
-  flex-direction: column;
-  align-items: stretch;
-  padding: 10px 2px 4px;
+.bosun-think--none {
+  display: grid;
+  place-items: center;
+  padding: 0 18px;
+  font-size: 13px;
+  text-align: center;
+  color: var(--description);
 }
 
-.bosun-model-effort-wrap {
+/* The canvas reads its two colors from here: ink from `color`, heat from `outline-color`. */
+.bosun-think__wave {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  color: var(--title);
+  outline: 0 solid var(--thinking-hot);
+  pointer-events: none;
+}
+
+.bosun-think__text {
+  position: absolute;
+  top: 10px;
+  left: 18px;
+  right: 18px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.bosun-think__title,
+.bosun-think__note {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--description);
+}
+
+.bosun-think__level {
+  font-size: 18px;
+  line-height: 26px;
+  font-weight: 500;
+  color: var(--title);
+}
+
+.bosun-think__note {
+  margin-left: auto;
+}
+
+.bosun-think__slider {
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+  touch-action: pan-y;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.bosun-think__slider:focus-visible {
+  outline: none;
+}
+
+.bosun-think__slider:focus-visible .bosun-think__knob {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.bosun-think__rail {
+  position: absolute;
+  left: 28px;
+  right: 28px;
+  bottom: 60px;
+  height: 4px;
+}
+
+.bosun-think__name {
+  position: absolute;
+  top: 34px;
+  transform: translateX(-50%);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+  color: var(--description);
+}
+
+.bosun-think__name--on {
+  font-weight: 600;
+  color: var(--title);
+}
+
+.bosun-think__knob {
+  position: absolute;
+  top: 50%;
+  width: 20px;
+  height: 20px;
+  margin: -10px;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.bosun-model-fast {
+  width: 100%;
+  min-height: 44px;
+  flex-shrink: 0;
+  padding: 0 18px;
+  border-top: 1px solid var(--hairline);
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 0;
-  flex: 1 1 auto;
+  text-align: left;
 }
 
-.bosun-model-foot__label {
-  font-size: 12px;
-  color: var(--body);
-  white-space: nowrap;
-  flex-shrink: 0;
+.bosun-model-fast--mobile {
+  min-height: 52px;
 }
 
-.bosun-effort-rail {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 8px;
-  background: var(--fill-weak);
-  overflow-x: auto;
-}
-
-.bosun-effort-btn {
-  height: 24px;
-  padding: 0 9px;
-  border-radius: 6px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--description);
-  white-space: nowrap;
-}
-
-.bosun-effort-btn--active {
-  background: var(--surface-strong);
+.bosun-model-fast__name {
+  font-size: 13px;
   color: var(--title);
-  box-shadow: 0 1px 2px var(--segment-shadow);
+}
+
+.bosun-model-fast__note {
+  flex: 1 1 auto;
+  font-size: 12px;
+  color: var(--description);
 }
 
 .bosun-fast-check {
@@ -6133,17 +6220,6 @@ a:focus-visible,
 .bosun-fast-check__box--on {
   border-color: var(--primary);
   background: var(--primary);
-}
-
-.bosun-fast-mobile-row {
-  width: 100%;
-  min-height: 50px;
-  padding: 8px 4px;
-  border-top: 1px solid var(--hairline);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
 }
 
 /* ComposerMenu Popup (`apps/client/src/ui/ComposerMenu.tsx`) */
