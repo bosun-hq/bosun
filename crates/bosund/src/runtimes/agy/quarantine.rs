@@ -82,7 +82,7 @@ fn save(file: &Path, held: &[Record]) {
 /// Why `version` can't run on this machine, if it can't.
 pub(super) fn gate(data_dir: Option<&Path>, version: Option<&str>) -> Option<RunFailure> {
     let refuse = |message| Some(RunFailure::generic(FailureClass::RuntimeUnavailable, false, message));
-    let Some(version) = version.filter(|v| super::parse_semver_triple(v).is_some()) else {
+    let Some(version) = version.filter(|v| super::is_canonical_version(v)) else {
         return refuse("Antigravity did not report a version Bosun can check".to_owned());
     };
     if !super::agy_version_is_supported(version) {

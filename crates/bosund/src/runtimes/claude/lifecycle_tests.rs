@@ -338,3 +338,180 @@ async fn a_stopped_turn_takes_no_more_messages() {
     assert!(matches!(refused, Err(AdapterError::Unavailable(..))), "{refused:?}");
     assert!(turn.await.unwrap().unwrap().interrupted);
 }
+
+/// Recorded from `claude` 2.1.358: the result comes at once, and the agent works on.
+const AGENT: &str = r#"begin
+say '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"m","content":[{"type":"tool_use","id":"tu_a","name":"Agent","input":{"description":"look","prompt":"x","run_in_background":true}}]}}'
+say '{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"k","task_type":"local_agent","subagent_type":"general-purpose","description":"look"}]}'
+say '{"type":"system","subtype":"task_started","task_id":"k","tool_use_id":"tu_a","is_backgrounded":true,"task_type":"local_agent"}'
+say '{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result","tool_use_id":"tu_a","content":"Async agent launched successfully."}]}}'
+text started
+result u1 started
+"#;
+const WORKS: &str = r#"say '{"type":"assistant","parent_tool_use_id":"tu_a","agent_id":"k","message":{"id":"m2","model":"m","content":[{"type":"tool_use","id":"tu_b","name":"Bash","input":{"command":"x"}}]}}'
+"#;
+const REPORT: &str = r#"
+say "{\"type\":\"system\",\"subtype\":\"task_updated\",\"task_id\":\"k\",\"patch\":{\"status\":\"$state\"}}"
+say "{\"type\":\"system\",\"subtype\":\"task_notification\",\"task_id\":\"k\",\"tool_use_id\":\"tu_a\",\"status\":\"$state\",\"summary\":\"found it\"}"
+say '{"type":"system","subtype":"background_tasks_changed","tasks":[]}'
+"#;
+const FOLLOW_UP: &str = r#"
+say '{"type":"system","subtype":"init","session_id":"s1","model":"m"}'
+text reported
+say '{"type":"result","subtype":"success","uuid":"u2","session_id":"s1","is_error":false,"result":"reported","origin":{"kind":"task-notification"},"queued_turn_count":0}'
+"#;
+
+#[tokio::test]
+async fn a_background_agent_can_still_ask_after_the_result() {
+    // The answer only arrives when the input stays open, and the person takes a while.
+    let f = Fixture::new(&format!(r#"{AGENT}
+sleep 0.8
+{WORKS}ask r1 WebFetch '{{"url":"https://example.com"}}'
+IFS= read -r answer || exit 9
+say "$answer" >> "$(dirname "$0")/log"
+state=completed
+{REPORT}{FOLLOW_UP}cat > /dev/null
+"#), None).await;
+    let (turn, mut rx) = f.start();
+    let (request, bind) = next_approval(&mut rx).await;
+    tokio::time::sleep(BACKGROUND_LIMIT + Duration::from_millis(500)).await;
+    f.broker
+        .resolve_approval("thr", &request, &bind, ApprovalChoice::ApproveOnce, ApprovalScope::Once, None, None, "phone")
+        .unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(8), turn).await.unwrap().unwrap().unwrap();
+    assert_eq!(result.text, "reported");
+    assert!(f.log().contains(r#""behavior":"allow""#), "{}", f.log());
+}
+
+#[tokio::test]
+async fn silent_background_work_does_not_hold_the_turn_forever() {
+    let f = Fixture::new(&format!("{AGENT}{WORKS}cat > /dev/null\n"), None).await;
+    assert_eq!(f.run().await.0.unwrap().text, "started");
+}
+
+#[tokio::test]
+async fn a_stop_ends_background_work_after_the_result() {
+    let f = Fixture::new(&format!(r#"{AGENT}
+IFS= read -r stop
+say "$stop" >> "$(dirname "$0")/log"
+state=stopped
+{REPORT}cat > /dev/null
+"#), None).await;
+    let (turn, mut rx) = f.start();
+    until_text(&mut rx).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.adapter.interrupt().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(3), turn).await.unwrap().unwrap().unwrap();
+    assert_eq!((result.interrupted, result.text.as_str()), (true, "started"));
+    let stop: Value = serde_json::from_str(&f.log()).unwrap();
+    // Without it the CLI answers the messages that still wait, after the stop.
+    assert_eq!(stop["request"], json!({ "subtype": "interrupt", "cancel_queued": true }));
+}
+
+#[tokio::test]
+async fn a_cli_that_does_not_take_the_permission_hook_runs_nothing() {
+    for reply in [
+        r#""subtype":"error","request_id":"'"$id"'","error":"bad hooks""#,
+        r#""subtype":"success","request_id":"'"$id"'","response":{"hooks_applied":false}"#,
+    ] {
+        let f = Fixture::new(&format!(r#"IFS= read -r initialize
+id=$(printf '%s' "$initialize" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+say '{{"type":"control_response","response":{{{reply}}}}}'
+text unguarded
+result u1 unguarded
+cat > /dev/null
+"#), None).await;
+        let (result, events) = f.run().await;
+        let failure = failure(result);
+        assert_eq!((failure.class, failure.retryable), (FailureClass::RuntimeUnavailable, false));
+        assert!(!events.iter().any(|e| matches!(e, TurnEvent::TextDelta { .. })));
+    }
+}
+
+#[tokio::test]
+async fn the_permission_hook_blocks_when_it_cannot_answer() {
+    let f = Fixture::new(r#"IFS= read -r initialize; say "$initialize" >> "$(dirname "$0")/log"
+IFS= read -r prompt
+result u1 ok
+"#, None).await;
+    f.run().await.0.unwrap();
+    let sent: Value = serde_json::from_str(&f.log()).unwrap();
+    assert_eq!(sent["request"]["hooks"], json!({ "PreToolUse": [{ "hookCallbackIds": ["bosun"], "onFailure": "block" }] }));
+}
+
+#[tokio::test]
+async fn an_mcp_question_is_cancelled_and_a_secret_one_is_explained() {
+    for (field, warned) in [(r#""format":"password""#, true), (r#""title":"Name""#, false)] {
+        let f = Fixture::new(&format!(r#"begin
+say '{{"type":"control_request","request_id":"r1","request":{{"subtype":"elicitation","mcp_server_name":"el","message":"Give it","mode":"form","requested_schema":{{"type":"object","properties":{{"k":{{"type":"string",{field}}}}}}}}}}}'
+IFS= read -r answer; say "$answer" >> "$(dirname "$0")/log"
+result u1 ok
+"#), None).await;
+        let (result, events) = f.run().await;
+        result.unwrap();
+        let answer: Value = serde_json::from_str(&f.log()).unwrap();
+        assert_eq!(answer["response"], json!({ "subtype": "success", "request_id": "r1", "response": { "action": "cancel" } }));
+        let notice = events.iter().any(|e| matches!(e, TurnEvent::Notice { code, .. } if code == "native_secret_unsupported"));
+        assert_eq!(notice, warned);
+    }
+}
+
+#[tokio::test]
+async fn a_cli_that_cannot_start_keeps_the_session_and_says_why() {
+    let f = Fixture::new(r#"say '{"type":"result","subtype":"error_during_execution","is_error":true,"num_turns":0,"session_id":"never-opened","errors":["Configuration error in /home/me/.claude.json: JSON Parse error"],"startup_failure_reason":"config_file_invalid"}'
+exit 1
+"#, Some("mine")).await;
+    let (result, events) = f.run().await;
+    let failure = failure(result);
+    assert_eq!((failure.class, failure.retryable), (FailureClass::RuntimeUnavailable, false));
+    assert_eq!(failure.message, "Claude Code could not start (config_file_invalid)");
+    assert_eq!(f.adapter.native_session_id().await.as_deref(), Some("mine"));
+    assert!(!events.iter().any(|e| matches!(e, TurnEvent::SessionStarted { .. })));
+}
+
+#[tokio::test]
+async fn an_error_claude_recovers_from_does_not_fail_the_turn() {
+    let f = Fixture::new(r#"begin
+say '{"type":"assistant","error":"server_error","message":{"model":"<synthetic>","content":[{"type":"text","text":"API Error: Overloaded"}]}}'
+text fine
+result u1 fine
+"#, None).await;
+    assert_eq!(f.run().await.0.unwrap().text, "fine");
+}
+
+#[tokio::test]
+async fn text_cut_off_by_a_retry_is_a_record_of_its_own() {
+    // Recorded: a stream that breaks off sends no complete copy of its text.
+    let f = Fixture::new(r#"begin
+delta() { say "{\"type\":\"stream_event\",\"parent_tool_use_id\":null,\"event\":{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"$1\"}}}"; }
+delta half
+say '{"type":"stream_event","event":{"type":"content_block_stop","index":0}}'
+say '{"type":"stream_event","event":{"type":"message_stop"},"abandoned_blocks":{"from_block_index":0}}'
+say '{"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":1,"error_status":null,"error":"unknown"}'
+text whole
+result u1 whole
+"#, None).await;
+    let (result, events) = f.run().await;
+    assert_eq!(result.unwrap().text, "whole");
+    let shown: Vec<&str> = events.iter().filter_map(|e| match e {
+        TurnEvent::TextDelta { text } => Some(text.as_str()),
+        TurnEvent::AssistantMessageCompleted { .. } => Some("|"),
+        _ => None,
+    }).collect();
+    assert_eq!(shown, ["half", "|", "whole"]);
+}
+
+#[test]
+fn plan_mode_asks_bosun_instead_of_a_classifier() {
+    let config = RuntimeSessionConfig {
+        thread_id: "thr".into(),
+        cwd: "/".into(),
+        mode: PermissionMode::ReadOnly,
+        model: None,
+        binary_override: None,
+        native_session_id: None,
+    };
+    let args = build_claude_args_with_extras(&config, &RuntimeSessionExtras::default(), true);
+    let settings = args.windows(2).find(|w| w[0] == "--settings").unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&settings[1]).unwrap()["useAutoModeDuringPlan"], false);
+}

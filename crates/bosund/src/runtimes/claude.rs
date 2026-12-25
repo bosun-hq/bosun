@@ -125,7 +125,9 @@ pub fn build_claude_args_with_extras(
         args.push(model_effort_str(effort).to_owned());
     }
     // The CLI keeps the person's settings, but a hook of theirs must not answer for Bosun.
-    let mut settings = json!({ "apiKeyHelper": "", "disableAllHooks": true });
+    // In plan mode the CLI must ask Bosun too, and not its own classifier.
+    let mut settings =
+        json!({ "apiKeyHelper": "", "disableAllHooks": true, "useAutoModeDuringPlan": false });
     if let Some(fast) = extras.fast {
         settings["fastMode"] = json!(fast);
     }
@@ -1227,6 +1229,16 @@ pub(crate) async fn handle_claude_control_request<W: AsyncWrite + Unpin>(
     .await;
 }
 
+fn notify_native_secret(events: Option<&mpsc::UnboundedSender<TurnEvent>>) {
+    if let Some(tx) = events {
+        let _ = tx.send(TurnEvent::Notice {
+            level: "warning".to_owned(),
+            code: "native_secret_unsupported".to_owned(),
+            text: "Ask for credentials through Bosun's request_secret tool.".to_owned(),
+        });
+    }
+}
+
 /// `withdrawn` fires when Claude Code no longer waits for the answer.
 #[allow(clippy::too_many_arguments)]
 async fn answer_control_request<W: AsyncWrite + Unpin>(
@@ -1257,6 +1269,17 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
         let reply = json!({
             "type": "control_response",
             "response": { "subtype": "success", "request_id": request_id, "response": answer },
+        });
+        answer_claude(&stdin, events_tx.as_ref(), &reply).await;
+        return;
+    }
+    if subtype == "elicitation" {
+        if is_native_secret_prompt(&request["requested_schema"]) {
+            notify_native_secret(events_tx.as_ref());
+        }
+        let reply = json!({
+            "type": "control_response",
+            "response": { "subtype": "success", "request_id": request_id, "response": { "action": "cancel" } },
         });
         answer_claude(&stdin, events_tx.as_ref(), &reply).await;
         return;
@@ -1312,13 +1335,7 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
                 tool_use_id.as_deref(),
             );
             answer_claude(&stdin, events_tx.as_ref(), &deny).await;
-            if let Some(ref tx) = events_tx {
-                let _ = tx.send(TurnEvent::Notice {
-                    level: "warning".to_owned(),
-                    code: "native_secret_unsupported".to_owned(),
-                    text: "Ask for credentials through Bosun's request_secret tool.".to_owned(),
-                });
-            }
+            notify_native_secret(events_tx.as_ref());
             return;
         }
         let questions = parse_claude_questions(&input);
@@ -1875,9 +1892,23 @@ async fn answer_control_request<W: AsyncWrite + Unpin>(
 /// What still fits into one sealed record.
 const MAX_PLAN_BYTES: usize = (crate::protocol::MAX_ENVELOPE_BYTES - 2048) * 3 / 4;
 
+const UNGUARDED: &str = "Claude Code did not accept Bosun's permission check, so the turn was stopped. Update Claude Code and try again.";
+
+/// The reply to `initialize` says that no tool call would ask Bosun first.
+fn is_unguarded(response: &Value) -> bool {
+    response["request_id"].as_str().is_some_and(|id| id.starts_with("ini"))
+        && (response["subtype"] == "error" || response["response"]["hooks_applied"] == false)
+}
+
+fn continue_limit(turn: &turn::Turn) -> Duration {
+    if turn.agents.running() { BACKGROUND_LIMIT } else { CONTINUE_LIMIT }
+}
+
 fn begins_turn(message: &Value) -> bool {
-    matches!(message["type"].as_str(), Some("assistant" | "stream_event" | "user"))
-        || (message["subtype"] == "status" && message["status"] == "requesting")
+    // A subagent in the background has messages of its own.
+    message["parent_tool_use_id"].is_null()
+        && (matches!(message["type"].as_str(), Some("assistant" | "stream_event" | "user"))
+            || (message["subtype"] == "status" && message["status"] == "requesting"))
 }
 
 async fn await_approval(
@@ -1935,6 +1966,8 @@ const FORCE_STOP: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 
 const EXIT_LIMIT: Duration = Duration::from_secs(10);
 /// After background work ended, the CLI may start another turn to report it.
 const CONTINUE_LIMIT: Duration = Duration::from_millis(500);
+/// How long background work may stay silent while the turn waits for it, as in the Agent SDK.
+const BACKGROUND_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 600 });
 /// How long the CLI may take to say which account it uses.
 const ACCOUNT_LIMIT: Duration = Duration::from_secs(30);
 
@@ -2074,7 +2107,7 @@ impl ClaudeAdapter {
                 "request_id": new_interaction_id("ini"),
                 "request": {
                     "subtype": "initialize",
-                    "hooks": { "PreToolUse": [{ "hookCallbackIds": ["bosun"] }] },
+                    "hooks": { "PreToolUse": [{ "hookCallbackIds": ["bosun"], "onFailure": "block" }] },
                     "forwardSubagentText": true,
                 },
             });
@@ -2263,6 +2296,14 @@ impl RuntimeAdapter for ClaudeAdapter {
                             if held.is_some() {
                                 break;
                             }
+                            if answered {
+                                // No result follows this stop. What it stopped is not complete.
+                                if turn.agents.running() {
+                                    turn.ending.result = None;
+                                }
+                                may_continue = false;
+                                self.release_stdin(&mut stdin, &mut control_tasks).await;
+                            }
                             limit = Some(tokio::time::Instant::now() + FORCE_STOP);
                         }
                         continue;
@@ -2270,6 +2311,12 @@ impl RuntimeAdapter for ClaudeAdapter {
                     () = expired => {
                         if may_continue && self.unanswered.waits() {
                             limit = None;
+                            continue;
+                        }
+                        while control_tasks.try_join_next().is_some() {}
+                        if may_continue && !control_tasks.is_empty() {
+                            // A person has yet to answer.
+                            limit = Some(tokio::time::Instant::now() + BACKGROUND_LIMIT);
                             continue;
                         }
                         if !std::mem::take(&mut may_continue) {
@@ -2316,6 +2363,13 @@ impl RuntimeAdapter for ClaudeAdapter {
                         }
                         continue;
                     }
+                    Some("control_response") if is_unguarded(&message["response"]) => {
+                        refused = Some(AdapterError::Failed(
+                            RuntimeId::Claude,
+                            RunFailure::generic(FailureClass::RuntimeUnavailable, false, UNGUARDED),
+                        ));
+                        break;
+                    }
                     Some("control_response") => {
                         let account = &message["response"]["response"]["account"];
                         if !account.is_object() {
@@ -2349,11 +2403,13 @@ impl RuntimeAdapter for ClaudeAdapter {
                         continue;
                     }
                     answered = true;
-                    may_continue = turn.agents.may_continue() && turn.ending.is_clean();
+                    may_continue = turn.agents.may_continue()
+                        && turn.ending.is_clean()
+                        && !self.interrupt_flag.load(Ordering::SeqCst);
                     if !may_continue {
                         self.release_stdin(&mut stdin, &mut control_tasks).await;
                     }
-                    let wait = if may_continue { CONTINUE_LIMIT } else { EXIT_LIMIT };
+                    let wait = if may_continue { continue_limit(&turn) } else { EXIT_LIMIT };
                     limit = Some(tokio::time::Instant::now() + wait);
                 } else if answered && begins_turn(&message) {
                     // Another turn has begun. It ends with its own result.
@@ -2361,6 +2417,8 @@ impl RuntimeAdapter for ClaudeAdapter {
                     may_continue = false;
                     limit = self.interrupt_flag.load(Ordering::SeqCst)
                         .then(|| tokio::time::Instant::now() + FORCE_STOP);
+                } else if may_continue {
+                    limit = Some(tokio::time::Instant::now() + continue_limit(&turn));
                 }
                 if turn.auth_failed {
                     break;
@@ -2428,7 +2486,7 @@ impl RuntimeAdapter for ClaudeAdapter {
                 let control = json!({
                     "type": "control_request",
                     "request_id": new_interaction_id("int"),
-                    "request": { "subtype": "interrupt" }
+                    "request": { "subtype": "interrupt", "cancel_queued": true }
                 });
                 write_claude_stdin(&stdin, &control).await;
             }

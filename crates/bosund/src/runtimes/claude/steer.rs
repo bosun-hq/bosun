@@ -43,6 +43,8 @@ impl Unanswered {
         let Some(open) = open.as_mut() else { return };
         match result["user_message_uuids"].as_array().filter(|ids| !ids.is_empty()) {
             Some(ids) => open.retain(|id| !ids.iter().any(|answered| answered == id.as_str())),
+            // Its own report about background work answers nobody.
+            None if result["origin"]["kind"] == "task-notification" => {}
             None if !open.is_empty() => drop(open.remove(0)),
             None => {}
         }
@@ -82,4 +84,19 @@ pub(super) fn user_message(prompt: String, attachments: &[PathBuf], now: bool) -
         message["priority"] = json!("now");
     }
     message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_report_about_background_work_answers_no_message() {
+        let open = Unanswered::default();
+        open.open(&json!({ "uuid": "a" }));
+        open.answered(&json!({ "origin": { "kind": "task-notification" } }));
+        assert!(open.waits());
+        open.answered(&json!({}));
+        assert!(!open.waits());
+    }
 }

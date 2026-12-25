@@ -40,7 +40,7 @@ pub(super) struct Turn {
     thinking: Option<Thinking>,
     thoughts: u64,
     /// The block arrived as deltas, so the complete copy that follows adds nothing.
-    streamed_text: bool,
+    streamed_text: Option<String>,
     streamed_thinking: bool,
     /// Finished text that no tool call has closed yet.
     open_text: Option<String>,
@@ -72,7 +72,7 @@ impl Turn {
             agents: Subagents::default(),
             thinking: None,
             thoughts: 0,
-            streamed_text: false,
+            streamed_text: None,
             streamed_thinking: false,
             open_text: None,
             text: String::new(),
@@ -100,7 +100,9 @@ impl Turn {
 
     /// Returns `true` once the CLI has reported a result.
     pub(super) fn handle(&mut self, message: &Value) -> bool {
-        if let Some(session) = message["session_id"].as_str().filter(|s| !s.is_empty()) {
+        // A CLI that could not start names a session it never opened.
+        let started = message["startup_failure_reason"].is_null();
+        if let Some(session) = message["session_id"].as_str().filter(|s| started && !s.is_empty()) {
             if message["parent_tool_use_id"].is_null() && self.session.as_deref() != Some(session) {
                 self.session = Some(session.to_owned());
                 self.send(TurnEvent::SessionStarted { native_session_id: session.to_owned() });
@@ -135,6 +137,12 @@ impl Turn {
         if whole && !message["error"].is_string() {
             self.served(&message["message"]);
         }
+        if matches!(message["event"]["type"].as_str(), Some("message_start" | "message_stop")) {
+            // The stream broke off, and the CLI asks again. No complete copy follows.
+            if let Some(partial) = self.streamed_text.take() {
+                self.open_text = Some(partial);
+            }
+        }
         let mut done = false;
         for event in parse_claude_message(message) {
             match event {
@@ -146,11 +154,11 @@ impl Turn {
                 }
                 ClaudeStreamLine::TextDelta(text) => {
                     self.close_open_text();
-                    self.streamed_text = true;
+                    self.streamed_text.get_or_insert_default().push_str(&text);
                     self.answer(text);
                 }
                 ClaudeStreamLine::AssistantText(text) => {
-                    if !std::mem::take(&mut self.streamed_text) {
+                    if self.streamed_text.take().is_none() {
                         self.close_open_text();
                         self.answer(text.clone());
                     }

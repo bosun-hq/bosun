@@ -390,7 +390,8 @@ async fn read_rpc_response(
         let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        if msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
+        // Each side numbers its own requests, so a request can carry the same ID.
+        if msg.get("method").is_none() && msg.get("id").and_then(Value::as_u64) == Some(expected_id) {
             if let Some(err) = msg.get("error") {
                 return Err(format!("rpc error: {err}"));
             }
@@ -960,6 +961,29 @@ pub struct AgyCatalogProbe {
     pub models: Option<Vec<RuntimeModel>>,
 }
 
+/// Reads the answer to `expected_id`. The probe offers the CLI nothing, so its own requests are refused.
+async fn read_acp_response(
+    stdin: &mut ChildStdin,
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    expected_id: u64,
+) -> Result<Value, String> {
+    while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
+        if msg.get("method").is_some() {
+            if let Some(id) = msg.get("id") {
+                let error = json!({ "code": -32601, "message": "Unsupported ACP request" });
+                write_json_line(stdin, &json!({ "jsonrpc": "2.0", "id": id, "error": error })).await?;
+            }
+        } else if msg["id"].as_u64() == Some(expected_id) {
+            return match msg.get("error").filter(|error| !error.is_null()) {
+                Some(error) => Err(format!("rpc error: {error}")),
+                None => Ok(msg["result"].clone()),
+            };
+        }
+    }
+    Err("eof waiting for rpc response".to_owned())
+}
+
 /// Spawns a short-lived `agy acp` process with `AGY_CLI_DISABLE_AUTO_UPDATE=true`,
 /// runs `initialize` + `session/new` in an empty temp dir (zero turns), reads models,
 /// closes/deletes the temp session, and exits.
@@ -1022,7 +1046,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let init_res = read_rpc_response(&mut lines, 1).await?;
+        let init_res = read_acp_response(&mut stdin, &mut lines, 1).await?;
         if init_res.get("protocolVersion").and_then(Value::as_u64) != Some(1) {
             return Ok::<_, String>(probe);
         }
@@ -1031,10 +1055,8 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             .and_then(|a| a.get("version"))
             .and_then(Value::as_str)
             .map(str::to_owned);
-        if let Some(ref v) = reported_ver {
-            if !agy_version_is_supported(v) {
-                return Ok(probe);
-            }
+        if !reported_ver.as_deref().is_some_and(agy_version_is_supported) {
+            return Ok(probe);
         }
         probe.version = reported_ver;
 
@@ -1052,7 +1074,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
             }),
         )
         .await?;
-        let new_res = match read_rpc_response(&mut lines, 2).await {
+        let new_res = match read_acp_response(&mut stdin, &mut lines, 2).await {
             Err(error) if error.contains("\"code\":-32000") => {
                 probe.signed_out = true;
                 return Ok(probe);
@@ -1096,7 +1118,7 @@ async fn probe_agy_catalog_inner(binary: &Path) -> AgyCatalogProbe {
                 .await;
                 let _ = tokio::time::timeout(
                     Duration::from_secs(2),
-                    read_rpc_response(&mut lines, 3),
+                    read_acp_response(&mut stdin, &mut lines, 3),
                 )
                 .await;
             }
