@@ -70,6 +70,7 @@ import { TasksTab, type ProjectTool } from "./screens/TasksTab.tsx";
 import { ProjectScreen, ProjectTabs, type ProjectView } from "./screens/ProjectScreen.tsx";
 import { IncomingTaskDialog } from "./components/IncomingTaskCard.tsx";
 import { canMoveThread, isThreadMovedOrMoving, MoveThreadDialog } from "./components/MoveThread.tsx";
+import { linkChoices, ThreadLinksDialog } from "./components/ThreadLinks.tsx";
 import { NewProjectDialog } from "./components/NewProjectDialog.tsx";
 import { ThreadScreen } from "./screens/ThreadScreen.tsx";
 import { ThreadsTab } from "./screens/ThreadsTab.tsx";
@@ -283,6 +284,7 @@ function BosunShell({
   const [newProjectOpen, setNewProjectOpen] = useState(false);
   const [incomingTaskId, setIncomingTaskId] = useState<string | null>(null);
   /** The moves on this device that still run or have something to say. The first one that is not away shows. */
+  const [linkingId, setLinkingId] = useState<ThreadId | null>(null);
   const [moves, setMoves] = useState<readonly { threadId: ThreadId; resume: boolean; away: boolean }[]>([]);
   const [newThreadFocusSeq, setNewThreadFocusSeq] = useState(0);
   const [newThreadDraft, setNewThreadDraft] = useState("");
@@ -1141,6 +1143,8 @@ function BosunShell({
   );
   const openMove = (threadId: ThreadId, resume = false) =>
     setMoves(prev => [...prev.filter(m => m.threadId !== threadId), { threadId, resume, away: false }]);
+  const linkAction = (thread: ThreadSummary | null | undefined) =>
+    linkChoices(source, homes, thread).length > 0 ? () => setLinkingId(thread!.id) : undefined;
   afterMoveRef.current = (from, to, follow) => {
     setMoves(prev => prev.filter(m => m.threadId !== from));
     if (follow) {
@@ -1179,6 +1183,7 @@ function BosunShell({
           onMoved={(to, follow) => afterMoveRef.current(threadId, to, follow)}
         />
       ))}
+      {linkingId && <ThreadLinksDialog source={source} homes={homes} threadId={linkingId} onClose={() => setLinkingId(null)} />}
     </React.Fragment>
   );
 
@@ -1626,6 +1631,7 @@ function BosunShell({
         : null;
     const activeSnapshot = effectiveThreadId ? source.thread(effectiveThreadId) ?? null : null;
     const activeThreadSummary = activeSnapshot?.summary ?? null;
+    const activeLinkAction = linkAction(activeThreadSummary);
     const activeMovedAway = activeThreadSummary !== null && isThreadMovedOrMoving(source, activeThreadSummary);
     // The earlier part of a thread that moved belongs to the row of the thread that carries on.
     const listedThreadId = threads.find(t => t.earlier?.some(e => e.id === effectiveThreadId))?.id ?? effectiveThreadId;
@@ -1737,6 +1743,7 @@ function BosunShell({
             onGoForward={goForward}
             onOpenSearch={() => setPaletteOpen(true)}
             onFindInThread={() => setFindOpen(true)}
+            {...(activeLinkAction ? { onLink: activeLinkAction } : {})}
             {...(canMoveThread(source, activeThreadSummary) ? { onMove: () => openMove(activeThreadSummary!.id) } : {})}
             {...(activeThreadSummary && source.setThreadPinned && !activeMovedAway
               ? { onTogglePin: () => void source.setThreadPinned!(activeThreadSummary.id, !activeThreadSummary.pinned) }
@@ -2324,6 +2331,7 @@ function BosunShell({
                 )}
                 {(() => {
                 const mobileHome = homes.ofChat(activeThreadId);
+                const mobileLinkAction = linkAction(source.thread(activeThreadId)?.summary);
                 const chat = (tabs?: React.ReactNode) => (
                 <ThreadScreen
                   tabs={tabs}
@@ -2368,6 +2376,7 @@ function BosunShell({
                   onOpenArtifact={openArtifactPreview}
                   onOpenMachineSettings={openMachineSettings}
                   onOpenProjectTool={openProjectTool}
+                  {...(mobileLinkAction ? { onLinkThread: mobileLinkAction } : {})}
                   onMoveThread={openMove}
                 />
                 );

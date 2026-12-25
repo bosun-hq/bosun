@@ -67,6 +67,7 @@ import { withTicket, type ProjectTicket, type ProjectTicketEdit, type ThreadBrie
 import { parseCloneAddress } from "./models/repositories.ts";
 import { applyTaskPolicyEdit, type TaskPolicyEdit } from "./models/task-policy.ts";
 import { isThreadHandedOver } from "./models/thread-chain.ts";
+import { linkHalves, mergeThreadLinks } from "./models/thread-links.ts";
 import {
   ThreadMover,
   type MoveJob,
@@ -309,6 +310,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsProjectTickets: true,
+        supportsThreadLinks: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -408,6 +410,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsProjectTickets: true,
+        supportsThreadLinks: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -470,6 +473,7 @@ export class DemoDataSource implements BosunDataSource {
         supportsContextEdits: true,
         supportsThreadBrief: true,
         supportsProjectTickets: true,
+        supportsThreadLinks: true,
         supportsProjectFolders: true,
         supportsProjectClone: true,
         supportsThreadMove: true,
@@ -1544,6 +1548,7 @@ export function deriveWebPushCekAndNonce(
         waiting: [],
         running: false,
         lastPreview: "已完成 10px/8px 分段轨与 44px 触控热区回归检查",
+        links: [{ thread: "thr_web_push", at: t - 2 * HOUR }],
       },
       queued: [],
       items: [
@@ -2638,6 +2643,7 @@ export function deriveWebPushCekAndNonce(
         id,
         ...(input.role ? { role: input.role } : {}),
         ...(input.home ? { homeThreadId: input.home } : {}),
+        ...(input.links?.length ? { links: input.links.map(thread => ({ thread, at: ts })) } : {}),
         ...(input.continues ? { continues: input.continues.thread } : {}),
         ...(input.context ? { context: input.context } : {}),
         ...(input.brief ? { brief: { ...input.brief, rev: 1, ts } } : {}),
@@ -2727,6 +2733,14 @@ export function deriveWebPushCekAndNonce(
       delete summary.contextEdits;
     } else {
       summary.contextEdits = edits;
+    }
+    this.emit({ type: "threads" });
+  }
+
+  async linkThread(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void> {
+    for (const { on, links } of linkHalves(this.threads(), threadId, otherId, linked, this.now())) {
+      const { summary } = this.getThreadOrThrow(on.id);
+      summary.links = mergeThreadLinks(summary.links ?? [], links);
     }
     this.emit({ type: "threads" });
   }

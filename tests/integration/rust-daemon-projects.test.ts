@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { testAccountAuth } from "../../apps/api/src/access-fixture.ts";
 import { startRelay } from "../../apps/api/src/server.ts";
-import { newTicketId, openTickets, shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
+import { linkedThreads, newTicketId, openTickets, shownContext, type WebLiveSession } from "../../packages/client-core/src/index.ts";
 import { startLocalBlobStore } from "../../scripts/local-blob-store.ts";
 import { createSignedInWebSession, waitUntil } from "./web-session.ts";
 
@@ -268,6 +268,45 @@ describe.skipIf(!existsSync(BOSUND))("projects in the web app with Rust daemons"
     await session.saveTicket(newChat, { id: kept, rev: 1, title: "导出 PNG", text: "" });
     expect(tickets(newChat)).toEqual(["导出 PNG"]);
   }, 90_000);
+
+  test("links Threads on two computers, tells their agents, and follows a move", async () => {
+    expect([studio, server].map(c => c.machine()?.supportsThreadLinks)).toEqual([true, true]);
+    const chat = await session.createThread({ ...base(studio), workspaceMode: "scratch", role: "project", title: "搜索", text: "" });
+    const open = async (on: Computer, title: string, links: string[] = []) => {
+      const id = await session.createThread({ ...inRepo(on), home: chat, title, text: `${title}开始`, links });
+      await until("a reply", () => text(id).includes(`${title}开始`));
+      await until("an idle thread", () => session.thread(id)?.summary.running === false);
+      return id;
+    };
+    const links = (id: string) => linkedThreads(session.threads(), id).map(t => t.id);
+    const prompts = (on: Computer, ask: string) =>
+      readFileSync(join(on.home, ".codex/fake-codex.log"), "utf8").split("\n").filter(line => line.includes(ask)).join("\n");
+    const prompt = async (on: Computer, id: string, ask: string) => {
+      await session.sendMessage(id, ask, []);
+      await until("a reply", () => text(id).includes(ask));
+      await until("an idle thread", () => session.thread(id)?.summary.running === false);
+      return prompts(on, ask);
+    };
+    const index = await open(studio, "建索引");
+    const ranking = await open(server, "调排序");
+    await session.linkThread(index, ranking, true);
+    expect([links(index), links(ranking)]).toEqual([[ranking], [index]]);
+    await until("both halves", () => [index, ranking].every(id => session.thread(id)?.summary.links?.length));
+    expect(await prompt(studio, index, "看看关联")).toContain("调排序");
+    expect(await prompt(server, ranking, "看看另一边")).toContain("建索引");
+    const third = await open(studio, "写文档", [ranking]);
+    // Its first turn already had it, and the next one does not repeat it.
+    expect(prompts(studio, "写文档开始")).toContain("调排序");
+    expect(await prompt(studio, third, "从头就关联")).not.toContain("调排序");
+
+    const { machineId, projectId, runtimeId, permissionMode } = inRepo(server);
+    const { threadId: moved } = await session.moveThread(index, { machineId, projectId, runtimeId, permissionMode });
+    await until("the link of the Thread that moved", () => links(ranking).includes(moved) && links(moved).includes(ranking));
+    expect(await prompt(server, moved, "搬家后还在")).toContain("调排序");
+    await session.linkThread(ranking, moved, false);
+    await until("the link to go", () => !links(moved).includes(ranking));
+    expect(links(ranking)).toEqual([third]);
+  }, 120_000);
 
   test("approves a command", async () => {
     const thread = await session.createThread({ ...base(studio), workspaceMode: "scratch", text: "需要审批" });

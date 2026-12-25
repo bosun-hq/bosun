@@ -24,6 +24,7 @@ import type { ContextEdit } from "@bosun/protocol";
 import type { ProjectContext, ThreadResult } from "./models/project-context.ts";
 import type { ProjectTicket, ProjectTicketEdit, ThreadBrief, ThreadBriefEdit } from "./models/thread-brief.ts";
 import type { ThreadMoveRecord } from "./models/thread-chain.ts";
+import type { ThreadLink } from "./models/thread-links.ts";
 import type { MoveThreadInput, MoveThreadResult, ThreadMoveStatus } from "./thread-mover.ts";
 
 export type { DiscoveredProject, FolderNavigation, PermissionMode, ProjectFolders, RuntimeSummary, WorkspaceCleanupAfter };
@@ -101,6 +102,8 @@ export interface Machine {
   supportsThreadBrief?: boolean;
   /** A main chat on this machine keeps tickets for later. */
   supportsProjectTickets?: boolean;
+  /** The machine keeps the links between Threads and tells their agents about them. */
+  supportsThreadLinks?: boolean;
   /** The machine lists its folders and registers one that the user picks. */
   supportsProjectFolders?: boolean;
   /** The machine can clone a repository into one of its folders. */
@@ -209,6 +212,8 @@ export interface ThreadSummary {
   ticketId?: string;
   /** On a main chat: what was written down for later, also what was closed. See `openTickets`. */
   tickets?: readonly ProjectTicket[];
+  /** The links that this thread recorded itself. `linkedThreads` joins them with those of the other side. */
+  links?: readonly ThreadLink[];
   /** The pull request of the branch this thread works on. */
   pullRequest?: WorkTaskPullRequest;
   /** The closing summary, once the agent called the Thread finished. */
@@ -743,6 +748,8 @@ export interface CreateThreadInput {
   title?: string;
   text: string;
   attachments?: PendingAttachment[];
+  /** The Threads it is linked to from the start. */
+  links?: readonly ThreadId[];
   /** The ID to create it under, when it was chosen before. */
   id?: { thread: ThreadId; nonce: string };
   /** The thread on another machine that this one carries on. `package` comes from that machine, unchanged. */
@@ -782,6 +789,8 @@ export interface BosunDataSource {
   thread(threadId: ThreadId): ThreadSnapshot | undefined;
   /** Whether the thread was deleted for good, here or on another device. */
   isThreadDeleted?(threadId: ThreadId): boolean;
+  /** Whether messages of the thread are still being fetched, or could not be read on this device. */
+  isThreadIncomplete?(threadId: ThreadId): boolean;
   attentionItems(): AttentionItem[];
   subtasks(): SubtaskItem[];
   /** Tasks that other machines sent and that were not decided when this was read. */
@@ -852,6 +861,8 @@ export interface BosunDataSource {
   saveTicket?(chatId: ThreadId, edit: ProjectTicketEdit): Promise<void>;
   /** Deletes a ticket that was not started. */
   deleteTicket?(chatId: ThreadId, ticketId: string): Promise<void>;
+  /** Links two Threads, or removes the link. Resolves once one of their machines, if one is online, recorded it. */
+  linkThread?(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void>;
   /** Carries a thread on in a new thread on another machine, and closes this one for good. */
   moveThread?(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult>;
   /** What is known about a move of this thread that is not over, or that this device just made. */

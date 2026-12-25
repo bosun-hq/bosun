@@ -187,6 +187,7 @@ import {
 } from "./models/thread-brief.ts";
 import { assertAttachmentsFit, titleFromMessage } from "./models/first-message.ts";
 import { isThreadHandedOver, readThreadMove } from "./models/thread-chain.ts";
+import { keepsLinks, linkCard, linkHalves, mergeThreadLinks, readThreadLinks, type ThreadLink } from "./models/thread-links.ts";
 import {
   isOutcomeUnknown,
   MOVE_COMMAND_TIMEOUT_MS,
@@ -1043,6 +1044,8 @@ export class WebLiveSession implements BosunDataSource {
   /** Threads of removed machines whose history is being collected. It is checked as a whole before any of it shows. */
   private readonly removedWriterReads = new Map<ThreadId, RemovedWriterRead>();
   private readonly snapshotStarts = new Map<ThreadId, SnapshotStart>();
+  /** Threads whose latest records the relay has not sent completely. */
+  private readonly catchingUp = new Set<ThreadId>();
   /** Threads deleted for good on any device. They never come back. */
   private readonly deletedThreads = new Set<ThreadId>();
   private deletionCursor = 0;
@@ -1352,6 +1355,10 @@ export class WebLiveSession implements BosunDataSource {
 
   isThreadDeleted(threadId: ThreadId): boolean {
     return this.deletedThreads.has(threadId);
+  }
+
+  isThreadIncomplete(threadId: ThreadId): boolean {
+    return [this.catchingUp, this.snapshotStarts, this.blockedThreads, this.skippedFrom].some(open => open.has(threadId));
   }
 
   thread(threadId: ThreadId): ThreadSnapshot | undefined {
@@ -2175,6 +2182,7 @@ export class WebLiveSession implements BosunDataSource {
     if ((type === "page_end" || type === "sub_end") && typeof msg.thread === "string") {
       if (msg.more !== true) {
         this.refetchingThreads.delete(msg.thread);
+        this.catchingUp.delete(msg.thread);
         await this.finishRemovedWriterRead(msg.thread);
         const snap = this.threadsMap.get(msg.thread);
         if (snap && this.syncThreadStatus(msg.thread, snap)) {
@@ -2448,6 +2456,7 @@ export class WebLiveSession implements BosunDataSource {
         this.threadLatestIncomingPos, this.threadMetaStates, this.threadMetaCursors, this.activeMetaSubs,
         this.incomingRecords, this.itemPositions, this.headerPositions, this.recordTitles, this.skippedFrom, this.deferredMeta,
         this.removedWriterReads, this.snapshotStarts, this.keyrings, this.verifiedThreadHeaders, this.blockedThreads, this.followedThreads,
+        this.catchingUp,
       ]) state.delete(id);
       for (const [key, material] of this.openedKeyMaterials) {
         if (material.scope !== id) continue;
@@ -2574,6 +2583,7 @@ export class WebLiveSession implements BosunDataSource {
         ...(inv.projectContextEdits ? { supportsContextEdits: true } : {}),
         ...(inv.threadBrief ? { supportsThreadBrief: true } : {}),
         ...(inv.projectTickets ? { supportsProjectTickets: true } : {}),
+        ...(inv.threadLinks ? { supportsThreadLinks: true } : {}),
         ...(inv.projectFolders ? { supportsProjectFolders: true } : {}),
         ...(inv.projectClone ? { supportsProjectClone: true } : {}),
         ...(inv.threadMove === true && this.list.get(opened.envelope.author)?.role === "machine" ? { supportsThreadMove: true } : {}),
@@ -3106,6 +3116,7 @@ export class WebLiveSession implements BosunDataSource {
     this.followedThreads.add(threadId);
     this.blockedThreads.delete(threadId);
     if (this.isWriterRemoved(threadId)) return this.followRemovedWriter(threadId);
+    this.catchingUp.add(threadId);
     if (this.isNewThread(threadId) && !this.snapshotStarts.has(threadId)) this.snapshotStarts.set(threadId, {});
     const start = this.snapshotStarts.get(threadId);
     const { epoch, lastAppliedSeq } = this.headOf(threadId).cursor;
@@ -3719,6 +3730,11 @@ export class WebLiveSession implements BosunDataSource {
     const threadId = snap.summary.id;
     this.recordPositionSeen(threadId, pos, body);
     if (body.kind === "snapshot") return;
+    if (body.kind === "thread_links") {
+      // It says nothing new about the work. What this device just changed may not be in it yet.
+      snap.summary.links = mergeThreadLinks(readThreadLinks(body.data), snap.summary.links ?? []);
+      return;
+    }
     snap.summary.updatedAt = Math.max(snap.summary.updatedAt, body.ts);
     if (body.kind === "task_request" || (body.kind === "thread" && isIncomingTasksHeader(body.data))) {
       const records = this.incomingRecords.get(threadId) ?? new Map<string, RecordBody>();
@@ -4712,6 +4728,9 @@ export class WebLiveSession implements BosunDataSource {
     const brief = input.home && input.brief?.text.trim() ? input.brief : undefined;
     const keepsBrief = Boolean(target?.supportsThreadBrief);
     const tickets = target?.supportsProjectTickets ? input.tickets : undefined;
+    const linkedAt = Date.now();
+    const linked = (input.links ?? []).flatMap(id => this.threads().find(t => t.id === id) ?? []);
+    const recordsLinks = this.machinesMap.get(input.machineId)?.supportsThreadLinks && linked.length > 0;
     const createBody: { op: string; [k: string]: unknown } = {
       op: "thread_create",
       thread: descriptor.thread,
@@ -4730,6 +4749,7 @@ export class WebLiveSession implements BosunDataSource {
       ...(keepsBrief && brief ? { brief: { text: brief.text, by: brief.by } } : {}),
       ...(keepsBrief && input.home && input.ticket ? { ticket: input.ticket } : {}),
       ...(tickets?.length ? { tickets: tickets.map(({ id, title, text, by, createdAt }) => ({ id, title, text, by, createdAt })) } : {}),
+      ...(recordsLinks ? { links: linked.map(t => ({ thread: t.id, at: linkedAt, ...linkCard(t) })) } : {}),
       ...(input.continues ? { continues: input.continues } : {}),
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
     };
@@ -4748,6 +4768,7 @@ export class WebLiveSession implements BosunDataSource {
           id: descriptor.thread,
           ...(input.role ? { role: input.role } : {}),
           ...(input.home ? { homeThreadId: input.home } : {}),
+          ...(recordsLinks ? { links: linked.map(t => ({ thread: t.id, at: linkedAt })) } : {}),
           ...(input.continues ? { continues: input.continues.thread } : {}),
           ...(input.context ? { projectContext: { ...input.context, rev: 0 } } : {}),
           ...(keepsBrief && brief ? { brief: { rev: 0, text: brief.text, by: brief.by, ts: Date.now() } } : {}),
@@ -4778,6 +4799,10 @@ export class WebLiveSession implements BosunDataSource {
       });
       this.emit({ type: "threads" });
     }
+    if (!input.continues) {
+      // The other sides keep their half too. The new Thread already has its own, so nothing waits for them.
+      for (const other of linked) void this.linkThread(descriptor.thread, other.id, true).catch(() => {});
+    }
     try {
       await this.followThread(descriptor.thread);
       if (input.text.trim() || input.attachments?.length) {
@@ -4788,6 +4813,40 @@ export class WebLiveSession implements BosunDataSource {
       throw new ThreadCreatedError(descriptor.thread, err);
     }
     return descriptor.thread;
+  }
+
+  async linkThread(threadId: ThreadId, otherId: ThreadId, linked: boolean): Promise<void> {
+    const halves = linkHalves(this.threads(), threadId, otherId, linked, Date.now()).filter(({ on }) => keepsLinks(this, on));
+    if (halves.length === 0) throw new ProtocolError("unsupported", rejectionText("unsupported"));
+    // The list holds copies of threads that moved.
+    const summaries = halves.map(({ on }) => this.threadsMap.get(on.id)!.summary);
+    const before = summaries.map(summary => summary.links ?? []);
+    const show = (links: (i: number) => readonly ThreadLink[]) => {
+      summaries.forEach((summary, i) => (summary.links = links(i)));
+      this.emit({ type: "threads" });
+    };
+    show(i => mergeThreadLinks(before[i]!, halves[i]!.links));
+    const sent = halves.map(({ on, links }) => ({
+      online: this.machinesMap.get(on.location.machineId)?.online,
+      answer: this.signDispatchAndAwaitAck(on.location.machineId, {
+        op: "thread_link",
+        thread: on.id,
+        links: links.map(link => {
+          const other = link.removed ? undefined : this.threads().find(t => t.id === link.thread);
+          return { ...link, ...(other ? linkCard(other) : {}) };
+        }),
+      }, on.id),
+    }));
+    // One half is enough for every device. A machine that is off finds its own in the mailbox.
+    for (const { answer } of sent) answer.catch(() => {});
+    const awaited = sent.filter(half => half.online).map(half => half.answer);
+    if (awaited.length === 0) return;
+    try {
+      await Promise.any(awaited);
+    } catch (err) {
+      show(i => before[i]!);
+      throw (err as AggregateError).errors[0];
+    }
   }
 
   moveThread(threadId: ThreadId, input: MoveThreadInput): Promise<MoveThreadResult> {

@@ -16,6 +16,7 @@ use crate::crypto::DeviceRole;
 use crate::decision_outbox::{self, WaitingDecision};
 use crate::identity_ext::DeviceInfo;
 use crate::engine::{gen_id, EngineSession, EngineShared, ThreadRuntimeState};
+use crate::orchestration::SubtaskRecord;
 use crate::protocol::{RecordBody, RuntimeId};
 use crate::task_outcome::cut_utf8;
 use crate::task_store;
@@ -32,18 +33,19 @@ const MAX_ANSWERED: usize = 100;
 const MAX_ANSWERED_SUMMARY: usize = 4 * 1024;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long a turn waits for the project's context of another machine.
-const CONTEXT_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const CONTEXT_TIMEOUT: Duration = Duration::from_secs(3);
 /// How often a main chat may have moved.
 const MAX_MOVES: usize = 32;
 pub(crate) const MAX_REV: u64 = (1 << 53) - 2;
 
-pub(crate) const PROJECT_TOOLS: [&str; 3] = ["finish_thread", "record_decision", "list_threads"];
+pub(crate) const PROJECT_TOOLS: [&str; 4] = ["finish_thread", "record_decision", "list_threads", "link_thread"];
 
 /// Added for a Thread of a project.
 const THREAD_GUIDANCE: &str = "\
 This is a Thread of a project. A Thread is one goal.\n\
 When the goal is reached, call finish_thread with a short conclusion. Call it again if the conclusion changes.\n\
-Use record_decision only for what every later Thread of the project has to know.\n";
+Use record_decision only for what every later Thread of the project has to know.\n\
+Other Threads of the project may have solved part of this before. When their work matters, find it with bosun_search or bosun_thread_list and read it with bosun_thread_read. If this Thread builds on another one, call link_thread.\n";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Decision {
@@ -238,7 +240,7 @@ fn moved_here(shared: &EngineShared) -> Vec<(String, String)> {
 
 /// `chat` and the threads that the same main chat had before and after its moves, as far as this
 /// machine knows. Its Threads name the one it had when they were created.
-fn chat_ids(shared: &EngineShared, chat: &str) -> Vec<String> {
+pub(crate) fn chat_ids(shared: &EngineShared, chat: &str) -> Vec<String> {
     let links = moved_here(shared);
     let mut ids = vec![chat.to_owned()];
     let mut next = 0;
@@ -256,6 +258,14 @@ fn chat_ids(shared: &EngineShared, chat: &str) -> Vec<String> {
         next += 1;
     }
     ids
+}
+
+/// Whether a thread on this machine is a Thread of the project with these main chat IDs.
+pub(crate) fn is_in_project(shared: &EngineShared, thread: &str, chats: &[String]) -> bool {
+    let is_chat = |id: &str| chats.iter().any(|chat| chat == id);
+    shared.threads.lock().unwrap().get(thread).is_some_and(|state| {
+        home_of(state).is_some_and(is_chat) || state.parent_thread.as_deref().is_some_and(is_chat)
+    })
 }
 
 /// The main chat that a fork of `source` belongs to. A fork of the main chat itself is a Thread of it.
@@ -464,6 +474,25 @@ async fn ask_holder(
         }
     }
     None
+}
+
+/// Asks every other machine. One that is offline, too old or silent has no answer.
+pub(crate) async fn ask_machines(
+    shared: &EngineShared,
+    thread: &str,
+    request: &Value,
+    limit: Duration,
+) -> Vec<(String, Option<Value>)> {
+    let route = shared.thread_route(thread);
+    let bridge = &shared.direct_bridge;
+    let answers = other_machines(shared).into_iter().map(|machine| async move {
+        if !bridge.is_peer_online_local(&machine) && !bridge.is_peer_online_remote(&machine) {
+            return (machine, None);
+        }
+        let answer = ask(shared, route, &machine, request, limit).await;
+        (machine, answer.filter(|answer| answer["outcome"] == "accepted"))
+    });
+    futures_util::future::join_all(answers).await
 }
 
 async fn ask(
@@ -766,10 +795,32 @@ pub(crate) fn tool_catalog(shared: &EngineShared, thread: &str) -> Vec<Value> {
         "description": "List this project's Threads with their state and last conclusion. An entry with a task can be continued with send_to_task or retry_task. `incomplete` names the machines that did not answer: their entries are the last known ones, or missing.",
         "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false }
     });
-    match place(shared, thread) {
+    let place = place(shared, thread);
+    let mut ends = json!({ "to": { "type": "string", "description": "The id of the other Thread, from bosun_thread_list." } });
+    if place == Place::MainChat {
+        ends = json!({
+            "thread": { "type": "string", "description": "The id of one Thread, from list_threads." },
+            "to": { "type": "string", "description": "The id of the other Thread." }
+        });
+    }
+    let link = json!({
+        "name": "link_thread",
+        "description": if place == Place::MainChat {
+            "Link two Threads of this project that build on each other. Each then gets the title, state and conclusion of the other."
+        } else {
+            "Link this Thread to another one of the project. Each then gets the title, state and conclusion of the other."
+        },
+        "inputSchema": {
+            "type": "object",
+            "required": ends.as_object().map(|ends| ends.keys().collect::<Vec<_>>()),
+            "properties": ends,
+            "additionalProperties": false
+        }
+    });
+    match place {
         Place::Other => Vec::new(),
-        Place::MainChat => vec![decide, list],
-        Place::Thread { .. } => vec![finish, decide],
+        Place::MainChat => vec![decide, list, link],
+        Place::Thread { .. } => vec![finish, decide, link],
     }
 }
 
@@ -803,6 +854,7 @@ pub(crate) async fn call_tool(
             }
             Ok(reply)
         }
+        ("link_thread", _) => crate::thread_links::link_tool(shared, thread, &place, args).await,
         ("list_threads", _) => Err(("unsupported", "Only the project's main chat can list its Threads")),
         _ => Err(("unknown_tool", "Unknown tool")),
     }
@@ -1081,31 +1133,7 @@ fn list_threads(shared: &EngineShared, chats: &[String]) -> Vec<Value> {
     let mut list = Vec::new();
     for (_, id, title, running) in threads {
         let task = tasks.iter().position(|task| task.child_thread == id).map(|i| tasks.swap_remove(i));
-        let summary = latest(shared, &id, RESULT_ITEM).map(|result| result["summary"].clone());
-        let queued = shared.queue_store.depth(&id).is_ok_and(|depth| depth > 0);
-        let state = if shared.interactions.has_pending(&id)
-            || task.as_ref().is_some_and(|task| !task.open_questions.is_empty())
-        {
-            "waiting_for_user".to_owned()
-        } else if running || queued {
-            "running".to_owned()
-        } else {
-            match shared.events.latest_status_of_kind(&id, "run").ok().flatten() {
-                None => "not_started".to_owned(),
-                Some(status) if status == "completed" => {
-                    if summary.is_some() { "finished" } else { "idle" }.to_owned()
-                }
-                Some(status) => status,
-            }
-        };
-        let mut entry = json!({ "id": id, "title": title, "state": state });
-        if let Some(summary) = summary.or_else(|| task.as_ref()?.result_summary.clone().map(Value::from)) {
-            entry["summary"] = summary;
-        }
-        if let Some(task) = task {
-            entry["task"] = json!(task.task_id);
-        }
-        list.push(entry);
+        list.push(describe(shared, &id, title, running, task.as_ref()));
     }
     // What is left runs on other machines. Only the task is known here.
     tasks.sort_by_key(|task| task.created_at);
@@ -1121,4 +1149,41 @@ fn list_threads(shared: &EngineShared, chats: &[String]) -> Vec<Value> {
         list.push(entry);
     }
     list
+}
+
+fn describe(shared: &EngineShared, id: &str, title: Value, running: bool, task: Option<&SubtaskRecord>) -> Value {
+    let summary = latest(shared, id, RESULT_ITEM).map(|result| result["summary"].clone());
+    let queued = shared.queue_store.depth(id).is_ok_and(|depth| depth > 0);
+    let state = if shared.interactions.has_pending(id) || task.is_some_and(|task| !task.open_questions.is_empty()) {
+        "waiting_for_user".to_owned()
+    } else if running || queued {
+        "running".to_owned()
+    } else {
+        match shared.events.latest_status_of_kind(id, "run").ok().flatten() {
+            None => "not_started".to_owned(),
+            Some(status) if status == "completed" => {
+                if summary.is_some() { "finished" } else { "idle" }.to_owned()
+            }
+            Some(status) => status,
+        }
+    };
+    let mut entry = json!({ "id": id, "title": title, "state": state });
+    if let Some(summary) = summary.or_else(|| task?.result_summary.clone().map(Value::from)) {
+        entry["summary"] = summary;
+    }
+    if let Some(task) = task {
+        entry["task"] = json!(task.task_id);
+    }
+    entry
+}
+
+/// One thread of this machine, as `list_threads` shows it.
+pub(crate) fn thread_entry(shared: &EngineShared, id: &str) -> Option<Value> {
+    let (title, running) = {
+        let threads = shared.threads.lock().unwrap();
+        let state = threads.get(id)?;
+        (state.last_header.as_ref().map(|header| header.data["title"].clone()).unwrap_or_default(), state.active_run.is_some())
+    };
+    let tasks = shared.current_orchestrator().map(|orch| orch.list_tasks()).unwrap_or_default();
+    Some(describe(shared, id, title, running, tasks.iter().find(|task| task.child_thread == id)))
 }

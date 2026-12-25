@@ -116,6 +116,9 @@ pub(crate) async fn dispatch_command(
             | "project_threads"
             | "project_context"
             | "project_decision"
+            | "project_links"
+            | "project_link"
+            | "project_recall"
             | "command_result"
     ) || (op == "task_cancel" && !is_client_task_cancellation(body));
     if !is_peer_op && sender.role != DeviceRole::Client {
@@ -173,6 +176,7 @@ pub(crate) async fn dispatch_command(
         "project_ticket_set" | "project_ticket_close" => {
             crate::project_tickets::handle(session, shared, sender, cmd_id, body)
         }
+        "thread_link" => crate::thread_links::handle_link(session, shared, sender, cmd_id, body),
         "thread_settings" => handle_thread_settings(session, shared, sender, cmd_id, body).await,
         "thread_runtime_switch" => {
             handle_thread_runtime_switch(session, shared, sender, cmd_id, body).await
@@ -239,6 +243,14 @@ pub(crate) async fn dispatch_command(
                 Err(code) => session.send_rejected(shared, sender, cmd_id, code),
             }
         }
+        "project_links" | "project_link" => match crate::thread_links::answer_machine(shared, sender, body) {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
+        "project_recall" => match shared.answer_recall(sender, body).await {
+            Ok(extra) => session.send_accepted(shared, sender, cmd_id, "applied", extra),
+            Err(code) => session.send_rejected(shared, sender, cmd_id, code),
+        },
         "capture_ref" => handle_capture_ref(session, shared, sender, cmd_id, body),
 
         // --- Permissions & MCP Ops ---
@@ -920,6 +932,11 @@ fn create_thread(
         crate::thread_brief::save_first(shared, &parsed.thread, brief);
     }
     crate::project_tickets::save_moved(shared, &parsed.thread, &parsed.tickets);
+    if !parsed.links.is_empty() {
+        if let Err(reason) = crate::thread_links::save(shared, &parsed.thread, &parsed.links) {
+            warn!(thread = %parsed.thread, reason, "failed to link a new thread");
+        }
+    }
 
     match ws_meta {
         CreatedWorkspaceMeta::OwnedWorktree {

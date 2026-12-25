@@ -2,7 +2,7 @@
 
 > **一句话目标**：一个项目长期积累共享上下文，每个 Thread 只推进一个目标，像 Linear 的 ticket 一样一个接一个地迭代。
 
-> **状态**：第一版在 PR 43 中实现。第 8 节列出这一版做了什么、没做什么。
+> **状态**：已实现。第 8 节列出这一版做了什么、没做什么。
 
 ---
 
@@ -46,13 +46,13 @@
 
 ### 3.2 Thread 层：只属于自己
 
-对话、分支、PR、审批和状态都只属于这个 Thread。其他 Thread 看不到它的对话。
+对话、分支、PR、审批和状态都只属于这个 Thread。其他 Thread 开工时不会带上它的对话，Agent 需要时可以自己查阅。
 
 每个 Thread 可以有一份**需求文档**，写清要做什么、为什么。你和 Agent 都能改。Agent 改过之后，你能看到是它改的、改了哪里，也能恢复上一版。上限是 64 KiB。
 
 ### 3.3 一次迭代
 
-1. **开工。** 新 Thread 拿到项目层内容，加上它自己的描述和需求文档。它不会拿到其他 Thread 的对话。
+1. **开工。** 新 Thread 拿到项目层内容，加上它自己的描述和需求文档。关联了别的 Thread 时，还会拿到它们的名称、状态和结论。它不会拿到其他 Thread 的对话。
 2. **进行中。** 你改了项目层内容，主对话和所有 Thread 会在下一轮收到新版本，在其他机器上的也一样。需求文档改了，这个 Thread 的 Agent 也在下一轮收到新版本。
 3. **收尾。** Agent 写一段简短结论，显示在 Thread 末尾和项目的列表里。
 4. **沉淀。** 如果得出了长期有效的决定，就写进项目层。你能看到它来自哪个 Thread，也能修改或删除。
@@ -90,6 +90,8 @@
 | 两台设备同时创建主对话时，用最早创建的那个 | 每台设备不用协商也会选同一个。另一个作为普通 Thread 保留 |
 | 项目按 Git 远程地址合并 | 同一个仓库在不同机器上的目录名可能不同 |
 | 不传其他 Thread 的对话 | 旧对话又长又会误导。结论和决定足够开工 |
+| 关联写在两个 Thread 各自的记录里，以较新的一次改动为准 | 每个 Thread 只能由自己的机器写。两边各存一份，只要有一台机器在线，关联或取消就对所有设备生效 |
+| 在设备上搜索，不经过服务器 | 对话已经同步到你的设备，中继只有密文 |
 | 保存项目层时带上版本号，过期就拒绝 | 你和 Agent 可能同时修改，不能悄悄覆盖对方 |
 | 需求文档存在 Thread 自己的记录里 | 换设备、机器离线时都能看，换机器时跟着走 |
 | 先记下来的 ticket 存在主对话里，开始时才创建 Thread | Thread 从创建起就只属于一台机器。先建 Thread 就等于先选机器，那台机器离线时也没法开始 |
@@ -114,14 +116,16 @@
 | `itm_tkt_…`（`project_ticket`） | 主对话 | 一个 ticket 一条：`id`、`rev`、`title`、`text`、`state`、`by`、`createdAt` |
 | `itm_thread` 的 `ticket` | 从 ticket 开始的 Thread | 那个 ticket 的 ID |
 | `itm_result`（`thread_result`） | Thread | `summary`，再次收尾时替换 |
+| `itm_links`（`thread_links`） | 关联的两个 Thread 各一份 | `links[]`，每条带对方的 `thread`、改动时间 `at`，取消的带 `removed` |
 
 - **命令 `project_context_set`**：整份替换。`rev` 填读到的版本，已过期就返回 `conflict`。
 - **命令 `thread_create`**：增加 `home` 和可选的 `context`。主对话在另一台机器上时，守护进程先用客户端给的 `context` 快照，之后每一轮开始前向主对话所在的机器要最新版本，你发消息时客户端也会带上它知道的更新版本。旧版本不会盖掉新版本：同一个主对话比 `rev`，换过机器的按接续关系比。主对话换机器时，`context` 跟着它走。另外可以带 `brief`、`ticket`，主对话换机器时带 `tickets`。
 - **命令 `project_context_edit`**：保存离线时的修改。每处修改都带上你当时看到的原文，原文没变就保存，变了就留作冲突。每个修改只算一次，任何设备都可以代发。
 - **命令 `thread_brief_set`**：替换需求文档，`rev` 的规则相同。
 - **命令 `project_ticket_set`、`project_ticket_close`**：新增或修改一个 ticket；删除或开始之后关闭它。
-- **Agent 工具**：`finish_thread` 写结论，`record_decision` 写决定，`list_threads` 让主对话看到每个 Thread 的状态和结论。`read_brief`、`update_brief` 读写自己的需求文档。主对话用 `add_ticket`、`list_tickets`、`close_ticket` 管理待做。
-- **能力标记 `projectContext`**：旧版本的守护进程没有它，客户端就不显示这些功能。`projectContextEdits` 表示支持离线修改和随消息带上下文，没有它时要等机器上线才能改。需求文档和 ticket 用 `threadBrief`、`projectTickets`。
+- **命令 `thread_link`**：把关联写进一个 Thread。客户端给两边的机器各发一次，离线的那台上线后补上。`thread_create` 可以直接带 `links`。每一轮开始前，守护进程向其他机器要关联 Thread 的最新结论，有变化才告诉 Agent。
+- **Agent 工具**：`finish_thread` 写结论，`record_decision` 写决定，`list_threads` 让主对话看到每个 Thread 的状态和结论，`link_thread` 关联两个 Thread。`bosun_search`、`bosun_thread_list` 和 `bosun_thread_read` 查阅本项目的旧 Thread，包括已完成的和其他机器上的，不需要额外授权。结果会写明哪些机器没有回答。`read_brief`、`update_brief` 读写自己的需求文档。主对话用 `add_ticket`、`list_tickets`、`close_ticket` 管理待做。
+- **能力标记 `projectContext`**：旧版本的守护进程没有它，客户端就不显示这些功能。`projectContextEdits` 表示支持离线修改和随消息带上下文，没有它时要等机器上线才能改。需求文档和 ticket 用 `threadBrief`、`projectTickets`。关联用 `threadLinks`。
 
 ---
 
@@ -186,6 +190,7 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 |---|---|
 | 名称、置顶、归档 | 发起的设备写到新 thread 上 |
 | 需求文档 | 带到新 thread，从第 1 版重新算。上一版不带 |
+| 关联 | 新 Thread 带上原来的关联，对方那边顺着这条链找到它 |
 | 定时和唤醒 | 旧的取消，并告诉你取消了几个 |
 | 只在本次会话有效的授权 | 不带走，在新机器上重新询问 |
 | 永久删除 | 删除整条链 |
@@ -269,6 +274,8 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 - 主对话的机器离线时，仍能修改上下文、把新版本带给其他机器上的 Thread、记下 Agent 的决定
 - 每个 Thread 一份需求文档，你和 Agent 都能更新
 - 先把 ticket 记下来，以后一键开始，也可以那时再选机器、Agent 和模型
+- 关联 Thread，两边都能看到，Agent 自动拿到对方的状态和结论
+- 在项目内搜索标题、消息、结论和决定，点开就到那条消息。Agent 也能按需查阅
 - 在任何一台机器上添加或克隆仓库，相同仓库自动合并
 - 选择机器、离线状态，以及 Thread 和主对话换机器继续
 - 在 Thread 的 diff 上按行写批注，随下一条消息发给 Agent，也可以单独发送。批注是普通文字，旧版本的守护进程也能收到
@@ -280,12 +287,11 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 - Agent 等待送达的决定要到主对话的机器上线后，才出现在项目的「上下文」里。两台机器要同时在线才能送到。
 - 新增、修改或删除 ticket 时，主对话那台机器要在线。开始一个 ticket 不需要。
 - 换机器时不带走运行时自己的会话。新机器上的 Agent 从对话摘要和工作区开始。
+- 一个 Thread 最多关联 16 个。关联需要项目有主对话。
+- 搜索只覆盖已经同步到这台设备的消息。有 Thread 没同步完整时，界面会说明。工具调用的内容不在搜索范围内。
+- 机器离线时，那台机器上的 Thread 不会出现在 Agent 的查阅结果里。它的结论用上次拿到的版本。
+- 桌面端内置的数据源暂时不能关联，只能搜索。
 - 两个项目里有相同名字、又都没有远程地址的目录，不会自动合并。
-
-**以后再做**
-
-- 关联两个 Thread，并自动带上对方的结论
-- 在项目内跨 Thread 搜索，让 Agent 按需查阅旧 Thread
 
 ---
 
@@ -294,6 +300,8 @@ thread 的 ID 由账号、机器和随机数算出，所以**每个 `thr_` 从�
 - `packages/client-core/src/models/project-homes.ts`：找出每个项目和它的主对话，判断 Thread 属于哪个项目
 - `packages/client-core/src/models/work-tasks.ts`：得出 Thread 的状态
 - `packages/client-core/src/models/thread-brief.ts`：需求文档和 ticket
+- `packages/client-core/src/models/thread-links.ts`、`project-search.ts`：关联和项目内搜索
+- `crates/bosund/src/thread_links.rs`、`recall.rs`：关联的记录和 Agent 的查阅
 - `apps/web/src/screens/ProjectScreen.tsx`：项目主页
 - `crates/bosund/src/thread_brief.rs`、`project_tickets.rs`：需求文档和 ticket 的保存与 Agent 工具
 - `crates/bosund/src/engine.rs`、`thread_ops.rs`、`task_mcp.rs`：记录、命令和 Agent 工具

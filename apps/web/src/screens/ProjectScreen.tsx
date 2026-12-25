@@ -11,7 +11,9 @@ import {
 } from "@bosun/client-core";
 import { OrchestrationMapView } from "../components/OrchestrationMapView.tsx";
 import { ProjectContextPanel } from "../components/ProjectContextPanel.tsx";
+import { SearchInput } from "../components/FormControls.tsx";
 import { ProjectMachines } from "../components/ProjectMachines.tsx";
+import { ProjectSearch } from "../components/ProjectSearch.tsx";
 import { SegmentedControl } from "../components/Primitives.tsx";
 import { ChoiceSheet } from "../components/Sheets.tsx";
 import { orchestrationReadiness, TaskList } from "../components/TaskList.tsx";
@@ -127,6 +129,7 @@ export function ProjectScreen({
   onOpenConnectMachine?: () => void;
 }) {
   const [mapOpen, setMapOpen] = useState(false);
+  const [query, setQuery] = useState("");
   const [starting, setStarting] = useState(false);
   // Another section replaces the page that starts a Thread.
   if (starting && view !== "tasks") setStarting(false);
@@ -210,17 +213,38 @@ export function ProjectScreen({
                       <span>编排图</span>
                     </button>
                   )}
+                  <SearchInput
+                    variant={desktop ? "compact" : "mobile"}
+                    className="bosun-project-search"
+                    testId="project-search"
+                    clearTestId="project-search-clear"
+                    clearLabel="清空搜索"
+                    ariaLabel="在项目里搜索"
+                    placeholder="搜索标题、消息、结论和决定"
+                    value={query}
+                    onChange={setQuery}
+                  />
                 </div>
-                <TaskList
-                  source={scoped}
-                  desktop={desktop}
-                  onOpenTarget={openTarget}
-                  onOpenThread={onOpenThread}
-                  onCreatedUnsent={onCreatedUnsent}
-                  {...(onOpenSubtask ? { onOpenSubtask } : {})}
-                  {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
-                  {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
-                />
+                {query.trim() ? (
+                  <ProjectSearch
+                    key={query.trim()}
+                    source={scoped}
+                    query={query}
+                    onOpenThread={onOpenThread}
+                    onOpenContext={() => onViewChange("context")}
+                  />
+                ) : (
+                  <TaskList
+                    source={scoped}
+                    desktop={desktop}
+                    onOpenTarget={openTarget}
+                    onOpenThread={onOpenThread}
+                    onCreatedUnsent={onCreatedUnsent}
+                    {...(onOpenSubtask ? { onOpenSubtask } : {})}
+                    {...(onOpenMachineSettings ? { onOpenMachineSettings } : {})}
+                    {...(onOpenConnectMachine ? { onOpenConnectMachine } : {})}
+                  />
+                )}
               </>
             ) : view === "context" ? (
               <>

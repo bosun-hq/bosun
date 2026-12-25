@@ -794,6 +794,9 @@ pub struct ParsedThreadCreate {
     /// The open tickets of a main chat that moves here.
     #[serde(default)]
     pub tickets: Vec<crate::project_tickets::Ticket>,
+    /// The Threads it is linked to from the start.
+    #[serde(default)]
+    pub(crate) links: Vec<crate::thread_links::LinkChange>,
 }
 
 /// The longest `continues.history`, in bytes.
@@ -887,12 +890,18 @@ impl ParsedThreadCreate {
             Some(_) => return Err(ThreadOpError::invalid("tickets belong to a main chat that moves")),
         };
 
+        let links = match map.get("links").filter(|v| !v.is_null()) {
+            None => Vec::new(),
+            Some(_) if project_chat => return Err(ThreadOpError::invalid("a main chat has no links")),
+            Some(value) => crate::thread_links::parse_changes(value, &thread)?,
+        };
+
         let scratch = matches!(map.get("project"), Some(Value::Null));
         if scratch {
             let mut allowed = vec![
                 "op", "thread", "nonce", "project", "runtime", "model", "effort", "fast", "mode",
                 "ckpt", "profile", "role", "continues", "expiresAt", "home", "context",
-                "brief", "ticket", "tickets",
+                "brief", "ticket", "tickets", "links",
             ];
             if project_chat || home.is_some() {
                 allowed.push("title");
@@ -1000,6 +1009,7 @@ impl ParsedThreadCreate {
             brief,
             ticket,
             tickets,
+            links,
         })
     }
 

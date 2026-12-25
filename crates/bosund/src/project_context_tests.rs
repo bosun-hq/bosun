@@ -16,6 +16,9 @@ use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::mpsc;
 
+#[path = "thread_links_tests.rs"]
+mod links;
+
 type Prompts = Arc<Mutex<Vec<(String, RuntimeId, String)>>>;
 
 /// Records each input. Resumes the session it is given, as the real runtimes do.
@@ -416,7 +419,7 @@ async fn a_thread_whose_main_chat_is_on_another_machine_uses_its_copy() {
     let after = f.queued_turn(&thread, "重启后").await;
     assert!(after.contains("REMOTE-GOAL") && after.matches("- 用 k6").count() == 1, "{after}");
     assert_eq!(f.queued_turn(&thread, "继续做").await, "继续做");
-    assert_eq!(f.project_tools(&fork).await, ["finish_thread", "record_decision"]);
+    assert_eq!(f.project_tools(&fork).await, ["finish_thread", "record_decision", "link_thread"]);
     f.daemon.shutdown().await;
 }
 
@@ -429,8 +432,8 @@ async fn agents_finish_threads_record_decisions_and_the_main_chat_lists_them() {
     let waiting = f.create(json!({ "home": chat, "title": "压测" })).await;
     let plain = f.create(json!({})).await;
 
-    assert_eq!(f.project_tools(&chat).await, ["record_decision", "list_threads"]);
-    assert_eq!(f.project_tools(&thread).await, ["finish_thread", "record_decision"]);
+    assert_eq!(f.project_tools(&chat).await, ["record_decision", "list_threads", "link_thread"]);
+    assert_eq!(f.project_tools(&thread).await, ["finish_thread", "record_decision", "link_thread"]);
     assert!(f.project_tools(&plain).await.is_empty());
     for text in ["one goal and ends with finish_thread", "continue the existing Thread", "open a new Thread", "Say in that line which"] {
         assert!(f.guidance(&chat).contains(text), "{text}");

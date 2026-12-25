@@ -104,6 +104,7 @@ mod thread_settings;
 mod s3_deletes;
 mod thread_grants;
 mod thread_limit;
+mod thread_links;
 mod thread_meta;
 mod pr_checkout;
 mod pr_watch;

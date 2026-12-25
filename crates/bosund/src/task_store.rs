@@ -49,6 +49,11 @@ pub(crate) const PROJECT_DECISIONS: &str = "project_decisions";
 /// Decision from another machine that a main chat here has received, keyed by decision.
 pub(crate) const PROJECT_DECIDED: &str = "project_decided";
 
+/// What is known about the Threads that a thread is linked to, keyed by thread.
+pub(crate) const LINKED_THREADS: &str = "linked_threads";
+/// What a thread's native session was told about them.
+pub(crate) const LINKS_SEEN: &str = "links_seen";
+
 pub struct TaskStore {
     conn: Mutex<Connection>,
 }

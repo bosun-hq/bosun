@@ -7719,6 +7719,32 @@ button.settings-row:hover {
   color: var(--subtitle);
 }
 
+.bosun-project-search {
+  flex: 1 1 200px;
+}
+
+.bosun-composite-field--compact.bosun-project-search {
+  max-width: 320px;
+  margin-left: auto;
+}
+
+.bosun-project-search__note {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 12px;
+  font-size: 13px;
+}
+
+.bosun-project-search__snippet {
+  overflow-wrap: anywhere;
+}
+
+.bosun-task-group mark {
+  background: none;
+  color: var(--title);
+  font-weight: 600;
+}
+
 .bosun-task-actions {
   display: flex;
   flex-direction: column;
@@ -8543,6 +8569,73 @@ pre.bosun-server-preview__frame {
   align-items: center;
   gap: 6px;
   font-size: 12px;
+}
+
+/* The threads linked to this one, under the thread's header */
+.bosun-thread-links {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 13px;
+  color: var(--description);
+}
+
+.bosun-thread-links > span {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links ul {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.bosun-thread-links li {
+  flex-shrink: 0;
+  max-width: min(280px, 100%);
+}
+
+.bosun-thread-links button {
+  max-width: 100%;
+  min-height: 32px;
+  padding: 0 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--title);
+}
+
+.bosun-thread-links button:hover .truncate {
+  text-decoration: underline;
+}
+
+.bosun-thread-links svg,
+.bosun-thread-links small {
+  flex-shrink: 0;
+}
+
+.bosun-thread-links small {
+  font-size: 12px;
+  color: var(--description);
+}
+
+.bosun-link-threads__search {
+  display: flex;
+  padding: 8px 8px 0;
+}
+
+/* What a search result or a request led to */
+.bosun-jumped-to {
+  border-radius: 8px;
+  outline: 2px solid var(--focus);
+  outline-offset: 4px;
 }
 
 .bosun-pr-row:hover .bosun-pr-row__number {

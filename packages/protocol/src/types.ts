@@ -8,7 +8,7 @@ export type ItemStatus = "pending" | "running" | "waiting" | "completed" | "fail
 export const ITEM_KINDS = [
   "thread", "run", "user_message", "assistant_message", "reasoning", "command", "file_change", "tool_call",
   "approval_request", "question", "secret_request", "plan_review", "plan", "subagent", "task", "project_context", "thread_result", "thread_brief", "project_ticket", "notice", "error", "compaction", "usage", "ref", "snapshot",
-  "limit", "task_request", "task_output", "workspace", "workspace_attachment", "run_progress", "artifact", "thread_moved",
+  "limit", "task_request", "task_output", "workspace", "workspace_attachment", "run_progress", "artifact", "thread_moved", "thread_links",
 ] as const;
 export type ItemKind = (typeof ITEM_KINDS)[number];
 

@@ -1271,6 +1271,15 @@ Work written down for later, one item per ticket, in the project's main chat. `d
   "data": { "id": "tkt_1", "rev": 1, "title": "Export as PNG", "text": "", "state": "open", "by": "user", "createdAt": 1790000000000 } }
 ```
 
+#### `thread_links`
+
+The one item, `itm_links`, with a thread's own half of its links to other threads of its project. `data.links` is a list of at most 64 `{ thread, at, removed? }`, of which at most 16 are not removed. `at` is the UTC millisecond of the last change. Both threads of a link record it. The newest entry of the two halves counts, and with equal times the link exists, so one online machine is enough to add or remove a link. Removed entries stay, so that an older half does not bring a link back. A reader follows threads that moved (§5.17). The latest record counts.
+
+```json
+{ "item": "itm_links", "kind": "thread_links", "status": "completed",
+  "data": { "links": [{ "thread": "thr_other", "at": 1767225600000 }] } }
+```
+
 #### `notice`
 ```json
 { "item": "itm_n1", "kind": "notice", "status": "completed",
@@ -1667,6 +1676,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 | `project_ticket_set` | `thread`, `ticket`, `rev`, `title`, `text` | Adds a ticket to a main chat (`rev` 0) or changes an open one. `ticket` is a `tkt_…` id that the client makes. `title` is one line of at most 200 characters. A stale `rev` is `conflict`, a closed ticket `unknown_item`. Limits: 64 KiB for a ticket, 256 KiB for all open ones (`too_large`). |
 | `project_ticket_close` | `thread`, `ticket`, `startedAs`? | Closes a ticket that was deleted, or started as the Thread `startedAs`. Repeating it changes nothing. |
 | `thread_move` | `thread`, `phase` (`prepare`\|`commit`\|`cancel`), `to`, `expiresAt` (`prepare` only) | Hands a thread over to `to`, its continuation on another machine (§5.17). Client op, sensitive. |
+| `thread_link` | `thread`, `links`: up to 64 `{ thread, at, removed?, title?, state?, summary? }` | Adds or removes links in the half that `thread` keeps (`thread_links`, §3.3). An entry that is not newer than the stored one has no effect. The client sends each thread's machine its half. `title`, `state` (`not_started`\|`in_progress`\|`finished`) and `summary` are what the agent is told until that thread's machine answers. More than 16 links are `too_large`. Client op. |
 | `send` | `thread`, `text`, `attachments`, `refs`, `delivery` (`new`\|`queue`\|`steer`), `expectedRun`, `notAfter`?, `context`? (§5.18) | Writes a `user_message` whose id is derived from the command (§5.1). Optional signed `notAfter` bounds admission and pre-dispatch execution (see *Send deadline (`notAfter`, #918)* below and §5.4). Usage-limit handling in §5.4 takes precedence over normal admission rules. `delivery: "new"` while a run is active is rejected with `busy`; queuing is always explicit (`delivery: "queue"`). A `new` that cannot start yet only because the mailbox is still draining, or because older items wait in the queue, waits in FIFO order and keeps `delivery: "new"`. For `steer`, `expectedRun` must equal the active run; otherwise the machine rejects (`stale_run`) and the client offers queue instead. If native delivery is uncertain, the writer preserves it as `waiting/unknown` and returns `indeterminate` (§5.4). Runtime mapping (measured, #60 and #62): Codex `steer` → `turn/steer` with `expectedTurnId` (joins the running turn); Claude `steer` → `priority: "now"` (cuts the current reply short and answers immediately). `queue` is held by bosund (5.4). The `run` record carries `data.steerSemantics` (`same_turn` \| `truncate_reply`) so the UI can say what happens. |
 | `interrupt` | `thread`, `run`, `force` | Requests a stop. The machine first writes a `notice` (`interrupt_requested`), then the `run` record with `status: "interrupted"` when the runtime confirms (two steps, as Codex acks the RPC before `turn/completed`). After 10 s without confirmation the UI offers `force`. |
 | `queue_edit` | `thread`, `queuedItem`, `text` \| `cancel` \| `promote` \| `retry`, `expectedRun` (for promote) | Edits, cancels, promotes or explicitly retries a queued message. See 5.4. |
@@ -1747,7 +1757,7 @@ The closed command registry below excludes live terminal operations (§5.12).
 
 `task` is the stable subtask id (`tsk_3`); `attempt` is one spawn of it (`tsk_3.a1`, `tsk_3.a2` after a reassign or retry) and must start with `task` + `.`. Both are required on every task command, including each re-sent `task_cancel`. Act only on the exact bound attempt. Non-current acks are ignored except for proof on an exact retiring attempt (§8.4) and teardown of an exact archived attempt (§8.8). A late cancel for `a1` can never stop `a2`.
 
-**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
+**Who may send what.** `thread_create`, `thread_continue_import`, `thread_fork`, `thread_fork_seed_settle`, `scratch_list`, `project_workspaces`, `scratch_remove`, `thread_delete`, `thread_move`, `thread_link`, `thread_brief_set`, `project_ticket_set`, `project_ticket_close`, `artifact_reply`, `artifact_delete`, `send`, `interrupt`, `queue_edit`, `approve`, `answer`, `limit_resume`, `policy_set`, `task_decide`, `task_reopen`, `task_retry`, `task_handoff_preview`, `secret_*`, `capture_ref`, `thread_runtime_switch`, `thread_recall_grant`, `thread_settings`, `project_add`, `project_folders`, `project_folder_add`, `project_clone`, `project_remove`, `machine_direct_set`, `development_ports_set`, `machine_status_get`, `machine_usage_source_refresh`, `machine_usage_source_remove`, `machine_rename`, `machine_task_policy_set`, `terminal_policy_set`, `runtime_billing_set`, `runtime_update_checks_set`, `codex_reset_credit_details`, `fs.*`, `pr.checkout`, `github.preview`, `github.previewPage`, `mcp_auth_start`, `mcp_auth_callback`, `mcp_tool_setting`, `mcp_tool_classify`, `permission_mode_set`, `permission_rule_list`, `permission_rule_edit`, `permission_rule_revoke`, `native_rule_revoke`, `mcp_rule_revoke`, `workspace_cleanup_settings`, `workspace_action`, `session_restart` are **client ops**: the target accepts them only from a client device of the signed device list. A machine is rejected with `not_client`, so a machine's text is never recorded as the user's. Messages from a parent agent travel the task path (`task_spawn` / `task_send`) with `origin: "agent"` (§8.3). Active clients and machines may send `read_ref` subject to the role-specific access checks in §5.5.1. The command has no `origin` field. Live terminal operations use the separate role and terminal policy checks in §5.12. `machine_remove` shares the client role requirement but is verified and applied locally, with no mailbox delivery (§5.13).
 
 **Read-only native history.** After ordinary authentication and authorization, the
 writer rejects runtime commands and commands that would mutate an imported thread's
@@ -7087,15 +7097,25 @@ The tools take closed argument objects:
   `query` is a nonempty string up to 4,096 UTF-8 bytes.
 - `bosun_thread_list { scope?, cursor?, limit? }` lists visible threads.
 
-Scope is `project | machine | account` for all three. Omitted scope uses the
-calling thread's project and workspace, matching both when it has a workspace
-binding. A missing project binding limits default recall to the calling
-thread. Machine scope is the calling writer machine. Account scope is the
+Scope is `project | machine | account` for all three. In a project with a main
+chat, omitted scope covers that chat and all its threads, on every machine.
+Elsewhere it uses the calling thread's project and workspace, matching both when
+it has a workspace binding. A missing project binding limits default recall to
+the calling thread. Machine scope is the calling writer machine. Account scope is the
 calling account. Every scope intersects existing thread access, key access
 and effective policy. Search may include imported native sessions within
 that intersection. List and search use an integer page size of 1–100
 (default 25) and opaque, expiring cursors bound to the caller, session,
-generation, scope, tool and original query.
+generation, scope, tool and original query. A closing summary is an item with the
+role `conclusion`, each search match has its offset in `at`, and a listed thread
+carries its `conclusion`.
+
+For the project scope the caller's machine asks the other online machines with
+the sealed machine op `project_recall { chats, limit, after?, query? }`, or with
+`thread` and `start` to read one. `chats` holds the IDs of the main chat. The
+receiver answers `{ chats, items, next, accessible }` only from threads of that
+project, applies its own user's deny rules and the exclusions below, and rejects a
+client. Machines that did not answer are listed in `incomplete` of the result.
 
 **Broader scope grant.** To enable `machine` or `account`, an active client
 sends the signed and sealed §5.2 `thread_recall_grant` body to the calling
@@ -8147,6 +8167,15 @@ brief, and `ticket`, the `tkt_…` id it is started from. The header record keep
 hide a ticket that a Thread names even if the main chat still has it open. A machine advertising
 `projectTickets: true` accepts `project_ticket_set` and `project_ticket_close`, and
 `tickets: [{ id, title, text, by, createdAt }]` in a `thread_create` that continues a main chat.
+
+**Links between threads.** A machine advertising `threadLinks: true` accepts `thread_link` and the
+`links` field of `thread_create`, which has the same entries. Before a turn it asks the account's
+online machines for the linked threads with the machine op `project_links { threads }`, answered with
+`found: { <thread>: { id, title, state, summary? } | { movedTo } | { deleted: true } }`, and gives the
+agent their title, state and conclusion, never messages. It sends them again only after a change. An
+agent links with the tool `link_thread`, and the other half goes to its machine as the machine op
+`project_link { chats, thread, links }`. The receiver accepts it only for a thread of the project
+whose main chat is in `chats`.
 
 **Local folder registration (#738).** A desktop client can register a folder the person selects
 on that computer. Use `project-add.sock` in the existing private local pairing socket directory,

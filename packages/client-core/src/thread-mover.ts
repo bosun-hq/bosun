@@ -2,6 +2,7 @@ import { newThread } from "@bosun/identity";
 import { ProtocolError, type PermissionMode } from "@bosun/protocol";
 import { isMachineOffline } from "./models/repositories.ts";
 import { buildThreadChains, isThreadHandedOver, successorOf, threadHistory, type ThreadChains } from "./models/thread-chain.ts";
+import { linkedThreads } from "./models/thread-links.ts";
 import type { CreateThreadInput, Machine, MachineId, RuntimeId, ThreadId, ThreadSnapshot, ThreadSummary } from "./types.ts";
 
 /** Packing and uploading a large workspace takes minutes. */
@@ -356,6 +357,7 @@ export class ThreadMover {
         ...(context ? { context } : {}),
         ...(home && head?.brief ? { brief: head.brief } : {}),
         ...(tickets?.length ? { tickets } : {}),
+        links: linkedThreads(chain.heads, job.thread).map(t => t.id),
         title: thread.title,
         text: "",
       });

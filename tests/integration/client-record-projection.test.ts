@@ -378,7 +378,7 @@ test("every person-blocking record kind has a live surface", async () => {
     task_request: "inbox", task_output: "delegation", workspace: "state", workspace_attachment: "state",
     run_progress: "state", artifact: "timeline", project_context: "state", thread_result: "timeline",
     thread_brief: "state", project_ticket: "state",
-    thread_moved: "state",
+    thread_moved: "state", thread_links: "state",
   } as const satisfies Record<ItemKind, string>;
   expect(Object.keys(surface).sort()).toEqual([...ITEM_KINDS].sort());
   expect(Object.entries(surface).filter(([, route]) => route === "decision").map(([kind]) => kind).sort())

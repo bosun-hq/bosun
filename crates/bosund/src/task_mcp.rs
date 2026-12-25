@@ -82,6 +82,8 @@ When a subtask finishes, post its result here in a few sentences.\n\
 Each subtask is a Thread of this project. A Thread is one goal and ends with finish_thread.\n\
 Before you hand work over, call list_threads. For the same goal, continue the existing Thread: use send_to_task while it runs and retry_task with the new text once it has ended. If the entry has no task, the user opened it, so ask the user to continue there. For a new goal, open a new Thread.\n\
 Say in that line which Thread you continued or opened.\n\
+When two Threads build on each other, call link_thread, so that each knows the conclusion of the other.\n\
+To look up what earlier Threads found or tried, use bosun_search and bosun_thread_read instead of asking the user again.\n\
 Use record_decision for a decision that every later Thread has to know.\n";
 
 pub const BOSUN_TASK_TOOLS: &[&str] = &[

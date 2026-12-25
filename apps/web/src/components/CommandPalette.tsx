@@ -28,6 +28,10 @@ import {
 import {
   formatBytes,
   formatRelativeTime,
+  makeSafeExcerpt,
+  matchesAll,
+  queryWords,
+  stripMarkdown,
   type ArtifactItem,
   type BosunDataSource,
   type ThemePreference,
@@ -167,15 +171,6 @@ function projectKeyOf(machineId: string, projectId: string | undefined, projectN
   return `${machineId}::name:${clean || "none"}`;
 }
 
-function queryWords(query: string): string[] {
-  return query.trim().toLowerCase().split(/\s+/).filter(Boolean);
-}
-
-function matchesAll(words: readonly string[], fields: readonly string[]): boolean {
-  const lowered = fields.map(f => f.toLowerCase());
-  return words.every(word => lowered.some(field => field.includes(word)));
-}
-
 function sessionRank(session: PaletteSession, wholeQuery: string): number {
   const ticket = (session.ticket ?? "").toLowerCase();
   const title = session.title.toLowerCase();
@@ -207,36 +202,6 @@ function moveSelection(keys: readonly string[], current: string | null, delta: 1
   const idx = current === null ? -1 : keys.indexOf(current);
   if (idx < 0) return delta === 1 ? keys[0]! : keys[keys.length - 1]!;
   return keys[(idx + delta + keys.length) % keys.length]!;
-}
-
-/**
- * Strip raw Markdown punctuation into calm, readable plain text for compact excerpts & inline previews.
- */
-function stripMarkdown(raw: string): string {
-  return raw
-    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/^#{1,6}\s+/gm, "")
-    .replace(/^\s*>\s?/gm, "")
-    .replace(/^\s*[-*+]\s+/gm, "")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1$2")
-    .replace(/\s+/g, " ")
-    .trim();
-}
-
-function makeSafeExcerpt(text: string, needle?: string, maxLen = 148): string {
-  const clean = stripMarkdown(text);
-  if (clean.length <= maxLen) return clean;
-  if (!needle) return `${clean.slice(0, maxLen - 1)}…`;
-  const pos = clean.toLowerCase().indexOf(needle.toLowerCase());
-  if (pos < 0) return `${clean.slice(0, maxLen - 1)}…`;
-  const start = Math.max(0, pos - 36);
-  const end = Math.min(clean.length, pos + needle.length + 92);
-  return `${start > 0 ? "…" : ""}${clean.slice(start, end)}${end < clean.length ? "…" : ""}`;
 }
 
 function CommandIcon({ id, size = 15 }: { id: PaletteCommandId; size?: number }) {

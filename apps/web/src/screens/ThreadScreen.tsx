@@ -8,6 +8,7 @@ import {
   CheckCheck,
   ChevronLeft,
   ChevronRight,
+  Link2,
   Lock,
   Paperclip,
   Pin,
@@ -36,6 +37,7 @@ import { ActiveBrowserShareBanner, ThreadWakeBar } from "../components/Automatio
 import { ChoiceSelect, SearchInput } from "../components/FormControls.tsx";
 import { MarkdownBody } from "../components/MarkdownBody.tsx";
 import type { ProjectTool } from "./TasksTab.tsx";
+import { LinkedThreads } from "../components/ThreadLinks.tsx";
 import { ThreadPullRequest } from "../components/TaskRow.tsx";
 import { ThreadServers } from "../components/ThreadServers.tsx";
 import { ThreadBriefBar } from "../components/ThreadBrief.tsx";
@@ -96,6 +98,7 @@ export function ThreadScreen({
   onOpenMachineSettings,
   onOpenProjectTool,
   onMoveThread,
+  onLinkThread,
   tabs,
 }: {
   source: BosunDataSource;
@@ -130,6 +133,8 @@ export function ThreadScreen({
   onOpenProjectTool?: (threadId: ThreadId, tool: ProjectTool) => void;
   /** Asks for another machine, or goes on with a move that stopped. */
   onMoveThread?: (threadId: ThreadId, resume?: boolean) => void;
+  /** Asks which threads this one is linked to. Absent when it cannot be linked. */
+  onLinkThread?: () => void;
   /** Shown under the header, above the messages. */
   tabs?: React.ReactNode;
 }) {
@@ -184,6 +189,11 @@ export function ThreadScreen({
       setHighlightedId(prev => (prev === itemId ? null : prev));
     }, 2400);
   };
+
+  const jumpTarget = (itemId: string, className = "") => ({
+    id: `timeline-item-${itemId}`,
+    className: `${className}${highlightedId === itemId ? " bosun-jumped-to" : ""}`.trim(),
+  });
 
   useEffect(() => {
     if (focusItemId) {
@@ -419,6 +429,18 @@ export function ThreadScreen({
                 <CheckCheck size={17} strokeWidth={1.8} />
               </button>
             )}
+            {onLinkThread && (
+              <button
+                type="button"
+                className="btn--icon"
+                data-testid="thread-link-btn"
+                aria-label="关联线程"
+                title="关联线程"
+                onClick={onLinkThread}
+              >
+                <Link2 size={17} strokeWidth={1.8} />
+              </button>
+            )}
             {onMoveThread && canMoveThread(source, summary) && (
               <button
                 type="button"
@@ -471,6 +493,7 @@ export function ThreadScreen({
         <ThreadPullRequest pr={summary.pullRequest} {...(canSend ? { fixIn: { source, threadId } } : {})} />
       )}
       <ThreadServers source={source} thread={summary} machine={machine} />
+      <LinkedThreads source={source} threadId={threadId} {...(onOpenThread ? { onOpenThread } : {})} />
 
       {!desktop && parentBreadcrumb && (
         <div className="bosun-mobile-parent-bar" data-testid="mobile-subtask-parent-bar">
@@ -568,7 +591,7 @@ export function ThreadScreen({
             switch (item.kind) {
               case "user":
                 return (
-                  <div key={item.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
+                  <div key={item.id} {...jumpTarget(item.id)} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 4 }}>
                     <div className="user-bubble">
                       {item.subtaskResult && (
                         <div style={{ fontSize: 12, color: "var(--description)", fontWeight: 500, marginBottom: 4 }}>
@@ -603,7 +626,7 @@ export function ThreadScreen({
 
               case "assistant":
                 return (
-                  <article key={item.id} className="assistant-block">
+                  <article key={item.id} {...jumpTarget(item.id, "assistant-block")}>
                     <MarkdownBody markdown={item.md} />
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 6, fontSize: 11.5, color: "var(--helper)" }}>
                       {item.streaming && isMachineOffline(machine ?? undefined, source.connection() === "connected") && <span style={{ color: "var(--warning-fg)" }}>联系不上，可能还在继续</span>}
@@ -704,7 +727,11 @@ export function ThreadScreen({
                 );
 
               case "thread_result":
-                return <ThreadResultCard key={item.id} md={item.md} ts={item.ts} />;
+                return (
+                  <div key={item.id} {...jumpTarget(item.id)}>
+                    <ThreadResultCard md={item.md} ts={item.ts} />
+                  </div>
+                );
 
               case "notice":
                 return <NoticeBanner key={item.id} tone={item.tone} title={item.title} body={item.body} />;
