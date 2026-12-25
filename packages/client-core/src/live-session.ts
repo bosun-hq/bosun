@@ -2265,6 +2265,8 @@ export class WebLiveSession implements BosunDataSource {
       this.devsSynced = true;
       await this.saveSetting(SETTING_DEVS_CACHE, [...this.list.entries]);
       this.emit({ type: "devices" });
+      // What a machine that was removed read is not shown any more.
+      void this.githubPreviews.revalidate().catch(() => {});
       if (this.threadDeleteSupported) {
         this.deletionReplay = { id: b64u(crypto.getRandomValues(new Uint8Array(16))), after: this.deletionCursor };
         this.sendWire({ v: 0, t: "thread_deletions", ...this.deletionReplay });
