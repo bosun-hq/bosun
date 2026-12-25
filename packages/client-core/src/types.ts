@@ -664,6 +664,16 @@ export interface UsageTokenSplit {
   cacheSavingsUsd: number;
 }
 
+/** What each type of token cost, null where nothing of it has a price. */
+export interface UsageTokenCosts {
+  uncachedInput: number | null;
+  cacheRead: number | null;
+  cacheWrite: number | null;
+  output: number | null;
+  /** The part of the total that no report splits, so that all parts add up to it. */
+  other: number;
+}
+
 export interface QuotaLimitItem {
   id: string;
   machineId: MachineId;
@@ -707,6 +717,8 @@ export interface UsageSnapshot {
   totalCostUsd: number;
   totalTokens: number;
   tokenSplit: UsageTokenSplit;
+  /** Left out by a source that only knows the total. */
+  tokenCosts?: UsageTokenCosts;
   buckets: UsageBucket[];
   models: UsageModelRow[];
   limits: QuotaLimitItem[];

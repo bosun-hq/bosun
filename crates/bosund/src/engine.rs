@@ -7270,6 +7270,18 @@ pub(crate) struct EngineSession {
 /// Near the wire limit, older usage goes before recent usage, and all usage before the machine itself.
 fn fit_inventory(inventory: &mut Value, seal: impl Fn(&Value) -> Option<String>) -> Option<String> {
     let mut raw = seal(inventory)?;
+    if raw.len() > MAX_ENVELOPE_BYTES {
+        // The parts of a cost are the first to go. A reader can estimate them.
+        for models in ["/usage/modelBreakdown", "/usage/native/modelBreakdown"] {
+            for rows in ["days", "hours"] {
+                let rows = inventory.pointer_mut(&format!("{models}/{rows}")).and_then(Value::as_array_mut);
+                for row in rows.into_iter().flatten().filter_map(Value::as_object_mut) {
+                    row.remove("costByType");
+                }
+            }
+        }
+        raw = seal(inventory)?;
+    }
     for (parent, key) in [("/usage", "calendar"), ("/usage", "modelBreakdown"), ("/usage", "extended"), ("", "usage")] {
         if raw.len() <= MAX_ENVELOPE_BYTES {
             break;
@@ -18509,6 +18521,22 @@ done
             for part in [&sent["usage"], &sent["usage"]["native"]] {
                 let keys = part.as_object().map(|o| o.keys().map(String::as_str).filter(|k| *k != "native").collect::<Vec<_>>());
                 assert_eq!(keys, kept);
+            }
+        }
+
+        // The parts of the costs go before any row does.
+        let rows = json!([{ "model": "m", "costUsd": 1, "costByType": part }]);
+        let models = json!({ "days": rows, "hours": rows });
+        let mut inventory = json!({
+            "name": "n".repeat(MAX_ENVELOPE_BYTES - 50_000),
+            "usage": { "calendar": "c", "modelBreakdown": models, "native": { "modelBreakdown": models } },
+        });
+        let raw = fit_inventory(&mut inventory, |inv| serde_json::to_string(inv).ok()).unwrap();
+        let sent: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(sent["usage"]["calendar"], "c");
+        for part in [&sent["usage"], &sent["usage"]["native"]] {
+            for rows in ["days", "hours"] {
+                assert_eq!(part["modelBreakdown"][rows], json!([{ "model": "m", "costUsd": 1 }]));
             }
         }
     }

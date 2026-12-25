@@ -1,5 +1,5 @@
 import React from "react";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { DemoDataSource, quotaErrorText, type UsageFilter, type UsageViewTab } from "@bosun/client-core";
 import { describe, expect, it } from "vitest";
 import { UsageBarActions, UsageTab, useUsageRefresh, type UsageController } from "./screens/UsageTab.tsx";
@@ -93,6 +93,65 @@ describe.each([["desktop", true], ["phone", false]] as const)("usage page on %s"
       expect(screen.getByTestId("usage-detail:row:2026-12-25")).toHaveTextContent("US$3.00");
     }
     expect(screen.queryByText("US$0.00")).toBeNull();
+  });
+
+  it("sorts the models by the shown number, and by what the user picks", () => {
+    const source = new DemoDataSource();
+    const usage = source.usage.bind(source);
+    const row = { runtime: "Codex" as const, shareCost: 0, shareTokens: 0 };
+    source.usage = (filter: UsageFilter) => ({
+      ...usage(filter),
+      models: [
+        { ...row, model: "b", costUsd: 1, tokens: 30 }, { ...row, model: "open", costUsd: null, tokens: 99 },
+        { ...row, model: "a", costUsd: 1, tokens: 30 }, { ...row, model: "c", costUsd: 5, tokens: 10 },
+      ],
+    });
+    const { unmount } = show(source, desktop);
+    const order = () => screen.getAllByTestId(desktop ? /^usage-detail:row:/ : /^usage-model:/).map(el => el.dataset.testid!.split(":").at(-1));
+    const sort = (by: string, label: string) => {
+      if (desktop) return fireEvent.click(screen.getByTestId(`usage-sort:${by}`));
+      fireEvent.click(screen.getByTestId("usage-sort"));
+      fireEvent.click(within(screen.getByRole("dialog")).getByText(label));
+    };
+    expect(order()).toEqual(["c", "a", "b", "open"]);
+    sort("tokens", "token");
+    expect(order()).toEqual(["open", "a", "b", "c"]);
+    sort("label", "名称");
+    expect(order()).toEqual(["a", "b", "c", "open"]);
+    if (desktop) {
+      // A second click turns the order, and a model without a price stays last.
+      sort("cost", "费用");
+      sort("cost", "费用");
+      expect(order()).toEqual(["a", "b", "c", "open"]);
+      fireEvent.click(screen.getByTestId("usage-detail:day"));
+      const newest = order();
+      sort("label", "天");
+      expect(order()).toEqual([...newest].reverse());
+      unmount();
+      show(source, true, "tokens");
+    } else {
+      sort("cost", "费用");
+      expect(order()).toEqual(["c", "a", "b", "open"]);
+      unmount();
+      show(source, false);
+      fireEvent.click(within(screen.getByTestId("usage-view-segments")).getByText("token"));
+    }
+    expect(order()).toEqual(["open", "a", "b", "c"]);
+  });
+
+  it("shows what each type of token cost, and no zero where that is unknown", () => {
+    const source = new DemoDataSource();
+    const usage = source.usage.bind(source);
+    source.usage = (filter: UsageFilter) => ({
+      ...usage(filter), totalCostUsd: 3.5,
+      tokenSplit: { uncachedInput: 10, cacheRead: 20, cacheWrite: 5, output: 7, cacheSavingsUsd: 0 },
+      tokenCosts: { uncachedInput: 1.165, cacheRead: 1.165, cacheWrite: null, output: 0.9, other: 0.27 },
+    });
+    show(source, desktop);
+    const texts = Object.fromEntries(screen.getAllByTestId(/^token-type:/).map(el => [el.dataset.testid!.slice(11), el.textContent]));
+    expect(texts).toEqual({
+      output: "输出US$0.90", uncached: "未缓存输入US$1.17", cacheRead: "缓存读取US$1.16", cacheWrite: "缓存写入—", other: "未分类US$0.27",
+    });
   });
 
   it("says that a refresh failed, until newer numbers arrive", async () => {

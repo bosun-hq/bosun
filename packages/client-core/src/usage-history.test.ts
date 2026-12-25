@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readUsageSummary, shiftUsageDay, USAGE_HOUR_MS, type UsageRuntime, type UsageSummary } from "@bosun/identity";
+import { roundToTotal } from "./models/format.ts";
 import { usageConsentRequests, usageHistory } from "./models/usage-history.ts";
 import type { Machine, UsageFilter } from "./types.ts";
 
@@ -112,6 +113,40 @@ describe("usage history of the machines", () => {
     expect(show(rows(5, 2, null)).map(m => [m.model, m.costUsd])).toEqual([["gpt-6.2-sol", 5], ["gpt-6.1-sol", 2], ["gpt-6-luna", null]]);
     // An older daemon says nothing, and a broken number does not hide the row.
     for (const m of show(rows(undefined, -1, "2"))) expect(m.costUsd).toBeGreaterThan(0);
+  });
+
+  test("splits the cost by token type, and the parts add up to the total", () => {
+    const row = { day: DAY, runtime: "codex", account: null, model: "gpt-6.2-sol", input: 1000, output: 100, cacheRead: 600, cacheWrite: 0 };
+    const costs = (models: object[], count: Partial<Count> = {}) => {
+      const all = usageHistory([machine("mac", { usage: report([{ input: 3000, output: 300, costUsd: 9, ...count }], { models }) })], ALL, NOW);
+      const c = all.tokenCosts!;
+      const sum = (c.uncachedInput ?? 0) + (c.cacheRead ?? 0) + (c.cacheWrite ?? 0) + (c.output ?? 0) + c.other;
+      expect(sum).toBeCloseTo(all.totalCostUsd, 9);
+      return c;
+    };
+    // What the daemon says wins over the list price. No cache was written, so that has no cost.
+    const said = { ...row, costUsd: 5, costByType: { input: 1, cacheRead: 0.5, cacheWrite: 0, output: 3.5 } };
+    expect(costs([said])).toEqual({ uncachedInput: 1, cacheRead: 0.5, cacheWrite: null, output: 3.5, other: 4 });
+    // An older daemon only says what the model cost. List prices: 400 * 2, 600 * 0.1 and 100 * 10.
+    const old = costs([{ ...row, costUsd: 1.86 }]);
+    expect(old.uncachedInput).toBeCloseTo(0.8, 9);
+    expect(old.cacheRead).toBeCloseTo(0.06, 9);
+    expect(old.output).toBeCloseTo(1, 9);
+    // Parts that do not add up are dropped, not the row.
+    expect(costs([{ ...said, costUsd: 1.86 }])).toEqual(old);
+    // A model without a price has no cost by type, and one that only the daemon can price has no parts.
+    const unknown = { uncachedInput: null, cacheRead: null, cacheWrite: null, output: null };
+    expect(costs([{ ...row, costUsd: null }], { costUsd: 0, unpriced: 2 })).toEqual({ ...unknown, other: 0 });
+    expect(costs([{ ...row, model: "gpt-9-sol", costUsd: 5 }])).toEqual({ ...unknown, other: 9 });
+    // Estimates can together pass the reported total.
+    expect(costs([row], { costUsd: 0.000001 }).output).toBeLessThan(0.000001);
+  });
+
+  test("rounds parts to cents that add up to the shown total", () => {
+    expect(roundToTotal([1.165, 1.165, 1.17], 3.5)).toEqual([1.17, 1.16, 1.17]);
+    expect(roundToTotal([0.333, 0.333, 0.334], 1)).toEqual([0.33, 0.33, 0.34]);
+    expect(roundToTotal([0.003, 0.29], 0.293)).toEqual([0, 0.29]);
+    expect(roundToTotal([], 0)).toEqual([]);
   });
 
   test("leaves the cost open where nothing has a price", () => {
